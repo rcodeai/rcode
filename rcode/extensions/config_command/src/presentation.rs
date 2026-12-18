@@ -1,5 +1,4 @@
 use crate::completion::display_path;
-use crate::override_hint_label;
 use rcode_config_contract::{
     BindingRegistry, ConfigEditor, Disclosure, EditorError, EditorStatus, Inspection,
     PresentationBatch, PresentationEvidence, PresentationInput, PresentationRequest,
@@ -366,6 +365,13 @@ fn apply_label(apply: rcode_config_contract::ApplyTiming) -> &'static str {
         rcode_config_contract::ApplyTiming::NewSession => "new session",
         rcode_config_contract::ApplyTiming::Restart => "restart",
         rcode_config_contract::ApplyTiming::OwnerDefined(_) => "owner-defined",
+    }
+}
+fn override_hint_label(hint: rcode_config_contract::OverrideHint) -> &'static str {
+    match hint {
+        rcode_config_contract::OverrideHint::None => "none",
+        rcode_config_contract::OverrideHint::Present => "present",
+        rcode_config_contract::OverrideHint::Unknown => "unknown",
     }
 }
 

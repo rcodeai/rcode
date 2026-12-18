@@ -2163,11 +2163,35 @@ impl CommandOutput {
     pub fn presented(presentation: Presentation, is_error: bool) -> Self;
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+// Resolve async input sources for the effective selected caller only (PROTO-API-08).
+// Startup and restoration use synchronous checkpoint metadata; refinements may never
+// authorize persistence when required metadata for a matching caller is unavailable.
+// A preview invalidates its old slot before execution. Only its handler may set a
+// replacement and only the owning Confirm may consume it, once. Failure never arms it.
+pub enum CommandConfirmation { #[default] None, Preview, Confirm }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandInputSource {
+    pub key: &'static str,
+    pub candidates: Vec<SegmentedCandidate>,
+    pub list_separator: Option<char>,
+}
+#[derive(Clone, Default)]
+pub struct CommandInputs { /* immutable per-command sources and history refinements */ }
+impl CommandInputs {
+    pub fn sources(&self) -> impl Iterator<Item = &CommandInputSource>;
+    pub fn completion_sources(&self, input: &str) -> Vec<SegmentedSource<'_>>;
+    pub fn history(&self, input: &str, eligibility: CommandHistory) -> CommandHistory;
+}
 #[derive(Default)]
 pub struct CommandCaller { /* private, non-serializable per-origin continuation storage */ }
 impl CommandCaller {
     pub fn insert<T: Send + Sync + 'static>(&mut self, value: T);
     pub fn take<T: Send + Sync + 'static>(&mut self) -> Option<T>;
+    pub fn set_confirmation<T: Send + Sync + 'static>(&mut self, value: T);
+    pub fn take_confirmation<T: Send + Sync + 'static>(&mut self) -> Option<T>;
+    pub fn has_confirmation(&self) -> bool;
+    pub fn discard_confirmation(&mut self);
 }
 pub struct CallerCommandResult {
     pub operation_id: Option<OperationId>,
@@ -2176,6 +2200,10 @@ pub struct CallerCommandResult {
 #[async_trait::async_trait]
 pub trait CallerCommand: Send + Sync {
     fn spec(&self) -> &CommandSpec;
+    fn checkpoint_sources(&self, scope: &rcode_core::Scope) -> Vec<CommandInputSource> { Vec::new() }
+    async fn input_sources(&self, scope: &rcode_core::Scope) -> Vec<CommandInputSource> { self.checkpoint_sources(scope) }
+    fn refine_history(&self, input: &str, sources: &[CommandInputSource], eligibility: CommandHistory) -> CommandHistory { eligibility }
+    fn confirmation(&self, invocation: &CommandInvocation) -> CommandConfirmation { CommandConfirmation::None }
     async fn execute(&self, scope: &rcode_core::Scope, caller: &mut CommandCaller,
         ctx: &CommandContext, invocation: &CommandInvocation)
         -> rcode_core::CoreResult<CallerCommandResult>;
@@ -2197,6 +2225,9 @@ impl CommandRegistry {
     pub fn register_caller(&self, command: std::sync::Arc<dyn CallerCommand>) -> rcode_core::CoreResult<()>;
     pub fn get(&self, name_or_alias: &str) -> Option<RegisteredCommand>;
     pub fn snapshot(&self) -> Self;
+    pub fn checkpoint_inputs(&self, scope: &rcode_core::Scope) -> CommandInputs;
+    pub async fn command_inputs(&self, scope: &rcode_core::Scope, input: &str) -> CommandInputs;
+    pub fn confirmation(&self, input: &str) -> CommandConfirmation;
     pub async fn execute_caller(&self, scope: &rcode_core::Scope, caller: &mut CommandCaller,
         ctx: &CommandContext, prepared: PreparedCommand) -> rcode_core::CoreResult<CallerCommandResult>;
     pub fn specs(&self) -> Vec<CommandSpec>;
@@ -2325,6 +2356,10 @@ Command descriptor and registration semantics (`PROTO-API-08`): `CommandSpec` is
 All suggested command parts must explain their purpose. Command names and aliases use `summary`; every literal (including subcommands and confirmation tokens), individual choice and named option requires its own description, including fixed option values. Short and long spellings share one description. Both registration paths reject missing, blank or control-bearing static descriptions and summaries before installing the command. No default or legacy string-only choice decoding is provided. Descriptions are display-only and never affect recognition, ordering, policy, or insertion.
 
 Contextual and segmented sources supply nonblank, safe descriptions for the candidates they expose. Each intermediate stop uses its own navigation description, never an arbitrary descendant's description. Ignore undescribed dynamic suggestions before deduplication. Session titles that are absent or blank use a safe session description. Do not infer descriptions from the input or invent candidates for free text or private values.
+
+Registered caller commands may supply safe segmented sources and narrow history through `CommandInputs`. Keyed sources are scoped to the owning descriptor, not global overrides of unrelated commands. Obtain immutable resources outside the pure completion path, without holding registry locks while invoking callbacks. The checkpoint path uses synchronous verified metadata only, never loads dynamic services or writes. Empty or failed source lookup can only narrow eligibility, never make unverified fields durable. Resolve history through the matching command including malformed invocations, enforcing the most restrictive policy; never widen eligibility. Generic interaction callbacks cannot be a prerequisite for unrelated commands.
+
+Confirmation classification is pure and invocation-specific. Only valid registered caller invocations can be previews or confirmations. The current `CommandCaller` holds one private, typed pending confirmation, distinct from its general typed state. The trusted frontend must associate the pending capability with the originating command, caller and exact armed preview generation. Arm only after successful rendering or delivery, bind at input ingress, and consume at most once. Never allow another command to claim a preview, restore an older preview, serialize the private state or accept a client-supplied generation. Failed delivery, cancellation, supersession and disconnect cannot leave a usable confirmation. No command-specific parser, fallback registry or command-name test belongs in Protocol or frontend interaction plumbing.
 
 **Named options**: An alternative may declare optional long `--name` and one-character short `-n` spellings for a flag or a single required separate token value. Canonical names, long spellings, and short aliases are unique within the alternative and do not collide with its positional names. Reject remainder kinds for option values. Only raw, unquoted and unescaped option prefixes are recognized. A standalone `--` ends option recognition and is not a positional word. Numeric negative tokens remain positional unless consumed as values. Unknown options, grouped/attached spellings, missing values and duplicate non-repeatable names (including mixed aliases) reject the alternative. A quoted or escaped option-like word is ordinary data. An explicit terminator allows leading-hyphen text. Alternatives with no options retain their previous behavior.
 

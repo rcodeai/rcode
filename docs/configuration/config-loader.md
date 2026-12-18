@@ -7,6 +7,8 @@ description: Choose the TOML file and control automatic and manual configuration
 
 The loader selects the TOML file at startup, merges it with preset and environment settings, and can reload the selected file while rcode is running. The chatbot and daemon presets include the loader; the minimal preset does not read TOML or rcode configuration environment overrides by default.
 
+The shared `/config` command is registered separately by the optional `rcode-config-command` extension; the Loader does not register it, and frontends do not synthesize it. The standard chatbot and daemon include both components. With the command extension but no Loader, `/config show` can display only owner-attested built-in defaults; status, editing, and saving are unavailable. A custom composition without the command extension has no `/config` command (`CCM-API-01`).
+
 With no explicit selector, the default path is `~/.rcode/shared/config.toml` (`$HOME/.rcode/shared/config.toml` on Unix; `%USERPROFILE%\.rcode\shared\config.toml` on Windows). On chatbot/daemon startup, if that file is missing, the loader creates its parent directories and writes a comment-only starter without overwriting existing files. If home lookup or creation fails, it logs a warning and continues without a config file using preset/built-in defaults. A missing explicitly selected file is not auto-created and fails startup; reload never creates a missing file. `RCODE_CONFIG` has the highest selector priority, ahead of `RCODE__CONFIG_LOADER__PATH` and preset-supplied `config_loader.path`.
 
 The `[config_loader]` table supports partial TOML overrides. Omitted values keep their defaults.

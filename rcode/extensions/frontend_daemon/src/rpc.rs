@@ -2,7 +2,7 @@
 //!
 //! Requests, owner operations, event observation, and socket writes have independent lifetimes.
 
-use crate::codec::{read_frame_with_epoch, EpochReader, FrameRead};
+use crate::codec::{read_frame, FrameRead};
 use crate::outbound::OutboundQueue;
 use crate::status_api::{self, Bar};
 use crate::{
@@ -18,17 +18,16 @@ use rcode_core::{
 use rcode_protocol::{
     classify_command_name, complete_input_with_catalog, operation_message_kinds, topics,
     ActivityCompletionPermit, ActivityCompletedEvent, ActivityStatus, CommandCaller,
-    CommandCompletionContext, CommandContext, CommandKind, CommandRegistry,
+    CommandCompletionContext, CommandConfirmation, CommandContext, CommandKind, CommandRegistry,
     FrontendPresentationEvent, LlmResponseChunkEvent, LlmResponseCompletedEvent, MetricsReader,
     ModelCatalogSnapshot, ModelCatalogUpdatedEvent, ModelFieldPatch, ModelSpec, OperationContext,
     OperationId, OperationIdIssuer, OperationMessage, OperationReloader, OperationResult,
-    OperationSource, ProviderModelInfo, ProviderRegistry, RegisteredCommand, SegmentedSource,
+    OperationSource, ProviderModelInfo, ProviderRegistry, RegisteredCommand,
     AgentId, SessionController, SessionCreatedEvent, SessionDeletedEvent, SessionId,
     SessionMetadataUpdatedEvent, SessionModelPatch, SessionStore, StatusBarRegistry,
     StatusBarUpdatedEvent, SubagentCompletedEvent, SubagentSpawnedEvent, ToolCallCompletedEvent,
     ToolCallStartedEvent, TurnCompletedEvent, TurnId, TurnStartedEvent,
 };
-use rcode_config_command;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -37,7 +36,7 @@ use std::io::{self, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex, Notify, Semaphore};
+use tokio::sync::{mpsc, oneshot, watch, Mutex as AsyncMutex, Notify, Semaphore};
 use tokio::time::timeout;
 use tokio::io::{AsyncRead, AsyncWrite, BufReader};
 
@@ -65,33 +64,44 @@ pub(crate) struct ConnectionState {
     source: OperationSource,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PreviewDeliveryState {
+    Pending,
+    Delivered,
+    Failed,
+}
+
 #[derive(Default)]
-struct PreviewGeneration {
-    next: Option<u64>,
-    current: Option<u64>,
-    armed: Option<u64>,
+struct PreviewState {
+    current: Option<PreviewProof>,
     disconnected: bool,
+    outbound_closed: bool,
+}
+
+struct PreviewProof {
+    id: String,
+    command_name: String,
+    delivery: watch::Sender<PreviewDeliveryState>,
 }
 
 struct CallerConnection {
     command_caller: AsyncMutex<CommandCaller>,
-    preview: Mutex<PreviewGeneration>,
+    preview: Mutex<PreviewState>,
     next_ticket: AtomicU64,
     serving_ticket: AtomicU64,
     turn_ready: Notify,
+    outbound_close_ready: Notify,
 }
 
 impl CallerConnection {
     fn new(source: OperationSource) -> Self {
         Self {
             command_caller: AsyncMutex::new(CommandCaller::with_source(source)),
-            preview: Mutex::new(PreviewGeneration {
-                next: Some(1),
-                ..PreviewGeneration::default()
-            }),
+            preview: Mutex::new(PreviewState::default()),
             next_ticket: AtomicU64::new(0),
             serving_ticket: AtomicU64::new(0),
             turn_ready: Notify::new(),
+            outbound_close_ready: Notify::new(),
         }
     }
 
@@ -114,55 +124,189 @@ impl CallerConnection {
     fn is_disconnected(&self) -> bool {
         lock_or_recover(&self.preview).disconnected
     }
-    fn capture_generation(&self) -> Option<u64> {
-        lock_or_recover(&self.preview).armed
-    }
 
-    fn claim_confirmation(&self, captured: Option<u64>) -> bool {
-        let mut preview = lock_or_recover(&self.preview);
-        if preview.disconnected
-            || captured.is_none()
-            || preview.current != captured
-            || preview.armed != captured
-        {
-            return false;
-        }
-        preview.current = None;
-        preview.armed = None;
-        true
-    }
-
-    fn begin_preview(&self) -> Option<u64> {
-        let mut preview = lock_or_recover(&self.preview);
-        preview.current = None;
-        preview.armed = None;
-        if preview.disconnected {
+    fn match_confirmation(
+        self: &Arc<Self>,
+        proof_id: &str,
+        command_name: &str,
+    ) -> Option<MatchedPreviewProof> {
+        let preview = lock_or_recover(&self.preview);
+        if preview.disconnected || preview.outbound_closed {
             return None;
         }
-        let generation = preview.next?;
-        preview.next = generation.checked_add(1);
-        preview.current = Some(generation);
-        Some(generation)
+        let current = preview.current.as_ref()?;
+        if current.id != proof_id || current.command_name != command_name {
+            return None;
+        }
+        Some(MatchedPreviewProof {
+            connection: Arc::clone(self),
+            proof_id: current.id.clone(),
+            command_name: current.command_name.clone(),
+            delivery: current.delivery.subscribe(),
+        })
     }
 
-    fn arm_preview(&self, generation: u64) {
+    fn begin_preview(
+        self: &Arc<Self>,
+        command_name: String,
+    ) -> Option<(String, PreviewDeliveryAcknowledgement)> {
         let mut preview = lock_or_recover(&self.preview);
-        if !preview.disconnected && preview.current == Some(generation) {
-            preview.armed = Some(generation);
+        if preview.disconnected || preview.outbound_closed {
+            return None;
         }
+        if let Some(previous) = preview.current.take() {
+            previous.delivery.send_replace(PreviewDeliveryState::Failed);
+        }
+        let proof_id = uuid::Uuid::new_v4().to_string();
+        let (delivery, _receiver) = watch::channel(PreviewDeliveryState::Pending);
+        preview.current = Some(PreviewProof {
+            id: proof_id.clone(),
+            command_name,
+            delivery,
+        });
+        Some((
+            proof_id.clone(),
+            PreviewDeliveryAcknowledgement {
+                connection: Arc::clone(self),
+                proof_id,
+                completed: false,
+            },
+        ))
+    }
+
+    fn acknowledge_preview(&self, proof_id: &str) {
+        let preview = lock_or_recover(&self.preview);
+        if !preview.disconnected && !preview.outbound_closed {
+            if let Some(current) = preview.current.as_ref().filter(|current| current.id == proof_id) {
+                current.delivery.send_replace(PreviewDeliveryState::Delivered);
+            }
+        }
+    }
+
+    fn fail_preview(&self, proof_id: &str) -> bool {
+        let mut preview = lock_or_recover(&self.preview);
+        if !preview.current.as_ref().is_some_and(|current| current.id == proof_id) {
+            return false;
+        }
+        if let Some(current) = preview.current.take() {
+            current.delivery.send_replace(PreviewDeliveryState::Failed);
+        }
+        true
     }
 
     fn clear_preview(&self) {
         let mut preview = lock_or_recover(&self.preview);
-        preview.current = None;
-        preview.armed = None;
+        if let Some(current) = preview.current.take() {
+            current.delivery.send_replace(PreviewDeliveryState::Failed);
+        }
+    }
+
+    fn claim_confirmation(&self, proof_id: &str, command_name: &str) -> bool {
+        let mut preview = lock_or_recover(&self.preview);
+        let matches = !preview.disconnected
+            && !preview.outbound_closed
+            && preview.current.as_ref().is_some_and(|current| {
+                current.id == proof_id
+                    && current.command_name == command_name
+                    && *current.delivery.borrow() == PreviewDeliveryState::Delivered
+            });
+        matches && preview.current.take().is_some()
+    }
+
+    fn stop_ingress(self: &Arc<Self>) {
+        let revoked = {
+            let mut preview = lock_or_recover(&self.preview);
+            let pending = preview.current.as_ref().is_some_and(|current| {
+                *current.delivery.borrow() == PreviewDeliveryState::Pending
+            });
+            if pending {
+                if let Some(current) = preview.current.take() {
+                    current.delivery.send_replace(PreviewDeliveryState::Failed);
+                }
+            }
+            pending
+        };
+        if revoked {
+            discard_confirmation_after_failed_preview(self);
+        }
+    }
+
+    fn outbound_closed(self: &Arc<Self>) {
+        let revoked = {
+            let mut preview = lock_or_recover(&self.preview);
+            preview.outbound_closed = true;
+            if let Some(current) = preview.current.take() {
+                current.delivery.send_replace(PreviewDeliveryState::Failed);
+                true
+            } else {
+                false
+            }
+        };
+        if revoked {
+            discard_confirmation_after_failed_preview(self);
+        }
+        self.outbound_close_ready.notify_waiters();
+    }
+
+    async fn wait_outbound_closed(&self) {
+        loop {
+            let notified = self.outbound_close_ready.notified();
+            tokio::pin!(notified);
+            let _ = notified.as_mut().enable();
+            let closed = lock_or_recover(&self.preview).outbound_closed;
+            if closed {
+                return;
+            }
+            notified.await;
+        }
     }
 
     fn disconnect(&self) {
         let mut preview = lock_or_recover(&self.preview);
         preview.disconnected = true;
-        preview.current = None;
-        preview.armed = None;
+        if let Some(current) = preview.current.take() {
+            current.delivery.send_replace(PreviewDeliveryState::Failed);
+        }
+}
+}
+
+fn discard_confirmation_after_failed_preview(connection: &Arc<CallerConnection>) {
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    let connection = Arc::clone(connection);
+    runtime.spawn(async move {
+        let mut caller = connection.command_caller.lock().await;
+        caller.discard_confirmation();
+    });
+}
+
+struct MatchedPreviewProof {
+    connection: Arc<CallerConnection>,
+    proof_id: String,
+    command_name: String,
+    delivery: watch::Receiver<PreviewDeliveryState>,
+}
+
+impl MatchedPreviewProof {
+    async fn wait_for_delivery(&mut self) -> bool {
+        loop {
+            match *self.delivery.borrow_and_update() {
+                PreviewDeliveryState::Pending => {}
+                PreviewDeliveryState::Delivered => return true,
+                PreviewDeliveryState::Failed => return false,
+            }
+            if self.delivery.changed().await.is_err() {
+                return false;
+            }
+        }
+    }
+}
+impl Drop for MatchedPreviewProof {
+    fn drop(&mut self) {
+        if self.connection.fail_preview(&self.proof_id) {
+            discard_confirmation_after_failed_preview(&self.connection);
+        }
     }
 }
 struct CallerTurnGuard {
@@ -177,6 +321,27 @@ impl Drop for CallerTurnGuard {
 }
 
 type FlushAcknowledgement = Box<dyn FnOnce() + Send>;
+
+struct PreviewDeliveryAcknowledgement {
+    connection: Arc<CallerConnection>,
+    proof_id: String,
+    completed: bool,
+}
+
+impl PreviewDeliveryAcknowledgement {
+    fn acknowledge(mut self) {
+        self.connection.acknowledge_preview(&self.proof_id);
+        self.completed = true;
+    }
+}
+
+impl Drop for PreviewDeliveryAcknowledgement {
+    fn drop(&mut self) {
+        if !self.completed && self.connection.fail_preview(&self.proof_id) {
+            discard_confirmation_after_failed_preview(&self.connection);
+        }
+    }
+}
 
 #[derive(Default)]
 struct RequestDelivery {
@@ -195,8 +360,16 @@ impl RequestDelivery {
 
 impl ConnectionState {
     fn new(outbound: OutboundQueue, controls: mpsc::Sender<ForwardControl>, source: OperationSource) -> Self {
-        Self { outbound, controls, caller: Arc::new(CallerConnection::new(source)), source }
-    }
+        let caller = Arc::new(CallerConnection::new(source));
+        let close_caller = Arc::clone(&caller);
+        outbound.set_close_hook(Box::new(move || close_caller.outbound_closed()));
+        Self { outbound, controls, caller, source }
+}
+}
+
+#[cfg(test)]
+pub(crate) fn close_connection_replies_for_test(state: &ConnectionState) {
+    state.outbound.close();
 }
 
 /// Serves a stream whose supplied scope is also the event-bus root (used by stdio and tests).
@@ -256,12 +429,13 @@ where
     })??;
     drop(setup_work);
 
-    let frame_caller = Arc::clone(&state.caller);
-    let mut reader = BufReader::new(EpochReader::new(reader, move || frame_caller.capture_generation()));
+    let mut reader = BufReader::new(reader);
     let slots = Arc::new(Semaphore::new(MAX_IN_FLIGHT));
     let mut writer_finished = false;
+    let mut queue_closed = false;
     loop {
         if ingress.is_closed() {
+            state.caller.stop_ingress();
             scope.cancellation().cancelled().await;
             break;
         }
@@ -270,14 +444,18 @@ where
             biased;
             _ = scope.cancellation().cancelled() => break,
             _ = ingress.wait_closed() => continue,
+            _ = state.caller.wait_outbound_closed() => {
+                queue_closed = true;
+                break;
+            },
             writer = &mut writer_task => {
                 let _ = writer;
                 writer_finished = true;
                 break;
             },
-            frame = read_frame_with_epoch(&mut reader, max_frame_bytes) => match frame {
-                Ok((FrameRead::Eof, _)) => break,
-                Ok((frame, preview_generation)) => {
+            frame = read_frame(&mut reader, max_frame_bytes) => match frame {
+                Ok(FrameRead::Eof) => break,
+                Ok(frame) => {
                     let line = match frame {
                         FrameRead::Line(line) => line,
                         FrameRead::Oversized => {
@@ -343,12 +521,38 @@ where
                         let params = fixed_params::<ExecuteParams>(params_value);
                         let mut registry = None;
                         let mut caller_ticket = None;
+                        let mut confirmation_proof = None;
                         let mut caller_bound = false;
                         if let Ok(params) = &params {
                             let effective = effective_command_registry(&scope);
-                            if let Ok(registry) = &effective {
-                                caller_bound = input_targets_caller(registry, &params.input);
-                                if caller_bound && request.id.is_some() {
+                            let command_name = registered_caller_command_name(&effective, &params.input);
+                            let is_confirmation = command_name.is_some()
+                                && effective.confirmation(&params.input) == CommandConfirmation::Confirm;
+                            if params.preview_id.is_present() && !is_confirmation {
+                                if let Some(id) = request.id.clone() {
+                                    let _ = queue_error(&state, id, RpcError::invalid_params());
+                                }
+                                drop(work);
+                                continue;
+                            }
+                            caller_bound = command_name.is_some();
+                            if request.id.is_some() {
+                                if is_confirmation {
+                                    let matched = params.preview_id.as_str().and_then(|proof_id| {
+                                        command_name.as_deref().and_then(|name| {
+                                            state.caller.match_confirmation(proof_id, name)
+                                        })
+                                    });
+                                    let Some(matched) = matched else {
+                                        if let Some(id) = request.id.clone() {
+                                            let _ = queue_error(&state, id, fixed_value_error());
+                                        }
+                                        drop(work);
+                                        continue;
+                                    };
+                                    confirmation_proof = Some(matched);
+                                }
+                                if caller_bound {
                                     caller_ticket = Some(state.caller.reserve_ticket());
                                 }
                             }
@@ -357,7 +561,7 @@ where
                         if request.id.is_none() && caller_bound {
                             None
                         } else {
-                            Some(CommandExecutionRequest { params, registry, caller_ticket })
+                            Some(CommandExecutionRequest { params, registry, caller_ticket, confirmation_proof })
                         }
                     } else {
                         None
@@ -388,7 +592,6 @@ where
                             request_root_scope,
                             work,
                             notification_barrier,
-                            preview_generation,
                             command_execution,
                         )
                         .await;
@@ -408,7 +611,7 @@ where
     let disconnected_caller = Arc::clone(&state.caller);
     tokio::spawn(async move {
         let mut caller = disconnected_caller.command_caller.lock().await;
-        rcode_config_command::discard_confirmation(&mut caller);
+        caller.discard_confirmation();
     });
     let _ = state.controls.try_send(ForwardControl::Disconnect);
     outbound.close();
@@ -416,8 +619,12 @@ where
     if timeout(Duration::from_secs(1), &mut forwarder).await.is_err() {
         forwarder.abort();
     }
-    if !writer_finished && timeout(Duration::from_secs(1), &mut writer_task).await.is_err() {
-        writer_task.abort();
+    if !writer_finished {
+        if queue_closed {
+            writer_task.abort();
+        } else if timeout(Duration::from_secs(1), &mut writer_task).await.is_err() {
+            writer_task.abort();
+        }
     }
     Ok(())
 }
@@ -487,7 +694,6 @@ async fn handle_request(
     root_scope: Scope,
     work: AdmittedWork,
     notification_barrier: Option<crate::outbound::NotificationBarrier>,
-    preview_generation: Option<u64>,
     command_execution: Option<CommandExecutionRequest>,
 ) {
     let id = request.id.clone();
@@ -500,7 +706,6 @@ async fn handle_request(
         &state,
         &scope,
         &root_scope,
-        preview_generation,
         &delivery,
         command_execution,
     )
@@ -846,13 +1051,41 @@ struct SubmitParams { session_id: SessionId, input: String }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CancelParams { session_id: SessionId, #[serde(default)] turn_id: Option<TurnId> }
+#[derive(Default)]
+struct PreviewIdParam(Option<Value>);
+
+impl<'de> Deserialize<'de> for PreviewIdParam {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        Value::deserialize(deserializer).map(|value| Self(Some(value)))
+    }
+}
+
+impl PreviewIdParam {
+    fn is_present(&self) -> bool {
+        self.0.is_some()
+    }
+
+    fn as_str(&self) -> Option<&str> {
+        self.0.as_ref().and_then(Value::as_str)
+    }
+}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ExecuteParams { input: String, #[serde(default)] session_id: Option<SessionId> }
+struct ExecuteParams {
+    input: String,
+    #[serde(default)]
+    session_id: Option<SessionId>,
+    #[serde(default)]
+    preview_id: PreviewIdParam,
+}
 struct CommandExecutionRequest {
     params: Result<ExecuteParams, RpcError>,
-    registry: Option<Result<CommandRegistry, RpcError>>,
+    registry: Option<CommandRegistry>,
     caller_ticket: Option<u64>,
+    confirmation_proof: Option<MatchedPreviewProof>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -948,7 +1181,6 @@ async fn dispatch(
     state: &ConnectionState,
     scope: &Scope,
     root_scope: &Scope,
-    preview_generation: Option<u64>,
     delivery: &RequestDelivery,
     command_execution: Option<CommandExecutionRequest>,
 ) -> Result<Value, RpcError> {
@@ -1121,7 +1353,7 @@ async fn dispatch(
         }
         "command.list" => {
             strict_empty(params)?;
-            let registry = effective_command_registry(scope)?;
+            let registry = effective_command_registry(scope);
             let specs = registry.specs();
             serde_json::to_value(specs).map_err(|_| RpcError::internal())
         }
@@ -1133,7 +1365,6 @@ async fn dispatch(
             command_execute(
                 scope,
                 state,
-                preview_generation,
                 delivery,
                 command_execution,
             )
@@ -1172,33 +1403,39 @@ fn session_controller(scope: &Scope) -> Result<Arc<dyn SessionController>, RpcEr
     scope.service::<dyn SessionController>().ok_or_else(RpcError::internal)
 }
 
-fn effective_command_registry(scope: &Scope) -> Result<CommandRegistry, RpcError> {
-    let registry = scope.service::<CommandRegistry>();
-    rcode_config_command::command_registry(registry.as_deref())
-        .map_err(|_| RpcError::internal())
+fn effective_command_registry(scope: &Scope) -> CommandRegistry {
+    scope
+        .service::<CommandRegistry>()
+        .map_or_else(CommandRegistry::new, |registry| registry.snapshot())
 }
 
-async fn command_complete(
-    scope: &Scope,
-    params: Value,
-) -> Result<Value, RpcError> {
-    let CompleteParams { input, cursor, session_id } = fixed_params(params)?;
-    let registry = effective_command_registry(scope)?;
+async fn command_complete(scope: &Scope, params: Value) -> Result<Value, RpcError> {
+    let CompleteParams {
+        input,
+        cursor,
+        session_id,
+    } = fixed_params(params)?;
+    let registry = effective_command_registry(scope);
     let specs = registry.specs();
     let sessions = if let Some(controller) = scope.service::<dyn SessionController>() {
         controller.list_active_sessions().await.map_err(|_| RpcError::internal())?
     } else if let Some(store) = scope.service::<dyn SessionStore>() {
         store.list_sessions().await.map_err(|_| RpcError::internal())?
-    } else { Vec::new() };
+    } else {
+        Vec::new()
+    };
     let mut context = CommandCompletionContext {
         session_id: session_id.clone(),
-        sessions: sessions.into_iter().map(|session| rcode_protocol::CompletionSession {
-            focused: session_id.as_ref() == Some(&session.session_id),
-            id: session.session_id,
-            title: session.title,
-            directory: session.directory,
-            busy: false,
-        }).collect(),
+        sessions: sessions
+            .into_iter()
+            .map(|session| rcode_protocol::CompletionSession {
+                focused: session_id.as_ref() == Some(&session.session_id),
+                id: session.session_id,
+                title: session.title,
+                directory: session.directory,
+                busy: false,
+            })
+            .collect(),
         ..CommandCompletionContext::default()
     };
     let snapshot = model_catalog_snapshot(scope);
@@ -1208,55 +1445,49 @@ async fn command_complete(
         std::mem::take(&mut catalog.providers),
     );
     let cursor = cursor.unwrap_or(input.len());
-    let has_caller_command = classify_command_name(&input)
-        .filter(|classification| !classification.ambiguous)
-        .and_then(|classification| registry.get(&classification.decoded_name))
-        .is_some_and(|command| matches!(command, RegisteredCommand::Caller(_)));
-    let completion = if has_caller_command {
-        let paths = rcode_config_command::safe_completion_paths(scope).await;
-        let config_sources = [SegmentedSource {
-            key: rcode_config_command::CONFIG_PATH_CANDIDATES,
-            candidates: paths.paths(),
-            list_separator: None,
-        }];
-        let completion = complete_input_with_catalog(
-            &input,
-            cursor,
-            &specs,
-            &context,
-            &config_sources,
-            &catalog,
-        );
-        completion
+    let completion = if input_targets_caller(&registry, &input) {
+        let inputs = registry.command_inputs(scope, &input).await;
+        let sources = inputs.completion_sources(&input);
+        complete_input_with_catalog(&input, cursor, &specs, &context, &sources, &catalog)
     } else {
         complete_input_with_catalog(&input, cursor, &specs, &context, &[], &catalog)
     };
     serde_json::to_value(completion).map_err(|_| RpcError::internal())
 }
 
-fn input_targets_caller(registry: &CommandRegistry, input: &str) -> bool {
+fn registered_caller_command_name(registry: &CommandRegistry, input: &str) -> Option<String> {
     classify_command_name(input)
         .filter(|classification| !classification.ambiguous)
         .and_then(|classification| registry.get(&classification.decoded_name))
-        .is_some_and(|command| matches!(command, RegisteredCommand::Caller(_)))
+        .and_then(|command| match command {
+            RegisteredCommand::Caller(command) => Some(command.spec().name.clone()),
+            RegisteredCommand::Shared(_) => None,
+        })
 }
 
+fn input_targets_caller(registry: &CommandRegistry, input: &str) -> bool {
+    registered_caller_command_name(registry, input).is_some()
+}
 
 async fn command_execute(
     scope: &Scope,
     state: &ConnectionState,
-    preview_generation: Option<u64>,
     delivery: &RequestDelivery,
     execution: CommandExecutionRequest,
 ) -> Result<Value, RpcError> {
-    let ExecuteParams { input, session_id } = execution.params?;
-    let registry = execution.registry.ok_or_else(RpcError::internal)??;
-    let service_registry = scope.service::<CommandRegistry>();
-    let targets_caller = input_targets_caller(&registry, &input);
-    if service_registry.is_none() && !targets_caller {
-        return Err(RpcError::internal());
-    }
-    let caller_turn = match execution.caller_ticket {
+    let CommandExecutionRequest {
+        params,
+        registry,
+        caller_ticket,
+        confirmation_proof,
+    } = execution;
+    let ExecuteParams {
+        input,
+        session_id,
+        preview_id,
+    } = params?;
+    let registry = registry.ok_or_else(RpcError::internal)?;
+    let caller_turn = match caller_ticket {
         Some(ticket) => Some(state.caller.acquire_turn(ticket).await),
         None => None,
     };
@@ -1267,23 +1498,41 @@ async fn command_execute(
         let unknown_command = classify_command_name(&input).is_some_and(|classification| {
             !classification.ambiguous && registry.get(&classification.decoded_name).is_none()
         });
-        if unknown_command { RpcError::operation_failed(None) } else { RpcError::invalid_params() }
+        if unknown_command {
+            RpcError::operation_failed(None)
+        } else {
+            RpcError::invalid_params()
+        }
     })?;
     let kind = prepared.kind();
-    if service_registry.is_none() && kind != CommandKind::Caller {
-        return Err(RpcError::internal());
+    let confirmation = registry.confirmation(&input);
+    let is_confirmation = confirmation == CommandConfirmation::Confirm;
+    if preview_id.is_present() && !is_confirmation {
+        return Err(RpcError::invalid_params());
     }
-    let context = CommandContext { session_id, extra: serde_json::Map::new() };
+    if is_confirmation && confirmation_proof.is_none() {
+        return Err(fixed_value_error());
+    }
+    let context = CommandContext {
+        session_id,
+        extra: serde_json::Map::new(),
+    };
     match kind {
         CommandKind::Query => {
-            let output = registry.execute(scope, None, &context, prepared).await.map_err(|_| RpcError::operation_failed(None))?;
+            let output = registry
+                .execute(scope, None, &context, prepared)
+                .await
+                .map_err(|_| RpcError::operation_failed(None))?;
             serde_json::to_value(output).map_err(|_| RpcError::internal())
         }
         CommandKind::Action => {
             let (operation_id, operation) = operation_context(scope, state.source)?;
             match registry.execute(scope, Some(operation), &context, prepared).await {
                 Ok(outcome) => {
-                    let result = OperationResult { operation_id, outcome };
+                    let result = OperationResult {
+                        operation_id,
+                        outcome,
+                    };
                     serde_json::to_value(result).map_err(|_| RpcError::internal())
                 }
                 Err(_) => Err(RpcError::operation_failed(Some(&operation_id))),
@@ -1293,11 +1542,34 @@ async fn command_execute(
             if caller_turn.is_none() || state.caller.is_disconnected() {
                 return Err(fixed_value_error());
             }
-            let is_confirmation = rcode_config_command::is_save_confirmation(&input);
-            let is_preview = rcode_config_command::is_save_preview(&input);
+            let command_name =
+                registered_caller_command_name(&registry, &input).ok_or_else(fixed_value_error)?;
+            let is_preview = confirmation == CommandConfirmation::Preview;
             let mut caller = state.caller.command_caller.lock().await;
-            if is_confirmation && !state.caller.claim_confirmation(preview_generation) {
-                return Err(fixed_value_error());
+            if is_preview {
+                state.caller.clear_preview();
+                caller.discard_confirmation();
+            }
+            if is_confirmation {
+                let mut proof = confirmation_proof.ok_or_else(fixed_value_error)?;
+                if proof.command_name != command_name || !proof.wait_for_delivery().await {
+                    if state.caller.fail_preview(&proof.proof_id) {
+                        caller.discard_confirmation();
+                    }
+                    return Err(fixed_value_error());
+                }
+                if !caller.has_confirmation() {
+                    if state.caller.fail_preview(&proof.proof_id) {
+                        caller.discard_confirmation();
+                    }
+                    return Err(fixed_value_error());
+                }
+                if !state.caller.claim_confirmation(&proof.proof_id, &command_name) {
+                    if state.caller.fail_preview(&proof.proof_id) {
+                        caller.discard_confirmation();
+                    }
+                    return Err(fixed_value_error());
+                }
             }
             let result = match registry
                 .execute_caller(scope, &mut caller, &context, prepared)
@@ -1306,33 +1578,52 @@ async fn command_execute(
                 Ok(result) => result,
                 Err(_) => {
                     if is_confirmation || is_preview {
-                        rcode_config_command::discard_confirmation(&mut caller);
+                        caller.discard_confirmation();
                         state.caller.clear_preview();
                     }
                     return Err(fixed_value_error());
                 }
             };
-            let has_pending = rcode_config_command::has_pending_confirmation(&mut caller);
+            let has_pending = caller.has_confirmation();
             if is_confirmation {
                 if has_pending {
-                    rcode_config_command::discard_confirmation(&mut caller);
+                    caller.discard_confirmation();
                 }
-                state.caller.clear_preview();
-            } else if is_preview && has_pending {
-                if let Some(generation) = state.caller.begin_preview() {
-                    let caller = Arc::clone(&state.caller);
-                    delivery.acknowledge_after_flush(Box::new(move || caller.arm_preview(generation)));
-                } else {
-                    rcode_config_command::discard_confirmation(&mut caller);
-                }
-            } else if !has_pending {
                 state.caller.clear_preview();
             }
-            if let Some(operation_id) = result.operation_id {
-                serde_json::to_value(OperationResult { operation_id, outcome: result.output })
-                    .map_err(|_| RpcError::internal())
+            let preview = if is_preview && has_pending && result.operation_id.is_none() {
+                match state.caller.begin_preview(command_name) {
+                    Some(preview) => Some(preview),
+                    None => {
+                        caller.discard_confirmation();
+                        None
+                    }
+                }
             } else {
-                serde_json::to_value(result.output).map_err(|_| RpcError::internal())
+                if is_preview {
+                    caller.discard_confirmation();
+                }
+                if is_preview || !has_pending {
+                    state.caller.clear_preview();
+                }
+                None
+            };
+            if let Some(operation_id) = result.operation_id {
+                serde_json::to_value(OperationResult {
+                    operation_id,
+                    outcome: result.output,
+                })
+                .map_err(|_| RpcError::internal())
+            } else {
+                let mut output = serde_json::to_value(result.output).map_err(|_| RpcError::internal())?;
+                if let Some((proof_id, acknowledgement)) = preview {
+                    output
+                        .as_object_mut()
+                        .ok_or_else(RpcError::internal)?
+                        .insert("preview_id".to_string(), Value::String(proof_id));
+                    delivery.acknowledge_after_flush(Box::new(move || acknowledgement.acknowledge()));
+                }
+                Ok(output)
             }
         }
     }

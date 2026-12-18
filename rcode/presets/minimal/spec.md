@@ -20,7 +20,7 @@ Bare-bones standalone binary template (`presets/minimal/`) depending on `rcode-c
 ### `PMIN-API-01`: Composed Dependencies & Features
 
 - **Core**: `rcode-core`
-- **Shared Runtime Dependency**: `rcode-checkpoint-support` (explicitly registered; no `[package.metadata.rcode]`, never auto-discovered)
+- **Explicit extension dependency**: `rcode-checkpoint-support` (exclude this exact package from generation via `BuildOptions::excluded_packages`, `BLD-API-02`).
 - **Build Dependency**: `rcode-build`
 - **Default Auto-Discovered Extensions**: None (0 extensions)
 - **Checkpoint Namespace**: `minimal`
@@ -37,7 +37,7 @@ Bare-bones standalone binary template (`presets/minimal/`) depending on `rcode-c
 
 ## What It MUST NOT Do
 
-- **`PMIN-EXC-01`**: MUST NOT depend on `rcode-protocol`, any `extensions/*` crate, or any shared runtime component other than `rcode-checkpoint-support`. It MUST NOT implement checkpoint storage/locking/publication or register any checkpoint backend other than the single shared `CheckpointSupport`.
+- **`PMIN-EXC-01`**: MUST NOT depend on `rcode-protocol`, or any `extensions/*` crate except `rcode-checkpoint-support`. It MUST NOT implement checkpoint storage/locking/publication or register any checkpoint backend other than the single shared `CheckpointSupport`.
 - **`PMIN-EXC-02`**: MUST NOT belong to root `[workspace] members` (`PRE-EXC-01`).
 - **`PMIN-EXC-03`**: MUST NOT rely on dynamic loading or external runtimes (`DIR-EXC-03`).
 
@@ -45,7 +45,7 @@ Bare-bones standalone binary template (`presets/minimal/`) depending on `rcode-c
 
 - **Dependencies**: `rcode-core`, `rcode-checkpoint-support`, `tokio` (`rt-multi-thread`, `macros`, `signal`); `[build-dependencies]` `rcode-build`.
 - **Configuration**: `rcode-config-loader` is absent, so no TOML file or environment layer is read. The `"checkpoint"` section therefore uses the built-in defaults from `CSP-API-02`: `directory` omitted (default `~/.rcode/local/checkpoints`, namespace root `~/.rcode/local/checkpoints/minimal`) and `retention = 3`. `checkpoint.directory` is restart-required and `retention` applies to the next commit; the namespace is supplied by the explicit `CheckpointSupport` registration; a `checkpoint.namespace` key is not part of the schema and is ignored (minimal reads no TOML, so this is documentation-only). Adding `rcode-config-loader` and any extensions in `Cargo.toml` activates config loading for all sections, including `checkpoint`.
-- **Status**: The checkpoint backend component's own status is owned by `checkpoint_support/spec.md`; this preset specification defines composition only and does not approve that component.
+- **Status**: The checkpoint backend component's own status is owned by `extensions/checkpoint_support/spec.md`; this preset specification defines composition only and does not approve that component.
 
 ## Acceptance / Verification
 
@@ -57,5 +57,5 @@ Bare-bones standalone binary template (`presets/minimal/`) depending on `rcode-c
 
 | ID | Choice | Rejected Alternatives | Rationale |
 | :--- | :--- | :--- | :--- |
-| `PMIN-DEC-01` | Zero-auto-discovered-extension standalone template using the exact same `build.rs` + `include!` pattern as full presets, plus one explicitly registered `CheckpointSupport` extension | Hardcoded empty `EngineBuilder::new()` without `rcode-build`; auto-discovering the checkpoint backend | Proves `rcode-build` handles 0 discovered extensions cleanly, keeps the generated registry empty, and lets users drop any extension into `Cargo.toml` immediately. |
+| `PMIN-DEC-01` | Zero-auto-discovered-extension standalone template using the configurable generator and the same `include!` pattern as full presets, plus one explicitly registered `CheckpointSupport` extension | Hardcoded empty `EngineBuilder::new()` without `rcode-build`; auto-discovering the checkpoint backend | Proves `rcode-build` handles 0 discovered extensions cleanly, keeps the generated registry empty, and lets users drop any extension into `Cargo.toml` immediately. |
 | `PMIN-DEC-02` | Explicit `CheckpointSupport::new` registration with the `minimal` namespace, `CheckpointParticipation::Stateless` root participation, 30,000ms checkpoint preparation, and 5,000ms ordinary run-task drain | Remain core-only with no backend; auto-install an in-memory backend as a silent default; reuse the 30,000ms shutdown timeout for preparation | A missing backend is a startup error, the all-stateless checkpoint still validates newest generations, and preparation vs. ordinary drain keep independent failure semantics (`CORE-API-02`, `CORE-API-09`, `CSP-DEC-02`, `CSP-DEC-10`). |

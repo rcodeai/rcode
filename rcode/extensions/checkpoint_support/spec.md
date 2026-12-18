@@ -6,7 +6,7 @@
 
 ## Purpose
 
-`rcode-checkpoint-support` is the shared, I/O-owning storage component for graceful
+`rcode-checkpoint-support` is the I/O-owning storage extension for graceful
 checkpoint/restore. It implements the file-backed backend for the generic, opaque-domain
 checkpoint contract owned by `rcode-core`, while `rcode-core` remains free of filesystem
 I/O (`CORE-EXC-02`). Participant payloads are opaque byte strings owned by their
@@ -101,10 +101,11 @@ backend never silently disables restore.
 
 ### `CSP-API-01`: Crate Identity, Lifecycle, and Composition
 
-- Directory: `checkpoint_support/`
+- Directory: `extensions/checkpoint_support/`
 - Package: `rcode-checkpoint-support` (`CTR-INV-06` package mapping)
 - Extension name: `"checkpoint_support"`
-- Public constructor:
+- `create_extension() -> rcode_core::CoreResult<std::sync::Arc<dyn rcode_core::Extension>>` constructs the discoverable extension. Resolve the composition-provided `CheckpointNamespace` root service at `init` before any file I/O; absence fails startup. This service is a preset input, not a cross-extension API.
+- Public constructor for explicit composition:
   ```rust
   // Spec: CSP-API-01
   pub struct CheckpointSupport { /* ... */ }
@@ -155,9 +156,9 @@ backend never silently disables restore.
   Shutdown may wait if a blocking I/O worker stalls and applies no early unlock, timeout,
   or untracked cleanup. A release failure is returned after the wait; shutdown before
   activation has no lock to release. No new core or protocol API is introduced.
-- The crate MUST NOT declare `[package.metadata.rcode]` and MUST NOT be auto-discovered by
-  `rcode-build`. It is a workspace-level shared component (`rcode/checkpoint_support/`):
-  compositions register exactly one `CheckpointSupport` explicitly so the namespace cannot be omitted. The root
+- Declare `[package.metadata.rcode]` with `create_extension`. Discover the extension once
+  or explicitly exclude its package from generation and register it once with `new`.
+  Explicit construction supplies the validated namespace directly. The root
   `dyn CheckpointBackend` service is singular: a composition has one checkpoint namespace,
   and a second registered backend is a composition error. Direct `FileCheckpointBackend`
   instances may be constructed in tests for lock/namespace isolation, but they MUST NOT
@@ -856,9 +857,9 @@ impl rcode_core::CheckpointBackend for FileCheckpointBackend {
 - **Configuration Namespace**: `"checkpoint"` with `directory` (restart-required) and
   `retention` (hot, next commit). The namespace path segment is a constructor argument, not
   configuration.
-- **Cargo Metadata**: none; explicit composition registration only.
-- **Workspace**: workspace-level shared component at `rcode/checkpoint_support/`, outside preset and
-  discovery (`CTR-INV-05`/`CTR-INV-06`).
+- **Cargo Metadata**: `create_extension` (`BLD-API-01`).
+- **Workspace**: `rcode/extensions/checkpoint_support/` (`CTR-INV-05`/`CTR-INV-06`).
+- **Namespace**: selected by the composition, never inferred from the host or configuration.
 
 ## Preset and Custom-Program Integration
 
@@ -866,8 +867,8 @@ The preset composition contract is; custom programs using this component MUST al
 it:
 
 1. Depend on `rcode-checkpoint-support` with its graph-only `rcode-config-contract` dependency.
-2. Register exactly one `CheckpointSupport::new(CheckpointNamespace::new("<namespace>")?)`
-   before `Engine::build()`. The extension explicitly registers its root backend service
+2. Supply exactly one instance. With discovery, register `CheckpointNamespace::new("<namespace>")?` on the built engine’s root scope before `init`.
+   With explicit registration use `CheckpointSupport::new` before `build`. The extension registers its root backend service
    during `post_init`, after startup validation and before Core's mandatory backend check
    and restore.
 3. Declare the root checkpoint participation through
@@ -925,7 +926,7 @@ Isolated `Engine` tests MUST explicitly register the core-owned
 | `daemon` | `daemon` | `Stateless` | `directory` omitted (`~/.rcode/local/checkpoints`), `retention = 3` | 30,000 ms | 5,000 ms |
 | `minimal` | `minimal` | `Stateless` | `directory` omitted (`~/.rcode/local/checkpoints`), `retention = 3` | 30,000 ms | 5,000 ms |
 
-The three standard presets use the shared component (`PMIN-API-01`/`PMIN-API-02`,
+The three standard presets use the checkpoint extension (`PMIN-API-01`/`PMIN-API-02`,
 `PBOT-API-01`/`PBOT-API-02`, `PDMN-API-01`/`PDMN-API-02`), declare `Stateless` root
 participation, and use the 30,000 ms/5,000 ms split (`PBOT-ACC-05`, `PDMN-ACC-05`). A
 preset that owns persistent root `Scope` state must provide a root participant instead of
@@ -1181,8 +1182,8 @@ contract rather than a mechanically enforced capability model:
   `post_init` opens the backend but cannot register the service, it awaits lock release
   before failing; if a later `post_init` or restore fails, Core's reverse startup rollback
   reaches `shutdown`, which awaits release before `Engine::init` returns. The registered
-  backend is visible to Core before its backend check/restore, while explicit composition
-  registration and the absence of auto-discovery remain unchanged.
+  backend is visible to Core before its backend check/restore, with both discovery and explicit
+  registration selecting the composition-supplied namespace.
 - **`CSP-ACC-18`**: Owner-fact tests verify the `"checkpoint"` declaration and statically selected producers are explicitly registered in the composition-scoped registry, preserve `CSP-ACC-01..02` defaults and exact absence/null/partial/unknown policies, and read only each exact candidate, immutable context, and declared typed inputs; CQC supplies no default or merged normalization. Validation finalizes bindings before evaluation, uses separate fresh evaluations for desired and raw-different effective candidates, and retains owner rejection behavior. Presentation invokes only the registered canonical callback for the requested effective or already-pinned view; it projects only owner-approved safe typed values with complete known evidence, withholds unknown/executable/unproven rows, and never emits raw snapshots/documents or resolves or validates configuration.
 
 ## Core Interface Contract (`CORE-API-09`/`CORE-API-10`)
@@ -1367,7 +1368,7 @@ Semantics this component relies on:
 | ID | Choice | Rejected Alternatives | Rationale |
 | :--- | :--- | :--- | :--- |
 | `CSP-DEC-01` | Single shared storage component implementing a core-owned generic backend, with extension-specific state captured by owners | Put checkpoint I/O in `rcode-core`; make every extension write its own files | Keeps `CORE-EXC-02` intact, gives one atomic generation/commit implementation, and preserves extension ownership of state schemas. |
-| `CSP-DEC-02` | Explicit composition registration with a constructor-supplied namespace; no auto-discovery metadata | Read the namespace from TOML; derive it from the executable name; auto-register a default namespace | Prevents accidental cross-preset namespace sharing, avoids a new user-overridable namespace setting, and makes the mandatory backend explicit. |
+| `CSP-DEC-02` | Discoverable extension with an explicit composition-supplied namespace, or direct registration with discovery excluded | Read the namespace from TOML; derive it from the executable name; auto-register a default namespace | Prevents accidental cross-preset namespace sharing, avoids a new user-overridable namespace setting, and makes the mandatory backend explicit. |
 | `CSP-DEC-03` | Stable persistent `<namespace root>/lock` file plus `std::fs::File::try_lock` held for the backend lifetime; orderly release through awaited `release_lock` after tracked filesystem/commit/abort workers exit, or OS release on process exit; the lock path is never unlinked, renamed, truncated, recreated, or reopened | Heartbeat/mtime/PID stale detection; `create_new` lockfile takeover; third-party lock crates; early unlock on a cancelled future | The OS releases locks on process exit, eliminating stale-lock windows and extra dependencies; `flock`/`LockFileEx` are available in std at Rust 1.99; guards prevent a lock or slot gap. |
 | `CSP-DEC-04` | `fixed20` 20-digit zero-padded numeric generation directories, IDs `1..=u64::MAX`, and highest-numbered selection; no `latest` pointer | `latest` symlink; pointer file written after the generation; timestamp-only names; accepting 16/17-digit names | Directory rename is the single atomic commit point and works without symlink privileges; a pointer cannot disagree with the actual committed set; fixed-width names make lexical and numeric order identical. |
 | `CSP-DEC-05` | `checkpoint.directory` restart-required; `retention` hot for the next commit | Both restart-required; applying retention immediately on reload | Matches the user-selected restart boundary and avoids surprise deletion during a live process. |
@@ -1380,4 +1381,4 @@ Semantics this component relies on:
 | `CSP-DEC-12` | Self-contained participant payloads: JSONL captures only process-local live sessions with leases held through capture, full metadata/history (user-authored content verbatim, including secret-shaped text), and per-file fingerprints; JSONL restore validation is point-in-time at participant preflight, with drift observed there failing closed, later changes accepted and not revalidated, and newer JSONL never overwritten; CLI captures only enabled, successfully loaded input history (entries verbatim) and accepts exactly the capture-time baseline or the same CLI's canonical post-capture bytes on same-path restore, with any other CLI drift failing closed; metrics are preserved in full; newer external data is never overwritten | Reference-only/watermark payloads; resolving external paths during restore; overwriting newer JSONL; scanning or redacting user-authored payload text; capturing `history_file = None`/disabled input or rendered output/transcript history | Keeps every restorable state self-contained while preserving the owning component's exact external-state verification and no-migration rules; application-managed credentials stay out by provenance, while user-authored content is preserved faithfully. |
 | `CSP-DEC-13` | Production `Engine`s must register a real backend explicitly; isolated tests explicitly register the core-owned in-memory backend; `EngineBuilder` never auto-installs one | Auto-install an in-memory default; weaken the backend check under `cfg(test)`; make `rcode-core` depend on this crate | Preserves "missing backend is a startup error" in production and tests, keeps `rcode-core` I/O-free, and gives tests a pure-RAM backend without a filesystem dependency. |
 | `CSP-DEC-14` | Statically opt `checkpoint.directory` into the core-owned `Path` config type with `ExpandHome` and resolve it through the immutable injected context during desired/effective validation before commit; a missing home rejects the candidate instead of accepting it as restart-pending | Ad-hoc `~` parsing in this crate; automatic type detection or loader normalization; expanding only at backend open; silently treating an unresolvable path as pending | Uses one shared pure resolution lifecycle (`CTR-API-05`, `CTR-INV-09`), rejects environment-dependent configuration before it can commit, and keeps the raw snapshot/comparator unchanged and I/O-free (`CSP-DEC-11`). |
-| `CSP-DEC-15` | Register checkpoint's owner-local typed configuration and safe presentation during `init`, then activate/open the directory-backed backend, acquire its stable namespace lock, and register the Core service in `post_init` after validation/freeze | Opening the lock or publishing the backend during `init`; loader-owned schema or implicit discovery | Ensures config-dependent I/O follows validated current effective configuration while preserving explicit composition registration, the stable lock lifetime, and availability before restore (`CQC-API-01..02`, `CORE-API-02`). |
+| `CSP-DEC-15` | Register checkpoint's owner-local typed configuration and safe presentation during `init`, then activate/open the directory-backed backend, acquire its stable namespace lock, and register the Core service in `post_init` after validation/freeze | Opening the lock or publishing the backend during `init`; loader-owned schema or implicit discovery | Ensures config-dependent I/O follows validated current effective configuration while preserving explicit namespace selection, the stable lock lifetime, and availability before restore (`CQC-API-01..02`, `CORE-API-02`). |

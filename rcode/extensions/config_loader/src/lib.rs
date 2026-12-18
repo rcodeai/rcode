@@ -33,7 +33,6 @@ use rcode_core::{
     TOPIC_CONFIG_RELOAD_FAILED,
 };
 use rcode_config_contract::{BindingRegistry, OwnerRegistration, CONFIG_CONTRACT_PRESENTATION};
-use rcode_config_command::register_config_command;
 use rcode_command_contract::reload_command_spec;
 use rcode_protocol::{
     operation_message_kinds, topics, ActivityStatus, CommandContext, CommandFeedback,
@@ -1708,10 +1707,6 @@ impl Extension for ConfigLoaderExtension {
         let registry = scope.get_or_init_service(|| {
             Arc::new(CommandRegistry::default())
         });
-        if let Err(error) = register_config_command(&registry) {
-            self.core.shutdown_cleanup();
-            return Err(error);
-        }
         if let Err(error) = registry.register(Arc::new(ReloadCommand::new())) {
             self.core.shutdown_cleanup();
             return Err(error);

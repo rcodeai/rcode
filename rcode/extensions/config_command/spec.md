@@ -2,22 +2,22 @@
 - **Tier**: `Component`
 - **ID Prefix**: `CCM`
 
-# Shared configuration command
+# Configuration command extension
 
 ## Purpose
 
-Provide one statically linked `/config` implementation for CLI instances and daemon connections, independently of terminal rendering, transports and configuration storage. `rcode-config-command` is a workspace component, not a discoverable extension. Follow `../architecture.spec.md` (`ARCH-INV-02`), `../contracts.spec.md` (`CTR-API-02`, `CTR-EVT-02/03`) and `../core.spec.md` (`DIR-INV-01/02/04/06`).
+Provide one statically linked `/config` implementation for CLI instances and daemon connections, independently of terminal rendering, transports and configuration storage. `rcode-config-command` is an optional discoverable extension. Follow `../../architecture.spec.md` (`ARCH-INV-02`), `../../contracts.spec.md` (`CTR-API-02`, `CTR-EVT-02/03`) and `../../core.spec.md` (`DIR-INV-01/02/04/06`).
 
 ## Responsibilities
 
-- Bind the single descriptor from `../contracts/command/spec.md` (`CMD-API-01`) to the shared registry through the caller-bound command interface in `../contracts/protocol/spec.md` (`PROTO-API-08/12`). Supply the same handler and descriptor to minimal compositions without Loader. Preserve the history and echo policy before execution, including on invalid input.
-- Project safe results into Protocol presentation text and provide safe path completion to both frontends. Loader remains the only producer of editor mutations, plans and their operation identities (`../extensions/config_loader/spec.md`, `CFG-API-09`).
+- Bind the single descriptor from `../../contracts/command/spec.md` (`CMD-API-01`) to the shared registry through the caller-bound command interface in `../../contracts/protocol/spec.md` (`PROTO-API-08/12`). Provide the same descriptor and handler even without Loader when this extension is composed. Preserve the history and echo policy before execution, including on invalid input.
+- Project safe results into Protocol presentation text and provide safe path completion to both frontends. Loader remains the only producer of editor mutations, plans and their operation identities (`../config_loader/spec.md`, `CFG-API-09`).
 
 ## Public Contract
 
 ### `CCM-API-01`: Shared registration and invocation
 
-Expose `register_config_command(&CommandRegistry) -> CoreResult<()>` and the shared `ConfigCommand` implementing Protocol's `CallerCommand`. Loader registers this handler with its root registry alongside `/reload`. A frontend with an unclaimed `/config` name uses the same implementation, grammar and policy through a shared fallback provided here, without installing a different handler or replacing the rest of its command surface. Reject conflicting registrations. Use one effective registry for help, listing, completion and strict preparation. Daemon command visibility is independent of connection type. Configuration grammar, field classification, and save planning must not be duplicated in individual frontends.
+Expose `create_extension() -> rcode_core::CoreResult<std::sync::Arc<dyn rcode_core::Extension>>` for the stateless `config_command` extension. In `init`, obtain or initialize the root `CommandRegistry` and register a single caller-bound `/config` handler. Reject conflicting registrations. No hard dependency on Loader or a frontend; resolve optional services at invocation time. Without this extension, frontends never synthesize the command. Use the same registered surface for help, completion, history, preparation and dispatch. Daemon visibility is independent of connection type.
 
 Each CLI instance or daemon connection owns a separate, non-serializable `CommandCaller`. Execute against the root `Scope` and the strict parsed invocation. Keep `show` (including bare `/config`), `status`, `set`, `unset`, `save`, and `save confirm` semantics from `CQC-API-03`. Forward the decoded path and `RawRemainder` unchanged. No editor means only owner-attested source-independent defaults may be shown through the verified presentation batch; all other operations receive fixed unavailable feedback. Never inspect the raw snapshot to construct a fallback result.
 
@@ -35,20 +35,20 @@ For an admitted editor mutation, forward the active caller's trusted `source_id`
 
 ### `CCM-API-04`: Completion
 
-Expose `ConfigCompletionPaths` and `safe_completion_paths(&Scope)` with descriptions attached directly to the segmented sources for Protocol completion. The shared descriptor owns action and confirmation descriptions (`CMD-API-01`). Use `ConfigEditor::complete_path` or, when the service is absent, verified `BindingRegistry` metadata (`CQC-API-02/03`). Fail closed on service errors. Only exact eligible leaves receive their owner's static purpose text; branch stops carry navigation help only. Preserve quoted keys, UTF-8 ranges, spacing and one-component navigation. No value completion, field-name-based editor authorization, description lookup by rendered label or inferred schema. The same grammar and sources apply in CLI and daemon.
+Implement the generic caller command input and confirmation contracts (`PROTO-API-08`) with descriptions attached directly to the segmented sources for Protocol completion. The shared descriptor owns action and confirmation descriptions (`CMD-API-01`). Use `ConfigEditor::complete_path` or, when the service is absent, verified `BindingRegistry` metadata (`CQC-API-02/03`). Fail closed on service errors. Only exact eligible leaves receive their owner's static purpose text; branch stops carry navigation help only. Preserve quoted keys, UTF-8 ranges, spacing and one-component navigation. No value completion, field-name-based editor authorization, description lookup by rendered label or inferred schema. The same grammar and sources apply in CLI and daemon.
 
 ## What It MUST NOT Do
 
-- **`CCM-EXC-01`**: MUST NOT depend on an implementation extension, frontend, terminal library, preset or build discovery. MUST NOT create a second registry of settings, parser, configuration store, mutation path, operation issuer or remote endpoint.
+- **`CCM-EXC-01`**: MUST NOT depend on an implementation extension, frontend, terminal library, preset or build helper. MUST NOT create a second registry of settings, parser, configuration store, mutation path, operation issuer or remote endpoint.
 - **`CCM-EXC-02`**: MUST NOT serialize or broadcast confirmation tokens, private configuration results, caller capabilities or input. Direct replies may contain only the approved projection. An RPC reply belongs to the connection that requested it, regardless of transport. Existing Core reload notifications retain their exact section-name payload; they are not editor replies or configuration values.
 
 ## Dependencies & Configuration
 
-- **`CCM-INV-01`**: Direct project dependencies are `rcode-core`, `rcode-protocol`, `rcode-command-contract` and `rcode-config-contract` (with `editor`). Only `std` and existing workspace `async-trait` are additionally needed. Loader, CLI and daemon use the library by Cargo path. No `[package.metadata.rcode]`, configuration section, runtime flags or new third-party dependencies.
+- **`CCM-INV-01`**: Direct project dependencies are `rcode-core`, `rcode-protocol`, `rcode-command-contract` and `rcode-config-contract` (with `editor`). Only `std` and existing workspace `async-trait` are additionally needed. Declare `[package.metadata.rcode]` per `EXT-INV-02`. No configuration section, runtime flags or new third-party dependencies.
 
 ## Acceptance / Verification
 
-- **`CCM-ACC-01`**: Both frontends list, complete and execute the same descriptor. Exercise Loader presence/absence, safe metadata, literal braces and controls, command/field name collisions, quoted paths, branch and leaf completion, and process-only history.
+- **`CCM-ACC-01`**: When composed, both frontends list, complete and execute the same descriptor. Verify neither frontend advertises or installs `/config` when its extension is absent. Exercise Loader presence/absence, safe metadata, literal braces and controls, command/field name collisions, quoted paths, branch and leaf completion, and process-only history.
 - **`CCM-ACC-02`**: Verify popup versus message routing and plain fallback. Confirm configuration results bypass generic output hooks, events and other clients. Verify successful, failed and preview-only requests have the correct operation cardinality and that a second caller cannot confirm another caller's save or reuse a token.
 - **`CCM-ACC-03`**: Targeted builds and tests complete with zero warnings and zero errors. No change to Core resolution, user configuration, or persistence rules.
 
@@ -56,4 +56,4 @@ Expose `ConfigCompletionPaths` and `safe_completion_paths(&Scope)` with descript
 
 | ID | Choice | Rejected Alternatives | Rationale |
 | :--- | :--- | :--- | :--- |
-| `CCM-DEC-01` | One static command implementation and caller-owned continuations | Frontend copies; sibling extension dependencies; presentation logic in Core; a global confirmation slot | Preserves owner isolation, private RPC replies and the same behavior for both frontends. |
+| `CCM-DEC-01` | One independently composed command extension and caller-owned continuations | Frontend copies; sibling extension dependencies; presentation logic in Core; a global confirmation slot | Preserves owner isolation, private RPC replies and the same behavior for both frontends. |

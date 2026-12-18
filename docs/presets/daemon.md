@@ -102,7 +102,7 @@ Read methods return their listed result shape directly. Business actions return 
 | `config.reload` | None; use `{}` or omit `params`. | `OperationResult<{ status: "Applied" \| "Partial" \| "Unchanged", version, pending_paths }>` with the complete sorted pending restart-required paths. |
 | `command.list` | None; use `{}` or omit `params`. | Shared `CommandSpec` descriptors from the registry for every accepted stream, or `[]` if no registry is registered. Frontend-local commands are omitted. |
 | `command.complete` | Required `input`; optional `cursor` (UTF-8 byte offset, default input byte length) and `session_id`. | `CompletionResult` or `null`, using the same registry view as listing and execution. `/config` values are never completions; `/model` uses the shared staged provider/model/level projection and cached catalog, without provider I/O. |
-| `command.execute` | Required `input`; optional `session_id`. | `Query` returns raw `CommandOutput`; `Action` returns `OperationResult<CommandOutput>`. Caller-bound `/config` reads and previews return raw output; an admitted mutation returns an operation result with the exact Loader-issued ID. |
+| `command.execute` | Required `input`; optional `session_id` and daemon-only `preview_id` (accepted only for a matching confirmation). | `Query` returns raw `CommandOutput`; `Action` returns `OperationResult<CommandOutput>`. Caller-bound `/config` reads and previews return raw output, with `preview_id` only on a confirmable preview; an admitted mutation returns an operation result with the exact Loader-issued ID. |
 | `events.subscribe` | Strict event selector described below. | `{ scope, events, source_id? }` acknowledgement after installation; `source_id` is included only when a global selector requests `operation.message`, and identifies this connection. |
 | `events.unsubscribe` | Same strict selector as `events.subscribe`. | `{ scope, events }` acknowledgement after removing the selected routes. |
 
@@ -207,15 +207,15 @@ The request duration starts immediately before dispatch of the successful HTTP a
 
 #### Shared `/config` command and private presentations
 
-`/config` is the shared caller-bound command used by the chatbot and daemon; the standard presets include the configuration loader. It is not a new `config.*` editor RPC: use `command.list`, `command.complete`, and `command.execute`. These methods use the same shared registry view for every accepted connection, including configured and injected streams. ID-less caller-bound command requests are ignored without editor effects.
+`/config` is registered by the optional, shared `rcode-config-command` extension, included in the standard daemon and chatbot presets. It is a caller-bound command, not a new `config.*` editor RPC: use `command.list`, `command.complete`, and `command.execute`. These methods use the same shared registry view for every accepted connection, including configured and injected streams. ID-less caller-bound command requests are ignored without editor effects. A custom composition without this extension has no `/config` command or daemon fallback.
 
 All accepted streams have the same access; the daemon does not authenticate peers or use connection origin to grant command access. In the standard composition, any accepted caller can edit the process-wide overlay and save the complete accepted batch, including changes made by other callers. Keep configured endpoints and injected streams available only to processes you trust.
 
-`/config show` displays a value only when its owner has approved that exact path for safe presentation; status is value-free. Without the loader, the shared command can show only owner-attested built-in defaults, while status, editing, and saving are unavailable. There is no raw-snapshot fallback. Completion does not disclose values: exact eligible field leaves carry their owner's static purpose description, and branch stops provide navigation help only.
+`/config show` displays a value only when its owner has approved that exact path for safe presentation; status is value-free. If `rcode-config-command` is present without the Loader, it can show only owner-attested built-in defaults; status, editing, and saving are unavailable. There is no raw-snapshot fallback. Completion does not disclose values: exact eligible field leaves carry their owner's static purpose description, and branch stops provide navigation help only.
 
 New executable `!command` values supplied to `/config set` are rejected. Existing executable sources may run again when a `set` or `unset` candidate is built, as well as during startup and reload. Inspection and saving do not run the resolver. Saving writes the overlay to the active selected TOML file but does not reload the process.
 
-Each daemon connection owns separate private command continuation state, which is not serialized. When a save plan needs confirmation, the `/config save` preview belongs to that connection; send `/config save confirm` on the same connection only after the preview response has been fully written. A pipelined or stale confirmation fails rather than consuming another caller's plan. The word `confirm` is the complete wire syntax: no confirmation token or epoch is sent. An `operation_id` returned for an admitted mutation is correlation data, not a confirmation credential.
+Each daemon connection owns separate private command continuation state, which is not serialized. A successful confirmable `/config` preview returns a fresh UUIDv4 in its raw `result.preview_id`; echo that exact value as `params.preview_id` with the matching confirmation (`/config save confirm` for the `/config save` preview) on the same connection. The proof is bound to the same canonical command/action, is one-shot, and cannot be transferred between connections or reused. A confirmation arriving before the preview response has been fully flushed waits for the flush outcome; only successful full delivery can authorize the mutation. An `operation_id` returned for an admitted mutation is correlation data, not a confirmation credential.
 
 A direct command reply may contain `CommandOutput.presentation` with `{ "target": "message" | "popup", "template": "..." }`; the matching `content` is the plain-text fallback. It remains a private response to the invoking connection and is not an event or generic output hook. For example, the following schematic `/config status` query response shows the shape; angle-bracket text is explanatory, not literal protocol content:
 
@@ -224,18 +224,18 @@ A direct command reply may contain `CommandOutput.presentation` with `{ "target"
 {"jsonrpc":"2.0","id":20,"result":{"content":"<plain-text status projection>","is_error":false,"presentation":{"target":"popup","template":"<same value-free status in status-style syntax>"}}}
 ```
 
-If `/config save` returns a warning preview, it has no operation ID. Its later `/config save confirm` on that same connection is an admitted mutation and returns `OperationResult<CommandOutput>` with the Loader-issued operation ID and a value-free receipt. If the save plan is warning-free, `/config save` performs the save immediately. Neither form sends or returns a confirmation token.
+If `/config save` returns a warning preview, it has no operation ID, and a `preview_id` is included only when that preview can be confirmed. A later `/config save confirm` with that exact proof on the same connection is an admitted mutation and returns `OperationResult<CommandOutput>` with the Loader-issued operation ID and a value-free receipt. If the save plan is warning-free, `/config save` performs the save immediately and returns no `preview_id`.
 
-For a warning-bearing plan, the same connection performs the following exchange; the angle-bracket values are explanatory and are not literal protocol content:
+For a warning-bearing plan, use this exchange on the same accepted connection. The UUID is illustrative; copy the exact value from the actual preview response:
 
 ```json
 {"jsonrpc":"2.0","id":21,"method":"command.execute","params":{"input":"/config save"}}
-{"jsonrpc":"2.0","id":21,"result":{"content":"<fixed value-free warning>","is_error":false,"presentation":{"target":"popup","template":"<same warning in status-style syntax>"}}}
-{"jsonrpc":"2.0","id":22,"method":"command.execute","params":{"input":"/config save confirm"}}
+{"jsonrpc":"2.0","id":21,"result":{"content":"<fixed value-free warning>","is_error":false,"presentation":{"target":"popup","template":"<same warning in status-style syntax>"},"preview_id":"550e8400-e29b-41d4-a716-446655440000"}}
+{"jsonrpc":"2.0","id":22,"method":"command.execute","params":{"input":"/config save confirm","preview_id":"550e8400-e29b-41d4-a716-446655440000"}}
 {"jsonrpc":"2.0","id":22,"result":{"operation_id":"<server-issued operation ID; correlation only>","outcome":{"content":"<fixed value-free receipt>","is_error":false,"presentation":{"target":"message","template":"<same receipt>"}}}}
 ```
 
-The JSON-RPC request IDs correlate these two requests; they do not authorize the confirmation. No confirmation token is present in either request.
+The JSON-RPC request IDs only correlate the requests; neither is confirmation proof. Missing, wrong, stale, cross-command, cross-connection, or replayed proof fails before admission with the fixed `-32000` / `"Operation failed"` error and no `data`, operation ID, or proof details. Supplying `preview_id` on a non-confirmation is `-32602` / `"Invalid params"`. Failed or discarded preview delivery, supersession, and disconnect invalidate the proof. The confirmation result and notifications never echo it.
 
 
 

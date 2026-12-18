@@ -17,7 +17,6 @@ use rcode_core::{
     CheckpointParticipant, ConfigResolutionContext, CoreError, CoreResult, PreparedRestore, Scope,
 };
 use rcode_protocol::CommandRegistry;
-use rcode_config_command::ConfigCompletionPaths;
 use serde::ser::SerializeSeq;
 use serde::{Deserialize, Serialize, Serializer};
 use sha2::{Digest, Sha256};
@@ -281,16 +280,12 @@ fn restore_history(
     surface_plan: SurfacePlan,
     scope: &Scope,
 ) -> History {
-    let mut commands =
-        crate::commands::completion_specs(registry, surface_is_tui(surface_plan));
-    if !commands
-        .iter()
-        .any(|spec| spec.name == "/config" || spec.aliases.iter().any(|alias| alias == "/config"))
-    {
-        commands.push(rcode_config_command::config_command_spec());
-    }
-    let config_paths = ConfigCompletionPaths::from_scope(scope);
-    History::from_entries_with_paths(entries, &commands, &config_paths)
+    let command_view =
+        crate::commands::command_view(registry, surface_is_tui(surface_plan));
+    let command_inputs = registry
+        .map(|registry| registry.checkpoint_inputs(scope))
+        .unwrap_or_default();
+    History::from_entries_with_inputs(entries, &command_view, &command_inputs)
 }
 
 fn surface_is_tui(surface_plan: SurfacePlan) -> bool {

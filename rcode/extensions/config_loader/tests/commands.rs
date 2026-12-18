@@ -5,6 +5,7 @@ use rcode_protocol::{
     CommandContext, CommandKind, CommandRegistry, CommandTerminal, OperationContext,
     OperationIdIssuer, StatusBarRegistry,
 };
+
 use serde_json::json;
 
 #[tokio::test]
@@ -32,6 +33,9 @@ async fn reload_command_triggers_reload_and_formats_pending_restart_paths() {
     let extension = rcode_config_loader::create_extension().expect("extension factory");
     extension.init(&scope).await.expect("initialize config loader");
     scope
+        .require_service::<dyn rcode_config_contract::ConfigEditor>()
+        .expect("root ConfigEditor service registered");
+    scope
         .config_store()
         .freeze_startup()
         .expect("freeze startup configuration");
@@ -44,6 +48,7 @@ async fn reload_command_triggers_reload_and_formats_pending_restart_paths() {
     let registry = scope
         .require_service::<CommandRegistry>()
         .expect("shared command registry");
+    assert!(registry.get("config").is_none());
 
     let rejected = registry.prepare("/reload unexpected");
     assert!(rejected.is_err());

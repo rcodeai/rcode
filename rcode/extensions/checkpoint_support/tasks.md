@@ -1,11 +1,11 @@
 # Checkpoint Support Tasks (`rcode-checkpoint-support`)
 
-> Status: **Approved & Implemented**. `checkpoint_support/spec.md` is `Approved`,
+> Status: **Approved & Implemented**. `extensions/checkpoint_support/spec.md` is `Approved`,
 > `sha2` and all implementation tasks are landed, and targeted + composition tests pass.
 
 ## Approval Gate
 
-- [ ] Review `checkpoint_support/spec.md` against `core/spec.md`,
+- [ ] Review `extensions/checkpoint_support/spec.md` against `core/spec.md`,
       `contracts.spec.md`, `architecture.spec.md`, and the landed sibling contracts listed
       below.
 - [ ] Obtain explicit user approval to move the component spec from `Draft` to `Approved`.
@@ -89,11 +89,10 @@
       `rcode-checkpoint-support` package mapping.
 - [ ] `contracts.spec.md`: verify `CTR-INV-07` covers fault-injection/isolation
       requirements and the explicit test-only in-memory backend.
-- [ ] `architecture.spec.md`: verify the shared-component layer
-      `presets → checkpoint_support → core`; extensions and user extensions cannot depend
-      on it; it cannot depend on protocol/extensions/presets/build support; a workspace-level
-      shared component (`rcode/checkpoint_support/`) may implement `Extension` without `extensions/*`
-      metadata/discovery rules (`ARCH-INV-02`, `ARCH-INV-04`).
+- [ ] `architecture.spec.md`: verify checkpoint support lives in
+      `extensions/checkpoint_support/`, declares extension discovery metadata, and is
+      discovered through `extensions/*`; its downward dependencies and no-sibling-extension
+      rule follow `ARCH-INV-02`/`ARCH-INV-04`.
 
 ## Landed Sibling Contracts (Verify No Drift)
 
@@ -171,16 +170,17 @@
 
 ## Post-Approval Workspace & Dependency Steps
 
-- [x] After explicit component approval, add `checkpoint_support` to root
-      `[workspace] members` (the root `tasks.md` tracker entry is already present).
+- [x] After explicit component approval, ensure `extensions/checkpoint_support` is included
+      through the root `extensions/*` workspace-member glob.
 - [x] After explicit component approval, add the user-approved `sha2 = "0.10"` to root
-      `[workspace.dependencies]` and declare it in `checkpoint_support/Cargo.toml` (and the
-      approved session-store/CLI consumers); do not add or download it before approval.
+      `[workspace.dependencies]` and declare it in `extensions/checkpoint_support/Cargo.toml`
+      (and the approved session-store/CLI consumers); do not add or download it before approval.
 
 ## Implementation
 
-- [x] Create `checkpoint_support/Cargo.toml` (`rcode-checkpoint-support`, workspace
-      `rust-version`, no `[package.metadata.rcode]`) and `src/lib.rs` (`CSP-API-01`).
+- [x] Create `extensions/checkpoint_support/Cargo.toml` (`rcode-checkpoint-support`,
+      workspace `rust-version`, `[package.metadata.rcode] entry = "create_extension"`)
+      and `src/lib.rs` (`CSP-API-01`).
 - [x] Implement `CheckpointNamespace` validation (`CSP-API-03`).
 - [x] Implement `CheckpointConfig` defaults, deserialization, `Default`, directory
       resolution with injectable home, and path rejection rules (`CSP-API-02`).
@@ -196,9 +196,10 @@
       `release_lock` seals admission atomically, waits for tracked blocking workers, and
       unlocks exactly once; cancellation-resumable and concurrent-safe; never
       unlink/rename/truncate/recreate the lock path (`CSP-API-03`, `CSP-API-04`).
-- [x] Implement `CheckpointSupport` lifecycle: explicit registration, `init` backend
-      acquisition/registration and cloned `ConfigStore` retention source (never a `Scope`
-      clone), `run` cancellation wait, `shutdown` awaiting async `release_lock`, and
+- [x] Implement `CheckpointSupport` lifecycle: discoverable `create_extension` resolves the
+      injected `CheckpointNamespace` during `init`; explicit `new(namespace)` registration,
+      `post_init` backend acquisition/registration and cloned `ConfigStore` retention source
+      (never a `Scope` clone), `run` cancellation wait, awaited `shutdown` release, and
       required `Stateless` participation (`CSP-API-01`).
 - [x] Implement `FileCheckpointBackend::open_default`/`open` with the retained
       `ConfigStore` retention sampler and the core-owned

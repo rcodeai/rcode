@@ -28,7 +28,7 @@ use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use ratatui::{Frame, Terminal};
 use rcode_core::{CoreError, CoreResult, ScopeId};
 use rcode_protocol::{
-    AgentId, CommandCompletionContext, CompletionSession, CommandOutput,
+    AgentId, CommandCompletionContext, CommandInputs, CompletionSession, CommandOutput,
     LlmThinkingChunkEvent, PresentationTarget, SessionId, SessionReplay, SessionReplayChildReply,
     SubagentSummary, SubagentView, ThinkingDisplay, TurnDisplayAnchor, TurnDisplayAnchorKind,
     TurnId, TurnMetricsView, THINKING_DISPLAY_KEY,
@@ -3016,6 +3016,7 @@ struct TuiModel {
     show_tool_output: bool,
     input: String,
     cursor: usize,
+    input_revision: u64,
     reading: transcript_reading::TranscriptReading,
     projection: transcript_reading::TranscriptProjection,
     current_history_seeded: bool,
@@ -3031,10 +3032,13 @@ struct TuiModel {
     highlight: bool,
     bindings: ParsedKeybindings,
     bindings_source: Option<TuiKeybindings>,
-    config_paths: rcode_config_command::ConfigCompletionPaths,
+    command_inputs: Arc<CommandInputs>,
     model_catalog: Arc<rcode_protocol::ModelCatalogCompletionCandidates>,
     completion_context: CommandCompletionContext,
     completion_specs: Vec<rcode_protocol::CommandSpec>,
+    registered_caller_spellings: HashSet<String>,
+    input_is_caller: bool,
+    input_refresh_pending: bool,
     history: Vec<Arc<str>>,
     history_index: Option<usize>,
     history_draft: Option<String>,
@@ -3077,6 +3081,7 @@ impl TuiModel {
             show_tool_output: config.show_tool_output,
             input: String::new(),
             cursor: 0,
+            input_revision: 0,
             reading: transcript_reading::TranscriptReading::FollowTail,
             projection: transcript_reading::TranscriptProjection::default(),
             current_history_seeded: false,
@@ -3092,10 +3097,13 @@ impl TuiModel {
             highlight: false,
             bindings: ParsedKeybindings::default(),
             bindings_source: None,
-            config_paths: rcode_config_command::ConfigCompletionPaths::default(),
+            command_inputs: Arc::new(CommandInputs::default()),
             model_catalog: Arc::new(Default::default()),
             completion_context: CommandCompletionContext::default(),
             completion_specs: crate::commands::completion_specs(None, true),
+            registered_caller_spellings: HashSet::new(),
+            input_is_caller: false,
+            input_refresh_pending: false,
             history: Vec::new(),
             history_index: None,
             history_draft: None,
@@ -3250,8 +3258,14 @@ impl TuiModel {
             self.completion_specs.clear();
             self.completion_specs.extend_from_slice(view.command_specs);
         }
-        if self.config_paths != *view.config_paths {
-            self.config_paths.clone_from(view.config_paths);
+        self.command_inputs = Arc::clone(&view.command_inputs);
+        if !self
+            .registered_caller_spellings
+            .eq(view.registered_caller_spellings)
+        {
+            self.registered_caller_spellings
+                .clone_from(view.registered_caller_spellings);
+            self.input_is_caller = self.current_input_is_registered_caller();
         }
         self.completion_context.session_id = view.focused.cloned();
         self.completion_context.sessions.clear();
@@ -3354,33 +3368,57 @@ impl TuiModel {
                     .map(|summary| inspection.sync_summary(summary))
             })
             .unwrap_or(false);
-        let candidates = summaries
+        let normalize_display_text = |value: &str| {
+            let safe = safe_status_value(value);
+            let normalized = safe.split_whitespace().collect::<Vec<_>>().join(" ");
+            (!normalized.is_empty()).then_some(normalized)
+        };
+        let mut short_ids = summaries
             .iter()
             .map(|summary| {
+                rcode_protocol::short_session_id(&SessionId::new(
+                    summary.child_agent_id.0.clone(),
+                ))
+            })
+            .collect::<Vec<_>>();
+        let mut short_id_counts = HashMap::<String, usize>::new();
+        for short_id in &short_ids {
+            *short_id_counts.entry(short_id.clone()).or_default() += 1;
+        }
+        let mut short_id_occurrences = HashMap::<String, usize>::new();
+        for short_id in &mut short_ids {
+            if short_id_counts.get(short_id.as_str()).copied().unwrap_or_default() > 1 {
+                let occurrence = short_id_occurrences.entry(short_id.clone()).or_default();
+                *occurrence += 1;
+                short_id.push_str(&format!(" [{}]", occurrence));
+            }
+        }
+        let candidates = summaries
+            .iter()
+            .zip(short_ids)
+            .map(|(summary, short_id)| {
                 let role = summary
                     .role
                     .as_deref()
-                    .map(safe_status_value)
-                    .unwrap_or_else(|| Cow::Borrowed("subagent"));
+                    .and_then(|role| normalize_display_text(role))
+                    .unwrap_or_else(|| "subagent".to_string());
                 let task = summary
                     .task_summary
                     .as_deref()
-                    .map(safe_status_value)
-                    .unwrap_or_else(|| Cow::Borrowed(""));
+                    .and_then(|task| normalize_display_text(task));
                 let status = if summary.running {
                     "running"
                 } else {
                     "not running"
                 };
+                let description = match task {
+                    Some(task) => format!("{role} · {status} — {task}"),
+                    None => format!("{role} · {status}"),
+                };
                 rcode_protocol::CommandCandidateValue {
                     value: summary.child_agent_id.0.clone(),
-                    label: format!(
-                        "{} · {} · {}",
-                        safe_status_value(&summary.child_agent_id.0),
-                        role,
-                        status
-                    ),
-                    description: task.into_owned(),
+                    label: format!("{short_id} · {role} · {status}"),
+                    description,
                 }
             })
             .collect::<Vec<_>>();
@@ -3427,11 +3465,17 @@ impl TuiModel {
         if self.input.contains('\n') || self.input.trim() != "/subagent" {
             return false;
         }
-        if !self.input.chars().last().is_some_and(char::is_whitespace) {
+        let appended_space = !self.input.chars().last().is_some_and(char::is_whitespace);
+        if appended_space {
             self.input.push(' ');
         }
         self.cursor = self.input.chars().count();
-        self.input_edited();
+        self.clear_history_navigation();
+        self.popup_dismissed = false;
+        self.selected_index = 0;
+        if appended_space {
+            self.note_input_change();
+        }
         true
     }
     fn ensure_subagent_feedback(&mut self) {
@@ -4241,8 +4285,12 @@ impl TuiModel {
                 self.history_draft = Some(self.input.clone());
                 let index = self.history.len() - 1;
                 self.history_index = Some(index);
-                self.input.clear();
-                self.input.push_str(&self.history[index]);
+                let history = self.history[index].as_ref();
+                if self.input.as_str() != history {
+                    self.input.clear();
+                    self.input.push_str(history);
+                    self.note_input_change();
+                }
                 self.cursor = self.input.chars().count();
                 true
             }
@@ -4253,8 +4301,12 @@ impl TuiModel {
             Some(index) if index > 0 => {
                 let index = index - 1;
                 self.history_index = Some(index);
-                self.input.clear();
-                self.input.push_str(&self.history[index]);
+                let history = self.history[index].as_ref();
+                if self.input.as_str() != history {
+                    self.input.clear();
+                    self.input.push_str(history);
+                    self.note_input_change();
+                }
                 self.cursor = self.input.chars().count();
                 true
             }
@@ -4276,13 +4328,22 @@ impl TuiModel {
         if index + 1 < self.history.len() {
             let index = index + 1;
             self.history_index = Some(index);
-            self.input.clear();
-            self.input.push_str(&self.history[index]);
+            let history = self.history[index].as_ref();
+            if self.input.as_str() != history {
+                self.input.clear();
+                self.input.push_str(history);
+                self.note_input_change();
+            }
             self.cursor = self.input.chars().count();
             true
         } else {
             self.history_index = None;
-            self.input = self.history_draft.take().unwrap_or_default();
+            let draft = self.history_draft.take().unwrap_or_default();
+            let input_changed = self.input != draft;
+            self.input = draft;
+            if input_changed {
+                self.note_input_change();
+            }
             self.cursor = self.input.chars().count();
             changed = true;
             changed
@@ -4296,7 +4357,12 @@ impl TuiModel {
 
     fn reset_history_navigation(&mut self) {
         if self.history_index.is_some() {
-            self.input = self.history_draft.take().unwrap_or_default();
+            let draft = self.history_draft.take().unwrap_or_default();
+            let input_changed = self.input != draft;
+            self.input = draft;
+            if input_changed {
+                self.note_input_change();
+            }
             self.cursor = self.input.chars().count();
         } else {
             self.history_draft = None;
@@ -4305,9 +4371,30 @@ impl TuiModel {
     }
 
     fn input_edited(&mut self) {
+        self.note_input_change();
         self.clear_history_navigation();
         self.popup_dismissed = false;
         self.selected_index = 0;
+    }
+
+    fn current_input_is_registered_caller(&self) -> bool {
+        rcode_protocol::classify_command_name(&self.input).is_some_and(|classification| {
+            !classification.ambiguous
+                && self
+                    .registered_caller_spellings
+                    .contains(&classification.decoded_name)
+        })
+    }
+
+    fn take_input_refresh_pending(&mut self) -> bool {
+        std::mem::take(&mut self.input_refresh_pending)
+    }
+
+    fn note_input_change(&mut self) {
+        let input_is_caller = self.current_input_is_registered_caller();
+        self.input_refresh_pending |= self.input_is_caller || input_is_caller;
+        self.input_is_caller = input_is_caller;
+        self.input_revision = self.input_revision.wrapping_add(1);
     }
 
     fn handle_mouse_scroll(&mut self, scroll_up: bool) -> bool {
@@ -4365,17 +4452,13 @@ impl TuiModel {
         }
 
         let cursor = self.byte_index(self.cursor);
-        let config_sources = [rcode_protocol::SegmentedSource {
-            key: crate::commands::CONFIG_PATH_CANDIDATES,
-            candidates: self.config_paths.paths(),
-            list_separator: None,
-        }];
+        let input_sources = self.command_inputs.completion_sources(&self.input);
         let result = rcode_protocol::complete_input_with_catalog(
             &self.input,
             cursor,
             &self.completion_specs,
             &self.completion_context,
-            &config_sources,
+            &input_sources,
             self.model_catalog.as_ref(),
         )?;
         let hint = if result.hint == "Command completion" {
@@ -4415,6 +4498,7 @@ impl TuiModel {
         let Some(insert_end) = start.checked_add(insert_text.len()) else {
             return false;
         };
+        let mut input_changed = self.input.get(start..end) != Some(insert_text);
         self.input.replace_range(start..end, insert_text);
         let followed_by_whitespace = self
             .input
@@ -4424,12 +4508,16 @@ impl TuiModel {
         let insert_space = trailing_space && !followed_by_whitespace;
         if insert_space {
             self.input.insert_str(insert_end, " ");
+            input_changed = true;
         }
         let cursor_byte = insert_end + usize::from(insert_space);
         self.cursor = self.input[..cursor_byte].chars().count();
         self.clear_history_navigation();
         self.popup_dismissed = false;
         self.selected_index = 0;
+        if input_changed {
+            self.note_input_change();
+        }
         true
     }
 
@@ -4802,7 +4890,11 @@ impl TuiModel {
         self.clear_history_navigation();
         self.popup_dismissed = false;
         self.selected_index = 0;
-        std::mem::take(&mut self.input)
+        let input = std::mem::take(&mut self.input);
+        if !input.is_empty() {
+            self.note_input_change();
+        }
+        input
     }
 
     fn echo_submitted(&mut self, line: &str) {
@@ -5882,11 +5974,21 @@ impl<B: Backend + Send> TuiSurface<B> {
         preview_generation: Option<u64>,
     ) -> CoreResult<Option<InputEvent>> {
         let had_private_feedback = self.model.private_feedback.is_some();
+        let _ = self.model.take_input_refresh_pending();
+        let input_revision = self.model.input_revision;
         match self.model.handle_key(&key) {
-            ModelKeyOutcome::Consumed => self.draw()?,
+            ModelKeyOutcome::Consumed => {
+                self.draw()?;
+                if self.model.input_revision != input_revision
+                    && self.model.take_input_refresh_pending()
+                {
+                    return Ok(Some(InputEvent::InputChanged(self.model.input.clone())));
+                }
+            }
             ModelKeyOutcome::NoRedraw => {}
             ModelKeyOutcome::Input(event) => {
                 self.draw()?;
+                let _ = self.model.take_input_refresh_pending();
                 let event = match event {
                     InputEvent::Line(line) => InputEvent::SubmittedLine {
                         line,
@@ -6254,8 +6356,17 @@ impl<B: Backend + Send> Surface for TuiSurface<B> {
                     }
                 }
                 TerminalInput::Paste(text) => {
+                    let input_revision = self.model.input_revision;
+                    let _ = self.model.take_input_refresh_pending();
                     if self.model.handle_paste(text) {
                         self.draw()?;
+                        if self.model.input_revision != input_revision
+                            && self.model.take_input_refresh_pending()
+                        {
+                            return Ok(Some(InputEvent::InputChanged(
+                                self.model.input.clone(),
+                            )));
+                        }
                     }
                 }
                 TerminalInput::Resize { .. } => self.draw()?,
@@ -6296,23 +6407,30 @@ fn spawn_key_reader(
         .name("rcode-frontend-cli-tui-input".to_string())
         .spawn(move || {
             while !stop.load(Ordering::Relaxed) {
-                match crossterm::event::poll(Duration::from_millis(50)) {
-                    Ok(true) => match crossterm::event::read() {
-                        Ok(event) => {
-                            let preview_generation = *input_preview_generation
-                                .lock()
-                                .expect("input preview generation lock is not poisoned");
-                            if let Some(input) =
-                                terminal_input_from_event_with_generation(event, preview_generation)
-                            {
-                                if sender.send(input).is_err() {
-                                    break;
-                                }
+                let polled_event = {
+                    let generation = input_preview_generation
+                        .lock()
+                        .expect("input preview generation lock is not poisoned");
+                    match crossterm::event::poll(Duration::ZERO) {
+                        Ok(true) => {
+                            crossterm::event::read().map(|event| Some((event, *generation)))
+                        }
+                        Ok(false) => Ok(None),
+                        Err(error) => Err(error),
+                    }
+                };
+                match polled_event {
+                    Ok(Some((event, preview_generation))) => {
+                        if let Some(input) = terminal_input_from_event_with_generation(
+                            event,
+                            preview_generation,
+                        ) {
+                            if sender.send(input).is_err() {
+                                break;
                             }
                         }
-                        Err(_) => break,
-                    },
-                    Ok(false) => {}
+                    }
+                    Ok(None) => std::thread::sleep(Duration::from_millis(50)),
                     Err(_) => break,
                 }
             }
@@ -6693,7 +6811,8 @@ mod tests {
         let view = UiView {
             config: &resolved,
             command_specs: &command_specs,
-            config_paths: &rcode_config_command::ConfigCompletionPaths::default(),
+            command_inputs: Arc::new(Default::default()),
+            registered_caller_spellings: &HashSet::new(),
             model_catalog,
             sessions,
             preferred_session_directory: None,
@@ -6726,8 +6845,9 @@ mod tests {
         let view = UiView {
             config: &resolved,
             command_specs: &command_specs,
-            config_paths: &rcode_config_command::ConfigCompletionPaths::default(),
+            command_inputs: Arc::new(Default::default()),
             model_catalog: Arc::new(Default::default()),
+            registered_caller_spellings: &HashSet::new(),
             sessions,
             preferred_session_directory,
             focused: None,
@@ -6741,36 +6861,6 @@ mod tests {
         model.apply_view(&view);
     }
 
-    fn apply_test_view_with_config_paths(
-        model: &mut TuiModel,
-        config: &CliConfig,
-        config_paths: &rcode_config_command::ConfigCompletionPaths,
-    ) {
-        let resolved = ResolvedFrontendConfig {
-            cli: config.clone(),
-            shared: SharedFrontendTemplates::default(),
-        };
-        let active_turns = HashMap::new();
-        let busy = HashSet::new();
-        let status_items = BTreeMap::new();
-        let command_specs = shared_test_command_specs();
-        let view = UiView {
-            config: &resolved,
-            command_specs: &command_specs,
-            config_paths,
-            model_catalog: Arc::new(Default::default()),
-            sessions: &[],
-            preferred_session_directory: None,
-            focused: None,
-            history: &[],
-            active_turns: &active_turns,
-            busy: &busy,
-            prompt_explicit: false,
-            status_items: &status_items,
-            show_thinking: false,
-        };
-        model.apply_view(&view);
-    }
 
     fn apply_test_view_with_status(
         model: &mut TuiModel,
@@ -6810,8 +6900,9 @@ mod tests {
         let view = UiView {
             config: &resolved,
             command_specs: &command_specs,
-            config_paths: &rcode_config_command::ConfigCompletionPaths::default(),
+            command_inputs: Arc::new(Default::default()),
             model_catalog: Arc::new(Default::default()),
+            registered_caller_spellings: &HashSet::new(),
             sessions,
             preferred_session_directory: None,
             focused: None,
@@ -6861,8 +6952,9 @@ mod tests {
         let view = UiView {
             config: &resolved,
             command_specs: &command_specs,
-            config_paths: &rcode_config_command::ConfigCompletionPaths::default(),
+            command_inputs: Arc::new(Default::default()),
             model_catalog: Arc::new(Default::default()),
+            registered_caller_spellings: &HashSet::new(),
             sessions,
             focused,
             preferred_session_directory: None,
@@ -9193,8 +9285,9 @@ mod tests {
         let view = UiView {
             config: &resolved,
             command_specs: &command_specs,
-            config_paths: &rcode_config_command::ConfigCompletionPaths::default(),
+            command_inputs: Arc::new(Default::default()),
             model_catalog: Arc::new(Default::default()),
+            registered_caller_spellings: &HashSet::new(),
             sessions: &sessions,
             preferred_session_directory: None,
             focused: Some(&focused_session),
@@ -11152,12 +11245,12 @@ mod tests {
             ("config_version".to_string(), "4".to_string()),
             ("session".to_string(), "alpha".to_string()),
         ]);
-        let config_paths = rcode_config_command::ConfigCompletionPaths::default();
         let view = UiView {
             config: &resolved,
             command_specs: &[],
-            config_paths: &config_paths,
+            command_inputs: Arc::new(Default::default()),
             model_catalog: Arc::new(Default::default()),
+            registered_caller_spellings: &HashSet::new(),
             sessions: &sessions,
             preferred_session_directory: None,
             focused,
@@ -11224,13 +11317,13 @@ mod tests {
         let active_turns = HashMap::new();
         let busy = HashSet::new();
         let status_items = BTreeMap::from([("config_version".to_string(), "7".to_string())]);
-        let config_paths = rcode_config_command::ConfigCompletionPaths::default();
         let view = UiView {
             config: &resolved,
             command_specs: &[],
-            config_paths: &config_paths,
+            command_inputs: Arc::new(Default::default()),
             model_catalog: Arc::new(Default::default()),
             sessions: &sessions,
+            registered_caller_spellings: &HashSet::new(),
             preferred_session_directory: None,
             focused: None,
             history: &[],
@@ -11305,6 +11398,118 @@ mod tests {
         assert_eq!(model.cursor, 3);
     }
 
+    #[test]
+    fn key_event_receipt_keeps_its_preview_generation() {
+        let expected = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        let input = terminal_input_from_event_with_generation(
+            Event::Key(expected.clone()),
+            Some(7),
+        )
+        .expect("key event is preserved");
+        match input {
+            TerminalInput::KeyReceived {
+                key,
+                preview_generation,
+            } => {
+                assert_eq!(key, expected);
+                assert_eq!(preview_generation, Some(7));
+            }
+            _ => panic!("key event keeps receipt metadata"),
+        }
+    }
+
+    #[tokio::test]
+    async fn only_registered_caller_input_edits_notify_runtime_for_completion_refresh() {
+        let config = CliConfig::default();
+        let ordinary_terminal =
+            Terminal::new(TestBackend::new(80, 16)).expect("test terminal");
+        let (ordinary_sender, ordinary_keys) = mpsc::unbounded_channel();
+        let mut ordinary = TuiSurface {
+            terminal: ordinary_terminal,
+            model: TuiModel::new(&config),
+            keys: ordinary_keys,
+            stop: Arc::new(AtomicBool::new(false)),
+            input_preview_generation: Arc::new(Mutex::new(None)),
+            mouse_capture_enabled: false,
+            _guard: None,
+        };
+        ordinary_sender
+            .send(TerminalInput::Key(KeyEvent::new(
+                KeyCode::Char('x'),
+                KeyModifiers::NONE,
+            )))
+            .expect("ordinary key is queued");
+        drop(ordinary_sender);
+        assert_eq!(
+            ordinary.next_input().await.expect("ordinary input ends"),
+            None
+        );
+        assert_eq!(ordinary.model.input, "x");
+
+        let mut model = TuiModel::new(&config);
+        model
+            .registered_caller_spellings
+            .insert("/caller".to_string());
+        let terminal = Terminal::new(TestBackend::new(80, 16)).expect("test terminal");
+        let (sender, keys) = mpsc::unbounded_channel();
+        let mut surface = TuiSurface {
+            terminal,
+            model,
+            keys,
+            stop: Arc::new(AtomicBool::new(false)),
+            input_preview_generation: Arc::new(Mutex::new(None)),
+            mouse_capture_enabled: false,
+            _guard: None,
+        };
+        for character in "/caller".chars() {
+            sender
+                .send(TerminalInput::Key(KeyEvent::new(
+                    KeyCode::Char(character),
+                    KeyModifiers::NONE,
+                )))
+                .expect("caller key is queued");
+        }
+
+        assert_eq!(
+            surface.next_input().await.expect("caller input change"),
+            Some(InputEvent::InputChanged("/caller".to_string()))
+        );
+        sender
+            .send(TerminalInput::Key(KeyEvent::new(
+                KeyCode::Char(' '),
+                KeyModifiers::NONE,
+            )))
+            .expect("caller argument separator is queued");
+        assert_eq!(
+            surface.next_input().await.expect("caller source refresh"),
+            Some(InputEvent::InputChanged("/caller ".to_string()))
+        );
+        sender
+            .send(TerminalInput::Key(KeyEvent::new(
+                KeyCode::Char('c'),
+                KeyModifiers::CONTROL,
+            )))
+            .expect("caller clear key is queued");
+        assert_eq!(
+            surface.next_input().await.expect("caller input clearing"),
+            Some(InputEvent::InputChanged(String::new()))
+        );
+        assert!(surface.model.input.is_empty());
+
+        sender
+            .send(TerminalInput::Key(KeyEvent::new(
+                KeyCode::Char('x'),
+                KeyModifiers::NONE,
+            )))
+            .expect("ordinary key is queued");
+        drop(sender);
+        assert_eq!(
+            surface.next_input().await.expect("ordinary input ends"),
+            None
+        );
+        assert_eq!(surface.model.input, "x");
+    }
+
     #[tokio::test]
     async fn pasted_private_draft_submits_once_without_echo_or_history() {
         let config = CliConfig::default();
@@ -11335,7 +11540,11 @@ mod tests {
         drop(sender);
 
         assert_eq!(
-            surface.next_input().await.expect("input event"),
+            surface.next_input().await.expect("input change"),
+            Some(InputEvent::InputChanged(pasted.to_string()))
+        );
+        assert_eq!(
+            surface.next_input().await.expect("submitted input"),
             Some(InputEvent::SubmittedLine {
                 line: pasted.to_string(),
                 preview_generation: None,
@@ -11503,14 +11712,14 @@ mod tests {
     }
 
     #[test]
-    fn config_inputs_remain_recallable_and_editable() {
+    fn arbitrary_command_history_remains_recallable_and_editable() {
         let config = CliConfig::default();
         let history: Vec<Arc<str>> = vec![
             Arc::from("older prompt"),
-            Arc::from("/config set service.token \"history-secret\""),
-            Arc::from("/config\"unfinished-history-secret"),
-            Arc::from("\"/config quoted prompt\""),
-            Arc::from("\\/config escaped prompt"),
+            Arc::from("/private set service.token \"history-secret\""),
+            Arc::from("/private\"unfinished-history-secret"),
+            Arc::from("\"/private quoted prompt\""),
+            Arc::from("\\/private escaped prompt"),
             Arc::from("newer prompt"),
         ];
         let mut model = TuiModel::new(&config);
@@ -11520,10 +11729,10 @@ mod tests {
             model.history.iter().map(|entry| entry.as_ref()).collect::<Vec<_>>(),
             vec![
                 "older prompt",
-                "/config set service.token \"history-secret\"",
-                "/config\"unfinished-history-secret",
-                "\"/config quoted prompt\"",
-                "\\/config escaped prompt",
+                "/private set service.token \"history-secret\"",
+                "/private\"unfinished-history-secret",
+                "\"/private quoted prompt\"",
+                "\\/private escaped prompt",
                 "newer prompt",
             ]
         );
@@ -11534,20 +11743,20 @@ mod tests {
         }
         assert_eq!(
             model.input,
-            "/config set service.token \"history-secret\""
+            "/private set service.token \"history-secret\""
         );
         type_input(&mut model, "!");
         assert_eq!(
             model.input,
-            "/config set service.token \"history-secret\"!"
+            "/private set service.token \"history-secret\"!"
         );
         assert_eq!(model.history_index, None);
     }
 
     #[test]
-    fn malformed_config_history_preserves_trailing_newline_when_recalled_and_edited() {
+    fn malformed_command_history_preserves_trailing_newline_when_recalled_and_edited() {
         let config = CliConfig::default();
-        let malformed = "/config\"unfinished-history-secret\n";
+        let malformed = "/private\"unfinished-history-secret\n";
         let history = vec![Arc::<str>::from(malformed)];
         let mut model = TuiModel::new(&config);
         apply_test_view(&mut model, &config, &[], &history);
@@ -11556,7 +11765,7 @@ mod tests {
         assert!(model.history_up());
         assert_eq!(model.input, malformed);
         type_input(&mut model, "!");
-        assert_eq!(model.input, "/config\"unfinished-history-secret\n!");
+        assert_eq!(model.input, "/private\"unfinished-history-secret\n!");
         assert_eq!(model.history_index, None);
     }
 
@@ -11590,313 +11799,6 @@ mod tests {
         assert_eq!(model.input, "unsent draft");
     }
 
-    #[test]
-    fn config_path_completion_uses_only_safe_segmented_candidates() {
-        let config = CliConfig::default();
-        let paths = [
-            (
-                rcode_protocol::SegmentedCandidate {
-                    value: "frontend.cli.enable_mouse_scroll".to_string(),
-                    boundaries: vec![
-                        rcode_protocol::SegmentBoundary {
-                            end: 9,
-                            description: "browse nested settings",
-                        },
-                        rcode_protocol::SegmentBoundary {
-                            end: 13,
-                            description: "browse nested settings",
-                        },
-                    ],
-                    label: "frontend.cli.enable_mouse_scroll".to_string(),
-                    description: "enable mouse-wheel scrolling".to_string(),
-                },
-                "enable mouse-wheel scrolling",
-            ),
-            (
-                rcode_protocol::SegmentedCandidate {
-                    value: "llm_providers.providers.\"open.ai\".api_key".to_string(),
-                    boundaries: vec![
-                        rcode_protocol::SegmentBoundary {
-                            end: 14,
-                            description: "browse nested settings",
-                        },
-                        rcode_protocol::SegmentBoundary {
-                            end: 24,
-                            description: "browse nested settings",
-                        },
-                        rcode_protocol::SegmentBoundary {
-                            end: 34,
-                            description: "browse nested settings",
-                        },
-                    ],
-                    label: "llm_providers.providers.\"open.ai\".api_key".to_string(),
-                    description: "provide a provider API key".to_string(),
-                },
-                "provide a provider API key",
-            ),
-            (
-                rcode_protocol::SegmentedCandidate {
-                    value: "llm_providers.providers.\"open.ai\".api_key_env".to_string(),
-                    boundaries: vec![
-                        rcode_protocol::SegmentBoundary {
-                            end: 14,
-                            description: "browse nested settings",
-                        },
-                        rcode_protocol::SegmentBoundary {
-                            end: 24,
-                            description: "browse nested settings",
-                        },
-                        rcode_protocol::SegmentBoundary {
-                            end: 34,
-                            description: "browse nested settings",
-                        },
-                    ],
-                    label: "llm_providers.providers.\"open.ai\".api_key_env".to_string(),
-                    description: "select an API-key environment variable".to_string(),
-                },
-                "select an API-key environment variable",
-            ),
-        ]
-        .into_iter()
-        .collect::<rcode_config_command::ConfigCompletionPaths>();
-        let mut model = TuiModel::new(&config);
-        apply_test_view_with_config_paths(&mut model, &config, &paths);
-
-        type_input(&mut model, "/config ");
-        let popup = model.completion_popup().expect("config actions popup");
-        for action in ["show", "status", "set", "unset", "save"] {
-            assert!(
-                popup.candidates.iter().any(|candidate| candidate.label == action),
-                "the /config {action} action is available"
-            );
-        }
-        model.input.clear();
-        model.cursor = 0;
-        type_input(&mut model, "/config save con");
-        let popup = model.completion_popup().expect("save confirmation popup");
-        assert!(popup.candidates.iter().any(|candidate| candidate.label == "confirm"));
-        assert_eq!(
-            model.handle_key(&KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)),
-            ModelKeyOutcome::Consumed
-        );
-        let confirmation = rcode_protocol::parse_command(&model.input, &model.completion_specs)
-            .expect("confirmation completion remains a valid command");
-        assert!(confirmation
-            .arguments
-            .iter()
-            .any(|argument| argument.name == "confirm" && argument.value == "confirm"));
-
-        model.input.clear();
-        model.cursor = 0;
-        type_input(&mut model, "/config unset ");
-        let popup = model.completion_popup().expect("path completion popup");
-        assert_eq!(
-            popup
-                .candidates
-                .iter()
-                .map(|candidate| candidate.label.as_str())
-                .collect::<Vec<_>>(),
-            vec!["frontend.", "llm_providers."]
-        );
-        assert_eq!(
-            model.handle_key(&KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)),
-            ModelKeyOutcome::Consumed
-        );
-        assert_eq!(
-            model.handle_key(&KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)),
-            ModelKeyOutcome::Consumed
-        );
-        assert_eq!(model.input, "/config unset llm_providers.");
-
-        let popup = model.completion_popup().expect("next path segment popup");
-        assert_eq!(
-            popup
-                .candidates
-                .iter()
-                .map(|candidate| candidate.label.as_str())
-                .collect::<Vec<_>>(),
-            vec!["llm_providers.providers."]
-        );
-        assert_eq!(
-            model.handle_key(&KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)),
-            ModelKeyOutcome::Consumed
-        );
-        assert_eq!(model.input, "/config unset llm_providers.providers.");
-
-        let popup = model.completion_popup().expect("quoted provider branch popup");
-        assert_eq!(
-            popup
-                .candidates
-                .iter()
-                .map(|candidate| candidate.label.as_str())
-                .collect::<Vec<_>>(),
-            vec![r#"llm_providers.providers."open.ai"."#]
-        );
-        assert_eq!(popup.candidates[0].description, "browse nested settings");
-        assert_eq!(
-            model.handle_key(&KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)),
-            ModelKeyOutcome::Consumed
-        );
-        assert_eq!(
-            model.input,
-            r##"/config unset "llm_providers.providers.\"open.ai\".""##
-        );
-        let branch = rcode_protocol::parse_command(&model.input, &model.completion_specs)
-            .expect("quoted branch completion remains one valid path argument");
-        assert_eq!(
-            branch
-                .arguments
-                .iter()
-                .find(|argument| argument.name == "path")
-                .expect("branch path argument")
-                .value,
-            r#"llm_providers.providers."open.ai"."#
-        );
-
-        let popup = model.completion_popup().expect("quoted provider leaf popup");
-        for (label, description) in [
-            (
-                r#"llm_providers.providers."open.ai".api_key"#,
-                "provide a provider API key",
-            ),
-            (
-                r#"llm_providers.providers."open.ai".api_key_env"#,
-                "select an API-key environment variable",
-            ),
-        ] {
-            let candidate = popup
-                .candidates
-                .iter()
-                .find(|candidate| candidate.label == label)
-                .expect("quoted provider leaf candidate");
-            assert_eq!(candidate.description, description);
-        }
-
-        for (input, completion_prefix, expected_path, expected_description) in [
-            (
-                "/config show frontend.cli.enable_mouse_scroll",
-                "/config show frontend.cli.enable_mouse_scroll",
-                "frontend.cli.enable_mouse_scroll",
-                "enable mouse-wheel scrolling",
-            ),
-            (
-                r#"/config set "llm_providers.providers.\"open.ai\".api_key" "private-raw-value""#,
-                r#"/config set "llm_providers.providers.\"open.ai\".api_key""#,
-                r#"llm_providers.providers."open.ai".api_key"#,
-                "provide a provider API key",
-            ),
-            (
-                r#"/config unset "llm_providers.providers.\"open.ai\".api_key_env""#,
-                r#"/config unset "llm_providers.providers.\"open.ai\".api_key_env""#,
-                r#"llm_providers.providers."open.ai".api_key_env"#,
-                "select an API-key environment variable",
-            ),
-        ] {
-            model.input.clear();
-            model.cursor = 0;
-            type_input(&mut model, input);
-            model.cursor = completion_prefix.chars().count();
-            let popup = model.completion_popup().expect("described safe path popup");
-            let candidate = popup
-                .candidates
-                .iter()
-                .find(|candidate| candidate.label == expected_path)
-                .expect("matching safe path candidate");
-            assert_eq!(candidate.description, expected_description);
-
-            let invocation = rcode_protocol::parse_command(input, &model.completion_specs)
-                .expect("quoted setting path remains one valid argument");
-            assert_eq!(
-                invocation
-                    .arguments
-                    .iter()
-                    .find(|argument| argument.name == "path")
-                    .expect("setting path argument")
-                    .value,
-                expected_path
-            );
-        }
-
-        model.input.clear();
-        model.cursor = 0;
-        type_input(&mut model, "/config set llm_providers.providers");
-        let popup = model.completion_popup().expect("sibling path popup");
-        assert_eq!(
-            popup
-                .candidates
-                .iter()
-                .map(|candidate| candidate.label.as_str())
-                .collect::<Vec<_>>(),
-            vec!["llm_providers.providers."]
-        );
-        assert_eq!(
-            model.handle_key(&KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)),
-            ModelKeyOutcome::Consumed
-        );
-        assert_eq!(model.input, "/config set llm_providers.providers.");
-
-        model.input = "/config set llm_providers.providers \"private-raw-value\"".to_string();
-        model.cursor = "/config set llm_providers.providers".chars().count();
-        let popup = model.completion_popup().expect("path with value suffix");
-        assert_eq!(popup.candidates[0].label, "llm_providers.providers.");
-        assert_eq!(
-            model.handle_key(&KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)),
-            ModelKeyOutcome::Consumed
-        );
-        assert_eq!(
-            model.input,
-            "/config set llm_providers.providers. \"private-raw-value\""
-        );
-        assert_eq!(
-            model.cursor,
-            "/config set llm_providers.providers.".chars().count(),
-            "an intermediate segment does not add a space"
-        );
-
-        model.input =
-            r#"/config set "llm_providers.providers.\"open.ai\".api_key""#.to_string();
-        model.cursor = model.input.chars().count();
-        let popup = model.completion_popup().expect("leaf with following value");
-        let candidate = popup
-            .candidates
-            .iter()
-            .find(|candidate| candidate.label == r#"llm_providers.providers."open.ai".api_key"#)
-            .expect("quoted API-key candidate");
-        assert_eq!(candidate.description, "provide a provider API key");
-        assert!(candidate.trailing_space);
-        assert_eq!(
-            model.handle_key(&KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)),
-            ModelKeyOutcome::Consumed
-        );
-        assert_eq!(
-            model.input,
-            r#"/config set "llm_providers.providers.\"open.ai\".api_key" "#
-        );
-        assert_eq!(model.cursor, model.input.chars().count());
-        model.input.push_str("\"private-raw-value\"");
-        let leaf = rcode_protocol::parse_command(&model.input, &model.completion_specs)
-            .expect("quoted leaf completion remains a valid set command");
-        assert_eq!(
-            leaf.arguments
-                .iter()
-                .find(|argument| argument.name == "path")
-                .expect("leaf path argument")
-                .value,
-            r#"llm_providers.providers."open.ai".api_key"#
-        );
-        model.input.clear();
-        model.cursor = 0;
-        type_input(
-            &mut model,
-            r#"/config set "llm_providers.providers.\"open.ai\".api_key" "private-raw-value""#,
-        );
-        let popup = model.completion_popup();
-        assert!(
-            popup.map_or(true, |popup| popup.candidates.is_empty()),
-            "RawRemainder values never receive path candidates"
-        );
-        assert!(model.completion_context.contextual_candidates.is_empty());
-    }
 
     #[test]
     fn shift_enter_inserts_and_renders_multiline_input_with_anchored_hint() {
@@ -12083,14 +11985,14 @@ mod tests {
             ("turn_status".to_string(), "running".to_string()),
             ("config_version".to_string(), "1".to_string()),
         ]);
-        let config_paths = rcode_config_command::ConfigCompletionPaths::default();
         let view = UiView {
             config: &resolved,
             command_specs: &[],
-            config_paths: &config_paths,
+            command_inputs: Arc::new(Default::default()),
             model_catalog: Arc::new(Default::default()),
             sessions: &sessions,
             preferred_session_directory: None,
+            registered_caller_spellings: &HashSet::new(),
             history: &[],
             focused,
             active_turns: &active_turns,

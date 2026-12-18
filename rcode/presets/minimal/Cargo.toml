@@ -9,7 +9,7 @@ default = []
 
 [dependencies]
 rcode-core = { path = "../../core" }
-rcode-checkpoint-support = { path = "../../checkpoint_support" }
+rcode-checkpoint-support = { path = "../../extensions/checkpoint_support" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal"] }
 
 [build-dependencies]

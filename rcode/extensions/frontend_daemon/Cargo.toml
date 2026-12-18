@@ -9,7 +9,6 @@ description = "Headless multi-session NDJSON/JSON-RPC daemon frontend for rcode"
 entry = "create_extension"
 
 [dependencies]
-rcode-config-command = { path = "../../config_command" }
 rcode-config-contract = { path = "../../contracts/config" }
 rcode-core = { path = "../../core" }
 rcode-protocol = { path = "../../contracts/protocol" }

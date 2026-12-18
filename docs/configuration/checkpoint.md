@@ -7,7 +7,7 @@ description: Configure where runtime checkpoints are stored and how many generat
 
 A checkpoint saves supported runtime state during a graceful shutdown so it can be restored when the preset starts again. It is separate from `session_store`: the session store persists session data, while a checkpoint captures runtime state for startup restoration. A checkpoint does not replace the configuration loaded for the new process.
 
-`checkpoint.directory` is the root directory. rcode appends the current preset namespace (`chatbot`, `daemon`, or `minimal`), keeping each preset's checkpoint generations separate. For example, the default chatbot location is `~/.rcode/local/checkpoints/chatbot`.
+`checkpoint.directory` is the root directory; `rcode-checkpoint-support` appends the namespace supplied by the composition, not by TOML. Chatbot and daemon auto-discover the extension and provide `chatbot` or `daemon` before initialization; minimal excludes the exact Cargo package name `rcode-checkpoint-support` from discovery and manually registers the extension with `minimal` (`CSP-API-01`, `PRE-INV-02`, `BLD-API-02`). This keeps each preset's checkpoint generations separate. For example, the default chatbot location is `~/.rcode/local/checkpoints/chatbot`.
 
 The `[checkpoint]` table supports partial TOML overrides. Omitted values keep their defaults:
 
@@ -18,7 +18,7 @@ The `[checkpoint]` table supports partial TOML overrides. Omitted values keep th
 
 ```toml
 [checkpoint]
-# rcode appends the preset namespace to this root.
+# The composition supplies its checkpoint namespace; it is not a TOML setting.
 directory = "~/.rcode/local/checkpoints"
 retention = 3
 ```

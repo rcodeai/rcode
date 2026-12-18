@@ -2,7 +2,7 @@ mod common;
 
 use common::{MockProvider, ProviderPlugin};
 use rcode_agent_runtime::AgentRuntimeConfig;
-use rcode_checkpoint_support::{CheckpointNamespace, CheckpointSupport};
+use rcode_checkpoint_support::CheckpointNamespace;
 use rcode_core::{
     CheckpointParticipation, ConfigDocument, EngineBuilder, ExtensionRegistry, HookOutcome,
     ScopeFilter,
@@ -183,10 +183,7 @@ async fn cli_checkpoint_keeps_user_history_and_excludes_rendered_and_managed_dat
         .register(rcode_observability::create_extension().expect("observability factory"))
         .expect("register observability");
     registry
-        .register(Arc::new(
-            CheckpointSupport::new(CheckpointNamespace::new("chatbot").expect("namespace"))
-                .expect("checkpoint support extension"),
-        ))
+        .register(rcode_checkpoint_support::create_extension().expect("checkpoint support factory"))
         .expect("register file checkpoint support");
     registry
         .register(Arc::new(ProviderPlugin::new(Arc::new(provider))))
@@ -202,6 +199,10 @@ async fn cli_checkpoint_keeps_user_history_and_excludes_rendered_and_managed_dat
         .build()
         .expect("build provenance integration engine");
     let root = engine.root_scope();
+    root.register_service(Arc::new(
+        CheckpointNamespace::new("chatbot").expect("namespace"),
+    ))
+    .expect("register checkpoint namespace");
     root.register_service::<ToolRegistry>(Arc::new(ToolRegistry::new()))
         .expect("register tool registry");
 

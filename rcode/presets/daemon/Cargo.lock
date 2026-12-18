@@ -1664,7 +1664,6 @@ dependencies = [
  "async-trait",
  "notify",
  "rcode-command-contract",
- "rcode-config-command",
  "rcode-config-contract",
  "rcode-core",
  "rcode-protocol",
@@ -1699,6 +1698,7 @@ dependencies = [
  "rcode-agent-runtime",
  "rcode-build",
  "rcode-checkpoint-support",
+ "rcode-config-command",
  "rcode-config-loader",
  "rcode-core",
  "rcode-frontend-daemon",
@@ -1719,7 +1719,6 @@ name = "rcode-frontend-daemon"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "rcode-config-command",
  "rcode-config-contract",
  "rcode-core",
  "rcode-protocol",

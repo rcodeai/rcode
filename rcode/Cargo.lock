@@ -2040,7 +2040,6 @@ dependencies = [
  "async-trait",
  "notify",
  "rcode-command-contract",
- "rcode-config-command",
  "rcode-config-contract",
  "rcode-core",
  "rcode-protocol",
@@ -2077,7 +2076,6 @@ dependencies = [
  "crossterm",
  "ratatui",
  "rcode-command-contract",
- "rcode-config-command",
  "rcode-config-contract",
  "rcode-core",
  "rcode-protocol",
@@ -2097,7 +2095,6 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "rcode-agent-runtime",
- "rcode-config-command",
  "rcode-config-contract",
  "rcode-config-loader",
  "rcode-core",

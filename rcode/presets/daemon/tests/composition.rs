@@ -1798,19 +1798,29 @@ mod unix {
             .await;
         assert!(preview["result"].get("operation_id").is_none());
         assert_eq!(preview["result"]["presentation"]["target"], json!("popup"));
+        let preview_proof = preview["result"]["preview_id"]
+            .as_str()
+            .expect("confirmable save preview proof")
+            .to_owned();
         let preview_content = preview["result"]["content"]
             .as_str()
             .expect("value-free save preview");
         assert!(preview_content.contains("Save confirmation required:"));
         assert!(!preview_content.contains("frontend.daemon.max_requests_per_second"));
         assert!(!preview_content.contains("21"));
+        assert!(!preview_content.contains(&preview_proof));
 
-        let confirm = daemon
-            .request(
-                br#"{"jsonrpc":"2.0","id":8,"method":"command.execute","params":{"input":"/config save confirm"}}"#,
-                8,
-            )
-            .await;
+        let confirm_request = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "command.execute",
+            "params": {
+                "input": "/config save confirm",
+                "preview_id": preview_proof,
+            },
+        }))
+        .expect("encode proof-bound config save confirmation");
+        let confirm = daemon.request(&confirm_request, 8).await;
         let save_operation = assert_operation_envelope(&confirm).to_owned();
         assert_ne!(set_operation, save_operation);
         assert_eq!(
@@ -1823,6 +1833,7 @@ mod unix {
             .expect("value-free save receipt");
         assert!(!save_content.contains("frontend.daemon.max_requests_per_second"));
         assert!(!save_content.contains("21"));
+        assert!(!confirm.to_string().contains(&preview_proof));
         let saved_config =
             std::fs::read_to_string(&config).expect("read saved Loader configuration");
         assert!(
@@ -1856,6 +1867,12 @@ mod unix {
         assert!(notifications
             .iter()
             .all(|notification| notification["params"].get("session_id").is_none()));
+        assert!(
+            notifications
+                .iter()
+                .all(|notification| !notification.to_string().contains(&preview_proof)),
+            "save preview proof must not appear in activity notifications"
+        );
         let stdout = daemon.terminate("-TERM").await;
         assert_response_ids(&stdout, &[1, 2, 3, 4, 5, 6, 7, 8, 9]);
     }

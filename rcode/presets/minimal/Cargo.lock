@@ -235,8 +235,8 @@ name = "rcode-checkpoint-support"
 version = "0.1.0"
 dependencies = [
  "async-trait",
-"rcode-config-contract",
-"rcode-core",
+ "rcode-config-contract",
+ "rcode-core",
  "serde",
  "serde_json",
  "sha2",

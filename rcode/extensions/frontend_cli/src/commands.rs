@@ -5,9 +5,10 @@ use rcode_command_contract::{model_command_spec, new_command_spec, reload_comman
 #[cfg(test)]
 use rcode_command_contract::new_session_arguments;
 use rcode_protocol::{
-    parse_command, CommandArgCardinality, CommandArgKind, CommandArgSpec, CommandAlternative,
-    CommandCandidateSource, CommandChoice, CommandGrammar, CommandInputPolicy, CommandInvocation,
-    CommandRegistry, CommandSpec,
+    classify_command_name, command_input_policy, parse_command, CommandArgCardinality,
+    CommandArgKind, CommandArgSpec, CommandAlternative, CommandCandidateSource, CommandChoice,
+    CommandGrammar, CommandHistory, CommandInputPolicy, CommandInputs, CommandInvocation,
+    CommandRegistry, CommandSpec, RegisteredCommand,
 };
 use std::collections::HashSet;
 
@@ -19,15 +20,16 @@ pub(crate) enum Command {
     Empty,
 }
 
-#[cfg(feature = "tui")]
-pub(crate) use rcode_config_command::CONFIG_PATH_CANDIDATES;
 
 /// An effective descriptor snapshot and its visible registered spellings.
 
 #[derive(Debug)]
 pub(crate) struct CommandView {
     specs: Vec<CommandSpec>,
+    visible_spellings: HashSet<String>,
+    local_spellings: HashSet<String>,
     registered_spellings: HashSet<String>,
+    registered_caller_spellings: HashSet<String>,
 }
 
 impl CommandView {
@@ -35,10 +37,41 @@ impl CommandView {
         &self.specs
     }
 
+    pub(crate) fn is_visible_spelling(&self, spelling: &str) -> bool {
+        self.visible_spellings.contains(spelling)
+    }
+
+    pub(crate) fn is_local_spelling(&self, spelling: &str) -> bool {
+        self.local_spellings.contains(spelling)
+    }
+
     pub(crate) fn is_registered_spelling(&self, spelling: &str) -> bool {
         self.registered_spellings.contains(spelling)
     }
 
+    pub(crate) fn is_registered_caller_spelling(&self, spelling: &str) -> bool {
+        self.registered_caller_spellings.contains(spelling)
+    }
+
+    #[cfg(feature = "tui")]
+    pub(crate) fn registered_caller_spellings(&self) -> &HashSet<String> {
+        &self.registered_caller_spellings
+    }
+
+    pub(crate) fn has_registered_caller_prefix(&self, prefix: &str) -> bool {
+        self.registered_caller_spellings
+            .iter()
+            .any(|spelling| spelling.starts_with(prefix))
+    }
+
+    pub(crate) fn registered_caller_for_input(&self, input: &str) -> Option<String> {
+        let classification = classify_command_name(input)?;
+        (!classification.ambiguous
+            && self.is_registered_caller_spelling(&classification.decoded_name))
+        .then_some(classification.decoded_name)
+    }
+
+    #[cfg(any(feature = "tui", test))]
     fn into_specs(self) -> Vec<CommandSpec> {
         self.specs
     }
@@ -47,7 +80,13 @@ impl CommandView {
 /// Builds the grammar and registered-name snapshot for one active CLI surface.
 pub(crate) fn command_view(registry: Option<&CommandRegistry>, tui: bool) -> CommandView {
     let mut specs = local_command_specs(tui);
+    let local_spellings = specs
+        .iter()
+        .flat_map(|spec| std::iter::once(&spec.name).chain(&spec.aliases))
+        .cloned()
+        .collect::<HashSet<_>>();
     let mut registered_spellings = HashSet::new();
+    let mut registered_caller_spellings = HashSet::new();
     if let Some(registry) = registry {
         let mut shared_specs = registry.specs();
         shared_specs.sort_by(|left, right| left.name.cmp(&right.name));
@@ -62,10 +101,15 @@ pub(crate) fn command_view(registry: Option<&CommandRegistry>, tui: bool) -> Com
             let Some(effective_name) = visible_names.first() else {
                 continue;
             };
+            let is_caller =
+                matches!(registry.get(effective_name), Some(RegisteredCommand::Caller(_)));
             shared.usage = effective_usage(&shared.usage, &original_names, &visible_names);
             shared.name = effective_name.clone();
             shared.aliases = visible_names.iter().skip(1).cloned().collect();
-            registered_spellings.extend(visible_names);
+            registered_spellings.extend(visible_names.iter().cloned());
+            if is_caller {
+                registered_caller_spellings.extend(visible_names);
+            }
             specs.push(shared);
         }
         if !registered_spellings.contains("/model") && !conflicts_with_name("/model", &specs) {
@@ -73,19 +117,76 @@ pub(crate) fn command_view(registry: Option<&CommandRegistry>, tui: bool) -> Com
         }
     } else {
         specs.extend(fallback_command_specs());
-        registered_spellings.insert("/config".to_string());
     }
-    if !specs.iter().any(|spec| {
-        spec.name == "/config" || spec.aliases.iter().any(|alias| alias == "/config")
-    }) {
-        specs.push(rcode_config_command::config_command_spec());
-        registered_spellings.insert("/config".to_string());
-    }
+    let visible_spellings = specs
+        .iter()
+        .flat_map(|spec| std::iter::once(&spec.name).chain(&spec.aliases))
+        .cloned()
+        .collect();
     CommandView {
         specs,
+        visible_spellings,
+        local_spellings,
         registered_spellings,
+        registered_caller_spellings,
     }
 }
+
+/// Applies visible command history policy without excluding malformed arguments.
+pub(crate) fn history_policy(input: &str, view: &CommandView) -> CommandHistory {
+    let eligibility = history_policy_for_specs(input, view.specs());
+    if eligibility == CommandHistory::None {
+        return eligibility;
+    }
+    let Some(classification) = classify_command_name(input) else {
+        return eligibility;
+    };
+    if !view.is_visible_spelling(&classification.decoded_name) {
+        return CommandHistory::None;
+    }
+    eligibility
+}
+
+pub(crate) fn history_policy_for_specs(
+    input: &str,
+    specs: &[CommandSpec],
+) -> CommandHistory {
+    if !input.trim_start().starts_with('/') {
+        return CommandHistory::Persistent;
+    }
+    let Some(classification) = classify_command_name(input) else {
+        return CommandHistory::None;
+    };
+    if classification.ambiguous
+        || !specs.iter().any(|spec| {
+            spec.name == classification.decoded_name
+                || spec.aliases.contains(&classification.decoded_name)
+        })
+    {
+        return CommandHistory::None;
+    }
+    let eligibility = command_input_policy(input, specs).history;
+    if eligibility == CommandHistory::Process || parse_command(input, specs).is_ok() {
+        eligibility
+    } else {
+        CommandHistory::None
+    }
+}
+
+pub(crate) fn history_eligibility(
+    input: &str,
+    view: &CommandView,
+    command_inputs: &CommandInputs,
+) -> CommandHistory {
+    let eligibility = history_policy(input, view);
+    if eligibility == CommandHistory::None
+        || view.registered_caller_for_input(input).is_none()
+    {
+        return eligibility;
+    }
+    command_inputs.history(input, eligibility)
+}
+
 
 
 /// Builds the single grammar source used by command parsing and TUI completion.
@@ -93,7 +194,7 @@ pub(crate) fn command_view(registry: Option<&CommandRegistry>, tui: bool) -> Com
 /// Installed registry descriptors are authoritative for shared commands. Minimal local
 /// implementations are advertised only when no registry is installed; `/model` is also
 /// advertised when an installed registry does not claim that spelling.
-
+#[cfg(any(feature = "tui", test))]
 pub(crate) fn completion_specs(
     registry: Option<&CommandRegistry>,
     tui: bool,
@@ -325,7 +426,6 @@ fn fallback_command_specs() -> Vec<CommandSpec> {
             "show this help",
             vec![Vec::new()],
         ),
-        rcode_config_command::config_command_spec(),
         new_command_spec(),
         model_command_spec(),
         reload_command_spec(),
@@ -660,11 +760,11 @@ mod tests {
     #[test]
     fn surface_help_uses_registered_or_fallback_descriptors() {
         let fallback = surface_help_specs(command_view(None, false).specs());
-        assert!(fallback.contains(
-            "/config [show [path] | status | set <path> <raw TOML> | unset <path> | save [confirm]] — inspect or edit configuration"
-        ));
+        assert!(!fallback.contains("/config"));
         assert!(fallback.contains("/new [--dir <directory>] [title] — create a new session"));
         assert!(fallback.contains("/session "));
+        assert!(fallback.contains("/model"));
+        assert!(fallback.contains("/reload"));
         assert!(!fallback.contains("/sessions"));
         assert!(!fallback.contains("/switch"));
         assert!(!fallback.contains("/close"));
@@ -675,9 +775,7 @@ mod tests {
 
         let registry = report_registry();
         let registered = surface_help_specs(command_view(Some(&registry), true).specs());
-        assert!(registered.contains(
-            "/config [show [path] | status | set <path> <raw TOML> | unset <path> | save [confirm]] — inspect or edit configuration"
-        ));
+        assert!(!registered.contains("/config"));
         assert!(registered.contains("/report — show report"));
         assert!(registered.contains("/thinking [on|off]"));
         assert!(!registered.contains("/new [title]"));
@@ -845,50 +943,6 @@ mod tests {
     }
 
 
-    #[test]
-    fn config_input_policy_matches_declared_alternatives() {
-        let specs = fallback_specs();
-        let config = specs.iter().find(|spec| spec.name == "/config").unwrap();
-        assert_eq!(
-            config.input_policy,
-            CommandInputPolicy {
-                history: CommandHistory::Process,
-                echo: false,
-            }
-        );
-        for input in [
-            "/config",
-            "/config show",
-            "/config show providers.key",
-            "/config status",
-            "/config unset providers.key",
-            "/config save",
-            "/config save confirm",
-        ] {
-            assert_eq!(
-                rcode_protocol::command_input_policy(input, &specs),
-                CommandInputPolicy {
-                    history: CommandHistory::Persistent,
-                    echo: false,
-                },
-                "{input}"
-            );
-        }
-    }
-
-    #[test]
-    fn config_raw_toml_validation_failure_stays_process_only() {
-        let specs = fallback_specs();
-        let invalid_toml = "/config set frontend.cli.prompt { malformed = [";
-        assert!(parse(invalid_toml, &specs).is_ok());
-        assert_eq!(
-            rcode_protocol::command_input_policy(invalid_toml, &specs),
-            CommandInputPolicy {
-                history: CommandHistory::Process,
-                echo: false,
-            }
-        );
-    }
 
     #[test]
     fn input_policy_resolves_aliases_and_ambiguous_editor_prefixes() {
@@ -916,28 +970,21 @@ mod tests {
             }
         );
 
-        for input in ["/config show", r#"/con"fig" show"#, r"/con\fig show"] {
+        let mut private = command_spec(
+            "/private",
+            &[],
+            "/private",
+            "private input",
+            vec![Vec::new()],
+        );
+        private.input_policy = CommandInputPolicy {
+            history: CommandHistory::Process,
+            echo: false,
+        };
+        for input in ["/private", "/private extra", "/private\" unfinished"] {
             assert_eq!(
-                rcode_protocol::command_input_policy(input, &specs),
-                CommandInputPolicy {
-                    history: CommandHistory::Persistent,
-                    echo: false,
-                },
-                "{input}"
-            );
-        }
-        for input in [
-            "/conf\"ig",
-            "/config\" unfinished",
-            "/config show path extra",
-            "/config set key",
-        ] {
-            assert_eq!(
-                rcode_protocol::command_input_policy(input, &specs),
-                CommandInputPolicy {
-                    history: CommandHistory::Process,
-                    echo: false,
-                },
+                rcode_protocol::command_input_policy(input, &[private.clone()]),
+                private.input_policy,
                 "{input}"
             );
         }
@@ -953,12 +1000,7 @@ mod tests {
         for line in [
             "/exit extra",
             "/help extra",
-            "/config extra",
-            "/config show path extra",
-            "/config set path",
-            "/config unset",
-            "/config save maybe",
-            "/config show \"unfinished",
+            "/private extra",
             "/session",
             "/session sw",
             "/session ls invalid",
@@ -1055,22 +1097,24 @@ mod tests {
         );
     }
     #[test]
-
     fn model_fallback_is_advertised_when_registry_does_not_claim_it() {
         let fallback = fallback_specs();
-        for name in ["/config", "/new", "/session", "/subagent", "/model", "/reload"] {
+        for name in ["/new", "/session", "/subagent", "/model", "/reload"] {
             assert!(
                 fallback.iter().any(|spec| spec.name == name),
                 "missing fallback completion for {name}"
             );
         }
+        assert!(!fallback.iter().any(|spec| spec.name == "/config"));
+        assert!(parse("/config status", &fallback).is_err());
 
         let registry = CommandRegistry::new();
         let installed = completion_specs(Some(&registry), false);
         assert!(installed.iter().any(|spec| spec.name == "/help"));
-        assert!(installed.iter().any(|spec| spec.name == "/config"));
+        assert!(!installed.iter().any(|spec| spec.name == "/config"));
         assert!(installed.iter().any(|spec| spec.name == "/session"));
         assert!(installed.iter().any(|spec| spec.name == "/model"));
+        assert!(parse("/config status", &installed).is_err());
         for name in ["/new", "/reload"] {
             assert!(
                 !installed.iter().any(|spec| spec.name == name),
@@ -1165,27 +1209,4 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "tui")]
-    #[test]
-    fn config_completion_does_not_offer_raw_toml_values() {
-        let spec = rcode_config_command::config_command_spec();
-        let candidates = [rcode_protocol::SegmentedCandidate {
-            value: "setting".to_string(),
-            boundaries: Vec::new(),
-            label: "setting".to_string(),
-            description: "configuration path".to_string(),
-        }];
-        let input = "/config set setting \"raw value\"";
-        let result = rcode_protocol::complete_input_with_segments(
-            input,
-            input.len(),
-            std::slice::from_ref(&spec),
-            &rcode_protocol::CommandCompletionContext::default(),
-            CONFIG_PATH_CANDIDATES,
-            &candidates,
-            None,
-        )
-        .expect("the parsed value slot remains a completion context");
-        assert!(result.candidates.is_empty());
-    }
 }

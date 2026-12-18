@@ -802,7 +802,7 @@ Backend semantics (`CORE-API-10`, `CORE-INV-09`):
 
 - **`CORE-EXC-01`**: MUST NOT contain domain concepts (sessions, agents, subagents, LLMs, tools, prompts, CLI).
 - **`CORE-EXC-02`**: MUST NOT perform stdin/stdout, filesystem, or network I/O. Checkpoint orchestration is service-mediated: core defines the `CheckpointBackend`/`CheckpointStaging` traits and drives them, but all durable storage I/O lives in an out-of-core backend; `InMemoryCheckpointBackend` is RAM-only.
-- **`CORE-EXC-03`**: MUST NOT contain a `build.rs` scanning extensions or depend on any extension/preset/build_support/checkpoint_support crate (`ARCH-INV-01`, `ARCH-INV-02`).
+- **`CORE-EXC-03`**: MUST NOT contain a `build.rs` scanning extensions or depend on any extension/preset/build_support crate (`ARCH-INV-01`, `ARCH-INV-02`).
 - **`CORE-EXC-04`**: MUST NOT hardcode domain hook or topic names inside core dispatch logic.
 - **`CORE-EXC-05`**: MUST NOT contain default application behavior, UI components, or `main` entry-point logic.
 - **`CORE-EXC-06`**: MUST NOT load dynamic libraries (`dlopen`) or external interpreters (`DIR-EXC-03`).

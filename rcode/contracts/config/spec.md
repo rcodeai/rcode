@@ -207,7 +207,7 @@ Admitted Loader editor mutations publish their one owner-authored Protocol `oper
 
 - **Runtime dependencies**: `rcode-core` and Rust `std`. Only the non-default `editor` feature enables editor types and adds optional `rcode-protocol` for `OperationId`. No command contract, extension, preset or third-party dependency. The declaration, graph, presentation and evidence APIs do not require `editor`.
 - **Placement**: `rcode/contracts/config/`, package `rcode-config-contract`; pure contract only, with no `Extension`, I/O, or `[package.metadata.rcode]` (`CCT-INV-01..03`, `CTR-API-04`). Workspace membership occurs only when an existing workspace consumer adds it as a path dependency; no `contracts/*` glob, explicit member/exclude, or dummy crate.
-- Config owners add a direct dependency. `rcode-checkpoint-support` may use it only under the explicit shared-component exception (`CTR-API-04`, `ARCH-INV-02`). `agent_runtime`, `frontend_cli`, and `config_loader` may use `rcode-command-contract`; this crate does not.
+- Config owners add a direct dependency. `rcode-checkpoint-support` uses the owner graph and presentation only (`CTR-API-04`, `ARCH-INV-02`). `agent_runtime`, `frontend_cli`, and `config_loader` may use `rcode-command-contract`; this crate does not.
 - Core retains `ConfigResolutionContext`, raw documents/snapshots, validation, comparators, candidates, outcomes/events, and pins (`CORE-API-07`, `CTR-API-05`). Loader retains source precedence and persistence. Owner specs remain authoritative for defaults, accepted values, unknown-field behavior, and apply timing.
 - This contract adds no configuration values, defaults, source layers, environment variables, or deployment settings.
 

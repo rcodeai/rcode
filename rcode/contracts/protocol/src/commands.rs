@@ -12,7 +12,9 @@ use serde_json::{Map, Value};
 use std::any::{Any, TypeId};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
+use std::sync::{
+    Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak,
+};
 
 mod completion;
 mod lexer;
@@ -484,6 +486,27 @@ pub struct CallerCommandResult {
 pub trait CallerCommand: Send + Sync {
     fn spec(&self) -> &CommandSpec;
 
+    fn checkpoint_sources(&self, _scope: &Scope) -> Vec<CommandInputSource> {
+        Vec::new()
+    }
+
+    async fn input_sources(&self, scope: &Scope) -> Vec<CommandInputSource> {
+        self.checkpoint_sources(scope)
+    }
+
+    fn refine_history(
+        &self,
+        _input: &str,
+        _sources: &[CommandInputSource],
+        eligibility: CommandHistory,
+    ) -> CommandHistory {
+        eligibility
+    }
+
+    fn confirmation(&self, _invocation: &CommandInvocation) -> CommandConfirmation {
+        CommandConfirmation::None
+    }
+
     async fn execute(
         &self,
         scope: &Scope,
@@ -499,7 +522,20 @@ pub trait CallerCommand: Send + Sync {
 #[derive(Default)]
 pub struct CommandCaller {
     values: HashMap<TypeId, Box<dyn Any + Send + Sync>>,
+    confirmation: Arc<Mutex<Option<PendingConfirmation>>>,
+    confirmation_owner: Arc<Mutex<Option<ActiveConfirmationOwner>>>,
     source: OperationSource,
+}
+
+struct PendingConfirmation {
+    owner: String,
+    value: Box<dyn Any + Send + Sync>,
+}
+
+#[derive(Clone)]
+struct ActiveConfirmationOwner {
+    command: String,
+    classification: CommandConfirmation,
 }
 
 impl CommandCaller {
@@ -524,7 +560,115 @@ impl CommandCaller {
             .and_then(|value| value.downcast::<T>().ok())
             .map(|value| *value)
     }
+
+    /// Replaces the pending confirmation only while its owning command handles a preview.
+    pub fn set_confirmation<T: Send + Sync + 'static>(&mut self, value: T) {
+        let active = confirmation_owner_lock(&self.confirmation_owner).clone();
+        let Some(active) = active
+            .filter(|active| active.classification == CommandConfirmation::Preview)
+        else {
+            return;
+        };
+        *confirmation_slot_lock(&self.confirmation) = Some(PendingConfirmation {
+            owner: active.command,
+            value: Box::new(value),
+        });
+    }
+
+    /// Takes the pending capability only from its owner while handling a confirmation.
+    pub fn take_confirmation<T: Send + Sync + 'static>(&mut self) -> Option<T> {
+        let active = confirmation_owner_lock(&self.confirmation_owner).clone()?;
+        if active.classification != CommandConfirmation::Confirm {
+            return None;
+        }
+        let mut slot = confirmation_slot_lock(&self.confirmation);
+        let pending = slot.as_ref()?;
+        if pending.owner != active.command || !pending.value.is::<T>() {
+            return None;
+        }
+        slot.take()?
+            .value
+            .downcast::<T>()
+            .ok()
+            .map(|value| *value)
+    }
+
+    pub fn has_confirmation(&self) -> bool {
+        confirmation_slot_lock(&self.confirmation).is_some()
+    }
+
+    pub fn discard_confirmation(&mut self) {
+        *confirmation_slot_lock(&self.confirmation) = None;
+    }
+
+    fn bind_confirmation_owner(
+        &self,
+        owner: &str,
+        classification: CommandConfirmation,
+    ) -> ConfirmationOwnerGuard {
+        let owner_slot = Arc::clone(&self.confirmation_owner);
+        let previous = std::mem::replace(
+            &mut *confirmation_owner_lock(&owner_slot),
+            Some(ActiveConfirmationOwner {
+                command: owner.to_string(),
+                classification,
+            }),
+        );
+        ConfirmationOwnerGuard {
+            owner_slot,
+            confirmation_slot: Arc::clone(&self.confirmation),
+            owner: owner.to_string(),
+            classification,
+            previous,
+            keep_preview: false,
+        }
+    }
 }
+
+fn confirmation_owner_lock(
+    slot: &Mutex<Option<ActiveConfirmationOwner>>,
+) -> MutexGuard<'_, Option<ActiveConfirmationOwner>> {
+    slot.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn confirmation_slot_lock(
+    slot: &Mutex<Option<PendingConfirmation>>,
+) -> MutexGuard<'_, Option<PendingConfirmation>> {
+    slot.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+struct ConfirmationOwnerGuard {
+    owner_slot: Arc<Mutex<Option<ActiveConfirmationOwner>>>,
+    confirmation_slot: Arc<Mutex<Option<PendingConfirmation>>>,
+    owner: String,
+    classification: CommandConfirmation,
+    previous: Option<ActiveConfirmationOwner>,
+    keep_preview: bool,
+}
+
+impl ConfirmationOwnerGuard {
+    fn keep_preview(&mut self) {
+        self.keep_preview = true;
+    }
+}
+
+impl Drop for ConfirmationOwnerGuard {
+    fn drop(&mut self) {
+        if self.classification == CommandConfirmation::Confirm
+            || (self.classification == CommandConfirmation::Preview && !self.keep_preview)
+        {
+            let mut confirmation = confirmation_slot_lock(&self.confirmation_slot);
+            if confirmation
+                .as_ref()
+                .is_some_and(|pending| pending.owner == self.owner)
+            {
+                *confirmation = None;
+            }
+        }
+        *confirmation_owner_lock(&self.owner_slot) = self.previous.take();
+    }
+}
+
 
 /// One registered shared or caller-bound command handler.
 ///
@@ -707,6 +851,65 @@ impl CommandRegistry {
         snapshot
     }
 
+    fn caller_handlers(&self) -> Vec<Arc<dyn CallerCommand>> {
+        let commands = {
+            let entries = self.inner.read();
+            entries.commands.values().cloned().collect::<Vec<_>>()
+        };
+        let mut handlers = commands
+            .into_iter()
+            .filter_map(|command| match command {
+                RegisteredCommand::Caller(handler) => Some(handler),
+                RegisteredCommand::Shared(_) => None,
+            })
+            .collect::<Vec<_>>();
+        handlers.sort_unstable_by(|left, right| left.spec().name.cmp(&right.spec().name));
+        handlers
+    }
+
+    /// Acquires synchronous verified metadata sources for checkpoints.
+    pub fn checkpoint_inputs(&self, scope: &Scope) -> CommandInputs {
+        CommandInputs {
+            commands: self
+                .caller_handlers()
+                .into_iter()
+                .map(|command| CommandInputEntry {
+                    sources: command.checkpoint_sources(scope),
+                    command,
+                })
+                .collect(),
+        }
+    }
+
+    /// Acquires dynamic sources only for the exact caller command named by this input.
+    pub async fn command_inputs(&self, scope: &Scope, input: &str) -> CommandInputs {
+        let Some(classification) = parser::classify_command_name_word(input)
+            .filter(|classification| !classification.ambiguous)
+        else {
+            return CommandInputs::default();
+        };
+        let Some(RegisteredCommand::Caller(command)) =
+            self.get(classification.decoded_name.as_ref())
+        else {
+            return CommandInputs::default();
+        };
+        let sources = command.input_sources(scope).await;
+        CommandInputs {
+            commands: vec![CommandInputEntry { command, sources }],
+        }
+    }
+
+    /// Classifies only a strictly valid registered caller-command invocation.
+    pub fn confirmation(&self, input: &str) -> CommandConfirmation {
+        let Ok(invocation) = self.parse(input) else {
+            return CommandConfirmation::None;
+        };
+        let Some(RegisteredCommand::Caller(command)) = self.get(&invocation.command_name) else {
+            return CommandConfirmation::None;
+        };
+        command.confirmation(&invocation)
+    }
+
     /// Returns command specifications in deterministic canonical-name order.
     pub fn specs(&self) -> Vec<CommandSpec> {
         self.inner.specs()
@@ -791,10 +994,23 @@ impl CommandRegistry {
         let RegisteredCommand::Caller(handler) = prepared.handler else {
             return Err(command_registry_error("shared commands require execute"));
         };
-        handler
+        let command_name = prepared.invocation.command_name.as_str();
+        let confirmation = handler.confirmation(&prepared.invocation);
+        if confirmation == CommandConfirmation::Preview {
+            caller.discard_confirmation();
+        }
+        let mut confirmation_owner =
+            caller.bind_confirmation_owner(command_name, confirmation);
+        let result = handler
             .execute(scope, caller, ctx, &prepared.invocation)
-            .await
-    }
+            .await;
+        if let Ok(result) = &result {
+            if confirmation == CommandConfirmation::Preview && !result.output.is_error {
+                confirmation_owner.keep_preview();
+            }
+        }
+        result
+}
 }
 
 fn is_command_name(name: &str) -> bool {
@@ -980,6 +1196,124 @@ pub struct SegmentedSource<'a> {
     pub key: &'a str,
     pub candidates: &'a [SegmentedCandidate],
     pub list_separator: Option<char>,
+}
+
+/// Descriptor-scoped safe completion values supplied by a caller-bound command.
+///
+/// Spec: PROTO-API-08
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandInputSource {
+    pub key: &'static str,
+    pub candidates: Vec<SegmentedCandidate>,
+    pub list_separator: Option<char>,
+}
+
+#[derive(Clone, Default)]
+pub struct CommandInputs {
+    commands: Vec<CommandInputEntry>,
+}
+
+#[derive(Clone)]
+struct CommandInputEntry {
+    command: Arc<dyn CallerCommand>,
+    sources: Vec<CommandInputSource>,
+}
+
+impl CommandInputs {
+    /// Iterates all acquired sources. For completion, prefer `completion_sources` so keys stay
+    /// scoped to the command selected by the input.
+    pub fn sources(&self) -> impl Iterator<Item = &CommandInputSource> {
+        self.commands
+            .iter()
+            .flat_map(|command| command.sources.iter())
+    }
+
+    fn sources_for_input<'a>(
+        &'a self,
+        input: &str,
+    ) -> impl Iterator<Item = &'a CommandInputSource> + 'a {
+        let classification = parser::classify_command_name_word(input);
+        let sources = classification
+            .as_ref()
+            .filter(|classification| !classification.ambiguous)
+            .and_then(|classification| {
+                self.commands
+                    .iter()
+                    .find(|entry| {
+                        command_matches_classification(
+                            &classification.decoded_name,
+                            classification.ambiguous,
+                            entry.command.spec(),
+                        )
+                    })
+                    .map(|entry| entry.sources.as_slice())
+            })
+            .unwrap_or(&[]);
+        sources.iter()
+    }
+
+    /// Projects only the selected command's sources into the shared pure completion API.
+    pub fn completion_sources(&self, input: &str) -> Vec<SegmentedSource<'_>> {
+        self.sources_for_input(input)
+            .map(|source| SegmentedSource {
+                key: source.key,
+                candidates: &source.candidates,
+                list_separator: source.list_separator,
+            })
+            .collect()
+    }
+
+    /// Applies caller-specific history refinement without allowing eligibility to be widened.
+    pub fn history(&self, input: &str, eligibility: CommandHistory) -> CommandHistory {
+        let Some(classification) = parser::classify_command_name_word(input) else {
+            return eligibility;
+        };
+        self.commands
+            .iter()
+            .filter(|entry| {
+                command_matches_classification(
+                    &classification.decoded_name,
+                    classification.ambiguous,
+                    entry.command.spec(),
+                )
+            })
+            .fold(eligibility, |history, entry| {
+                let spec = entry.command.spec();
+                let policy = command_input_policy(input, std::slice::from_ref(spec)).history;
+                let available = restrictive_history(eligibility, policy);
+                let refined = entry
+                    .command
+                    .refine_history(input, &entry.sources, available);
+                restrictive_history(history, restrictive_history(available, refined))
+            })
+    }
+}
+
+fn restrictive_history(left: CommandHistory, right: CommandHistory) -> CommandHistory {
+    match (left, right) {
+        (CommandHistory::None, _) | (_, CommandHistory::None) => CommandHistory::None,
+        (CommandHistory::Process, _) | (_, CommandHistory::Process) => CommandHistory::Process,
+        _ => CommandHistory::Persistent,
+    }
+}
+
+fn command_matches_classification(name: &str, ambiguous: bool, spec: &CommandSpec) -> bool {
+    if ambiguous {
+        spec.name.starts_with(name) || spec.aliases.iter().any(|alias| alias.starts_with(name))
+    } else {
+        spec.name == name || spec.aliases.iter().any(|alias| alias == name)
+    }
+}
+
+/// Invocation-specific classification for caller-bound preview confirmations.
+///
+/// Spec: PROTO-API-08
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CommandConfirmation {
+    #[default]
+    None,
+    Preview,
+    Confirm,
 }
 
 /// Precomputed safe completion values projected from one model catalog snapshot.

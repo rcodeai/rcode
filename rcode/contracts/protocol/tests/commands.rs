@@ -6,16 +6,17 @@ use async_trait::async_trait;
 use rcode_core::{CoreError, CoreResult, Scope};
 use rcode_protocol::{
     classify_command_name, command_input_policy, complete_input, complete_input_with_catalog,
-    complete_input_with_segments, model_catalog_completion_candidates,
-    parse_command, scan_status_template, session_directory_label, short_session_id, CallerCommand,
+    complete_input_with_segments, model_catalog_completion_candidates, parse_command,
+    scan_status_template, session_directory_label, short_session_id, CallerCommand,
     CallerCommandResult, CommandArgCardinality, CommandArgKind, CommandArgSpec, CommandArgument,
     CommandByteSpan, CommandCaller, CommandCandidateSource, CommandCandidateValue, CommandChoice,
-    CommandCompletionContext, CommandContext, CommandFeedback, CommandGrammar, CommandHistory,
-    CommandInputPolicy, CommandInvocation, CommandKind, CommandOptionArity, CommandOptionOccurrence,
-    CommandOptionSpec, CommandOutput, CommandRegistry, CommandSpec, CommandTerminal,
-    CompletionCandidate, CompletionResult, CompletionSession, ModelCatalogSnapshot,
-    ModelCatalogStatus, OperationContext, OperationId, OperationIdIssuer, OperationSource,
-    Presentation, PresentationTarget, ProviderModelCatalog, ProviderModelInfo, SegmentBoundary,
+    CommandCompletionContext, CommandConfirmation, CommandContext, CommandFeedback,
+    CommandGrammar, CommandHistory, CommandInputPolicy, CommandInputSource,
+    CommandInvocation, CommandKind, CommandOptionArity, CommandOptionOccurrence, CommandOptionSpec,
+    CommandOutput, CommandRegistry, CommandSpec, CommandTerminal, CompletionCandidate,
+    CompletionResult, CompletionSession, ModelCatalogSnapshot, ModelCatalogStatus,
+    OperationContext, OperationId, OperationIdIssuer, OperationSource, Presentation,
+    PresentationTarget, ProviderModelCatalog, ProviderModelInfo, SegmentBoundary,
     SegmentedCandidate, SegmentedSource, SessionId, SharedCommand, StatusTemplateToken,
     ThinkingLevel,
 };
@@ -4612,4 +4613,395 @@ fn command_caller_preserves_operation_source() {
 
     let caller = CommandCaller::with_source(OperationSource::Watcher);
     assert_eq!(caller.source(), OperationSource::Watcher);
+}
+
+struct InputSourceCallerCommand {
+    spec: CommandSpec,
+    source: CommandInputSource,
+    refinements: Mutex<Vec<(String, usize, CommandHistory)>>,
+    input_source_calls: Mutex<usize>,
+}
+
+#[async_trait]
+impl CallerCommand for InputSourceCallerCommand {
+    fn spec(&self) -> &CommandSpec {
+        &self.spec
+    }
+
+    fn checkpoint_sources(&self, _scope: &Scope) -> Vec<CommandInputSource> {
+        vec![self.source.clone()]
+    }
+
+    async fn input_sources(&self, _scope: &Scope) -> Vec<CommandInputSource> {
+        *self
+            .input_source_calls
+            .lock()
+            .expect("input source call lock") += 1;
+        vec![self.source.clone()]
+    }
+
+    fn refine_history(
+        &self,
+        input: &str,
+        sources: &[CommandInputSource],
+        eligibility: CommandHistory,
+    ) -> CommandHistory {
+        self.refinements
+            .lock()
+            .expect("history refinement lock")
+            .push((input.to_string(), sources.len(), eligibility));
+        CommandHistory::Persistent
+    }
+
+    async fn execute(
+        &self,
+        _scope: &Scope,
+        _caller: &mut CommandCaller,
+        _ctx: &CommandContext,
+        _invocation: &CommandInvocation,
+    ) -> CoreResult<CallerCommandResult> {
+        Ok(CallerCommandResult {
+            operation_id: None,
+            output: CommandOutput {
+                content: String::new(),
+                is_error: false,
+                extra: Map::new(),
+                presentation: None,
+            },
+        })
+    }
+}
+
+fn input_source(value: &str) -> CommandInputSource {
+    CommandInputSource {
+        key: "targets",
+        candidates: vec![SegmentedCandidate {
+            value: value.to_string(),
+            boundaries: Vec::new(),
+            label: value.to_string(),
+            description: "safe target".to_string(),
+        }],
+        list_separator: None,
+    }
+}
+
+fn input_source_spec(name: &str, aliases: &[&str], history: CommandHistory) -> CommandSpec {
+    let mut spec = command_spec(
+        name,
+        aliases,
+        "/command <target>",
+        "complete a target",
+        vec![arg_with_source(
+            "target",
+            CommandArgKind::Token,
+            CommandArgCardinality::Required,
+            Some(CommandCandidateSource::Context {
+                key: "targets".to_string(),
+            }),
+        )],
+    );
+    spec.input_policy.history = history;
+    spec
+}
+
+#[test]
+fn caller_input_sources_are_command_scoped_and_history_never_widens() {
+    let registry = CommandRegistry::new();
+    let alpha = Arc::new(InputSourceCallerCommand {
+        spec: input_source_spec("/alpha", &["/a"], CommandHistory::Process),
+        source: input_source("alpha-target"),
+        refinements: Mutex::new(Vec::new()),
+        input_source_calls: Mutex::new(0),
+    });
+    let beta = Arc::new(InputSourceCallerCommand {
+        spec: input_source_spec("/beta", &[], CommandHistory::Persistent),
+        source: input_source("beta-target"),
+        refinements: Mutex::new(Vec::new()),
+        input_source_calls: Mutex::new(0),
+    });
+    registry
+        .register_caller(Arc::clone(&alpha) as Arc<dyn CallerCommand>)
+        .expect("alpha caller command must register");
+    registry
+        .register_caller(Arc::clone(&beta) as Arc<dyn CallerCommand>)
+        .expect("beta caller command must register");
+
+    let scope = Scope::new_root(Map::new());
+    let inputs = poll_ready(registry.command_inputs(&scope, "/alpha al"));
+    assert_eq!(*alpha.input_source_calls.lock().unwrap(), 1);
+    assert_eq!(*beta.input_source_calls.lock().unwrap(), 0);
+    let checkpoint_inputs = registry.checkpoint_inputs(&scope);
+    let context = CommandCompletionContext::default();
+    let specs = registry.specs();
+
+    let alpha_input = "/alpha al";
+    let alpha_sources = inputs.completion_sources(alpha_input);
+    assert_eq!(alpha_sources.len(), 1);
+    let alpha_completion = rcode_protocol::complete_input_with_sources(
+        alpha_input,
+        alpha_input.len(),
+        &specs,
+        &context,
+        &alpha_sources,
+    )
+    .expect("alpha target completion must be available");
+    assert!(alpha_completion
+        .candidates
+        .iter()
+        .any(|candidate| candidate.insert_text == "alpha-target"));
+    assert!(!alpha_completion
+        .candidates
+        .iter()
+        .any(|candidate| candidate.insert_text == "beta-target"));
+
+    let beta_input = "/beta be";
+    assert!(inputs.completion_sources(beta_input).is_empty());
+    let beta_inputs = poll_ready(registry.command_inputs(&scope, beta_input));
+    let beta_sources = beta_inputs.completion_sources(beta_input);
+    assert_eq!(beta_sources.len(), 1);
+    assert_eq!(beta_sources[0].candidates[0].value, "beta-target");
+    assert_eq!(*beta.input_source_calls.lock().unwrap(), 1);
+    assert!(inputs.completion_sources("/unrelated al").is_empty());
+    let malformed = "/a 'unfinished";
+    let malformed_inputs = poll_ready(registry.command_inputs(&scope, malformed));
+    assert_eq!(*alpha.input_source_calls.lock().unwrap(), 2);
+    assert_eq!(*beta.input_source_calls.lock().unwrap(), 1);
+    assert_eq!(
+        malformed_inputs
+            .completion_sources(malformed)
+            .first()
+            .expect("an alias remains identifiable with malformed arguments")
+            .candidates[0]
+            .value,
+        "alpha-target"
+    );
+    assert_eq!(
+        checkpoint_inputs
+            .completion_sources("/alpha al")[0]
+            .candidates[0]
+            .value,
+        "alpha-target"
+    );
+
+    assert!(registry.parse(malformed).is_err());
+    assert_eq!(
+        malformed_inputs.history(malformed, CommandHistory::Persistent),
+        CommandHistory::Process
+    );
+    assert_eq!(
+        malformed_inputs.history(malformed, CommandHistory::None),
+        CommandHistory::None
+    );
+    let refinements = alpha
+        .refinements
+        .lock()
+        .expect("history refinement lock");
+    assert_eq!(refinements.len(), 2);
+    assert_eq!(refinements[0], (malformed.to_string(), 1, CommandHistory::Process));
+    assert_eq!(refinements[1], (malformed.to_string(), 1, CommandHistory::None));
+}
+
+struct ConfirmationCallerCommand {
+    spec: CommandSpec,
+}
+
+#[async_trait]
+impl CallerCommand for ConfirmationCallerCommand {
+    fn spec(&self) -> &CommandSpec {
+        &self.spec
+    }
+
+    fn confirmation(&self, invocation: &CommandInvocation) -> CommandConfirmation {
+        match invocation.arguments.first().map(|argument| argument.value.as_str()) {
+            Some("preview" | "empty" | "preview-error") => CommandConfirmation::Preview,
+            Some("confirm") => CommandConfirmation::Confirm,
+            _ => CommandConfirmation::None,
+        }
+    }
+
+    async fn execute(
+        &self,
+        _scope: &Scope,
+        caller: &mut CommandCaller,
+        _ctx: &CommandContext,
+        invocation: &CommandInvocation,
+    ) -> CoreResult<CallerCommandResult> {
+        let (content, is_error) = match invocation.arguments[0].value.as_str() {
+            "preview" => {
+                caller.set_confirmation(format!("capability:{}", self.spec.name));
+                ("preview".to_string(), false)
+            }
+            "empty" => ("empty".to_string(), false),
+            "preview-error" => {
+                caller.set_confirmation(format!("capability:{}", self.spec.name));
+                ("preview-error".to_string(), true)
+            }
+            "ordinary" => {
+                caller.set_confirmation(String::from("not-a-preview"));
+                ("ordinary".to_string(), false)
+            }
+            "confirm" => (
+                caller
+                    .take_confirmation::<String>()
+                    .unwrap_or_else(|| "missing".to_string()),
+                false,
+            ),
+            value => (value.to_string(), false),
+        };
+        Ok(CallerCommandResult {
+            operation_id: None,
+            output: CommandOutput {
+                content,
+                is_error,
+                extra: Map::new(),
+                presentation: None,
+            },
+        })
+    }
+}
+
+#[test]
+fn caller_confirmations_are_typed_single_use_and_command_owned() {
+    let registry = CommandRegistry::new();
+    registry
+        .register_caller(Arc::new(ConfirmationCallerCommand {
+            spec: caller_spec("/alpha", &["/a"]),
+        }))
+        .expect("alpha confirmation command must register");
+    registry
+        .register_caller(Arc::new(ConfirmationCallerCommand {
+            spec: caller_spec("/beta", &[]),
+        }))
+        .expect("beta confirmation command must register");
+    assert_eq!(
+        registry.confirmation("/alpha preview"),
+        CommandConfirmation::Preview
+    );
+    assert_eq!(
+        registry.confirmation("/alpha confirm"),
+        CommandConfirmation::Confirm
+    );
+    assert_eq!(
+        registry.confirmation("/alpha \"preview"),
+        CommandConfirmation::None
+    );
+    assert_eq!(
+        registry.confirmation("/alpha preview extra"),
+        CommandConfirmation::None
+    );
+    assert_eq!(registry.confirmation("/help"), CommandConfirmation::None);
+
+    let scope = Scope::new_root(Map::new());
+    let context = CommandContext::default();
+    let mut caller = CommandCaller::default();
+    caller.insert(41_u8);
+    let preview = poll_ready(registry.execute_caller(
+        &scope,
+        &mut caller,
+        &context,
+        registry
+            .prepare("/a preview")
+            .expect("an alias preview must strictly prepare"),
+    ))
+    .expect("the preview must execute");
+    assert_eq!(preview.output.content, "preview");
+    assert!(caller.has_confirmation());
+    assert_eq!(caller.take::<u8>(), Some(41));
+    let no_token_preview = poll_ready(registry.execute_caller(
+        &scope,
+        &mut caller,
+        &context,
+        registry
+            .prepare("/alpha empty")
+            .expect("the empty preview must strictly prepare"),
+    ))
+    .expect("the empty preview must execute");
+    assert_eq!(no_token_preview.output.content, "empty");
+    assert!(!caller.has_confirmation());
+
+    poll_ready(registry.execute_caller(
+        &scope,
+        &mut caller,
+        &context,
+        registry
+            .prepare("/alpha preview")
+            .expect("the replacement preview must strictly prepare"),
+    ))
+    .expect("the replacement preview must execute");
+    assert!(caller.has_confirmation());
+
+    let other_command = poll_ready(registry.execute_caller(
+        &scope,
+        &mut caller,
+        &context,
+        registry
+            .prepare("/beta confirm")
+            .expect("the other command must strictly prepare"),
+    ))
+    .expect("the other command must execute");
+    assert_eq!(other_command.output.content, "missing");
+    assert!(caller.has_confirmation());
+
+    let confirmation = poll_ready(registry.execute_caller(
+        &scope,
+        &mut caller,
+        &context,
+        registry
+            .prepare("/alpha confirm")
+            .expect("the owner command must strictly prepare"),
+    ))
+    .expect("the confirmation must execute");
+    assert_eq!(confirmation.output.content, "capability:/alpha");
+    assert!(!caller.has_confirmation());
+
+    let repeated = poll_ready(registry.execute_caller(
+        &scope,
+        &mut caller,
+        &context,
+        registry
+            .prepare("/alpha confirm")
+            .expect("the repeated command must strictly prepare"),
+    ))
+    .expect("the repeated command must execute");
+    assert_eq!(repeated.output.content, "missing");
+    let failed_preview = poll_ready(registry.execute_caller(
+        &scope,
+        &mut caller,
+        &context,
+        registry
+            .prepare("/alpha preview-error")
+            .expect("the failing preview must strictly prepare"),
+    ))
+    .expect("the failing preview returns an error presentation");
+    assert!(failed_preview.output.is_error);
+    assert!(!caller.has_confirmation());
+
+    poll_ready(registry.execute_caller(
+        &scope,
+        &mut caller,
+        &context,
+        registry
+            .prepare("/alpha ordinary")
+            .expect("the ordinary form must strictly prepare"),
+    ))
+    .expect("the ordinary form must execute");
+    assert!(!caller.has_confirmation());
+
+
+    caller.insert(99_u8);
+    poll_ready(registry.execute_caller(
+        &scope,
+        &mut caller,
+        &context,
+        registry
+            .prepare("/alpha preview")
+            .expect("the next preview must strictly prepare"),
+    ))
+    .expect("the next preview must execute");
+    caller.discard_confirmation();
+    assert!(!caller.has_confirmation());
+    assert_eq!(caller.take::<u8>(), Some(99));
+
+    caller.set_confirmation(String::from("unbound"));
+    assert!(!caller.has_confirmation());
 }

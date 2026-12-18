@@ -47,14 +47,15 @@ fn apply_tui_test_view(
         shared: SharedFrontendTemplates::default(),
     };
     let command_specs = crate::commands::completion_specs(None, true);
-    let config_paths: rcode_config_command::ConfigCompletionPaths = Default::default();
+    let command_inputs = Arc::new(Default::default());
     let active_turns = std::collections::HashMap::new();
     let busy = std::collections::HashSet::new();
     let status_items = std::collections::BTreeMap::new();
     let view = crate::surface::UiView {
         config: &resolved,
         command_specs: &command_specs,
-        config_paths: &config_paths,
+        command_inputs: Arc::clone(&command_inputs),
+        registered_caller_spellings: &std::collections::HashSet::new(),
         model_catalog: Arc::new(Default::default()),
         sessions: &[],
         preferred_session_directory: None,
@@ -212,73 +213,25 @@ fn hint_row<'a>(rows: &'a [String], hint: &str) -> &'a str {
         .expect("private scroll hint is visible")
 }
 
+
 #[test]
-fn config_completion_actions_confirm_and_safe_description_are_rendered() {
+fn unregistered_config_command_has_no_completion() {
     let config = CliConfig::default();
     let (mut surface, _) = test_surface(&config, 100, 20);
-    let config_paths = [(
-        rcode_protocol::SegmentedCandidate {
-            value: "frontend.cli.enable_mouse_scroll".to_string(),
-            boundaries: vec![
-                rcode_protocol::SegmentBoundary {
-                    end: 9,
-                    description: "browse nested settings",
-                },
-                rcode_protocol::SegmentBoundary {
-                    end: 13,
-                    description: "browse nested settings",
-                },
-            ],
-            label: "frontend.cli.enable_mouse_scroll".to_string(),
-            description: "enable mouse-wheel scrolling".to_string(),
-        },
-        "enable mouse-wheel scrolling",
-    )]
-    .into_iter()
-    .collect::<rcode_config_command::ConfigCompletionPaths>();
-    let resolved = crate::config::ResolvedFrontendConfig {
-        cli: config,
-        shared: SharedFrontendTemplates::default(),
-    };
-    let command_specs = crate::commands::completion_specs(None, true);
-    let active_turns = std::collections::HashMap::new();
-    let busy = std::collections::HashSet::new();
-    let status_items = std::collections::BTreeMap::new();
-    let view = crate::surface::UiView {
-        config: &resolved,
-        command_specs: &command_specs,
-        config_paths: &config_paths,
-        model_catalog: std::sync::Arc::new(Default::default()),
-        sessions: &[],
-        preferred_session_directory: None,
-        history: &[],
-        focused: None,
-        show_thinking: false,
-        prompt_explicit: false,
-        status_items: &status_items,
-        active_turns: &active_turns,
-        busy: &busy,
-    };
-    surface.model.apply_view(&view);
+    apply_tui_test_view(&mut surface, &config, false);
 
+    assert!(!surface
+        .model
+        .completion_specs
+        .iter()
+        .any(|spec| spec.name == "/config"));
     surface.model.input = "/config ".to_string();
     surface.model.cursor = surface.model.input.chars().count();
-    let actions = rendered(&draw_rows(&mut surface));
-    for action in ["show", "status", "set", "unset", "save"] {
-        assert!(actions.contains(action), "the /config {action} action is visible");
-    }
-
-    surface.model.input = "/config save con".to_string();
-    surface.model.cursor = surface.model.input.chars().count();
-    let confirmation = rendered(&draw_rows(&mut surface));
-    assert!(confirmation.contains("confirm"));
-
-    surface.model.input = "/config show frontend.cli.enable_mouse_scroll".to_string();
-    surface.model.cursor = surface.model.input.chars().count();
-    let description = rendered(&draw_rows(&mut surface));
-    assert!(description.contains("enable mouse-wheel scrolling"));
+    assert!(surface
+        .model
+        .completion_popup()
+        .map_or(true, |popup| popup.candidates.is_empty()));
 }
-
 #[test]
 fn fallback_command_descriptions_render_in_completion_popup() {
     let config = CliConfig::default();
@@ -2176,7 +2129,10 @@ async fn cli_api_06_subagent_completion_tracks_live_children_and_preserves_bare_
         .expect("full child ID is a completion candidate");
     assert!(candidate.label.contains("researcher"));
     assert!(candidate.label.contains("running"));
-    assert_eq!(candidate.description, "inspect inherited context");
+    assert_eq!(
+        candidate.description,
+        "researcher · running — inspect inherited context"
+    );
     let selected_child_index = initial
         .candidates
         .iter()
@@ -2190,7 +2146,7 @@ async fn cli_api_06_subagent_completion_tracks_live_children_and_preserves_bare_
     surface.set_subagents(&[
         subagent_summary("child-zero", true),
         subagent_summary("child-one", true),
-        replacement,
+        replacement.clone(),
     ]);
     let refreshed = surface
         .model
@@ -2203,7 +2159,10 @@ async fn cli_api_06_subagent_completion_tracks_live_children_and_preserves_bare_
         .expect("new full child ID is available without editing");
     assert!(candidate.label.contains("writer"));
     assert!(candidate.label.contains("not running"));
-    assert_eq!(candidate.description, "summarize the result");
+    assert_eq!(
+        candidate.description,
+        "writer · not running — summarize the result"
+    );
     assert_eq!(
         refreshed
             .candidates
@@ -2216,6 +2175,19 @@ async fn cli_api_06_subagent_completion_tracks_live_children_and_preserves_bare_
         .candidates
         .iter()
         .any(|candidate| candidate.insert_text == "child-zero"));
+    surface.set_subagents(&[subagent_summary("child-one", true), replacement]);
+    let after_candidate_removal = surface
+        .model
+        .completion_popup()
+        .expect("remaining children stay in completion");
+    assert_eq!(
+        after_candidate_removal
+            .candidates
+            .get(surface.model.selected_index)
+            .expect("selection remains on an existing child")
+            .insert_text,
+        "child-two"
+    );
 
     assert_eq!(
         process_inputs_again(&mut surface, vec![key(KeyCode::Tab, KeyModifiers::NONE)]).await,
@@ -2223,6 +2195,87 @@ async fn cli_api_06_subagent_completion_tracks_live_children_and_preserves_bare_
     );
     assert_eq!(surface.model.input.trim_end(), "/subagent child-two");
 }
+#[tokio::test]
+async fn cli_api_06_subagent_completion_keeps_children_without_valid_task_summaries() {
+    let config = CliConfig::default();
+    let (mut surface, _) = test_surface(&config, 100, 20);
+    let mut stopped_without_summary = subagent_summary("stopped-no-summary", false);
+    stopped_without_summary.task_summary = None;
+    let mut blank_summary = subagent_summary("blank-summary", false);
+    blank_summary.task_summary = Some(" \t\n ".to_string());
+    let mut control_bearing_summary = subagent_summary("control-summary", true);
+    control_bearing_summary.task_summary = Some("inspect inherited\ncontext".to_string());
+    surface.set_subagents(&[
+        stopped_without_summary,
+        blank_summary,
+        control_bearing_summary,
+    ]);
+    surface.model.input = "/subagent ".to_string();
+    surface.model.cursor = surface.model.input.chars().count();
+
+    let popup = surface
+        .model
+        .completion_popup()
+        .expect("subagent completion remains available");
+    for id in ["stopped-no-summary", "blank-summary"] {
+        let candidate = popup
+            .candidates
+            .iter()
+            .find(|candidate| candidate.insert_text == id)
+            .unwrap_or_else(|| panic!("candidate for {id} remains available"));
+        assert_eq!(candidate.description, "researcher · not running");
+    }
+    let control_bearing_candidate = popup
+        .candidates
+        .iter()
+        .find(|candidate| candidate.insert_text == "control-summary")
+        .expect("control-bearing task summary remains available");
+    assert_eq!(
+        control_bearing_candidate.description,
+        "researcher · running — inspect inherited context"
+    );
+}
+
+#[tokio::test]
+async fn cli_api_06_subagent_completion_shortens_labels_but_inserts_full_ids() {
+    let config = CliConfig::default();
+    let (mut surface, _) = test_surface(&config, 100, 20);
+    let long_id = format!("child-agent-{}", "0123456789abcdef".repeat(4));
+    let mut summary = subagent_summary(&long_id, true);
+    summary.role = Some("reviewer".to_string());
+    summary.task_summary = Some("inspect inherited context".to_string());
+    surface.set_subagents(&[summary]);
+    surface.model.input = "/subagent child-agent-".to_string();
+    surface.model.cursor = surface.model.input.chars().count();
+
+    let popup = surface
+        .model
+        .completion_popup()
+        .expect("partial child ID opens completion");
+    let candidate = popup
+        .candidates
+        .iter()
+        .find(|candidate| candidate.insert_text == long_id)
+        .expect("full child ID is the completion insertion");
+    let short_id =
+        rcode_protocol::short_session_id(&rcode_protocol::SessionId::new(long_id.clone()));
+    assert_eq!(
+        candidate.label,
+        format!("{short_id} · reviewer · running")
+    );
+    assert_eq!(candidate.insert_text, long_id);
+
+    assert_eq!(
+        process_inputs_again(&mut surface, vec![key(KeyCode::Tab, KeyModifiers::NONE)]).await,
+        None
+    );
+    assert_eq!(
+        surface.model.input.trim_end(),
+        format!("/subagent {long_id}")
+    );
+}
+
+
 
 
 #[tokio::test]

@@ -2,7 +2,10 @@
 //! `CTR-INV-07`).
 
 use std::collections::VecDeque;
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite};
+use std::future::poll_fn;
+use std::pin::Pin;
+use std::task::Poll;
+use tokio::io::{AsyncBufRead, AsyncWrite, ReadBuf};
 
 /// Boxed input side of an interactive terminal (`CTR-INV-07`).
 pub(crate) type BoxedTerminalInput = Box<dyn AsyncBufRead + Unpin + Send>;
@@ -21,6 +24,8 @@ pub struct CliIo {
     pub output: Box<dyn AsyncWrite + Unpin + Send>,
 }
 
+const LINE_READ_BUFFER_SIZE: usize = 4096;
+
 /// Incremental UTF-8 line reader that is safe to drop between reads.
 ///
 /// `AsyncBufReadExt::read_line` may lose partially buffered bytes when cancelled. The
@@ -29,6 +34,7 @@ pub struct CliIo {
 /// first-byte generation.
 pub(crate) struct LineReader {
     input: BoxedTerminalInput,
+    read_buffer: [u8; LINE_READ_BUFFER_SIZE],
     pending: Vec<u8>,
     // Outer `None` means no first byte yet; `Some(None)` means it arrived while unarmed.
     pending_generation: Option<Option<u64>>,
@@ -39,6 +45,7 @@ impl LineReader {
     pub(crate) fn new(input: BoxedTerminalInput) -> Self {
         Self {
             input,
+            read_buffer: [0; LINE_READ_BUFFER_SIZE],
             pending: Vec::new(),
             pending_generation: None,
             queued: VecDeque::new(),
@@ -49,7 +56,7 @@ impl LineReader {
     #[cfg(test)]
     pub(crate) async fn next_line(&mut self) -> std::io::Result<Option<String>> {
         Ok(self
-            .next_line_with_generation(None)
+            .next_line_with_generation(|| None)
             .await?
             .map(|(line, _)| line))
     }
@@ -57,46 +64,65 @@ impl LineReader {
     /// Returns a line with the generation active when its first byte was read.
     pub(crate) async fn next_line_with_generation(
         &mut self,
-        preview_generation: Option<u64>,
+        preview_generation: impl Fn() -> Option<u64>,
     ) -> std::io::Result<Option<(String, Option<u64>)>> {
         if let Some(line) = self.queued.pop_front() {
             return Ok(Some(line));
         }
         loop {
-            let consumed = {
-                let available = self.input.fill_buf().await?;
-                if available.is_empty() {
-                    if self.pending.is_empty() {
-                        return Ok(None);
+            // Sample inside each poll, before polling the reader. A Pending poll does not
+            // receive bytes, and the next poll samples again before any successful read.
+            let read = poll_fn(|cx| {
+                let generation_at_poll = preview_generation();
+                let input = &mut self.input;
+                let read_buffer = &mut self.read_buffer;
+                let pending = &mut self.pending;
+                let pending_generation = &mut self.pending_generation;
+                let queued = &mut self.queued;
+                let mut read_buffer = ReadBuf::new(read_buffer);
+                match Pin::new(input.as_mut()).poll_read(cx, &mut read_buffer) {
+                    Poll::Pending => Poll::Pending,
+                    Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+                    Poll::Ready(Ok(())) if read_buffer.filled().is_empty() => {
+                        Poll::Ready(Ok(false))
                     }
-                    let generation = self.pending_generation.take().unwrap_or(preview_generation);
-                    return Ok(Some((take_line(&mut self.pending), generation)));
-                }
-
-                let consumed = available.len();
-                let mut start = 0;
-                while let Some(relative_newline) =
-                    available[start..].iter().position(|byte| *byte == b'\n')
-                {
-                    if self.pending_generation.is_none() {
-                        self.pending_generation = Some(preview_generation);
+                    Poll::Ready(Ok(())) => {
+                        let available = read_buffer.filled();
+                        let mut start = 0;
+                        while let Some(relative_newline) =
+                            available[start..].iter().position(|byte| *byte == b'\n')
+                        {
+                            if pending_generation.is_none() {
+                                *pending_generation = Some(generation_at_poll);
+                            }
+                            let newline = start + relative_newline;
+                            pending.extend_from_slice(&available[start..newline]);
+                            let generation =
+                                pending_generation.take().unwrap_or(generation_at_poll);
+                            queued.push_back((take_line(pending), generation));
+                            start = newline + 1;
+                        }
+                        if start < available.len() {
+                            if pending_generation.is_none() {
+                                *pending_generation = Some(generation_at_poll);
+                            }
+                            pending.extend_from_slice(&available[start..]);
+                        }
+                        Poll::Ready(Ok(true))
                     }
-                    let newline = start + relative_newline;
-                    self.pending.extend_from_slice(&available[start..newline]);
-                    let generation = self.pending_generation.take().unwrap_or(preview_generation);
-                    self.queued
-                        .push_back((take_line(&mut self.pending), generation));
-                    start = newline + 1;
                 }
-                if start < available.len() {
-                    if self.pending_generation.is_none() {
-                        self.pending_generation = Some(preview_generation);
-                    }
-                    self.pending.extend_from_slice(&available[start..]);
+            })
+            .await?;
+            if !read {
+                if self.pending.is_empty() {
+                    return Ok(None);
                 }
-                consumed
-            };
-            self.input.consume(consumed);
+                let generation = self
+                    .pending_generation
+                    .take()
+                    .unwrap_or_else(|| preview_generation());
+                return Ok(Some((take_line(&mut self.pending), generation)));
+            }
             if let Some(line) = self.queued.pop_front() {
                 return Ok(Some(line));
             }
@@ -115,6 +141,7 @@ fn take_line(pending: &mut Vec<u8>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Arc, Mutex};
     use tokio::io::{AsyncWriteExt, BufReader};
 
     fn reader_from(stream: tokio::io::DuplexStream) -> LineReader {
@@ -179,17 +206,17 @@ mod tests {
         peer.write_all(b"first\nprefetched\n").await.unwrap();
 
         assert_eq!(
-            reader.next_line_with_generation(None).await.unwrap(),
+            reader.next_line_with_generation(|| None).await.unwrap(),
             Some(("first".to_string(), None))
         );
         assert_eq!(
-            reader.next_line_with_generation(Some(7)).await.unwrap(),
+            reader.next_line_with_generation(|| Some(7)).await.unwrap(),
             Some(("prefetched".to_string(), None))
         );
 
         peer.write_all(b"fresh\n").await.unwrap();
         assert_eq!(
-            reader.next_line_with_generation(Some(7)).await.unwrap(),
+            reader.next_line_with_generation(|| Some(7)).await.unwrap(),
             Some(("fresh".to_string(), Some(7)))
         );
     }
@@ -198,10 +225,16 @@ mod tests {
     async fn partial_prefix_keeps_its_first_byte_generation() {
         let (client, mut peer) = tokio::io::duplex(64);
         let mut reader = reader_from(client);
+        let preview_generation = Arc::new(Mutex::new(None));
+        let first_poll_generation = Arc::clone(&preview_generation);
         peer.write_all(b"pre").await.unwrap();
 
         {
-            let pending = reader.next_line_with_generation(None);
+            let pending = reader.next_line_with_generation(move || {
+                *first_poll_generation
+                    .lock()
+                    .expect("preview generation lock")
+            });
             tokio::select! {
                 biased;
                 result = pending => panic!("incomplete line unexpectedly completed: {result:?}"),
@@ -209,10 +242,45 @@ mod tests {
             }
         }
 
+        *preview_generation.lock().expect("preview generation lock") = Some(7);
         peer.write_all(b"fix\n").await.unwrap();
         assert_eq!(
-            reader.next_line_with_generation(Some(7)).await.unwrap(),
+            reader
+                .next_line_with_generation(|| {
+                    *preview_generation
+                        .lock()
+                        .expect("preview generation lock")
+                })
+                .await
+                .unwrap(),
             Some(("prefix".to_string(), None))
+        );
+    }
+
+    #[tokio::test]
+    async fn pending_reads_sample_generation_when_bytes_arrive() {
+        let (client, mut peer) = tokio::io::duplex(64);
+        let mut reader = reader_from(client);
+        let preview_generation = Arc::new(Mutex::new(None));
+        let polled_generation = Arc::clone(&preview_generation);
+        let pending = reader.next_line_with_generation(move || {
+            *polled_generation
+                .lock()
+                .expect("preview generation lock")
+        });
+        tokio::pin!(pending);
+
+        tokio::select! {
+            biased;
+            result = &mut pending => panic!("read completed before input arrived: {result:?}"),
+            _ = tokio::task::yield_now() => {}
+        }
+
+        *preview_generation.lock().expect("preview generation lock") = Some(7);
+        peer.write_all(b"after-arm\n").await.unwrap();
+        assert_eq!(
+            pending.await.unwrap(),
+            Some(("after-arm".to_string(), Some(7)))
         );
     }
 

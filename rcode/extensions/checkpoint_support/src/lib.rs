@@ -1,8 +1,8 @@
-//! Shared durable checkpoint storage and its explicitly registered lifecycle.
+//! Discoverable durable checkpoint storage and its extension lifecycle.
 //!
 //! `rcode-core` owns the domain-free checkpoint contract but performs no filesystem I/O
-//! (`CORE-EXC-02`); this crate owns the file-backed backend plus the small `Extension`
-//! wrapper a composition registers exactly once (`CSP-API-01`, `CSP-DEC-01`, `CSP-DEC-02`).
+//! (`CORE-EXC-02`); this crate owns the file-backed backend and its `Extension` wrapper
+//! (`CSP-API-01`, `CSP-DEC-01`, `CSP-DEC-02`).
 //!
 //! Spec: CSP-API-01..08, CSP-INV-01..09
 
@@ -37,7 +37,7 @@ const EXTENSION_NAME: &str = "checkpoint_support";
 /// The extension is stateless for checkpoint participation (`CSP-API-01`): its stored
 /// owner registration and backend handles do not contain application checkpoint state.
 pub struct CheckpointSupport {
-    namespace: CheckpointNamespace,
+    namespace: Mutex<Option<CheckpointNamespace>>,
     owner_registration: Mutex<Option<OwnerRegistration>>,
     /// The opened backend, created and registered by `post_init` and released by `shutdown`.
     backend: Mutex<Option<Arc<FileCheckpointBackend>>>,
@@ -49,11 +49,25 @@ impl CheckpointSupport {
     /// The namespace is supplied here and never read from configuration, so two compositions
     /// cannot silently share a namespace by configuration accident (`CSP-API-02`).
     pub fn new(namespace: CheckpointNamespace) -> CoreResult<Self> {
-        Ok(Self {
-            namespace,
+        Ok(Self::with_namespace(Some(namespace)))
+    }
+
+    fn with_namespace(namespace: Option<CheckpointNamespace>) -> Self {
+        Self {
+            namespace: Mutex::new(namespace),
             owner_registration: Mutex::new(None),
             backend: Mutex::new(None),
-        })
+        }
+    }
+
+    async fn resolve_namespace(&self, scope: &Scope) -> CoreResult<CheckpointNamespace> {
+        let mut configured = self.namespace.lock().await;
+        if let Some(namespace) = configured.as_ref() {
+            return Ok(namespace.clone());
+        }
+        let namespace = scope.require_service::<CheckpointNamespace>()?.as_ref().clone();
+        *configured = Some(namespace.clone());
+        Ok(namespace)
     }
 }
 
@@ -81,6 +95,8 @@ impl Extension for CheckpointSupport {
     /// Registers the side-effect-free validator and normalized restart comparator before the
     /// core startup freeze. Backend activation is deferred to `post_init`, after validation.
     async fn init(&self, scope: &Scope) -> CoreResult<()> {
+        // Resolve discovery's composition-supplied namespace before any checkpoint I/O.
+        self.resolve_namespace(scope).await?;
         let context = ConfigResolutionContext::new(ProcessHomeDir.home());
         let registry =
             scope.get_or_init_service(|| Arc::new(BindingRegistry::new()));
@@ -149,9 +165,19 @@ impl Extension for CheckpointSupport {
                 retention_store.current(),
             )
         });
+        let namespace = self
+            .namespace
+            .lock()
+            .await
+            .clone()
+            .ok_or_else(|| {
+                CoreError::Config(
+                    "checkpoint namespace was not resolved during initialization".to_string(),
+                )
+            })?;
         let backend = Arc::new(
             FileCheckpointBackend::open(
-                self.namespace.clone(),
+                namespace,
                 config,
                 retention,
                 Arc::new(ProcessHomeDir),
@@ -197,3 +223,8 @@ impl Extension for CheckpointSupport {
     }
 }
 
+
+/// Static factory consumed by `rcode-build` discovery (`BLD-API-01`, `CSP-API-01`).
+pub fn create_extension() -> CoreResult<Arc<dyn Extension>> {
+    Ok(Arc::new(CheckpointSupport::with_namespace(None)))
+}

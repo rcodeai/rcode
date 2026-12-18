@@ -1,17 +1,16 @@
 use super::*;
 use rcode_config_contract::{
-    BindingRegistry, ConfigEditor, EditorError, EditorFuture,
-    EditorMutationFuture, EditorReply, FactDeclaration, FactKey, FieldAbsent, FieldDeclaration,
-    FieldKey, FieldNull, FieldPath, OwnerDeclaration, PartialSection, PersistenceSensitivity,
-    PresentationDeclaration, PresentationKey, SafePathCandidate, SaveConfirmationKey, SaveWarning,
-    SectionAbsent, SectionNull, UnknownFields,
+    BindingRegistry, ConfigEditor, EditorError, EditorFuture, EditorMutationFuture, EditorReply,
+    FactDeclaration, FactKey, FieldAbsent, FieldDeclaration, FieldKey, FieldNull, FieldPath,
+    OwnerDeclaration, PartialSection, PersistenceSensitivity, PresentationDeclaration,
+    PresentationKey, SaveConfirmationKey, SaveWarning, SectionAbsent, SectionNull, UnknownFields,
 };
-use rcode_core::{ConfigDocument, ConfigResolutionContext};
+use rcode_core::{CheckpointParticipation, ConfigDocument, ConfigResolutionContext};
 use rcode_protocol::{
-    command_input_policy, CommandCompletionContext, CommandHistory, CommandInputPolicy,
-    CommandInvocation, CommandKind, CommandOutput, CommandRegistry, CommandSpec, OperationContext,
-    OperationId, OperationIdIssuer, OperationSource, PresentationTarget, SegmentBoundary,
-    SegmentedSource, SharedCommand,
+    command_input_policy, parse_command, CommandCompletionContext, CommandConfirmation,
+    CommandContext, CommandHistory, CommandInputPolicy, CommandInputSource, CommandInvocation,
+    CommandRegistry, OperationId, OperationIdIssuer, OperationSource, PresentationTarget,
+    SegmentedSource, SegmentBoundary,
 };
 use std::future::Future;
 use std::sync::{Arc, Mutex};
@@ -23,7 +22,7 @@ fn invocation(input: &str) -> CommandInvocation {
 }
 
 #[test]
-fn shared_descriptor_keeps_the_strict_grammar_and_history_defaults() {
+fn descriptor_keeps_strict_grammar_and_default_history_policy() {
     let spec = config_command_spec();
     assert_eq!(spec.name, "/config");
     assert_eq!(spec.summary, "inspect or edit configuration");
@@ -73,10 +72,9 @@ fn shared_descriptor_keeps_the_strict_grammar_and_history_defaults() {
 }
 
 #[test]
-fn path_history_requires_an_exact_verified_owner_path_and_never_widens() {
-    let paths = verified_paths();
-    let command = config_command_spec();
-    let specs = [command];
+fn path_history_requires_exact_keyed_owner_metadata_and_never_widens() {
+    let command = ConfigCommand::new();
+    let sources = verified_sources();
     let persistent = CommandHistory::Persistent;
     let process = CommandHistory::Process;
 
@@ -84,8 +82,11 @@ fn path_history_requires_an_exact_verified_owner_path_and_never_widens() {
         r#"/config show "completion.\"quoted.key\"""#,
         r#"/config unset "completion.\"quoted.key\"""#,
     ] {
-        let eligibility = command_input_policy(input, &specs).history;
-        assert_eq!(paths.history(input, eligibility), persistent, "{input}");
+        assert_eq!(
+            command.refine_history(input, &sources, persistent),
+            persistent,
+            "{input}"
+        );
     }
     for input in [
         "/config show completion.quoted.key",
@@ -93,97 +94,202 @@ fn path_history_requires_an_exact_verified_owner_path_and_never_widens() {
         "/config unset completion.unknown",
         r#"/config show "completion.\"quoted.key\"" extra"#,
     ] {
-        assert_eq!(paths.history(input, persistent), process, "{input}");
+        assert_eq!(
+            command.refine_history(input, &sources, persistent),
+            process,
+            "{input}"
+        );
     }
-    assert_eq!(paths.history("/config show", persistent), persistent);
-    assert_eq!(paths.history("/config", persistent), persistent);
-    assert_eq!(paths.history("/config set key { private = true }", persistent), process);
-    assert_eq!(paths.history("/config set key", persistent), process);
-    assert_eq!(paths.history("/config show completion", CommandHistory::None), CommandHistory::None);
-    assert_eq!(paths.history("ordinary prompt", persistent), persistent);
-}
-
-#[test]
-fn save_recognition_uses_the_shared_strict_grammar() {
-    assert!(is_save_preview("/config save"));
-    assert!(!is_save_preview("/config save confirm"));
-    assert!(!is_save_preview("/config save unexpected"));
-    assert!(!is_save_preview("/config save \"unfinished"));
-
-    assert!(is_save_confirmation("/config save confirm"));
-    assert!(is_save_confirmation("/config save \"confirm\""));
-    assert!(!is_save_confirmation("/config save"));
-    assert!(!is_save_confirmation("/config save confirm extra"));
-    assert!(!is_save_confirmation("/other save confirm"));
-}
-
-#[test]
-fn safe_completion_uses_verified_metadata_without_an_editor() {
-    let scope = rcode_core::Scope::new_root(ConfigDocument::new());
-    let registry = metadata_registry();
-    scope.register_service(Arc::new(registry)).unwrap();
-
-    let paths = ConfigCompletionPaths::from_scope(&scope);
-    assert_eq!(paths.paths().len(), 1);
-    assert_eq!(paths.paths()[0].label, "completion.\"quoted.key\"");
-    assert_eq!(paths.paths()[0].description, "show the quoted setting");
-
-    let loaded = block_on(safe_completion_paths(&scope));
-    assert_eq!(loaded.paths(), paths.paths());
-
-    let exact = r#"/config show "completion.\"quoted.key\"""#;
-    assert_eq!(paths.history(exact, CommandHistory::Persistent), CommandHistory::Persistent);
+    assert_eq!(command.refine_history("/config show", &sources, persistent), persistent);
+    assert_eq!(command.refine_history("/config", &sources, persistent), persistent);
     assert_eq!(
-        paths.history("/config show completion.quoted.key", CommandHistory::Persistent),
-        CommandHistory::Process
+        command.refine_history("/config set key { private = true }", &sources, persistent),
+        process
+    );
+    assert_eq!(command.refine_history("/config set key", &sources, persistent), process);
+    assert_eq!(
+        command.refine_history("/config show completion", &sources, CommandHistory::None),
+        CommandHistory::None
+    );
+    assert_eq!(
+        command.refine_history("ordinary prompt", &sources, persistent),
+        persistent
+    );
+
+    let wrong_key = [CommandInputSource {
+        key: "unrelated",
+        candidates: sources[0].candidates.clone(),
+        list_separator: None,
+    }];
+    assert_eq!(
+        command.refine_history(
+            r#"/config show "completion.\"quoted.key\"""#,
+            &wrong_key,
+            persistent
+        ),
+        process
     );
 }
 
 #[test]
-fn editor_completion_error_does_not_fall_back_to_verified_metadata() {
+fn confirmation_classifier_only_marks_valid_config_save_invocations() {
+    let command = ConfigCommand::new();
+    assert_eq!(
+        command.confirmation(&invocation("/config save")),
+        CommandConfirmation::Preview
+    );
+    assert_eq!(
+        command.confirmation(&invocation("/config save confirm")),
+        CommandConfirmation::Confirm
+    );
+    assert_eq!(
+        command.confirmation(&invocation("/config status")),
+        CommandConfirmation::None
+    );
+
+    let spec = config_command_spec();
+    for input in [
+        "/config save unexpected",
+        "/config save \"unfinished",
+        "/config save confirm extra",
+        "/other save confirm",
+    ] {
+        assert!(parse_command(input, std::slice::from_ref(&spec)).is_err(), "{input}");
+    }
+}
+
+#[test]
+fn extension_composes_the_command_without_loader_and_has_no_fallback_when_absent() {
+    let vacant = CommandRegistry::new();
+    assert!(vacant.get("/config").is_none());
+
+    let extension = create_extension().unwrap();
+    assert_eq!(extension.name(), "config_command");
+    assert!(matches!(
+        extension.checkpoint_participation(),
+        CheckpointParticipation::Stateless
+    ));
+    let scope = rcode_core::Scope::new_root(ConfigDocument::new());
+    block_on(extension.init(&scope)).unwrap();
+    assert!(scope.service::<dyn ConfigEditor>().is_none());
+
+    let registry = scope.service::<CommandRegistry>().expect("root registry");
+    assert!(registry.get("/config").is_some());
+    assert_eq!(
+        registry
+            .specs()
+            .iter()
+            .filter(|spec| spec.name == "/config")
+            .count(),
+        1
+    );
+    let prepared = registry.prepare("/config status").unwrap();
+    let result = block_on(registry.execute_caller(
+        &scope,
+        &mut CommandCaller::default(),
+        &CommandContext::default(),
+        prepared,
+    ))
+    .unwrap();
+    assert!(result.output.is_error);
+    assert_eq!(result.output.content, "Configuration editor is unavailable.");
+}
+
+#[test]
+fn input_sources_use_verified_metadata_and_fail_closed_on_editor_error() {
     let scope = rcode_core::Scope::new_root(ConfigDocument::new());
     scope.register_service(Arc::new(metadata_registry())).unwrap();
+    assert!(scope.service::<dyn ConfigEditor>().is_none());
+
+    let command = ConfigCommand::new();
+    let checkpoint_sources = command.checkpoint_sources(&scope);
+    let input_sources = block_on(command.input_sources(&scope));
+    assert_eq!(input_sources, checkpoint_sources);
+    assert_eq!(input_sources.len(), 1);
+    assert_eq!(input_sources[0].key, "config_paths");
+    assert_eq!(input_sources[0].list_separator, None);
+    assert_eq!(input_sources[0].candidates.len(), 1);
+    assert_eq!(input_sources[0].candidates[0].label, "completion.\"quoted.key\"");
+    assert_eq!(
+        input_sources[0].candidates[0].description,
+        "show the quoted setting"
+    );
+
     let editor = SaveEditor::new(OperationIdIssuer::new().issue().unwrap());
     scope
         .register_service::<dyn ConfigEditor>(Arc::new(editor))
         .unwrap();
-
-    assert!(block_on(safe_completion_paths(&scope)).paths().is_empty());
+    assert!(block_on(command.input_sources(&scope)).is_empty());
 }
 
 #[test]
-fn segmented_completion_uses_owner_and_boundary_descriptions() {
-    let leaf = crate::completion::display_segmented_path(["completion", "nested", "leaf"]);
-    let action_field = crate::completion::display_segmented_path(["action"]);
-    let paths: ConfigCompletionPaths = [
-        (leaf, "show the verified nested leaf"),
-        (action_field, "show the action configuration field"),
-    ]
-    .into_iter()
-    .collect();
+fn registry_uses_registered_config_sources_for_completion_history_and_checkpoints() {
+    let scope = rcode_core::Scope::new_root(ConfigDocument::new());
+    scope.register_service(Arc::new(metadata_registry())).unwrap();
+    let extension = create_extension().unwrap();
+    block_on(extension.init(&scope)).unwrap();
+    let registry = scope.service::<CommandRegistry>().unwrap();
 
-    let branch = complete_config_paths("/config show completion.n", &paths).unwrap();
+    let inputs = block_on(registry.command_inputs(&scope, r#"/config show "completion.\"quo"#));
+    let sources: Vec<_> = inputs.sources().cloned().collect();
+    assert_eq!(sources.len(), 1);
+    assert_eq!(sources[0].key, "config_paths");
+    assert_eq!(
+        inputs.history(
+            r#"/config show "completion.\"quoted.key\"""#,
+            CommandHistory::Persistent
+        ),
+        CommandHistory::Persistent
+    );
+    assert_eq!(
+        inputs.history("/config show completion.unknown", CommandHistory::Persistent),
+        CommandHistory::Process
+    );
+    let completion = complete_config_paths(
+        r#"/config show "completion.\"quo"#,
+        &sources,
+    )
+    .unwrap();
+    assert_eq!(
+        completion.candidates[0].label,
+        "completion.\"quoted.key\""
+    );
+
+    let checkpoint_inputs = registry.checkpoint_inputs(&scope);
+    let checkpoint_sources: Vec<_> = checkpoint_inputs.sources().cloned().collect();
+    assert_eq!(checkpoint_sources, sources);
+}
+#[test]
+fn segmented_completion_preserves_leaf_and_navigation_descriptions() {
+    let mut leaf = crate::completion::display_segmented_path(["completion", "nested", "leaf"]);
+    leaf.description = "show the verified nested leaf".to_string();
+    let mut collision = crate::completion::display_segmented_path(["action"]);
+    collision.description = "show the action configuration field".to_string();
+    let sources = [CommandInputSource {
+        key: "config_paths",
+        candidates: vec![leaf, collision],
+        list_separator: None,
+    }];
+
+    let branch = complete_config_paths("/config show completion.n", &sources).unwrap();
     assert_eq!(
         completion_candidate(&branch, "completion.nested.").description,
         "browse nested settings"
     );
-
-    let leaf = complete_config_paths("/config show completion.nested.l", &paths).unwrap();
+    let leaf = complete_config_paths("/config show completion.nested.l", &sources).unwrap();
     assert_eq!(
         completion_candidate(&leaf, "completion.nested.leaf").description,
         "show the verified nested leaf"
     );
-
-    let unknown = complete_config_paths("/config show completion.nested.other", &paths).unwrap();
+    let unknown = complete_config_paths("/config show completion.nested.other", &sources).unwrap();
     assert!(unknown.candidates.is_empty());
-
-    let action_field = complete_config_paths("/config show a", &paths).unwrap();
+    let collision = complete_config_paths("/config show a", &sources).unwrap();
     assert_eq!(
-        completion_candidate(&action_field, "action").description,
+        completion_candidate(&collision, "action").description,
         "show the action configuration field"
     );
 
-    let actions = complete_config_paths("/config s", &paths).unwrap();
+    let actions = complete_config_paths("/config s", &sources).unwrap();
     assert_eq!(
         completion_candidate(&actions, "show").description,
         "show safe configuration settings"
@@ -196,17 +302,17 @@ fn segmented_completion_uses_owner_and_boundary_descriptions() {
         completion_candidate(&actions, "save").description,
         "save accepted changes to the active configuration file"
     );
-    let set = complete_config_paths("/config se", &paths).unwrap();
+    let set = complete_config_paths("/config se", &sources).unwrap();
     assert_eq!(
         completion_candidate(&set, "set").description,
         "set a temporary configuration override"
     );
-    let unset = complete_config_paths("/config u", &paths).unwrap();
+    let unset = complete_config_paths("/config u", &sources).unwrap();
     assert_eq!(
         completion_candidate(&unset, "unset").description,
         "remove a temporary configuration override"
     );
-    let confirm = complete_config_paths("/config save c", &paths).unwrap();
+    let confirm = complete_config_paths("/config save c", &sources).unwrap();
     assert_eq!(
         completion_candidate(&confirm, "confirm").description,
         "confirm saving changes to the active configuration file"
@@ -214,7 +320,7 @@ fn segmented_completion_uses_owner_and_boundary_descriptions() {
 }
 
 #[test]
-fn quoted_paths_keep_utf8_boundaries_and_escape_static_controls() {
+fn quoted_completion_paths_keep_utf8_ranges_and_escape_controls() {
     let candidate = crate::completion::display_segmented_path(["providers", "é.x", "api_key"]);
     assert_eq!(candidate.value, "providers.\"é.x\".api_key");
     assert_eq!(
@@ -239,52 +345,8 @@ fn quoted_paths_keep_utf8_boundaries_and_escape_static_controls() {
     );
 }
 
-
-
 #[test]
-fn registry_snapshot_preserves_routes_and_adds_an_unclaimed_config_fallback() {
-    let registry = CommandRegistry::new();
-    registry
-        .register(Arc::new(TestSharedCommand { spec: visible_spec() }))
-        .unwrap();
-
-    let effective = command_registry(Some(&registry)).unwrap();
-    assert!(effective.get("/help").is_some());
-    assert!(effective.get("/visible").is_some());
-    assert!(effective.get("/config").is_some());
-
-    let mut late_spec = visible_spec();
-    late_spec.name = "/late".to_string();
-    late_spec.usage = "/late".to_string();
-    registry
-        .register(Arc::new(TestSharedCommand { spec: late_spec }))
-        .unwrap();
-    assert!(effective.get("/late").is_none());
-
-    let fallback = command_registry(None).unwrap();
-    assert!(fallback.get("/help").is_some());
-    assert!(fallback.get("/config").is_some());
-
-    let registered = CommandRegistry::new();
-    register_config_command(&registered).unwrap();
-    registered
-        .register(Arc::new(TestSharedCommand { spec: visible_spec() }))
-        .unwrap();
-    let effective = command_registry(Some(&registered)).unwrap();
-    assert!(effective.get("/visible").is_some());
-    assert!(effective.get("/config").is_some());
-    assert_eq!(
-        effective
-            .specs()
-            .iter()
-            .filter(|spec| spec.name == "/config")
-            .count(),
-        1
-    );
-}
-
-#[test]
-fn confirmation_is_private_one_shot_and_forwards_the_loader_operation_id() {
+fn confirmation_is_private_one_shot_and_bound_to_each_caller() {
     let operation_id = OperationIdIssuer::new().issue().unwrap();
     let source = OperationSource::rpc();
     let editor = SaveEditor::new(operation_id.clone());
@@ -293,21 +355,39 @@ fn confirmation_is_private_one_shot_and_forwards_the_loader_operation_id() {
     scope
         .register_service::<dyn ConfigEditor>(Arc::new(editor))
         .unwrap();
-    let command = ConfigCommand::new();
+    let registry = config_command_registry();
     let mut caller = CommandCaller::with_source(source);
+    let mut other_caller = CommandCaller::with_source(OperationSource::rpc());
 
-    let preview = execute_line(&command, &scope, &mut caller, "/config save");
+    let preview = execute_line(&registry, &scope, &mut caller, "/config save");
     assert_eq!(preview.operation_id, None);
-    assert_eq!(preview.output.presentation.as_ref().unwrap().target, PresentationTarget::Popup);
-    assert!(has_pending_confirmation(&mut caller));
+    assert_eq!(
+        preview.output.presentation.as_ref().unwrap().target,
+        PresentationTarget::Popup
+    );
+    assert!(caller.has_confirmation());
+    assert!(!other_caller.has_confirmation());
 
-    let confirmed = execute_line(&command, &scope, &mut caller, "/config save confirm");
+    let wrong_caller = execute_line(
+        &registry,
+        &scope,
+        &mut other_caller,
+        "/config save confirm",
+    );
+    assert_eq!(
+        wrong_caller.output.content,
+        "No save confirmation is pending."
+    );
+    assert!(caller.has_confirmation());
+
+    let confirmed = execute_line(&registry, &scope, &mut caller, "/config save confirm");
     assert_eq!(confirmed.operation_id, Some(operation_id));
     assert!(confirmed.output.is_error);
     assert_eq!(confirmed.output.content, "Configuration save failed.");
-    assert!(!has_pending_confirmation(&mut caller));
+    assert!(!confirmed.output.content.contains("MaskedEntry"));
+    assert!(!caller.has_confirmation());
 
-    let repeated = execute_line(&command, &scope, &mut caller, "/config save confirm");
+    let repeated = execute_line(&registry, &scope, &mut caller, "/config save confirm");
     assert_eq!(repeated.operation_id, None);
     assert_eq!(repeated.output.content, "No save confirmation is pending.");
     let state = state.lock().unwrap();
@@ -316,28 +396,28 @@ fn confirmation_is_private_one_shot_and_forwards_the_loader_operation_id() {
 }
 
 #[test]
-fn confirmation_is_discarded_by_a_superseding_config_action() {
+fn a_new_config_action_supersedes_the_callers_pending_confirmation() {
     let editor = SaveEditor::new(OperationIdIssuer::new().issue().unwrap());
     let state = Arc::clone(&editor.state);
     let scope = rcode_core::Scope::new_root(ConfigDocument::new());
     scope
         .register_service::<dyn ConfigEditor>(Arc::new(editor))
         .unwrap();
-    let command = ConfigCommand::new();
+    let registry = config_command_registry();
     let mut caller = CommandCaller::default();
 
-    execute_line(&command, &scope, &mut caller, "/config save");
-    assert!(has_pending_confirmation(&mut caller));
+    execute_line(&registry, &scope, &mut caller, "/config save");
+    assert!(caller.has_confirmation());
+    execute_line(&registry, &scope, &mut caller, "/config status");
+    assert!(!caller.has_confirmation());
 
-    execute_line(&command, &scope, &mut caller, "/config status");
-    assert!(!has_pending_confirmation(&mut caller));
-
-    let confirmed = execute_line(&command, &scope, &mut caller, "/config save confirm");
+    let confirmed = execute_line(&registry, &scope, &mut caller, "/config save confirm");
     assert_eq!(confirmed.output.content, "No save confirmation is pending.");
     assert_eq!(state.lock().unwrap().calls, 1);
 }
+
 #[test]
-fn set_forwards_decoded_path_raw_toml_and_caller_source_but_returns_only_fixed_feedback() {
+fn set_forwards_decoded_path_and_raw_toml_but_returns_fixed_private_feedback() {
     let operation_id = OperationIdIssuer::new().issue().unwrap();
     let source = OperationSource::rpc();
     let editor = SaveEditor::new(operation_id.clone());
@@ -346,15 +426,18 @@ fn set_forwards_decoded_path_raw_toml_and_caller_source_but_returns_only_fixed_f
     scope
         .register_service::<dyn ConfigEditor>(Arc::new(editor))
         .unwrap();
-    let command = ConfigCommand::new();
+    let registry = config_command_registry();
     let mut caller = CommandCaller::with_source(source);
     let input = r#"/config set "providers.\"a.b\"" { token = "TOPSECRET" }"#;
-    let result = execute_line(&command, &scope, &mut caller, input);
+    let result = execute_line(&registry, &scope, &mut caller, input);
 
     assert_eq!(result.operation_id, Some(operation_id));
     assert!(result.output.is_error);
     assert_eq!(result.output.content, "Configuration value was rejected.");
     assert!(!result.output.content.contains("TOPSECRET"));
+    let presentation = result.output.presentation.as_ref().unwrap();
+    assert_eq!(presentation.plain_text(), result.output.content);
+    assert!(!presentation.template.contains("TOPSECRET"));
     let state = state.lock().unwrap();
     assert_eq!(
         state
@@ -373,7 +456,7 @@ fn set_forwards_decoded_path_raw_toml_and_caller_source_but_returns_only_fixed_f
 }
 
 #[test]
-fn unset_forwards_the_callers_source() {
+fn unset_forwards_the_trusted_callers_source() {
     let source = OperationSource::rpc();
     let editor = SaveEditor::new(OperationIdIssuer::new().issue().unwrap());
     let state = Arc::clone(&editor.state);
@@ -381,43 +464,47 @@ fn unset_forwards_the_callers_source() {
     scope
         .register_service::<dyn ConfigEditor>(Arc::new(editor))
         .unwrap();
-    let command = ConfigCommand::new();
+    let registry = config_command_registry();
     let mut caller = CommandCaller::with_source(source);
 
-    let result = execute_line(&command, &scope, &mut caller, "/config unset providers.token");
+    let result = execute_line(&registry, &scope, &mut caller, "/config unset providers.token");
 
     assert_eq!(result.output.content, "Configuration value was rejected.");
     assert_eq!(state.lock().unwrap().unset_source, Some(source));
 }
 
-
 #[test]
-fn absent_editor_fallback_is_fixed_and_value_free() {
+fn absent_editor_only_shows_attested_defaults_and_other_operations_are_fixed() {
     let scope = rcode_core::Scope::new_root(ConfigDocument::new());
-    let paths = block_on(safe_completion_paths(&scope));
-    assert!(paths.paths().is_empty());
+    assert!(block_on(ConfigCommand::new().input_sources(&scope)).is_empty());
 
     let result = block_on(presentation::show(&scope, None));
-    assert_eq!(result.presentation.plain_text(), "No safely presentable settings.");
+    assert_eq!(
+        result.presentation.plain_text(),
+        "No safely presentable settings."
+    );
     assert!(result.is_error);
 
     let mut caller = CommandCaller::default();
-    let command = ConfigCommand::new();
-    let status = execute_line(&command, &scope, &mut caller, "/config status");
+    let registry = config_command_registry();
+    let status = execute_line(&registry, &scope, &mut caller, "/config status");
     assert!(status.output.is_error);
     assert_eq!(status.output.content, "Configuration editor is unavailable.");
 }
 
 fn complete_config_paths(
     input: &str,
-    paths: &ConfigCompletionPaths,
+    paths: &[CommandInputSource],
 ) -> Option<rcode_protocol::CompletionResult> {
     let spec = config_command_spec();
-    let sources = [SegmentedSource {
-        key: CONFIG_PATH_CANDIDATES,
-        candidates: paths.paths(),
-        list_separator: None,
-    }];
+    let sources: Vec<_> = paths
+        .iter()
+        .map(|source| SegmentedSource {
+            key: source.key,
+            candidates: &source.candidates,
+            list_separator: source.list_separator,
+        })
+        .collect();
     rcode_protocol::complete_input_with_sources(
         input,
         input.len(),
@@ -492,22 +579,34 @@ fn metadata_registry() -> BindingRegistry {
     registry
 }
 
-fn verified_paths() -> ConfigCompletionPaths {
-    let registry = metadata_registry();
+fn verified_sources() -> Vec<CommandInputSource> {
     let scope = rcode_core::Scope::new_root(ConfigDocument::new());
-    scope.register_service(Arc::new(registry)).unwrap();
-    ConfigCompletionPaths::from_scope(&scope)
+    scope.register_service(Arc::new(metadata_registry())).unwrap();
+    ConfigCommand::new().checkpoint_sources(&scope)
+}
+
+fn config_command_registry() -> CommandRegistry {
+    let registry = CommandRegistry::new();
+    registry
+        .register_caller(Arc::new(ConfigCommand::new()))
+        .unwrap();
+    registry
 }
 
 fn execute_line(
-    command: &ConfigCommand,
+    registry: &CommandRegistry,
     scope: &rcode_core::Scope,
     caller: &mut CommandCaller,
     input: &str,
 ) -> CallerCommandResult {
-    let spec = config_command_spec();
-    let invocation = parse_command(input, std::slice::from_ref(&spec)).unwrap();
-    block_on(command.execute(scope, caller, &CommandContext::default(), &invocation)).unwrap()
+    let prepared = registry.prepare(input).unwrap();
+    block_on(registry.execute_caller(
+        scope,
+        caller,
+        &CommandContext::default(),
+        prepared,
+    ))
+    .unwrap()
 }
 
 fn block_on<F: Future>(future: F) -> F::Output {
@@ -556,7 +655,10 @@ impl SaveEditor {
 }
 
 impl ConfigEditor for SaveEditor {
-    fn inspect<'a>(&'a self, _path: Option<String>) -> EditorFuture<'a, rcode_config_contract::Inspection> {
+    fn inspect<'a>(
+        &'a self,
+        _path: Option<String>,
+    ) -> EditorFuture<'a, rcode_config_contract::Inspection> {
         Box::pin(async { Err(EditorError::SourceUnavailable) })
     }
 
@@ -567,7 +669,7 @@ impl ConfigEditor for SaveEditor {
     fn complete_path<'a>(
         &'a self,
         _prefix: &'a [String],
-    ) -> EditorFuture<'a, Vec<SafePathCandidate>> {
+    ) -> EditorFuture<'a, Vec<rcode_config_contract::SafePathCandidate>> {
         Box::pin(async { Err(EditorError::SourceUnavailable) })
     }
 
@@ -587,6 +689,7 @@ impl ConfigEditor for SaveEditor {
             }
         })
     }
+
     fn unset<'a>(
         &'a self,
         _path: String,
@@ -641,53 +744,6 @@ impl ConfigEditor for SaveEditor {
                     }
                 }
             }
-        })
-    }
-}
-
-fn visible_spec() -> CommandSpec {
-    CommandSpec {
-        name: "/visible".to_string(),
-        aliases: Vec::new(),
-        usage: "/visible".to_string(),
-        summary: "visible shared route".to_string(),
-        grammar: rcode_protocol::CommandGrammar {
-            alternatives: vec![rcode_protocol::CommandAlternative {
-                arguments: Vec::new(),
-                options: Vec::new(),
-                input_policy: None,
-            }],
-        },
-        input_policy: CommandInputPolicy::default(),
-    }
-}
-
-struct TestSharedCommand {
-    spec: CommandSpec,
-}
-
-#[async_trait::async_trait]
-impl SharedCommand for TestSharedCommand {
-    fn spec(&self) -> &CommandSpec {
-        &self.spec
-    }
-
-    fn kind(&self, _invocation: &CommandInvocation) -> CommandKind {
-        CommandKind::Query
-    }
-
-    async fn execute(
-        &self,
-        _scope: &rcode_core::Scope,
-        _operation: Option<OperationContext>,
-        _ctx: &rcode_protocol::CommandContext,
-        _invocation: &CommandInvocation,
-    ) -> rcode_core::CoreResult<CommandOutput> {
-        Ok(CommandOutput {
-            content: String::new(),
-            is_error: false,
-            extra: Default::default(),
-            presentation: None,
         })
     }
 }

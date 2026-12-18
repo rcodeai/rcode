@@ -1,11 +1,14 @@
 //! Bounded, file-backed interactive input history (`CLI-API-04`, `CLI-API-06`, `CLI-ACC-03`).
 
-use rcode_protocol::{command_input_policy, CommandHistory, CommandSpec};
+use rcode_core::Scope;
+use rcode_protocol::{CommandHistory, CommandInputs, CommandRegistry};
+#[cfg(test)]
+use rcode_protocol::CommandSpec;
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
-use rcode_config_command::ConfigCompletionPaths;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -23,21 +26,12 @@ pub(crate) struct History {
 }
 
 impl History {
-    /// Loads only entries that remain eligible for the active durable history sink.
+    /// Loads only entries eligible for the active durable history sink.
     ///
     /// A missing file is empty, while any other I/O failure is reported to the caller so it can
     /// disable persistence without overwriting the destination.
     #[cfg(test)]
     pub(crate) fn load(path: &Path, commands: &[CommandSpec]) -> io::Result<Self> {
-        Self::load_with_paths(path, commands, &ConfigCompletionPaths::default())
-    }
-
-    /// Loads entries through the current shared safe-path history projection.
-    pub(crate) fn load_with_paths(
-        path: &Path,
-        commands: &[CommandSpec],
-        config_paths: &ConfigCompletionPaths,
-    ) -> io::Result<Self> {
         let contents = match fs::read_to_string(path) {
             Ok(contents) => contents,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -48,10 +42,58 @@ impl History {
         let mut history = Self::default();
         for line in contents.lines() {
             let decoded = decode_entry(line);
-            let eligibility = config_paths.history(
-                decoded.as_ref(),
-                command_input_policy(decoded.as_ref(), commands).history,
-            );
+            let eligibility =
+                crate::commands::history_policy_for_specs(decoded.as_ref(), commands);
+            if eligibility == CommandHistory::Persistent {
+                history.push(decoded.as_ref(), eligibility);
+            }
+        }
+        Ok(history)
+    }
+
+    /// Loads history with asynchronous input refinement for only visible caller routes.
+    pub(crate) async fn load_with_registry(
+        path: &Path,
+        command_view: &crate::commands::CommandView,
+        registry: &CommandRegistry,
+        scope: &Scope,
+    ) -> io::Result<Self> {
+        let contents = match fs::read_to_string(path) {
+            Ok(contents) => contents,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(Self::default());
+            }
+            Err(error) => return Err(error),
+        };
+        let mut history = Self::default();
+        let mut command_inputs_cache = HashMap::new();
+        for line in contents.lines() {
+            let decoded = decode_entry(line);
+            let policy = crate::commands::history_policy(decoded.as_ref(), command_view);
+            if policy == CommandHistory::None {
+                continue;
+            }
+            let eligibility = if let Some(caller_name) =
+                command_view.registered_caller_for_input(decoded.as_ref())
+            {
+                let cache_key = registry
+                    .get(&caller_name)
+                    .map(|command| command.spec().name.clone())
+                    .unwrap_or(caller_name);
+                if !command_inputs_cache.contains_key(&cache_key) {
+                    let command_inputs = registry.command_inputs(scope, decoded.as_ref()).await;
+                    command_inputs_cache.insert(cache_key.clone(), command_inputs);
+                }
+                crate::commands::history_eligibility(
+                    decoded.as_ref(),
+                    command_view,
+                    command_inputs_cache
+                        .get(&cache_key)
+                        .expect("selected caller inputs are cached"),
+                )
+            } else {
+                policy
+            };
             if eligibility == CommandHistory::Persistent {
                 history.push(decoded.as_ref(), eligibility);
             }
@@ -72,21 +114,26 @@ impl History {
     /// Installs checkpoint entries that remain eligible for the current durable sink.
     #[cfg(test)]
     pub(crate) fn from_entries(entries: Vec<String>, commands: &[CommandSpec]) -> Self {
-        Self::from_entries_with_paths(entries, commands, &ConfigCompletionPaths::default())
+        let mut history = Self::default();
+        for entry in entries {
+            let eligibility = crate::commands::history_policy_for_specs(&entry, commands);
+            if eligibility == CommandHistory::Persistent {
+                history.push(&entry, eligibility);
+            }
+        }
+        history
     }
 
-    /// Installs checkpoint entries through the current shared safe-path history projection.
-    pub(crate) fn from_entries_with_paths(
+    /// Installs checkpoint entries through the current effective command snapshot.
+    pub(crate) fn from_entries_with_inputs(
         entries: Vec<String>,
-        commands: &[CommandSpec],
-        config_paths: &ConfigCompletionPaths,
+        command_view: &crate::commands::CommandView,
+        command_inputs: &CommandInputs,
     ) -> Self {
         let mut history = Self::default();
         for entry in entries {
-            let eligibility = config_paths.history(
-                &entry,
-                command_input_policy(&entry, commands).history,
-            );
+            let eligibility =
+                crate::commands::history_eligibility(&entry, command_view, command_inputs);
             if eligibility == CommandHistory::Persistent {
                 history.push(&entry, eligibility);
             }
@@ -416,7 +463,7 @@ mod tests {
 
     #[test]
     fn raw_invalid_command_newline_survives_process_recall() {
-        let input = "/config status\n";
+        let input = "/unregistered command\n";
         let mut history = History::default();
         history.push(input, CommandHistory::Process);
 
@@ -428,8 +475,8 @@ mod tests {
     fn ordinary_whitespace_and_quoted_or_escaped_slash_prompts_are_trimmed() {
         let mut history = History::default();
         history.push("  ordinary prompt  ", CommandHistory::Persistent);
-        history.push("  \"/config status\"  ", CommandHistory::Persistent);
-        history.push("  \\/config status  ", CommandHistory::Persistent);
+        history.push("  \"/unregistered command\"  ", CommandHistory::Persistent);
+        history.push("  \\/unregistered command  ", CommandHistory::Persistent);
 
         assert_eq!(
             text(history.entries()),
@@ -514,41 +561,8 @@ mod tests {
         ];
 
         let loaded = History::load(&path, &commands).expect("history loads");
-        assert_eq!(text(loaded.entries()), vec!["/unknown", "\"/omit\""]);
-        assert_eq!(
-            text(loaded.persistent_entries()),
-            vec!["/unknown", "\"/omit\""]
-        );
-    }
-
-    #[test]
-    fn file_and_checkpoint_imports_exclude_unverified_config_paths() {
-        let directory = tempfile::tempdir().expect("temporary directory");
-        let path = directory.path().join("cli-history");
-        let contents = concat!(
-            "/config show\n",
-            "/config status\n",
-            "/config show unverified.field\n",
-            "/config unset unverified.field\n",
-        );
-        std::fs::write(&path, contents).expect("history is writable");
-        let commands = crate::commands::completion_specs(None, false);
-        let paths = ConfigCompletionPaths::default();
-
-        let loaded = History::load_with_paths(&path, &commands, &paths)
-            .expect("history loads");
-        let restored = History::from_entries_with_paths(
-            contents.lines().map(str::to_string).collect(),
-            &commands,
-            &paths,
-        );
-
-        for history in [loaded, restored] {
-            assert_eq!(
-                text(history.persistent_entries()),
-                vec!["/config show", "/config status"]
-            );
-        }
+        assert_eq!(text(loaded.entries()), vec!["\"/omit\""]);
+        assert_eq!(text(loaded.persistent_entries()), vec!["\"/omit\""]);
     }
 
     #[test]

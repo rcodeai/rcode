@@ -11,50 +11,51 @@ mod presentation;
 mod tests;
 
 use async_trait::async_trait;
+use rcode_command_contract::config_command_spec;
 use rcode_config_contract::{ConfigEditor, SaveConfirmation, SaveOutcome};
-use rcode_core::{CoreResult, Scope};
+use rcode_core::{CheckpointParticipation, CoreResult, Extension, Scope};
 use rcode_protocol::{
-    parse_command, CallerCommand, CallerCommandResult, CommandCaller, CommandContext,
-    CommandInvocation, CommandOutput, CommandRegistry, CommandSpec, OperationId,
+    CallerCommand, CallerCommandResult, CommandCaller, CommandConfirmation, CommandContext,
+    CommandHistory, CommandInputSource, CommandInvocation, CommandOutput, CommandRegistry,
+    CommandSpec, OperationId,
 };
 use std::sync::Arc;
 
-pub use completion::{safe_completion_paths, ConfigCompletionPaths, CONFIG_PATH_CANDIDATES};
-pub use rcode_command_contract::config_command_spec;
+const EXTENSION_NAME: &str = "config_command";
 
-/// Registers the shared caller-bound `/config` handler in a composition's root registry.
-pub fn register_config_command(registry: &CommandRegistry) -> CoreResult<()> {
-    registry.register_caller(Arc::new(ConfigCommand::new()))
+struct ConfigCommandExtension;
+
+#[async_trait]
+impl Extension for ConfigCommandExtension {
+    fn name(&self) -> &str {
+        EXTENSION_NAME
+    }
+
+    fn checkpoint_participation(&self) -> CheckpointParticipation {
+        CheckpointParticipation::Stateless
+    }
+
+    async fn init(&self, scope: &Scope) -> CoreResult<()> {
+        let registry = scope.get_or_init_service(|| Arc::new(CommandRegistry::new()));
+        registry.register_caller(Arc::new(ConfigCommand::new()))
+    }
 }
 
-/// Builds a caller-visible registry snapshot, adding the shared fallback if `/config` is unclaimed.
-///
-/// The returned registry is an independent snapshot, so its `/help`, listing, completion, and
-/// preparation surfaces all use the same command set.
-pub fn command_registry(registry: Option<&CommandRegistry>) -> CoreResult<CommandRegistry> {
-    let effective = registry.map_or_else(CommandRegistry::new, CommandRegistry::snapshot);
-    if effective.get("/config").is_none() {
-        register_config_command(&effective)?;
-    }
-    Ok(effective)
+/// Factory used by extension discovery (`CCM-API-01`).
+pub fn create_extension() -> CoreResult<Arc<dyn Extension>> {
+    Ok(Arc::new(ConfigCommandExtension))
 }
 
 /// One caller-bound `/config` handler. Its only continuation is the caller-owned save token.
-pub struct ConfigCommand {
+struct ConfigCommand {
     spec: CommandSpec,
 }
 
 impl ConfigCommand {
-    pub fn new() -> Self {
+    fn new() -> Self {
         Self {
             spec: config_command_spec(),
         }
-    }
-}
-
-impl Default for ConfigCommand {
-    fn default() -> Self {
-        Self::new()
     }
 }
 
@@ -64,6 +65,37 @@ impl CallerCommand for ConfigCommand {
         &self.spec
     }
 
+    fn checkpoint_sources(&self, scope: &Scope) -> Vec<CommandInputSource> {
+        completion::checkpoint_sources(scope)
+    }
+
+    async fn input_sources(&self, scope: &Scope) -> Vec<CommandInputSource> {
+        completion::input_sources(scope).await
+    }
+
+    fn refine_history(
+        &self,
+        input: &str,
+        sources: &[CommandInputSource],
+        eligibility: CommandHistory,
+    ) -> CommandHistory {
+        completion::refine_history(&self.spec, input, sources, eligibility)
+    }
+
+    fn confirmation(&self, invocation: &CommandInvocation) -> CommandConfirmation {
+        if invocation.command_name != self.spec.name
+            || argument(invocation, "action").map(|argument| argument.value.as_str())
+                != Some("save")
+        {
+            return CommandConfirmation::None;
+        }
+        match argument(invocation, "confirm").map(|argument| argument.value.as_str()) {
+            None => CommandConfirmation::Preview,
+            Some("confirm") => CommandConfirmation::Confirm,
+            Some(_) => CommandConfirmation::None,
+        }
+    }
+
     async fn execute(
         &self,
         scope: &Scope,
@@ -71,16 +103,11 @@ impl CallerCommand for ConfigCommand {
         _ctx: &CommandContext,
         invocation: &CommandInvocation,
     ) -> CoreResult<CallerCommandResult> {
-        if invocation.command_name == "/config" {
-            let is_save_confirmation = argument(invocation, "action")
-                .is_some_and(|argument| argument.value == "save")
-                && argument(invocation, "confirm")
-                    .is_some_and(|argument| argument.value == "confirm");
-            if !is_save_confirmation {
-                discard_confirmation(caller);
-            }
+        let confirmation = self.confirmation(invocation);
+        if confirmation != CommandConfirmation::Confirm {
+            caller.discard_confirmation();
         }
-        let result = if invocation.command_name != "/config" {
+        let result = if invocation.command_name != self.spec.name {
             presentation::usage().with_operation_id(None)
         } else {
             match argument(invocation, "action").map(|argument| argument.value.as_str()) {
@@ -137,17 +164,12 @@ impl CallerCommand for ConfigCommand {
                     }
                     .with_operation_id(operation_id)
                 }
-                Some("save") => {
-                    let confirm = argument(invocation, "confirm")
-                        .is_some_and(|argument| argument.value == "confirm");
-                    save(scope, caller, confirm).await
-                }
+                Some("save") => save(scope, caller, confirmation).await,
                 Some(_) => presentation::usage().with_operation_id(None),
             }
         };
         Ok(caller_result(result))
-}
-
+    }
 }
 struct PendingConfirmation {
     token: SaveConfirmation,
@@ -156,33 +178,38 @@ struct PendingConfirmation {
 async fn save(
     scope: &Scope,
     caller: &mut CommandCaller,
-    confirm: bool,
+    confirmation: CommandConfirmation,
 ) -> CommandResult {
-    if confirm {
-        let Some(pending) = caller.take::<PendingConfirmation>() else {
-            return presentation::no_pending_confirmation().with_operation_id(None);
-        };
-        let Some(editor) = scope.service::<dyn ConfigEditor>() else {
-            return presentation::unavailable().with_operation_id(None);
-        };
-        let source = caller.source();
-        let reply = editor.save(Some(pending.token), source).await;
-        let operation_id = reply.operation_id;
-        return match reply.outcome {
-            Ok(SaveOutcome::Saved {
-                entry_count,
-                saved_but_masked,
-            }) => presentation::saved(entry_count, saved_but_masked),
-            Ok(SaveOutcome::NoEntries) => presentation::no_entries(),
-            Ok(SaveOutcome::ConfirmationRequired { .. }) => presentation::invalid_confirmation(),
-            Err(error) => presentation::editor_error(&error),
+    match confirmation {
+        CommandConfirmation::Confirm => {
+            let Some(pending) = caller.take_confirmation::<PendingConfirmation>() else {
+                return presentation::no_pending_confirmation().with_operation_id(None);
+            };
+            let Some(editor) = scope.service::<dyn ConfigEditor>() else {
+                return presentation::unavailable().with_operation_id(None);
+            };
+            let source = caller.source();
+            let reply = editor.save(Some(pending.token), source).await;
+            let operation_id = reply.operation_id;
+            return match reply.outcome {
+                Ok(SaveOutcome::Saved {
+                    entry_count,
+                    saved_but_masked,
+                }) => presentation::saved(entry_count, saved_but_masked),
+                Ok(SaveOutcome::NoEntries) => presentation::no_entries(),
+                Ok(SaveOutcome::ConfirmationRequired { .. }) => {
+                    presentation::invalid_confirmation()
+                }
+                Err(error) => presentation::editor_error(&error),
+            }
+            .with_operation_id(operation_id);
         }
-        .with_operation_id(operation_id);
+        CommandConfirmation::None => {
+            return presentation::usage().with_operation_id(None);
+        }
+        CommandConfirmation::Preview => {}
     }
 
-    // A fresh plan supersedes this caller's prior continuation, including when the service is
-    // absent or preflight fails.
-    discard_confirmation(caller);
     let Some(editor) = scope.service::<dyn ConfigEditor>() else {
         return presentation::unavailable().with_operation_id(None);
     };
@@ -196,57 +223,12 @@ async fn save(
         }) => presentation::saved(entry_count, saved_but_masked),
         Ok(SaveOutcome::NoEntries) => presentation::no_entries(),
         Ok(SaveOutcome::ConfirmationRequired { token, warnings }) => {
-            caller.insert(PendingConfirmation { token });
+            caller.set_confirmation(PendingConfirmation { token });
             presentation::save_confirmation(&warnings)
         }
         Err(error) => presentation::editor_error(&error),
     }
     .with_operation_id(operation_id)
-
-}
-/// Reports whether this caller owns an unconsumed save confirmation.
-pub fn has_pending_confirmation(caller: &mut CommandCaller) -> bool {
-    let Some(pending) = caller.take::<PendingConfirmation>() else {
-        return false;
-    };
-    caller.insert(pending);
-    true
-}
-
-/// Discards only this caller's pending save confirmation.
-pub fn discard_confirmation(caller: &mut CommandCaller) {
-    drop(caller.take::<PendingConfirmation>());
-}
-
-/// Returns true only for a strictly parsed `/config save confirm` invocation.
-pub fn is_save_confirmation(input: &str) -> bool {
-    parsed_save_action(input).is_some_and(|(confirm, _)| confirm)
-}
-
-/// Returns true only for a strictly parsed `/config save` preview invocation.
-pub fn is_save_preview(input: &str) -> bool {
-    parsed_save_action(input).is_some_and(|(confirm, _)| !confirm)
-}
-
-fn parsed_save_action(input: &str) -> Option<(bool, CommandInvocation)> {
-    let spec = config_command_spec();
-    let invocation = parse_command(input, std::slice::from_ref(&spec)).ok()?;
-    if invocation.command_name != "/config"
-        || argument(&invocation, "action").map(|argument| argument.value.as_str()) != Some("save")
-    {
-        return None;
-    }
-    let confirm = argument(&invocation, "confirm").is_some();
-    Some((confirm, invocation))
-}
-
-/// The value-free label used by configuration status and reload notices.
-pub fn override_hint_label(hint: rcode_config_contract::OverrideHint) -> &'static str {
-    match hint {
-        rcode_config_contract::OverrideHint::None => "none",
-        rcode_config_contract::OverrideHint::Present => "present",
-        rcode_config_contract::OverrideHint::Unknown => "unknown",
-    }
 }
 
 fn caller_result(result: CommandResult) -> CallerCommandResult {

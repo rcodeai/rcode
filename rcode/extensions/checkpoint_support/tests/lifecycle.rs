@@ -5,7 +5,9 @@
 //! no process-environment or current-directory mutation (`CSP-ACC-10`, `CTR-INV-07`).
 
 use async_trait::async_trait;
-use rcode_checkpoint_support::{CheckpointNamespace, CheckpointSupport, FileCheckpointBackend};
+use rcode_checkpoint_support::{
+    create_extension, CheckpointNamespace, CheckpointSupport, FileCheckpointBackend,
+};
 use rcode_core::{
     BoxFuture, CheckpointBackend, CheckpointData, CheckpointParticipant, CheckpointParticipation,
     ConfigDocument, ConfigStore, ConfigValidationPayload, CoreError, CoreResult, EngineBuilder,
@@ -284,6 +286,41 @@ fn extension_identity_and_participation_follow_the_contract() {
         support.checkpoint_participation(),
         CheckpointParticipation::Stateless
     ));
+}
+
+#[tokio::test]
+async fn discovered_extension_requires_namespace_service_before_checkpoint_io() {
+    let temp = tempfile::tempdir().unwrap();
+    let checkpoint_root = temp.path().join("checkpoints");
+    let engine = builder(checkpoint_document(&checkpoint_root))
+        .register_arc(create_extension().unwrap())
+        .unwrap()
+        .build()
+        .unwrap();
+
+    let error = engine.init().await.expect_err("namespace service is required");
+    assert!(matches!(error, CoreError::ServiceMissing(_)));
+    assert!(!checkpoint_root.exists());
+}
+
+#[tokio::test]
+async fn discovered_extension_uses_the_injected_namespace() {
+    let temp = tempfile::tempdir().unwrap();
+    let checkpoint_root = temp.path().join("checkpoints");
+    let engine = builder(checkpoint_document(&checkpoint_root))
+        .register_arc(create_extension().unwrap())
+        .unwrap()
+        .build()
+        .unwrap();
+    engine
+        .root_scope()
+        .register_service(Arc::new(namespace("selected")))
+        .unwrap();
+
+    engine.init().await.unwrap();
+    assert!(checkpoint_root.join("selected").is_dir());
+    assert_eq!(std::fs::read_dir(&checkpoint_root).unwrap().count(), 1);
+    engine.shutdown().await.unwrap();
 }
 
 #[tokio::test]

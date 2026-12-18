@@ -46,6 +46,7 @@ struct OutboundState {
     notification_bytes: usize,
     notification_barriers: usize,
     presentation_routes: HashMap<u64, PresentationGuard>,
+    close_hook: Option<Box<dyn FnOnce() + Send>>,
     closed: bool,
 }
 struct QueuedReply {
@@ -70,6 +71,20 @@ enum QueuedFrame {
     Reply(QueuedReply),
     Notification(QueuedNotification),
 }
+fn close_outbound_state(state: &mut OutboundState) {
+    if state.closed {
+        return;
+    }
+    if let Some(close_hook) = state.close_hook.take() {
+        close_hook();
+    }
+    state.closed = true;
+    state.replies.clear();
+    state.reply_bytes = 0;
+    state.notifications.clear();
+    state.notification_bytes = 0;
+    state.presentation_routes.clear();
+}
 
 impl OutboundQueue {
     pub(crate) fn new() -> Self {
@@ -82,6 +97,7 @@ impl OutboundQueue {
                     notification_bytes: 0,
                     notification_barriers: 0,
                     presentation_routes: HashMap::new(),
+                    close_hook: None,
                     closed: false,
                 }),
                 ready: Notify::new(),
@@ -91,6 +107,14 @@ impl OutboundQueue {
     pub(crate) fn pause_notifications(&self) -> NotificationBarrier {
         lock_or_recover(&self.inner.state).notification_barriers += 1;
         NotificationBarrier { queue: self.clone() }
+    }
+    pub(crate) fn set_close_hook(&self, close_hook: Box<dyn FnOnce() + Send>) {
+        let mut state = lock_or_recover(&self.inner.state);
+        if state.closed {
+            close_hook();
+        } else {
+            state.close_hook = Some(close_hook);
+        }
     }
 
 
@@ -117,12 +141,7 @@ impl OutboundQueue {
                 || state.replies.len() >= REPLY_CAPACITY
                 || state.reply_bytes.saturating_add(size) > REPLY_BYTES
             {
-                state.closed = true;
-                state.replies.clear();
-                state.reply_bytes = 0;
-                state.notifications.clear();
-                state.notification_bytes = 0;
-                state.presentation_routes.clear();
+                close_outbound_state(&mut state);
                 false
             } else {
                 state.reply_bytes += size;
@@ -250,12 +269,7 @@ impl OutboundQueue {
 
     pub(crate) fn close(&self) {
         let mut state = lock_or_recover(&self.inner.state);
-        state.closed = true;
-        state.replies.clear();
-        state.reply_bytes = 0;
-        state.notifications.clear();
-        state.notification_bytes = 0;
-        state.presentation_routes.clear();
+        close_outbound_state(&mut state);
         drop(state);
         self.inner.ready.notify_waiters();
     }
@@ -321,14 +335,14 @@ impl OutboundQueue {
             queued.frame.push(b'\n');
             let written = timeout(WRITE_DEADLINE, async {
                 writer.write_all(&queued.frame).await?;
-                writer.flush().await
-            })
-            .await;
-            if matches!(written, Ok(Ok(()))) {
+                writer.flush().await?;
                 if let Some(after_flush) = queued.after_flush.take() {
                     after_flush();
                 }
-            } else {
+                Ok::<(), std::io::Error>(())
+            })
+            .await;
+            if !matches!(written, Ok(Ok(()))) {
                 self.close();
                 break;
             }
@@ -395,4 +409,5 @@ mod tests {
 
         assert!(queue.begin_presentation_write(notification).is_none());
     }
+
 }

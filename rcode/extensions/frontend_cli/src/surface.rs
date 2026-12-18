@@ -5,7 +5,7 @@ use async_trait::async_trait;
 use rcode_core::{CoreResult, ScopeId};
 use rcode_protocol::{CommandSpec, SessionId, SessionMeta, TurnId};
 #[cfg(feature = "tui")]
-use rcode_protocol::{AgentId, SubagentSummary, SubagentView};
+use rcode_protocol::{AgentId, CommandInputs, SubagentSummary, SubagentView};
 #[cfg(feature = "tui")]
 use rcode_protocol::{SessionReplay, TurnDisplayAnchor, TurnMetricsView};
 use std::collections::{HashMap, HashSet};
@@ -60,6 +60,8 @@ pub(crate) enum InputEvent {
         line: String,
         preview_generation: Option<u64>,
     },
+    /// The TUI's current edit buffer changed; this is not a submitted line.
+    InputChanged(String),
     /// Cooperative `Ctrl+C` equivalent, routed through `HOOK_SIGNAL_INTERRUPT`.
     Interrupt,
     /// `/exit` equivalent (TUI quit binding).
@@ -80,8 +82,9 @@ pub(crate) struct UiView<'a> {
     pub(crate) config: &'a ResolvedFrontendConfig,
     pub(crate) command_specs: &'a [CommandSpec],
     #[cfg(feature = "tui")]
-    pub(crate) config_paths: &'a rcode_config_command::ConfigCompletionPaths,
-
+    pub(crate) registered_caller_spellings: &'a HashSet<String>,
+    #[cfg(feature = "tui")]
+    pub(crate) command_inputs: Arc<CommandInputs>,
     pub(crate) sessions: &'a [SessionMeta],
     pub(crate) preferred_session_directory: Option<&'a Path>,
     pub(crate) history: &'a [Arc<str>],
@@ -320,6 +323,7 @@ pub(crate) trait Surface: Send {
     /// Displays the interactive prompt so the next input is visibly expected.
     async fn show_prompt(&mut self, prompt: &str) -> CoreResult<()>;
     /// Echoes a submission the runtime has already allowed through input policy.
+    #[cfg(feature = "tui")]
     fn echo_submitted(&mut self, _input: &str) -> std::io::Result<()> {
         Ok(())
     }

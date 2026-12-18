@@ -6,7 +6,7 @@ use rcode_protocol::{
     operation_message_kinds,
     ActivityStatus, AgentId, CommandFeedback, CommandInvocation, CommandKind, CommandOutput, CommandSpec,
     DialogMessage, FrontendPresentationEvent, LiveSessionStatus, ModelFieldPatch,
-    OperationContext, OperationId, OperationIdIssuer, OperationResult, OperationSource, SessionCloseOutcome,
+    OperationContext, OperationId, OperationIdIssuer, OperationResult, SessionCloseOutcome,
     SessionClosedEvent, SessionCreatedEvent, SessionDeleteOutcome, SessionDeleteStatus,
     SessionDeletedEvent, SessionLease, SessionMeta, SessionMetadataUpdatedEvent,
     SessionModelConfig, SessionModelPatch, SessionReplay, SessionReplayChildReply, SessionStore,
@@ -22,12 +22,8 @@ use rcode_protocol::{
 };
 
 use serde_json::{json, Map, Value};
-use rcode_config_contract::{
-    EditOutcome, EditorError, EditorFuture, EditorMutationFuture, EditorReply, EditorStatus,
-    Inspection, SafePathCandidate, SaveConfirmation, SaveOutcome, SaveStatus,
-};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -853,6 +849,8 @@ struct SurfaceLog {
     timeline: Vec<String>,
     catalog_syncs: Vec<(usize, Vec<String>)>,
     sync_count: usize,
+    #[cfg(feature = "tui")]
+    completion_source_keys: Vec<Vec<String>>,
 }
 
 struct TestSurface {
@@ -1002,11 +1000,19 @@ impl Surface for TestSurface {
             .iter()
             .map(|candidate| candidate.value.clone())
             .collect::<Vec<_>>();
+        #[cfg(feature = "tui")]
+        let completion_source_keys = view
+            .command_inputs
+            .sources()
+            .map(|source| source.key.to_string())
+            .collect::<Vec<_>>();
         let sync_count = {
             let mut log = self.log.lock().expect("surface lock");
             let timeline_index = log.timeline.len();
             log.catalog_syncs
                 .push((timeline_index, model_spec_candidates.clone()));
+            #[cfg(feature = "tui")]
+            log.completion_source_keys.push(completion_source_keys);
             log.sync_count += 1;
             log.timeline.push(format!(
                 "sync:{}",
@@ -4298,106 +4304,6 @@ async fn pending_local_delete_drains_full_reliable_deletion_queue() {
     assert!(filled_reliable_queue);
 }
 
-#[tokio::test]
-async fn tui_config_inputs_are_recallable_but_not_persisted_or_published() {
-    let directory = tempfile::tempdir().expect("temporary directory");
-    let session = meta("tui-config-session", Some("active"));
-    let harness = Harness::start(
-        directory.path(),
-        vec![session.clone()],
-        vec![session.clone()],
-        None,
-        None,
-        None,
-        None,
-    )
-    .await;
-    let scope = harness.scope.clone();
-    let state = Arc::clone(&harness.state);
-    let log = Arc::clone(&harness.log);
-    let mut displayed = scope
-        .event_bus()
-        .subscribe(&topics::FRONTEND_OUTPUT_DISPLAY, ScopeFilter::All)
-        .expect("display topic subscribes");
-    let mut submitted_events = scope
-        .event_bus()
-        .subscribe(&topics::SESSION_TURN_SUBMITTED, ScopeFilter::All)
-        .expect("submitted topic subscribes");
-    let hook_outputs = Arc::new(Mutex::new(Vec::<String>::new()));
-    let hook_outputs_for_handler = Arc::clone(&hook_outputs);
-    scope
-        .hooks()
-        .register(&hooks::FRONTEND_ON_OUTPUT_DISPLAY, 0, move |_scope, payload| {
-            let hook_outputs = Arc::clone(&hook_outputs_for_handler);
-            Box::pin(async move {
-                hook_outputs
-                    .lock()
-                    .expect("output hook observations lock")
-                    .push(payload.content.clone());
-                Ok(HookOutcome::Continue)
-            })
-        })
-        .expect("output hook registers");
-
-    harness.send("/config status");
-    harness.send("/config set private.path \"TUI_RAW_PRIVATE_TOKEN\"");
-    harness.send("/config show \"TUI_MALFORMED_PRIVATE_TOKEN");
-    harness.send("/config\"TUI_AMBIGUOUS_PRIVATE_TOKEN");
-    harness.send("/conf\"TUI_PREFIX_PRIVATE_TOKEN");
-    let escaped_input = "\\/config ordinary TUI prompt";
-    harness.send(escaped_input);
-
-    let submitted = tokio::time::timeout(WAIT, submitted_events.recv())
-        .await
-        .expect("escaped leading slash is submitted as a prompt")
-        .expect("submitted channel remains open");
-    assert_eq!(submitted.payload.input, escaped_input);
-
-    harness.finish().await;
-    let writes = log.lock().expect("surface lock").writes.clone();
-    let (history, persistent_history) = {
-        let state = lock(&state);
-        (
-            state.history.entries().iter().map(|line| line.to_string()).collect::<Vec<_>>(),
-            state
-                .history
-                .persistent_entries()
-                .iter()
-                .map(|line| line.to_string())
-                .collect::<Vec<_>>(),
-        )
-    };
-    let output_events = displayed
-        .drain_observer_snapshot()
-        .expect("output display receiver is an observer");
-    let hook_outputs = hook_outputs.lock().expect("hook observations lock").clone();
-
-    assert!(writes.iter().any(|line| line.contains("Configuration editor is unavailable.")));
-    assert!(writes.iter().any(|line| line.contains("invalid /config syntax")));
-    assert_eq!(
-        history,
-        vec![
-            "/config status".to_string(),
-            "/config set private.path \"TUI_RAW_PRIVATE_TOKEN\"".to_string(),
-            "/config show \"TUI_MALFORMED_PRIVATE_TOKEN".to_string(),
-            "/config\"TUI_AMBIGUOUS_PRIVATE_TOKEN".to_string(),
-            "/conf\"TUI_PREFIX_PRIVATE_TOKEN".to_string(),
-            escaped_input.to_string(),
-            "/exit".to_string(),
-        ]
-    );
-    assert!(persistent_history.is_empty());
-    assert!(hook_outputs.is_empty());
-    assert!(output_events.is_empty());
-    for marker in [
-        "TUI_RAW_PRIVATE_TOKEN",
-        "TUI_MALFORMED_PRIVATE_TOKEN",
-        "TUI_AMBIGUOUS_PRIVATE_TOKEN",
-        "TUI_PREFIX_PRIVATE_TOKEN",
-    ] {
-        assert!(writes.iter().all(|line| !line.contains(marker)), "{writes:?}");
-    }
-}
 
 #[tokio::test]
 async fn tui_late_shared_alias_policy_gates_echo_and_preserves_history_bytes() {
@@ -4451,7 +4357,9 @@ async fn tui_late_shared_alias_policy_gates_echo_and_preserves_history_bytes() {
         }))
         .expect("late shared command registers");
 
-    let quiet_input = "/quiet quiet-target";
+    let quiet_input = "/quiet sw quiet-target";
+    let escaped_space_input = "/quiet show path\\ ";
+    let malformed_multiline_input = "/quiet status\n";
     harness.send(quiet_input);
     let quiet_handled = tokio::time::timeout(WAIT, async {
         loop {
@@ -4509,13 +4417,9 @@ async fn tui_late_shared_alias_policy_gates_echo_and_preserves_history_bytes() {
     })
     .await
     .expect("ordinary prompt completion is handled");
-
-    let config_set_input = "/config set private.path \"TUI_RAW_PRIVATE_TOKEN\"";
-    let escaped_space_input = "/config show path\\ ";
-    let malformed_multiline_input = "/config status\n";
-    harness.send(config_set_input);
     harness.send(escaped_space_input);
     harness.send(malformed_multiline_input);
+
     harness.send("/q");
     let run_completed = matches!(
         tokio::time::timeout(WAIT, &mut harness.task).await,
@@ -4552,51 +4456,39 @@ async fn tui_late_shared_alias_policy_gates_echo_and_preserves_history_bytes() {
         content == "shared-command-marker" && *presented
     }));
     assert!(history.iter().any(|entry| entry == quiet_input));
-    assert!(history.iter().any(|entry| entry == config_set_input));
     assert!(history.iter().any(|entry| entry == escaped_space_input));
     assert!(history
         .iter()
         .any(|entry| entry == malformed_multiline_input));
     assert!(history.iter().any(|entry| entry == "ordinary prompt"));
     assert!(!history.iter().any(|entry| entry == padded_prompt));
-    assert!(!persistent_history
-        .iter()
-        .any(|entry| entry == escaped_space_input));
     assert!(persistent_history
         .iter()
         .any(|entry| entry == "ordinary prompt"));
     assert!(!persistent_history.iter().any(|entry| entry == quiet_input));
     assert!(!persistent_history
         .iter()
-        .any(|entry| entry == config_set_input));
+        .any(|entry| entry == escaped_space_input));
     assert!(!persistent_history
         .iter()
         .any(|entry| entry == malformed_multiline_input));
     assert!(echoes.iter().any(|entry| entry.trim() == "ordinary prompt"));
     assert!(!echoes.iter().any(|entry| entry == quiet_input));
-    assert!(!echoes.iter().any(|entry| entry == config_set_input));
     assert!(!echoes.iter().any(|entry| entry == escaped_space_input));
     assert!(!echoes
         .iter()
         .any(|entry| entry == malformed_multiline_input));
-
     lock(&harness.state)
         .history
         .save(&history_file)
         .expect("persistent history saves");
     let saved_history = std::fs::read_to_string(&history_file).expect("history file is readable");
-    assert!(!saved_history.contains("/config show path\\\\ \n"));
     assert!(saved_history.contains("ordinary prompt\n"));
-    assert!(!saved_history.contains("TUI_RAW_PRIVATE_TOKEN"));
-    assert!(!saved_history.contains("quiet-target"));
-    assert!(!saved_history.contains("/config status\\n"));
+    assert!(!saved_history.contains(escaped_space_input));
+    assert!(!saved_history.contains(malformed_multiline_input));
     let descriptors = crate::commands::completion_specs(Some(&registry), true);
     let loaded_history = crate::history::History::load(&history_file, &descriptors)
         .expect("history file loads");
-    assert!(!loaded_history
-        .entries()
-        .iter()
-        .any(|entry| entry.as_ref() == escaped_space_input));
     assert!(loaded_history
         .entries()
         .iter()
@@ -4608,289 +4500,415 @@ async fn tui_late_shared_alias_policy_gates_echo_and_preserves_history_bytes() {
     assert!(!loaded_history
         .entries()
         .iter()
+        .any(|entry| entry.as_ref() == escaped_space_input));
+    assert!(!loaded_history
+        .entries()
+        .iter()
         .any(|entry| entry.as_ref() == malformed_multiline_input));
 }
 
-struct GatedConfigEditor {
-    set_started: Mutex<Option<oneshot::Sender<()>>>,
-    set_release: Mutex<Option<oneshot::Receiver<()>>>,
-    status_calls: AtomicUsize,
+
+const PRIVATE_HISTORY_SOURCE: &str = "vault.private_fields";
+const OTHER_HISTORY_SOURCE: &str = "other.private_fields";
+
+struct GenericHistoryInputCaller {
+    spec: CommandSpec,
+    source_key: &'static str,
+    private_field: &'static str,
+    metadata_available: Arc<AtomicBool>,
+    source_refreshes: Arc<AtomicUsize>,
+    calls: Arc<AtomicUsize>,
 }
 
-impl GatedConfigEditor {
-    fn new() -> (
-        Arc<Self>,
-        oneshot::Receiver<()>,
-        oneshot::Sender<()>,
-    ) {
-        let (started_sender, started_receiver) = oneshot::channel();
-        let (release_sender, release_receiver) = oneshot::channel();
-        (
-            Arc::new(Self {
-                set_started: Mutex::new(Some(started_sender)),
-                set_release: Mutex::new(Some(release_receiver)),
-                status_calls: AtomicUsize::new(0),
-            }),
-            started_receiver,
-            release_sender,
-        )
-    }
-}
-
-impl rcode_config_contract::ConfigEditor for GatedConfigEditor {
-    fn inspect<'a>(&'a self, _path: Option<String>) -> EditorFuture<'a, Inspection> {
-        Box::pin(async { Ok(Inspection { rows: Vec::new() }) })
-    }
-
-    fn status<'a>(&'a self) -> EditorFuture<'a, EditorStatus> {
-        let status_calls = &self.status_calls;
-        Box::pin(async move {
-            status_calls.fetch_add(1, Ordering::SeqCst);
-            Ok(EditorStatus {
-                effective_version: 1,
-                pending_paths: Vec::new(),
-                override_hint: rcode_config_contract::OverrideHint::Unknown,
-                save: SaveStatus {
-                    unsaved_entries: 0,
-                    saved_but_masked_entries: 0,
+impl GenericHistoryInputCaller {
+    fn new(
+        name: &str,
+        source_key: &'static str,
+        private_field: &'static str,
+        metadata_available: Arc<AtomicBool>,
+        source_refreshes: Arc<AtomicUsize>,
+        calls: Arc<AtomicUsize>,
+    ) -> Self {
+        Self {
+            spec: CommandSpec {
+                name: name.to_string(),
+                aliases: Vec::new(),
+                usage: format!("{name} set <field> <value>"),
+                summary: "store a value".to_string(),
+                grammar: rcode_protocol::CommandGrammar {
+                    alternatives: vec![rcode_protocol::CommandAlternative {
+                        arguments: vec![
+                            rcode_protocol::CommandArgSpec {
+                                name: "action".to_string(),
+                                kind: rcode_protocol::CommandArgKind::Literal {
+                                    value: "set".to_string(),
+                                    description: "store a value".to_string(),
+                                },
+                                cardinality: rcode_protocol::CommandArgCardinality::Required,
+                                candidate_source: None,
+                            },
+                            rcode_protocol::CommandArgSpec {
+                                name: "field".to_string(),
+                                kind: rcode_protocol::CommandArgKind::Token,
+                                cardinality: rcode_protocol::CommandArgCardinality::Required,
+                                candidate_source: Some(
+                                    rcode_protocol::CommandCandidateSource::Context {
+                                        key: source_key.to_string(),
+                                    },
+                                ),
+                            },
+                            rcode_protocol::CommandArgSpec {
+                                name: "value".to_string(),
+                                kind: rcode_protocol::CommandArgKind::RawRemainder,
+                                cardinality: rcode_protocol::CommandArgCardinality::Required,
+                                candidate_source: None,
+                            },
+                        ],
+                        options: Vec::new(),
+                        input_policy: None,
+                    }],
                 },
-            })
-        })
-    }
-
-    fn complete_path<'a>(
-        &'a self,
-        _prefix: &'a [String],
-    ) -> EditorFuture<'a, Vec<SafePathCandidate>> {
-        Box::pin(async { Ok(Vec::new()) })
-    }
-
-    fn set<'a>(
-        &'a self,
-        _path: String,
-        _raw_toml_value: String,
-        _source: OperationSource,
-    ) -> EditorMutationFuture<'a, EditOutcome> {
-        let started = self.set_started.lock().expect("set started lock").take();
-        let release = self.set_release.lock().expect("set release lock").take();
-        Box::pin(async move {
-            if let Some(started) = started {
-                let _ = started.send(());
-            }
-            if let Some(release) = release {
-                let _ = release.await;
-            }
-            EditorReply {
-                operation_id: None,
-                outcome: Err(EditorError::Cancelled),
-            }
-        })
-    }
-
-    fn unset<'a>(
-        &'a self,
-        _path: String,
-        _source: OperationSource,
-    ) -> EditorMutationFuture<'a, EditOutcome> {
-        Box::pin(async {
-            EditorReply {
-                operation_id: None,
-                outcome: Err(EditorError::Cancelled),
-            }
-        })
-    }
-
-    fn save<'a>(
-        &'a self,
-        _confirmation: Option<SaveConfirmation>,
-        _source: OperationSource,
-    ) -> EditorMutationFuture<'a, SaveOutcome> {
-        Box::pin(async {
-            EditorReply {
-                operation_id: None,
-                outcome: Ok(SaveOutcome::NoEntries),
-            }
-        })
-    }
-}
-
-struct ReceiptConfigEditor {
-    save_confirmations: Mutex<Vec<bool>>,
-}
-
-impl rcode_config_contract::ConfigEditor for ReceiptConfigEditor {
-    fn inspect<'a>(&'a self, _path: Option<String>) -> EditorFuture<'a, Inspection> {
-        Box::pin(async { Ok(Inspection { rows: Vec::new() }) })
-    }
-
-    fn status<'a>(&'a self) -> EditorFuture<'a, EditorStatus> {
-        Box::pin(async {
-            Ok(EditorStatus {
-                effective_version: 1,
-                pending_paths: Vec::new(),
-                override_hint: rcode_config_contract::OverrideHint::Unknown,
-                save: SaveStatus {
-                    unsaved_entries: 1,
-                    saved_but_masked_entries: 0,
+                input_policy: rcode_protocol::CommandInputPolicy {
+                    history: rcode_protocol::CommandHistory::Persistent,
+                    echo: false,
                 },
-            })
-        })
+            },
+            source_key,
+            metadata_available,
+            private_field,
+            source_refreshes,
+            calls,
+        }
     }
 
-    fn complete_path<'a>(
-        &'a self,
-        _prefix: &'a [String],
-    ) -> EditorFuture<'a, Vec<SafePathCandidate>> {
-        Box::pin(async { Ok(Vec::new()) })
+    fn sources(&self) -> Vec<rcode_protocol::CommandInputSource> {
+        if !self.metadata_available.load(Ordering::SeqCst) {
+            return Vec::new();
+        }
+        vec![rcode_protocol::CommandInputSource {
+            key: self.source_key,
+            candidates: vec![rcode_protocol::SegmentedCandidate {
+                value: self.private_field.to_string(),
+                boundaries: Vec::new(),
+                label: self.private_field.to_string(),
+                description: "private field".to_string(),
+            }],
+            list_separator: None,
+        }]
+    }
+}
+
+#[async_trait]
+impl rcode_protocol::CallerCommand for GenericHistoryInputCaller {
+    fn spec(&self) -> &CommandSpec {
+        &self.spec
     }
 
-    fn set<'a>(
-        &'a self,
-        _path: String,
-        _raw_toml_value: String,
-        _source: OperationSource,
-    ) -> EditorMutationFuture<'a, EditOutcome> {
-        Box::pin(async {
-            EditorReply {
-                operation_id: None,
-                outcome: Err(EditorError::Cancelled),
-            }
-        })
+    fn checkpoint_sources(&self, _scope: &Scope) -> Vec<rcode_protocol::CommandInputSource> {
+        self.sources()
     }
 
-    fn unset<'a>(
-        &'a self,
-        _path: String,
-        _source: OperationSource,
-    ) -> EditorMutationFuture<'a, EditOutcome> {
-        Box::pin(async {
-            EditorReply {
-                operation_id: None,
-                outcome: Err(EditorError::Cancelled),
-            }
-        })
+    async fn input_sources(&self, _scope: &Scope) -> Vec<rcode_protocol::CommandInputSource> {
+        self.source_refreshes.fetch_add(1, Ordering::SeqCst);
+        self.sources()
     }
 
-    fn save<'a>(
-        &'a self,
-        confirmation: Option<SaveConfirmation>,
-        _source: OperationSource,
-    ) -> EditorMutationFuture<'a, SaveOutcome> {
-        let save_confirmations = &self.save_confirmations;
-        Box::pin(async move {
-            let confirmed = confirmation.is_some();
-            save_confirmations
-                .lock()
-                .expect("save confirmation lock")
-                .push(confirmed);
-            let outcome = if confirmed {
-                Ok(SaveOutcome::NoEntries)
-            } else {
-                let (token, _key) = SaveConfirmation::issue();
-                Ok(SaveOutcome::ConfirmationRequired {
-                    token,
-                    warnings: Vec::new(),
-                })
-            };
-            EditorReply {
-                operation_id: None,
-                outcome,
-            }
+    fn refine_history(
+        &self,
+        input: &str,
+        sources: &[rcode_protocol::CommandInputSource],
+        eligibility: rcode_protocol::CommandHistory,
+    ) -> rcode_protocol::CommandHistory {
+        let Ok(invocation) =
+            rcode_protocol::parse_command(input, std::slice::from_ref(&self.spec))
+        else {
+            return eligibility;
+        };
+        let field = invocation
+            .arguments
+            .iter()
+            .find(|argument| argument.name == "field")
+            .map(|argument| argument.value.as_str());
+        if eligibility == rcode_protocol::CommandHistory::None {
+            return eligibility;
+        }
+        let Some(source) = sources.iter().find(|source| source.key == self.source_key) else {
+            return rcode_protocol::CommandHistory::Process;
+        };
+        let private_field = source.candidates.iter().any(|candidate| {
+            Some(candidate.value.as_str()) == field && candidate.value == self.private_field
+        });
+        if eligibility == rcode_protocol::CommandHistory::Persistent && private_field {
+            rcode_protocol::CommandHistory::Process
+        } else {
+            eligibility
+        }
+    }
+
+    async fn execute(
+        &self,
+        _scope: &Scope,
+        _caller: &mut rcode_protocol::CommandCaller,
+        _context: &rcode_protocol::CommandContext,
+        _invocation: &CommandInvocation,
+    ) -> rcode_core::CoreResult<rcode_protocol::CallerCommandResult> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Ok(rcode_protocol::CallerCommandResult {
+            operation_id: None,
+            output: CommandOutput {
+                content: "generic history caller handled".to_string(),
+                is_error: false,
+                extra: Default::default(),
+                presentation: None,
+            },
         })
     }
 }
 
-#[tokio::test]
-async fn save_confirmation_uses_the_generation_at_input_receipt() {
-    let scope = Scope::new_root(ConfigDocument::new());
-    let editor = Arc::new(ReceiptConfigEditor {
-        save_confirmations: Mutex::new(Vec::new()),
-    });
-    let service: Arc<dyn rcode_config_contract::ConfigEditor> = editor.clone();
-    scope
-        .register_service::<dyn rcode_config_contract::ConfigEditor>(service)
-        .expect("config editor registers");
+struct GenericConfirmationToken;
 
-    let state = Arc::new(Mutex::new(CliState::default()));
-    let log = Arc::new(Mutex::new(SurfaceLog::default()));
-    let (_input, input) = mpsc::unbounded_channel();
+struct GenericConfirmationCommand {
+    spec: CommandSpec,
+    confirmations: Arc<Mutex<Vec<bool>>>,
+    confirmation_calls: Option<Arc<AtomicUsize>>,
+}
+
+fn generic_confirmation_spec() -> CommandSpec {
+    CommandSpec {
+        name: "/approve".to_string(),
+        aliases: Vec::new(),
+        usage: "/approve [confirm]".to_string(),
+        summary: "preview or confirm a generic operation".to_string(),
+        grammar: rcode_protocol::CommandGrammar {
+            alternatives: vec![
+                rcode_protocol::CommandAlternative {
+                    arguments: Vec::new(),
+                    options: Vec::new(),
+                    input_policy: None,
+                },
+                rcode_protocol::CommandAlternative {
+                    arguments: vec![rcode_protocol::CommandArgSpec {
+                        name: "confirm".to_string(),
+                        kind: rcode_protocol::CommandArgKind::Choice {
+                            values: vec![rcode_protocol::CommandChoice {
+                                value: "confirm".to_string(),
+                                description: "confirm the preview".to_string(),
+                            }],
+                        },
+                        cardinality: rcode_protocol::CommandArgCardinality::Required,
+                        candidate_source: None,
+                    }],
+                    options: Vec::new(),
+                    input_policy: None,
+                },
+            ],
+        },
+        input_policy: Default::default(),
+    }
+}
+
+#[async_trait]
+impl rcode_protocol::CallerCommand for GenericConfirmationCommand {
+    fn spec(&self) -> &CommandSpec {
+        &self.spec
+    }
+
+    fn confirmation(
+        &self,
+        invocation: &CommandInvocation,
+    ) -> rcode_protocol::CommandConfirmation {
+        if let Some(calls) = &self.confirmation_calls {
+            calls.fetch_add(1, Ordering::SeqCst);
+        }
+        if invocation
+            .arguments
+            .iter()
+            .any(|argument| argument.name == "confirm")
+        {
+            rcode_protocol::CommandConfirmation::Confirm
+        } else {
+            rcode_protocol::CommandConfirmation::Preview
+        }
+    }
+
+    async fn execute(
+        &self,
+        _scope: &rcode_core::Scope,
+        caller: &mut rcode_protocol::CommandCaller,
+        _context: &rcode_protocol::CommandContext,
+        invocation: &CommandInvocation,
+    ) -> rcode_core::CoreResult<rcode_protocol::CallerCommandResult> {
+        let confirming = invocation
+            .arguments
+            .iter()
+            .any(|argument| argument.name == "confirm");
+        let accepted = if confirming {
+            caller
+                .take_confirmation::<GenericConfirmationToken>()
+                .is_some()
+        } else {
+            caller.set_confirmation(GenericConfirmationToken);
+            false
+        };
+        self.confirmations
+            .lock()
+            .expect("confirmation observations lock")
+            .push(accepted);
+        let text = if confirming && accepted {
+            "confirmed"
+        } else if confirming {
+            "confirmation missing"
+        } else {
+            "preview"
+        };
+        Ok(rcode_protocol::CallerCommandResult {
+            operation_id: None,
+            output: CommandOutput::presented(
+                rcode_protocol::Presentation::message(text),
+                confirming && !accepted,
+            ),
+        })
+    }
+}
+
+fn generic_confirmation_ui(
+    scope: &rcode_core::Scope,
+    log: Arc<Mutex<SurfaceLog>>,
+) -> Ui {
+    let (_input_sender, input) = mpsc::unbounded_channel();
     let (views, _views_rx) = mpsc::unbounded_channel();
-    let events = EventStreams::subscribe(&scope).expect("event subscriptions");
-    let mut ui = Ui::new(
+    let events = EventStreams::subscribe(scope).expect("event subscriptions");
+    Ui::new(
         scope.clone(),
-        state,
+        Arc::new(Mutex::new(CliState::default())),
         Arc::new(DrainControl::new()),
         Box::new(TestSurface {
             input,
             views,
-            log: Arc::clone(&log),
+            log,
             prompt_explicit: false,
             status_bar: false,
             retained_replay_record_ids: None,
         }),
         events,
         Arc::new(ConfigResolutionContext::new(None)),
-    );
-    ui.refresh_command_view().expect("command view refreshes");
+    )
+}
 
-    let buffered_before_preview = InputEvent::SubmittedLine {
-        line: "/config save confirm".to_string(),
-        preview_generation: None,
-    };
-    ui.handle_input(InputEvent::Line("/config save".to_string()))
+#[tokio::test]
+async fn caller_confirmation_is_bound_to_command_origin_and_displayed_generation() {
+    let scope = Scope::new_root(ConfigDocument::new());
+    let confirmations = Arc::new(Mutex::new(Vec::new()));
+    let registry = Arc::new(CommandRegistry::new());
+    registry
+        .register_caller(Arc::new(GenericConfirmationCommand {
+            spec: generic_confirmation_spec(),
+            confirmations: Arc::clone(&confirmations),
+            confirmation_calls: None,
+        }))
+        .expect("generic caller command registers");
+    let mut other_spec = generic_confirmation_spec();
+    other_spec.name = "/other-approve".to_string();
+    other_spec.usage = "/other-approve [confirm]".to_string();
+    registry
+        .register_caller(Arc::new(GenericConfirmationCommand {
+            spec: other_spec,
+            confirmations: Arc::clone(&confirmations),
+            confirmation_calls: None,
+        }))
+        .expect("second generic caller command registers");
+    scope
+        .register_service::<CommandRegistry>(Arc::clone(&registry))
+        .expect("command registry registers");
+
+    let first_log = Arc::new(Mutex::new(SurfaceLog::default()));
+    let mut first = generic_confirmation_ui(&scope, Arc::clone(&first_log));
+    first.refresh_command_view().expect("command view refreshes");
+    first.handle_input(InputEvent::Line("/approve".to_string()))
         .await
-        .expect("first preview displays");
-    let first_generation = ui
-        .save_confirmation_generation
-        .expect("first displayed preview is armed");
+        .expect("first preview is delivered");
+    let first_generation = first
+        .pending_confirmation
+        .as_ref()
+        .expect("first preview is armed after delivery")
+        .generation;
 
-    let buffered_under_first_preview = InputEvent::SubmittedLine {
-        line: "/config save confirm".to_string(),
-        preview_generation: Some(first_generation),
-    };
-    ui.handle_input(InputEvent::SubmittedLine {
-        line: "/config save".to_string(),
+    first.handle_input(InputEvent::Line("/approve".to_string()))
+        .await
+        .expect("replacement preview is delivered");
+    let current_generation = first
+        .pending_confirmation
+        .as_ref()
+        .expect("replacement preview is armed")
+        .generation;
+    assert_ne!(first_generation, current_generation);
+
+    let mut independent = generic_confirmation_ui(
+        &scope,
+        Arc::new(Mutex::new(SurfaceLog::default())),
+    );
+    independent
+        .refresh_command_view()
+        .expect("independent command view refreshes");
+    independent
+        .handle_input(InputEvent::SubmittedLine {
+            line: "/approve confirm".to_string(),
+            preview_generation: Some(current_generation),
+        })
+        .await
+        .expect("another caller cannot claim the preview");
+    first.handle_input(InputEvent::SubmittedLine {
+        line: "/other-approve confirm".to_string(),
+        preview_generation: Some(current_generation),
+    })
+    .await
+    .expect("another command cannot claim the preview");
+    first.handle_input(InputEvent::SubmittedLine {
+        line: "/approve confirm".to_string(),
         preview_generation: Some(first_generation),
     })
     .await
-    .expect("replacement preview displays");
-    let second_generation = ui
-        .save_confirmation_generation
-        .expect("replacement preview is armed");
-    assert_ne!(first_generation, second_generation);
-
-    ui.handle_input(buffered_before_preview)
-        .await
-        .expect("pre-preview buffered confirmation is rejected");
-    assert_eq!(ui.save_confirmation_generation, Some(second_generation));
-    ui.handle_input(buffered_under_first_preview)
-        .await
-        .expect("old-preview buffered confirmation is rejected");
-    assert_eq!(ui.save_confirmation_generation, Some(second_generation));
+    .expect("an older preview generation is rejected");
     assert_eq!(
-        *editor.save_confirmations.lock().expect("save confirmation lock"),
+        *confirmations.lock().expect("confirmation observations lock"),
         vec![false, false]
     );
-
-    ui.handle_input(InputEvent::SubmittedLine {
-        line: "/config save confirm".to_string(),
-        preview_generation: Some(second_generation),
-    })
-    .await
-    .expect("current preview confirmation is accepted");
-    assert!(ui.save_confirmation_generation.is_none());
     assert_eq!(
-        *editor.save_confirmations.lock().expect("save confirmation lock"),
-        vec![false, false, true]
+        first
+            .pending_confirmation
+            .as_ref()
+            .map(|pending| pending.generation),
+        Some(current_generation)
     );
 
-    let timeline = log.lock().expect("surface lock").timeline.clone();
-    for generation in [first_generation, second_generation] {
+    first.handle_input(InputEvent::SubmittedLine {
+        line: "/approve confirm".to_string(),
+        preview_generation: Some(current_generation),
+    })
+    .await
+    .expect("the exact displayed preview is accepted once");
+    first.handle_input(InputEvent::SubmittedLine {
+        line: "/approve confirm".to_string(),
+        preview_generation: Some(current_generation),
+    })
+    .await
+    .expect("the confirmation cannot be replayed");
+    assert!(first.pending_confirmation.is_none());
+    assert_eq!(
+        *confirmations.lock().expect("confirmation observations lock"),
+        vec![false, false, true]
+    );
+    let timeline = first_log
+        .lock()
+        .expect("surface lock")
+        .timeline
+        .clone();
+    for generation in [first_generation, current_generation] {
         let marker = format!("input-preview:Some({generation})");
         let index = timeline
             .iter()
             .position(|entry| entry == &marker)
-            .expect("preview generation is committed");
+            .expect("preview generation follows display");
         assert_eq!(
             timeline.get(index - 1).map(String::as_str),
             Some("presentation:local")
@@ -4899,148 +4917,205 @@ async fn save_confirmation_uses_the_generation_at_input_receipt() {
 }
 
 #[tokio::test]
-async fn tui_private_config_wait_keeps_operation_receipt_responsive_and_input_serialized() {
-    let directory = tempfile::tempdir().expect("temporary directory");
-    let mut harness = Harness::start(
-        directory.path(),
-        Vec::new(),
-        Vec::new(),
-        None,
-        None,
-        None,
-        None,
-    )
-    .await;
-    let (editor, started, release) = GatedConfigEditor::new();
-    let service: Arc<dyn rcode_config_contract::ConfigEditor> = editor.clone();
-    harness
-        .scope
-        .register_service::<dyn rcode_config_contract::ConfigEditor>(service)
-        .expect("config editor registers");
-    let mut displayed = harness
-        .scope
-        .event_bus()
-        .subscribe(&topics::FRONTEND_OUTPUT_DISPLAY, ScopeFilter::All)
-        .expect("output display topic subscribes");
-    let hook_outputs = Arc::new(Mutex::new(Vec::<String>::new()));
-    let hook_outputs_for_handler = Arc::clone(&hook_outputs);
-    harness
-        .scope
-        .hooks()
-        .register(&hooks::FRONTEND_ON_OUTPUT_DISPLAY, 0, move |_scope, payload| {
-            let hook_outputs = Arc::clone(&hook_outputs_for_handler);
-            Box::pin(async move {
-                hook_outputs
-                    .lock()
-                    .expect("output hook observations lock")
-                    .push(payload.content.clone());
-                Ok(HookOutcome::Continue)
-            })
-        })
-        .expect("output hook registers");
+async fn late_registered_caller_refreshes_only_its_inputs_and_history() {
+    let scope = Scope::new_root(ConfigDocument::new());
+    let registry = Arc::new(CommandRegistry::new());
+    scope
+        .register_service::<CommandRegistry>(Arc::clone(&registry))
+        .expect("command registry registers");
+    let vault_refreshes = Arc::new(AtomicUsize::new(0));
+    let vault_calls = Arc::new(AtomicUsize::new(0));
+    let vault_metadata_available = Arc::new(AtomicBool::new(true));
+    let other_refreshes = Arc::new(AtomicUsize::new(0));
+    let other_calls = Arc::new(AtomicUsize::new(0));
+    let other_metadata_available = Arc::new(AtomicBool::new(true));
+    registry
+        .register_caller(Arc::new(GenericHistoryInputCaller::new(
+            "/other",
+            OTHER_HISTORY_SOURCE,
+            "other-private",
+            Arc::clone(&other_metadata_available),
+            Arc::clone(&other_refreshes),
+            Arc::clone(&other_calls),
+        )))
+        .expect("unrelated caller registers before frontend startup");
 
-    harness.send("/config set private.path \"TUI_GATED_PRIVATE_TOKEN\"");
-    let editor_started = matches!(tokio::time::timeout(WAIT, started).await, Ok(Ok(())));
-    harness.send("/config status");
-    harness.send("/config show \"TUI_GATED_MALFORMED_TOKEN");
-    harness.send("/config\"TUI_GATED_AMBIGUOUS_TOKEN");
-    harness.send("/conf\"TUI_GATED_PREFIX_TOKEN");
+    let log = Arc::new(Mutex::new(SurfaceLog::default()));
+    let mut ui = generic_confirmation_ui(&scope, Arc::clone(&log));
+    ui.refresh_command_view().expect("initial command view refreshes");
+    assert!(!ui.command_view.is_registered_spelling("/vault"));
+    assert!(ui.command_view.is_registered_caller_spelling("/other"));
+    assert_eq!(other_refreshes.load(Ordering::SeqCst), 0);
 
-    let creation_published = matches!(
-        tokio::time::timeout(
-            WAIT,
-            harness.controller.create_session(
-                test_operation(&harness.scope),
-                Some("independent".to_string()),
-                Vec::new(),
-                BTreeMap::new(),
-                None,
-            ),
-        )
-        .await,
-        Ok(Ok(_))
-    );
-    let operation_receipt_seen = if creation_published {
-        harness
-            .wait_for_logged_write("[internal] created session session-created-1")
-            .await
-    } else {
-        false
-    };
-    let input_serialized = editor.status_calls.load(Ordering::SeqCst) == 0;
+    registry
+        .register_caller(Arc::new(GenericHistoryInputCaller::new(
+            "/vault",
+            PRIVATE_HISTORY_SOURCE,
+            "private",
+            Arc::clone(&vault_metadata_available),
+            Arc::clone(&vault_refreshes),
+            Arc::clone(&vault_calls),
+        )))
+        .expect("late vault caller registers");
+    assert_eq!(vault_refreshes.load(Ordering::SeqCst), 0);
+    assert_eq!(other_refreshes.load(Ordering::SeqCst), 0);
 
-    let _ = release.send(());
-    harness.send("/exit");
-    let run_result = tokio::time::timeout(WAIT, &mut harness.task).await;
-    let run_completed = matches!(run_result, Ok(Ok(Ok(()))));
-    if !run_completed {
-        harness.task.abort();
-        let _ = harness.task.await;
-    }
-
-    let writes = harness.log.lock().expect("surface lock").writes.clone();
-    let (history, persistent_history) = {
-        let state = lock(&harness.state);
-        (
-            state.history.entries().iter().map(|line| line.to_string()).collect::<Vec<_>>(),
-            state
-                .history
-                .persistent_entries()
-                .iter()
-                .map(|line| line.to_string())
-                .collect::<Vec<_>>(),
-        )
-    };
-    let output_events = displayed
-        .drain_observer_snapshot()
-        .expect("output display receiver is an observer");
-    let hook_outputs = hook_outputs
-        .lock()
-        .expect("hook observations lock")
-        .clone();
-
-    assert!(editor_started, "the private edit reaches the optional editor");
-    assert!(creation_published, "the independent session is created");
-    assert!(
-        operation_receipt_seen,
-        "the owner receipt is rendered while the private edit is held"
-    );
-    assert!(
-        input_serialized,
-        "the next private command waits behind the held edit"
-    );
-    assert_eq!(editor.status_calls.load(Ordering::SeqCst), 1);
-    assert!(run_completed, "queued input completes after the editor is released");
+    ui.handle_input(InputEvent::InputChanged("/vault set ".to_string()))
+        .await
+        .expect("selected completion sources refresh");
+    assert!(ui.command_view.is_registered_caller_spelling("/vault"));
+    assert_eq!(vault_refreshes.load(Ordering::SeqCst), 1);
+    assert_eq!(other_refreshes.load(Ordering::SeqCst), 0);
+    let sources = ui.command_inputs.completion_sources("/vault set ");
+    assert_eq!(sources.len(), 1);
+    assert_eq!(sources[0].key, PRIVATE_HISTORY_SOURCE);
+    assert_eq!(sources[0].candidates[0].value, "private");
+    drop(sources);
+    ui.sync().expect("selected completion sources reach the surface");
+    #[cfg(feature = "tui")]
     assert_eq!(
-        history,
-        vec![
-            "/config set private.path \"TUI_GATED_PRIVATE_TOKEN\"".to_string(),
-            "/config status".to_string(),
-            "/config show \"TUI_GATED_MALFORMED_TOKEN".to_string(),
-            "/config\"TUI_GATED_AMBIGUOUS_TOKEN".to_string(),
-            "/conf\"TUI_GATED_PREFIX_TOKEN".to_string(),
-            "/exit".to_string(),
-        ]
+        log.lock()
+            .expect("surface lock")
+            .completion_source_keys
+            .last()
+            .cloned()
+            .expect("completion source projection is recorded"),
+        vec![PRIVATE_HISTORY_SOURCE.to_string()]
     );
-    assert!(persistent_history.is_empty());
-    for marker in [
-        "TUI_GATED_PRIVATE_TOKEN",
-        "TUI_GATED_MALFORMED_TOKEN",
-        "TUI_GATED_AMBIGUOUS_TOKEN",
-        "TUI_GATED_PREFIX_TOKEN",
+    assert!(lock(&ui.state).history.entries().is_empty());
+    let surface_log = log.lock().expect("surface lock");
+    assert!(surface_log.echoed_submissions.is_empty());
+    assert!(surface_log.writes.is_empty());
+    drop(surface_log);
+
+    vault_metadata_available.store(false, Ordering::SeqCst);
+    lock(&ui.state).history_path = Some(PathBuf::from("history"));
+    ui.handle_input(InputEvent::SubmittedLine {
+        line: "/vault set private confidential".to_string(),
+        preview_generation: None,
+    })
+    .await
+    .expect("late caller submission is refined");
+
+    assert_eq!(vault_refreshes.load(Ordering::SeqCst), 2);
+    assert_eq!(other_refreshes.load(Ordering::SeqCst), 0);
+    assert_eq!(vault_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(other_calls.load(Ordering::SeqCst), 0);
+    let state = lock(&ui.state);
+    assert!(state
+        .history
+        .entries()
+        .iter()
+        .any(|entry| entry.as_ref() == "/vault set private confidential"));
+    assert!(!state
+        .history
+        .persistent_entries()
+        .iter()
+        .any(|entry| entry.as_ref() == "/vault set private confidential"));
+}
+
+#[tokio::test]
+async fn malformed_ambiguous_and_unarmed_caller_rejections_are_private() {
+    let scope = Scope::new_root(ConfigDocument::new());
+    let confirmations = Arc::new(Mutex::new(Vec::new()));
+    let registry = Arc::new(CommandRegistry::new());
+    registry
+        .register_caller(Arc::new(GenericConfirmationCommand {
+            spec: generic_confirmation_spec(),
+            confirmations: Arc::clone(&confirmations),
+            confirmation_calls: None,
+        }))
+        .expect("generic caller command registers");
+    scope
+        .register_service::<CommandRegistry>(registry)
+        .expect("command registry registers");
+    let log = Arc::new(Mutex::new(SurfaceLog::default()));
+    let mut ui = generic_confirmation_ui(&scope, Arc::clone(&log));
+
+    for line in [
+        "/approve private-value",
+        "/approve \"private-value",
+        "/approve confirm",
     ] {
-        assert!(writes.iter().all(|line| !line.contains(marker)), "{writes:?}");
-        assert!(
-            hook_outputs.iter().all(|line| !line.contains(marker)),
-            "{hook_outputs:?}"
-        );
-        assert!(
-            output_events
-                .iter()
-                .all(|event| !event.payload.content.contains(marker)),
-            "{output_events:?}"
-        );
+        ui.handle_input(InputEvent::Line(line.to_string()))
+            .await
+            .expect("caller rejection is handled");
     }
+
+    let log = log.lock().expect("surface lock");
+    assert_eq!(
+        log.timeline
+            .iter()
+            .filter(|entry| entry.as_str() == "presentation:local")
+            .count(),
+        3
+    );
+    assert!(log.timeline.iter().all(|entry| !entry.starts_with("write:")));
+    assert!(!log.writes.iter().any(|entry| entry.contains("private-value")));
+    assert!(confirmations
+        .lock()
+        .expect("confirmation observations lock")
+        .is_empty());
+}
+
+#[tokio::test]
+async fn local_quit_alias_does_not_route_to_a_shadowed_caller() {
+    let scope = Scope::new_root(ConfigDocument::new());
+    let confirmations = Arc::new(Mutex::new(Vec::new()));
+    let confirmation_calls = Arc::new(AtomicUsize::new(0));
+    let registry = Arc::new(CommandRegistry::new());
+    let mut spec = generic_confirmation_spec();
+    spec.aliases.push("/q".to_string());
+    registry
+        .register_caller(Arc::new(GenericConfirmationCommand {
+            spec,
+            confirmations: Arc::clone(&confirmations),
+            confirmation_calls: Some(Arc::clone(&confirmation_calls)),
+        }))
+        .expect("caller with shadowed alias registers");
+    scope
+        .register_service::<CommandRegistry>(registry)
+        .expect("command registry registers");
+    let log = Arc::new(Mutex::new(SurfaceLog::default()));
+    let mut ui = generic_confirmation_ui(&scope, Arc::clone(&log));
+    ui.refresh_command_view().expect("command view refreshes");
+    assert!(ui.command_view.is_local_spelling("/q"));
+    assert!(!ui.command_view.is_registered_caller_spelling("/q"));
+    lock(&ui.state).history_path = Some(PathBuf::from("history"));
+    ui.handle_input(InputEvent::Line(
+        "/q set private confidential".to_string(),
+    ))
+    .await
+    .expect("shadowed caller arguments use local command parsing");
+    let state = lock(&ui.state);
+    assert!(!state
+        .history
+        .entries()
+        .iter()
+        .any(|entry| entry.as_ref().contains("confidential")));
+    assert!(!state
+        .history
+        .persistent_entries()
+        .iter()
+        .any(|entry| entry.as_ref().contains("confidential")));
+    drop(state);
+    assert!(!log
+        .lock()
+        .expect("surface lock")
+        .writes
+        .iter()
+        .any(|entry| entry.contains("confidential")));
+
+    let outcome = ui
+        .handle_input(InputEvent::Line("/q".to_string()))
+        .await
+        .expect("local quit alias is dispatched");
+    assert!(matches!(outcome, LineOutcome::Exit));
+    assert!(confirmations
+        .lock()
+        .expect("confirmation observations lock")
+        .is_empty());
+    assert_eq!(confirmation_calls.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
@@ -5068,13 +5143,15 @@ async fn missing_root_registry_keeps_fallback_command_completion() {
     );
 
     ui.refresh_command_view().expect("fallback command view builds");
-    for fallback in ["/config", "/new", "/session", "/model", "/reload"] {
+    for fallback in ["/new", "/session", "/model", "/reload"] {
         assert!(
             ui.command_view.specs().iter().any(|spec| spec.name == fallback),
             "fallback descriptor missing for {fallback}"
         );
     }
-    assert!(ui.command_view.is_registered_spelling("/config"));
+    assert!(!ui.command_view.specs().iter().any(|spec| spec.name == "/config"));
+    assert!(parse("/config status", ui.command_view.specs()).is_err());
+    assert!(!ui.command_view.is_registered_spelling("/config"));
     assert!(!ui.command_view.is_registered_spelling("/new"));
 }
 

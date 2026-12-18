@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use rcode_checkpoint_support::{CheckpointNamespace, CheckpointSupport};
+use rcode_checkpoint_support::CheckpointNamespace;
 use rcode_config_loader::PresetDefaults;
 use rcode_core::{
     CheckpointParticipation, ConfigDocument, CoreResult, EngineBuilder, HookOutcome,
@@ -69,9 +69,9 @@ async fn run() -> AppResult<()> {
         .with_root_checkpoint_participation(CheckpointParticipation::Stateless)
         .with_checkpoint_preparation_timeout(Duration::from_secs(30))
         .with_shutdown_timeout(Duration::from_secs(5))
-        .register(CheckpointSupport::new(CheckpointNamespace::new("chatbot")?)?)?
         .build()?;
     let root_scope = engine.root_scope();
+    root_scope.register_service(Arc::new(CheckpointNamespace::new("chatbot")?))?;
     root_scope.register_service::<PresetDefaults>(Arc::new(PresetDefaults::new(
         preset_defaults,
     )))?;

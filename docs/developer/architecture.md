@@ -12,8 +12,10 @@ description: The rcode microkernel, extension composition, layout, and specifica
 ```text
 rcode/presets/{minimal,chatbot,daemon}   (standalone binaries; build.rs -> rcode-build)
         │
-        ├──▶ rcode/checkpoint_support    (explicitly registered file CheckpointBackend)
-        ├──▶ rcode/extensions/*          (official domain extensions; auto-discovered)
+        ├──▶ rcode/extensions/checkpoint_support
+        │       (chatbot/daemon auto-discover; minimal excludes it and registers it manually)
+        ├──▶ rcode/extensions/config_command (optional shared caller-bound `/config`)
+        ├──▶ rcode/extensions/*          (other official extensions; auto-discovered)
         ├──▶ rcode/user_extensions/*     (custom extensions; auto-discovered)
         │
         ▼
@@ -25,8 +27,9 @@ rcode/presets/{minimal,chatbot,daemon}   (standalone binaries; build.rs -> rcode
 
 - **`rcode/core/` (`rcode-core`)**: Engine lifecycle, `Scope` hierarchy, typed `Services`, `HookRegistry`, `EventBus`, `ConfigStore`, and checkpoint orchestration.
 - **`rcode/contracts/protocol/` (`rcode-protocol`)**: Shared zero-I/O agent DTOs, service traits (`SessionStore`, `LlmProvider`, `Tool`, `ToolExecutor`, `SubagentSpawner`), typed hooks, and event topics.
-- **`rcode/build_support/` (`rcode-build`)**: Build-script crate. `generate_registry()` discovers active direct dependencies with `[package.metadata.rcode]` and emits `$OUT_DIR/generated_registry.rs`.
-- **`rcode/checkpoint_support/` (`rcode-checkpoint-support`)**: Shared persistent file-backed `CheckpointBackend`, explicitly registered by each preset or composition and never auto-discovered.
+- **`rcode/build_support/` (`rcode-build`)**: Build-script crate. It discovers active direct dependencies with `[package.metadata.rcode]`; `BuildOptions.excluded_packages` can omit exact Cargo package names from generated registration (`BLD-API-02`).
+- **`rcode/extensions/checkpoint_support/` (`rcode-checkpoint-support`)**: Shared file-backed checkpoint extension. Chatbot and daemon discover it and provide their `CheckpointNamespace` before initialization; minimal excludes package name `rcode-checkpoint-support` from discovery and explicitly registers it with `minimal` (`CSP-API-01`, `PRE-INV-02`).
+- **`rcode/extensions/config_command/` (`rcode-config-command`)**: Optional discoverable extension that registers the shared caller-bound `/config` command. It does not require the Loader or a frontend (`CCM-API-01`).
 
 ## Project layout
 
@@ -75,9 +78,11 @@ rcode/presets/{minimal,chatbot,daemon}   (standalone binaries; build.rs -> rcode
     │   ├── config/         # Feature contract crate
     │   └── command/        # Feature contract crate
     ├── build_support/
-    ├── checkpoint_support/
     ├── extensions/
-    │   └── spec.md
+    │   ├── spec.md
+    │   ├── checkpoint_support/
+    │   ├── config_command/
+    │   └── … (other official extensions)
     ├── presets/
     │   └── spec.md
     ├── user_extensions/

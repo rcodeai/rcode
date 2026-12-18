@@ -28,6 +28,8 @@ pub struct BuildOptions {
     pub output_file: String,
     /// Generated function name. Defaults to `"build_generated_registry"`.
     pub fn_name: String,
+    /// Exact Cargo package names to omit from registration. Defaults to empty.
+    pub excluded_packages: Vec<String>,
 }
 
 impl Default for BuildOptions {
@@ -35,6 +37,7 @@ impl Default for BuildOptions {
         Self {
             output_file: "generated_registry.rs".to_owned(),
             fn_name: "build_generated_registry".to_owned(),
+            excluded_packages: Vec::new(),
         }
     }
 }
@@ -51,7 +54,8 @@ pub fn generate_registry() -> Result<(), Box<dyn Error>> {
     generate_registry_with(&options)
 }
 
-/// Configurable entry point for custom output filenames or function names.
+/// Configurable entry point for custom output filenames, function names, or
+/// package exclusions.
 ///
 /// # Errors
 ///
@@ -73,7 +77,11 @@ fn run(build_env: &env::BuildEnv, options: &BuildOptions) -> Result<(), BuildErr
     let active_features = env::active_feature_names(root_package, &build_env.feature_vars);
 
     let resolved_metadata = metadata::load_resolved_metadata(build_env, &active_features)?;
-    let discovery = metadata::discover(&resolved_metadata, &build_env.manifest_dir)?;
+    let discovery = metadata::discover(
+        &resolved_metadata,
+        &build_env.manifest_dir,
+        &options.excluded_packages,
+    )?;
 
     let source = render::render_registry(&options.fn_name, &discovery.extensions);
     let output_path = build_env.out_dir.join(&options.output_file);

@@ -106,6 +106,7 @@ mod tests {
         let options = BuildOptions::default();
         assert_eq!(options.output_file, "generated_registry.rs");
         assert_eq!(options.fn_name, "build_generated_registry");
+        assert!(options.excluded_packages.is_empty());
     }
 
     #[test]

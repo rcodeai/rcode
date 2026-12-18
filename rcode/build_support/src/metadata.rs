@@ -113,10 +113,11 @@ fn paths_match(candidate: &Path, expected: &Path) -> bool {
 }
 
 /// Discovers active direct dependencies that declare `[package.metadata.rcode]`
-/// (`BLD-API-01`, `BLD-INV-01`, `BLD-INV-04`).
+/// (`BLD-API-01`, `BLD-INV-01`, `BLD-INV-02`, `BLD-INV-04`).
 pub(crate) fn discover(
     metadata: &Metadata,
     manifest_dir: &Path,
+    excluded_packages: &[String],
 ) -> Result<Discovery, BuildError> {
     let root = find_root_package(metadata, manifest_dir)?;
     let resolve = metadata
@@ -149,6 +150,9 @@ pub(crate) fn discover(
             })?;
 
         inspected_manifest_paths.push(package.manifest_path.to_string());
+        if excluded_packages.contains(&package.name) {
+            continue;
+        }
 
         let Some(rcode) = parse_rcode_metadata(package)? else {
             continue;
@@ -264,7 +268,15 @@ mod tests {
     use crate::test_support;
 
     fn discovery_for(metadata: &cargo_metadata::Metadata) -> super::Discovery {
-        discover(metadata, Path::new(test_support::ROOT_DIR)).expect("fixture discovery")
+        discover(metadata, Path::new(test_support::ROOT_DIR), &[]).expect("fixture discovery")
+    }
+
+    fn discovery_with_exclusions(
+        metadata: &cargo_metadata::Metadata,
+        excluded_packages: &[String],
+    ) -> super::Discovery {
+        discover(metadata, Path::new(test_support::ROOT_DIR), excluded_packages)
+            .expect("fixture discovery")
     }
 
     #[test]
@@ -348,6 +360,55 @@ mod tests {
     }
 
     #[test]
+    fn excludes_exact_package_names_and_tracks_excluded_manifests() {
+        let metadata = test_support::renamed_metadata();
+        let excluded_packages = vec!["some-ext".to_owned()];
+        let discovery = discovery_with_exclusions(&metadata, &excluded_packages);
+
+        assert_eq!(discovery.extensions.len(), 1);
+        assert_eq!(discovery.extensions[0].crate_ident, "hyphen_ext");
+        assert_eq!(discovery.extensions[0].package, "hyphen-ext");
+        assert!(discovery
+            .inspected_manifest_paths
+            .iter()
+            .any(|path| path == "/fixtures/some-ext/Cargo.toml"));
+        assert!(rerun_directives(&discovery).iter().any(|directive| {
+            directive == "cargo:rerun-if-changed=/fixtures/some-ext/Cargo.toml"
+        }));
+    }
+
+    #[test]
+    fn dependency_alias_and_crate_identifier_do_not_match_package_exclusions() {
+        let metadata = test_support::renamed_metadata();
+        let excluded_packages = vec!["my_alias".to_owned(), "hyphen_ext".to_owned()];
+        let discovery = discovery_with_exclusions(&metadata, &excluded_packages);
+
+        assert_eq!(discovery.extensions.len(), 2);
+    }
+
+    #[test]
+    fn empty_or_unmatched_exclusions_preserve_all_extensions() {
+        let metadata = test_support::renamed_metadata();
+        let empty = discovery_with_exclusions(&metadata, &[]);
+        let absent = discovery_with_exclusions(&metadata, &["not-a-dependency".to_owned()]);
+
+        assert_eq!(empty, absent);
+        assert_eq!(empty.extensions.len(), 2);
+    }
+
+    #[test]
+    fn excluding_all_extensions_emits_a_valid_empty_registry() {
+        let metadata = test_support::renamed_metadata();
+        let excluded_packages = vec!["some-ext".to_owned(), "hyphen-ext".to_owned()];
+        let discovery = discovery_with_exclusions(&metadata, &excluded_packages);
+
+        assert!(discovery.extensions.is_empty());
+        let source = render_registry("build_generated_registry", &discovery.extensions);
+        assert!(source.contains("Ok(rcode_core::ExtensionRegistry::new())"));
+        assert!(!source.contains("mut registry"));
+    }
+
+    #[test]
     fn disabled_optional_extension_is_not_emitted() {
         let metadata = test_support::optional_metadata(false);
         let discovery = discovery_for(&metadata);
@@ -389,7 +450,7 @@ mod tests {
     #[test]
     fn invalid_entry_fails_naming_package_and_manifest() {
         let metadata = test_support::invalid_entry_metadata("some-ext", "not a path");
-        let error = discover(&metadata, Path::new(test_support::ROOT_DIR))
+        let error = discover(&metadata, Path::new(test_support::ROOT_DIR), &[])
             .expect_err("invalid entry must fail the build");
         let message = error.to_string();
         assert!(message.contains("package 'some-ext'"), "{message}");
@@ -403,7 +464,7 @@ mod tests {
     #[test]
     fn malformed_metadata_fails_naming_package() {
         let metadata = test_support::malformed_metadata("broken-ext");
-        let error = discover(&metadata, Path::new(test_support::ROOT_DIR))
+        let error = discover(&metadata, Path::new(test_support::ROOT_DIR), &[])
             .expect_err("malformed metadata must fail the build");
         let message = error.to_string();
         assert!(message.contains("package 'broken-ext'"), "{message}");
@@ -413,7 +474,7 @@ mod tests {
     #[test]
     fn metadata_on_binary_only_dependency_is_rejected() {
         let metadata = test_support::missing_library_metadata("bin-only-ext");
-        let error = discover(&metadata, Path::new(test_support::ROOT_DIR))
+        let error = discover(&metadata, Path::new(test_support::ROOT_DIR), &[])
             .expect_err("a binary-only dependency cannot be registered");
         assert!(
             error.to_string().contains("has no library target"),

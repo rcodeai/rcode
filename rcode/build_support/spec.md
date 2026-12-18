@@ -11,7 +11,7 @@
 ## Responsibilities
 
 - Inspect the compiling binary crate's resolved direct Cargo dependencies via offline, locked `cargo_metadata` (`--offline --locked --filter-platform <TARGET>` plus reconstructed active Cargo features from `CARGO_FEATURE_*` environment variables, using `CARGO_MANIFEST_DIR` and `CARGO`).
-- Detect every active direct dependency declaring `[package.metadata.rcode]` in its `Cargo.toml` — uniformly covering workspace crates (`extensions/*`, `user_extensions/*`), external path crates, and crates.io packages, while respecting `optional = true` dependencies and `--no-default-features` / `--features` selections.
+- Detect every non-excluded active direct dependency declaring `[package.metadata.rcode]` in its `Cargo.toml` — uniformly covering workspace crates (`extensions/*`, `user_extensions/*`), external path crates, and crates.io packages, while respecting `optional = true` dependencies and `--no-default-features` / `--features` selections.
 - Emit deterministic, sorted Rust source into `$OUT_DIR/generated_registry.rs` that constructs an `rcode_core::ExtensionRegistry` by invoking each discovered crate's declared factory function.
 - Emit `cargo:rerun-if-changed` directives for the preset's `Cargo.toml`, `Cargo.lock`, AND every inspected direct dependency's `manifest_path` so adding, removing, or modifying an extension's `[package.metadata.rcode]` automatically regenerates registration code.
 
@@ -45,6 +45,8 @@ pub struct BuildOptions {
     pub output_file: String,
     /// Generated function name. Defaults to "build_generated_registry".
     pub fn_name: String,
+    /// Exact Cargo package names to omit from registration; empty by default.
+    pub excluded_packages: Vec<String>,
 }
 
 impl Default for BuildOptions {
@@ -54,7 +56,7 @@ impl Default for BuildOptions {
 /// Convenience entry point for `build.rs` using `BuildOptions::default()`.
 pub fn generate_registry() -> Result<(), Box<dyn std::error::Error>>;
 
-/// Configurable entry point for custom output paths or function names.
+/// Configurable entry point for custom output paths, function names or discovery exclusions.
 pub fn generate_registry_with(options: &BuildOptions) -> Result<(), Box<dyn std::error::Error>>;
 ```
 
@@ -73,8 +75,8 @@ pub fn build_generated_registry() -> rcode_core::CoreResult<rcode_core::Extensio
 ### Invariants
 
 - **`BLD-INV-01` (Deterministic Output)**: Discovered extensions are sorted lexicographically by resolved Rust crate identifier before code emission so builds are reproducible across platforms.
-- **`BLD-INV-02` (Renamed Dependency, Feature, & Target Support)**: Codegen uses the resolved Cargo dependency rename / library crate identifier (handling `my_alias = { package = "some-ext", ... }` and `-` → `_` normalization), reconstructs active features from `CARGO_FEATURE_*` (mapped against the root crate's `[features]` table to preserve hyphens) and passes `--no-default-features --features ... --offline --locked --filter-platform <TARGET>` to `cargo metadata`. Optional extensions that are disabled MUST NOT be emitted; enabled optional extensions MUST be emitted.
-- **`BLD-INV-03` (Zero-Extension Safety)**: Presets with zero extension dependencies (such as `presets/minimal/`) emit a valid `build_generated_registry()` returning an empty `ExtensionRegistry` with zero compiler warnings.
+- **`BLD-INV-02` (Renamed Dependency, Feature, & Target Support)**: Codegen uses the resolved Cargo dependency rename / library crate identifier (handling `my_alias = { package = "some-ext", ... }` and `-` → `_` normalization), reconstructs active features from `CARGO_FEATURE_*` (mapped against the root crate's `[features]` table to preserve hyphens) and passes `--no-default-features --features ... --offline --locked --filter-platform <TARGET>` to `cargo metadata`. Optional extensions that are disabled MUST NOT be emitted; enabled optional extensions MUST be emitted unless excluded. Match `excluded_packages` by exact Cargo package name, not the dependency alias or Rust crate identifier. Excluded dependencies remain in manifest rerun tracking and in the dependency graph; do not emit registrations for them.
+- **`BLD-INV-03` (Zero-Extension Safety)**: Presets with zero included extension dependencies (such as `presets/minimal/`) emit a valid `build_generated_registry()` returning an empty `ExtensionRegistry` with zero compiler warnings.
 - **`BLD-INV-04` (Invalid Metadata Rejection & Cache Correctness)**: Malformed `[package.metadata.rcode]` (e.g., invalid Rust identifier path in `entry`) MUST fail the build with a clear diagnostic naming the offending package. Every inspected direct dependency's `Cargo.toml` (`manifest_path`) MUST be emitted via `cargo:rerun-if-changed` so local metadata edits never use stale generated code.
 
 ## What It MUST NOT Do

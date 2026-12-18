@@ -7,13 +7,15 @@ description: Official extension crates and the custom extension workflow.
 
 `rcode` supports custom tools, hooks, providers, and configuration namespaces without modifying `rcode/core/`, `rcode/contracts/protocol/`, or `rcode/extensions/`. Official extensions live under `rcode/extensions/` and export `create_extension` through `[package.metadata.rcode]`.
 
-`rcode-build` inspects active direct Cargo dependencies that declare `[package.metadata.rcode]` and generates deterministic static registration code at build time. Extensions are linked at compile time; discovery uses neither `dlopen` nor a scripting runtime.
+`rcode-build` inspects active direct Cargo dependencies that declare `[package.metadata.rcode]` and generates deterministic static registration code at build time. `BuildOptions.excluded_packages` omits packages by exact Cargo package name, not by dependency alias or Rust crate identifier (`BLD-API-02`). Extensions are linked at compile time; discovery uses neither `dlopen` nor a scripting runtime.
 
 ## Official extensions
 
-| Crate | Path | Responsibility | Named tools or adapters |
+| Crate | Path | Responsibility | Named tools, commands, or adapters |
 | :--- | :--- | :--- | :--- |
 | `rcode-agent-runtime` | [`rcode/extensions/agent_runtime/`](https://github.com/rcodeai/rcode/tree/main/rcode/extensions/agent_runtime/) | Multi-session agent loop, LLM↔tool iteration, hierarchical subagents, mailboxes, and concurrency limits | — |
+| `rcode-checkpoint-support` | [`rcode/extensions/checkpoint_support/`](https://github.com/rcodeai/rcode/tree/main/rcode/extensions/checkpoint_support/) | Shared file-backed checkpoint backend; namespace comes from the composition | — |
+| `rcode-config-command` | [`rcode/extensions/config_command/`](https://github.com/rcodeai/rcode/tree/main/rcode/extensions/config_command/) | Optional shared caller-bound `/config` command, independent of Loader and frontend implementations | `/config` |
 | `rcode-session-store` | [`rcode/extensions/session_store/`](https://github.com/rcodeai/rcode/tree/main/rcode/extensions/session_store/) | Session and history persistence: `memory` and append-only `jsonl` with a multi-process lease | — |
 | `rcode-llm-providers` | [`rcode/extensions/llm_providers/`](https://github.com/rcodeai/rcode/tree/main/rcode/extensions/llm_providers/) | Provider streaming and tool-calling adapters for OpenAI Responses, Anthropic Messages, OpenAI-compatible Chat Completions (including opt-in DeepSeek/Kimi Chat dialects), and DeepSeek Responses | `openai`, `anthropic`, `openai_compat`, `deepseek_responses` |
 | `rcode-tool-runtime` | [`rcode/extensions/tool_runtime/`](https://github.com/rcodeai/rcode/tree/main/rcode/extensions/tool_runtime/) | Tool registry, schema validation, workspace policy, and parallel batches | `read_file`, `write_file`, `execute_command`, `spawn_subagent` |
@@ -21,8 +23,13 @@ description: Official extension crates and the custom extension workflow.
 | `rcode-frontend-cli` | [`rcode/extensions/frontend_cli/`](https://github.com/rcodeai/rcode/tree/main/rcode/extensions/frontend_cli/) | Multi-session interactive CLI with streaming output, slash commands, turn cancellation, and opt-in `tui` | — |
 | `rcode-frontend-daemon` | [`rcode/extensions/frontend_daemon/`](https://github.com/rcodeai/rcode/tree/main/rcode/extensions/frontend_daemon/) | Headless JSON-RPC 2.0 / NDJSON server over loopback TCP, stdio, or Unix socket, plus scheduled triggers | — |
 | `rcode-observability` | [`rcode/extensions/observability/`](https://github.com/rcodeai/rcode/tree/main/rcode/extensions/observability/) | Read-only structured tracing, token usage, tool latency, subagent execution tree, and reload auditing | — |
+| `rcode-vault` | [`rcode/extensions/vault/`](https://github.com/rcodeai/rcode/tree/main/rcode/extensions/vault/) | Encrypted local credential vault with platform credential-store integration and private file fallback | — |
 
-The tools and adapters column lists the named built-ins and provider adapters from the project overview; `—` means none are named there.
+The named tools, commands, and adapters column lists built-ins and provider adapters from the project overview; `—` means none are named there.
+
+The table lists 11 official first-party extension crates. The chatbot and daemon presets discover both `rcode-checkpoint-support` and `rcode-config-command`; they inject the `chatbot` or `daemon` checkpoint namespace before initialization. Minimal excludes the exact Cargo package name `rcode-checkpoint-support` with `BuildOptions.excluded_packages` and registers that extension manually (`CSP-API-01`, `PRE-INV-02`, `BLD-API-02`).
+
+`rcode-config-command` is optional and does not depend on a frontend or configuration loader. The standard chatbot and daemon include it. The CLI, daemon, and Loader do not link its implementation crate; they use the shared root `CommandRegistry` and caller route. Without this extension, a custom composition has no `/config` handler or frontend fallback. With the extension but no Loader, `/config show` can return only owner-attested built-in defaults; status, editing, and saving are unavailable (`CCM-API-01`, `PROTO-API-08`).
 
 ## Author a user extension
 
@@ -66,7 +73,7 @@ Implement `SharedCommand::kind` as a pure classification of each complete parsed
 
 The shared parser accepts one command line and requires the entire input to match a declared alternative before invoking a handler. It rejects unknown commands, unmatched forms, surplus arguments, and unfinished quotes or escapes. Command recognition requires the source, after leading Unicode whitespace, to begin with an unquoted and unescaped literal `/` (`PROTO-API-08`). Unicode whitespace outside quotes separates tokens; adjacent unquoted, single-quoted, and double-quoted segments join one token. Single quotes are literal, an unquoted backslash escapes the next character, and inside double quotes only `\"` and `\\` are decoded (other backslashes are retained). Empty quoted segments form empty tokens. This is shell-like quoting only: there is no shell execution, variable or command expansion, operator processing, comment syntax, or wildcard matching.
 
-For ordinary shared commands, daemon `command.execute` returns raw `CommandOutput` for a `Query` and `OperationResult<CommandOutput>` for an `Action`; classification is by the parsed command's `kind`, never a command-name whitelist or output inspection. The separate caller-bound `/config` route returns raw output for reads and previews and an operation result with the Loader-issued identity for an admitted mutation. Neither reply enrolls the caller in event subscriptions or proves notification delivery. See the [daemon JSON-RPC reference](/presets/daemon#methods).
+For ordinary shared commands, daemon `command.execute` returns raw `CommandOutput` for a `Query` and `OperationResult<CommandOutput>` for an `Action`; classification is by the parsed command's `kind`, never a command-name whitelist or output inspection. The caller-bound `/config` route returns raw output for reads and previews, with a daemon-issued `preview_id` on confirmable previews; the matching confirmation must echo it on the same connection. An admitted mutation returns an operation result with the Loader-issued identity. Neither reply enrolls the caller in event subscriptions or proves notification delivery. See the [daemon JSON-RPC reference](/presets/daemon#methods).
 
 Completion is generated from the same grammar and optional candidate sources; no command-specific completer is required. `CompletionCandidate::insert_text` is the encoded lexical insertion for its complete token replacement, and `replace_range` uses UTF-8 byte offsets. Completion does not run handlers or infer candidates from hidden state. TUI-local commands are not registered shared commands and do not appear in daemon `command.list`.
 

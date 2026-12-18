@@ -89,7 +89,7 @@ Each schedule requires `id` (string), `session_id` (string), `interval_secs` (in
 
 For daemon startup instructions, JSON-RPC methods, and client examples, see the [daemon preset guide](/presets/daemon). The [configuration overview](/configuration/) explains environment overrides and reload behavior.
 
-The shared `/config` command is available through daemon `command.list`, `command.complete`, and `command.execute` on every accepted stream, whether configured or injected. It is a caller-bound command, not a separate editor RPC; the daemon does not authenticate peers, so expose its endpoints only to processes you trust. Save confirmation remains private to the invoking connection; see the [daemon preset guide](/presets/daemon) for presentations and confirmation behavior.
+The standard daemon exposes `/config` through `command.list`, `command.complete`, and `command.execute` because it includes the optional `rcode-config-command` extension. Custom compositions must include that extension to register the command; the daemon does not synthesize a fallback. It is caller-bound, not a separate editor RPC, and the daemon does not authenticate peers, so expose endpoints only to trusted processes. Save confirmation remains private to the invoking connection: daemon clients must echo a confirmable preview's `preview_id` with the matching confirmation on that same connection; see the [daemon preset guide](/presets/daemon) for the full exchange.
 
 ## Model catalog RPC
 

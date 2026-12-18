@@ -13,12 +13,13 @@ rcode-build = { path = "../../build_support" }
 
 [dependencies]
 rcode-core = { path = "../../core" }
-rcode-checkpoint-support = { path = "../../checkpoint_support" }
+rcode-checkpoint-support = { path = "../../extensions/checkpoint_support" }
 rcode-agent-runtime = { path = "../../extensions/agent_runtime" }
 rcode-session-store = { path = "../../extensions/session_store" }
 rcode-llm-providers = { path = "../../extensions/llm_providers" }
 rcode-tool-runtime = { path = "../../extensions/tool_runtime" }
 rcode-config-loader = { path = "../../extensions/config_loader" }
+rcode-config-command = { path = "../../extensions/config_command" }
 rcode-frontend-cli = { path = "../../extensions/frontend_cli" }
 rcode-vault = { path = "../../extensions/vault" }
 rcode-observability = { path = "../../extensions/observability" }

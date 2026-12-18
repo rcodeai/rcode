@@ -7,6 +7,8 @@ description: How rcode finds, merges, and reloads configuration.
 
 `rcode-chatbot` and `rcode-daemon` load the default `~/.rcode/shared/config.toml` or a higher-priority selected file, together with structured `RCODE__*` environment overrides through `rcode-config-loader`. `rcode-minimal` does not include the config loader, so it does not read a TOML file or these rcode configuration overrides.
 
+The `/config` command comes from the separate optional `rcode-config-command` extension, not from the Loader. The standard chatbot and daemon include both; without the command extension a custom composition has no `/config` command, while with the extension but without Loader only owner-attested built-in defaults can be shown. See the [preset comparison](/presets/) for composition details (`CCM-API-01`).
+
 This page explains where configuration comes from and how changes take effect. Each configuration section has its own page in the [section directory](#configuration-sections).
 
 ## Config file discovery

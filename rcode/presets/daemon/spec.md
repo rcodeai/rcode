@@ -10,7 +10,7 @@ Pre-composed headless multi-session background agent service binary (`presets/da
 
 ## Responsibilities
 
-- Compose the headless daemon extension set in `Cargo.toml` (excluding interactive terminal crates), auto-discover them via `rcode-build` (`build.rs`), and explicitly register one `CheckpointSupport` extension that installs the single file backend.
+- Compose the headless daemon extension set in `Cargo.toml` (excluding interactive terminal crates), auto-discover them via `rcode-build` (`build.rs`), including the `CheckpointSupport` extension that installs the single file backend.
 - Wire `SIGTERM` and `SIGINT` centrally (`SIGTERM` → graceful shutdown intent; `SIGINT` → `HOOK_SIGNAL_INTERRUPT` → graceful shutdown when unhandled, `PRE-INV-03`, `CORE-API-08`, `CORE-API-03`).
 - Supply the lower-priority preset-defaults configuration layer through the `rcode-config-loader`-owned `PresetDefaults` startup service (`CFG-API-06`): `session_store` JSONL with `fsync_on_append = true` and omitted `data_dir`, leaving user TOML/environment overrides authoritative (`CFG-API-02`, `STR-API-02`).
 - Register the `daemon` checkpoint namespace, declare `CheckpointParticipation::Stateless` root participation, and keep checkpoint preparation (30,000ms) separate from ordinary run-task drain (5,000ms) (`CORE-API-02`, `CORE-API-09`).
@@ -23,13 +23,15 @@ Pre-composed headless multi-session background agent service binary (`presets/da
 
 - **Core**: `rcode-core`
 - **Build Dependency**: `rcode-build`
-- **Explicitly Registered Shared Component**: `rcode-checkpoint-support` (checkpoint namespace `daemon`; no `[package.metadata.rcode]`, never auto-discovered)
+- **Checkpoint Namespace**: `daemon` (validated root service supplied before `init`, `CSP-API-01`).
 - **Default Composed Extensions (auto-discovered)**:
   - `rcode-agent-runtime`
   - `rcode-session-store`
   - `rcode-llm-providers`
   - `rcode-tool-runtime`
   - `rcode-config-loader`
+  - `rcode-config-command`
+  - `rcode-checkpoint-support`
   - `rcode-frontend-daemon`
   - `rcode-observability`
   - `rcode-vault` (replace after discovery with the preset's injected home before `build`, `VEX-API-01`; first access only, no startup storage probe). On macOS allow the OS to request Keychain access for this executable; refusal must not change custody.
@@ -43,7 +45,7 @@ Pre-composed headless multi-session background agent service binary (`presets/da
 - **Preset Defaults**: Immediately after `build()` and before `Engine::init`, registers exactly one `rcode-config-loader`-owned `PresetDefaults` service (`CFG-API-06`) on `engine.root_scope()` whose document supplies only `{"session_store":{"backend":"jsonl","fsync_on_append":true}}`. `data_dir` remains absent, so `rcode-session-store` resolves each JSONL session under the `STR-API-02` injected-home default `~/.rcode/local/sessions/{id}/data/` (`STR-ACC-04`). The preset does not use the higher-priority `with_initial_config` preset-overrides layer for these values, so a user TOML file or `RCODE__*` override wins (`CFG-API-02`).
 - **Operation Identity**: Before any trusted frontend admits operations, the preset MUST register exactly one `OperationIdIssuer` in root `Services`. Every trusted frontend issues operation IDs through this shared process-wide issuer before action admission; operation owners propagate the received identity (`CTR-API-02`, `PROTO-API-12`).
 - Caller-bound `/config` uses the same issuer from Loader, not the frontend, and returns the exact owner ID only for admitted mutations (`PROTO-API-12`).
-- **Entry**: Initializes the Tokio multi-thread runtime, builds `EngineBuilder::new().with_registry(build_generated_registry()?)?` (propagating the generated registry `CoreResult` before `with_registry`, `BLD-API-02`, `CORE-API-02`), applies `.with_root_checkpoint_participation(CheckpointParticipation::Stateless)` (mandatory; omitting it fails `build()`), `.with_checkpoint_preparation_timeout(Duration::from_secs(30))`, and `.with_shutdown_timeout(Duration::from_secs(5))`, registers exactly one `CheckpointSupport` with the `daemon` namespace before `.build()?` (`CORE-API-10`, `CSP-API-01`, `CTR-API-02`), calls `.build()?`, registers the `PresetDefaults` service on `engine.root_scope()` (`CFG-API-06`), wires the signal handlers, and runs `engine.run_lifecycle()`. `Engine::init` performs the mandatory backend check, validates the newest complete generation, and prepares/applies restore after `post_init` and before `Initialized`; `run` and public RPC admission start only after a successful restore (`CORE-INV-09`). A listener MAY bind before `init` returns, but no RPC frame may be read or admitted, and a restore failure MUST tear the listener down without serving a request. A missing backend (`CoreError::ServiceMissing`), corrupt/incompatible newest generation, participant-set mismatch, or namespace-lock conflict is a terminal startup failure.
+- **Entry**: Initializes the Tokio multi-thread runtime, builds `EngineBuilder::new().with_registry(build_generated_registry()?)?` (propagating the generated registry `CoreResult` before `with_registry`, `BLD-API-02`, `CORE-API-02`), applies `.with_root_checkpoint_participation(CheckpointParticipation::Stateless)` (mandatory; omitting it fails `build()`), `.with_checkpoint_preparation_timeout(Duration::from_secs(30))`, and `.with_shutdown_timeout(Duration::from_secs(5))`, calls `.build()?`, registers `CheckpointNamespace::new("daemon")?` on `engine.root_scope()` (`CSP-API-01`), registers the `PresetDefaults` service on `engine.root_scope()` (`CFG-API-06`), wires the signal handlers, and runs `engine.run_lifecycle()`. `Engine::init` performs the mandatory backend check, validates the newest complete generation, and prepares/applies restore after `post_init` and before `Initialized`; `run` and public RPC admission start only after a successful restore (`CORE-INV-09`). A listener MAY bind before `init` returns, but no RPC frame may be read or admitted, and a restore failure MUST tear the listener down without serving a request. A missing backend (`CoreError::ServiceMissing`), corrupt/incompatible newest generation, participant-set mismatch, or namespace-lock conflict is a terminal startup failure.
 - **Logging Discipline**: All logs target `stderr` or `observability.log_file` (`OBS-EXC-02`), keeping `stdout` strictly clean for optional `StdioNdjson` framing.
 - **Exit**: Graceful `SIGTERM`/`SIGINT` requests shutdown intent (`request_shutdown`), not immediate work cancellation. Shutdown first stops ingress and drains in-flight responses/turns under the 30,000ms checkpoint preparation window, captures and stages one checkpoint, and awaits the atomic commit; only then is work cancelled, remaining run tasks drained under the separate 5,000ms shutdown timeout, and reverse-topological `shutdown` run (closing listeners, unlinking a created Unix socket, flushing `session_store`). Exits with code `0` only when checkpoint preparation/commit and reverse shutdown succeed; exits non-zero with a concise error on startup/config/restore/checkpoint failure. If preparation fails or expires before commit starts, no commit starts, the previous complete checkpoint remains authoritative, and the failure is reported; work is then force-cancelled and remaining run tasks drain under the separate 5,000ms shutdown timeout before reverse shutdown. Once commit starts, it is awaited to its real result even if an OS stall makes total shutdown exceed 30,000ms, and a partial checkpoint is never published (`CSP-INV-04`).
 
@@ -55,9 +57,9 @@ Pre-composed headless multi-session background agent service binary (`presets/da
 
 ## Dependencies & Configuration
 
-- **Dependencies**: Listed in `PDMN-API-01` (including the explicit `rcode-checkpoint-support` dependency) plus `tokio` (`rt-multi-thread`, `macros`, `signal`).
+- **Dependencies**: Listed in `PDMN-API-01` plus `tokio` (`rt-multi-thread`, `macros`, `signal`).
 - **Configuration**: Standard config namespaces (`agent_runtime`, `session_store`, `llm_providers`, `tool_runtime`, `config_loader`, `frontend` for shared status templates (`PROTO-API-09`), `frontend.daemon` for daemon-specific settings (`DMN-API-02`), `observability`, `checkpoint`, plus any user extension namespaces) in `~/.rcode/shared/config.toml` (or the file selected by `RCODE_CONFIG`). The `checkpoint` section is optional and defaults to `directory = ~/.rcode/local/checkpoints` with namespace root `~/.rcode/local/checkpoints/daemon` and `retention = 3` (`CSP-API-02`).
-- **Status**: The checkpoint backend component's own status is owned by `checkpoint_support/spec.md`; this preset specification defines composition only and does not approve that component.
+- **Status**: The checkpoint backend component's own status is owned by `extensions/checkpoint_support/spec.md`; this preset specification defines composition only and does not approve that component.
 
 ## Acceptance / Verification
 

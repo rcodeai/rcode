@@ -4,8 +4,6 @@
 resolver = "2"
 members = [
     "core",
-    "checkpoint_support",
-    "config_command",
     "build_support",
     "extensions/*",
     "user_extensions/*",

@@ -23,8 +23,6 @@ use crate::surface::{
     AnswerOrigin, AnswerOutputHandle, InputEvent, OutputKind, PrivateNoticeKind, Surface, UiView,
 };
 use crate::FRONTEND_SOURCE;
-use rcode_config_contract::{ConfigEditor, OverrideHint};
-use rcode_config_command::ConfigCompletionPaths;
 use rcode_core::{
     ConfigResolutionContext, ConfigSnapshot, CoreError, CoreResult, HookOutcome,
     InterruptSignalPayload, Scope, ScopeId, HOOK_SIGNAL_INTERRUPT,
@@ -37,9 +35,9 @@ use rcode_protocol::TurnMetricsView;
 use rcode_protocol::StatusBarRegistry;
 use rcode_protocol::topics;
 use rcode_protocol::{
-    command_input_policy, classify_command_name, session_directory_label, session_metadata_keys,
-    ActivityStatus, AgentId, CallerCommandResult,
-    CommandCaller, CommandContext, CommandHistory, CommandInvocation, CommandKind, CommandOutput,
+    classify_command_name, session_directory_label, session_metadata_keys,
+    ActivityStatus, AgentId, CallerCommandResult, CommandCaller, CommandConfirmation,
+    CommandContext, CommandHistory, CommandInputs, CommandInvocation, CommandKind, CommandOutput,
     CommandRegistry, FrontendOutputDisplayEvent, FrontendOutputHookPayload, ModelFieldPatch,
     ModelSpec, OperationContext, OperationId, OperationIdIssuer, OperationReloader,
     PreparedCommand, Presentation, ReloadTerminalEvent, ReloadTerminalObserver,
@@ -66,7 +64,6 @@ const MODEL_USAGE: &str = "usage: /model [ls [<provider> | --all] | refresh [<pr
 
 #[cfg(feature = "tui")]
 const THINKING_USAGE: &str = "usage: /thinking [on|off]";
-const CONFIG_SYNTAX_ERROR: &str = "invalid /config syntax";
 
 /// Legacy answer identity retained for error-notice counterpart matching.
 type AnswerKey = (SessionId, AgentId, TurnId);
@@ -660,8 +657,11 @@ enum LocalMessage<'a> {
     PrivateNotice {
         kind: PrivateNoticeKind,
         text: &'a str,
-        include_config_override_hint: bool,
     },
+}
+struct ArmedCommandConfirmation {
+    command_name: String,
+    generation: u64,
 }
 
 /// Drives one interactive frontend instance over an injected or process terminal.
@@ -691,7 +691,7 @@ pub(crate) struct Ui {
     history_failure_generation: u64,
     #[cfg(feature = "tui")]
     parsed_config_snapshot: Arc<ConfigSnapshot>,
-    config_paths: ConfigCompletionPaths,
+    command_inputs: Arc<CommandInputs>,
     #[cfg(feature = "tui")]
     model_catalog: Arc<rcode_protocol::ModelCatalogCompletionCandidates>,
     #[cfg(feature = "tui")]
@@ -730,8 +730,8 @@ pub(crate) struct Ui {
     subagent_results_open: bool,
 
     command_caller: CommandCaller,
-    save_confirmation_generation: Option<u64>,
-    next_save_confirmation_generation: Option<u64>,
+    pending_confirmation: Option<ArmedCommandConfirmation>,
+    next_confirmation_generation: Option<u64>,
     command_view: crate::commands::CommandView,
     open_streams: HashSet<Option<SessionId>>,
     stored_only_sessions: HashSet<SessionId>,
@@ -948,7 +948,7 @@ impl Ui {
             history_failure_generation: 0,
             #[cfg(feature = "tui")]
             parsed_config_snapshot: config_snapshot,
-            config_paths: ConfigCompletionPaths::default(),
+            command_inputs: Arc::new(CommandInputs::default()),
             #[cfg(feature = "tui")]
             model_catalog,
             #[cfg(feature = "tui")]
@@ -958,8 +958,8 @@ impl Ui {
 
             command_registry,
             command_caller: CommandCaller::with_source(operation_source),
-            save_confirmation_generation: None,
-            next_save_confirmation_generation: Some(1),
+            pending_confirmation: None,
+            next_confirmation_generation: Some(1),
             command_view,
             open_streams: HashSet::new(),
             stored_only_sessions: HashSet::new(),
@@ -1125,7 +1125,6 @@ impl Ui {
     async fn run_loop(&mut self) -> CoreResult<()> {
         self.apply_config()?;
         self.refresh_command_view()?;
-        self.refresh_config_paths().await;
         self.initialize_history().await?;
         #[cfg(feature = "tui")]
         let saved_focus = self.configure_local_state().await?;
@@ -1234,7 +1233,6 @@ impl Ui {
                 Step::ConfigChanged(true) => {
                     self.apply_config()?;
                     self.refresh_command_view()?;
-                    self.refresh_config_paths().await;
                     self.apply_history_change().await?;
                     #[cfg(feature = "tui")]
                     self.configure_local_state().await?;
@@ -1903,19 +1901,33 @@ impl Ui {
     fn refresh_command_view(&mut self) -> CoreResult<()> {
         let tui = Self::active_surface_is_tui(self.surface.as_ref());
         let root_registry = self.scope.service::<CommandRegistry>();
-        self.command_registry = Arc::new(rcode_config_command::command_registry(
-            root_registry.as_deref(),
-        )?);
+        self.command_registry = Arc::new(
+            root_registry
+                .as_ref()
+                .map_or_else(CommandRegistry::new, |registry| registry.snapshot()),
+        );
         let visible_registry = root_registry
             .as_ref()
             .map(|_| self.command_registry.as_ref());
         self.command_view = crate::commands::command_view(visible_registry, tui);
+        self.command_inputs = Arc::new(CommandInputs::default());
         Ok(())
     }
 
-    async fn refresh_config_paths(&mut self) {
-        self.config_paths =
-            rcode_config_command::safe_completion_paths(&self.scope).await;
+    async fn update_completion_inputs(&mut self, input: &str) -> CoreResult<()> {
+        self.refresh_command_view()?;
+        if self
+            .command_view
+            .registered_caller_for_input(input)
+            .is_some()
+        {
+            self.command_inputs = Arc::new(
+                self.command_registry
+                    .command_inputs(&self.scope, input)
+                    .await,
+            );
+        }
+        Ok(())
     }
 
     async fn initialize_history(&mut self) -> CoreResult<()> {
@@ -1934,11 +1946,14 @@ impl Ui {
             state.history_last_configured = configured.clone();
         }
         match configured {
-            Some(path) => match History::load_with_paths(
+            Some(path) => match History::load_with_registry(
                 &path,
-                self.command_view.specs(),
-                &self.config_paths,
-            ) {
+                &self.command_view,
+                &self.command_registry,
+                &self.scope,
+            )
+            .await
+            {
                 Ok(history) => {
                     let mut state = lock(&self.state);
                     state.history = history;
@@ -1975,13 +1990,13 @@ impl Ui {
         let Some(permit) = self.control.try_admit() else {
             return Ok(());
         };
-        let failure = self.apply_history_change_admitted();
+        let failure = self.apply_history_change_admitted().await;
         drop(permit);
         self.report_history_failure(failure).await
     }
 
     /// Applies the history switch while the caller holds its producer permit.
-    fn apply_history_change_admitted(&mut self) -> Option<HistoryFailure> {
+    async fn apply_history_change_admitted(&mut self) -> Option<HistoryFailure> {
         let (initialized, configured, last_configured) = {
             let state = lock(&self.state);
             (
@@ -2016,11 +2031,14 @@ impl Ui {
 
         if failure.is_none() {
             match configured {
-                Some(new_path) => match History::load_with_paths(
+                Some(new_path) => match History::load_with_registry(
                     &new_path,
-                    self.command_view.specs(),
-                    &self.config_paths,
-                ) {
+                    &self.command_view,
+                    &self.command_registry,
+                    &self.scope,
+                )
+                .await
+                {
                     Ok(history) => {
                         let mut state = lock(&self.state);
                         state.history = history;
@@ -2042,13 +2060,20 @@ impl Ui {
     }
 
     /// Retries the active configured sink as part of an admitted explicit `/reload`.
-    fn retry_history_after_reload_admitted(&mut self) -> Option<HistoryFailure> {
+    async fn retry_history_after_reload_admitted(&mut self) -> Option<HistoryFailure> {
         let configured = lock(&self.state).config.cli.history_file.clone();
         let path = configured?;
         if lock(&self.state).history_path.is_some() {
             return None;
         }
-        match History::load_with_paths(&path, self.command_view.specs(), &self.config_paths) {
+        match History::load_with_registry(
+            &path,
+            &self.command_view,
+            &self.command_registry,
+            &self.scope,
+        )
+        .await
+        {
             Ok(history) => {
                 let mut state = lock(&self.state);
                 state.history = history;
@@ -2075,7 +2100,6 @@ impl Ui {
         self.write_local_message(LocalMessage::PrivateNotice {
             kind: PrivateNoticeKind::HistoryFailure,
             text: "history file could not be loaded; history persistence disabled",
-            include_config_override_hint: false,
         })
         .await
     }
@@ -2085,7 +2109,6 @@ impl Ui {
         self.write_local_message(LocalMessage::PrivateNotice {
             kind: PrivateNoticeKind::HistoryFailure,
             text: "history file could not be saved; history persistence disabled",
-            include_config_override_hint: false,
         })
         .await
     }
@@ -2310,7 +2333,11 @@ impl Ui {
             config: &state.config,
             command_specs: self.command_view.specs(),
             #[cfg(feature = "tui")]
+            registered_caller_spellings: self.command_view.registered_caller_spellings(),
+            #[cfg(feature = "tui")]
             model_catalog: Arc::clone(&self.model_catalog),
+            #[cfg(feature = "tui")]
+            command_inputs: Arc::clone(&self.command_inputs),
 
             sessions: &[],
             preferred_session_directory: state.preferred_session_directory.as_deref(),
@@ -2328,8 +2355,6 @@ impl Ui {
                 .is_some_and(|section| section.contains_key("prompt")),
             #[cfg(feature = "tui")]
             status_items: &empty_status_items,
-            #[cfg(feature = "tui")]
-            config_paths: &self.config_paths,
             active_turns: &empty_active_turns,
             busy: &empty_busy,
         };
@@ -2377,7 +2402,11 @@ impl Ui {
             config: &state.config,
             command_specs: self.command_view.specs(),
             #[cfg(feature = "tui")]
+            registered_caller_spellings: self.command_view.registered_caller_spellings(),
+            #[cfg(feature = "tui")]
             model_catalog: Arc::clone(&self.model_catalog),
+            #[cfg(feature = "tui")]
+            command_inputs: Arc::clone(&self.command_inputs),
 
             sessions: &state.sessions,
             preferred_session_directory: state.preferred_session_directory.as_deref(),
@@ -2395,8 +2424,6 @@ impl Ui {
                 .is_some_and(|section| section.contains_key("prompt")),
             #[cfg(feature = "tui")]
             status_items: &status_items,
-            #[cfg(feature = "tui")]
-            config_paths: &self.config_paths,
             active_turns: &state.active_turns,
             busy: &state.busy,
         };
@@ -3697,32 +3724,12 @@ impl Ui {
                 self.finish_stream().await?;
                 self.surface.write_presentation(None, &output).await?;
             }
-            LocalMessage::PrivateNotice {
-                kind,
-                text,
-                include_config_override_hint,
-            } => {
+            LocalMessage::PrivateNotice { kind, text } => {
                 if text.is_empty() {
                     return Ok(());
                 }
                 self.finish_stream().await?;
-                let hinted_text = if include_config_override_hint {
-                    if let Some(editor) = self.scope.service::<dyn ConfigEditor>() {
-                        match editor.status().await {
-                            Ok(status) if status.override_hint == OverrideHint::Present => {
-                                Some(format!("{text}; Configuration overrides are present."))
-                            }
-                            _ => None,
-                        }
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-                self.surface
-                    .write_private_notice(kind, hinted_text.as_deref().unwrap_or(text))
-                    .await?;
+                self.surface.write_private_notice(kind, text).await?;
             }
         }
         Ok(())
@@ -5137,7 +5144,6 @@ impl Ui {
             BusEvent::ConfigReloaded => {
                 self.apply_config()?;
                 self.refresh_command_view()?;
-                self.refresh_config_paths().await;
                 self.apply_history_change().await?;
                 self.refresh_model_catalog_projection(None);
                 Ok(false)
@@ -5256,6 +5262,10 @@ impl Ui {
 
     async fn handle_input(&mut self, input: InputEvent) -> CoreResult<LineOutcome> {
         let outcome = match input {
+            InputEvent::InputChanged(input) => {
+                self.update_completion_inputs(&input).await?;
+                return Ok(LineOutcome::Continue);
+            }
             InputEvent::Line(line) => self.handle_line(&line).await,
             InputEvent::SubmittedLine {
                 line,
@@ -5409,6 +5419,19 @@ impl Ui {
         Ok(())
     }
 
+    fn discard_pending_confirmation(&mut self) {
+        self.command_caller.discard_confirmation();
+        self.pending_confirmation = None;
+        self.surface.set_input_preview_generation(None);
+    }
+    async fn write_private_command_message(&mut self, text: &str) -> CoreResult<()> {
+        self.write_local_message(LocalMessage::PrivateCommand(CommandOutput::presented(
+            Presentation::message(text),
+            true,
+        )))
+        .await?;
+        self.finish_command().await
+    }
 
     async fn handle_line(&mut self, line: &str) -> CoreResult<LineOutcome> {
         self.handle_submitted_line(line, None).await
@@ -5430,32 +5453,70 @@ impl Ui {
         if command_name.is_some() {
             self.refresh_command_view()?;
         }
-        let private_config = command_name.as_ref().is_some_and(|classification| {
-            classification.decoded_name == "/config"
-                || (classification.ambiguous
-                    && "/config".starts_with(&classification.decoded_name))
-        });
         let private_subagent = command_name
             .as_ref()
             .is_some_and(|classification| classification.decoded_name == "/subagent");
-        let confirmation = private_config && rcode_config_command::is_save_confirmation(line);
-        let confirmation_matches = confirmation
-            && self.save_confirmation_generation.is_some()
-            && self.save_confirmation_generation == preview_generation;
+        let caller_prefix = command_name.as_ref().is_some_and(|classification| {
+            classification.ambiguous
+                && self
+                    .command_view
+                    .has_registered_caller_prefix(&classification.decoded_name)
+        });
+        if caller_prefix {
+            self.discard_pending_confirmation();
+            self.write_private_command_message("ambiguous command syntax")
+                .await?;
+            return Ok(LineOutcome::Continue);
+        }
+        let selected_caller_name = self.command_view.registered_caller_for_input(line);
+        let confirmation = if selected_caller_name.is_some() {
+            self.command_registry.confirmation(line)
+        } else {
+            CommandConfirmation::None
+        };
+        let canonical_command_name = selected_caller_name.as_ref().and_then(|name| {
+            self.command_registry
+                .get(name)
+                .map(|command| command.spec().name.clone())
+        });
+        let confirmation_matches = confirmation == CommandConfirmation::Confirm
+            && preview_generation.is_some_and(|generation| {
+                self.pending_confirmation.as_ref().is_some_and(|pending| {
+                    pending.generation == generation
+                        && canonical_command_name.as_deref()
+                            == Some(pending.command_name.as_str())
+                })
+            })
+            && self.command_caller.has_confirmation();
         if confirmation_matches {
-            self.save_confirmation_generation = None;
+            self.pending_confirmation = None;
             self.surface.set_input_preview_generation(None);
-        } else if !confirmation && self.save_confirmation_generation.is_some() {
-            rcode_config_command::discard_confirmation(&mut self.command_caller);
-            self.save_confirmation_generation = None;
-            self.surface.set_input_preview_generation(None);
+        } else if confirmation != CommandConfirmation::Confirm
+            || self.pending_confirmation.is_none()
+            || !self.command_caller.has_confirmation()
+        {
+            self.discard_pending_confirmation();
         }
-        let confirmation_unarmed = confirmation && !confirmation_matches;
-        let input_policy = command_input_policy(line, self.command_view.specs());
-        if input_policy.echo {
-            self.surface.echo_submitted(line)?;
+        let confirmation_unarmed =
+            confirmation == CommandConfirmation::Confirm && !confirmation_matches;
+        if confirmation_unarmed {
+            self.write_private_command_message("the command preview is no longer available")
+                .await?;
+            return Ok(LineOutcome::Continue);
         }
-        let eligibility = self.config_paths.history(line, input_policy.history);
+        let history_policy = crate::commands::history_policy(line, &self.command_view);
+        let eligibility = if history_policy == CommandHistory::None {
+            CommandHistory::None
+        } else if selected_caller_name.is_some() {
+            let command_inputs = self.command_registry.command_inputs(&self.scope, line).await;
+            crate::commands::history_eligibility(
+                line,
+                &self.command_view,
+                &command_inputs,
+            )
+        } else {
+            history_policy
+        };
         if eligibility != CommandHistory::None {
             if let Some(_permit) = self.control.try_admit() {
                 let mut state = lock(&self.state);
@@ -5468,22 +5529,25 @@ impl Ui {
                 state.history.push(line, eligibility);
             }
         }
-        if confirmation_unarmed {
-            self.write_local_message(LocalMessage::PrivateCommand(
-                CommandOutput::presented(Presentation::message(CONFIG_SYNTAX_ERROR), true),
-            ))
-            .await?;
-            self.finish_command().await?;
-            return Ok(LineOutcome::Continue);
+
+        #[cfg(feature = "tui")]
+        if rcode_protocol::command_input_policy(line, self.command_view.specs()).echo
+            && (command_name.is_none()
+                || crate::commands::parse(line, self.command_view.specs()).is_ok())
+        {
+            self.surface
+                .echo_submitted(line)
+                .map_err(|error| CoreError::External {
+                    extension: "frontend_cli".to_string(),
+                    message: error.to_string(),
+                })?;
         }
 
         let registry = Arc::clone(&self.command_registry);
-        let tui = Self::active_surface_is_tui(self.surface.as_ref());
         if let Some(classification) = command_name.as_ref() {
-            let is_cli_local = matches!(
-                classification.decoded_name.as_str(),
-                "/session" | "/subagent" | "/exit" | "/q"
-            ) || (tui && classification.decoded_name == "/thinking");
+            let is_cli_local = self
+                .command_view
+                .is_local_spelling(&classification.decoded_name);
             if !classification.ambiguous
                 && !is_cli_local
                 && self
@@ -5495,23 +5559,17 @@ impl Ui {
                     let prepared = match registry.prepare(line) {
                         Ok(prepared) => prepared,
                         Err(error) => {
-                            if private_config {
-                                self.write_local_message(LocalMessage::PrivateCommand(
-                                    CommandOutput::presented(
-                                        Presentation::message(CONFIG_SYNTAX_ERROR),
-                                        true,
-                                    ),
-                                ))
-                                .await?;
+                            let message = crate::commands::usage_for_input(
+                                line,
+                                self.command_view.specs(),
+                            )
+                            .unwrap_or_else(|| error.to_string());
+                            if selected_caller_name.is_some() {
+                                self.write_private_command_message(&message).await?;
                             } else {
-                                let message = crate::commands::usage_for_input(
-                                    line,
-                                    self.command_view.specs(),
-                                )
-                                .unwrap_or_else(|| error.to_string());
                                 self.notice(&message).await?;
+                                self.finish_command().await?;
                             }
-                            self.finish_command().await?;
                             return Ok(LineOutcome::Continue);
                         }
                     };
@@ -5524,18 +5582,11 @@ impl Ui {
                             canonical_name,
                             registry,
                             help_text,
+                            confirmation,
                         )
                         .await;
                 }
             }
-        }
-        if private_config {
-            self.write_local_message(LocalMessage::PrivateCommand(
-                CommandOutput::presented(Presentation::message(CONFIG_SYNTAX_ERROR), true),
-            ))
-            .await?;
-            self.finish_command().await?;
-            return Ok(LineOutcome::Continue);
         }
 
         let command = match parse(line, self.command_view.specs()) {
@@ -5552,6 +5603,7 @@ impl Ui {
                 return Ok(LineOutcome::Continue);
             }
         };
+
         if !self.focused_is_idle() && matches!(&command, Command::Prompt(_)) {
             self.notice("a turn is already running; wait for it to finish")
                 .await?;
@@ -5725,7 +5777,6 @@ impl Ui {
                         let result = async {
                             self.apply_config()?;
                             self.refresh_command_view()?;
-                            self.refresh_config_paths().await;
                             self.apply_history_change().await?;
                             #[cfg(feature = "tui")]
                             self.configure_local_state().await?;
@@ -5804,11 +5855,11 @@ impl Ui {
         &mut self,
         registry: Arc<CommandRegistry>,
         prepared: PreparedCommand,
+        command_name: String,
+        confirmation: CommandConfirmation,
     ) -> CoreResult<LineOutcome> {
         let Some(permit) = self.control.try_admit() else {
-            rcode_config_command::discard_confirmation(&mut self.command_caller);
-            self.save_confirmation_generation = None;
-            self.surface.set_input_preview_generation(None);
+            self.discard_pending_confirmation();
             self.finish_command().await?;
             return Ok(LineOutcome::Continue);
         };
@@ -5823,43 +5874,40 @@ impl Ui {
         let (output, admitted, command_error) = match result {
             Ok(result) => (result.output, result.operation_id.is_some(), None),
             Err(error) => (
-                CommandOutput::presented(
-                    Presentation::message(CONFIG_SYNTAX_ERROR),
-                    true,
-                ),
+                CommandOutput::presented(Presentation::message(error.to_string()), true),
                 false,
                 Some(error),
             ),
         };
-        if !admitted {
+        let mut delivered = false;
+        if !admitted && (!output.content.is_empty() || output.presentation.is_some()) {
             if let Err(error) = self
                 .write_local_message(LocalMessage::PrivateCommand(output))
                 .await
             {
-                rcode_config_command::discard_confirmation(&mut self.command_caller);
-                self.save_confirmation_generation = None;
-                self.surface.set_input_preview_generation(None);
+                self.discard_pending_confirmation();
                 return Err(error);
             }
+            delivered = true;
         }
-        let pending_confirmation = command_error.is_none()
-            && rcode_config_command::has_pending_confirmation(&mut self.command_caller);
-        if command_error.is_some() {
-            rcode_config_command::discard_confirmation(&mut self.command_caller);
-        }
-        if pending_confirmation {
-            if let Some(generation) = self.next_save_confirmation_generation {
-                self.next_save_confirmation_generation = generation.checked_add(1);
-                self.save_confirmation_generation = Some(generation);
+        let pending_preview = delivered
+            && service_error.is_none()
+            && command_error.is_none()
+            && confirmation == CommandConfirmation::Preview
+            && self.command_caller.has_confirmation();
+        if pending_preview {
+            if let Some(generation) = self.next_confirmation_generation {
+                self.next_confirmation_generation = generation.checked_add(1);
+                self.pending_confirmation = Some(ArmedCommandConfirmation {
+                    command_name,
+                    generation,
+                });
                 self.surface.set_input_preview_generation(Some(generation));
             } else {
-                rcode_config_command::discard_confirmation(&mut self.command_caller);
-                self.save_confirmation_generation = None;
-                self.surface.set_input_preview_generation(None);
+                self.discard_pending_confirmation();
             }
         } else {
-            self.save_confirmation_generation = None;
-            self.surface.set_input_preview_generation(None);
+            self.discard_pending_confirmation();
         }
         self.finish_command().await?;
         drop(permit);
@@ -5875,12 +5923,16 @@ impl Ui {
         name: String,
         registry: Arc<CommandRegistry>,
         help_text: Option<String>,
+        confirmation: CommandConfirmation,
     ) -> CoreResult<LineOutcome> {
         let feedback = prepared.feedback();
         let kind = prepared.kind();
-        if kind == CommandKind::Caller {
+        if matches!(
+            registry.get(&name),
+            Some(rcode_protocol::RegisteredCommand::Caller(_))
+        ) {
             return self
-                .dispatch_caller_command(registry, prepared)
+                .dispatch_caller_command(registry, prepared, name, confirmation)
                 .await;
         }
         let reload_action =
@@ -6660,13 +6712,12 @@ impl Ui {
     ) -> CoreResult<()> {
         self.apply_config()?;
         self.refresh_command_view()?;
-        self.refresh_config_paths().await;
-        let history_change_failure = self.apply_history_change_admitted();
+        let history_change_failure = self.apply_history_change_admitted().await;
         self.report_history_failure(history_change_failure).await?;
         if self.history_failure_generation != history_failure_generation {
             return Ok(());
         }
-        let history_recovery_failure = self.retry_history_after_reload_admitted();
+        let history_recovery_failure = self.retry_history_after_reload_admitted().await;
         self.report_history_failure(history_recovery_failure).await
     }
 
