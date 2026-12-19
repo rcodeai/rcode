@@ -418,6 +418,50 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for TestGatedWriter<W> {
         std::pin::Pin::new(&mut self.get_mut().inner).poll_shutdown(context)
     }
 }
+struct TestReadyNotificationWriter<W> {
+    inner: W,
+    gate: Arc<TestWriteGate>,
+}
+
+impl<W> TestReadyNotificationWriter<W> {
+    fn new(inner: W, gate: Arc<TestWriteGate>) -> Self {
+        Self { inner, gate }
+    }
+}
+
+impl<W: AsyncWrite + Unpin> AsyncWrite for TestReadyNotificationWriter<W> {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+        buffer: &[u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        let ready_method = b"command.confirmation_ready";
+        if buffer
+            .windows(ready_method.len())
+            .any(|window| window == &ready_method[..])
+            && this.gate.poll(context).is_pending()
+        {
+            return std::task::Poll::Pending;
+        }
+        std::pin::Pin::new(&mut this.inner).poll_write(context, buffer)
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::pin::Pin::new(&mut self.get_mut().inner).poll_flush(context)
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::pin::Pin::new(&mut self.get_mut().inner).poll_shutdown(context)
+    }
+}
+
 
 struct TestFlushGatedWriter<W> {
     inner: W,
@@ -604,6 +648,38 @@ async fn flush_gated_stdio_client(
     let (client_reader, client_writer) = tokio::io::split(client_stream);
     (JsonClient::new(client_reader, client_writer), serve_task)
 }
+async fn ready_notification_gated_stdio_client(
+    extension: &Arc<FrontendDaemonExtension>,
+    scope: &Scope,
+    gate: Arc<TestWriteGate>,
+) -> (
+    DuplexJsonClient,
+    tokio::task::JoinHandle<CoreResult<()>>,
+) {
+    ensure_operation_id_issuer(scope);
+    let (client_stream, server_stream) = tokio::io::duplex(1 << 16);
+    let (server_reader, server_writer) = tokio::io::split(server_stream);
+    let inner = Arc::clone(&extension.inner);
+    let setup_work = extension
+        .inner
+        .ingress()
+        .try_admit()
+        .expect("admit test stdio connection");
+    let serve_scope = scope.clone();
+    let serve_task = spawn_gracefully(extension, scope, async move {
+        crate::rpc::serve_connection(
+            inner,
+            serve_scope,
+            server_reader,
+            TestReadyNotificationWriter::new(server_writer, gate),
+            setup_work,
+        )
+        .await
+    });
+    let (client_reader, client_writer) = tokio::io::split(client_stream);
+    (JsonClient::new(client_reader, client_writer), serve_task)
+}
+
 
 // --- In-process mocks (CTR-INV-07: no sibling extension crates) ---
 
@@ -1208,6 +1284,7 @@ struct CallerFixtureCommand {
     calls: Arc<Mutex<Vec<String>>>,
     operation_ids: Arc<Mutex<Vec<String>>>,
     confirmation_order: Option<Arc<TestConfirmationOrder>>,
+    preview_executed: Option<Arc<Semaphore>>,
 }
 
 impl CallerFixtureCommand {
@@ -1267,6 +1344,7 @@ impl CallerFixtureCommand {
             calls,
             operation_ids,
             confirmation_order: None,
+            preview_executed: None,
         }
     }
 
@@ -1274,6 +1352,11 @@ impl CallerFixtureCommand {
         self.confirmation_order = Some(order);
         self
     }
+    fn with_preview_execution_signal(mut self, signal: Arc<Semaphore>) -> Self {
+        self.preview_executed = Some(signal);
+        self
+    }
+
 
     fn admitted_result(
         &self,
@@ -1354,6 +1437,10 @@ impl CallerCommand for CallerFixtureCommand {
             ),
             "preview" => {
                 caller.set_confirmation(FixtureConfirmation);
+                if let Some(signal) = &self.preview_executed {
+                    signal.add_permits(1);
+                }
+
                 Ok(CallerCommandResult {
                     operation_id: None,
                     output: CommandOutput::presented(
@@ -1787,6 +1874,12 @@ where
             preceding.push(frame);
         }
     }
+    async fn read_confirmation_ready(&mut self, request_id: u64) -> Value {
+        let notification = self.read_next_frame().await;
+        assert_confirmation_ready(&notification, request_id);
+        notification
+    }
+
 
 
 
@@ -1801,6 +1894,17 @@ where
             Err(_) => panic!("daemon left the connection open instead of closing it"),
         }
     }
+    async fn read_remaining_frames(&mut self) -> Vec<Value> {
+        let mut frames = Vec::new();
+        loop {
+            match tokio::time::timeout(Duration::from_secs(5), self.read_frame()).await {
+                Ok(Ok(Some(frame))) => frames.push(frame),
+                Ok(Ok(None)) | Ok(Err(_)) => return frames,
+                Err(_) => panic!("daemon connection did not close"),
+            }
+        }
+    }
+
 
     async fn health(&mut self) -> Value {
         let id = self.send_request("health", json!({})).await;
@@ -2172,6 +2276,15 @@ fn assert_notification_header(notification: &Value, method: &str) {
     assert_eq!(notification["method"].as_str(), Some(method));
     assert!(notification.get("id").is_none());
 }
+fn assert_confirmation_ready(notification: &Value, request_id: u64) {
+    assert_notification_header(notification, "command.confirmation_ready");
+    let params = notification["params"]
+        .as_object()
+        .expect("confirmation readiness params object");
+    assert_eq!(params.len(), 1);
+    assert_eq!(params.get("request_id"), Some(&json!(request_id)));
+}
+
 
 fn assert_session_notification(notification: &Value, method: &str, session_id: &str) {
     assert_notification_header(notification, method);
@@ -3467,7 +3580,6 @@ async fn caller_commands_are_private_and_keep_confirmation_per_connection() {
     let (empty_preview, empty_preview_notes) =
         trusted.read_until_response(empty_preview_request_id).await;
     assert!(empty_preview["result"].get("operation_id").is_none());
-    assert!(empty_preview["result"].get("preview_id").is_none());
     assert_eq!(
         empty_preview["result"]["content"],
         json!("confirmation-preview-empty")
@@ -3496,211 +3608,152 @@ async fn caller_commands_are_private_and_keep_confirmation_per_connection() {
         trusted.read_until_response(preview_a_request_id).await;
     assert!(preview_a["result"].get("operation_id").is_none());
     assert_eq!(preview_a["result"]["presentation"]["target"], json!("popup"));
-    let preview_proof_a = preview_a["result"]["preview_id"]
-        .as_str()
-        .expect("confirmable preview proof")
-        .to_owned();
-    let preview_uuid_a =
-        uuid::Uuid::parse_str(&preview_proof_a).expect("canonical preview UUID");
-    assert_eq!(preview_uuid_a.get_version_num(), 4);
-    assert_eq!(preview_uuid_a.to_string(), preview_proof_a);
-    assert!(!preview_a["result"]["content"]
-        .as_str()
-        .expect("value-free confirmation preview")
-        .contains(&preview_proof_a));
     assert!(!preview_a["result"]["content"]
         .as_str()
         .expect("value-free confirmation preview")
         .contains("private-config-value"));
     assert!(preview_a_notes.is_empty());
+    trusted.read_confirmation_ready(preview_a_request_id).await;
 
     let preview_b_request_id = second
         .send_request("command.execute", json!({ "input": "/review preview" }))
         .await;
     let (preview_b, preview_b_notes) =
         second.read_until_response(preview_b_request_id).await;
-    let preview_proof_b = preview_b["result"]["preview_id"]
-        .as_str()
-        .expect("second connection preview proof")
-        .to_owned();
-    assert_ne!(preview_proof_a, preview_proof_b);
+    assert!(preview_b["result"].get("operation_id").is_none());
+    assert_eq!(preview_b["result"]["presentation"]["target"], json!("popup"));
     assert!(preview_b_notes.is_empty());
+    second.read_confirmation_ready(preview_b_request_id).await;
     let calls_after_previews = lock_or_recover(&calls).clone();
 
-    let second_foreign_confirm_id = second
-        .send_request(
-            "command.execute",
-            json!({ "input": "/rev confirm", "preview_id": preview_proof_a }),
-        )
-        .await;
-    let (second_foreign_confirm, second_foreign_notes) =
-        second.read_until_response(second_foreign_confirm_id).await;
-    assert_fixed_error(&second_foreign_confirm, -32000, "Operation failed");
-    assert!(second_foreign_confirm.get("result").is_none());
-    assert!(!second_foreign_confirm.to_string().contains(&preview_proof_a));
-    assert!(second_foreign_notes.is_empty());
-
-    let trusted_foreign_confirm_id = trusted
-        .send_request(
-            "command.execute",
-            json!({ "input": "/rev confirm", "preview_id": preview_proof_b }),
-        )
-        .await;
-    let (trusted_foreign_confirm, trusted_foreign_notes) =
-        trusted.read_until_response(trusted_foreign_confirm_id).await;
-    assert_fixed_error(&trusted_foreign_confirm, -32000, "Operation failed");
-    assert!(trusted_foreign_confirm.get("result").is_none());
-    assert!(!trusted_foreign_confirm.to_string().contains(&preview_proof_b));
-    assert!(trusted_foreign_notes.is_empty());
-
-    let missing_proof_confirm_id = trusted
+    let unarmed_confirm_id = other
         .send_request("command.execute", json!({ "input": "/rev confirm" }))
         .await;
-    let (missing_proof_confirm, missing_proof_notes) =
-        trusted.read_until_response(missing_proof_confirm_id).await;
-    assert_fixed_error(&missing_proof_confirm, -32000, "Operation failed");
-    assert!(missing_proof_confirm.get("result").is_none());
-    assert!(!missing_proof_confirm.to_string().contains(&preview_proof_a));
-    assert!(missing_proof_notes.is_empty());
-
-    let wrong_proof = "not-the-preview-proof";
-    let wrong_proof_confirm_id = trusted
-        .send_request(
-            "command.execute",
-            json!({ "input": "/rev confirm", "preview_id": wrong_proof }),
-        )
-        .await;
-    let (wrong_proof_confirm, wrong_proof_notes) =
-        trusted.read_until_response(wrong_proof_confirm_id).await;
-    assert_fixed_error(&wrong_proof_confirm, -32000, "Operation failed");
-    assert!(wrong_proof_confirm.get("result").is_none());
-    assert!(!wrong_proof_confirm.to_string().contains(wrong_proof));
-    assert!(wrong_proof_notes.is_empty());
+    let (unarmed_confirm, unarmed_confirm_notes) =
+        other.read_until_response(unarmed_confirm_id).await;
+    assert_fixed_error(&unarmed_confirm, -32000, "Operation failed");
+    assert!(unarmed_confirm.get("result").is_none());
+    assert!(unarmed_confirm_notes.is_empty());
+    assert_eq!(*lock_or_recover(&calls), calls_after_previews);
 
     let wrong_command_confirm_id = trusted
-        .send_request(
-            "command.execute",
-            json!({ "input": "/other confirm", "preview_id": preview_proof_a }),
-        )
+        .send_request("command.execute", json!({ "input": "/other confirm" }))
         .await;
     let (wrong_command_confirm, wrong_command_notes) =
         trusted.read_until_response(wrong_command_confirm_id).await;
     assert_fixed_error(&wrong_command_confirm, -32000, "Operation failed");
     assert!(wrong_command_confirm.get("result").is_none());
-    assert!(!wrong_command_confirm.to_string().contains(&preview_proof_a));
     assert!(wrong_command_notes.is_empty());
 
-    let non_confirm_with_proof_id = trusted
+    let invalid_extra_param_id = trusted
         .send_request(
             "command.execute",
-            json!({ "input": "/review mutate", "preview_id": preview_proof_a }),
+            json!({ "input": "/review mutate", "preview_id": "invalid" }),
         )
         .await;
-    let (non_confirm_with_proof, non_confirm_notes) =
-        trusted.read_until_response(non_confirm_with_proof_id).await;
-    assert_fixed_error(&non_confirm_with_proof, -32602, "Invalid params");
-    assert!(non_confirm_with_proof.get("result").is_none());
-    assert!(!non_confirm_with_proof.to_string().contains(&preview_proof_a));
-    assert!(non_confirm_notes.is_empty());
-    let non_confirm_with_null_proof_id = trusted
-        .send_request(
-            "command.execute",
-            json!({ "input": "/review mutate", "preview_id": null }),
-        )
-        .await;
-    let (non_confirm_with_null_proof, non_confirm_null_notes) =
-        trusted.read_until_response(non_confirm_with_null_proof_id).await;
-    assert_fixed_error(&non_confirm_with_null_proof, -32602, "Invalid params");
-    assert!(non_confirm_with_null_proof.get("result").is_none());
-    assert!(non_confirm_null_notes.is_empty());
-    assert_eq!(*lock_or_recover(&calls), calls_after_previews);
-    assert_eq!(
-        lock_or_recover(&operation_ids).as_slice(),
-        &[mutation_operation.clone()]
-    );
+    let (invalid_extra_param, invalid_extra_param_notes) =
+        trusted.read_until_response(invalid_extra_param_id).await;
+    assert_fixed_error(&invalid_extra_param, -32602, "Invalid params");
+    assert!(invalid_extra_param.get("result").is_none());
+    assert!(!invalid_extra_param.to_string().contains("invalid"));
+    assert!(invalid_extra_param_notes.is_empty());
     assert_eq!(*lock_or_recover(&calls), calls_after_previews);
     assert_eq!(
         lock_or_recover(&operation_ids).as_slice(),
         &[mutation_operation.clone()]
     );
 
+    let replacement_dispatch_gate = TestDispatchGate::new();
+    extension.set_handler_dispatch_gate_for_test(Arc::clone(&replacement_dispatch_gate));
     let replacement_preview_request_id = trusted
         .send_request("command.execute", json!({ "input": "/review preview" }))
         .await;
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        replacement_dispatch_gate.entered.acquire(),
+    )
+    .await
+    .expect("replacement preview was not admitted")
+    .expect("dispatch gate closed")
+    .forget();
+
+    let stale_confirm_gate = TestDispatchGate::new();
+    extension.set_handler_dispatch_gate_for_test(Arc::clone(&stale_confirm_gate));
+    let stale_confirm_id = trusted
+        .send_request("command.execute", json!({ "input": "/rev confirm" }))
+        .await;
+    tokio::time::timeout(Duration::from_secs(5), stale_confirm_gate.entered.acquire())
+        .await
+        .expect("confirmation for the superseded preview was not admitted")
+        .expect("dispatch gate closed")
+        .forget();
+
+    replacement_dispatch_gate.proceed.add_permits(1);
     let (replacement_preview, replacement_preview_notes) =
         trusted.read_until_response(replacement_preview_request_id).await;
-    let preview_proof_c = replacement_preview["result"]["preview_id"]
-        .as_str()
-        .expect("replacement preview proof")
-        .to_owned();
-    assert_ne!(preview_proof_a, preview_proof_c);
-    assert_ne!(preview_proof_b, preview_proof_c);
+    assert!(replacement_preview["result"].get("operation_id").is_none());
+    assert_eq!(
+        replacement_preview["result"]["presentation"]["target"],
+        json!("popup")
+    );
     assert!(replacement_preview_notes.is_empty());
+    trusted
+        .read_confirmation_ready(replacement_preview_request_id)
+        .await;
     let calls_after_replacement = lock_or_recover(&calls).clone();
 
-    let stale_confirm_id = trusted
-        .send_request(
-            "command.execute",
-            json!({ "input": "/rev confirm", "preview_id": preview_proof_a }),
-        )
-        .await;
+    stale_confirm_gate.proceed.add_permits(1);
     let (stale_confirm, stale_confirm_notes) =
         trusted.read_until_response(stale_confirm_id).await;
     assert_fixed_error(&stale_confirm, -32000, "Operation failed");
     assert!(stale_confirm.get("result").is_none());
-    assert!(!stale_confirm.to_string().contains(&preview_proof_a));
     assert!(stale_confirm_notes.is_empty());
     assert_eq!(*lock_or_recover(&calls), calls_after_replacement);
-
+    assert_eq!(
+        lock_or_recover(&operation_ids).as_slice(),
+        &[mutation_operation.clone()]
+    );
+    extension.set_handler_dispatch_gate_for_test(Arc::clone(&replacement_dispatch_gate));
+    replacement_dispatch_gate.proceed.add_permits(1);
     let confirm_id = trusted
-        .send_request(
-            "command.execute",
-            json!({ "input": "/rev confirm", "preview_id": preview_proof_c }),
-        )
+        .send_request("command.execute", json!({ "input": "/rev confirm" }))
         .await;
     let (confirm, confirm_notes) = trusted.read_until_response(confirm_id).await;
     let confirmation_operation = assert_operation_envelope(&confirm).to_string();
     assert_ne!(mutation_operation, confirmation_operation);
-    assert_ne!(preview_proof_c, confirmation_operation);
     assert_eq!(
         confirm["result"]["outcome"]["presentation"]["target"],
         json!("message")
     );
-    assert!(!confirm.to_string().contains(&preview_proof_c));
+    assert!(!confirm.to_string().contains("private-config-value"));
     assert_eq!(
         lock_or_recover(&operation_ids).as_slice(),
         &[mutation_operation.clone(), confirmation_operation.clone()]
     );
     assert!(confirm_notes.is_empty(), "caller receipts do not publish activity");
 
+    replacement_dispatch_gate.proceed.add_permits(1);
     let replayed_confirm_id = trusted
-        .send_request(
-            "command.execute",
-            json!({ "input": "/review confirm", "preview_id": preview_proof_c }),
-        )
+        .send_request("command.execute", json!({ "input": "/review confirm" }))
         .await;
     let (replayed_confirm, replayed_confirm_notes) =
         trusted.read_until_response(replayed_confirm_id).await;
     assert_fixed_error(&replayed_confirm, -32000, "Operation failed");
     assert!(replayed_confirm.get("result").is_none());
-    assert!(!replayed_confirm.to_string().contains(&preview_proof_c));
     assert!(replayed_confirm_notes.is_empty());
     assert_eq!(
         lock_or_recover(&operation_ids).as_slice(),
         &[mutation_operation.clone(), confirmation_operation.clone()]
     );
 
+    replacement_dispatch_gate.proceed.add_permits(1);
     let second_confirm_id = second
-        .send_request(
-            "command.execute",
-            json!({ "input": "/rev confirm", "preview_id": preview_proof_b }),
-        )
+        .send_request("command.execute", json!({ "input": "/rev confirm" }))
         .await;
     let (second_confirm, second_confirm_notes) =
         second.read_until_response(second_confirm_id).await;
     let second_confirmation_operation = assert_operation_envelope(&second_confirm).to_string();
-    assert_ne!(preview_proof_b, second_confirmation_operation);
-    assert!(!second_confirm.to_string().contains(&preview_proof_b));
+    assert_ne!(second_confirmation_operation, confirmation_operation);
     assert!(second_confirm_notes.is_empty());
     assert_eq!(
         lock_or_recover(&operation_ids).as_slice(),
@@ -3710,7 +3763,14 @@ async fn caller_commands_are_private_and_keep_confirmation_per_connection() {
             second_confirmation_operation,
         ]
     );
+    let mut expected_calls = calls_after_replacement;
+    expected_calls.push("confirm".to_string());
+    expected_calls.push("confirm".to_string());
+    assert_eq!(*lock_or_recover(&calls), expected_calls);
 
+    let idle_gate = TestDispatchGate::new();
+    idle_gate.proceed.add_permits(4);
+    extension.set_handler_dispatch_gate_for_test(idle_gate);
     let calls_before_idless = lock_or_recover(&calls).len();
     trusted
         .write_frame(&json!({
@@ -3783,27 +3843,31 @@ async fn admitted_caller_confirmation_survives_stop_ingress() {
         .send_request("command.execute", json!({ "input": "/review preview" }))
         .await;
     let (preview, preview_notes) = client.read_until_response(preview_request_id).await;
-    let preview_proof = preview["result"]["preview_id"]
-        .as_str()
-        .expect("confirmable preview proof")
-        .to_owned();
+    assert!(preview["result"].get("operation_id").is_none());
     assert!(preview_notes.is_empty());
+    client.read_confirmation_ready(preview_request_id).await;
 
-    let dispatch_gate = TestDispatchGate::new();
-    extension.set_handler_dispatch_gate_for_test(Arc::clone(&dispatch_gate));
+    let confirm_dispatch_gate = TestDispatchGate::new();
+    extension.set_handler_dispatch_gate_for_test(Arc::clone(&confirm_dispatch_gate));
     let confirm_request_id = client
-        .send_request(
-            "command.execute",
-            json!({ "input": "/rev confirm", "preview_id": preview_proof }),
-        )
+        .send_request("command.execute", json!({ "input": "/rev confirm" }))
         .await;
-    tokio::time::timeout(Duration::from_secs(5), dispatch_gate.entered.acquire())
+    tokio::time::timeout(Duration::from_secs(5), confirm_dispatch_gate.entered.acquire())
         .await
         .expect("matching confirmation was not admitted")
         .expect("dispatch gate closed")
         .forget();
+    let late_preview_dispatch_gate = TestDispatchGate::new();
+    extension.set_handler_dispatch_gate_for_test(Arc::clone(&late_preview_dispatch_gate));
+    let late_preview_request_id = client
+        .send_request("command.execute", json!({ "input": "/review preview" }))
+        .await;
+    tokio::time::timeout(Duration::from_secs(5), late_preview_dispatch_gate.entered.acquire())
+        .await
+        .expect("post-seal preview was not admitted")
+        .expect("dispatch gate closed")
+        .forget();
     assert_eq!(lock_or_recover(&calls).as_slice(), &["preview".to_string()]);
-
     extension
         .quiesce(&scope, QuiescePhase::StopIngress)
         .await
@@ -3824,12 +3888,7 @@ async fn admitted_caller_confirmation_survives_stop_ingress() {
         .expect("drain entry signal closed")
         .forget();
     assert_pending_once(drain.as_mut());
-    dispatch_gate.proceed.add_permits(1);
-    tokio::time::timeout(Duration::from_secs(5), drain.as_mut())
-        .await
-        .expect("DrainProducers did not finish admitted confirmation")
-        .expect("DrainProducers task panicked")
-        .expect("DrainProducers");
+    confirm_dispatch_gate.proceed.add_permits(1);
 
     let (confirm, confirm_notes) = client.read_until_response(confirm_request_id).await;
     let confirmation_operation = assert_operation_envelope(&confirm).to_string();
@@ -3837,11 +3896,31 @@ async fn admitted_caller_confirmation_survives_stop_ingress() {
         confirm["result"]["outcome"]["content"],
         json!("confirmation-receipt")
     );
-    assert!(!confirm.to_string().contains(&preview_proof));
     assert!(confirm_notes.is_empty());
+    assert_pending_once(drain.as_mut());
+
+    late_preview_dispatch_gate.proceed.add_permits(1);
+    let (late_preview, late_preview_notes) =
+        client.read_until_response(late_preview_request_id).await;
+    assert!(late_preview["result"].get("operation_id").is_none());
+    assert_eq!(
+        late_preview["result"]["content"],
+        json!("confirmation-preview")
+    );
+    assert!(late_preview_notes.is_empty());
+
+    tokio::time::timeout(Duration::from_secs(5), drain.as_mut())
+        .await
+        .expect("DrainProducers did not finish admitted work")
+        .expect("DrainProducers task panicked")
+        .expect("DrainProducers");
     assert_eq!(
         lock_or_recover(&calls).as_slice(),
-        &["preview".to_string(), "confirm".to_string()]
+        &[
+            "preview".to_string(),
+            "confirm".to_string(),
+            "preview".to_string()
+        ]
     );
     assert_eq!(
         lock_or_recover(&operation_ids).as_slice(),
@@ -3856,6 +3935,13 @@ async fn admitted_caller_confirmation_survives_stop_ingress() {
     finish_run(serve_task)
         .await
         .expect("daemon connection shutdown");
+    let remaining_frames = client.read_remaining_frames().await;
+    assert!(
+        remaining_frames
+            .iter()
+            .all(|frame| frame["method"].as_str() != Some("command.confirmation_ready")),
+        "an admitted preview completed after StopIngress and must not publish readiness"
+    );
 }
 
 // Spec: DMN-ACC-13.
@@ -4781,6 +4867,41 @@ impl crate::rpc::FrameAdmissionProbe for AdmissionSignalForTest {
         if self.waiting_for_result.swap(false, Ordering::SeqCst) {
             self.completed.add_permits(1);
         }
+    }
+}
+impl AdmissionSignalForTest {
+    fn new_unarmed() -> Arc<Self> {
+        Arc::new(Self {
+            armed: AtomicBool::new(false),
+            waiting_for_result: AtomicBool::new(false),
+            entered: Arc::new(Semaphore::new(0)),
+            release: Arc::new(Semaphore::new(0)),
+            completed: Arc::new(Semaphore::new(0)),
+        })
+    }
+
+    fn arm(&self) {
+        assert!(!self.armed.swap(true, Ordering::SeqCst));
+    }
+
+    async fn wait_until_entered(&self) {
+        tokio::time::timeout(Duration::from_secs(5), self.entered.acquire())
+            .await
+            .expect("frame admission did not reach its barrier")
+            .expect("frame admission barrier closed")
+            .forget();
+    }
+
+    fn release_one(&self) {
+        self.release.add_permits(1);
+    }
+
+    async fn wait_until_admitted(&self) {
+        tokio::time::timeout(Duration::from_secs(5), self.completed.acquire())
+            .await
+            .expect("frame admission did not finish")
+            .expect("frame admission completion signal closed")
+            .forget();
     }
 }
 
@@ -13625,6 +13746,9 @@ async fn caller_confirmation_waits_for_full_preview_flush_helper() {
         ..DaemonConfig::default()
     };
     let root = Scope::new_root(document(&config));
+    let admission_probe = AdmissionSignalForTest::new_unarmed();
+    root.register_service::<dyn crate::rpc::FrameAdmissionProbe>(admission_probe.clone())
+        .expect("register frame admission barrier");
     let calls = Arc::new(Mutex::new(Vec::new()));
     let operation_ids = Arc::new(Mutex::new(Vec::new()));
     let gate = Arc::new(TestWriteGate::default());
@@ -13667,51 +13791,60 @@ async fn caller_confirmation_waits_for_full_preview_flush_helper() {
         .expect("value-free confirmation preview");
     assert_eq!(preview_content, "confirmation-preview");
     assert!(!preview_content.contains("private-config-value"));
-    let preview_proof = preview["result"]["preview_id"]
-        .as_str()
-        .expect("confirmable preview proof")
-        .to_owned();
-    let preview_uuid =
-        uuid::Uuid::parse_str(&preview_proof).expect("canonical preview UUID");
-    assert_eq!(preview_uuid.get_version_num(), 4);
-    assert_eq!(preview_uuid.to_string(), preview_proof);
     assert!(preview_notes.is_empty());
 
     let foreign_confirm_id = other
-        .send_request(
-            "command.execute",
-            json!({ "input": "/review confirm", "preview_id": preview_proof }),
-        )
+        .send_request("command.execute", json!({ "input": "/review confirm" }))
         .await;
     let (foreign_confirm, foreign_confirm_notes) =
         other.read_until_response(foreign_confirm_id).await;
     assert_fixed_error(&foreign_confirm, -32000, "Operation failed");
     assert!(foreign_confirm.get("result").is_none());
-    assert!(!foreign_confirm.to_string().contains(&preview_proof));
     assert!(foreign_confirm_notes.is_empty());
 
-    let dispatch_gate = TestDispatchGate::new();
-    daemon.set_handler_dispatch_gate_for_test(Arc::clone(&dispatch_gate));
-    let confirm_request_id = client
-        .send_request(
-            "command.execute",
-            json!({ "input": "/rev confirm", "preview_id": preview_proof }),
-        )
+    admission_probe.arm();
+    let premature_confirm_id = client
+        .send_request("command.execute", json!({ "input": "/rev confirm" }))
         .await;
-    tokio::time::timeout(Duration::from_secs(5), dispatch_gate.entered.acquire())
-        .await
-        .expect("matching confirmation was not admitted")
-        .expect("dispatch gate closed")
-        .forget();
+    admission_probe.wait_until_entered().await;
+    admission_probe.release_one();
+    admission_probe.wait_until_admitted().await;
     assert_eq!(
         lock_or_recover(&calls).as_slice(),
         &["preview".to_string()],
         "confirmation must not run while preview flush is pending"
     );
     assert!(lock_or_recover(&operation_ids).is_empty());
-    dispatch_gate.proceed.add_permits(1);
     gate.release();
 
+    let (premature_confirm, premature_confirm_notes) =
+        client.read_until_response(premature_confirm_id).await;
+    assert_fixed_error(&premature_confirm, -32000, "Operation failed");
+    assert!(premature_confirm.get("result").is_none());
+    assert_eq!(
+        lock_or_recover(&calls).as_slice(),
+        &["preview".to_string()],
+        "a pre-flush confirmation must be denied"
+    );
+    assert!(lock_or_recover(&operation_ids).is_empty());
+    assert!(premature_confirm_notes
+        .iter()
+        .all(|notification| notification["method"].as_str()
+            == Some("command.confirmation_ready")));
+    let confirmation_ready = if let Some(notification) = premature_confirm_notes
+        .iter()
+        .find(|notification| notification["method"].as_str()
+            == Some("command.confirmation_ready"))
+    {
+        notification.clone()
+    } else {
+        client.read_confirmation_ready(preview_request_id).await
+    };
+    assert_confirmation_ready(&confirmation_ready, preview_request_id);
+
+    let confirm_request_id = client
+        .send_request("command.execute", json!({ "input": "/rev confirm" }))
+        .await;
     let (confirm, confirm_notes) = client.read_until_response(confirm_request_id).await;
     let confirm_operation = assert_operation_envelope(&confirm).to_string();
     assert_eq!(confirm["result"]["outcome"]["content"], json!("confirmation-receipt"));
@@ -13719,7 +13852,6 @@ async fn caller_confirmation_waits_for_full_preview_flush_helper() {
         confirm["result"]["outcome"]["presentation"]["target"],
         json!("message")
     );
-    assert!(!confirm.to_string().contains(&preview_proof));
     assert!(!confirm["result"]["outcome"]["content"]
         .as_str()
         .expect("value-free confirmation receipt")
@@ -13741,19 +13873,13 @@ async fn caller_confirmation_waits_for_full_preview_flush_helper() {
         preview_flush_order < confirmation_execution_order,
         "the caller must execute only after the complete preview flush"
     );
-
-    dispatch_gate.proceed.add_permits(1);
     let replayed_confirm_id = client
-        .send_request(
-            "command.execute",
-            json!({ "input": "/review confirm", "preview_id": preview_proof }),
-        )
+        .send_request("command.execute", json!({ "input": "/review confirm" }))
         .await;
     let (replayed_confirm, replayed_confirm_notes) =
         client.read_until_response(replayed_confirm_id).await;
     assert_fixed_error(&replayed_confirm, -32000, "Operation failed");
     assert!(replayed_confirm.get("result").is_none());
-    assert!(!replayed_confirm.to_string().contains(&preview_proof));
     assert!(replayed_confirm_notes.is_empty());
     assert_eq!(
         lock_or_recover(&calls).as_slice(),
@@ -13763,28 +13889,32 @@ async fn caller_confirmation_waits_for_full_preview_flush_helper() {
         lock_or_recover(&operation_ids).as_slice(),
         &[confirm_operation.clone()]
     );
-
     let (mut disconnected_client, disconnected_task) =
         injected_stdio_client(&daemon, &root).await;
-    let disconnected_preview_id = disconnected_client
-        .send_request("command.execute", json!({ "input": "/review preview" }))
-        .await;
-    let (disconnected_preview, disconnected_preview_notes) = disconnected_client
-        .read_until_response(disconnected_preview_id)
-        .await;
-    let disconnected_proof = disconnected_preview["result"]["preview_id"]
-        .as_str()
-        .expect("disconnected preview proof")
-        .to_owned();
-    assert_ne!(disconnected_proof, preview_proof);
-    assert!(disconnected_preview_notes.is_empty());
     let disconnect_dispatch_gate = TestDispatchGate::new();
     daemon.set_handler_dispatch_gate_for_test(Arc::clone(&disconnect_dispatch_gate));
+    let disconnected_request_id = disconnected_client
+        .send_request("command.execute", json!({ "input": "/review preview" }))
+        .await;
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        disconnect_dispatch_gate.entered.acquire(),
+    )
+    .await
+    .expect("disconnecting preview was not admitted")
+    .expect("dispatch gate closed")
+    .forget();
+    disconnect_dispatch_gate.proceed.add_permits(1);
+    let (disconnected_preview, disconnected_preview_notes) = disconnected_client
+        .read_until_response(disconnected_request_id)
+        .await;
+    assert!(disconnected_preview["result"].get("operation_id").is_none());
+    assert!(disconnected_preview_notes.is_empty());
     disconnected_client
-        .send_request(
-            "command.execute",
-            json!({ "input": "/rev confirm", "preview_id": disconnected_proof }),
-        )
+        .read_confirmation_ready(disconnected_request_id)
+        .await;
+    disconnected_client
+        .send_request("command.execute", json!({ "input": "/rev confirm" }))
         .await;
     tokio::time::timeout(
         Duration::from_secs(5),
@@ -13800,8 +13930,8 @@ async fn caller_confirmation_waits_for_full_preview_flush_helper() {
         .await
         .expect("disconnected caller connection shutdown");
     disconnect_dispatch_gate.proceed.add_permits(1);
-
     let failure_preview_dispatch_gate = TestDispatchGate::new();
+    failure_preview_dispatch_gate.proceed.add_permits(1);
     daemon.set_handler_dispatch_gate_for_test(Arc::clone(&failure_preview_dispatch_gate));
     let fail_gate = Arc::new(TestWriteGate::default());
     let (mut failed_client, failed_task) =
@@ -13810,15 +13940,6 @@ async fn caller_confirmation_waits_for_full_preview_flush_helper() {
     let failed_preview_request_id = failed_client
         .send_request("command.execute", json!({ "input": "/review preview" }))
         .await;
-    tokio::time::timeout(
-        Duration::from_secs(5),
-        failure_preview_dispatch_gate.entered.acquire(),
-    )
-    .await
-    .expect("failed preview did not reach its handler")
-    .expect("dispatch gate closed")
-    .forget();
-    failure_preview_dispatch_gate.proceed.add_permits(1);
     tokio::time::timeout(Duration::from_secs(5), fail_gate.entered.acquire())
         .await
         .expect("preview did not reach the failing flush")
@@ -13826,30 +13947,17 @@ async fn caller_confirmation_waits_for_full_preview_flush_helper() {
         .forget();
     let (failed_preview, failed_preview_notes) =
         failed_client.read_until_response(failed_preview_request_id).await;
-    let failed_preview_proof = failed_preview["result"]["preview_id"]
-        .as_str()
-        .expect("failed-delivery preview proof")
-        .to_owned();
+    assert!(failed_preview["result"].get("operation_id").is_none());
     assert!(failed_preview_notes.is_empty());
     let mut expected_calls_after_failed_preview = calls_before_disconnect;
     expected_calls_after_failed_preview.push("preview".to_string());
-    let failure_dispatch_gate = TestDispatchGate::new();
-    daemon.set_handler_dispatch_gate_for_test(Arc::clone(&failure_dispatch_gate));
+    admission_probe.arm();
     failed_client
-        .send_request(
-            "command.execute",
-            json!({ "input": "/rev confirm", "preview_id": failed_preview_proof }),
-        )
+        .send_request("command.execute", json!({ "input": "/rev confirm" }))
         .await;
-    tokio::time::timeout(
-        Duration::from_secs(5),
-        failure_dispatch_gate.entered.acquire(),
-    )
-    .await
-    .expect("failed-delivery confirmation was not admitted")
-    .expect("dispatch gate closed")
-    .forget();
-    failure_dispatch_gate.proceed.add_permits(1);
+    admission_probe.wait_until_entered().await;
+    admission_probe.release_one();
+    admission_probe.wait_until_admitted().await;
     fail_gate.release();
     finish_run(failed_task)
         .await
@@ -13860,6 +13968,10 @@ async fn caller_confirmation_waits_for_full_preview_flush_helper() {
     );
 
     let queue_root = Scope::new_root(document(&config));
+    let queue_admission_probe = AdmissionSignalForTest::new_unarmed();
+    queue_root
+        .register_service::<dyn crate::rpc::FrameAdmissionProbe>(queue_admission_probe.clone())
+        .expect("register queue frame admission barrier");
     let queue_calls = Arc::new(Mutex::new(Vec::new()));
     let queue_operation_ids = Arc::new(Mutex::new(Vec::new()));
     let queue_registry = Arc::new(CommandRegistry::new());
@@ -13896,10 +14008,7 @@ async fn caller_confirmation_waits_for_full_preview_flush_helper() {
         .forget();
     let (queue_preview, queue_preview_notes) =
         queue_client.read_until_response(queue_preview_request_id).await;
-    let queue_preview_proof = queue_preview["result"]["preview_id"]
-        .as_str()
-        .expect("queue-seal preview proof")
-        .to_owned();
+    assert!(queue_preview["result"].get("operation_id").is_none());
     assert!(queue_preview_notes.is_empty());
     let queue_connection = queue_daemon
         .inner
@@ -13908,22 +14017,24 @@ async fn caller_confirmation_waits_for_full_preview_flush_helper() {
         .next()
         .expect("queue-seal connection is registered");
 
-    let queue_dispatch_gate = TestDispatchGate::new();
-    queue_daemon.set_handler_dispatch_gate_for_test(Arc::clone(&queue_dispatch_gate));
+    queue_admission_probe.arm();
     let _queue_confirm_request_id = queue_client
-        .send_request(
-            "command.execute",
-            json!({ "input": "/rev confirm", "preview_id": queue_preview_proof }),
-        )
+        .send_request("command.execute", json!({ "input": "/rev confirm" }))
         .await;
-    tokio::time::timeout(
-        Duration::from_secs(5),
-        queue_dispatch_gate.entered.acquire(),
-    )
-    .await
-    .expect("queue-seal confirmation was not admitted")
-    .expect("dispatch gate closed")
-    .forget();
+    queue_admission_probe.wait_until_entered().await;
+    queue_admission_probe.release_one();
+    queue_admission_probe.wait_until_admitted().await;
+    queue_admission_probe.arm();
+    queue_client
+        .write_frame(&json!({
+            "jsonrpc": "2.0",
+            "method": "command.execute",
+            "params": { "input": "/review mutate" }
+        }))
+        .await;
+    queue_admission_probe.wait_until_entered().await;
+    queue_admission_probe.release_one();
+    queue_admission_probe.wait_until_admitted().await;
 
     let queue_drain_entered = Arc::new(Semaphore::new(0));
     queue_daemon.set_drain_entered_for_test(Arc::clone(&queue_drain_entered));
@@ -13939,20 +14050,17 @@ async fn caller_confirmation_waits_for_full_preview_flush_helper() {
         .expect("queue-seal DrainProducers did not start")
         .expect("drain entry signal closed")
         .forget();
-    assert_pending_once(queue_drain.as_mut());
-    queue_dispatch_gate.proceed.add_permits(1);
-    assert_pending_once(queue_drain.as_mut());
+    tokio::time::timeout(Duration::from_secs(5), queue_drain.as_mut())
+        .await
+        .expect("DrainProducers waited for an unmatched pre-flush confirmation")
+        .expect("DrainProducers task panicked")
+        .expect("DrainProducers");
     assert!(
         lock_or_recover(&queue_writer_gate.state).blocked,
         "the preview writer must remain blocked through queue sealing"
     );
 
     crate::rpc::close_connection_replies_for_test(&queue_connection);
-    tokio::time::timeout(Duration::from_secs(5), queue_drain.as_mut())
-        .await
-        .expect("queue sealing did not fail the pending preview proof")
-        .expect("DrainProducers task panicked")
-        .expect("DrainProducers");
     assert_eq!(
         lock_or_recover(&queue_calls).as_slice(),
         &["preview".to_string()],
@@ -13961,7 +14069,7 @@ async fn caller_confirmation_waits_for_full_preview_flush_helper() {
     assert!(lock_or_recover(&queue_operation_ids).is_empty());
     assert!(
         lock_or_recover(&queue_writer_gate.state).blocked,
-        "the proof must be invalidated before the writer is released"
+        "confirmation readiness remains unavailable until the preview flush succeeds"
     );
 
     queue_writer_gate.release();
@@ -13986,4 +14094,203 @@ async fn caller_confirmation_waits_for_full_preview_flush_helper() {
         expected_calls_after_failed_preview,
         "disconnects and failed delivery cannot execute confirmation"
     );
+}
+#[tokio::test]
+async fn caller_confirmation_is_denied_until_ready_notification_write() {
+    let config = DaemonConfig {
+        transport: DaemonTransport::StdioNdjson,
+        max_requests_per_second: 1000,
+        max_request_burst: 1000,
+        ..DaemonConfig::default()
+    };
+    let scope = Scope::new_root(document(&config));
+    let admission_probe = AdmissionSignalForTest::new_unarmed();
+    scope
+        .register_service::<dyn crate::rpc::FrameAdmissionProbe>(admission_probe.clone())
+        .expect("register frame admission barrier");
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let operation_ids = Arc::new(Mutex::new(Vec::new()));
+    let preview_executed = Arc::new(Semaphore::new(0));
+    let registry = Arc::new(CommandRegistry::new());
+    registry
+        .register_caller(Arc::new(
+            CallerFixtureCommand::new(
+                "/review",
+                "/rev",
+                "private-config-value",
+                Arc::clone(&calls),
+                Arc::clone(&operation_ids),
+            )
+            .with_preview_execution_signal(Arc::clone(&preview_executed)),
+        ))
+        .expect("register caller-bound fixture");
+    scope
+        .register_service::<CommandRegistry>(registry)
+        .expect("register caller command registry");
+    let extension = Arc::new(FrontendDaemonExtension::new());
+    initialize_daemon(&extension, &scope).await;
+    let ready_write_gate = Arc::new(TestWriteGate::default());
+    let (mut client, serve_task) = ready_notification_gated_stdio_client(
+        &extension,
+        &scope,
+        Arc::clone(&ready_write_gate),
+    )
+    .await;
+
+    ready_write_gate.arm_next_write();
+    let preview_request_id = client
+        .send_request("command.execute", json!({ "input": "/review preview" }))
+        .await;
+    let (preview, preview_notes) = client.read_until_response(preview_request_id).await;
+    assert!(preview["result"].get("operation_id").is_none());
+    assert_eq!(
+        preview["result"]["content"],
+        json!("confirmation-preview")
+    );
+    assert!(preview_notes.is_empty());
+    tokio::time::timeout(Duration::from_secs(5), preview_executed.acquire())
+        .await
+        .expect("preview handler did not finish")
+        .expect("preview signal closed")
+        .forget();
+    tokio::time::timeout(Duration::from_secs(5), ready_write_gate.entered.acquire())
+        .await
+        .expect("readiness notification did not reach its blocked write")
+        .expect("writer gate closed")
+        .forget();
+
+    admission_probe.arm();
+    let premature_confirm_id = client
+        .send_request("command.execute", json!({ "input": "/rev confirm" }))
+        .await;
+    admission_probe.wait_until_entered().await;
+    admission_probe.release_one();
+    admission_probe.wait_until_admitted().await;
+    assert_eq!(lock_or_recover(&calls).as_slice(), &["preview".to_string()]);
+    assert!(lock_or_recover(&operation_ids).is_empty());
+
+    ready_write_gate.release();
+    let (premature_confirm, premature_confirm_notes) =
+        client.read_until_response(premature_confirm_id).await;
+    assert_fixed_error(&premature_confirm, -32000, "Operation failed");
+    assert!(premature_confirm.get("result").is_none());
+    assert_eq!(premature_confirm_notes.len(), 1);
+    assert_confirmation_ready(&premature_confirm_notes[0], preview_request_id);
+    assert_eq!(lock_or_recover(&calls).as_slice(), &["preview".to_string()]);
+    assert!(lock_or_recover(&operation_ids).is_empty());
+
+    scope.request_shutdown();
+    finish_run(serve_task)
+        .await
+        .expect("daemon connection shutdown");
+}
+
+#[tokio::test]
+async fn superseded_unwritten_confirmation_ready_is_suppressed() {
+    let config = DaemonConfig {
+        transport: DaemonTransport::StdioNdjson,
+        max_requests_per_second: 1000,
+        max_request_burst: 1000,
+        ..DaemonConfig::default()
+    };
+    let scope = Scope::new_root(document(&config));
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let operation_ids = Arc::new(Mutex::new(Vec::new()));
+    let preview_executed = Arc::new(Semaphore::new(0));
+    let registry = Arc::new(CommandRegistry::new());
+    registry
+        .register_caller(Arc::new(
+            CallerFixtureCommand::new(
+                "/review",
+                "/rev",
+                "private-config-value",
+                Arc::clone(&calls),
+                Arc::clone(&operation_ids),
+            )
+            .with_preview_execution_signal(Arc::clone(&preview_executed)),
+        ))
+        .expect("register caller-bound fixture");
+    scope
+        .register_service::<CommandRegistry>(registry)
+        .expect("register caller command registry");
+    let extension = Arc::new(FrontendDaemonExtension::new());
+    initialize_daemon(&extension, &scope).await;
+    let ready_write_gate = Arc::new(TestWriteGate::default());
+    let (mut client, serve_task) = ready_notification_gated_stdio_client(
+        &extension,
+        &scope,
+        Arc::clone(&ready_write_gate),
+    )
+    .await;
+
+    ready_write_gate.arm_next_write();
+    let first_preview_id = client
+        .send_request("command.execute", json!({ "input": "/review preview" }))
+        .await;
+    let (first_preview, first_preview_notes) =
+        client.read_until_response(first_preview_id).await;
+    assert!(first_preview["result"].get("operation_id").is_none());
+    assert!(first_preview_notes.is_empty());
+    tokio::time::timeout(Duration::from_secs(5), preview_executed.acquire())
+        .await
+        .expect("first preview handler did not finish")
+        .expect("preview signal closed")
+        .forget();
+    tokio::time::timeout(Duration::from_secs(5), ready_write_gate.entered.acquire())
+        .await
+        .expect("first readiness notification did not reach its blocked write")
+        .expect("writer gate closed")
+        .forget();
+
+    let replacement_preview_id = client
+        .send_request("command.execute", json!({ "input": "/review preview" }))
+        .await;
+    tokio::time::timeout(Duration::from_secs(5), preview_executed.acquire())
+        .await
+        .expect("replacement preview handler did not finish")
+        .expect("preview signal closed")
+        .forget();
+    assert_eq!(
+        lock_or_recover(&calls).as_slice(),
+        &["preview".to_string(), "preview".to_string()]
+    );
+    assert!(lock_or_recover(&operation_ids).is_empty());
+
+    ready_write_gate.release();
+    let (replacement_preview, replacement_notes) =
+        client.read_until_response(replacement_preview_id).await;
+    assert!(replacement_preview["result"].get("operation_id").is_none());
+    assert_eq!(
+        replacement_preview["result"]["content"],
+        json!("confirmation-preview")
+    );
+    assert!(replacement_notes.is_empty());
+    client
+        .read_confirmation_ready(replacement_preview_id)
+        .await;
+
+    let confirm_id = client
+        .send_request("command.execute", json!({ "input": "/rev confirm" }))
+        .await;
+    let (confirm, confirm_notes) = client.read_until_response(confirm_id).await;
+    let operation_id = assert_operation_envelope(&confirm).to_string();
+    assert_eq!(
+        confirm["result"]["outcome"]["content"],
+        json!("confirmation-receipt")
+    );
+    assert!(confirm_notes.is_empty());
+    assert_eq!(
+        lock_or_recover(&calls).as_slice(),
+        &[
+            "preview".to_string(),
+            "preview".to_string(),
+            "confirm".to_string()
+        ]
+    );
+    assert_eq!(lock_or_recover(&operation_ids).as_slice(), &[operation_id]);
+
+    scope.request_shutdown();
+    finish_run(serve_task)
+        .await
+        .expect("daemon connection shutdown");
 }

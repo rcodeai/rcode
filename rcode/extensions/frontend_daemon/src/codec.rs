@@ -5,84 +5,142 @@
 //! (`DMN-EXC-03`, `DMN-ACC-02`).
 
 use std::io;
-use tokio::io::{AsyncBufRead, AsyncBufReadExt};
+use tokio::io::{AsyncRead, AsyncReadExt};
 
+const FRAME_READ_BUFFER_BYTES: usize = 8 * 1024;
+
+pub(crate) struct FrameReader<R> {
+    inner: R,
+    buffer: [u8; FRAME_READ_BUFFER_BYTES],
+    start: usize,
+    end: usize,
+    buffer_generation: Option<u64>,
+    frame: Vec<u8>,
+    frame_generation: Option<Option<u64>>,
+    oversized: bool,
+}
+
+impl<R> FrameReader<R> {
+    pub(crate) fn new(inner: R) -> Self {
+        Self {
+            inner,
+            buffer: [0; FRAME_READ_BUFFER_BYTES],
+            start: 0,
+            end: 0,
+            buffer_generation: None,
+            frame: Vec::new(),
+            frame_generation: None,
+            oversized: false,
+        }
+    }
+}
 
 pub(crate) enum FrameRead {
-    /// One complete line without the trailing newline / carriage return.
-    Line(Vec<u8>),
+    /// One complete line without the trailing newline / carriage return and its first-byte generation.
+    Line { line: Vec<u8>, generation: Option<u64> },
     /// A line exceeded the configured bound; it was discarded up to and including its newline.
     Oversized,
     /// Clean end of stream with no partial frame pending.
     Eof,
 }
 
-/// Reads one bounded newline-delimited frame.
-pub(crate) async fn read_frame(
-    reader: &mut (impl AsyncBufRead + Unpin),
+/// Reads one bounded newline-delimited frame while retaining partial input across cancelled polls.
+pub(crate) async fn read_frame<R>(
+    reader: &mut FrameReader<R>,
     max_frame_bytes: usize,
-) -> io::Result<FrameRead> {
-    let mut frame = Vec::new();
+    mut capture_generation: impl FnMut() -> Option<u64>,
+) -> io::Result<FrameRead>
+where
+    R: AsyncRead + Unpin,
+{
     loop {
-        let (newline, buffered) = {
-            let buffer = reader.fill_buf().await?;
-            (buffer.iter().position(|byte| *byte == b'\n'), buffer.len())
-        };
-        if buffered == 0 {
-            if frame.is_empty() {
+        if reader.start == reader.end && !read_more(reader, &mut capture_generation).await? {
+            if reader.oversized {
+                return Ok(take_oversized(reader));
+            }
+            if reader.frame_generation.is_none() {
                 return Ok(FrameRead::Eof);
             }
-            strip_carriage_return(&mut frame);
-            return Ok(FrameRead::Line(frame));
+            return Ok(take_line(reader));
         }
-        let content_len = newline.unwrap_or(buffered);
-        if frame.len() + content_len > max_frame_bytes {
+
+        if reader.frame_generation.is_none() {
+            reader.frame_generation = Some(reader.buffer_generation);
+        }
+        let available = &reader.buffer[reader.start..reader.end];
+        let newline = available.iter().position(|byte| *byte == b'\n');
+        if reader.oversized {
             match newline {
-                Some(position) => reader.consume(position + 1),
-                None => {
-                    reader.consume(buffered);
-                    discard_until_newline(reader).await?;
+                Some(position) => {
+                    reader.start += position + 1;
+                    return Ok(take_oversized(reader));
                 }
+                None => reader.start = reader.end,
             }
-            return Ok(FrameRead::Oversized);
+            continue;
         }
+
+        let content_len = newline.unwrap_or(available.len());
+        if reader
+            .frame
+            .len()
+            .checked_add(content_len)
+            .map_or(true, |length| length > max_frame_bytes)
         {
-            // The buffer is unchanged since the first `fill_buf`, so this copies exactly the
-            // bytes that fit inside the frame bound.
-            let buffer = reader.fill_buf().await?;
-            frame.extend_from_slice(&buffer[..content_len]);
+            reader.frame.clear();
+            reader.oversized = true;
+            match newline {
+                Some(position) => {
+                    reader.start += position + 1;
+                    return Ok(take_oversized(reader));
+                }
+                None => reader.start = reader.end,
+            }
+            continue;
         }
+
+        reader.frame.extend_from_slice(&available[..content_len]);
         match newline {
             Some(position) => {
-                reader.consume(position + 1);
-                strip_carriage_return(&mut frame);
-                return Ok(FrameRead::Line(frame));
+                reader.start += position + 1;
+                return Ok(take_line(reader));
             }
-            None => reader.consume(buffered),
+            None => reader.start = reader.end,
         }
     }
 }
 
-async fn discard_until_newline<R>(reader: &mut R) -> io::Result<()>
+async fn read_more<R>(
+    reader: &mut FrameReader<R>,
+    capture_generation: &mut impl FnMut() -> Option<u64>,
+) -> io::Result<bool>
 where
-    R: AsyncBufRead + Unpin,
+    R: AsyncRead + Unpin,
 {
-    loop {
-        let (newline, buffered) = {
-            let buffer = reader.fill_buf().await?;
-            (buffer.iter().position(|byte| *byte == b'\n'), buffer.len())
-        };
-        if buffered == 0 {
-            return Ok(());
-        }
-        match newline {
-            Some(position) => {
-                reader.consume(position + 1);
-                return Ok(());
-            }
-            None => reader.consume(buffered),
-        }
+    let (inner, buffer) = (&mut reader.inner, &mut reader.buffer);
+    let count = inner.read(buffer).await?;
+    reader.start = 0;
+    reader.end = count;
+    if count == 0 {
+        return Ok(false);
     }
+    reader.buffer_generation = capture_generation();
+    Ok(true)
+}
+
+fn take_line<R>(reader: &mut FrameReader<R>) -> FrameRead {
+    strip_carriage_return(&mut reader.frame);
+    FrameRead::Line {
+        line: std::mem::take(&mut reader.frame),
+        generation: reader.frame_generation.take().flatten(),
+    }
+}
+
+fn take_oversized<R>(reader: &mut FrameReader<R>) -> FrameRead {
+    reader.frame.clear();
+    reader.frame_generation = None;
+    reader.oversized = false;
+    FrameRead::Oversized
 }
 
 fn strip_carriage_return(frame: &mut Vec<u8>) {
@@ -91,29 +149,31 @@ fn strip_carriage_return(frame: &mut Vec<u8>) {
     }
 }
 
+
 #[cfg(test)]
 mod tests {
-    use super::{read_frame, FrameRead};
-    use tokio::io::{AsyncWriteExt, BufReader};
+    use super::{read_frame, FrameRead, FrameReader};
+    use tokio::io::AsyncWriteExt;
 
     #[tokio::test]
     async fn oversized_frame_is_discarded_before_the_next_frame() {
         let (mut writer, reader) = tokio::io::duplex(64);
         writer.write_all(b"12345\nok\r\n").await.expect("write frames");
         writer.shutdown().await.expect("close input");
-        let mut reader = BufReader::new(reader);
+        let mut reader = FrameReader::new(reader);
 
         assert!(matches!(
-            read_frame(&mut reader, 4).await.expect("read oversized frame"),
+            read_frame(&mut reader, 4, || None).await.expect("read oversized frame"),
             FrameRead::Oversized
         ));
         assert!(matches!(
-            read_frame(&mut reader, 4).await.expect("read next frame"),
-            FrameRead::Line(line) if line.as_slice() == b"ok"
+            read_frame(&mut reader, 4, || None).await.expect("read next frame"),
+            FrameRead::Line { line, .. } if line.as_slice() == b"ok"
         ));
         assert!(matches!(
-            read_frame(&mut reader, 4).await.expect("read EOF"),
+            read_frame(&mut reader, 4, || None).await.expect("read EOF"),
             FrameRead::Eof
         ));
     }
 }
+

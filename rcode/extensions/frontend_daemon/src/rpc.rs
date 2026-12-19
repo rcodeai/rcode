@@ -2,8 +2,10 @@
 //!
 //! Requests, owner operations, event observation, and socket writes have independent lifetimes.
 
-use crate::codec::{read_frame, FrameRead};
-use crate::outbound::OutboundQueue;
+use crate::codec::{read_frame, FrameRead, FrameReader};
+use crate::outbound::{
+    OutboundQueue, ReliableNotificationWriteGate, ReliableNotificationWritePoll,
+};
 use crate::status_api::{self, Bar};
 use crate::{
     lock_or_recover, next_turn_id, AdmittedWork, DaemonInner, IngressAdmissionFailure, IngressGate,
@@ -33,12 +35,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{self, Write};
+use std::pin::Pin;
+use std::task::{Context, Poll};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::{mpsc, oneshot, watch, Mutex as AsyncMutex, Notify, Semaphore};
+use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex, Notify, Semaphore};
 use tokio::time::timeout;
-use tokio::io::{AsyncRead, AsyncWrite, BufReader};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 const JSONRPC_VERSION: &str = "2.0";
 const MAX_IN_FLIGHT: usize = 64;
@@ -64,42 +68,41 @@ pub(crate) struct ConnectionState {
     source: OperationSource,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum PreviewDeliveryState {
-    Pending,
-    Delivered,
-    Failed,
-}
-
 #[derive(Default)]
 struct PreviewState {
     current: Option<PreviewProof>,
+    next_generation: u64,
     disconnected: bool,
     outbound_closed: bool,
 }
 
 struct PreviewProof {
-    id: String,
+    generation: u64,
     command_name: String,
-    delivery: watch::Sender<PreviewDeliveryState>,
+    response_flushed: bool,
+    published: bool,
 }
 
 struct CallerConnection {
     command_caller: AsyncMutex<CommandCaller>,
     preview: Mutex<PreviewState>,
+    ingress: IngressGate,
     next_ticket: AtomicU64,
     serving_ticket: AtomicU64,
+    last_read_generation: AtomicU64,
     turn_ready: Notify,
     outbound_close_ready: Notify,
 }
 
 impl CallerConnection {
-    fn new(source: OperationSource) -> Self {
+    fn new(source: OperationSource, ingress: IngressGate) -> Self {
         Self {
             command_caller: AsyncMutex::new(CommandCaller::with_source(source)),
             preview: Mutex::new(PreviewState::default()),
+            ingress,
             next_ticket: AtomicU64::new(0),
             serving_ticket: AtomicU64::new(0),
+            last_read_generation: AtomicU64::new(0),
             turn_ready: Notify::new(),
             outbound_close_ready: Notify::new(),
         }
@@ -125,106 +128,124 @@ impl CallerConnection {
         lock_or_recover(&self.preview).disconnected
     }
 
+    fn frame_generation(&self) -> Option<u64> {
+        match self.last_read_generation.load(Ordering::Acquire) {
+            0 => None,
+            generation => Some(generation),
+        }
+    }
+
     fn match_confirmation(
         self: &Arc<Self>,
-        proof_id: &str,
+        frame_generation: Option<u64>,
         command_name: &str,
     ) -> Option<MatchedPreviewProof> {
+        let generation = frame_generation?;
         let preview = lock_or_recover(&self.preview);
         if preview.disconnected || preview.outbound_closed {
             return None;
         }
         let current = preview.current.as_ref()?;
-        if current.id != proof_id || current.command_name != command_name {
+        if current.generation != generation
+            || !current.published
+            || current.command_name != command_name
+        {
             return None;
         }
         Some(MatchedPreviewProof {
             connection: Arc::clone(self),
-            proof_id: current.id.clone(),
+            generation,
             command_name: current.command_name.clone(),
-            delivery: current.delivery.subscribe(),
         })
     }
 
     fn begin_preview(
         self: &Arc<Self>,
         command_name: String,
-    ) -> Option<(String, PreviewDeliveryAcknowledgement)> {
+        request_id: Value,
+    ) -> Option<PreviewArmingAcknowledgement> {
+        let ingress = lock_or_recover(&self.ingress.inner.state);
+        if ingress.closed {
+            return None;
+        }
         let mut preview = lock_or_recover(&self.preview);
         if preview.disconnected || preview.outbound_closed {
             return None;
         }
-        if let Some(previous) = preview.current.take() {
-            previous.delivery.send_replace(PreviewDeliveryState::Failed);
-        }
-        let proof_id = uuid::Uuid::new_v4().to_string();
-        let (delivery, _receiver) = watch::channel(PreviewDeliveryState::Pending);
+        preview.current = None;
+        let generation = preview.next_generation.checked_add(1)?;
+        preview.next_generation = generation;
         preview.current = Some(PreviewProof {
-            id: proof_id.clone(),
+            generation,
             command_name,
-            delivery,
+            response_flushed: false,
+            published: false,
         });
-        Some((
-            proof_id.clone(),
-            PreviewDeliveryAcknowledgement {
-                connection: Arc::clone(self),
-                proof_id,
-                completed: false,
-            },
-        ))
+        Some(PreviewArmingAcknowledgement {
+            connection: Arc::clone(self),
+            generation,
+            request_id,
+            completed: false,
+        })
     }
 
-    fn acknowledge_preview(&self, proof_id: &str) {
-        let preview = lock_or_recover(&self.preview);
-        if !preview.disconnected && !preview.outbound_closed {
-            if let Some(current) = preview.current.as_ref().filter(|current| current.id == proof_id) {
-                current.delivery.send_replace(PreviewDeliveryState::Delivered);
-            }
-        }
-    }
-
-    fn fail_preview(&self, proof_id: &str) -> bool {
-        let mut preview = lock_or_recover(&self.preview);
-        if !preview.current.as_ref().is_some_and(|current| current.id == proof_id) {
+    fn mark_preview_response_flushed(&self, generation: u64) -> bool {
+        let ingress = lock_or_recover(&self.ingress.inner.state);
+        if ingress.closed {
             return false;
         }
-        if let Some(current) = preview.current.take() {
-            current.delivery.send_replace(PreviewDeliveryState::Failed);
+        let mut preview = lock_or_recover(&self.preview);
+        if preview.disconnected || preview.outbound_closed {
+            return false;
         }
+        let Some(current) = preview.current.as_mut() else {
+            return false;
+        };
+        if current.generation != generation || current.response_flushed {
+            return false;
+        }
+        current.response_flushed = true;
+        true
+    }
+
+    fn fail_preview(&self, generation: u64) -> bool {
+        let mut preview = lock_or_recover(&self.preview);
+        if !preview.current.as_ref().is_some_and(|current| current.generation == generation) {
+            return false;
+        }
+        preview.current = None;
         true
     }
 
     fn clear_preview(&self) {
-        let mut preview = lock_or_recover(&self.preview);
-        if let Some(current) = preview.current.take() {
-            current.delivery.send_replace(PreviewDeliveryState::Failed);
-        }
+        lock_or_recover(&self.preview).current = None;
     }
 
-    fn claim_confirmation(&self, proof_id: &str, command_name: &str) -> bool {
+    fn claim_confirmation(&self, generation: u64, command_name: &str) -> bool {
         let mut preview = lock_or_recover(&self.preview);
         let matches = !preview.disconnected
             && !preview.outbound_closed
             && preview.current.as_ref().is_some_and(|current| {
-                current.id == proof_id
+                current.generation == generation
+                    && current.published
                     && current.command_name == command_name
-                    && *current.delivery.borrow() == PreviewDeliveryState::Delivered
             });
-        matches && preview.current.take().is_some()
+        if matches {
+            preview.current = None;
+        }
+        matches
     }
 
     fn stop_ingress(self: &Arc<Self>) {
         let revoked = {
             let mut preview = lock_or_recover(&self.preview);
-            let pending = preview.current.as_ref().is_some_and(|current| {
-                *current.delivery.borrow() == PreviewDeliveryState::Pending
-            });
+            let pending = preview.current.as_ref().is_some_and(|current| !current.published);
             if pending {
-                if let Some(current) = preview.current.take() {
-                    current.delivery.send_replace(PreviewDeliveryState::Failed);
-                }
+                preview.current = None;
+                true
+            } else {
+                false
             }
-            pending
         };
         if revoked {
             discard_confirmation_after_failed_preview(self);
@@ -235,12 +256,9 @@ impl CallerConnection {
         let revoked = {
             let mut preview = lock_or_recover(&self.preview);
             preview.outbound_closed = true;
-            if let Some(current) = preview.current.take() {
-                current.delivery.send_replace(PreviewDeliveryState::Failed);
-                true
-            } else {
-                false
-            }
+            let revoked = preview.current.is_some();
+            preview.current = None;
+            revoked
         };
         if revoked {
             discard_confirmation_after_failed_preview(self);
@@ -264,11 +282,86 @@ impl CallerConnection {
     fn disconnect(&self) {
         let mut preview = lock_or_recover(&self.preview);
         preview.disconnected = true;
-        if let Some(current) = preview.current.take() {
-            current.delivery.send_replace(PreviewDeliveryState::Failed);
+        preview.current = None;
+    }
+}
+struct ConfirmationReadyWriteGate {
+    connection: Arc<CallerConnection>,
+    generation: u64,
+    started: bool,
+}
+
+impl ReliableNotificationWriteGate for ConfirmationReadyWriteGate {
+    fn poll_write(
+        &mut self,
+        remaining: usize,
+        attempt: &mut (dyn FnMut() -> Poll<io::Result<usize>> + '_),
+    ) -> ReliableNotificationWritePoll {
+        let ingress = lock_or_recover(&self.connection.ingress.inner.state);
+        let mut preview = lock_or_recover(&self.connection.preview);
+        let current = preview.current.as_ref().is_some_and(|current| {
+            current.generation == self.generation
+                && current.response_flushed
+                && !current.published
+        });
+        if ingress.closed || preview.disconnected || preview.outbound_closed || !current {
+            return if self.started {
+                ReliableNotificationWritePoll::Abort
+            } else {
+                ReliableNotificationWritePoll::Skip
+            };
         }
+        let result = attempt();
+        if let Poll::Ready(Ok(written)) = &result {
+            if *written > 0 {
+                self.started = true;
+                if *written == remaining {
+                    if let Some(current) = preview.current.as_mut() {
+                        current.published = true;
+                    }
+                }
+            }
+        }
+        ReliableNotificationWritePoll::Write(result)
+    }
 }
+
+struct GenerationReader<R> {
+    inner: R,
+    caller: Arc<CallerConnection>,
 }
+
+impl<R: AsyncRead + Unpin> AsyncRead for GenerationReader<R> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let filled_before = buffer.filled().len();
+        let preview = lock_or_recover(&this.caller.preview);
+        let generation = if preview.disconnected || preview.outbound_closed {
+            None
+        } else {
+            preview.current.as_ref()
+                .filter(|current| current.published)
+                .map(|current| current.generation)
+        };
+        let result = Pin::new(&mut this.inner).poll_read(cx, buffer);
+        let read_bytes = match &result {
+            Poll::Ready(Ok(())) => buffer.filled().len() > filled_before,
+            _ => false,
+        };
+        if read_bytes {
+            this.caller.last_read_generation.store(
+                generation.unwrap_or(0),
+                Ordering::Release,
+            );
+        }
+        result
+    }
+}
+
 
 fn discard_confirmation_after_failed_preview(connection: &Arc<CallerConnection>) {
     let Ok(runtime) = tokio::runtime::Handle::try_current() else {
@@ -283,28 +376,46 @@ fn discard_confirmation_after_failed_preview(connection: &Arc<CallerConnection>)
 
 struct MatchedPreviewProof {
     connection: Arc<CallerConnection>,
-    proof_id: String,
+    generation: u64,
     command_name: String,
-    delivery: watch::Receiver<PreviewDeliveryState>,
 }
 
-impl MatchedPreviewProof {
-    async fn wait_for_delivery(&mut self) -> bool {
-        loop {
-            match *self.delivery.borrow_and_update() {
-                PreviewDeliveryState::Pending => {}
-                PreviewDeliveryState::Delivered => return true,
-                PreviewDeliveryState::Failed => return false,
-            }
-            if self.delivery.changed().await.is_err() {
-                return false;
-            }
+impl Drop for MatchedPreviewProof {
+    fn drop(&mut self) {
+        if self.connection.fail_preview(self.generation) {
+            discard_confirmation_after_failed_preview(&self.connection);
         }
     }
 }
-impl Drop for MatchedPreviewProof {
+
+struct PreviewArmingAcknowledgement {
+    connection: Arc<CallerConnection>,
+    generation: u64,
+    request_id: Value,
+    completed: bool,
+}
+
+impl PreviewArmingAcknowledgement {
+    fn ready_notification(mut self) -> Option<(Arc<CallerConnection>, u64, Value)> {
+        let ready = self.connection.mark_preview_response_flushed(self.generation);
+        self.completed = true;
+        if !ready {
+            if self.connection.fail_preview(self.generation) {
+                discard_confirmation_after_failed_preview(&self.connection);
+            }
+            return None;
+        }
+        Some((
+            Arc::clone(&self.connection),
+            self.generation,
+            std::mem::take(&mut self.request_id),
+        ))
+    }
+}
+
+impl Drop for PreviewArmingAcknowledgement {
     fn drop(&mut self) {
-        if self.connection.fail_preview(&self.proof_id) {
+        if !self.completed && self.connection.fail_preview(self.generation) {
             discard_confirmation_after_failed_preview(&self.connection);
         }
     }
@@ -322,26 +433,6 @@ impl Drop for CallerTurnGuard {
 
 type FlushAcknowledgement = Box<dyn FnOnce() + Send>;
 
-struct PreviewDeliveryAcknowledgement {
-    connection: Arc<CallerConnection>,
-    proof_id: String,
-    completed: bool,
-}
-
-impl PreviewDeliveryAcknowledgement {
-    fn acknowledge(mut self) {
-        self.connection.acknowledge_preview(&self.proof_id);
-        self.completed = true;
-    }
-}
-
-impl Drop for PreviewDeliveryAcknowledgement {
-    fn drop(&mut self) {
-        if !self.completed && self.connection.fail_preview(&self.proof_id) {
-            discard_confirmation_after_failed_preview(&self.connection);
-        }
-    }
-}
 
 #[derive(Default)]
 struct RequestDelivery {
@@ -359,12 +450,17 @@ impl RequestDelivery {
 }
 
 impl ConnectionState {
-    fn new(outbound: OutboundQueue, controls: mpsc::Sender<ForwardControl>, source: OperationSource) -> Self {
-        let caller = Arc::new(CallerConnection::new(source));
+    fn new(
+        outbound: OutboundQueue,
+        controls: mpsc::Sender<ForwardControl>,
+        source: OperationSource,
+        ingress: IngressGate,
+    ) -> Self {
+        let caller = Arc::new(CallerConnection::new(source, ingress));
         let close_caller = Arc::clone(&caller);
         outbound.set_close_hook(Box::new(move || close_caller.outbound_closed()));
         Self { outbound, controls, caller, source }
-}
+    }
 }
 
 #[cfg(test)]
@@ -410,7 +506,12 @@ where
     let outbound = OutboundQueue::new();
     let (control_tx, control_rx) = mpsc::channel(FORWARD_CONTROL_CAPACITY);
     let source = OperationSource::rpc();
-    let state = Arc::new(ConnectionState::new(outbound.clone(), control_tx, source));
+    let state = Arc::new(ConnectionState::new(
+        outbound.clone(),
+        control_tx,
+        source,
+        ingress.clone(),
+    ));
     inner.register_connection(&state);
     let mut forwarder = tokio::spawn(forward_events(
         Arc::clone(&state), subscriptions, control_rx, root_scope.clone(), ingress.clone(),
@@ -429,7 +530,10 @@ where
     })??;
     drop(setup_work);
 
-    let mut reader = BufReader::new(reader);
+    let mut reader = FrameReader::new(GenerationReader {
+        inner: reader,
+        caller: Arc::clone(&state.caller),
+    });
     let slots = Arc::new(Semaphore::new(MAX_IN_FLIGHT));
     let mut writer_finished = false;
     let mut queue_closed = false;
@@ -453,11 +557,11 @@ where
                 writer_finished = true;
                 break;
             },
-            frame = read_frame(&mut reader, max_frame_bytes) => match frame {
+            frame = read_frame(&mut reader, max_frame_bytes, || state.caller.frame_generation()) => match frame {
                 Ok(FrameRead::Eof) => break,
                 Ok(frame) => {
-                    let line = match frame {
-                        FrameRead::Line(line) => line,
+                    let (line, frame_generation) = match frame {
+                        FrameRead::Line { line, generation } => (line, generation),
                         FrameRead::Oversized => {
                             #[cfg(test)]
                             before_frame_admission_for_test(&scope).await;
@@ -528,20 +632,11 @@ where
                             let command_name = registered_caller_command_name(&effective, &params.input);
                             let is_confirmation = command_name.is_some()
                                 && effective.confirmation(&params.input) == CommandConfirmation::Confirm;
-                            if params.preview_id.is_present() && !is_confirmation {
-                                if let Some(id) = request.id.clone() {
-                                    let _ = queue_error(&state, id, RpcError::invalid_params());
-                                }
-                                drop(work);
-                                continue;
-                            }
                             caller_bound = command_name.is_some();
                             if request.id.is_some() {
                                 if is_confirmation {
-                                    let matched = params.preview_id.as_str().and_then(|proof_id| {
-                                        command_name.as_deref().and_then(|name| {
-                                            state.caller.match_confirmation(proof_id, name)
-                                        })
+                                    let matched = command_name.as_deref().and_then(|name| {
+                                        state.caller.match_confirmation(frame_generation, name)
                                     });
                                     let Some(matched) = matched else {
                                         if let Some(id) = request.id.clone() {
@@ -561,7 +656,13 @@ where
                         if request.id.is_none() && caller_bound {
                             None
                         } else {
-                            Some(CommandExecutionRequest { params, registry, caller_ticket, confirmation_proof })
+                            Some(CommandExecutionRequest {
+                                params,
+                                registry,
+                                caller_ticket,
+                                confirmation_proof,
+                                request_id: request.id.clone(),
+                            })
                         }
                     } else {
                         None
@@ -798,6 +899,32 @@ fn queue_notification(state: &ConnectionState, method: &str, params: &Value, rou
     match serde_json::to_vec(&NotificationFrame { jsonrpc: JSONRPC_VERSION, method, params }) {
         Ok(frame) => state.outbound.try_enqueue_notification(frame, routes),
         Err(_) => true,
+    }
+}
+fn queue_confirmation_ready(
+    outbound: &OutboundQueue,
+    request_id: Value,
+    caller: Arc<CallerConnection>,
+    generation: u64,
+) -> bool {
+    let params = json!({"request_id": request_id});
+    match serde_json::to_vec(&NotificationFrame {
+        jsonrpc: JSONRPC_VERSION,
+        method: "command.confirmation_ready",
+        params: &params,
+    }) {
+        Ok(frame) => outbound.enqueue_reliable_notification(
+            frame,
+            Box::new(ConfirmationReadyWriteGate {
+                connection: caller,
+                generation,
+                started: false,
+            }),
+        ),
+        Err(_) => {
+            outbound.close();
+            false
+        }
     }
 }
 fn queue_presentation(
@@ -1051,41 +1178,19 @@ struct SubmitParams { session_id: SessionId, input: String }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CancelParams { session_id: SessionId, #[serde(default)] turn_id: Option<TurnId> }
-#[derive(Default)]
-struct PreviewIdParam(Option<Value>);
-
-impl<'de> Deserialize<'de> for PreviewIdParam {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        Value::deserialize(deserializer).map(|value| Self(Some(value)))
-    }
-}
-
-impl PreviewIdParam {
-    fn is_present(&self) -> bool {
-        self.0.is_some()
-    }
-
-    fn as_str(&self) -> Option<&str> {
-        self.0.as_ref().and_then(Value::as_str)
-    }
-}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ExecuteParams {
     input: String,
     #[serde(default)]
     session_id: Option<SessionId>,
-    #[serde(default)]
-    preview_id: PreviewIdParam,
 }
 struct CommandExecutionRequest {
     params: Result<ExecuteParams, RpcError>,
     registry: Option<CommandRegistry>,
     caller_ticket: Option<u64>,
     confirmation_proof: Option<MatchedPreviewProof>,
+    request_id: Option<Value>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1480,11 +1585,11 @@ async fn command_execute(
         registry,
         caller_ticket,
         confirmation_proof,
+        request_id,
     } = execution;
     let ExecuteParams {
         input,
         session_id,
-        preview_id,
     } = params?;
     let registry = registry.ok_or_else(RpcError::internal)?;
     let caller_turn = match caller_ticket {
@@ -1507,9 +1612,6 @@ async fn command_execute(
     let kind = prepared.kind();
     let confirmation = registry.confirmation(&input);
     let is_confirmation = confirmation == CommandConfirmation::Confirm;
-    if preview_id.is_present() && !is_confirmation {
-        return Err(RpcError::invalid_params());
-    }
     if is_confirmation && confirmation_proof.is_none() {
         return Err(fixed_value_error());
     }
@@ -1551,21 +1653,15 @@ async fn command_execute(
                 caller.discard_confirmation();
             }
             if is_confirmation {
-                let mut proof = confirmation_proof.ok_or_else(fixed_value_error)?;
-                if proof.command_name != command_name || !proof.wait_for_delivery().await {
-                    if state.caller.fail_preview(&proof.proof_id) {
+                let proof = confirmation_proof.ok_or_else(fixed_value_error)?;
+                if proof.command_name != command_name || !caller.has_confirmation() {
+                    if state.caller.fail_preview(proof.generation) {
                         caller.discard_confirmation();
                     }
                     return Err(fixed_value_error());
                 }
-                if !caller.has_confirmation() {
-                    if state.caller.fail_preview(&proof.proof_id) {
-                        caller.discard_confirmation();
-                    }
-                    return Err(fixed_value_error());
-                }
-                if !state.caller.claim_confirmation(&proof.proof_id, &command_name) {
-                    if state.caller.fail_preview(&proof.proof_id) {
+                if !state.caller.claim_confirmation(proof.generation, &command_name) {
+                    if state.caller.fail_preview(proof.generation) {
                         caller.discard_confirmation();
                     }
                     return Err(fixed_value_error());
@@ -1592,8 +1688,14 @@ async fn command_execute(
                 state.caller.clear_preview();
             }
             let preview = if is_preview && has_pending && result.operation_id.is_none() {
-                match state.caller.begin_preview(command_name) {
-                    Some(preview) => Some(preview),
+                match request_id {
+                    Some(request_id) => {
+                        let preview = state.caller.begin_preview(command_name, request_id);
+                        if preview.is_none() {
+                            caller.discard_confirmation();
+                        }
+                        preview
+                    }
                     None => {
                         caller.discard_confirmation();
                         None
@@ -1615,15 +1717,24 @@ async fn command_execute(
                 })
                 .map_err(|_| RpcError::internal())
             } else {
-                let mut output = serde_json::to_value(result.output).map_err(|_| RpcError::internal())?;
-                if let Some((proof_id, acknowledgement)) = preview {
-                    output
-                        .as_object_mut()
-                        .ok_or_else(RpcError::internal)?
-                        .insert("preview_id".to_string(), Value::String(proof_id));
-                    delivery.acknowledge_after_flush(Box::new(move || acknowledgement.acknowledge()));
+                if let Some(acknowledgement) = preview {
+                    let outbound = state.outbound.clone();
+                    delivery.acknowledge_after_flush(Box::new(move || {
+                        if let Some((caller, generation, request_id)) =
+                            acknowledgement.ready_notification()
+                        {
+                            if !queue_confirmation_ready(
+                                &outbound,
+                                request_id,
+                                caller,
+                                generation,
+                            ) {
+                                outbound.close();
+                            }
+                        }
+                    }));
                 }
-                Ok(output)
+                serde_json::to_value(result.output).map_err(|_| RpcError::internal())
             }
         }
     }
@@ -2517,7 +2628,12 @@ mod tests {
         let session_scope = root.fork();
         let outbound = OutboundQueue::new();
         let (controls, _control_rx) = mpsc::channel(1);
-        let state = ConnectionState::new(outbound.clone(), controls, OperationSource::rpc());
+        let state = ConnectionState::new(
+            outbound.clone(),
+            controls,
+            OperationSource::rpc(),
+            IngressGate::new(),
+        );
         let mut sessions = HashMap::<SessionId, SessionRoutes>::new();
         let globals = HashMap::<EventName, GlobalRoute>::new();
         let mut watches = HashMap::<(Bar, SessionId), StatusWatch>::new();
@@ -2605,7 +2721,12 @@ mod tests {
 
         let outbound = OutboundQueue::new();
         let (controls, _control_rx) = mpsc::channel(1);
-        let state = ConnectionState::new(outbound, controls, OperationSource::Internal);
+        let state = ConnectionState::new(
+            outbound,
+            controls,
+            OperationSource::Internal,
+            IngressGate::new(),
+        );
         let mut sessions = HashMap::new();
         let globals = HashMap::new();
         let mut watches = HashMap::new();

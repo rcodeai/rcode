@@ -2,7 +2,11 @@
 
 use crate::lock_or_recover;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::future::poll_fn;
+use std::io;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
 use std::time::Duration;
 use rcode_core::{Scope, ScopeId};
 use rcode_protocol::SessionId;
@@ -51,7 +55,22 @@ struct OutboundState {
 }
 struct QueuedReply {
     frame: Vec<u8>,
+    write_gate: Option<Box<dyn ReliableNotificationWriteGate>>,
     after_flush: Option<Box<dyn FnOnce() + Send>>,
+}
+
+pub(crate) enum ReliableNotificationWritePoll {
+    Write(Poll<io::Result<usize>>),
+    Skip,
+    Abort,
+}
+
+pub(crate) trait ReliableNotificationWriteGate: Send {
+    fn poll_write(
+        &mut self,
+        remaining: usize,
+        attempt: &mut (dyn FnMut() -> Poll<io::Result<usize>> + '_),
+    ) -> ReliableNotificationWritePoll;
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -71,6 +90,50 @@ enum QueuedFrame {
     Reply(QueuedReply),
     Notification(QueuedNotification),
 }
+
+enum GatedWriteStep {
+    Written(io::Result<usize>),
+    Skip,
+    Abort,
+}
+
+async fn write_gated_frame<W>(writer: &mut W, queued: &mut QueuedReply) -> io::Result<bool>
+where
+    W: AsyncWrite + Unpin,
+{
+    let QueuedReply { frame, write_gate, .. } = queued;
+    let gate = write_gate.as_mut().expect("gated reply requires a write gate");
+    let mut offset = 0;
+    while offset < frame.len() {
+        let remaining = frame.len() - offset;
+        let step = poll_fn(|context| {
+            let buffer = &frame[offset..];
+            let mut attempt = || Pin::new(&mut *writer).poll_write(context, buffer);
+            match gate.poll_write(remaining, &mut attempt) {
+                ReliableNotificationWritePoll::Write(Poll::Pending) => Poll::Pending,
+                ReliableNotificationWritePoll::Write(Poll::Ready(result)) => {
+                    Poll::Ready(GatedWriteStep::Written(result))
+                }
+                ReliableNotificationWritePoll::Skip => Poll::Ready(GatedWriteStep::Skip),
+                ReliableNotificationWritePoll::Abort => Poll::Ready(GatedWriteStep::Abort),
+            }
+        })
+        .await;
+        match step {
+            GatedWriteStep::Written(Ok(0)) => {
+                return Err(io::Error::from(io::ErrorKind::WriteZero));
+            }
+            GatedWriteStep::Written(Ok(written)) => offset += written,
+            GatedWriteStep::Written(Err(error)) => return Err(error),
+            GatedWriteStep::Skip => return Ok(false),
+            GatedWriteStep::Abort => {
+                return Err(io::Error::from(io::ErrorKind::ConnectionAborted));
+            }
+        }
+    }
+    Ok(true)
+}
+
 fn close_outbound_state(state: &mut OutboundState) {
     if state.closed {
         return;
@@ -131,6 +194,24 @@ impl OutboundQueue {
         frame: Vec<u8>,
         after_flush: Option<Box<dyn FnOnce() + Send>>,
     ) -> bool {
+        self.enqueue_reliable_frame(frame, None, after_flush)
+    }
+
+    /// Queues a reliable private notification, authorizing each write poll against current state.
+    pub(crate) fn enqueue_reliable_notification(
+        &self,
+        frame: Vec<u8>,
+        write_gate: Box<dyn ReliableNotificationWriteGate>,
+    ) -> bool {
+        self.enqueue_reliable_frame(frame, Some(write_gate), None)
+    }
+
+    fn enqueue_reliable_frame(
+        &self,
+        frame: Vec<u8>,
+        write_gate: Option<Box<dyn ReliableNotificationWriteGate>>,
+        after_flush: Option<Box<dyn FnOnce() + Send>>,
+    ) -> bool {
         let Some(size) = frame.len().checked_add(1).filter(|size| *size <= MAX_FRAME_BYTES) else {
             self.close();
             return false;
@@ -145,7 +226,11 @@ impl OutboundQueue {
                 false
             } else {
                 state.reply_bytes += size;
-                state.replies.push_back(QueuedReply { frame, after_flush });
+                state.replies.push_back(QueuedReply {
+                    frame,
+                    write_gate,
+                    after_flush,
+                });
                 true
             }
         };
@@ -329,22 +414,36 @@ impl OutboundQueue {
                     let Some(notification) = self.prepare_presentation_write(notification, &scope).await else {
                         continue;
                     };
-                    QueuedReply { frame: notification.frame, after_flush: None }
+                    QueuedReply {
+                        frame: notification.frame,
+                        write_gate: None,
+                        after_flush: None,
+                    }
                 }
             };
             queued.frame.push(b'\n');
             let written = timeout(WRITE_DEADLINE, async {
-                writer.write_all(&queued.frame).await?;
+                if queued.write_gate.is_some() {
+                    if !write_gated_frame(&mut writer, &mut queued).await? {
+                        return Ok::<bool, io::Error>(false);
+                    }
+                } else {
+                    writer.write_all(&queued.frame).await?;
+                }
                 writer.flush().await?;
                 if let Some(after_flush) = queued.after_flush.take() {
                     after_flush();
                 }
-                Ok::<(), std::io::Error>(())
+                Ok::<bool, io::Error>(true)
             })
             .await;
-            if !matches!(written, Ok(Ok(()))) {
-                self.close();
-                break;
+            match written {
+                Ok(Ok(false)) => continue,
+                Ok(Ok(true)) => {}
+                _ => {
+                    self.close();
+                    break;
+                }
             }
         }
         let _ = writer.shutdown().await;

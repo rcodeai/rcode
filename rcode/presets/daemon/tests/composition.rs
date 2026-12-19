@@ -160,9 +160,13 @@ mod unix {
                 if frame.get("id").is_some() {
                     continue;
                 }
+                let method = frame["method"].as_str().expect("notification method");
+                if method == "command.confirmation_ready" {
+                    continue;
+                }
                 assert_eq!(
-                    frame["method"].as_str(),
-                    Some("activity.completed"),
+                    method,
+                    "activity.completed",
                     "only activity.completed is selected: {frame}"
                 );
                 let received_operation_id = frame["params"]["operation_id"]
@@ -173,6 +177,30 @@ mod unix {
                 if is_barrier {
                     return notifications;
                 }
+            }
+        }
+
+        async fn read_confirmation_ready(&mut self, request_id: u64) {
+            let mut next = self.stdout_lines.len();
+            loop {
+                if next == self.stdout_lines.len() {
+                    self.read_frame().await;
+                }
+                let notification = parse_jsonrpc_line(&self.stdout_lines[next]);
+                next += 1;
+                if notification.get("id").is_some() {
+                    continue;
+                }
+                if notification["method"] == json!("command.confirmation_ready") {
+                    assert_eq!(notification["jsonrpc"], json!("2.0"));
+                    assert_eq!(notification["params"], json!({ "request_id": request_id }));
+                    return;
+                }
+                assert_eq!(
+                    notification["method"],
+                    json!("activity.completed"),
+                    "only activity.completed may precede confirmation readiness: {notification}"
+                );
             }
         }
 
@@ -1769,6 +1797,16 @@ mod unix {
         assert!(status["result"]["presentation"]["template"]
             .as_str()
             .is_some_and(|template| !template.is_empty()));
+        let status_content = status["result"]["content"]
+            .as_str()
+            .expect("private config status");
+        assert!(status_content.contains("Configuration status:"));
+        assert!(status_content.contains("Pending restart paths: none"));
+        assert!(status_content.contains("Unsaved entries: 0"));
+        assert!(status_content.contains("Unsaved paths: none"));
+        assert!(status_content.contains("Saved-but-masked entries: 0"));
+        assert!(status_content.contains("Saved-but-masked paths: none"));
+        assert!(!status_content.contains("19"));
         let activity_start = daemon.stdout_lines.len();
 
         let set_request = serde_json::to_vec(&json!({
@@ -1798,28 +1836,22 @@ mod unix {
             .await;
         assert!(preview["result"].get("operation_id").is_none());
         assert_eq!(preview["result"]["presentation"]["target"], json!("popup"));
-        let preview_proof = preview["result"]["preview_id"]
-            .as_str()
-            .expect("confirmable save preview proof")
-            .to_owned();
         let preview_content = preview["result"]["content"]
             .as_str()
             .expect("value-free save preview");
         assert!(preview_content.contains("Save confirmation required:"));
-        assert!(!preview_content.contains("frontend.daemon.max_requests_per_second"));
+        assert!(preview_content.contains("frontend.daemon.max_requests_per_second"));
         assert!(!preview_content.contains("21"));
-        assert!(!preview_content.contains(&preview_proof));
+        assert!(!preview_content.contains("19"));
+        daemon.read_confirmation_ready(7).await;
 
         let confirm_request = serde_json::to_vec(&json!({
             "jsonrpc": "2.0",
             "id": 8,
             "method": "command.execute",
-            "params": {
-                "input": "/config save confirm",
-                "preview_id": preview_proof,
-            },
+            "params": { "input": "/config save confirm" },
         }))
-        .expect("encode proof-bound config save confirmation");
+        .expect("encode token-free config save confirmation");
         let confirm = daemon.request(&confirm_request, 8).await;
         let save_operation = assert_operation_envelope(&confirm).to_owned();
         assert_ne!(set_operation, save_operation);
@@ -1833,7 +1865,6 @@ mod unix {
             .expect("value-free save receipt");
         assert!(!save_content.contains("frontend.daemon.max_requests_per_second"));
         assert!(!save_content.contains("21"));
-        assert!(!confirm.to_string().contains(&preview_proof));
         let saved_config =
             std::fs::read_to_string(&config).expect("read saved Loader configuration");
         assert!(
@@ -1852,6 +1883,18 @@ mod unix {
             .activity_notifications_through(activity_start, &barrier_operation)
             .await;
         assert_eq!(notifications.len(), 3);
+        assert!(notifications.iter().all(|notification| {
+            !notification
+                .to_string()
+                .contains("frontend.daemon.max_requests_per_second")
+        }));
+        assert_eq!(
+            notifications
+                .iter()
+                .filter(|notification| notification["params"]["kind"] == json!("config.save"))
+                .count(),
+            1
+        );
         assert_eq!(notifications[0]["params"]["operation_id"], json!(set_operation));
         assert_eq!(notifications[0]["params"]["kind"], json!("config.edit"));
         assert_eq!(notifications[0]["params"]["status"], json!("succeeded"));
@@ -1867,14 +1910,20 @@ mod unix {
         assert!(notifications
             .iter()
             .all(|notification| notification["params"].get("session_id").is_none()));
-        assert!(
-            notifications
-                .iter()
-                .all(|notification| !notification.to_string().contains(&preview_proof)),
-            "save preview proof must not appear in activity notifications"
-        );
         let stdout = daemon.terminate("-TERM").await;
         assert_response_ids(&stdout, &[1, 2, 3, 4, 5, 6, 7, 8, 9]);
+        let readiness_notifications = stdout
+            .iter()
+            .map(|line| parse_jsonrpc_line(line))
+            .filter(|frame| frame["method"] == json!("command.confirmation_ready"))
+            .collect::<Vec<_>>();
+        assert_eq!(readiness_notifications.len(), 1);
+        assert_eq!(readiness_notifications[0]["jsonrpc"], json!("2.0"));
+        assert!(readiness_notifications[0].get("id").is_none());
+        assert_eq!(
+            readiness_notifications[0]["params"],
+            json!({ "request_id": 7 })
+        );
     }
 
     // Spec: DMN-API-03 / PROTO-API-05 / PROTO-API-08 / PROTO-API-12.
