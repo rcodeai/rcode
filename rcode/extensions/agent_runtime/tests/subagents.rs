@@ -3544,10 +3544,12 @@ async fn resume_uses_existing_child_history_and_parent_lease() {
                     assert_eq!(provider.call_count(), provider_calls_before_self_resume);
                     let mut first =
                         subagent_spec("initial child task", ContextMode::ForkedSnapshot);
+                    first.name = Some("Original child name".to_string());
                     let first_result =
                         spawner.run_subagent(&scope, None, first.clone()).await?;
                     first.resume_agent_id = Some(first_result.child_agent_id.clone());
                     first.task = "resumed child task".to_string();
+                    first.name = Some("Replacement child name".to_string());
                     first.allowed_tools = Some(Vec::new());
                     let resumed = spawner.run_subagent(&scope, None, first.clone()).await?;
                     assert_eq!(resumed.child_agent_id, first_result.child_agent_id);
@@ -3601,6 +3603,7 @@ async fn resume_uses_existing_child_history_and_parent_lease() {
                 child_agent_id: root_agent.clone(),
                 parent_agent_id: root_agent.clone(),
                 role: None,
+                title: None,
                 context_mode: ContextMode::ForkedSnapshot,
             },
         );
@@ -3611,6 +3614,7 @@ async fn resume_uses_existing_child_history_and_parent_lease() {
                 child_agent_id: AgentId::new("unowned-child"),
                 parent_agent_id: AgentId::new("other-parent"),
                 role: None,
+                title: None,
                 context_mode: ContextMode::ForkedSnapshot,
             },
         );
@@ -3620,6 +3624,7 @@ async fn resume_uses_existing_child_history_and_parent_lease() {
                 child_agent_id: AgentId::new("retired-child"),
                 parent_agent_id: root_agent.clone(),
                 role: Some("retired".to_string()),
+                title: None,
                 context_mode: ContextMode::ForkedSnapshot,
             },
         );
@@ -3771,6 +3776,21 @@ async fn resume_uses_existing_child_history_and_parent_lease() {
         );
         assert_eq!(store.forks().len(), 1, "resuming must not fork again");
         assert_eq!(store.forks()[0].2, child_id.clone());
+        let listed = harness
+            .controller
+            .list_subagents(&session.session_id)
+            .await
+            .expect("list resumed child")
+            .expect("child listing is supported");
+        let child_summary = listed
+            .iter()
+            .find(|summary| &summary.child_agent_id == child_id)
+            .expect("resumed child registration");
+        assert_eq!(
+            child_summary.title.as_deref(),
+            Some("Original child name"),
+            "resuming with a different name preserves the registered title"
+        );
 
         let parent_history = store.messages(&session.session_id, &root_agent);
         assert_eq!(
@@ -4270,6 +4290,7 @@ async fn registered_empty_history_resumes_but_unknown_child_is_rejected() {
                     session.session_id.0
                 )),
                 role: None,
+                title: None,
                 context_mode: ContextMode::Isolated,
             },
         );
@@ -4279,6 +4300,7 @@ async fn registered_empty_history_resumes_but_unknown_child_is_rejected() {
                 child_agent_id: malformed_child_id.clone(),
                 parent_agent_id: AgentId::new(format!("{}.agent-0", session.session_id.0)),
                 role: None,
+                title: None,
                 context_mode: ContextMode::Isolated,
             },
         );

@@ -6,8 +6,8 @@ use async_trait::async_trait;
 use rcode_core::{CoreError, CoreResult, Scope};
 use rcode_protocol::{
     classify_command_name, command_input_policy, complete_input, complete_input_with_catalog,
-    complete_input_with_segments, model_catalog_completion_candidates, parse_command,
-    scan_status_template, session_directory_label, short_session_id, CallerCommand,
+    complete_input_with_segments, completion_id_label, model_catalog_completion_candidates,
+    parse_command, scan_status_template, session_directory_label, short_session_id, CallerCommand,
     CallerCommandResult, CommandArgCardinality, CommandArgKind, CommandArgSpec, CommandArgument,
     CommandByteSpan, CommandCaller, CommandCandidateSource, CommandCandidateValue, CommandChoice,
     CommandCompletionContext, CommandConfirmation, CommandContext, CommandFeedback,
@@ -2155,6 +2155,18 @@ fn session_completion_uses_safe_short_labels_without_changing_inserted_ids() {
     assert_eq!(
         result.candidates[0].label,
         "session-…ijklmnop (Work\\nspace) — /workspaces/primary [*] [~]"
+    );
+}
+
+#[test]
+fn completion_id_label_formats_long_id_and_optional_title() {
+    assert_eq!(
+        completion_id_label("session-abcdefghijklmnop", Some("Work\nspace")),
+        "session-…ijklmnop (Work\\nspace)"
+    );
+    assert_eq!(
+        completion_id_label("session-abcdefghijklmnop", None),
+        "session-…ijklmnop"
     );
 }
 

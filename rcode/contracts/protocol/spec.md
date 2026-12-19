@@ -1787,6 +1787,8 @@ pub struct ChildConversation {
     pub child_agent_id: AgentId,
     pub parent_agent_id: AgentId,
     pub role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
     pub context_mode: ContextMode,
 }
 
@@ -1896,6 +1898,7 @@ Anchored replay (`PROTO-API-01`, `PROTO-API-06`): `TURN_DISPLAY_ANCHOR_KEY` is r
 `max_child_replies` MUST be in `0..=2000`; a larger value returns an error without a partial replay. The controller selects only the latest eligible replies by root-input order and distinct root-local reply ordinal, then returns them in display order. Child replies belong immediately before their matching root final answer; when no root final exists, they belong before the next root user input or at the end of the transcript. Missing/unsupported child enumeration or an unavailable individual child history omits only affected child replies and preserves ordinary root display. `None` from the controller method means the replay operation itself is unsupported. `load_session_messages` remains root-only with its existing semantics.
 
 **Private child inspection (`PROTO-API-06`, `DIR-INV-07`)**: Both optional controller queries default to `Ok(None)` for unsupported inspection. A supported list returns `Some` even when empty. Reject missing or retired live sessions, unknown children and invalid lineage, without implicit creation, attachment, subscription, operation identity or publication. Require a registered descendant of this exact session's root (including nested children); guard against cycles and stale incarnations. Return deterministic summaries with child and parent IDs, role, context mode, observed status and optional task summary. Distinguish process-local activity from historical registration; do not invent past outcomes. The view carries that summary, ordered display messages, current live display activity, applicable execution metrics and explicit truncation information.
+`ChildConversation.title` and `SubagentSummary.title` are optional immutable display metadata from the original spawn name. List and view expose the same registered title independently of running state or task summary. Omit absent titles on serialization and accept missing fields in older registrations, checkpoints and summaries. Never infer a title from history or a task prompt.
 
 Display the selected conversation as the main conversation would appear, including inherited fork context. Include user tasks, visible thinking, answers, tool names, displayed output and results, system notices, errors and authenticated footer data. Preserve call boundaries and visibility controls. Do not expose raw provider continuations, arbitrary metadata, private hook or credential data, or deeply internal state. Use serializable display projections, never raw history dumps. Ordinary retention, display bounds and transport limits apply. No legacy reconstruction or invented transient history. Inspection MUST NOT submit input or alter execution, history, focus or parent replay.
 
@@ -2261,6 +2264,7 @@ pub struct CompletionSession {
 }
 
 pub fn short_session_id(id: &SessionId) -> String;
+pub fn completion_id_label(id: &str, title: Option<&str>) -> String;
 pub fn session_directory_label(directory: Option<&std::path::Path>) -> String;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2375,6 +2379,8 @@ The shared lexer treats Unicode whitespace outside quotes as separators; concate
 Named-option completion recognizes the same tolerant positions and limits: unused declared name spellings, or value candidates only from the declared value kind/source. It is pure and zero-I/O. Replacement covers the correct complete token, including its suffix, respects byte and UTF-8 boundaries, and validates that an insertion occupies the intended option rather than a positional slot. Do not offer candidates in an opaque raw tail or options after the terminator.
 
 Session candidates preserve input ordering, match full ID prefixes and title prefixes case-insensitively, and insert the complete escaped ID. Display can show a shortened ID and the recorded directory (middle elision for long names). Pure shared session label helpers are used for popup rows and completion text; display names are inert and never used for path or session lookup.
+
+Completion ID display standard (`PROTO-API-08`): session and child candidates share `completion_id_label`. Start with the terminal-safe ID, middle-elided to at most 16 characters using the same rule as `short_session_id`. Append a nonblank display title as ` (title)` when available. Separate further context from this label with ` — `. Never append collision ordinals or collapse distinct candidates with identical display text. Matching, identity and insertion use the original data; insert the full escaped ID. Plain discovery lists retain full IDs for copying.
 
 `complete_input_with_segments` is a pure, opt-in variant of `complete_input`. It uses supplied safe leaves only when the active grammar selects the matching `Context { key }` source; all segment boundaries are caller-defined UTF-8 byte offsets within decoded leaves. The generic engine does not know model syntax, commands, argument names, or domain separators. When `list_separator` is set by the caller from the active grammar, completion replaces only the list item containing the cursor and preserves every neighboring item and separator. Invalid leaves are ignored rather than cutting a character or guessing boundaries; the ordinary grammar-derived spacing rule still applies only to complete argument slots.
 

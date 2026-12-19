@@ -3368,56 +3368,38 @@ impl TuiModel {
                     .map(|summary| inspection.sync_summary(summary))
             })
             .unwrap_or(false);
-        let normalize_display_text = |value: &str| {
-            let safe = safe_status_value(value);
-            let normalized = safe.split_whitespace().collect::<Vec<_>>().join(" ");
-            (!normalized.is_empty()).then_some(normalized)
-        };
-        let mut short_ids = summaries
-            .iter()
-            .map(|summary| {
-                rcode_protocol::short_session_id(&SessionId::new(
-                    summary.child_agent_id.0.clone(),
-                ))
-            })
-            .collect::<Vec<_>>();
-        let mut short_id_counts = HashMap::<String, usize>::new();
-        for short_id in &short_ids {
-            *short_id_counts.entry(short_id.clone()).or_default() += 1;
-        }
-        let mut short_id_occurrences = HashMap::<String, usize>::new();
-        for short_id in &mut short_ids {
-            if short_id_counts.get(short_id.as_str()).copied().unwrap_or_default() > 1 {
-                let occurrence = short_id_occurrences.entry(short_id.clone()).or_default();
-                *occurrence += 1;
-                short_id.push_str(&format!(" [{}]", occurrence));
-            }
-        }
+
         let candidates = summaries
             .iter()
-            .zip(short_ids)
-            .map(|(summary, short_id)| {
+            .map(|summary| {
+                let title = summary
+                    .title
+                    .as_deref()
+                    .and_then(crate::display::single_line_display_text)
+                    .or_else(|| {
+                        summary
+                            .task_summary
+                            .as_deref()
+                            .and_then(crate::display::single_line_display_text)
+                    });
                 let role = summary
                     .role
                     .as_deref()
-                    .and_then(|role| normalize_display_text(role))
+                    .and_then(crate::display::single_line_display_text)
                     .unwrap_or_else(|| "subagent".to_string());
-                let task = summary
-                    .task_summary
-                    .as_deref()
-                    .and_then(|task| normalize_display_text(task));
                 let status = if summary.running {
                     "running"
                 } else {
                     "not running"
                 };
-                let description = match task {
-                    Some(task) => format!("{role} · {status} — {task}"),
-                    None => format!("{role} · {status}"),
-                };
+                let label = rcode_protocol::completion_id_label(
+                    &summary.child_agent_id.0,
+                    title.as_deref(),
+                );
+                let description = format!("{role} · {status}");
                 rcode_protocol::CommandCandidateValue {
                     value: summary.child_agent_id.0.clone(),
-                    label: format!("{short_id} · {role} · {status}"),
+                    label,
                     description,
                 }
             })

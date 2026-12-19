@@ -2082,6 +2082,7 @@ fn subagent_summary(id: &str, running: bool) -> rcode_protocol::SubagentSummary 
     rcode_protocol::SubagentSummary {
         child_agent_id: rcode_protocol::AgentId(id.to_string()),
         parent_agent_id: rcode_protocol::AgentId("parent-1".to_string()),
+        title: Some("Review inherited context".to_string()),
         role: Some("researcher".to_string()),
         context_mode: rcode_protocol::ContextMode::ForkedSnapshot,
         running,
@@ -2127,12 +2128,11 @@ async fn cli_api_06_subagent_completion_tracks_live_children_and_preserves_bare_
         .iter()
         .find(|candidate| candidate.insert_text == "child-one")
         .expect("full child ID is a completion candidate");
-    assert!(candidate.label.contains("researcher"));
-    assert!(candidate.label.contains("running"));
     assert_eq!(
-        candidate.description,
-        "researcher · running — inspect inherited context"
+        candidate.label,
+        rcode_protocol::completion_id_label("child-one", Some("Review inherited context"))
     );
+    assert_eq!(candidate.description, "researcher · running");
     let selected_child_index = initial
         .candidates
         .iter()
@@ -2142,6 +2142,7 @@ async fn cli_api_06_subagent_completion_tracks_live_children_and_preserves_bare_
 
     let mut replacement = subagent_summary("child-two", false);
     replacement.role = Some("writer".to_string());
+    replacement.title = None;
     replacement.task_summary = Some("summarize the result".to_string());
     surface.set_subagents(&[
         subagent_summary("child-zero", true),
@@ -2157,12 +2158,17 @@ async fn cli_api_06_subagent_completion_tracks_live_children_and_preserves_bare_
         .iter()
         .find(|candidate| candidate.insert_text == "child-two")
         .expect("new full child ID is available without editing");
-    assert!(candidate.label.contains("writer"));
-    assert!(candidate.label.contains("not running"));
     assert_eq!(
-        candidate.description,
-        "writer · not running — summarize the result"
+        candidate.label,
+        rcode_protocol::completion_id_label("child-two", Some("summarize the result"))
     );
+    assert_eq!(candidate.description, "writer · not running");
+    assert_eq!(
+        format!("{} — {}", candidate.label, candidate.description),
+        "child-two (summarize the result) — writer · not running"
+    );
+    assert!(rendered(&draw_rows(&mut surface))
+        .contains("child-two (summarize the result) — writer · not running"));
     assert_eq!(
         refreshed
             .candidates
@@ -2200,10 +2206,13 @@ async fn cli_api_06_subagent_completion_keeps_children_without_valid_task_summar
     let config = CliConfig::default();
     let (mut surface, _) = test_surface(&config, 100, 20);
     let mut stopped_without_summary = subagent_summary("stopped-no-summary", false);
+    stopped_without_summary.title = None;
     stopped_without_summary.task_summary = None;
     let mut blank_summary = subagent_summary("blank-summary", false);
+    blank_summary.title = Some(" \t\n ".to_string());
     blank_summary.task_summary = Some(" \t\n ".to_string());
     let mut control_bearing_summary = subagent_summary("control-summary", true);
+    control_bearing_summary.title = Some("\n\t".to_string());
     control_bearing_summary.task_summary = Some("inspect inherited\ncontext".to_string());
     surface.set_subagents(&[
         stopped_without_summary,
@@ -2223,21 +2232,44 @@ async fn cli_api_06_subagent_completion_keeps_children_without_valid_task_summar
             .iter()
             .find(|candidate| candidate.insert_text == id)
             .unwrap_or_else(|| panic!("candidate for {id} remains available"));
+        assert_eq!(candidate.label, rcode_protocol::completion_id_label(id, None));
         assert_eq!(candidate.description, "researcher · not running");
+        assert_eq!(candidate.insert_text, id);
     }
-    let control_bearing_candidate = popup
+    let control_candidate = popup
         .candidates
         .iter()
         .find(|candidate| candidate.insert_text == "control-summary")
         .expect("control-bearing task summary remains available");
     assert_eq!(
-        control_bearing_candidate.description,
-        "researcher · running — inspect inherited context"
+        control_candidate.label,
+        rcode_protocol::completion_id_label("control-summary", Some("inspect inherited context"))
     );
+    assert_eq!(control_candidate.description, "researcher · running");
+    let composed_row = format!(
+        "{} — {}",
+        control_candidate.label, control_candidate.description
+    );
+    assert_eq!(
+        composed_row,
+        "control-summary (inspect inherited context) — researcher · running"
+    );
+    let fallback_index = popup
+        .candidates
+        .iter()
+        .position(|candidate| candidate.insert_text == "control-summary")
+        .expect("fallback candidate index");
+    surface.model.selected_index = fallback_index;
+    assert!(rendered(&draw_rows(&mut surface)).contains(&composed_row));
+    assert_eq!(
+        process_inputs_again(&mut surface, vec![key(KeyCode::Tab, KeyModifiers::NONE)]).await,
+        None
+    );
+    assert_eq!(surface.model.input.trim_end(), "/subagent control-summary");
 }
 
 #[tokio::test]
-async fn cli_api_06_subagent_completion_shortens_labels_but_inserts_full_ids() {
+async fn cli_api_06_subagent_completion_prefers_titles_and_inserts_full_ids() {
     let config = CliConfig::default();
     let (mut surface, _) = test_surface(&config, 100, 20);
     let long_id = format!("child-agent-{}", "0123456789abcdef".repeat(4));
@@ -2257,14 +2289,21 @@ async fn cli_api_06_subagent_completion_shortens_labels_but_inserts_full_ids() {
         .iter()
         .find(|candidate| candidate.insert_text == long_id)
         .expect("full child ID is the completion insertion");
-    let short_id =
-        rcode_protocol::short_session_id(&rcode_protocol::SessionId::new(long_id.clone()));
     assert_eq!(
         candidate.label,
-        format!("{short_id} · reviewer · running")
+        rcode_protocol::completion_id_label(&long_id, Some("Review inherited context"))
     );
+    assert_eq!(candidate.description, "reviewer · running");
+    assert_eq!(
+        format!("{} — {}", candidate.label, candidate.description),
+        format!(
+            "{} — reviewer · running",
+            rcode_protocol::completion_id_label(&long_id, Some("Review inherited context"))
+        )
+    );
+    assert!(rendered(&draw_rows(&mut surface))
+        .contains(&format!("{} — reviewer · running", candidate.label)));
     assert_eq!(candidate.insert_text, long_id);
-
     assert_eq!(
         process_inputs_again(&mut surface, vec![key(KeyCode::Tab, KeyModifiers::NONE)]).await,
         None
@@ -2274,6 +2313,73 @@ async fn cli_api_06_subagent_completion_shortens_labels_but_inserts_full_ids() {
         format!("/subagent {long_id}")
     );
 }
+
+
+#[tokio::test]
+async fn cli_api_06_subagent_completion_keeps_colliding_labels_selectable() {
+    let config = CliConfig::default();
+    let (mut surface, _) = test_surface(&config, 100, 20);
+    let first_id = format!("child-agent-{}-common-tail", "a".repeat(32));
+    let second_id = format!("child-agent-{}-common-tail", "b".repeat(32));
+    let first_label =
+        rcode_protocol::completion_id_label(&first_id, Some("Review inherited context"));
+    let second_label =
+        rcode_protocol::completion_id_label(&second_id, Some("Review inherited context"));
+    assert_eq!(first_label, second_label);
+    surface.set_subagents(&[
+        subagent_summary(&first_id, true),
+        subagent_summary(&second_id, true),
+    ]);
+    surface.model.input = "/subagent ".to_string();
+    surface.model.cursor = surface.model.input.chars().count();
+
+    let popup = surface
+        .model
+        .completion_popup()
+        .expect("subagent completion remains available");
+    let matching = popup
+        .candidates
+        .iter()
+        .filter(|candidate| candidate.label == first_label)
+        .collect::<Vec<_>>();
+    assert_eq!(matching.len(), 2);
+    assert_eq!(matching[0].insert_text, first_id);
+    assert_eq!(matching[1].insert_text, second_id);
+    assert_eq!(matching[0].description, "researcher · running");
+    assert_eq!(matching[1].description, "researcher · running");
+
+    let first_index = popup
+        .candidates
+        .iter()
+        .position(|candidate| candidate.insert_text == first_id)
+        .expect("first colliding child remains selectable");
+    surface.model.selected_index = first_index;
+    assert!(rendered(&draw_rows(&mut surface))
+        .contains(&format!("{first_label} — researcher · running")));
+    assert_eq!(
+        process_inputs_again(&mut surface, vec![key(KeyCode::Tab, KeyModifiers::NONE)]).await,
+        None
+    );
+    assert_eq!(surface.model.input, format!("/subagent {first_id}"));
+
+    surface.model.input = "/subagent ".to_string();
+    surface.model.cursor = surface.model.input.chars().count();
+    let second_index = surface
+        .model
+        .completion_popup()
+        .expect("both colliding children remain in completion")
+        .candidates
+        .iter()
+        .position(|candidate| candidate.insert_text == second_id)
+        .expect("second colliding child remains selectable");
+    surface.model.selected_index = second_index;
+    assert_eq!(
+        process_inputs_again(&mut surface, vec![key(KeyCode::Tab, KeyModifiers::NONE)]).await,
+        None
+    );
+    assert_eq!(surface.model.input, format!("/subagent {second_id}"));
+}
+
 
 
 

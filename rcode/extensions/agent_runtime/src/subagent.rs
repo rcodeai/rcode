@@ -417,6 +417,7 @@ impl RuntimeCore {
                     parent_agent_id: parent.agent_id.clone(),
                     role: spec.role.clone(),
                     context_mode: spec.context_mode,
+                    title: spec.name.clone().filter(|name| !name.trim().is_empty()),
                 })
                 .await?;
         }

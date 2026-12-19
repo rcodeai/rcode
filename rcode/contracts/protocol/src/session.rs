@@ -851,6 +851,8 @@ pub struct ChildConversation {
     pub child_agent_id: AgentId,
     pub parent_agent_id: AgentId,
     pub role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
     pub context_mode: ContextMode,
 }
 

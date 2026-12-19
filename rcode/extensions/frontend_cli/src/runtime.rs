@@ -6310,18 +6310,9 @@ impl Ui {
                         result
                             .children
                             .iter()
-                            .map(|child| {
-                                let status = if child.running { "running" } else { "not running" };
-                                match child.task_summary.as_deref() {
-                                    Some(task) => format!(
-                                        "{} · {status} · {task}",
-                                        child.child_agent_id.0
-                                    ),
-                                    None => format!("{} · {status}", child.child_agent_id.0),
-                                }
-                            })
-                            .collect::<Vec<_>>()
-                            .join("\n"),
+                                .map(crate::display::plain_subagent_summary)
+                                .collect::<Vec<_>>()
+                                .join("\n"),
                         false,
                     ),
                     SubagentReadStatus::Unsupported => {
@@ -8934,6 +8925,7 @@ mod transcript_isolation_tests {
         SubagentSummary {
             child_agent_id: AgentId::new("child-1"),
             parent_agent_id: AgentId::new("agent-parent"),
+            title: Some("Review requested files".to_string()),
             role: Some("worker".to_string()),
             context_mode: ContextMode::ForkedSnapshot,
             running: false,

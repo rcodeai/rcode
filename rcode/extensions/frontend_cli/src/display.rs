@@ -70,6 +70,57 @@ pub(crate) fn truncate_chars(text: &str, max_chars: usize) -> String {
     truncated
 }
 
+pub(crate) fn single_line_display_text(value: &str) -> Option<String> {
+    let mut normalized = String::with_capacity(value.len());
+    let mut pending_space = false;
+    for character in value.chars() {
+        if character.is_control() || character.is_whitespace() {
+            pending_space = !normalized.is_empty();
+        } else {
+            if pending_space {
+                normalized.push(' ');
+                pending_space = false;
+            }
+            normalized.push(character);
+        }
+    }
+    (!normalized.is_empty()).then_some(normalized)
+}
+
+pub(crate) fn plain_subagent_summary(summary: &rcode_protocol::SubagentSummary) -> String {
+    let title = summary
+        .title
+        .as_deref()
+        .and_then(single_line_display_text)
+        .or_else(|| {
+            summary
+                .task_summary
+                .as_deref()
+                .and_then(single_line_display_text)
+        });
+    let role = summary
+        .role
+        .as_deref()
+        .and_then(single_line_display_text)
+        .unwrap_or_else(|| "subagent".to_string());
+    let status = if summary.running {
+        "running"
+    } else {
+        "not running"
+    };
+    let child_id = single_line_display_text(&summary.child_agent_id.0);
+    let mut parts = Vec::with_capacity(4);
+    if let Some(title) = title {
+        parts.push(title);
+    }
+    parts.push(role);
+    parts.push(status.to_string());
+    if let Some(child_id) = child_id {
+        parts.push(child_id);
+    }
+    parts.join(" · ")
+}
+
 pub(crate) fn plain_subagent_view(
     view: &rcode_protocol::SubagentView,
     show_thinking: bool,
@@ -171,4 +222,41 @@ pub(crate) fn plain_subagent_view(
         }
     }
     lines.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::plain_subagent_summary;
+    use rcode_protocol::{AgentId, ContextMode, SubagentSummary};
+
+    #[test]
+    fn plain_subagent_summary_prefers_title_then_safe_task_fallback() {
+        let mut summary = SubagentSummary {
+            child_agent_id: AgentId::new("child-1"),
+            parent_agent_id: AgentId::new("parent-1"),
+            title: Some(" Child\n title ".to_string()),
+            role: Some(" writer\trole ".to_string()),
+            context_mode: ContextMode::ForkedSnapshot,
+            running: true,
+            task_summary: Some("task summary".to_string()),
+        };
+
+        assert_eq!(
+            plain_subagent_summary(&summary),
+            "Child title · writer role · running · child-1"
+        );
+
+        summary.title = Some(" \t\n ".to_string());
+        assert_eq!(
+            plain_subagent_summary(&summary),
+            "task summary · writer role · running · child-1"
+        );
+
+        summary.title = None;
+        summary.task_summary = None;
+        assert_eq!(
+            plain_subagent_summary(&summary),
+            "writer role · running · child-1"
+        );
+    }
 }

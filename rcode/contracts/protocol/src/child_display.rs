@@ -17,6 +17,8 @@ pub struct SubagentSummary {
     pub parent_agent_id: AgentId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
     pub context_mode: ContextMode,
     pub running: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]

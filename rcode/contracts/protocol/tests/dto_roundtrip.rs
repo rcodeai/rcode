@@ -1343,6 +1343,7 @@ fn tool_llm_subagent_and_metrics_dtos_roundtrip() {
         child_agent_id: AgentId::new("agent-child"),
         parent_agent_id: AgentId::new("agent-parent"),
         role: Some("writer".to_string()),
+        title: None,
         context_mode: ContextMode::ForkedSnapshot,
     });
 
@@ -1387,6 +1388,84 @@ fn tool_llm_subagent_and_metrics_dtos_roundtrip() {
         config_reloads_failed: 1,
     });
 }
+
+#[test]
+fn child_titles_are_optional_and_legacy_wire_compatible() {
+    let legacy_child_wire = json!({
+        "child_agent_id": "agent-child",
+        "parent_agent_id": "agent-parent",
+        "role": "writer",
+        "context_mode": "forked_snapshot"
+    });
+    let legacy_child: ChildConversation = serde_json::from_value(legacy_child_wire.clone())
+        .expect("legacy child registration without a title must deserialize");
+    assert_eq!(legacy_child.title, None);
+    assert_eq!(
+        serde_json::to_value(&legacy_child).expect("serialize legacy child registration"),
+        legacy_child_wire
+    );
+
+    let titled_child = ChildConversation {
+        title: Some("Writer".to_string()),
+        ..legacy_child
+    };
+    let populated_child_wire = json!({
+        "child_agent_id": "agent-child",
+        "parent_agent_id": "agent-parent",
+        "role": "writer",
+        "title": "Writer",
+        "context_mode": "forked_snapshot"
+    });
+    assert_eq!(
+        serde_json::to_value(&titled_child).expect("serialize titled child registration"),
+        populated_child_wire
+    );
+    assert_eq!(
+        serde_json::from_value::<ChildConversation>(populated_child_wire)
+            .expect("deserialize titled child registration"),
+        titled_child
+    );
+
+    let legacy_summary_wire = json!({
+        "child_agent_id": "agent-child",
+        "parent_agent_id": "agent-parent",
+        "role": "writer",
+        "context_mode": "forked_snapshot",
+        "running": true,
+        "task_summary": "Draft a concise report"
+    });
+    let legacy_summary: SubagentSummary = serde_json::from_value(legacy_summary_wire.clone())
+        .expect("legacy subagent summary without a title must deserialize");
+    assert_eq!(legacy_summary.title, None);
+    assert_eq!(
+        serde_json::to_value(&legacy_summary).expect("serialize legacy subagent summary"),
+        legacy_summary_wire
+    );
+
+    let titled_summary = SubagentSummary {
+        title: Some("Writer".to_string()),
+        ..legacy_summary
+    };
+    let populated_summary_wire = json!({
+        "child_agent_id": "agent-child",
+        "parent_agent_id": "agent-parent",
+        "role": "writer",
+        "title": "Writer",
+        "context_mode": "forked_snapshot",
+        "running": true,
+        "task_summary": "Draft a concise report"
+    });
+    assert_eq!(
+        serde_json::to_value(&titled_summary).expect("serialize titled subagent summary"),
+        populated_summary_wire
+    );
+    assert_eq!(
+        serde_json::from_value::<SubagentSummary>(populated_summary_wire)
+            .expect("deserialize titled subagent summary"),
+        titled_summary
+    );
+}
+
 
 #[test]
 fn llm_response_request_output_timing_is_optional_and_positive() {
@@ -2378,6 +2457,7 @@ fn child_display_dtos_are_safe_and_roundtrip() {
         child_agent_id: AgentId::new("agent-child"),
         parent_agent_id: AgentId::new("agent-parent"),
         role: Some("writer".to_string()),
+        title: Some("Writer".to_string()),
         context_mode: ContextMode::ForkedSnapshot,
         running: true,
         task_summary: Some("Draft a concise report".to_string()),

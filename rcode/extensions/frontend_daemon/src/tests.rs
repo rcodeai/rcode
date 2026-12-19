@@ -6973,6 +6973,7 @@ fn api_subagent_summary(child_agent_id: &str, parent_agent_id: &str) -> Subagent
         child_agent_id: AgentId::new(child_agent_id),
         parent_agent_id: AgentId::new(parent_agent_id),
         role: Some("reviewer".to_string()),
+        title: Some("Registered reviewer".to_string()),
         context_mode: ContextMode::ForkedSnapshot,
         running: true,
         task_summary: Some("Review inherited context".to_string()),
@@ -7046,6 +7047,7 @@ async fn session_subagents_reads_return_live_snapshots_without_side_effects() {
         list["result"],
         serde_json::to_value(vec![summary.clone()]).expect("serialize child summary")
     );
+    assert_eq!(list["result"][0]["title"], json!("Registered reviewer"));
 
     let view_id = client
         .send_request(
@@ -7061,6 +7063,10 @@ async fn session_subagents_reads_return_live_snapshots_without_side_effects() {
     assert_eq!(
         view_response["result"],
         serde_json::to_value(view).expect("serialize child view")
+    );
+    assert_eq!(
+        view_response["result"]["summary"]["title"],
+        json!("Registered reviewer")
     );
     assert_eq!(
         view_response["result"]["messages"][0]["content"],
@@ -7112,6 +7118,78 @@ async fn session_subagents_reads_return_live_snapshots_without_side_effects() {
             .is_empty(),
         "child reads do not subscribe to ordinary session events"
     );
+
+    scope.request_shutdown();
+    finish_run(run_task).await.expect("daemon shutdown");
+}
+
+// Spec: DMN-API-03 / PROTO-API-06.
+#[tokio::test]
+async fn session_subagents_reads_accept_legacy_summaries_without_titles() {
+    let config = api_test_config();
+    let scope = Scope::new_root(document(&config));
+    let session_id = "legacy-child-read-session";
+    let session_scope = scope.fork();
+    let meta = session_meta(session_id);
+    let controller = Arc::new(ApiTestController::new(scope.id(), Vec::new()));
+    controller.add_live(
+        meta.clone(),
+        api_live_status(&meta, session_scope.id(), false, false, Some(0)),
+        None,
+    );
+
+    let child_agent_id = "legacy-child-read-agent";
+    let summary: SubagentSummary = serde_json::from_value(json!({
+        "child_agent_id": child_agent_id,
+        "parent_agent_id": "legacy-child-read-parent-agent",
+        "role": "reviewer",
+        "context_mode": "forked_snapshot",
+        "running": false,
+        "task_summary": "Legacy child summary",
+    }))
+    .expect("deserialize legacy summary without title");
+    assert!(summary.title.is_none());
+    controller.set_subagents(session_id, Some(vec![summary.clone()]));
+    controller.set_subagent_view(
+        session_id,
+        child_agent_id,
+        Some(api_subagent_view(
+            summary,
+            "legacy inherited parent context",
+        )),
+    );
+    scope
+        .register_service::<dyn SessionController>(controller)
+        .expect("register session controller");
+    let extension = Arc::new(FrontendDaemonExtension::new());
+    initialize_daemon(&extension, &scope).await;
+    let addr = tcp_endpoint(extension.as_ref());
+    let run_task = spawn_run(&extension, &scope);
+    let mut client = tcp_client(addr).await;
+
+    let list_id = client
+        .send_request(
+            "session.subagents.list",
+            json!({ "session_id": session_id }),
+        )
+        .await;
+    let (list, notifications) = client.read_until_response(list_id).await;
+    assert!(notifications.is_empty());
+    assert_eq!(list["result"].as_array().map(Vec::len), Some(1));
+    assert!(list["result"][0].get("title").is_none());
+
+    let view_id = client
+        .send_request(
+            "session.subagents.view",
+            json!({
+                "session_id": session_id,
+                "child_agent_id": child_agent_id,
+            }),
+        )
+        .await;
+    let (view, notifications) = client.read_until_response(view_id).await;
+    assert!(notifications.is_empty());
+    assert!(view["result"]["summary"].get("title").is_none());
 
     scope.request_shutdown();
     finish_run(run_task).await.expect("daemon shutdown");

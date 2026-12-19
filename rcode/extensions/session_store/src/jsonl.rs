@@ -2305,6 +2305,7 @@ mod turn_metrics_append_tests {
             child_agent_id: AgentId::new("child-one"),
             parent_agent_id: AgentId::new("root-agent"),
             role: Some("worker".to_string()),
+            title: Some("Initial child".to_string()),
             context_mode: rcode_protocol::ContextMode::Isolated,
         };
         let encoded = serde_json::to_vec(&initial).expect("encode initial child");

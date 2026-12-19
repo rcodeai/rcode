@@ -101,12 +101,11 @@ async fn controller_inspects_active_child_under_parent_lease_and_isolates_sessio
                   -> BoxFuture<'static, CoreResult<Vec<ToolCallResult>>> {
                 Box::pin(async move {
                     let spawner = scope.require_service::<dyn SubagentSpawner>()?;
+                    let mut child_spec =
+                        subagent_spec("child task", ContextMode::ForkedSnapshot);
+                    child_spec.name = Some("Active child title".to_string());
                     spawner
-                        .run_subagent(
-                            &scope,
-                            None,
-                            subagent_spec("child task", ContextMode::ForkedSnapshot),
-                        )
+                        .run_subagent(&scope, None, child_spec)
                         .await?;
                     Ok(common::ok_results(&calls))
                 })
@@ -179,10 +178,15 @@ async fn controller_inspects_active_child_under_parent_lease_and_isolates_sessio
         assert_eq!(listed[0].context_mode, ContextMode::ForkedSnapshot);
         assert!(listed[0].running);
         assert_eq!(listed[0].task_summary.as_deref(), Some("child task"));
+        assert_eq!(listed[0].title.as_deref(), Some("Active child title"));
 
         let active_view = inspected.expect("active child inspection is supported");
         assert!(active_view.summary.running);
         assert_eq!(active_view.summary.child_agent_id, child_id);
+        assert_eq!(
+            active_view.summary.title.as_deref(),
+            Some("Active child title")
+        );
         let active_contents = display_contents(&active_view.messages);
         assert!(active_contents.iter().any(|content| content == "earlier parent prompt"));
         assert!(active_contents.iter().any(|content| content == "earlier parent answer"));
@@ -202,6 +206,10 @@ async fn controller_inspects_active_child_under_parent_lease_and_isolates_sessio
             .expect("settled child inspection")
             .expect("settled child exists");
         assert!(!settled.summary.running);
+        assert_eq!(
+            settled.summary.title.as_deref(),
+            Some("Active child title")
+        );
         assert!(settled.live.is_empty(), "settled views use committed history");
         let settled_contents = display_contents(&settled.messages);
         for expected in [
@@ -298,31 +306,29 @@ async fn controller_lists_nested_children_and_inspects_resumed_fork_history() {
                     let spawner = scope.require_service::<dyn SubagentSpawner>()?;
                     match context.depth {
                         0 => {
+                            let mut first_spec = subagent_spec(
+                                "child first task",
+                                ContextMode::ForkedSnapshot,
+                            );
+                            first_spec.name = Some("Original child title".to_string());
                             let first = spawner
-                                .run_subagent(
-                                    &scope,
-                                    None,
-                                    subagent_spec(
-                                        "child first task",
-                                        ContextMode::ForkedSnapshot,
-                                    ),
-                                )
+                                .run_subagent(&scope, None, first_spec)
                                 .await?;
                             let mut resume = subagent_spec(
                                 "resumed child task",
                                 ContextMode::ForkedSnapshot,
                             );
+                            resume.name = Some("Replacement child title".to_string());
                             resume.resume_agent_id = Some(first.child_agent_id.clone());
                             let resumed = spawner.run_subagent(&scope, None, resume).await?;
                             assert_eq!(resumed.child_agent_id, first.child_agent_id);
                         }
                         1 => {
+                            let mut nested_spec =
+                                subagent_spec("nested task", ContextMode::ForkedSnapshot);
+                            nested_spec.name = Some(" \t ".to_string());
                             spawner
-                                .run_subagent(
-                                    &scope,
-                                    None,
-                                    subagent_spec("nested task", ContextMode::ForkedSnapshot),
-                                )
+                                .run_subagent(&scope, None, nested_spec)
                                 .await?;
                         }
                         depth => {
@@ -388,6 +394,8 @@ async fn controller_lists_nested_children_and_inspects_resumed_fork_history() {
         assert!(!nested.running);
         assert_eq!(child.context_mode, ContextMode::ForkedSnapshot);
         assert_eq!(nested.context_mode, ContextMode::ForkedSnapshot);
+        assert_eq!(child.title.as_deref(), Some("Original child title"));
+        assert_eq!(nested.title, None, "blank names do not infer titles from tasks");
 
         let child_view = harness
             .controller
@@ -395,6 +403,10 @@ async fn controller_lists_nested_children_and_inspects_resumed_fork_history() {
             .await
             .expect("direct child inspection")
             .expect("direct child exists");
+        assert_eq!(
+            child_view.summary.title.as_deref(),
+            Some("Original child title")
+        );
         let child_contents = display_contents(&child_view.messages);
         for expected in [
             "older parent prompt",
@@ -418,6 +430,7 @@ async fn controller_lists_nested_children_and_inspects_resumed_fork_history() {
             .expect("nested child inspection")
             .expect("nested child exists");
         assert_eq!(nested_view.summary.parent_agent_id, child.child_agent_id);
+        assert_eq!(nested_view.summary.title, None);
         let nested_contents = display_contents(&nested_view.messages);
         for expected in [
             "older parent prompt",

@@ -525,12 +525,14 @@ async fn exercise_child_registry(
         child_agent_id: AgentId::new("child-agent"),
         parent_agent_id: AgentId::new("parent-agent"),
         role: Some("worker".to_string()),
+        title: Some("Research child".to_string()),
         context_mode: ContextMode::ForkedSnapshot,
     };
     let second = ChildConversation {
         child_agent_id: first.child_agent_id.clone(),
         parent_agent_id: AgentId::new("other-parent"),
         role: Some("reviewer".to_string()),
+        title: Some("Review child".to_string()),
         context_mode: ContextMode::SharedWorkspace,
     };
     let lease = store.lease_session(first_session).await.expect("first registry lease");
@@ -548,7 +550,7 @@ async fn exercise_child_registry(
     assert!(registered.expect("register first child"));
     assert!(duplicate.expect("idempotent sibling registration"));
     let conflicting = ChildConversation {
-        role: Some("different-role".to_string()),
+        title: Some("Renamed child".to_string()),
         ..first.clone()
     };
     assert!(
@@ -2607,6 +2609,7 @@ async fn jsonl_turn_journal_round_trips_and_is_deleted_with_session() {
         child_agent_id: AgentId::new("metrics-child"),
         parent_agent_id: AgentId::new("metrics-root"),
         role: Some("worker".to_string()),
+        title: Some("Metrics child".to_string()),
         context_mode: ContextMode::SharedWorkspace,
     };
     let lease = harness.store.lease_session(&session).await.expect("metrics child lease");
@@ -2784,7 +2787,7 @@ async fn jsonl_child_conversation_registry_is_durable_and_fail_closed() {
     let (conversation, other_conversation) =
         exercise_child_registry(&*harness.store, &session, &other_session).await;
     let conflicting = ChildConversation {
-        role: Some("different-role".to_string()),
+        title: Some("Renamed child".to_string()),
         ..conversation.clone()
     };
 
@@ -2808,9 +2811,43 @@ async fn jsonl_child_conversation_registry_is_durable_and_fail_closed() {
             .load_child_conversation(&conversation.child_agent_id)
             .await
             .expect("load reopened child registration"),
-        Some(conversation)
+        Some(conversation.clone())
     );
     lease.release().await.expect("release reopened registry lease");
+    let mut legacy_record: Value = serde_json::from_slice(&original[..original.len() - 1])
+        .expect("parse child registration");
+    legacy_record
+        .as_object_mut()
+        .expect("child registration object")
+        .remove("title");
+    let mut legacy_bytes = serde_json::to_vec(&legacy_record).expect("encode legacy registration");
+    legacy_bytes.push(b'\n');
+    std::fs::write(&registry_path, &legacy_bytes).expect("write legacy registration");
+    let mut legacy_conversation = conversation.clone();
+    legacy_conversation.title = None;
+    let lease = reopened
+        .store
+        .lease_session(&session)
+        .await
+        .expect("lease legacy registry session");
+    assert_eq!(
+        lease
+            .load_child_conversation(&conversation.child_agent_id)
+            .await
+            .expect("load legacy child registration"),
+        Some(legacy_conversation)
+    );
+    assert!(
+        lease.register_child_conversation(&conversation).await.is_err(),
+        "a legacy registration without a title cannot be renamed"
+    );
+    lease.release().await.expect("release legacy registry lease");
+    assert_eq!(
+        std::fs::read(&registry_path).expect("reread legacy registry"),
+        legacy_bytes,
+        "legacy registration reads and rejected renames preserve the original bytes"
+    );
+    std::fs::write(&registry_path, &original).expect("restore titled registration");
 
     let lease = reopened
         .store
@@ -5810,6 +5847,7 @@ async fn exercise_optional_replay_reads(
         child_agent_id: AgentId::new("child-a"),
         parent_agent_id: AgentId::new("parent-a"),
         role: Some("lower".to_string()),
+        title: None,
         context_mode: ContextMode::ForkedSnapshot,
     };
     let child_upper = ChildConversation {
@@ -5817,12 +5855,14 @@ async fn exercise_optional_replay_reads(
         parent_agent_id: AgentId::new("parent-upper"),
         role: Some("upper".to_string()),
         context_mode: ContextMode::SharedWorkspace,
+        title: Some("Upper child".to_string()),
     };
     let child_z = ChildConversation {
         child_agent_id: AgentId::new("child-z"),
         parent_agent_id: AgentId::new("parent-z"),
         role: Some("last".to_string()),
         context_mode: ContextMode::ForkedSnapshot,
+        title: None,
     };
     let lease = store.lease_session(first_session).await.expect("lease first replay session");
     assert!(lease.register_child_conversation(&child_z).await.expect("register last child"));
@@ -5918,6 +5958,7 @@ async fn exercise_optional_replay_reads(
         parent_agent_id: AgentId::new("other-parent"),
         role: Some("other-session".to_string()),
         context_mode: ContextMode::SharedWorkspace,
+        title: None,
     };
     let lease = store.lease_session(second_session).await.expect("lease second replay session");
     assert!(
@@ -6296,6 +6337,7 @@ async fn jsonl_session_identity_fences_all_lease_entry_paths() {
             parent_agent_id: root_agent.clone(),
             role: Some("worker".to_string()),
             context_mode: ContextMode::ForkedSnapshot,
+            title: Some("Identity child".to_string()),
         })
         .await
         .expect("register exact session child"));

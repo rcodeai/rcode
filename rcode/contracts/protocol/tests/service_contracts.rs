@@ -1109,6 +1109,7 @@ fn session_lease_child_conversation_methods_default_to_unsupported() {
         child_agent_id: AgentId::new("agent-child"),
         parent_agent_id: AgentId::new("agent-parent"),
         role: Some("writer".to_string()),
+        title: None,
         context_mode: ContextMode::ForkedSnapshot,
     };
 

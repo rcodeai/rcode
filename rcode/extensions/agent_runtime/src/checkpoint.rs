@@ -974,6 +974,7 @@ mod tests {
             child_agent_id: AgentId::new(format!("{}.child-1", parent_agent_id.0)),
             parent_agent_id,
             role: Some("worker".to_string()),
+            title: Some("persisted child title".to_string()),
             context_mode: ContextMode::Isolated,
         };
         runtime.fallback_store.replace_all(vec![FallbackSessionSnapshot {
@@ -1007,10 +1008,48 @@ mod tests {
                 .fallback_store
                 .child_conversations(&meta.session_id)
                 .expect("restored child registry"),
-            vec![child],
+            vec![child.clone()],
+        );
+        let mut legacy_payload: serde_json::Value =
+            serde_json::from_slice(&payload).expect("decode legacy checkpoint fixture");
+        let legacy_child = legacy_payload["fallback"]["sessions"][0]["child_conversations"][0]
+            .as_object_mut()
+            .expect("child registration object");
+        assert_eq!(
+            legacy_child.remove("title"),
+            Some(serde_json::Value::String(
+                "persisted child title".to_string()
+            ))
+        );
+        let legacy_payload =
+            serde_json::to_vec(&legacy_payload).expect("encode legacy checkpoint fixture");
+
+        let legacy_root = Scope::new_root(ConfigDocument::new());
+        let legacy_bindings = crate::config_bindings::register(&legacy_root)
+            .expect("register legacy checkpoint restore bindings");
+        let legacy_restored =
+            RuntimeCore::new_with_bindings(legacy_root.clone(), legacy_bindings);
+        legacy_restored
+            .activate_config(&legacy_root.config())
+            .expect("activate legacy checkpoint restore runtime");
+        let prepared = legacy_restored
+            .prepare_checkpoint_restore(&legacy_payload, AGENT_RUNTIME_CHECKPOINT_SCHEMA_VERSION)
+            .expect("prepare legacy child registration restore");
+        legacy_restored
+            .apply_checkpoint_restore(prepared)
+            .expect("apply legacy child registration restore");
+        let mut legacy_child = child.clone();
+        legacy_child.title = None;
+        assert_eq!(
+            legacy_restored
+                .fallback_store
+                .child_conversations(&meta.session_id)
+                .expect("restored legacy child registry"),
+            vec![legacy_child],
         );
         runtime.shutdown().await;
         restored.shutdown().await;
+        legacy_restored.shutdown().await;
     }
 
     /// `AGT-ACC-13`: the fallback store owns an authoritative metadata copy; a diverged live

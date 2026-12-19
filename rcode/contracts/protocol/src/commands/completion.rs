@@ -1611,12 +1611,7 @@ fn argument_candidates<'a>(
                         .title
                         .as_deref()
                         .filter(|title| !title.trim().is_empty());
-                    let mut label = super::short_session_id(&session.id);
-                    if let Some(title) = title {
-                        label.push_str(" (");
-                        label.push_str(super::safe_display_text(title).as_ref());
-                        label.push(')');
-                    }
+                    let mut label = super::completion_id_label(&session.id.0, title);
                     label.push_str(" — ");
                     label.push_str(&super::session_directory_label(
                         session.directory.as_deref(),

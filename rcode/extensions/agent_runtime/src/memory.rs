@@ -1986,12 +1986,14 @@ mod tests {
             child_agent_id: AgentId::new("child-z"),
             parent_agent_id: AgentId::new("agent-a"),
             role: None,
+            title: None,
             context_mode: rcode_protocol::ContextMode::Isolated,
         };
         let child_a = ChildConversation {
             child_agent_id: AgentId::new("child-a"),
             parent_agent_id: AgentId::new("agent-a"),
             role: None,
+            title: None,
             context_mode: rcode_protocol::ContextMode::Isolated,
         };
         assert!(lease

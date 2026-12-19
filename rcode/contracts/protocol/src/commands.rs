@@ -1098,6 +1098,17 @@ pub fn short_session_id(id: &SessionId) -> String {
     let display = safe_display_text(&id.0);
     middle_ellipsize(display.as_ref(), 16)
 }
+/// Returns a terminal-safe completion label for a session identifier and optional title.
+pub fn completion_id_label(id: &str, title: Option<&str>) -> String {
+    let display = safe_display_text(id);
+    let mut label = middle_ellipsize(display.as_ref(), 16);
+    if let Some(title) = title.filter(|title| !title.trim().is_empty()) {
+        label.push_str(" (");
+        label.push_str(safe_display_text(title).as_ref());
+        label.push(')');
+    }
+    label
+}
 
 /// Returns a terminal-safe display label for a session directory.
 pub fn session_directory_label(directory: Option<&std::path::Path>) -> String {

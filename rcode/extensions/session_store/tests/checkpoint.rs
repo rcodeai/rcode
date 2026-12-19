@@ -702,6 +702,7 @@ async fn memory_checkpoint_v2_round_trips_child_conversations_and_accepts_legacy
         parent_agent_id: AgentId::new(ROOT_AGENT),
         role: Some("worker".to_string()),
         context_mode: ContextMode::ForkedSnapshot,
+        title: Some("Worker title".to_string()),
     };
     register_child_conversation(&harness.store, &session, &conversation).await;
 
@@ -721,7 +722,7 @@ async fn memory_checkpoint_v2_round_trips_child_conversations_and_accepts_legacy
             .load_child_conversation(&conversation.child_agent_id)
             .await
             .expect("load restored child registration"),
-        Some(conversation)
+        Some(conversation.clone())
     );
     must_complete(lease.release()).await.expect("release restored child lease");
 
@@ -759,6 +760,41 @@ async fn memory_checkpoint_v2_round_trips_child_conversations_and_accepts_legacy
         None
     );
     must_complete(lease.release()).await.expect("release legacy v2 lease");
+    let mut legacy_title: Value = serde_json::from_slice(&payload).expect("v2 payload");
+    legacy_title["sessions"][0]["child_conversations"][0]
+        .as_object_mut()
+        .expect("child conversation object")
+        .remove("title");
+    let legacy_title = serde_json::to_vec(&legacy_title).expect("serialize legacy child title");
+    let restored_legacy_title = setup(memory_document(None)).await;
+    let prepared = must_complete(
+        participant(&restored_legacy_title).prepare_restore(
+            &restored_legacy_title.scope,
+            2,
+            &legacy_title,
+        ),
+    )
+    .await
+    .expect("accept legacy child registration without a title");
+    must_complete(
+        participant(&restored_legacy_title)
+            .apply_restore(&restored_legacy_title.scope, prepared),
+    )
+    .await
+    .expect("apply legacy child title restore");
+    let lease = must_complete(restored_legacy_title.store.lease_session(&session))
+        .await
+        .expect("lease restored legacy child registration");
+    let mut legacy_conversation = conversation;
+    legacy_conversation.title = None;
+    assert_eq!(
+        lease
+            .load_child_conversation(&AgentId::new(SUB_AGENT))
+            .await
+            .expect("load restored legacy child registration"),
+        Some(legacy_conversation)
+    );
+    must_complete(lease.release()).await.expect("release restored legacy child lease");
 }
 
 #[tokio::test]
@@ -1631,6 +1667,7 @@ async fn jsonl_checkpoint_captures_and_preflights_child_registry() {
         parent_agent_id: AgentId::new(ROOT_AGENT),
         role: Some("worker".to_string()),
         context_mode: ContextMode::Isolated,
+        title: Some("Checkpoint child".to_string()),
     };
     register_child_conversation(&jsonl.harness.store, &session, &conversation).await;
     register_controller(
@@ -1758,6 +1795,7 @@ async fn jsonl_checkpoint_captures_and_preflights_child_registry() {
         child_agent_id: AgentId::new("later-child"),
         parent_agent_id: AgentId::new(ROOT_AGENT),
         role: None,
+        title: None,
         context_mode: ContextMode::SharedWorkspace,
     };
     register_child_conversation(&jsonl.harness.store, &session, &later).await;

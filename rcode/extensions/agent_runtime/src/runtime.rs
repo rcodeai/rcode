@@ -2855,6 +2855,7 @@ fn subagent_summary(
         child_agent_id: registration.child_agent_id.clone(),
         parent_agent_id: registration.parent_agent_id.clone(),
         role: registration.role.clone(),
+        title: registration.title.clone(),
         context_mode: registration.context_mode.clone(),
         running,
         task_summary: if running { task_summary } else { None },
@@ -4106,6 +4107,7 @@ mod child_inspection_tests {
             child_agent_id: AgentId::new(child),
             parent_agent_id: AgentId::new(parent),
             role: None,
+            title: None,
             context_mode: ContextMode::Isolated,
         }
     }
@@ -4429,6 +4431,7 @@ mod replay_tests {
                 child_agent_id: child.clone(),
                 parent_agent_id: parent.clone(),
                 role: None,
+                title: None,
                 context_mode: ContextMode::Isolated,
             })
             .await
