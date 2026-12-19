@@ -155,6 +155,9 @@ Before a spec transitions from `Draft` to `Approved`, all of the following MUST 
 
 - Specs define the **contract**: responsibilities, invariants, state transitions, protocols, and key public signature skeletons.
 - After implementation, **source code is authoritative for internal details and concrete boilerplate**. Do NOT mirror private types, internal helper signatures, or full implementation bodies in specs.
+- Use compact field tables for DTOs and wire schemas. Preserve contractually significant names, types, requiredness, tags, defaults, omission rules, compatibility and validation. Do not copy derives or serialization attributes when the table states their effect.
+- For behavior, keep only key public signatures and describe observable guarantees, including default trait behavior, errors, ordering, atomicity and cancellation. Keep opaque handles opaque: omit private fields, lock/container choices and method bodies. Include code only when it expresses a contract more precisely than prose.
+- State each guarantee once under its owning Stable ID. Reference that ID from consumers and acceptance criteria instead of reproducing the API or test setup. During editorial cleanup, preserve existing IDs and audit references and wire semantics before removing duplicate text.
 - Any change to public signatures, observable semantics, invariants, dependencies, configuration schemas, or shared contracts MUST update the owning spec first (with explicit user approval) before modifying code.
 
 ---

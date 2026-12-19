@@ -6,801 +6,310 @@
 
 ## Purpose
 
-`rcode-protocol` (`contracts/protocol/`) is a thin, zero-I/O shared core domain protocol crate sitting between `rcode-core` and extensions (`extensions/*`, `user_extensions/*`). It defines frozen core domain identifiers, extensible conversation/tool/LLM/session/subagent DTOs (`extra` slots), shared `Services` trait/registry contracts, and compile-time typed `StateKey`/`HookKey`/`EventTopic` constants — allowing all 8 official extensions and arbitrary user extensions to interoperate cleanly with zero sibling coupling (`DIR-INV-02`, `ARCH-INV-01`, `ARCH-INV-02`). New independent feature domains MAY publish separate thin `*-contract` crates (`CTR-API-04`, `ARCH-DEC-09`) instead of editing `rcode-protocol`.
+`rcode-protocol` defines the shared language of sessions, turns, tools and providers. Extensions interact through these zero-I/O contracts without depending on one another (`DIR-INV-02`, `ARCH-INV-01`, `ARCH-INV-02`). Independent domains may own separate contract crates (`CTR-API-04`, `ARCH-DEC-09`).
 
 ## Responsibilities
 
-- **Domain Identifiers & Extensible DTOs (`PROTO-API-01`)**: Strongly typed IDs (`SessionId`, `AgentId`, `TurnId`), conversation messages (`Role`, `DialogMessage`, `TokenUsage`, `FinishReason`), structured JSON tool calls (`ToolCallRequest`, `ToolCallResult`), session metadata, subagent descriptors, and workspace policies — with `extra: serde_json::Map<String, Value>` extension slots on core extensible DTOs and an explicit unknown tool-outcome message marker so new features persist and pass custom metadata without modifying `rcode-protocol`.
-- **Typed `StateKey<T>` Constants, `ArtifactStore`, & `AgentMailbox` (`PROTO-API-02`)**: Canonical domain state keys matching `CTR-API-03`, thread-safe `ArtifactStore` for `ContextMode::SharedWorkspace` subagents, and bounded per-agent `AgentMailbox`.
-- **Typed `EventTopic<T>`, `HookKey<P>`, & Canonical Payloads (`PROTO-API-03`)**: Canonical compile-time typed topic/hook constants and payload structs matching `CTR-EVT-02` and `CTR-HOOK-02`.
-- **Tool Contract, Registry, & `ToolExecutor` (`PROTO-API-04`)**: Structured JSON `ParameterSchema`, `ToolDefinition`, async `Tool` trait taking the caller-captured `&WorkspacePolicy`, and thread-safe `ToolRegistry` with generic registry-lifetime name reservations, per-registration visibility, and offline Draft 2020-12 validation of executable definitions; `ToolExecutor` executes tool batches under the caller's `&Scope`.
-- **LLM Provider Contract & Registry (`PROTO-API-05`)**: `LlmRequest`, response/stream DTOs, optional out-of-band prompt-cache and model-discovery methods, async `LlmProvider`, and a root-bound `ProviderRegistry` with startup plugin reservations, a separately claimed configured-provider owner, and the shared catalog snapshot/refresh contract; unrestricted registration, upsert, and removal are not exposed.
-- **Session Store, Session Lease, Session Controller, & Subagent Spawner Traits (`PROTO-API-06`)**: Async `SessionStore`, `SessionLease`, `SessionController`, and `SubagentSpawner` traits so storage backends, frontends, and tools/user extensions never couple to `rcode-agent-runtime` or `rcode-session-store`. A shared multiwriter backend exposes per-session exclusive leases through a session-bound `SessionLease` handle, including optional per-agent prompt-cache operations, durable paired request-output metrics, and raw historical stream-output metrics, distinguishes passive stored-session listings from process-local active listings, admits already-stored sessions through explicit attach, and adds passive stored-session discovery plus an immediate typed snapshot for process-local live status without acquiring a store lease or attaching.
-- **Read-Only Metrics Contract (`PROTO-API-07`)**: `AgentMetrics` DTO and read-only `MetricsReader` service trait so frontends and user extensions can query live observability metrics without depending on `rcode-observability`.
-- **Shared Command Registry & Completion (`PROTO-API-08`)**: Serializable grammar-bearing `CommandSpec` descriptors, a shared strict lexer/parser producing `CommandInvocation`, thread-safe `CommandRegistry` (pre-registering only `/help`), and pure tolerant `complete_input` over the same grammar and explicit caller-provided context. Execution and completion share literal/optional/alternative/repeated/raw argument forms and UTF-8 byte spans; no command-specific grammar is hardcoded in Protocol.
-- **Tolerant Generic Command-Verb Classification (`PROTO-API-10`)**: A pure lexical classifier for a slash-command name token or unambiguous prefix, marking an ambiguous boundary without embedding command names, handlers, descriptors, or privacy policy.
-- **Shared Status Bar Provider Registry, Token Scanner, Safe Projection, & Updates (`PROTO-API-09`)**: A shared zero-I/O registry of synchronous `StatusBarItemProvider`s, a borrowed token scanner and typed safe display projection for both frontends, and a typed `status_bar.updated` broadcast event for status changes.
-- **Uniform Generic Status Variable Declarations, Projection, & Demand (`PROTO-API-11`)**: One static declaration/demand table for built-in status-display variables, consumed by the existing typed projector without source lookup or frontend hydration.
-- **Anchored Session Replay & Exact Metrics Lookup (`PROTO-API-01`, `PROTO-API-06`)**: Runtime-owned message anchors support additive root/registered-child final-reply replay over existing histories, and optional exact-record batch reads reuse the existing turn journal.
-- **Shared Per-Turn Footer Projection (`PROTO-API-09`)**: A pure typed projection formats only selected values from one exact `TurnMetricsView`, including a coverage-qualified successful-request output estimate, for the TUI and daemon without changing session-summary placeholders.
-
-- **Operation Identity, Typed Activity Completion, & Global Operation Messages (`PROTO-API-12`)**: Trusted operation IDs, a single non-clone completion owner per admitted action, value-free `activity.completed`, one safe global `operation.message` from the outer owner where specified, operation-wrapped direct results, and correlation on real lifecycle events; no Core changes or business command grammar.
-
+| Domain | Owned contract |
+|:---|:---|
+| Conversation | IDs, messages, extensible metadata, usage and workspace policy (`PROTO-API-01`) |
+| Coordination | Typed state, artifacts and mailboxes (`PROTO-API-02`); event and hook bindings (`PROTO-API-03`) |
+| Execution | Tool validation, reservation and execution (`PROTO-API-04`); providers, discovery, caching and continuation (`PROTO-API-05`) |
+| Sessions | Stores, leases, replay, controllers and child agents (`PROTO-API-06`); live metrics (`PROTO-API-07`) |
+| Commands | Grammar, registry, completion and caller state (`PROTO-API-08`); tolerant verb classification (`PROTO-API-10`) |
+| Display | Status items, templates and turn footers (`PROTO-API-09`); variable declarations and demand (`PROTO-API-11`) |
+| Operations | Identity, completion authority, lifecycle correlation and global messages (`PROTO-API-12`) |
 
 ## Public Contract
 
 Cross-cutting primitives (`CoreError`, `CoreResult`, `Scope`, `ScopeId`, `StateKey<T>`, `HookKey<P>`, `EventTopic<T>`, `DeliveryMode`, `HookErrorPolicy`) are owned by `rcode-core` (`CORE-API-01..07`) and `contracts.spec.md`.
 
-### API Surface
+### Reading the contract
 
-- **`PROTO-API-01` (Domain Identifiers & Core DTOs)**: All structs below are plain serializable data types with public fields and ergonomic constructors (`new(...)`), without `#[non_exhaustive]` on internal protocol DTOs that external extensions must construct directly (or with explicit constructors where `#[non_exhaustive]` is used — all fields and constructors are specified below).
+- Tables specify public field types or enum variants. `Wire` denotes a serializable shape, not permission to publish it. Names and variant spelling are exact unless a mapping is given. `Value` is `serde_json::Value`; standard-library paths and Core prefixes are shortened in signatures.
+- `Option<T>` allows absence; unless omitted, `None` serializes as `null`. **(omit)** defaults a missing field and skips it on output when absent or empty (including empty measurements). **(default)** accepts a missing field without an omission rule. **(flatten)** inlines the record. **(local)** excludes a field from the wire. Other non-optional fields are required unless explicitly stated otherwise.
+- Public signatures show required inputs, ownership and outcomes. An opaque handle exposes behavior only, not its storage layout. Default methods are specified by their observable fallback. Extension-constructed DTOs have public fields or explicit constructors; changes must preserve the compatibility rules below.
 
-```rust
-// Spec: PROTO-API-01
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
+### `PROTO-API-01` — Identifiers, messages and usage
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct SessionId(pub String);
+#### Identifiers and messages
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct AgentId(pub String);
+| Type | Fields or variants | Rules |
+| :--- | :--- | :--- |
+| `SessionId` · Wire | Public `String` newtype |  |
+| `AgentId` · Wire | Public `String` newtype |  |
+| `TurnId` · Wire | Public `String` newtype |  |
+| `Role` (enum) · Wire | `System`; `User`; `Assistant`; `Tool` | `snake_case` variants. |
+| `ToolCallRequest` · Wire | `id: String`; `name: String`; `arguments: serde_json::Map<String, Value>` | `arguments`: Structured JSON object arguments validated against `ToolDefinition::parameters`. |
+| `ToolCallResult` · Wire | `call_id: String`; `name: String`; `output: String`; `is_error: bool`; `truncated: bool` | `is_error`: Whether the tool call failed; copied to tool-result `DialogMessage` metadata. |
+| `DialogMessage` · Wire | `role: Role`; `content: String`; `tool_calls: Vec<ToolCallRequest>` (omit); `tool_call_id: Option<String>` (omit); `timestamp_ms: u64`; `extra: serde_json::Map<String, Value>` (omit) | `extra`: Open extension slot for future features (e.g., reasoning traces, attachments, custom tags) without editing `rcode-protocol`. |
+| `ThinkingDisplay` · Wire | `turn_id: TurnId`; `text: String` |  |
+| `TurnDisplayAnchorKind` (enum) · Wire | `ExecutionInput`; `FinalReply` | `snake_case` variants. |
+| `TurnDisplayAnchor` · Wire | `session_id: SessionId`; `agent_id: AgentId`; `turn_id: TurnId`; `record_id: String`; `root_record_id: String`; `parent_record_id: Option<String>` (omit); `parent_agent_id: Option<AgentId>` (omit); `kind: TurnDisplayAnchorKind`; `root_reply_ordinal: Option<u64>` (omit) | Reject unknown fields. Exact origin and execution provenance for one persisted input or accepted final reply. `root_reply_ordinal`: Present only on a child `FinalReply`; unique and nonwrapping within `root_record_id`. |
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct TurnId(pub String);
+| Constant | Wire value | Meaning |
+| :--- | :--- | :--- |
+| `THINKING_DISPLAY_KEY` | `thinking_display` | Reserved `DialogMessage.extra` key for persisted display-only thinking. |
+| `TOOL_RESULT_IS_ERROR_KEY` | `tool_result_is_error` | Reserved `DialogMessage.extra` key for a tool result's `ToolCallResult::is_error` boolean. |
+| `TOOL_RESULT_OUTCOME_KEY` | `tool_result_outcome` | Reserved `DialogMessage.extra` key for an explicit unknown tool-execution outcome. |
+| `TOOL_RESULT_OUTCOME_UNKNOWN` | `outcome_unknown` | The only defined value for `TOOL_RESULT_OUTCOME_KEY`. |
+| `PROVIDER_CONTINUATION_KEY` | `provider_continuation` | Reserved `DialogMessage.extra` key for an assistant-only provider-native continuation envelope (`PROTO-API-05`). |
+| `TURN_DISPLAY_ANCHOR_KEY` | `turn_display_anchor` | Reserved `DialogMessage.extra` key for a Runtime-authored input/final-reply display anchor. |
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Role {
-    System,
-    User,
-    Assistant,
-    Tool,
-}
+**`DialogMessage`**
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ToolCallRequest {
-    pub id: String,
-    pub name: String,
-    /// Structured JSON object arguments validated against `ToolDefinition::parameters`.
-    pub arguments: serde_json::Map<String, Value>,
-}
+| Signature | Contract |
+| :--- | :--- |
+| `system(content: impl Into<String>, timestamp_ms: u64) -> Self` |  |
+| `user(content: impl Into<String>, timestamp_ms: u64) -> Self` |  |
+| `assistant(content: impl Into<String>, tool_calls: Vec<ToolCallRequest>, timestamp_ms: u64) -> Self` |  |
+| `tool_result(result: &ToolCallResult, timestamp_ms: u64) -> Self` | Builds a `Role::Tool` message, copying `call_id` to `tool_call_id`, `output` to `content`, and `is_error` as a JSON boolean to `extra[TOOL_RESULT_IS_ERROR_KEY]` (including `false`). |
+| `tool_outcome_unknown(call_id: String, timestamp_ms: u64) -> Self` | Builds a `Role::Tool` error result stating that no outcome was observed and side effects may have occurred; records no fabricated `ToolCallResult`. |
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ToolCallResult {
-    pub call_id: String,
-    pub name: String,
-    pub output: String,
-    /// Whether the tool call failed; copied to tool-result `DialogMessage` metadata.
-    pub is_error: bool,
-    pub truncated: bool,
-}
+#### Usage and turn metrics
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DialogMessage {
-    pub role: Role,
-    pub content: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub tool_calls: Vec<ToolCallRequest>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tool_call_id: Option<String>,
-    pub timestamp_ms: u64,
-    /// Open extension slot for future features (e.g., reasoning traces, attachments, custom tags) without editing `rcode-protocol`.
-    #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
-    pub extra: serde_json::Map<String, Value>,
-}
+| Type | Fields or variants | Rules |
+| :--- | :--- | :--- |
+| `TokenUsage` · Wire | `input_tokens: u64`; `output_tokens: u64`; `measured: TokenMeasurements` (omit) | Supports `Default`. `measured`: Optional normalized provider-reported measurements, independent of the legacy counts. |
+| `TokenMeasurements` · Wire | `input_tokens: Option<u64>`; `output_tokens: Option<u64>`; `cache_read_input_tokens: Option<u64>`; `cache_write_input_tokens: Option<u64>` | Supports `Default`. |
+| `TurnMetricsSummary` · Wire | `root_turns: u64`; `subagent_turns: u64`; `totals: TurnMetricsTotals`; `subagent_totals: Option<TurnMetricsTotals>` (omit); `last_root_turn: Option<TurnMetricsRecord>` | Supports `Default`. Append order determines the last root turn. Count each execution once in `totals`, only children in `subagent_totals`. New journals report even zero children; missing legacy child totals are unknown. |
+| `TurnMetricsView` · Wire | `record: TurnMetricsRecord` (flatten); `total_tokens: Option<u64>` (omit) | One execution record plus an optional derived total across fully reported input and output tokens. `record`: Serialized as the record's fields, not a nested `record` object. |
+| `TurnMetricsPage` · Wire | `records: Vec<TurnMetricsView>`; `next_cursor: Option<String>` | One append-ordered page of session journal records. |
 
-/// Reserved `DialogMessage.extra` key for persisted display-only thinking.
-pub const THINKING_DISPLAY_KEY: &str = "thinking_display";
+**`TurnMetricsSummary`**
 
-/// Reserved `DialogMessage.extra` key for a tool result's `ToolCallResult::is_error` boolean.
-pub const TOOL_RESULT_IS_ERROR_KEY: &str = "tool_result_is_error";
-/// Reserved `DialogMessage.extra` key for an explicit unknown tool-execution outcome.
-pub const TOOL_RESULT_OUTCOME_KEY: &str = "tool_result_outcome";
-/// The only defined value for `TOOL_RESULT_OUTCOME_KEY`.
-pub const TOOL_RESULT_OUTCOME_UNKNOWN: &str = "outcome_unknown";
+| Signature | Contract |
+| :--- | :--- |
+| `push(&mut self, record: &TurnMetricsRecord)` | Adds one record once, preserving append order for the last root turn. |
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ThinkingDisplay {
-    pub turn_id: TurnId,
-    pub text: String,
-}
+#### Completion and session metadata
 
-/// Reserved `DialogMessage.extra` key for an assistant-only provider-native continuation envelope (`PROTO-API-05`).
-pub const PROVIDER_CONTINUATION_KEY: &str = "provider_continuation";
+| Type | Fields or variants | Rules |
+| :--- | :--- | :--- |
+| `FinishReason` (enum) · Wire | `Stop`; `ToolCalls`; `MaxTokens`; `Cancelled`; `Error` | `snake_case` variants. |
+| `ContextMode` (enum) · Wire | `Isolated`; `ForkedSnapshot`; `SharedWorkspace` | `snake_case` variants. `Isolated` starts with the task only. `ForkedSnapshot` copies validated parent history except any active trailing tool batch (`PROTO-API-06`); writes diverge. `SharedWorkspace` adds ancestor-session artifact read/append access to isolated history. |
+| `SessionMeta` · Wire | `session_id: SessionId`; `title: Option<String>`; `directory: Option<PathBuf>` (omit); `created_at_ms: u64`; `tags: Vec<String>` (omit); `metadata: BTreeMap<String, String>` (omit); `extra: serde_json::Map<String, Value>` (omit) | The owner records a canonical absolute `directory` once. Attach, metadata edits and restore preserve it. Caller metadata cannot set it; missing legacy directories stay unknown. |
 
-/// Reserved `DialogMessage.extra` key for a Runtime-authored input/final-reply display anchor.
-pub const TURN_DISPLAY_ANCHOR_KEY: &str = "turn_display_anchor";
+#### Model selection
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TurnDisplayAnchorKind {
-    ExecutionInput,
-    FinalReply,
-}
+| Type | Fields or variants | Rules |
+| :--- | :--- | :--- |
+| `ThinkingLevel` (enum) · Wire | `None`; `Minimal`; `Low`; `Medium`; `High`; `Xhigh`; `Max`; `Custom(String)` | Supported reasoning / thinking effort levels (`PROTO-API-05`). One string on the wire. Known spellings stay canonical; custom levels round-trip exactly. |
+| `ModelSpec` · Wire | `provider: String`; `model: String`; `thinking_level: Option<ThinkingLevel>` (omit) | Canonical complete `provider/model:thinking_level` model target (`PROTO-API-01`), distinct from the split provider request DTO. |
+| `SessionModelConfig` · Wire | `primary: Option<ModelSpec>`; `fallbacks: Vec<ModelSpec>` (omit) |  |
 
-/// Exact origin and execution provenance for one persisted input or accepted final reply.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct TurnDisplayAnchor {
-    pub session_id: SessionId,
-    pub agent_id: AgentId,
-    pub turn_id: TurnId,
-    pub record_id: String,
-    pub root_record_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub parent_record_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub parent_agent_id: Option<AgentId>,
-    pub kind: TurnDisplayAnchorKind,
-    /// Present only on a child `FinalReply`; unique and nonwrapping within `root_record_id`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub root_reply_ordinal: Option<u64>,
-}
+Reserved `SessionMeta.metadata` keys for per-session main-agent model selection (`PROTO-API-01`).
 
-impl DialogMessage {
-    pub fn system(content: impl Into<String>, timestamp_ms: u64) -> Self;
-    pub fn user(content: impl Into<String>, timestamp_ms: u64) -> Self;
-    pub fn assistant(content: impl Into<String>, tool_calls: Vec<ToolCallRequest>, timestamp_ms: u64) -> Self;
-    /// Builds a `Role::Tool` message, copying `call_id` to `tool_call_id`, `output` to `content`,
-    /// and `is_error` as a JSON boolean to `extra[TOOL_RESULT_IS_ERROR_KEY]` (including `false`).
-    pub fn tool_result(result: &ToolCallResult, timestamp_ms: u64) -> Self;
-    /// Builds a `Role::Tool` error result stating that no outcome was observed and side effects
-    /// may have occurred; records no fabricated `ToolCallResult`.
-    pub fn tool_outcome_unknown(call_id: String, timestamp_ms: u64) -> Self;
-}
+| `session_metadata_keys` constant | Name |
+| :--- | :--- |
+| `MODEL` | `model` |
+| `MODEL_FALLBACKS` | `model_fallbacks` |
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TokenUsage {
-    pub input_tokens: u64,
-    pub output_tokens: u64,
-    /// Optional normalized provider-reported measurements, independent of the legacy counts.
-    #[serde(default, skip_serializing_if = "TokenMeasurements::is_empty")]
-    pub measured: TokenMeasurements,
-}
+**`ModelSpec`**
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TokenMeasurements {
-    pub input_tokens: Option<u64>,
-    pub output_tokens: Option<u64>,
-    pub cache_read_input_tokens: Option<u64>,
-    pub cache_write_input_tokens: Option<u64>,
-}
+- `parse(raw: &str) -> CoreResult<Self>`
+- `parse_list(raw: &str) -> CoreResult<Vec<Self>>`
+- `format_list(specs: &[Self]) -> String`
 
-/// Append-ordered session aggregate of independent turn metric records.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TurnMetricsSummary {
-    pub root_turns: u64,
-    pub subagent_turns: u64,
-    /// Session-wide totals across root and every subagent execution exactly once.
-    pub totals: TurnMetricsTotals,
-    /// Totals from non-root execution records only, each counted exactly once.
-    /// `None` represents a legacy serialized summary without this aggregate; it is
-    /// not equivalent to a measured zero. New journal summaries use `Some`, including
-    /// when the journal contains no child records.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub subagent_totals: Option<TurnMetricsTotals>,
-    pub last_root_turn: Option<TurnMetricsRecord>,
-}
+**`SessionModelConfig`**
 
-/// One execution record plus an optional derived total across fully reported input and output tokens.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TurnMetricsView {
-    /// Serialized as the record's fields, not a nested `record` object.
-    #[serde(flatten)]
-    pub record: TurnMetricsRecord,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub total_tokens: Option<u64>,
-}
+- `from_metadata(metadata: &BTreeMap<String, String>) -> CoreResult<Self>`
+- `apply_to_metadata(&self, metadata: &mut BTreeMap<String, String>)`
 
-/// One append-ordered page of session journal records.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TurnMetricsPage {
-    pub records: Vec<TurnMetricsView>,
-    pub next_cursor: Option<String>,
-}
+#### Execution context
 
-impl TurnMetricsSummary {
-    /// Adds one record once, preserving append order for the last root turn.
-    pub fn push(&mut self, record: &TurnMetricsRecord);
-}
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum FinishReason {
-    Stop,
-    ToolCalls,
-    MaxTokens,
-    Cancelled,
-    Error,
-}
+| Type | Fields or variants | Rules |
+| :--- | :--- | :--- |
+| `AgentContextState` · Wire | `session_id: SessionId`; `agent_id: AgentId`; `parent_agent_id: Option<AgentId>`; `depth: u32`; `context_mode: ContextMode`; `allowed_tools: Option<Vec<String>>`; `role: Option<String>` (omit) | `allowed_tools`: Optional narrowed allowlist of tool names; `None` inherits parent's effective allowlist. `role`: Optional subagent role name (`None` for root agent or non-role custom subagents). |
+| `TurnState` · Wire | `session_id: SessionId`; `agent_id: AgentId`; `turn_id: TurnId`; `iteration: u32`; `provider: String`; `model: String`; `started_at_ms: u64` |  |
+| `WorkspacePolicy` · Wire | `ancestor_roots: Arc<[PathBuf]>`; `base_directory: Option<PathBuf>` (omit); `workspace_root: PathBuf`; `default_timeout_ms: u64`; `max_output_bytes: usize`; `allowed_commands: Vec<String>` | `ancestor_roots` is a required root-first JSON array of strict ancestors, empty for root. Relative boundaries use one absolute `base_directory` or legacy process cwd; never rebase absolute roots. Empty `allowed_commands` denies all. |
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ContextMode {
-    /// Clean empty history seeded only with the subagent's task prompt.
-    Isolated,
-    /// Validated point-in-time parent history, excluding only the active trailing tool batch
-    /// when applicable (`PROTO-API-06`); subsequent writes diverge.
-    ForkedSnapshot,
-    /// Isolated history plus read/append access to the ancestor Session's shared `ArtifactStore`.
-    SharedWorkspace,
-}
+**`WorkspacePolicy`**
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SessionMeta {
-    pub session_id: SessionId,
-    pub title: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    // The session owner records this canonical absolute directory once. Attach, metadata
-    // updates and checkpoint restore retain it. Legacy absence stays unknown, and ordinary
-    // caller metadata cannot set or replace it.
-    pub directory: Option<std::path::PathBuf>,
-    pub created_at_ms: u64,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub tags: Vec<String>,
-    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub metadata: std::collections::BTreeMap<String, String>,
-    #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
-    pub extra: serde_json::Map<String, Value>,
-}
+| Signature | Contract |
+| :--- | :--- |
+| `narrow(&self, requested: &WorkspacePolicy) -> CoreResult<WorkspacePolicy>` | Narrow by `PROTO-INV-02`. |
 
-
-/// Supported reasoning / thinking effort levels (`PROTO-API-05`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ThinkingLevel {
-    None,
-    Minimal,
-    Low,
-    Medium,
-    High,
-    Xhigh,
-    Max,
-    Custom(String),
-}
-// Serde remains a single string. Known spellings stay canonical; custom levels round-trip exactly.
-
-/// Canonical complete `provider/model:thinking_level` model target (`PROTO-API-01`), distinct from the split provider request DTO.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ModelSpec {
-    pub provider: String,
-    pub model: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub thinking_level: Option<ThinkingLevel>,
-}
-
-impl ModelSpec {
-    pub fn parse(raw: &str) -> rcode_core::CoreResult<Self>;
-    pub fn parse_list(raw: &str) -> rcode_core::CoreResult<Vec<Self>>;
-    pub fn format_list(specs: &[Self]) -> String;
-}
-
-/// Reserved `SessionMeta.metadata` keys for per-session main-agent model selection (`PROTO-API-01`).
-pub mod session_metadata_keys {
-    pub const MODEL: &str = "model";
-    pub const MODEL_FALLBACKS: &str = "model_fallbacks";
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SessionModelConfig {
-    pub primary: Option<ModelSpec>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub fallbacks: Vec<ModelSpec>,
-}
-
-impl SessionModelConfig {
-    pub fn from_metadata(metadata: &std::collections::BTreeMap<String, String>) -> rcode_core::CoreResult<Self>;
-    pub fn apply_to_metadata(&self, metadata: &mut std::collections::BTreeMap<String, String>);
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AgentContextState {
-    pub session_id: SessionId,
-    pub agent_id: AgentId,
-    pub parent_agent_id: Option<AgentId>,
-    pub depth: u32,
-    pub context_mode: ContextMode,
-    /// Optional narrowed allowlist of tool names; `None` inherits parent's effective allowlist.
-    pub allowed_tools: Option<Vec<String>>,
-    /// Optional subagent role name (`None` for root agent or non-role custom subagents).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub role: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TurnState {
-    pub session_id: SessionId,
-    pub agent_id: AgentId,
-    pub turn_id: TurnId,
-    pub iteration: u32,
-    pub provider: String,
-    pub model: String,
-    pub started_at_ms: u64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WorkspacePolicy {
-    /// Strict ancestor roots, root-first (outermost first); empty for the root policy. Shared and
-    /// immutable (`Arc<[PathBuf]>`) so inherited lookups clone cheaply. Serialized as a JSON array
-    /// and required on deserialization (no serde default).
-    pub ancestor_roots: std::sync::Arc<[std::path::PathBuf]>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    // One absolute session base for all relative boundaries in a captured policy.
-    // None preserves legacy process-cwd semantics; absolute roots are never rebased.
-    pub base_directory: Option<std::path::PathBuf>,
-    pub workspace_root: std::path::PathBuf,
-    pub default_timeout_ms: u64,
-    pub max_output_bytes: usize,
-    /// Empty vector means deny-by-default (no shell commands allowed).
-    pub allowed_commands: Vec<String>,
-}
-
-impl WorkspacePolicy {
-    /// Returns a strictly narrower policy for child scopes (derives the child `ancestor_roots` chain as
-    /// this policy's chain followed by this policy's own root, caps timeout/output, intersects
-    /// allowed_commands, and rejects workspace_root escapes outside `self.workspace_root`).
-    pub fn narrow(&self, requested: &WorkspacePolicy) -> rcode_core::CoreResult<WorkspacePolicy>;
-
-}
-```
+#### Model target syntax
 
 `ModelSpec::parse` accepts only complete `provider/model:level` strings: it splits on the first `/` and the last `:`, requires nonempty provider, model, and suffix, and rejects suffixless inputs. `parse_list` applies that same rule to each existing comma-separated entry; `format_list` always writes the suffix, using `default` for an unspecified level. `default` and `auto` are accepted suffix aliases for unspecified upstream thinking and are canonicalized as `default`; `none` remains the explicit `ThinkingLevel::None`, and other suffixes use the known `ThinkingLevel` snake_case spellings or a case-sensitive `Custom(String)` preserved verbatim. A level token must be nonempty and contain no whitespace, control characters, `:` or `,`. The reserved aliases are never custom effort values. String serde, full-target parsing, catalog metadata, request fingerprints, persistent targets, overrides and subagent inheritance preserve these distinctions. No provider/model whitelist is inferred from catalog contents. This strict parser applies to role and fallback strings, command and RPC inputs, stored `SessionMeta` metadata, and checkpoint-restored model strings; old suffixless values are invalid and receive no migration fallback. The typed `LlmRequest` fields and serde contract remain unchanged: provider and model stay separate, and `thinking_level: Option<ThinkingLevel>` distinguishes omitted/default (`None`) from explicit `Some(ThinkingLevel::None)`. `default_provider` and `default_model` remain separate configuration fields. An explicitly selected subagent model whose suffix is `default`/`auto` clears inherited thinking rather than inheriting the parent's level.
+
+#### Reserved message metadata
 
 Reserved `DialogMessage.extra` metadata (`PROTO-API-01`): `tool_result_is_error` is the reserved boolean on `Role::Tool` messages. `DialogMessage::tool_result` always writes `ToolCallResult::is_error` as a JSON boolean, including `false`; on older stored tool messages where the key is absent, readers MUST interpret the result as success (`false`). A present non-boolean value is malformed and MUST NOT be truthiness-coerced. Preserve unrelated `extra` entries. `PROVIDER_CONTINUATION_KEY` is reserved for an assistant-only version-1 `ProviderContinuation` envelope (`PROTO-API-05`), independent of `THINKING_DISPLAY_KEY`; it does not change the existing display-only thinking semantics. Unknown, older, or malformed continuation values remain readable as message metadata but are never replayable; the exact envelope and prefix rules are specified under `PROTO-API-05`.
 
 Outcome-unknown tool messages (`PROTO-API-01`): `TOOL_RESULT_OUTCOME_KEY` is reserved for `Role::Tool`, and its only defined value is the string `TOOL_RESULT_OUTCOME_UNKNOWN` (`"outcome_unknown"`). `DialogMessage::tool_outcome_unknown` sets `tool_call_id = Some(call_id)`, leaves `tool_calls` empty, sets `TOOL_RESULT_IS_ERROR_KEY` to JSON `true`, and sets this outcome marker. Its content states that no outcome was observed and side effects may have occurred; it carries no raw call/result values and does not construct a `ToolCallResult`. Preserve unrelated `extra` entries. The marker is valid only in this exact error-result shape and when paired with its corresponding assistant call (`PROTO-API-05`).
+
+#### Identifier generation
+
 Identifier preservation and generation (`PROTO-API-01`): `SessionId`, `AgentId`, and `TurnId` are opaque string newtypes; their constructors accept any string and validate no format. Explicit identifiers supplied by a caller, event payload, or persisted metadata — including auto-create `SessionId`s and externally stored session IDs — MUST be preserved verbatim and never rewritten. Identifier minting is owned by the component that generates it: the authorized official generators (`rcode-agent-runtime`, `rcode-frontend-cli`, `rcode-frontend-daemon`) mint a random UUIDv4 with a type prefix (`session-<uuid>`, `agent-<uuid>`, or `turn-<uuid>`, in lowercase hyphenated form) instead of a process-global counter, so cooperating processes sharing one session namespace cannot collide; user extensions keep their own generated-ID policy. A session's root agent identity remains deterministic: `<session_id>.agent-0`, derived from the session ID and never independently generated; child agent and subagent turn IDs are minted as `agent-<uuid>` and `turn-<uuid>`. `rcode-protocol` neither generates identifiers nor depends on `uuid` (`PROTO-EXC-04`).
 
-- **`PROTO-API-02` (Typed `StateKey<T>` Constants, `ArtifactStore`, & `AgentMailbox`)**: Matches `CTR-API-03`.
-```rust
-// Spec: PROTO-API-02
-use rcode_core::StateKey;
-use std::sync::{Arc, RwLock};
+### `PROTO-API-02` — Typed state and shared workspaces
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ArtifactEntry {
-    pub key: String,
-    pub author: AgentId,
-    pub content: String,
-    pub created_at_ms: u64,
-}
+Matches `CTR-API-03`.
+| Type | Fields or variants | Rules |
+| :--- | :--- | :--- |
+| `ArtifactEntry` · Wire | `key: String`; `author: AgentId`; `content: String`; `created_at_ms: u64` |  |
+| `ArtifactStore` | Opaque | Thread-safe, append-only versioned store for shared workspaces. Supports `Default`. |
+| `AgentMailbox` | Opaque | Bounded, thread-safe FIFO for `agent.mailbox.message` in one agent context. |
 
-/// Thread-safe append/versioned collaborative store for `ContextMode::SharedWorkspace` subagents.
-#[derive(Default)]
-pub struct ArtifactStore {
-    entries: RwLock<std::collections::HashMap<String, Vec<ArtifactEntry>>>,
-}
+| `keys` constant | Name | Value type |
+| :--- | :--- | :--- |
+| `SESSION_META` | `session.meta` | `SessionMeta` |
+| `AGENT_CONTEXT` | `agent.context` | `AgentContextState` |
+| `TURN_STATE` | `turn.state` | `TurnState` |
+| `CHILD_DISPLAY_SINK` | `child.display_sink` | `Arc<dyn ChildDisplaySink>` |
+| `WORKSPACE_POLICY` | `workspace.policy` | `WorkspacePolicy` |
+| `SHARED_ARTIFACTS` | `shared.artifacts` | `Arc<ArtifactStore>` |
+| `AGENT_MAILBOX` | `agent.mailbox` | `Arc<AgentMailbox>` |
 
-impl ArtifactStore {
-    pub fn new() -> Self;
-    pub fn append(&self, entry: ArtifactEntry);
-    pub fn latest(&self, key: &str) -> Option<ArtifactEntry>;
-    pub fn history(&self, key: &str) -> Vec<ArtifactEntry>;
-    pub fn keys(&self) -> Vec<String>;
-}
+**`ArtifactStore`**
 
-/// Thread-safe bounded FIFO inbox stored per `AgentContext Scope` for `agent.mailbox.message` delivery.
-pub struct AgentMailbox { /* Mutex<VecDeque<AgentMailboxMessage>> + max_capacity */ }
+- `new() -> Self`
+- `append(&self, entry: ArtifactEntry)`
+- `latest(&self, key: &str) -> Option<ArtifactEntry>`
+- `history(&self, key: &str) -> Vec<ArtifactEntry>`
+- `keys(&self) -> Vec<String>`
 
-impl AgentMailbox {
-    pub fn new(max_capacity: usize) -> Self;
-    /// Appends a message; if full, drops the oldest unread message and returns `true` to signal overflow.
-    /// A zero-capacity inbox (`AgentMailbox::new(0)`) remains bounded and stores nothing: every incoming
-    /// message is dropped and `push` returns `true` for overflow.
-    pub fn push(&self, msg: AgentMailboxMessage) -> bool;
-    /// Drains all currently queued messages in FIFO order.
-    pub fn drain_all(&self) -> Vec<AgentMailboxMessage>;
-    pub fn len(&self) -> usize;
-    pub fn is_empty(&self) -> bool;
-}
-// Spec: PROTO-API-02. Borrowed producer events, not serialized event envelopes.
-pub trait ChildDisplaySink: Send + Sync {
-    fn record(&self, event: ChildDisplayEvent<'_>);
-}
+**`AgentMailbox`**
 
+| Signature | Contract |
+| :--- | :--- |
+| `new(max_capacity: usize) -> Self` |  |
+| `push(&self, msg: AgentMailboxMessage) -> bool` | Appends a message; if full, drops the oldest unread message and returns `true` to signal overflow. A zero-capacity inbox (`AgentMailbox::new(0)`) remains bounded and stores nothing: every incoming message is dropped and `push` returns `true` for overflow. |
+| `drain_all(&self) -> Vec<AgentMailboxMessage>` | Drains all currently queued messages in FIFO order. |
+| `len(&self) -> usize` |  |
+| `is_empty(&self) -> bool` |  |
 
-pub mod keys {
-    use super::*;
+**`ChildDisplaySink`** (trait, `Send + Sync`)
 
-    pub const SESSION_META: StateKey<SessionMeta> = StateKey::new("session.meta");
-    pub const AGENT_CONTEXT: StateKey<AgentContextState> = StateKey::new("agent.context");
-    pub const TURN_STATE: StateKey<TurnState> = StateKey::new("turn.state");
-    pub const CHILD_DISPLAY_SINK: StateKey<Arc<dyn ChildDisplaySink>> = StateKey::new("child.display_sink");
-    pub const WORKSPACE_POLICY: StateKey<WorkspacePolicy> = StateKey::new("workspace.policy");
-    pub const SHARED_ARTIFACTS: StateKey<Arc<ArtifactStore>> = StateKey::new("shared.artifacts");
-    pub const AGENT_MAILBOX: StateKey<Arc<AgentMailbox>> = StateKey::new("agent.mailbox");
-}
-```
+Record borrowed producer events synchronously, not serialized event envelopes.
 
-- **`PROTO-API-03` (Typed `EventTopic<T>`, `HookKey<P>`, & Payloads)**: Mirrors `CTR-EVT-02` and `CTR-HOOK-02` with compile-time payload binding. `SessionDeletedEvent` and `topics::SESSION_DELETED` mirror the canonical `session.deleted` registration in `CTR-EVT-02`; `OperationMessage` and `topics::OPERATION_MESSAGE` mirror the root/global `operation.message` registration. `StatusBarUpdatedEvent` and its topic shape remain unchanged; exact scoped attach/activity invalidations and the root/global `live_session_count` invalidation follow `CTR-EVT-02`.
+- `record(&self, event: ChildDisplayEvent<'_>)`
+
+### `PROTO-API-03` — Event and hook bindings
+
+`CTR-EVT-02` and `CTR-HOOK-02` own registration, delivery and error policy. The `topics` and `hooks` tables give the corresponding typed Protocol bindings. Scoped attach and activity invalidations and global `live_session_count` invalidation follow `CTR-EVT-02`.
 
 `ModelCatalogUpdatedEvent` and `topics::MODELS_UPDATED` mirror the root/global `models.updated` registration in `CTR-EVT-02`; the event is distinct from `OperationMessage` and carries no operation correlation.
 
 The `llm.response.chunk` and `llm.response.completed` payloads carry the optional `llm_call_id` identity for one actual provider-method invocation. Every answer-text chunk and its accepted completion from the same invocation use the same ID; distinct invocations within one root or child execution use distinct IDs. An ID is meaningful only with the existing payload `session_id`, `agent_id`, and `turn_id` plus the exact existing `Turn Scope` (`EventEnvelope.scope_id`) and its `EventEnvelope.scope_lineage`; it is execution-scoped, not globally unique, and equal bare integers from different executions do not correlate. A completion synthesized without a provider-method invocation has no ID. The field does not alter the envelope, topic delivery, or any other event or response DTO.
 
-```rust
-// Spec: PROTO-API-03
-use rcode_core::{DeliveryMode, EventTopic, HookErrorPolicy, HookKey};
+#### Session and turn events
 
-// --- Event Payloads ---
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SessionCreatedEvent {
-    pub meta: SessionMeta,
-    pub scope_id: rcode_core::ScopeId,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub operation_id: Option<OperationId>,
-}
+| Type | Fields or variants | Rules |
+| :--- | :--- | :--- |
+| `SessionCreatedEvent` · Wire | `meta: SessionMeta`; `scope_id: ScopeId`; `operation_id: Option<OperationId>` (omit) |  |
+| `SessionClosedEvent` · Wire | `session_id: SessionId`; `reason: String`; `operation_id: Option<OperationId>` (omit) |  |
+| `SessionDeletedEvent` · Wire | `session_id: SessionId`; `operation_id: Option<OperationId>` (omit) |  |
+| `SessionMetadataUpdatedEvent` · Wire | `meta: SessionMeta`; `operation_id: Option<OperationId>` (omit) |  |
+| `TurnSubmittedEvent` · Wire | `session_id: SessionId`; `turn_id: TurnId`; `input: String`; `source_frontend: String`; `operation_id: Option<OperationId>` (omit) |  |
+| `TurnStartedEvent` · Wire | `session_id: SessionId`; `agent_id: AgentId`; `turn_id: TurnId`; `config_version: u64`; `operation_id: Option<OperationId>` (omit) |  |
+| `TurnCompletionStatus` (enum) · Wire | `Completed, ShortCircuited, Cancelled, MaxIterationsReached, Failed` | `snake_case` variants. |
+| `TurnCompletedEvent` · Wire | `session_id: SessionId`; `agent_id: AgentId`; `turn_id: TurnId`; `status: TurnCompletionStatus`; `final_content: Option<String>`; `error: Option<String>`; `total_usage: TokenUsage`; `turn_metrics: Option<TurnMetricsView>` (omit); `operation_id: Option<OperationId>` (omit) |  |
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SessionClosedEvent {
-    pub session_id: SessionId,
-    pub reason: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub operation_id: Option<OperationId>,
-}
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SessionDeletedEvent {
-    pub session_id: SessionId,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub operation_id: Option<OperationId>,
-}
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SessionMetadataUpdatedEvent {
-    pub meta: SessionMeta,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub operation_id: Option<OperationId>,
-}
+#### Child and mailbox events
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TurnSubmittedEvent {
-    pub session_id: SessionId,
-    pub turn_id: TurnId,
-    pub input: String,
-    pub source_frontend: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub operation_id: Option<OperationId>,
-}
+| Type | Fields or variants | Rules |
+| :--- | :--- | :--- |
+| `SubagentSpawnedEvent` · Wire | `session_id: SessionId`; `parent_agent_id: AgentId`; `child_agent_id: AgentId`; `depth: u32`; `context_mode: ContextMode`; `task_summary: String`; `operation_id: Option<OperationId>` (omit) |  |
+| `SubagentCompletedEvent` · Wire | `session_id: SessionId`; `parent_agent_id: AgentId`; `child_agent_id: AgentId`; `status: TurnCompletionStatus`; `output: String`; `total_usage: TokenUsage`; `turn_metrics: Option<TurnMetricsView>` (omit); `operation_id: Option<OperationId>` (omit) |  |
+| `AgentMailboxMessage` · Wire | `session_id: SessionId`; `from: AgentId`; `to: AgentId`; `kind: String`; `body: String` |  |
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TurnStartedEvent {
-    pub session_id: SessionId,
-    pub agent_id: AgentId,
-    pub turn_id: TurnId,
-    pub config_version: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub operation_id: Option<OperationId>,
-}
+#### Provider events
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TurnCompletionStatus { Completed, ShortCircuited, Cancelled, MaxIterationsReached, Failed }
+| Type | Fields or variants | Rules |
+| :--- | :--- | :--- |
+| `LlmRequestSentEvent` · Wire | `session_id: SessionId`; `agent_id: AgentId`; `turn_id: TurnId`; `provider: String`; `model: String`; `message_count: usize`; `tool_count: usize` |  |
+| `LlmResponseChunkEvent` · Wire | `session_id: SessionId`; `agent_id: AgentId`; `llm_call_id: Option<u64>` (omit); `turn_id: TurnId`; `delta: String` |  |
+| `LlmThinkingChunkEvent` · Wire | `session_id: SessionId`; `agent_id: AgentId`; `turn_id: TurnId`; `delta: String` |  |
+| `LlmResponseCompletedEvent` · Wire | `session_id: SessionId`; `agent_id: AgentId`; `turn_id: TurnId`; `llm_call_id: Option<u64>` (omit); `message: DialogMessage`; `finish_reason: FinishReason`; `usage: TokenUsage` | `message`: Committed assistant message, including any persisted display or native metadata. |
+| `LlmErrorEvent` · Wire | `session_id: SessionId`; `agent_id: AgentId`; `turn_id: TurnId`; `provider: String`; `message: String`; `retryable: bool` |  |
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TurnCompletedEvent {
-    pub session_id: SessionId,
-    pub agent_id: AgentId,
-    pub turn_id: TurnId,
-    pub status: TurnCompletionStatus,
-    pub final_content: Option<String>,
-    pub error: Option<String>,
-    pub total_usage: TokenUsage,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub turn_metrics: Option<TurnMetricsView>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub operation_id: Option<OperationId>,
-}
+#### Tool events
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SubagentSpawnedEvent {
-    pub session_id: SessionId,
-    pub parent_agent_id: AgentId,
-    pub child_agent_id: AgentId,
-    pub depth: u32,
-    pub context_mode: ContextMode,
-    pub task_summary: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub operation_id: Option<OperationId>,
-}
+| Type | Fields or variants | Rules |
+| :--- | :--- | :--- |
+| `ToolBatchRequestedEvent` · Wire | `session_id: SessionId`; `agent_id: AgentId`; `turn_id: TurnId`; `batch_id: String`; `calls: Vec<ToolCallRequest>` |  |
+| `ToolCallStartedEvent` · Wire | `session_id: SessionId`; `agent_id: AgentId`; `turn_id: TurnId`; `call: ToolCallRequest` |  |
+| `ToolOutputChunkEvent` · Wire | `session_id: SessionId`; `agent_id: AgentId`; `turn_id: TurnId`; `call_id: String`; `stream: String`; `chunk: String` | `stream`: `stdout` or `stderr`. |
+| `ToolCallCompletedEvent` · Wire | `session_id: SessionId`; `agent_id: AgentId`; `turn_id: TurnId`; `result: ToolCallResult`; `duration_ms: u64` |  |
+| `ToolBatchCompletedEvent` · Wire | `session_id: SessionId`; `agent_id: AgentId`; `turn_id: TurnId`; `batch_id: String`; `results: Vec<ToolCallResult>` | `results`: Ordered 1:1 with the original `ToolBatchRequestedEvent::calls`. |
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SubagentCompletedEvent {
-    pub session_id: SessionId,
-    pub parent_agent_id: AgentId,
-    pub child_agent_id: AgentId,
-    pub status: TurnCompletionStatus,
-    pub output: String,
-    pub total_usage: TokenUsage,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub turn_metrics: Option<TurnMetricsView>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub operation_id: Option<OperationId>,
-}
+#### Presentation and operation events
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AgentMailboxMessage {
-    pub session_id: SessionId,
-    pub from: AgentId,
-    pub to: AgentId,
-    pub kind: String,
-    pub body: String,
-}
+| Type | Fields or variants | Rules |
+| :--- | :--- | :--- |
+| `FrontendOutputDisplayEvent` · Wire | `session_id: Option<SessionId>`; `content: String`; `is_stream_chunk: bool` |  |
+| `FrontendPresentationEvent` · Wire | `session_id: SessionId`; `presentation: Presentation` |  |
+| `ActivityCompletedEvent` · Wire | `operation_id: OperationId`; `kind: String`; `status: ActivityStatus`; `session_id: Option<SessionId>` (local) | `kind`: Stable owner-defined code; never command text or user-controlled content. `session_id`: Internal session-routing key; it is never serialized or exposed on the wire. |
+| `OperationMessage` | `operation_id: Option<OperationId>`; `kind: &'static str`; `source: OperationSource`; `status: ActivityStatus`; `content: String` | One safe root/global operation summary; source identity is trusted provenance, not an actor ID. `kind`: Required, stable producer-supplied identifier from the closed `PROTO-API-12` list. |
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LlmRequestSentEvent {
-    pub session_id: SessionId,
-    pub agent_id: AgentId,
-    pub turn_id: TurnId,
-    pub provider: String,
-    pub model: String,
-    pub message_count: usize,
-    pub tool_count: usize,
-}
+#### Hook payloads
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LlmResponseChunkEvent {
-    pub session_id: SessionId,
-    pub agent_id: AgentId,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub llm_call_id: Option<u64>,
-    pub turn_id: TurnId,
-    pub delta: String,
-}
+| Type | Fields or variants | Rules |
+| :--- | :--- | :--- |
+| `TurnInputHookPayload` | `session_id: SessionId`; `turn_id: TurnId`; `input: String`; `short_circuit_reply: Option<String>` |  |
+| `TurnCompleteHookPayload` | `event: TurnCompletedEvent` |  |
+| `SubagentSpawnHookPayload` | `request: SubagentSpec`; `deny_reason: Option<String>` |  |
+| `SubagentResultHookPayload` | `result: SubagentResult` |  |
+| `LlmRequestHookPayload` | `session_id: SessionId`; `agent_id: AgentId`; `turn_id: TurnId`; `request: LlmRequest`; `short_circuit_response: Option<LlmResponse>` |  |
+| `LlmResponseHookPayload` | `session_id: SessionId`; `agent_id: AgentId`; `turn_id: TurnId`; `response: LlmResponse` |  |
+| `LlmErrorHookPayload` | `event: LlmErrorEvent` |  |
+| `ToolExecuteHookPayload` | `session_id: SessionId`; `agent_id: AgentId`; `turn_id: TurnId`; `call: ToolCallRequest`; `short_circuit_result: Option<ToolCallResult>` |  |
+| `ToolResultHookPayload` | `session_id: SessionId`; `agent_id: AgentId`; `turn_id: TurnId`; `result: ToolCallResult` |  |
+| `ToolErrorHookPayload` | `session_id: SessionId`; `agent_id: AgentId`; `turn_id: TurnId`; `call_id: String`; `tool_name: String`; `error: String` |  |
+| `FrontendOutputHookPayload` | `session_id: Option<SessionId>`; `content: String`; `is_stream_chunk: bool` |  |
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LlmThinkingChunkEvent {
-    pub session_id: SessionId,
-    pub agent_id: AgentId,
-    pub turn_id: TurnId,
-    pub delta: String,
-}
+#### Invalidation events
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LlmResponseCompletedEvent {
-    pub session_id: SessionId,
-    pub agent_id: AgentId,
-    pub turn_id: TurnId,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub llm_call_id: Option<u64>,
-    /// Committed assistant message, including any persisted display or native metadata.
-    pub message: DialogMessage,
-    pub finish_reason: FinishReason,
-    pub usage: TokenUsage,
-}
+| Type | Fields or variants | Rules |
+| :--- | :--- | :--- |
+| `StatusBarUpdatedEvent` · Wire | `session_id: Option<SessionId>`; `key: Option<String>` |  |
+| `ModelCatalogUpdatedEvent` · Wire | `provider_id: String`; `generation: u64`; `count: u64` | Reject unknown fields. Public metadata-only update for one committed provider model catalog. `provider_id`: Configured provider instance ID, not the adapter kind. |
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LlmErrorEvent {
-    pub session_id: SessionId,
-    pub agent_id: AgentId,
-    pub turn_id: TurnId,
-    pub provider: String,
-    pub message: String,
-    pub retryable: bool,
-}
+| `topics` constant | Name | Value type | Delivery |
+| :--- | :--- | :--- | :--- |
+| `SESSION_CREATED` | `session.created` | `SessionCreatedEvent` | `Reliable` |
+| `SESSION_CLOSED` | `session.closed` | `SessionClosedEvent` | `Reliable` |
+| `SESSION_DELETED` | `session.deleted` | `SessionDeletedEvent` | `Reliable` |
+| `SESSION_METADATA_UPDATED` | `session.metadata_updated` | `SessionMetadataUpdatedEvent` | `Reliable` |
+| `SESSION_TURN_SUBMITTED` | `session.turn.submitted` | `TurnSubmittedEvent` | `Reliable` |
+| `SESSION_TURN_STARTED` | `session.turn.started` | `TurnStartedEvent` | `Broadcast` |
+| `SESSION_TURN_COMPLETED` | `session.turn.completed` | `TurnCompletedEvent` | `Reliable` |
+| `AGENT_SUBAGENT_SPAWNED` | `agent.subagent.spawned` | `SubagentSpawnedEvent` | `Reliable` |
+| `AGENT_SUBAGENT_COMPLETED` | `agent.subagent.completed` | `SubagentCompletedEvent` | `Reliable` |
+| `AGENT_MAILBOX_MESSAGE` | `agent.mailbox.message` | `AgentMailboxMessage` | `Reliable` |
+| `LLM_REQUEST_SENT` | `llm.request.sent` | `LlmRequestSentEvent` | `Broadcast` |
+| `LLM_RESPONSE_CHUNK` | `llm.response.chunk` | `LlmResponseChunkEvent` | `Broadcast` |
+| `LLM_THINKING_CHUNK` | `llm.thinking.chunk` | `LlmThinkingChunkEvent` | `Broadcast` |
+| `LLM_RESPONSE_COMPLETED` | `llm.response.completed` | `LlmResponseCompletedEvent` | `Broadcast` |
+| `LLM_ERROR` | `llm.error` | `LlmErrorEvent` | `Broadcast` |
+| `TOOL_BATCH_REQUESTED` | `tool.batch.requested` | `ToolBatchRequestedEvent` | `Broadcast` |
+| `TOOL_CALL_STARTED` | `tool.call.started` | `ToolCallStartedEvent` | `Broadcast` |
+| `TOOL_CALL_OUTPUT_CHUNK` | `tool.call.output_chunk` | `ToolOutputChunkEvent` | `Broadcast` |
+| `TOOL_CALL_COMPLETED` | `tool.call.completed` | `ToolCallCompletedEvent` | `Broadcast` |
+| `TOOL_BATCH_COMPLETED` | `tool.batch.completed` | `ToolBatchCompletedEvent` | `Broadcast` |
+| `FRONTEND_OUTPUT_DISPLAY` | `frontend.output.display` | `FrontendOutputDisplayEvent` | `Broadcast` |
+| `FRONTEND_PRESENTATION` | `frontend.presentation` | `FrontendPresentationEvent` | `Broadcast` |
+| `STATUS_BAR_UPDATED` | `status_bar.updated` | `StatusBarUpdatedEvent` | `Broadcast` |
+| `ACTIVITY_COMPLETED` | `activity.completed` | `ActivityCompletedEvent` | `Broadcast` |
+| `OPERATION_MESSAGE` | `operation.message` | `OperationMessage` | `Broadcast` |
+| `MODELS_UPDATED` | `models.updated` | `ModelCatalogUpdatedEvent` | `Broadcast` |
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ToolBatchRequestedEvent {
-    pub session_id: SessionId,
-    pub agent_id: AgentId,
-    pub turn_id: TurnId,
-    pub batch_id: String,
-    pub calls: Vec<ToolCallRequest>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ToolCallStartedEvent {
-    pub session_id: SessionId,
-    pub agent_id: AgentId,
-    pub turn_id: TurnId,
-    pub call: ToolCallRequest,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ToolOutputChunkEvent {
-    pub session_id: SessionId,
-    pub agent_id: AgentId,
-    pub turn_id: TurnId,
-    pub call_id: String,
-    pub stream: String, // "stdout" | "stderr"
-    pub chunk: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ToolCallCompletedEvent {
-    pub session_id: SessionId,
-    pub agent_id: AgentId,
-    pub turn_id: TurnId,
-    pub result: ToolCallResult,
-    pub duration_ms: u64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ToolBatchCompletedEvent {
-    pub session_id: SessionId,
-    pub agent_id: AgentId,
-    pub turn_id: TurnId,
-    pub batch_id: String,
-    /// Ordered 1:1 with the original `ToolBatchRequestedEvent::calls`.
-    pub results: Vec<ToolCallResult>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FrontendOutputDisplayEvent {
-    pub session_id: Option<SessionId>,
-    pub content: String,
-    pub is_stream_chunk: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FrontendPresentationEvent {
-    pub session_id: SessionId,
-    pub presentation: Presentation,
-}
-
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ActivityCompletedEvent {
-    pub operation_id: OperationId,
-    /// Stable owner-defined code; never command text or user-controlled content.
-    pub kind: String,
-    pub status: ActivityStatus,
-    /// Internal session-routing key; it is never serialized or exposed on the wire.
-    #[serde(skip)]
-    pub session_id: Option<SessionId>,
-}
-
-/// One safe root/global operation summary; source identity is trusted provenance, not an actor ID.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct OperationMessage {
-    pub operation_id: Option<OperationId>,
-    /// Required, stable producer-supplied identifier from the closed `PROTO-API-12` list.
-    pub kind: &'static str,
-    pub source: OperationSource,
-    pub status: ActivityStatus,
-    pub content: String,
-}
-
-// --- Hook Payloads ---
-#[derive(Debug, Clone)]
-pub struct TurnInputHookPayload {
-    pub session_id: SessionId,
-    pub turn_id: TurnId,
-    pub input: String,
-    pub short_circuit_reply: Option<String>,
-}
-
-#[derive(Debug, Clone)]
-pub struct TurnCompleteHookPayload {
-    pub event: TurnCompletedEvent,
-}
-
-#[derive(Debug, Clone)]
-pub struct SubagentSpawnHookPayload {
-    pub request: SubagentSpec,
-    pub deny_reason: Option<String>,
-}
-
-#[derive(Debug, Clone)]
-pub struct SubagentResultHookPayload {
-    pub result: SubagentResult,
-}
-
-#[derive(Debug, Clone)]
-pub struct LlmRequestHookPayload {
-    pub session_id: SessionId,
-    pub agent_id: AgentId,
-    pub turn_id: TurnId,
-    pub request: LlmRequest,
-    pub short_circuit_response: Option<LlmResponse>,
-}
-
-#[derive(Debug, Clone)]
-pub struct LlmResponseHookPayload {
-    pub session_id: SessionId,
-    pub agent_id: AgentId,
-    pub turn_id: TurnId,
-    pub response: LlmResponse,
-}
-
-#[derive(Debug, Clone)]
-pub struct LlmErrorHookPayload {
-    pub event: LlmErrorEvent,
-}
-
-#[derive(Debug, Clone)]
-pub struct ToolExecuteHookPayload {
-    pub session_id: SessionId,
-    pub agent_id: AgentId,
-    pub turn_id: TurnId,
-    pub call: ToolCallRequest,
-    pub short_circuit_result: Option<ToolCallResult>,
-}
-
-#[derive(Debug, Clone)]
-pub struct ToolResultHookPayload {
-    pub session_id: SessionId,
-    pub agent_id: AgentId,
-    pub turn_id: TurnId,
-    pub result: ToolCallResult,
-}
-
-#[derive(Debug, Clone)]
-pub struct ToolErrorHookPayload {
-    pub session_id: SessionId,
-    pub agent_id: AgentId,
-    pub turn_id: TurnId,
-    pub call_id: String,
-    pub tool_name: String,
-    pub error: String,
-}
-
-#[derive(Debug, Clone)]
-pub struct FrontendOutputHookPayload {
-    pub session_id: Option<SessionId>,
-    pub content: String,
-    pub is_stream_chunk: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StatusBarUpdatedEvent {
-    pub session_id: Option<SessionId>,
-    pub key: Option<String>,
-}
-
-/// Public metadata-only update for one committed provider model catalog.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ModelCatalogUpdatedEvent {
-    /// Configured provider instance ID, not the adapter kind.
-    pub provider_id: String,
-    pub generation: u64,
-    pub count: u64,
-}
-
-pub mod topics {
-    use super::*;
-    pub const SESSION_CREATED: EventTopic<SessionCreatedEvent> = EventTopic::new("session.created", DeliveryMode::Reliable);
-    pub const SESSION_CLOSED: EventTopic<SessionClosedEvent> = EventTopic::new("session.closed", DeliveryMode::Reliable);
-    pub const SESSION_DELETED: EventTopic<SessionDeletedEvent> = EventTopic::new("session.deleted", DeliveryMode::Reliable);
-    pub const SESSION_METADATA_UPDATED: EventTopic<SessionMetadataUpdatedEvent> = EventTopic::new("session.metadata_updated", DeliveryMode::Reliable);
-    pub const SESSION_TURN_SUBMITTED: EventTopic<TurnSubmittedEvent> = EventTopic::new("session.turn.submitted", DeliveryMode::Reliable);
-    pub const SESSION_TURN_STARTED: EventTopic<TurnStartedEvent> = EventTopic::new("session.turn.started", DeliveryMode::Broadcast);
-    pub const SESSION_TURN_COMPLETED: EventTopic<TurnCompletedEvent> = EventTopic::new("session.turn.completed", DeliveryMode::Reliable);
-    pub const AGENT_SUBAGENT_SPAWNED: EventTopic<SubagentSpawnedEvent> = EventTopic::new("agent.subagent.spawned", DeliveryMode::Reliable);
-    pub const AGENT_SUBAGENT_COMPLETED: EventTopic<SubagentCompletedEvent> = EventTopic::new("agent.subagent.completed", DeliveryMode::Reliable);
-    pub const AGENT_MAILBOX_MESSAGE: EventTopic<AgentMailboxMessage> = EventTopic::new("agent.mailbox.message", DeliveryMode::Reliable);
-    pub const LLM_REQUEST_SENT: EventTopic<LlmRequestSentEvent> = EventTopic::new("llm.request.sent", DeliveryMode::Broadcast);
-    pub const LLM_RESPONSE_CHUNK: EventTopic<LlmResponseChunkEvent> = EventTopic::new("llm.response.chunk", DeliveryMode::Broadcast);
-    pub const LLM_THINKING_CHUNK: EventTopic<LlmThinkingChunkEvent> = EventTopic::new("llm.thinking.chunk", DeliveryMode::Broadcast);
-    pub const LLM_RESPONSE_COMPLETED: EventTopic<LlmResponseCompletedEvent> = EventTopic::new("llm.response.completed", DeliveryMode::Broadcast);
-    pub const LLM_ERROR: EventTopic<LlmErrorEvent> = EventTopic::new("llm.error", DeliveryMode::Broadcast);
-    pub const TOOL_BATCH_REQUESTED: EventTopic<ToolBatchRequestedEvent> = EventTopic::new("tool.batch.requested", DeliveryMode::Broadcast);
-    pub const TOOL_CALL_STARTED: EventTopic<ToolCallStartedEvent> = EventTopic::new("tool.call.started", DeliveryMode::Broadcast);
-    pub const TOOL_CALL_OUTPUT_CHUNK: EventTopic<ToolOutputChunkEvent> = EventTopic::new("tool.call.output_chunk", DeliveryMode::Broadcast);
-    pub const TOOL_CALL_COMPLETED: EventTopic<ToolCallCompletedEvent> = EventTopic::new("tool.call.completed", DeliveryMode::Broadcast);
-    pub const TOOL_BATCH_COMPLETED: EventTopic<ToolBatchCompletedEvent> = EventTopic::new("tool.batch.completed", DeliveryMode::Broadcast);
-    pub const FRONTEND_OUTPUT_DISPLAY: EventTopic<FrontendOutputDisplayEvent> = EventTopic::new("frontend.output.display", DeliveryMode::Broadcast);
-    pub const FRONTEND_PRESENTATION: EventTopic<FrontendPresentationEvent> = EventTopic::new("frontend.presentation", DeliveryMode::Broadcast);
-    pub const STATUS_BAR_UPDATED: EventTopic<StatusBarUpdatedEvent> = EventTopic::new("status_bar.updated", DeliveryMode::Broadcast);
-    pub const ACTIVITY_COMPLETED: EventTopic<ActivityCompletedEvent> = EventTopic::new("activity.completed", DeliveryMode::Broadcast);
-    pub const OPERATION_MESSAGE: EventTopic<OperationMessage> = EventTopic::new("operation.message", DeliveryMode::Broadcast);
-    pub const MODELS_UPDATED: EventTopic<ModelCatalogUpdatedEvent> = EventTopic::new("models.updated", DeliveryMode::Broadcast);
-}
-
-pub mod hooks {
-    use super::*;
-    pub const SESSION_BEFORE_TURN: HookKey<TurnInputHookPayload> = HookKey::new("session.before_turn", HookErrorPolicy::FailFast);
-    pub const SESSION_AFTER_TURN: HookKey<TurnCompleteHookPayload> = HookKey::new("session.after_turn", HookErrorPolicy::IsolateAndLog);
-    pub const AGENT_BEFORE_SUBAGENT_SPAWN: HookKey<SubagentSpawnHookPayload> = HookKey::new("agent.before_subagent_spawn", HookErrorPolicy::FailFast);
-    pub const AGENT_AFTER_SUBAGENT_COMPLETE: HookKey<SubagentResultHookPayload> = HookKey::new("agent.after_subagent_complete", HookErrorPolicy::IsolateAndLog);
-    pub const LLM_BEFORE_REQUEST: HookKey<LlmRequestHookPayload> = HookKey::new("llm.before_request", HookErrorPolicy::FailFast);
-    pub const LLM_AFTER_RESPONSE: HookKey<LlmResponseHookPayload> = HookKey::new("llm.after_response", HookErrorPolicy::FailFast);
-    pub const LLM_ON_ERROR: HookKey<LlmErrorHookPayload> = HookKey::new("llm.on_error", HookErrorPolicy::IsolateAndLog);
-    pub const TOOL_BEFORE_EXECUTE: HookKey<ToolExecuteHookPayload> = HookKey::new("tool.before_execute", HookErrorPolicy::FailFast);
-    pub const TOOL_AFTER_EXECUTE: HookKey<ToolResultHookPayload> = HookKey::new("tool.after_execute", HookErrorPolicy::FailFast);
-    pub const TOOL_ON_ERROR: HookKey<ToolErrorHookPayload> = HookKey::new("tool.on_error", HookErrorPolicy::IsolateAndLog);
-    pub const FRONTEND_ON_OUTPUT_DISPLAY: HookKey<FrontendOutputHookPayload> = HookKey::new("frontend.on_output_display", HookErrorPolicy::IsolateAndLog);
-}
-```
-
+| `hooks` constant | Name | Value type | Error policy |
+| :--- | :--- | :--- | :--- |
+| `SESSION_BEFORE_TURN` | `session.before_turn` | `TurnInputHookPayload` | `FailFast` |
+| `SESSION_AFTER_TURN` | `session.after_turn` | `TurnCompleteHookPayload` | `IsolateAndLog` |
+| `AGENT_BEFORE_SUBAGENT_SPAWN` | `agent.before_subagent_spawn` | `SubagentSpawnHookPayload` | `FailFast` |
+| `AGENT_AFTER_SUBAGENT_COMPLETE` | `agent.after_subagent_complete` | `SubagentResultHookPayload` | `IsolateAndLog` |
+| `LLM_BEFORE_REQUEST` | `llm.before_request` | `LlmRequestHookPayload` | `FailFast` |
+| `LLM_AFTER_RESPONSE` | `llm.after_response` | `LlmResponseHookPayload` | `FailFast` |
+| `LLM_ON_ERROR` | `llm.on_error` | `LlmErrorHookPayload` | `IsolateAndLog` |
+| `TOOL_BEFORE_EXECUTE` | `tool.before_execute` | `ToolExecuteHookPayload` | `FailFast` |
+| `TOOL_AFTER_EXECUTE` | `tool.after_execute` | `ToolResultHookPayload` | `FailFast` |
+| `TOOL_ON_ERROR` | `tool.on_error` | `ToolErrorHookPayload` | `IsolateAndLog` |
+| `FRONTEND_ON_OUTPUT_DISPLAY` | `frontend.on_output_display` | `FrontendOutputHookPayload` | `IsolateAndLog` |
 
 `models.updated` is published under the root `Scope` after a successful per-provider catalog snapshot is committed and readable through `ProviderRegistry`; `generation` identifies that committed snapshot and `count` is its model-row count. Publish no event for failed, cancelled, stale, or superseded discovery. It carries no model IDs, endpoint, headers, credentials, or operation ID; daemon and other consumers receive it only through their existing explicit global event selection, never by matching `provider_id` to a session.
 Operation-message semantics (`PROTO-API-03`, `PROTO-API-12`): `operation.message` is one typed, root/global Protocol `Broadcast`, with exact public projection `{ operation_id?, source_id, kind, status, content }` and no session-routing key. `kind` is required, a stable producer-supplied built-in ID from the single canonical list in `PROTO-API-12`, and is never user-controlled. `source_id` is required, stable, opaque trusted origin-instance provenance: examples include `plain:<instance>`, `tui:<instance>`, and `rpc:<connection>` for active clients, and `internal`, `watcher`, `signal`, `tool:<opaque-instance>`, or `agent:<opaque-instance>` when applicable. Trusted ingress/composition assigns it; untrusted request fields, command arguments, and metadata MUST NOT supply or replace it. It never contains a raw `AgentId` or other raw actor ID. Daemon subscription acknowledgement exposes the subscribing connection's own `source_id`; clients may compare locally, but Protocol/EventBus and daemon do not compute `is_self`, compare viewers, or add viewer pronouns. The ID is descriptive only: it grants no origin authorization and is not used to deduplicate, coalesce, or retry messages.
@@ -809,173 +318,57 @@ The outer operation owner creates at most one concise, neutral, actionable `mess
 
 Status invalidation authority (`PROTO-API-03`, `CTR-EVT-02`): `StatusBarUpdatedEvent` remains value-free and unchanged. A real runtime attach publishes `StatusBarUpdatedEvent { session_id: Some(attached_session_id), key: None }` under that exact `Session Scope`, in addition to the separate root-scoped live-membership invalidation; an already-live attach no-op emits neither attach invalidation nor `session.created`. On an actual change to the runtime worker's queued-or-running busy boolean, the runtime may publish `StatusBarUpdatedEvent { session_id: Some(session_id), key: Some("session_state") }` under the affected `Session Scope`; it carries no state value and is not gated on a selected template, a watch, or a registered provider. A bar watch may derive a value-free repaint hint from this canonical scoped event but MUST NOT replace it. Existing create, close, metadata, and root-completion lifecycle-to-status bridges remain in force, without duplicate invalidations for the same change. The root/global live-count invalidation remains exactly `StatusBarUpdatedEvent { session_id: None, key: Some("live_session_count") }`, only for observable process-local live-membership changes; it carries no count or session IDs and is not a provider value.
 For new live-incarnation status GET/watch correlation only (not legacy `status.updated` routing), accept a session-scoped envelope only when its `scope_id` is the authoritative current `Session Scope` or its existing `scope_lineage` verifies that same scope as the publisher's session ancestor. A bare `SessionId`, metadata equality, event-ID order, or arbitrary descendant `scope_id` is not an incarnation match.
-- **`PROTO-API-04` (Structured JSON `Tool` Trait, `ToolRegistry`, & `ToolExecutor`)**:
-```rust
-// Spec: PROTO-API-04
-use rcode_core::{CoreResult, Scope};
+### `PROTO-API-04` — Tools and registry visibility
+| Type | Fields or variants | Rules |
+| :--- | :--- | :--- |
+| `ParamType` (enum) · Wire | `String`; `Integer`; `Number`; `Boolean`; `Array`; `Object` | `snake_case` variants. |
+| `ParameterSpec` · Wire | `name: String`; `description: String`; `param_type: ParamType`; `required: bool`; `default: Option<Value>` |  |
+| `ToolDefinition` · Wire | `name: String`; `description: String`; `parameters: Vec<ParameterSpec>`; `raw_json_schema: Option<Value>` (omit) | `raw_json_schema`: Optional raw JSON Schema override for complex nested parameters. |
+| `ToolDefinitionError` (enum) | `InvalidDefinition`; `InvalidArguments` |  |
+| `ToolVisibility` (enum) | `Visible`; `Hidden` | Only visible tools participate in future lookups. Hiding preserves registration and existing calls (`PROTO-INV-03`). |
+| `ToolReservation` | Opaque | Cloneable registry-lifetime reservation. |
+| `ToolRegistry` | Opaque | Thread-safe tool registry with a default constructor. |
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ParamType {
-    String,
-    Integer,
-    Number,
-    Boolean,
-    Array,
-    Object,
-}
+`ToolDefinitionError` implements `Display` and `std::error::Error`.
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ParameterSpec {
-    pub name: String,
-    pub description: String,
-    pub param_type: ParamType,
-    pub required: bool,
-    pub default: Option<Value>,
-}
+**`ToolDefinition`**
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ToolDefinition {
-    pub name: String,
-    pub description: String,
-    pub parameters: Vec<ParameterSpec>,
-    /// Optional raw JSON Schema override for complex nested parameters.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub raw_json_schema: Option<Value>,
-}
+| Signature | Contract |
+| :--- | :--- |
+| `validate(&self) -> Result<(), ToolDefinitionError>` | Validates this descriptor and its defaults without parsing caller-supplied arguments. |
+| `normalize_arguments(&self, arguments: serde_json::Map<String, Value>) -> Result<serde_json::Map<String, Value>, ToolDefinitionError>` | Validates this descriptor, normalizes the owned input, and validates supplied and injected values. |
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ToolDefinitionError {
-    InvalidDefinition,
-    InvalidArguments,
-}
+**`Tool`** (trait, `Send + Sync`)
 
-impl std::fmt::Display for ToolDefinitionError;
-impl std::error::Error for ToolDefinitionError;
+| Signature | Contract |
+| :--- | :--- |
+| `definition(&self) -> ToolDefinition` |  |
+| `async execute(&self, scope: &Scope, workspace_policy: &WorkspacePolicy, args: serde_json::Map<String, Value>) -> CoreResult<String>` | Executes the tool. `workspace_policy` is the caller-captured effective policy snapshot for this call, supplied explicitly by the executor; the `Scope` remains the source from which that live policy was captured and the source for cancellation, agent context, turn state, and services, but the snapshot itself is passed separately rather than read again here. |
 
-impl ToolDefinition {
-    /// Validates this descriptor and its defaults without parsing caller-supplied arguments.
-    pub fn validate(&self) -> Result<(), ToolDefinitionError>;
-    /// Validates this descriptor, normalizes the owned input, and validates supplied and injected values.
-    pub fn normalize_arguments(
-        &self,
-        arguments: serde_json::Map<String, Value>,
-    ) -> Result<serde_json::Map<String, Value>, ToolDefinitionError>;
-}
+**`ToolRegistry`**
 
-#[async_trait::async_trait]
-pub trait Tool: Send + Sync {
-    fn definition(&self) -> ToolDefinition;
-    /// Executes the tool. `workspace_policy` is the caller-captured effective policy snapshot for
-    /// this call, supplied explicitly by the executor; the `Scope` remains the source from which
-    /// that live policy was captured and the source for cancellation, agent context, turn state,
-    /// and services, but the snapshot itself is passed separately rather than read again here.
-    async fn execute(
-        &self,
-        scope: &Scope,
-        workspace_policy: &WorkspacePolicy,
-        args: serde_json::Map<String, Value>,
-    ) -> CoreResult<String>;
-}
+| Signature | Contract |
+| :--- | :--- |
+| `new() -> Self` | Construct an empty registry. |
+| `reserve(&self, name: &str) -> CoreResult<ToolReservation>` | Claim an unused name exclusively for the registry lifetime; never overwrite. |
+| `register(&self, tool: Arc<dyn Tool>) -> CoreResult<()>` | Register an unreserved visible tool. Invalid definitions return value-free `CoreError::External` (`PROTO-INV-03`). |
+| `register_reserved(&self, reservation: &ToolReservation, tool: Arc<dyn Tool>, visibility: ToolVisibility) -> CoreResult<()>` | Bind the sole callable to its matching reservation; same validation and failure rules. |
+| `set_visibility(&self, reservation: &ToolReservation, visibility: ToolVisibility) -> CoreResult<()>` | Require a local reservation with a callable. Affect only future lookups. |
+| `set_visibility_batch(&self, updates: &[(&ToolReservation, ToolVisibility)]) -> CoreResult<()>` | Atomic for concurrent readers. Reject foreign, unbound or duplicate names without changing visibility. Empty input is a no-op. Returned handles and active calls are unaffected. |
+| `is_registered(&self, name: &str) -> bool` | Whether `name` has a callable registration, regardless of visibility. |
+| `is_reserved(&self, name: &str) -> bool` | Whether `name` is reserved, regardless of whether it has a callable registration. |
+| `get(&self, name: &str) -> Option<Arc<dyn Tool>>` | Visible, valid and name-matching only. |
+| `get_with_definition(&self, name: &str) -> Option<(Arc<dyn Tool>, ToolDefinition)>` | Same filter; return the handle with its exact sampled definition, validated outside registry locks. |
+| `list(&self) -> Vec<String>` | Matching names in ascending order. |
+| `definitions(&self, allowlist: Option<&[String]>) -> Vec<ToolDefinition>` | Current matching definitions, restricted by the optional allowlist. |
 
-/// Visibility of a callable tool registration for future registry lookups.
-///
-/// Spec: PROTO-API-04, PROTO-INV-03
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ToolVisibility {
-    /// Returned by `get`/`list`/`definitions` and callable by future tool calls.
-    Visible,
-    /// Registered but omitted from every lookup; calls that already resolved the tool continue.
-    Hidden,
-}
+**`ToolExecutor`** (trait, `Send + Sync`)
 
-/// Opaque, registry-lifetime ownership handle returned by `ToolRegistry::reserve`.
-///
-/// Spec: PROTO-API-04, PROTO-INV-03
-#[derive(Debug, Clone)]
-pub struct ToolReservation { /* opaque reserved name + registry ownership token */ }
+`rcode-tool-runtime` executes batches under the caller’s scope. Capture the narrowed workspace policy from that scope for each call and pass the snapshot explicitly to `Tool::execute`, not via `Scope`. The scope also supplies agent context, cancellation and ancestry. `tool.batch.*` events are observational.
 
-#[derive(Default)]
-pub struct ToolRegistry { /* reservations + callable registrations with visibility */ }
-impl ToolRegistry {
-    pub fn new() -> Self;
-    /// Reserves `name` for exclusive lifetime ownership by the returned handle. A reservation
-    /// claims the name even when it has no callable tool. Fails (without overwriting) if `name`
-    /// is already reserved or registered.
-    pub fn reserve(&self, name: &str) -> CoreResult<ToolReservation>;
-    /// Registers an unreserved tool as visible. Samples `tool.definition()` once and validates
-    /// that exact descriptor outside registry locks before registration. Invalid definitions
-    /// fail with a value-free `CoreError::External`; all failures leave the registry unchanged.
-    pub fn register(&self, tool: std::sync::Arc<dyn Tool>) -> CoreResult<()>;
-    /// Registers the sole callable tool for a name reserved through `reservation`; the sampled
-    /// definition name MUST match the reserved name. Samples and validates that descriptor
-    /// outside registry locks before registration. Invalid definitions fail with a value-free
-    /// `CoreError::External`; failures do not change the reservation or add a callable tool.
-    pub fn register_reserved(
-        &self,
-        reservation: &ToolReservation,
-        tool: std::sync::Arc<dyn Tool>,
-        visibility: ToolVisibility,
-    ) -> CoreResult<()>;
-    /// Changes visibility for future lookups of the callable tool bound through `reservation`.
-    /// Fails for a foreign reservation or a reservation-only name (no callable registration).
-    /// Handles already returned by `get` and calls already executing are unaffected.
-    pub fn set_visibility(
-        &self,
-        reservation: &ToolReservation,
-        visibility: ToolVisibility,
-    ) -> CoreResult<()>;
-    /// Atomically applies visibility updates for multiple reserved callable registrations.
-    /// Under one registry write lock, validates every entry (registry ownership, existing
-    /// callable registration, unique names) before committing any update; if any entry is
-    /// invalid, no visibility changes are applied. A successful call is one atomic visibility
-    /// transition: concurrent `get`/`list`/`definitions` observe either the complete previous
-    /// group state or the complete new group state, never a partially applied batch.
-    /// Already-returned `Arc<dyn Tool>` handles and calls already executing are unaffected.
-    /// Duplicate names within `updates` are rejected; an empty slice is a no-op.
-    pub fn set_visibility_batch(
-        &self,
-        updates: &[(&ToolReservation, ToolVisibility)],
-    ) -> CoreResult<()>;
-    /// Whether `name` has a callable registration, regardless of visibility.
-    pub fn is_registered(&self, name: &str) -> bool;
-    /// Whether `name` is reserved, regardless of whether it has a callable registration.
-    pub fn is_reserved(&self, name: &str) -> bool;
-    /// Looks up a visible callable tool by name; hidden, reservation-only, and currently invalid
-    /// or name-mismatched dynamic definitions yield `None`.
-    pub fn get(&self, name: &str) -> Option<std::sync::Arc<dyn Tool>>;
-    /// Samples and validates the visible tool's current definition outside registry locks,
-    /// returning that exact descriptor snapshot with its tool handle; invalid or name-mismatched
-    /// definitions yield `None`.
-    pub fn get_with_definition(
-        &self,
-        name: &str,
-    ) -> Option<(std::sync::Arc<dyn Tool>, ToolDefinition)>;
-    /// Lists only visible callable registrations whose current definitions are valid and
-    /// match their registered names, in deterministic ascending order.
-    pub fn list(&self) -> Vec<String>;
-    /// Returns the exact current valid definitions for visible registrations, filtered by an
-    /// optional allowlist (used for narrowed subagent scopes); invalid or name-mismatched
-    /// definitions are omitted.
-    pub fn definitions(&self, allowlist: Option<&[String]>) -> Vec<ToolDefinition>;
-}
+- `async execute_batch(&self, scope: &Scope, batch_id: String, calls: Vec<ToolCallRequest>) -> CoreResult<Vec<ToolCallResult>>`
 
-/// Service trait implemented by `rcode-tool-runtime` so callers execute tool batches directly
-/// under their own `&Scope`, which is the source of the live effective `WorkspacePolicy` capture
-/// as well as `AgentContextState`, the turn `CancellationToken`, and subagent ancestry. The
-/// executor captures the narrowed policy from that scope and passes it explicitly to
-/// `Tool::execute` as a per-call snapshot; the `Scope` does not carry that snapshot across the
-/// call boundary. `tool.batch.*` remain observational events.
-#[async_trait::async_trait]
-pub trait ToolExecutor: Send + Sync {
-    async fn execute_batch(
-        &self,
-        scope: &Scope,
-        batch_id: String,
-        calls: Vec<ToolCallRequest>,
-    ) -> CoreResult<Vec<ToolCallResult>>;
-}
-```
+#### Reservation and validation rules
 
 Reservation/visibility error and ownership semantics (`PROTO-API-04`, `PROTO-INV-03`): duplicate name/reservation failures (including duplicate names within one batch) use the existing `CoreError::DuplicateService` / `CoreError::External` contract; foreign-reservation, definition-name-mismatch, invalid-definition registration, and reservation-only `set_visibility`/`set_visibility_batch` failures use `CoreError::External` with fixed value-free diagnostics. No new `CoreError` variant is introduced, and failures MUST NOT overwrite, alias, or evict an existing reservation/registration. A `ToolReservation` is meaningful only to the registry that created it; dropping or cloning the handle never releases the reservation, which lives for the registry's lifetime. A reservation-only name is not a registration (`is_registered` is `false`, and `get`/`list`/`definitions` ignore it). A hidden callable registration is a registration (`is_registered` is `true`) but is invisible to `get`/`list`/`definitions` until set to `ToolVisibility::Visible`. `set_visibility` is the one-entry case of `set_visibility_batch` and follows the same validate-all-before-commit and atomicity contract. `list` and `definitions` MUST derive registry membership and visibility from one read snapshot, then sample and validate each current dynamic definition outside registry locks; no registry lock is held while calling `Tool::definition` or validating a schema. A single result never mixes pre-batch and post-batch visibility; an empty batch is a no-op.
 
@@ -985,387 +378,139 @@ Executable definition validation (`PROTO-API-04`): `ToolDefinitionError::{Invali
 
 These definition rules apply to executable `ToolRegistry` registrations and the validation helpers, not to provider-only `LlmRequest.tools` DTOs: provider-only definitions retain raw serde/pass-through behavior and are neither executed nor exposed through the registry.
 
-- **`PROTO-API-05` (`LlmProvider` Trait & `ProviderRegistry`)**: Defines the provider contract and a root-bound registry with permanent plugin-ID reservations and owner-authorized configured-provider updates, without coupling to `rcode-agent-runtime`.
+### `PROTO-API-05` — Providers, discovery and cache
 
-```rust
-// Spec: PROTO-API-05
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct LlmRequest {
-    pub provider: String,
-    pub model: String,
-    pub system_prompt: Option<String>,
-    pub messages: Vec<DialogMessage>,
-    pub tools: Vec<ToolDefinition>,
-    pub temperature: Option<f32>,
-    pub max_tokens: Option<u32>,
-    pub timeout_ms: Option<u64>,
-    pub max_retries: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub thinking_level: Option<ThinkingLevel>,
-    #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
-    pub extra: serde_json::Map<String, Value>,
-}
+Defines the provider contract and a root-bound registry with permanent plugin-ID reservations and owner-authorized configured-provider updates, without coupling to `rcode-agent-runtime`.
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LlmResponse {
-    pub message: DialogMessage,
-    pub finish_reason: FinishReason,
-    pub usage: TokenUsage,
-    /// Positive monotonic duration of the successful streamed HTTP request attempt; absent otherwise.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub request_output_duration_ns: Option<std::num::NonZeroU64>,
-    #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
-    pub extra: serde_json::Map<String, Value>,
-}
+#### Requests and streams
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum LlmStreamEvent {
-    /// Incremental answer text only.
-    TextDelta(String),
-    /// Explicitly identified readable provider thinking, not answer text.
-    ThinkingDelta(String),
-    Completed(LlmResponse),
-}
+| Type | Fields or variants | Rules |
+| :--- | :--- | :--- |
+| `LlmRequest` · Wire | `provider: String`; `model: String`; `system_prompt: Option<String>`; `messages: Vec<DialogMessage>`; `tools: Vec<ToolDefinition>`; `temperature: Option<f32>`; `max_tokens: Option<u32>`; `timeout_ms: Option<u64>`; `max_retries: Option<u32>`; `thinking_level: Option<ThinkingLevel>` (omit); `extra: serde_json::Map<String, Value>` (omit) |  |
+| `LlmResponse` · Wire | `message: DialogMessage`; `finish_reason: FinishReason`; `usage: TokenUsage`; `request_output_duration_ns: Option<std::num::NonZeroU64>` (omit); `extra: serde_json::Map<String, Value>` (omit) | `request_output_duration_ns`: Positive monotonic duration of the successful streamed HTTP request attempt; absent otherwise. |
+| `LlmStreamEvent` (enum) | `TextDelta(String)`; `ThinkingDelta(String)`; `Completed(LlmResponse)` | `TextDelta`: Incremental answer text only. `ThinkingDelta`: Explicitly identified readable provider thinking, not answer text. |
 
-/// Async stream returned by `LlmProvider::stream` (no synchronous callback impedance mismatch).
-pub type LlmEventStream = std::pin::Pin<
-    Box<dyn futures_core::Stream<Item = rcode_core::CoreResult<LlmStreamEvent>> + Send>,
->;
+- `type LlmEventStream = std::pin::Pin<Box<dyn futures_core::Stream<Item = CoreResult<LlmStreamEvent>> + Send>>` — Async stream returned by `LlmProvider::stream` (no synchronous callback impedance mismatch).
 
-/// One allowlisted, safe model description returned by a provider or supplied as a manual row.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ProviderModelInfo {
-    /// Exact nonempty provider model identifier; catalog presence is not an inference whitelist.
-    pub id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub display_name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub context_window: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_output_tokens: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub thinking_levels: Option<Vec<ThinkingLevel>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub vision: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tool_calling: Option<bool>,
-}
+#### Model discovery
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ModelCatalogStatus {
-    Loading,
-    Unsupported,
-    Failed,
-    Stale,
-    Available,
-    ManualOnly,
-}
+| Type | Fields or variants | Rules |
+| :--- | :--- | :--- |
+| `ProviderModelInfo` · Wire | `id: String`; `display_name: Option<String>` (omit); `context_window: Option<u64>` (omit); `max_output_tokens: Option<u64>` (omit); `thinking_levels: Option<Vec<ThinkingLevel>>` (omit); `vision: Option<bool>` (omit); `tool_calling: Option<bool>` (omit) | Reject unknown fields. One allowlisted, safe model description returned by a provider or supplied as a manual row. `id`: Exact nonempty provider model identifier; catalog presence is not an inference whitelist. |
+| `ModelCatalogStatus` (enum) · Wire | `Loading`; `Unsupported`; `Failed`; `Stale`; `Available`; `ManualOnly` | `snake_case` variants. |
+| `ProviderModelCatalog` · Wire | `provider_id: String`; `status: ModelCatalogStatus`; `generation: Option<u64>` (omit); `models: Vec<ProviderModelInfo>`; `refreshed_at_ms: Option<u64>` | Reject unknown fields. Exact instance ID; missing generation means no commit. `Available` permits an empty model list. Refresh time is Unix ms of the last success. |
+| `ModelCatalogSnapshot` · Wire | `providers: Vec<ProviderModelCatalog>` | Reject unknown fields. Supports `Default`. `providers`: Enabled provider instances, sorted by exact `provider_id`. |
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ProviderModelCatalog {
-    /// Exact configured provider instance ID.
-    pub provider_id: String,
-    pub status: ModelCatalogStatus,
-    /// `None` means no committed catalog generation exists yet.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub generation: Option<u64>,
-    /// An empty list with `Available` is a successful empty discovery result.
-    pub models: Vec<ProviderModelInfo>,
-    /// Unix milliseconds of the last successful refresh for this instance.
-    pub refreshed_at_ms: Option<u64>,
-}
+#### Prompt-cache records and capabilities
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ModelCatalogSnapshot {
-    /// Enabled provider instances, sorted by exact `provider_id`.
-    pub providers: Vec<ProviderModelCatalog>,
-}
+| Type | Fields or variants | Rules |
+| :--- | :--- | :--- |
+| `PromptCacheBinding` · Wire | `version: u32`; `digest: String` | Reject unknown fields. Versioned opaque cache-routing identity; `digest` is 64 lowercase hexadecimal SHA-256 digits. |
+| `PromptCacheStrategy` (enum) · Wire | `OpenaiResponses { affinity: String }`, `AnthropicMessagesAuto`, `Implicit` | Reject unknown fields. Tag: `kind`. `snake_case` variants. Closed cache behavior metadata. It contains no prompt, native payload, or remote cache ID. `affinity` is opaque and stable: 64 lowercase hexadecimal SHA-256 digits. |
+| `PromptCacheCandidate` · Wire | `version: u32`; `binding: PromptCacheBinding`; `strategy: PromptCacheStrategy` | Reject unknown fields. A validated cache candidate returned out of band by a provider attempt. |
+| `SessionPromptCache` · Wire | `version: u32`; `binding: PromptCacheBinding`; `strategy: PromptCacheStrategy`; `usage: Option<TokenMeasurements>` (omit) | Reject unknown fields. One per-agent cache record. `agent_id` is the lease-method key, not duplicated here. |
+| `PromptCacheContext` | Opaque | Cloneable invocation-only cache context. Debug output must not expose records or seed. |
+| `LlmPromptCacheResponse` | `response: LlmResponse`; `candidate: Option<PromptCacheCandidate>` | A normal response and its separate optional cache candidate. |
+| `PromptCacheStreamCandidate` | Opaque | Invocation-only candidate requiring approval by the producing stream. |
+| `PromptCacheStreamApproval` | Opaque | Non-serializable approval capability bound to one stream. |
+| `LlmPromptCacheStream` | `stream: LlmEventStream`; `candidate: Option<PromptCacheStreamCandidate>` | The ordinary stream and its separate optional candidate; the candidate is usable only if that stream yields an accepted terminal `Completed` response. |
 
+**`PromptCacheContext`**
 
+| Signature | Contract |
+| :--- | :--- |
+| `new(records: Vec<SessionPromptCache>, seed: [u8; 32]) -> Self` |  |
+| `records(&self) -> &[SessionPromptCache]` |  |
+| `into_records(self) -> Vec<SessionPromptCache>` | Recovers the owned records after a provider call without cloning them. |
+| `opaque_seed(&self) -> &[u8; 32]` | Per-execution opaque random seed; never persisted or exposed to hooks/events. |
 
+**`From<PromptCacheCandidate> for PromptCacheStreamCandidate`**
 
-/// Versioned opaque cache-routing identity; `digest` is 64 lowercase hexadecimal SHA-256 digits.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PromptCacheBinding {
-    pub version: u32,
-    pub digest: String,
-}
+| Signature | Contract |
+| :--- | :--- |
+| `from(candidate: PromptCacheCandidate) -> Self` | Wraps an ordinary candidate already known valid by the provider as approved. |
 
+**`PromptCacheStreamCandidate`**
 
-/// Closed cache behavior metadata. It contains no prompt, native payload, or remote cache ID.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum PromptCacheStrategy {
-    OpenaiResponses {
-        /// Opaque stable affinity value; 64 lowercase hexadecimal SHA-256 digits.
-        affinity: String,
-    },
-    AnthropicMessagesAuto,
-    Implicit,
-}
+| Signature | Contract |
+| :--- | :--- |
+| `deferred(candidate: PromptCacheCandidate) -> (Self, PromptCacheStreamApproval)` | Creates a pending candidate and its stream-bound approval token, initially false. |
+| `into_approved(self) -> Option<PromptCacheCandidate>` | Returns the candidate only after provider-side approval. |
 
-/// A validated cache candidate returned out of band by a provider attempt.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PromptCacheCandidate {
-    pub version: u32,
-    pub binding: PromptCacheBinding,
-    pub strategy: PromptCacheStrategy,
-}
+**`PromptCacheStreamApproval`**
 
-/// One per-agent cache record. `agent_id` is the lease-method key, not duplicated here.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SessionPromptCache {
-    pub version: u32,
-    pub binding: PromptCacheBinding,
-    pub strategy: PromptCacheStrategy,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub usage: Option<TokenMeasurements>,
-}
+| Signature | Contract |
+| :--- | :--- |
+| `approve(&self)` | Approves the candidate after full stream and tail validation. |
 
-/// Invocation-only provider context; fields are private and it is not a DTO.
-#[derive(Clone)]
-pub struct PromptCacheContext {
-    records: Vec<SessionPromptCache>,
-    seed: [u8; 32],
-}
+#### Native continuations
 
-impl PromptCacheContext {
-    pub fn new(records: Vec<SessionPromptCache>, seed: [u8; 32]) -> Self;
-    pub fn records(&self) -> &[SessionPromptCache];
-    /// Recovers the owned records after a provider call without cloning them.
-    pub fn into_records(self) -> Vec<SessionPromptCache>;
-    /// Per-execution opaque random seed; never persisted or exposed to hooks/events.
-    pub fn opaque_seed(&self) -> &[u8; 32];
-}
+| Type | Fields or variants | Rules |
+| :--- | :--- | :--- |
+| `NativeContinuationDialect` (enum) · Wire | `AnthropicMessages`; `DeepseekChat`; `KimiChat`; `OpenaiResponses`; `DeepseekResponses` | `snake_case` variants. Responses and Chat Completions are distinct dialects, including for the same provider. |
+| `NativeContinuationCapability` · Wire | `dialect: NativeContinuationDialect`; `scope: String` | `scope`: Stable, nonsecret adapter label; change it whenever the effective route/account identity changes. |
+| `ProviderContinuation` · Wire | `version: u32`; `provider: String`; `model: String`; `dialect: NativeContinuationDialect`; `scope: String`; `payload: Value`; `prefix: String` | Reject unknown fields. Version 1 binds exact provider ID, requested model, adapter dialect and nonsecret scope. Preserve opaque JSON and array order. `prefix` is the lowercase SHA-256 hex fingerprint. `Debug` excludes payload and prefix. |
+| `NativeContinuationPrefixError` (enum) | `PrefixLengthOutOfRange { prefix_len: usize, message_count: usize }`; `Serialization(serde_json::Error)` |  |
+| `ProviderRegistry` | Opaque | Root-bound provider registry. |
+| `PluginProviderOwner` | Opaque | Non-cloneable registry authority for exactly one permanently reserved plugin ID. |
+| `ConfiguredProviderOwner` | Opaque | Non-cloneable authority for the single configured-provider set. |
 
-impl std::fmt::Debug for PromptCacheContext {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result;
-}
+- `fn native_continuation_prefix_bytes(effective_request: &LlmRequest, prefix_len: usize) -> Result<Vec<u8>, NativeContinuationPrefixError>` — Builds deterministic, domain-separated bytes for a prefix of an effective `LlmRequest`. Pure and zero-I/O; returns the canonical preimage and does not compute SHA-256.
 
-/// A normal response and its separate optional cache candidate.
-pub struct LlmPromptCacheResponse {
-    pub response: LlmResponse,
-    pub candidate: Option<PromptCacheCandidate>,
-}
-/// A stream-scoped candidate with provider-side validation approval.
-/// This wrapper and its approval token are invocation-only and have no serde representation.
-pub struct PromptCacheStreamCandidate {
-    candidate: PromptCacheCandidate,
-    approved: std::sync::Arc<std::sync::atomic::AtomicBool>,
-}
+**`LlmProvider`** (trait, `Send + Sync`)
 
-pub struct PromptCacheStreamApproval {
-    approved: std::sync::Arc<std::sync::atomic::AtomicBool>,
-}
+| Signature | Contract |
+| :--- | :--- |
+| `id(&self) -> &str` |  |
+| `native_continuation(&self) -> Option<NativeContinuationCapability>` | Synchronous, object-safe; default `None`. |
+| `async complete(&self, scope: &Scope, req: &LlmRequest) -> CoreResult<LlmResponse>` |  |
+| `async stream(&self, scope: &Scope, req: &LlmRequest) -> CoreResult<LlmEventStream>` |  |
+| `async complete_with_cache(&self, scope: &Scope, req: &LlmRequest, cache: &PromptCacheContext) -> CoreResult<LlmPromptCacheResponse>` | Default: delegate to `complete` unchanged, without a candidate. |
+| `async stream_with_cache(&self, scope: &Scope, req: &LlmRequest, cache: &PromptCacheContext) -> CoreResult<LlmPromptCacheStream>` | Default: delegate to `stream` unchanged, without a candidate. |
+| `async list_models(&self, scope: &Scope) -> CoreResult<Option<Vec<ProviderModelInfo>>>` | Default `Ok(None)` means unsupported; an empty list is a successful discovery. |
 
-impl From<PromptCacheCandidate> for PromptCacheStreamCandidate {
-    /// Wraps an ordinary candidate already known valid by the provider as approved.
-    fn from(candidate: PromptCacheCandidate) -> Self;
-}
+**`ModelCatalogProducer`** (trait, `Send + Sync`)
 
-impl PromptCacheStreamCandidate {
-    /// Creates a pending candidate and its stream-bound approval token, initially false.
-    pub fn deferred(candidate: PromptCacheCandidate) -> (Self, PromptCacheStreamApproval);
-    /// Returns the candidate only after provider-side approval.
-    pub fn into_approved(self) -> Option<PromptCacheCandidate>;
-}
+Optional owner for process-wide catalog snapshots and asynchronous refreshes.
 
-impl PromptCacheStreamApproval {
-    /// Approves the candidate after full stream and tail validation.
-    pub fn approve(&self);
-}
+| Signature | Contract |
+| :--- | :--- |
+| `snapshot(&self) -> ModelCatalogSnapshot` |  |
+| `async prepare_refresh(&self, scope: &Scope, provider_id: Option<&str>) -> CoreResult<()>` | Default: successful no-op. |
+| `async refresh(&self, scope: &Scope, provider_id: Option<&str>) -> CoreResult<ModelCatalogSnapshot>` |  |
 
+**`ProviderRegistry`**
 
-/// The ordinary stream and its separate optional candidate; the candidate is usable only
-/// if that stream yields an accepted terminal `Completed` response.
-pub struct LlmPromptCacheStream {
-    pub stream: LlmEventStream,
-    pub candidate: Option<PromptCacheStreamCandidate>,
-}
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum NativeContinuationDialect {
-    /// Anthropic Messages wire dialect.
-    AnthropicMessages,
-    /// DeepSeek Chat Completions wire dialect.
-    DeepseekChat,
-    /// Kimi Chat Completions wire dialect.
-    KimiChat,
-    /// OpenAI Responses API wire dialect, not Chat Completions.
-    OpenaiResponses,
-    /// DeepSeek Responses API wire dialect, distinct from `DeepseekChat`.
-    DeepseekResponses,
-}
+| Signature | Contract |
+| :--- | :--- |
+| `new(root: &Scope) -> Self` | Binds this registry to the supplied root's ConfigStore. Call only with the composition root. |
+| `declare_plugin(&self, id: &str) -> CoreResult<PluginProviderOwner>` | Permanently reserves an exact plugin ID and returns authority limited to that ID. |
+| `claim_configured_owner(&self) -> CoreResult<ConfiguredProviderOwner>` | Claims the sole configured-provider authority. |
+| `get(&self, id: &str) -> Option<Arc<dyn LlmProvider>>` | Returns an enabled provider only; disabled plugin reservations return `None`. |
+| `list(&self) -> Vec<String>` | Returns enabled provider IDs only, sorted ascending. |
+| `enabled_providers(&self) -> Vec<(String, Arc<dyn LlmProvider>)>` | Returns one coherent snapshot of enabled provider instance IDs and provider handles. |
+| `with_current_provider<R>(&self, id: &str, expected: &Arc<dyn LlmProvider>, f: impl FnOnce() -> R) -> Option<R>` | Synchronously commit only while this exact provider instance is enabled. The closure cannot await, perform I/O, reenter this registry or publish events. |
+| `model_catalog_snapshot(&self) -> ModelCatalogSnapshot` | Returns the coherent process-wide catalog snapshot without I/O. |
+| `async refresh_model_catalog(&self, scope: &Scope, provider_id: Option<&str>) -> CoreResult<ModelCatalogSnapshot>` | Refreshes one enabled provider instance, or all enabled instances when `provider_id` is `None`. Delegates to the installed producer; the supplied scope is used only for cancellation and is never retained. |
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct NativeContinuationCapability {
-    pub dialect: NativeContinuationDialect,
-    /// Stable, nonsecret adapter label; change it whenever the effective route/account identity changes.
-    pub scope: String,
-}
+**`PluginProviderOwner`**
 
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ProviderContinuation {
-    /// The only currently defined envelope version is `1`.
-    pub version: u32,
-    /// Exact `LlmProvider::id()` registration ID that produced this value.
-    pub provider: String,
-    /// Exact requested model string that produced this value.
-    pub model: String,
-    /// Native wire dialect; MUST match the producing adapter's capability.
-    pub dialect: NativeContinuationDialect,
-    /// Exact nonsecret scope label from the producing adapter's capability.
-    pub scope: String,
-    /// Complete dialect-owned opaque wire JSON; preserve its value and array order.
-    pub payload: Value,
-    /// Version-1 lowercase hexadecimal SHA-256 fingerprint of the required message prefix.
-    pub prefix: String,
-}
+| Signature | Contract |
+| :--- | :--- |
+| `id(&self) -> &str` |  |
+| `enable(&self, provider: Arc<dyn LlmProvider>) -> CoreResult<()>` | Enables this reserved ID when disabled; provider.id() must match exactly. |
+| `replace(&self, provider: Arc<dyn LlmProvider>) -> CoreResult<()>` | Replaces the enabled provider for this ID; provider.id() must match exactly. |
+| `disable(&self) -> CoreResult<()>` | Disables this ID without releasing its reservation. |
 
-impl std::fmt::Debug for ProviderContinuation {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ProviderContinuation")
-            .field("version", &self.version)
-            .field("provider", &self.provider)
-            .field("model", &self.model)
-            .field("dialect", &self.dialect)
-            .field("scope", &self.scope)
-            .finish()
-    }
-}
+**`ConfiguredProviderOwner`**
 
-#[derive(Debug)]
-pub enum NativeContinuationPrefixError {
-    PrefixLengthOutOfRange { prefix_len: usize, message_count: usize },
-    Serialization(serde_json::Error),
-}
+| Signature | Contract |
+| :--- | :--- |
+| `validate_ids(&self, ids: &[String]) -> CoreResult<()>` | Read-only precommit check of candidate IDs against each other and plugin reservations. |
+| `replace_all(&self, providers: Vec<Arc<dyn LlmProvider>>) -> CoreResult<()>` | Atomically replaces the complete configured-provider set after a locked full recheck. |
+| `install_catalog(&self, producer: Weak<dyn ModelCatalogProducer>) -> CoreResult<()>` | Installs the single catalog producer through this configured-provider owner; the owner retains its strong handle. |
 
-/// Builds deterministic, domain-separated bytes for a prefix of an effective `LlmRequest`.
-/// Pure and zero-I/O; returns the canonical preimage and does not compute SHA-256.
-pub fn native_continuation_prefix_bytes(
-    effective_request: &LlmRequest,
-    prefix_len: usize,
-) -> Result<Vec<u8>, NativeContinuationPrefixError>;
-
-#[async_trait::async_trait]
-pub trait LlmProvider: Send + Sync {
-    fn id(&self) -> &str;
-    /// Synchronous, object-safe capability query. The default keeps legacy providers opted out.
-    fn native_continuation(&self) -> Option<NativeContinuationCapability> { None }
-    async fn complete(&self, scope: &Scope, req: &LlmRequest) -> rcode_core::CoreResult<LlmResponse>;
-    async fn stream(&self, scope: &Scope, req: &LlmRequest) -> rcode_core::CoreResult<LlmEventStream>;
-    /// Optional cache-aware path. The legacy default delegates unchanged and returns no candidate.
-    async fn complete_with_cache(
-        &self,
-        scope: &Scope,
-        req: &LlmRequest,
-        _cache: &PromptCacheContext,
-    ) -> rcode_core::CoreResult<LlmPromptCacheResponse> {
-        Ok(LlmPromptCacheResponse { response: self.complete(scope, req).await?, candidate: None })
-    }
-    /// Optional cache-aware path. The legacy default delegates unchanged and returns no candidate.
-    async fn stream_with_cache(
-        &self,
-        scope: &Scope,
-        req: &LlmRequest,
-        _cache: &PromptCacheContext,
-    ) -> rcode_core::CoreResult<LlmPromptCacheStream> {
-        Ok(LlmPromptCacheStream { stream: self.stream(scope, req).await?, candidate: None })
-    }
-    /// Optional remote model discovery. `None` means unsupported; `Some(vec![])` is a successful empty result.
-    async fn list_models(
-        &self,
-        scope: &Scope,
-    ) -> rcode_core::CoreResult<Option<Vec<ProviderModelInfo>>> {
-        Ok(None)
-    }
-}
-
-/// Optional owner for process-wide catalog snapshots and asynchronous refreshes.
-#[async_trait::async_trait]
-pub trait ModelCatalogProducer: Send + Sync {
-    fn snapshot(&self) -> ModelCatalogSnapshot;
-    async fn prepare_refresh(
-        &self,
-        scope: &Scope,
-        provider_id: Option<&str>,
-    ) -> rcode_core::CoreResult<()> { Ok(()) }
-    async fn refresh(
-        &self,
-        scope: &Scope,
-        provider_id: Option<&str>,
-    ) -> rcode_core::CoreResult<ModelCatalogSnapshot>;
-}
-
-pub struct ProviderRegistry { /* Arc<ProviderRegistryInner>; captures the root ConfigStore */ }
-
-/// Opaque, registry-bound authority for one permanently reserved plugin provider ID.
-/// Its fields are private and it is not `Clone`.
-pub struct PluginProviderOwner { /* Weak<ProviderRegistryInner>, exact ID */ }
-
-/// Opaque, registry-bound authority for the one configured-provider set owner.
-/// Its fields are private and it is not `Clone`.
-pub struct ConfiguredProviderOwner { /* Weak<ProviderRegistryInner> */ }
-
-impl ProviderRegistry {
-    /// Binds this registry to the supplied root's ConfigStore. Call only with the composition root.
-    pub fn new(root: &rcode_core::Scope) -> Self;
-    /// Permanently reserves an exact plugin ID and returns authority limited to that ID.
-    pub fn declare_plugin(&self, id: &str) -> rcode_core::CoreResult<PluginProviderOwner>;
-    /// Claims the sole configured-provider authority.
-    pub fn claim_configured_owner(&self) -> rcode_core::CoreResult<ConfiguredProviderOwner>;
-    /// Returns an enabled provider only; disabled plugin reservations return `None`.
-    pub fn get(&self, id: &str) -> Option<std::sync::Arc<dyn LlmProvider>>;
-    /// Returns enabled provider IDs only, sorted ascending.
-    pub fn list(&self) -> Vec<String>;
-    /// Returns one coherent snapshot of enabled provider instance IDs and provider handles.
-    pub fn enabled_providers(&self) -> Vec<(String, std::sync::Arc<dyn LlmProvider>)>;
-    /// Synchronously commit only while this exact provider instance is enabled.
-    /// The closure cannot await, perform I/O, reenter this registry or publish events.
-    pub fn with_current_provider<R>(&self, id: &str, expected: &std::sync::Arc<dyn LlmProvider>, f: impl FnOnce() -> R) -> Option<R>;
-    /// Returns the coherent process-wide catalog snapshot without I/O.
-    pub fn model_catalog_snapshot(&self) -> ModelCatalogSnapshot;
-    /// Refreshes one enabled provider instance, or all enabled instances when `provider_id` is `None`.
-    /// Delegates to the installed producer; the supplied scope is used only for cancellation and is never retained.
-    pub async fn refresh_model_catalog(
-        &self,
-        scope: &Scope,
-        provider_id: Option<&str>,
-    ) -> rcode_core::CoreResult<ModelCatalogSnapshot>;
-}
-
-impl PluginProviderOwner {
-    pub fn id(&self) -> &str;
-    /// Enables this reserved ID when disabled; provider.id() must match exactly.
-    pub fn enable(&self, provider: std::sync::Arc<dyn LlmProvider>) -> rcode_core::CoreResult<()>;
-    /// Replaces the enabled provider for this ID; provider.id() must match exactly.
-    pub fn replace(&self, provider: std::sync::Arc<dyn LlmProvider>) -> rcode_core::CoreResult<()>;
-    /// Disables this ID without releasing its reservation.
-    pub fn disable(&self) -> rcode_core::CoreResult<()>;
-}
-
-impl ConfiguredProviderOwner {
-    /// Read-only precommit check of candidate IDs against each other and plugin reservations.
-    pub fn validate_ids(&self, ids: &[String]) -> rcode_core::CoreResult<()>;
-    /// Atomically replaces the complete configured-provider set after a locked full recheck.
-    pub fn replace_all(
-        &self,
-        providers: Vec<std::sync::Arc<dyn LlmProvider>>,
-    ) -> rcode_core::CoreResult<()>;
-    /// Installs the single catalog producer through this configured-provider owner; the owner retains its strong handle.
-    pub fn install_catalog(
-        &self,
-        producer: std::sync::Weak<dyn ModelCatalogProducer>,
-    ) -> rcode_core::CoreResult<()>;
-}
+#### Registry ownership and discovery
 
 `ProviderRegistry::new` MUST be called exactly once for the composition on its root `Scope`; it captures a clone of `root.config_store()` and retains no `Scope`. Register the resulting `Arc<ProviderRegistry>` only in root `Services`. Child scopes inherit that service and MUST NOT construct or shadow a registry. A standalone composition constructs its registry from its actual root scope, so the declaration cutoff is bound to that root's own `ConfigStore`. The registry and its opaque owner handles use only `std`; handles retain a `Weak` reference to private registry state, avoiding an ownership cycle. No registry mutation accepts a replacement `Scope` or `ConfigStore`.
 
@@ -1379,6 +524,8 @@ Plugin IDs are nonempty, exact strings with no normalization. Each plugin declar
 
 The configured-provider authority is independently claimed exactly once during `init`. Claiming it uses the same captured-root freeze check under the registry write lock and cannot be repeated, including after the owner handle is dropped. `validate_ids` is a read-only precommit check: it rejects empty or duplicate candidate IDs and any exact collision with a plugin reservation, including a disabled one, without changing registry state. Initial configured providers are installed in the existing `post_init` through `replace_all`; that method repeats the full nonempty-ID, duplicate, provider-ID, and plugin-reservation checks under the write lock, then replaces the entire configured set atomically or leaves the old set untouched. The configuration owner uses the same atomic operation for permitted hot changes. It may change only its configured set; it cannot enable, replace, or disable a plugin reservation. No unconditional `register`, `upsert`, or `remove` API exists. Duplicate, late, mismatched-owner, and collision failures use existing value-free `rcode_core::CoreError` results; no Core error variant or dependency is added.
 
+#### Response metadata and timing
+
 `LlmResponse.extra["thinking"]` optionally carries completed readable provider thinking as a JSON string, including assembled streamed thinking. An absent, empty, or non-string field supplies no completed thinking. `ThinkingDelta` is distinct from answer text; exhaustive consumers of `LlmStreamEvent` must handle both variants.
 
 `LlmResponse.request_output_duration_ns` is an optional positive duration obtained by checked subtraction of monotonic timestamps for the successfully accepted streamed HTTP request that produced the response. A provider MUST measure it from immediately before dispatching the successful HTTP attempt, after request preparation, through completion of the response-body read that supplies its accepted native terminal frame. Only that attempt contributes; failed attempts and retry backoff are excluded. The duration includes network delivery, provider queueing and prefill, hidden generation, and proxy delivery; it excludes independent tool-execution gaps, can understate decoding, and is not a measurement or claim of model decode speed. One buffered body read may supply the accepted terminal; no number of fragments or visible-text classification is required. Complete-only, synthetic, failed or cancelled responses, and unavailable, zero, or overflowing timing provide no duration.
@@ -1387,6 +534,8 @@ For a strict Responses stream, the response is published only after its existing
 This JSON field defaults to `None` when absent and `None` is omitted when serializing; zero is invalid. `stream_output_duration_ns` is not an alias or fallback. This is a source-level replacement, so direct `LlmResponse` struct literals must initialize `request_output_duration_ns`, typically to `None`. No stream event variant or provider method is added.
 
 At successful response append, the runtime may store completed readable thinking in the assistant message as `ThinkingDisplay` under `THINKING_DISPLAY_KEY` (`PROTO-API-01`). `turn_id` identifies the generating turn and `text` is nonempty. Old records or malformed or empty display metadata supply no replayable thinking. The stored key is visible to history readers and in the completed-message event; the runtime removes it from request-message copies before `LLM_BEFORE_REQUEST`. Neither representation is provider-native continuation state.
+
+#### Provider-native continuation
 
 An opted-in provider may return a `ProviderContinuation` only in an assistant response message's `extra[PROVIDER_CONTINUATION_KEY]`. The v1 envelope is a JSON object with exactly seven required fields and no others: `version`, `provider`, `model`, `dialect`, `scope`, `payload`, and `prefix`. `version` MUST equal `1`; `provider` is the exact producing `LlmProvider::id()` registration ID; `model` is the exact requested model string; `dialect` MUST match the provider capability and its wire format; and `scope` MUST exactly match the capability's nonsecret scope. `payload` is the complete dialect-owned JSON wire state, preserved at value fidelity including array order; it MUST NOT contain credentials, raw route secrets, or server-side session linkage. `ProviderContinuation::Debug` omits both `payload` and `prefix`. The five dialect variants serialize as distinct `snake_case` tags: `anthropic_messages`, `deepseek_chat`, `kimi_chat`, `openai_responses`, and `deepseek_responses`.
 
@@ -1410,11 +559,15 @@ Settlement is determined from authoritative ordered history before hooks: the su
 
 In `PROTO-API-03` LLM hooks, caller-authored data is not a trusted source of native envelopes. `LLM_BEFORE_REQUEST` receives message copies with only `PROVIDER_CONTINUATION_KEY` and `THINKING_DISPLAY_KEY` removed; ordinary and unrelated message data, including `TOOL_RESULT_IS_ERROR_KEY`, remains intact. `LLM_AFTER_RESPONSE` does not receive the native envelope, while unrelated response data remains intact. `AGT-API-04` governs reattachment from authoritative history and validation after hooks. The completed event carries the appended message, not a redacted projection; `LlmResponseCompletedEvent.message`, committed history, and checkpoint-visible history retain the full stored display and native metadata. Their readers may see sensitive provider output in the native payload; neither raw continuation nor its prefix is diagnostic data.
 
+#### Prompt-cache lifecycle
+
 Session prompt-cache records (`PROTO-API-05`, `PROTO-API-06`) are version 1, closed, nonsecret metadata. `SessionPromptCache.version`, `PromptCacheCandidate.version`, and `PromptCacheBinding.version` MUST equal `1`; unsupported versions, malformed digests, or unknown fields/strategies are invalid cache state. The binding digest is domain-separated SHA-256 over length-prefixed exact provider registration ID, requested model, closed provider dialect, exact resolved endpoint, configured nonsecret prompt-cache scope, and closed cache policy. Only its digest is stored: credentials, raw provider/model/dialect/scope/route labels, endpoint, prompt, native payload, and remote response/cache identifiers MUST NOT appear in a record. `SessionPromptCache.usage` is optional normalized `TokenMeasurements`; no raw usage payload is retained.
 
 `PromptCacheStrategy` has only `OpenaiResponses`, `AnthropicMessagesAuto`, and `Implicit`. OpenAI affinity is a separate opaque 64-character lowercase hexadecimal value bound to the session/agent cache record; it carries no prompt text or boundary descriptor. `AnthropicMessagesAuto` and `Implicit` carry no additional values. No cache field is added to `LlmRequest`, `LlmResponse`, `LlmStreamEvent`, hook/event payloads, `ProviderContinuation`, or `native_continuation_prefix_bytes`; prompt caching remains independent of native continuation and its fingerprint.
 
 `PromptCacheContext` is invocation-only and has no serde representation. The runtime keeps an owned current record vector and one fresh opaque 32-byte random seed per agent execution, constructs a context from the current records for each provider call, and passes it only by borrow. After the call returns, the runtime may consume the context with `into_records` to recover the owned records without cloning, upsert an accepted candidate, and use the resulting vector for the next call while reusing the same seed. Providers receive only the borrowed context and may read its records and seed through the existing accessors only to select or derive safe cache metadata. A stream candidate uses `PromptCacheStreamCandidate`: `From<PromptCacheCandidate>` wraps an already-known candidate as approved; `deferred` returns a pending candidate plus an initially-false `PromptCacheStreamApproval`, which the provider approves only after validating the full stream tail. Runtime calls `into_approved` only after the stream's terminal `Completed` response is accepted. Candidates remain separate from ordinary response/stream data and never enter hooks, events, or `LlmStreamEvent`.
+
+#### Shared history validation
 
 Shared tool-history validation (`PROTO-API-05`) is pure and available to protocol consumers:
 
@@ -1432,446 +585,120 @@ pub fn child_history_prefix<'a>(
 
 The diagnostics returned by these pure helpers are validation results only; callers map them through their existing `CoreError` paths.
 
-- **`PROTO-API-06` (`SessionStore`, `SessionLease`, `SessionController`, & `SubagentSpawner` Service Traits)**:
+### `PROTO-API-06` — Session storage, leases and child agents
 
-```rust
-// Spec: PROTO-API-06
-use std::sync::Arc;
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ModelFieldPatch<T> {
-    Preserve,
-    Clear,
-    Set(T),
-}
+#### Store mutation outcomes
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SessionModelPatch {
-    pub primary: ModelFieldPatch<ModelSpec>,
-    pub fallbacks: ModelFieldPatch<Vec<ModelSpec>>,
-}
+| Type | Fields or variants | Rules |
+| :--- | :--- | :--- |
+| `ModelFieldPatch<T>` (enum) · Wire | `Preserve`; `Clear`; `Set(T)` | `snake_case` variants. |
+| `SessionModelPatch` · Wire | `primary: ModelFieldPatch<ModelSpec>`; `fallbacks: ModelFieldPatch<Vec<ModelSpec>>` |  |
+| `StoreDeleteOutcome` (enum) · Wire | `Deleted`; `NotFound` | `snake_case` variants. |
+| `StoreModelPatchOutcome` · Wire | `meta: SessionMeta`; `changed: bool` |  |
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum StoreDeleteOutcome {
-    Deleted,
-    NotFound,
-}
+**`SessionStore`** (trait, `Send + Sync`)
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StoreModelPatchOutcome {
-    pub meta: SessionMeta,
-    pub changed: bool,
-}
+| Signature | Contract |
+| :--- | :--- |
+| `async create_session(&self, meta: SessionMeta) -> CoreResult<()>` | Acquire the session lease internally. Reject duplicates without replacing metadata or history. |
+| `async list_sessions(&self) -> CoreResult<Vec<SessionMeta>>` | Lease-free, non-atomic committed metadata across cooperating processes, sorted by ID, independent of liveness. Missing namespace means empty. Skip entries deleted before their directory or metadata can be read; return every other error. |
+| `async load_session(&self, session_id: &SessionId) -> CoreResult<SessionMeta>` | Acquire and release the lease internally. Missing session: store identity error (`CoreError::External`). Never re-enter a held lease. |
+| `async update_session_metadata(&self, session_id: &SessionId, metadata: BTreeMap<String, String>) -> CoreResult<SessionMeta>` | Replace the complete metadata map under an internal exclusive lease. Official stores persist and return updated metadata. Custom default: `CoreError::External`. Use the patch API for model-only edits. |
+| `async patch_session_model(&self, session_id: &SessionId, patch: SessionModelPatch) -> CoreResult<StoreModelPatchOutcome>` | One exclusive lease, no read/replace race. `Preserve` and equal values do not write. `Clear` removes only its reserved key; `Set` updates only that key. Preserve unrelated metadata, title, tags and extras. Return authoritative metadata and actual change flag. Never recreate a missing session. All stores, including fallback, follow this rule. |
+| `async delete_session(&self, session_id: &SessionId) -> CoreResult<StoreDeleteOutcome>` | Delete metadata and history under one internally acquired exclusive lease. Distinguish `Deleted` from `NotFound` without a prior read. |
+| `async lease_session(&self, session_id: &SessionId) -> CoreResult<Arc<dyn SessionLease>>` | Exclusive, cancellation-safe acquisition within the backend namespace, including across cooperating processes (`PROTO-INV-04`). Never hold a lease while calling a method that acquires it internally. |
 
-#[async_trait::async_trait]
-pub trait SessionStore: Send + Sync {
-    /// Creates a session. The implementation takes the per-session lease internally, waiting
-    /// cancellation-safely; a duplicate `SessionId` MUST fail without overwriting existing
-    /// metadata or history.
-    async fn create_session(&self, meta: SessionMeta) -> rcode_core::CoreResult<()>;
-    /// Passive list of committed session metadata in the backend's namespace, sorted ascending by
-    /// `SessionId`. It reflects storage, not liveness, acquires no session lease, and for a shared
-    /// backend includes sessions created by any cooperating process. It is a non-atomic snapshot:
-    /// an entry that vanishes because another cooperating process deletes that session before its
-    /// session directory or metadata is read MUST be skipped, while any other failure — including
-    /// a non-`NotFound` one — MUST be returned as the listing error instead of being swallowed. A
-    /// backend namespace root that does not exist yet remains an empty namespace: that case still
-    /// returns `Ok` with an empty list instead of an error or a vanished entry.
-    async fn list_sessions(&self) -> rcode_core::CoreResult<Vec<SessionMeta>>;
-    /// Standalone read of one session's committed metadata: acquires that session's lease
-    /// internally, waiting cancellation-safely like any other acquirer, and releases it before
-    /// returning. Callers that already hold the session's `SessionLease` MUST use lease-bound
-    /// operations instead; this method never re-enters an existing lease. A missing session
-    /// returns the store's `CoreError::External` identity error.
-    async fn load_session(&self, session_id: &SessionId) -> rcode_core::CoreResult<SessionMeta>;
-    /// Updates a stored session's complete `metadata` map under its internally acquired exclusive
-    /// lease. Default implementation returns `CoreError::External` for custom external stores;
-    /// official stores persist and return the updated `SessionMeta`. Model-only writes use the
-    /// atomic `patch_session_model` instead so unrelated keys are preserved.
-    async fn update_session_metadata(
-        &self,
-        session_id: &SessionId,
-        metadata: std::collections::BTreeMap<String, String>,
-    ) -> rcode_core::CoreResult<SessionMeta>;
-    /// Atomically applies independent patches to the reserved primary-model and fallback keys
-    /// under one internally acquired exclusive per-session lease. This is one store operation,
-    /// never a separate `load_session` plus whole-map `update_session_metadata`. `Preserve` and
-    /// value-identical fields return authoritative post-operation `meta` with `changed: false`
-    /// and perform no write; `Clear` removes only that field's reserved key and `Set` updates
-    /// only that field, preserving every other metadata entry, title, tag, and `extra`. Missing
-    /// sessions fail and are never recreated. Memory, JSONL, shared, and runtime-fallback stores
-    /// use this same contract. Callers MUST NOT hold this ID's lease.
-    async fn patch_session_model(
-        &self,
-        session_id: &SessionId,
-        patch: SessionModelPatch,
-    ) -> rcode_core::CoreResult<StoreModelPatchOutcome>;
-    /// Deletes stored metadata and history under one internally acquired exclusive session lease.
-    /// It distinguishes actual removal from absence without a prior list/read. Callers MUST NOT
-    /// hold this ID's lease; shared and fallback stores return the same `Deleted`/`NotFound` result.
-    async fn delete_session(&self, session_id: &SessionId) -> rcode_core::CoreResult<StoreDeleteOutcome>;
-    /// Acquires the exclusive per-session lease over the backend's namespace and returns a handle
-    /// bound to it. For a shared backend this waits while another holder (including another
-    /// process) owns the lease; dropping the acquisition future is cancellation-safe, and dropping
-    /// the last handle releases the lease without awaiting I/O (residual writer state is discarded,
-    /// never flushed in `Drop`).
-    async fn lease_session(&self, session_id: &SessionId) -> rcode_core::CoreResult<Arc<dyn SessionLease>>;
-}
+**`SessionLease`** (trait, `Send + Sync`)
 
-/// Exclusive, session-scoped lease over the backend's namespace (shared across cooperating
-/// processes for a shared backend). All message access for the session happens through this
-/// handle; the lease is held for exactly one turn (or one standalone operation) and never across
-/// an idle gap.
-#[async_trait::async_trait]
-pub trait SessionLease: Send + Sync {
-    /// The single session bound to this lease.
-    fn session_id(&self) -> &SessionId;
-    async fn append_message(&self, agent_id: &AgentId, message: DialogMessage) -> rcode_core::CoreResult<()>;
-    /// A missing agent within the leased session yields an empty history.
-    async fn load_messages(&self, agent_id: &AgentId) -> rcode_core::CoreResult<Vec<DialogMessage>>;
-    /// Copies the exact point-in-time message snapshot from `source_agent` to `target_agent`;
-    /// a missing `source_agent` yields an empty target snapshot.
-    async fn fork_messages(&self, source_agent: &AgentId, target_agent: &AgentId) -> rcode_core::CoreResult<()>;
-    /// Child-only history snapshot; `None` retains validated complete history, while `Some`
-    /// identifies the ordered live call batch to exclude from the trailing assistant message.
-    /// Backward-compatible default: for `None`, load and validate the source before delegating
-    /// exact `fork_messages` while parent history is paused; `Some` is explicitly unsupported.
-    /// Any default error leaves the target unchanged.
-    async fn fork_child_messages(
-        &self,
-        source_agent: &AgentId,
-        target_agent: &AgentId,
-        active_call_ids: Option<Arc<[String]>>,
-    ) -> rcode_core::CoreResult<()>;
-    /// Records one admitted execution; `false` means the backend does not support the journal.
-    async fn record_turn_metrics(&self, record: &TurnMetricsRecord) -> rcode_core::CoreResult<bool>;
-    /// Loads the session's summary; `None` means unsupported, not zero recorded turns.
-    async fn summarize_turn_metrics(&self) -> rcode_core::CoreResult<Option<TurnMetricsSummary>>;
-    /// Loads an append-ordered page; `None` means this legacy backend does not support paging.
-    /// `limit` MUST be in `1..=64`; `after_record_id` is an exact same-session cursor.
-    async fn load_turn_metrics_page(
-        &self,
-        _after_record_id: Option<&str>,
-        _limit: usize,
-    ) -> rcode_core::CoreResult<Option<TurnMetricsPage>> {
-        Ok(None)
-    }
-    /// Registers immutable ownership under the bound session; `false` means unsupported.
-    async fn register_child_conversation(&self, child: &ChildConversation) -> rcode_core::CoreResult<bool>;
-    /// Loads a registered identity in this session; missing and unsupported return `None`.
-    async fn load_child_conversation(&self, child_agent_id: &AgentId) -> rcode_core::CoreResult<Option<ChildConversation>>;
-    /// Lists immutable registrations in this session; `None` means unsupported, not empty.
-    /// Implementations return each exact child identity once in ascending `child_agent_id` order.
-    async fn list_child_conversations(&self) -> rcode_core::CoreResult<Option<Vec<ChildConversation>>> {
-        Ok(None)
-    }
-    /// Selects exact same-session records in journal append order; `None` means unsupported.
-    /// At most 2,000 supplied IDs are accepted; duplicates do not duplicate results.
-    async fn load_turn_metrics_by_record_ids(
-        &self,
-        _record_ids: &[String],
-    ) -> rcode_core::CoreResult<Option<Vec<TurnMetricsView>>> {
-        Ok(None)
-    }
-    /// Loads only this agent's cache records; a legacy implementation defaults to an empty cache.
-    async fn load_prompt_cache(&self, _agent_id: &AgentId) -> rcode_core::CoreResult<Vec<SessionPromptCache>> {
-        Ok(Vec::new())
-    }
-    /// Merges these records for this agent; `false` means unsupported. Never replaces a whole map.
-    async fn store_prompt_cache(
-        &self,
-        _agent_id: &AgentId,
-        _records: &[SessionPromptCache],
-    ) -> rcode_core::CoreResult<bool> {
-        Ok(false)
-    }
-    /// Explicitly ends the lease: flushes and releases the exclusive lease, discards any cached
-    /// writer state for the session, and returns cleanup errors. Idempotent; a second call returns
-    /// `Ok(())`. Dropping the last handle releases the lease synchronously without an asynchronous
-    /// flush and cannot surface errors; it discards residual writer state, so `Drop` MUST NOT be
-    /// used as a durability or error-reporting substitute for `release`.
-    async fn release(&self) -> rcode_core::CoreResult<()>;
-}
+Exclusive, session-scoped lease over the backend's namespace (shared across cooperating processes for a shared backend). All message access for the session happens through this handle; the lease is held for exactly one turn (or one standalone operation) and never across an idle gap.
 
-/// Immediate process-local status snapshot for one session already live in this controller.
-/// This is not a durable or cross-source atomic snapshot.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LiveSessionStatus {
-    /// Identity of this live handle's current `Session Scope`, used only to fence incarnations.
-    pub scope_id: rcode_core::ScopeId,
-    /// The live handle's current title; never a synthesized ID fallback.
-    pub title: Option<String>,
-    pub created_at_ms: u64,
-    /// True while the worker has queued or running work for this session.
-    pub busy: bool,
-    /// True only while a root-session execution is actively running; queued work alone is false.
-    pub turn_active: bool,
-    /// The currently effective primary model, only when available as a valid typed model.
-    pub primary_model: Option<ModelSpec>,
-    /// Busy live sessions other than the requested session; `None` means not requested.
-    pub background_busy_count: Option<usize>,
-}
+| Signature | Contract |
+| :--- | :--- |
+| `session_id(&self) -> &SessionId` | The single session bound to this lease. |
+| `async append_message(&self, agent_id: &AgentId, message: DialogMessage) -> CoreResult<()>` |  |
+| `async load_messages(&self, agent_id: &AgentId) -> CoreResult<Vec<DialogMessage>>` | A missing agent within the leased session yields an empty history. |
+| `async fork_messages(&self, source_agent: &AgentId, target_agent: &AgentId) -> CoreResult<()>` | Copies the exact point-in-time message snapshot from `source_agent` to `target_agent`; a missing `source_agent` yields an empty target snapshot. |
+| `async fork_child_messages(&self, source_agent: &AgentId, target_agent: &AgentId, active_call_ids: Option<Arc<[String]>>) -> CoreResult<()>` | Child-only history snapshot; `None` retains validated complete history, while `Some` identifies the ordered live call batch to exclude from the trailing assistant message. Backward-compatible default: for `None`, load and validate the source before delegating exact `fork_messages` while parent history is paused; `Some` is explicitly unsupported. Any default error leaves the target unchanged. |
+| `async record_turn_metrics(&self, record: &TurnMetricsRecord) -> CoreResult<bool>` | Records one admitted execution; `false` means the backend does not support the journal. |
+| `async summarize_turn_metrics(&self) -> CoreResult<Option<TurnMetricsSummary>>` | Loads the session's summary; `None` means unsupported, not zero recorded turns. |
+| `async load_turn_metrics_page(&self, after_record_id: Option<&str>, limit: usize) -> CoreResult<Option<TurnMetricsPage>>` | Loads an append-ordered page; `None` means this legacy backend does not support paging. `limit` MUST be in `1..=64`; `after_record_id` is an exact same-session cursor. Default: `Ok(None)`. |
+| `async register_child_conversation(&self, child: &ChildConversation) -> CoreResult<bool>` | Registers immutable ownership under the bound session; `false` means unsupported. |
+| `async load_child_conversation(&self, child_agent_id: &AgentId) -> CoreResult<Option<ChildConversation>>` | Loads a registered identity in this session; missing and unsupported return `None`. |
+| `async list_child_conversations(&self) -> CoreResult<Option<Vec<ChildConversation>>>` | Lists immutable registrations in this session; `None` means unsupported, not empty. Implementations return each exact child identity once in ascending `child_agent_id` order. Default: `Ok(None)`. |
+| `async load_turn_metrics_by_record_ids(&self, record_ids: &[String]) -> CoreResult<Option<Vec<TurnMetricsView>>>` | Selects exact same-session records in journal append order; `None` means unsupported. At most 2,000 supplied IDs are accepted; duplicates do not duplicate results. Default: `Ok(None)`. |
+| `async load_prompt_cache(&self, agent_id: &AgentId) -> CoreResult<Vec<SessionPromptCache>>` | This agent only. Default: empty cache. |
+| `async store_prompt_cache(&self, agent_id: &AgentId, records: &[SessionPromptCache]) -> CoreResult<bool>` | Merges these records for this agent; `false` means unsupported. Never replaces a whole map. Default: `Ok(false)`. |
+| `async release(&self) -> CoreResult<()>` | Flush, discard writer state and release. Surface cleanup errors; repeat calls succeed. Dropping the last handle releases synchronously and discards residual state without flushing or reporting errors. |
 
-#[async_trait::async_trait]
-pub trait SessionController: Send + Sync {
-    /// Creates one live session. When it mints the `SessionId`, it uses the UUIDv4
-    /// `session-<uuid>` form (`PROTO-API-01`); its real `session.created` event carries the
-    /// supplied operation ID.
-    async fn create_session(
-        &self,
-        operation: OperationContext,
-        title: Option<String>,
-        tags: Vec<String>,
-        metadata: std::collections::BTreeMap<String, String>,
-        directory: Option<std::path::PathBuf>,
-    ) -> rcode_core::CoreResult<OperationResult<SessionMeta>>;
-    /// Sessions live in this process only, sorted ascending by `SessionId`; sessions visible only
-    /// through a shared `SessionStore` are absent until `attach_session`.
-    async fn list_active_sessions(&self) -> rcode_core::CoreResult<Vec<SessionMeta>>;
-    /// Passive metadata discovery from the configured store or the runtime's internal fallback.
-    /// Uses the existing non-atomic, lease-free listing semantics; it does not establish liveness
-    /// or attach any session. The default reports unsupported rather than returning an empty list.
-    async fn list_stored_sessions(&self) -> rcode_core::CoreResult<Vec<SessionMeta>> {
-        Err(rcode_core::CoreError::External {
-            extension: "session_controller".to_string(),
-            message: "list_stored_sessions is unsupported".to_string(),
-        })
-    }
-    /// Immediate process-local snapshot. `Ok(None)` means the target is not live in this process;
-    /// unsupported implementations return an error instead. The default never fabricates an idle
-    /// snapshot.
-    async fn read_live_session_status(
-        &self,
-        _session_id: &SessionId,
-        _include_background_busy: bool,
-    ) -> rcode_core::CoreResult<Option<LiveSessionStatus>> {
-        Err(rcode_core::CoreError::External {
-            extension: "session_controller".to_string(),
-            message: "read_live_session_status is unsupported".to_string(),
-        })
-    }
-    /// Admits an already-stored session into this process's live set. Its committed-metadata read
-    /// is the lease-bound standalone `SessionStore::load_session`, waiting cancellation-safely;
-    /// registration is atomic and does not call `create_session`, overwrite stored metadata or
-    /// history, publish `session.created`, or hold a lease across handle construction. An
-    /// already-live session is an idempotent no-op; a missing stored session propagates the
-    /// store's identity error. The direct result retains the supplied operation ID.
-    async fn attach_session(
-        &self,
-        operation: OperationContext,
-        session_id: &SessionId,
-    ) -> rcode_core::CoreResult<OperationResult<SessionMeta>>;
-    /// Closes only a live session; it never performs durable deletion.
-    async fn close_session(
-        &self,
-        operation: OperationContext,
-        session_id: &SessionId,
-        reason: String,
-    ) -> rcode_core::CoreResult<OperationResult<SessionCloseOutcome>>;
-    /// Deletes durable session metadata/history only after explicit confirmation.
-    /// A live target is closed first; `ClosedButNotDeleted` preserves that real partial outcome.
-    async fn delete_session_confirmed(
-        &self,
-        operation: OperationContext,
-        session_id: &SessionId,
-    ) -> rcode_core::CoreResult<OperationResult<SessionDeleteOutcome>>;
-    /// Atomically replaces the complete metadata map across storage, live handle, and scope,
-    /// validates reserved model keys, and emits `SESSION_METADATA_UPDATED` with this operation ID.
-    /// Model-only CLI/RPC edits MUST instead use `patch_session_model` to preserve other fields.
-    /// Unsupported implementations return `CoreError::External`.
-    async fn update_session_metadata(
-        &self,
-        operation: OperationContext,
-        session_id: &SessionId,
-        metadata: std::collections::BTreeMap<String, String>,
-    ) -> rcode_core::CoreResult<OperationResult<SessionMeta>>;
-    /// Applies only the model-key patch under per-live-incarnation owner serialization. It calls
-    /// the store's atomic patch, reconciles live metadata from the authoritative post-operation
-    /// `meta`, and emits `SESSION_METADATA_UPDATED` only when `changed` is true. Agent/runtime,
-    /// CLI, and RPC callers share this serialization; no external same-ID `SessionLease` may be held.
-    async fn patch_session_model(
-        &self,
-        operation: OperationContext,
-        session_id: &SessionId,
-        patch: SessionModelPatch,
-    ) -> rcode_core::CoreResult<OperationResult<StoreModelPatchOutcome>>;
-    /// Cancels only the active turn (or the specified `turn_id`) within `session_id`, leaving
-    /// the session alive. Returns admission acceptance without waiting for turn termination.
-    async fn cancel_turn(
-        &self,
-        operation: OperationContext,
-        session_id: &SessionId,
-        turn_id: Option<&TurnId>,
-    ) -> rcode_core::CoreResult<OperationResult<TurnCancelOutcome>>;
+#### Live sessions
 
-    /// Awaits one accepted job's typed terminal result after its ordered Reliable publications.
-    /// Event-driven submissions share this work path; close must settle accepted queued jobs once.
-    async fn submit_turn_and_wait(
-        &self,
-        operation: OperationContext,
-        session_id: &SessionId,
-        turn_id: TurnId,
-        input: String,
-        source_frontend: String,
-    ) -> rcode_core::CoreResult<OperationResult<TurnCompletedEvent>>;
+| Type | Fields or variants | Rules |
+| :--- | :--- | :--- |
+| `LiveSessionStatus` | `scope_id: ScopeId`; `title: Option<String>`; `created_at_ms: u64`; `busy: bool`; `turn_active: bool`; `primary_model: Option<ModelSpec>`; `background_busy_count: Option<usize>` | Process-local, not durable or cross-source atomic. Fence by `scope_id`; never synthesize title. Busy includes queued work; active requires running root execution. Only valid effective models qualify. Background count excludes target; absent if not requested. |
 
+**`SessionController`** (trait, `Send + Sync`)
 
+| Signature | Contract |
+| :--- | :--- |
+| `async create_session(&self, operation: OperationContext, title: Option<String>, tags: Vec<String>, metadata: BTreeMap<String, String>, directory: Option<PathBuf>) -> CoreResult<OperationResult<SessionMeta>>` | Creates one live session. When it mints the `SessionId`, it uses the UUIDv4 `session-<uuid>` form (`PROTO-API-01`); its real `session.created` event carries the supplied operation ID. |
+| `async list_active_sessions(&self) -> CoreResult<Vec<SessionMeta>>` | Sessions live in this process only, sorted ascending by `SessionId`; sessions visible only through a shared `SessionStore` are absent until `attach_session`. |
+| `async list_stored_sessions(&self) -> CoreResult<Vec<SessionMeta>>` | Use passive store or fallback listing without attaching. Default: `CoreError::External` from `session_controller`, `list_stored_sessions is unsupported`. |
+| `async read_live_session_status(&self, session_id: &SessionId, include_background_busy: bool) -> CoreResult<Option<LiveSessionStatus>>` | Non-live target: `Ok(None)`. Default: `CoreError::External` from `session_controller`, `read_live_session_status is unsupported`. |
+| `async attach_session(&self, operation: OperationContext, session_id: &SessionId) -> CoreResult<OperationResult<SessionMeta>>` | Attach stored metadata via cancellation-safe `load_session`, releasing the lease before handle construction. Register atomically; already live is a no-op. Propagate missing identity and retain operation ID. Never create, overwrite history/metadata or publish `session.created`. |
+| `async close_session(&self, operation: OperationContext, session_id: &SessionId, reason: String) -> CoreResult<OperationResult<SessionCloseOutcome>>` | Closes only a live session; it never performs durable deletion. |
+| `async delete_session_confirmed(&self, operation: OperationContext, session_id: &SessionId) -> CoreResult<OperationResult<SessionDeleteOutcome>>` | Deletes durable session metadata/history only after explicit confirmation. A live target is closed first; `ClosedButNotDeleted` preserves that real partial outcome. |
+| `async update_session_metadata(&self, operation: OperationContext, session_id: &SessionId, metadata: BTreeMap<String, String>) -> CoreResult<OperationResult<SessionMeta>>` | Atomically replaces the complete metadata map across storage, live handle, and scope, validates reserved model keys, and emits `SESSION_METADATA_UPDATED` with this operation ID. Model-only CLI/RPC edits MUST instead use `patch_session_model` to preserve other fields. Unsupported implementations return `CoreError::External`. |
+| `async patch_session_model(&self, operation: OperationContext, session_id: &SessionId, patch: SessionModelPatch) -> CoreResult<OperationResult<StoreModelPatchOutcome>>` | Applies only the model-key patch under per-live-incarnation owner serialization. It calls the store's atomic patch, reconciles live metadata from the authoritative post-operation `meta`, and emits `SESSION_METADATA_UPDATED` only when `changed` is true. Agent/runtime, CLI, and RPC callers share this serialization; no external same-ID `SessionLease` may be held. |
+| `async cancel_turn(&self, operation: OperationContext, session_id: &SessionId, turn_id: Option<&TurnId>) -> CoreResult<OperationResult<TurnCancelOutcome>>` | Cancels only the active turn (or the specified `turn_id`) within `session_id`, leaving the session alive. Returns admission acceptance without waiting for turn termination. |
+| `async submit_turn_and_wait(&self, operation: OperationContext, session_id: &SessionId, turn_id: TurnId, input: String, source_frontend: String) -> CoreResult<OperationResult<TurnCompletedEvent>>` | Awaits one accepted job's typed terminal result after its ordered Reliable publications. Event-driven submissions share this work path; close must settle accepted queued jobs once. |
+| `async load_session_messages(&self, session_id: &SessionId) -> CoreResult<Vec<DialogMessage>>` | Loads historical dialog messages for the specified session's root agent (`PROTO-API-06`). Default returns an empty vector. |
+| `async load_turn_metrics_summary(&self, session_id: &SessionId) -> CoreResult<Option<TurnMetricsSummary>>` | Loads committed metrics with a standalone session read; returns `None` when unsupported. |
+| `async load_turn_metrics_page(&self, session_id: &SessionId, after_record_id: Option<&str>, limit: usize) -> CoreResult<Option<TurnMetricsPage>>` | Standalone session page read; `None` means unsupported, not an empty journal. `limit` MUST be in `1..=64`; `after_record_id` is an exact same-session cursor. Default: `Ok(None)`. |
+| `async load_turn_metrics_by_record_ids(&self, session_id: &SessionId, record_ids: &[String]) -> CoreResult<Option<Vec<TurnMetricsView>>>` | Standalone exact-ID lookup under one session lease; `None` means unsupported. Results contain only requested records, in journal append order. Default: `Ok(None)`. |
+| `async load_session_replay(&self, session_id: &SessionId, max_child_replies: usize) -> CoreResult<Option<SessionReplay>>` | Optional additive replay read. `None` means unsupported; supported reads preserve ordinary root history even when optional child enumeration/history is unavailable. Default: `Ok(None)`. |
+| `async list_subagents(&self, session_id: &SessionId) -> CoreResult<Option<Vec<SubagentSummary>>>` |  |
+| `async inspect_subagent(&self, session_id: &SessionId, child_agent_id: &AgentId) -> CoreResult<Option<SubagentView>>` |  |
 
-    /// Loads historical dialog messages for the specified session's root agent (`PROTO-API-06`).
-    /// Default returns an empty vector.
-    async fn load_session_messages(
-        &self,
-        _session_id: &SessionId,
-    ) -> rcode_core::CoreResult<Vec<DialogMessage>> {
-        Ok(Vec::new())
-    }
-    /// Loads committed metrics with a standalone session read; returns `None` when unsupported.
-    async fn load_turn_metrics_summary(&self, session_id: &SessionId) -> rcode_core::CoreResult<Option<TurnMetricsSummary>>;
-    /// Standalone session page read; `None` means unsupported, not an empty journal.
-    /// `limit` MUST be in `1..=64`; `after_record_id` is an exact same-session cursor.
-    async fn load_turn_metrics_page(
-        &self,
-        _session_id: &SessionId,
-        _after_record_id: Option<&str>,
-        _limit: usize,
-    ) -> rcode_core::CoreResult<Option<TurnMetricsPage>> {
-        Ok(None)
-    }
-    /// Standalone exact-ID lookup under one session lease; `None` means unsupported.
-    /// Results contain only requested records, in journal append order.
-    async fn load_turn_metrics_by_record_ids(
-        &self,
-        _session_id: &SessionId,
-        _record_ids: &[String],
-    ) -> rcode_core::CoreResult<Option<Vec<TurnMetricsView>>> {
-        Ok(None)
-    }
-    /// Optional additive replay read. `None` means unsupported; supported reads preserve
-    /// ordinary root history even when optional child enumeration/history is unavailable.
-    async fn load_session_replay(
-        &self,
-        _session_id: &SessionId,
-        _max_child_replies: usize,
-    ) -> rcode_core::CoreResult<Option<SessionReplay>> {
-        Ok(None)
-    }
-    async fn list_subagents(&self, session_id: &SessionId) -> CoreResult<Option<Vec<SubagentSummary>>>;
-    async fn inspect_subagent(&self, session_id: &SessionId, child_agent_id: &AgentId) -> CoreResult<Option<SubagentView>>;
-}
+#### Child execution and replay
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SubagentSpec {
-    pub name: Option<String>,
-    pub task: String,
-    /// Explicitly continue a registered directly owned child; absent means a new child.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub resume_agent_id: Option<AgentId>,
-    pub context_mode: ContextMode,
-    pub role: Option<String>,
-    pub system_prompt_override: Option<String>,
-    pub provider_override: Option<String>,
-    pub model_override: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub thinking_level: Option<ThinkingLevel>,
-    /// Optional narrowed allowlist; MUST be a subset of parent's effective tools.
-    pub allowed_tools: Option<Vec<String>>,
-    pub max_iterations: Option<u32>,
-    pub timeout_ms: Option<u64>,
-    #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
-    pub extra: serde_json::Map<String, Value>,
-}
+| Type | Fields or variants | Rules |
+| :--- | :--- | :--- |
+| `SubagentSpec` · Wire | `name: Option<String>`; `task: String`; `resume_agent_id: Option<AgentId>` (omit); `context_mode: ContextMode`; `role: Option<String>`; `system_prompt_override: Option<String>`; `provider_override: Option<String>`; `model_override: Option<String>`; `thinking_level: Option<ThinkingLevel>` (omit); `allowed_tools: Option<Vec<String>>`; `max_iterations: Option<u32>`; `timeout_ms: Option<u64>`; `extra: serde_json::Map<String, Value>` (omit) | `resume_agent_id`: Explicitly continue a registered directly owned child; absent means a new child. `allowed_tools`: Optional narrowed allowlist; MUST be a subset of parent's effective tools. |
+| `ChildConversation` · Wire | `child_agent_id: AgentId`; `parent_agent_id: AgentId`; `role: Option<String>`; `title: Option<String>` (omit); `context_mode: ContextMode` |  |
+| `SessionReplayChildReply` | `content: String`; `anchor: TurnDisplayAnchor` | `content`: Accepted final answer content only; child task, tool, thinking, and other history are excluded. |
+| `SessionReplay` | `root_messages: Vec<DialogMessage>`; `child_replies: Vec<SessionReplayChildReply>` | `root_messages`: The ordinary root-agent history in its original order and with its existing message metadata. `child_replies`: Only authenticated, registered child final replies selected by `max_child_replies`. |
+| `SubagentRoleInfo` · Wire | `name: String`; `description: String` |  |
+| `SubagentResult` · Wire | `child_agent_id: AgentId`; `status: TurnCompletionStatus`; `output: String`; `total_usage: TokenUsage` |  |
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ChildConversation {
-    pub child_agent_id: AgentId,
-    pub parent_agent_id: AgentId,
-    pub role: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub title: Option<String>,
-    pub context_mode: ContextMode,
-}
+**`SubagentSpawner`** (trait, `Send + Sync`)
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SessionReplayChildReply {
-    /// Accepted final answer content only; child task, tool, thinking, and other history are excluded.
-    pub content: String,
-    pub anchor: TurnDisplayAnchor,
-}
+| Signature | Contract |
+| :--- | :--- |
+| `failure_feedback(&self) -> ToolFeedback` | Only a spawner that owns the diagnostic for every terminal child failure may opt in. Default: `ToolFeedback::Standard`. |
+| `async run_subagent(&self, parent_scope: &Scope, captured_policy: Option<&WorkspacePolicy>, spec: SubagentSpec) -> CoreResult<SubagentResult>` | Fork and await a child. Narrow the captured policy, otherwise the inherited policy, per `PROTO-INV-02`. If neither exists, leave policy absent. Parent scope supplies cancellation, context, turn state, services and the lease. |
+| `async run_subagents_parallel(&self, parent_scope: &Scope, captured_policy: Option<&WorkspacePolicy>, specs: Vec<SubagentSpec>) -> CoreResult<Vec<SubagentResult>>` | Same policy for each child. Respect concurrency quotas and return results in input order. |
+| `available_roles(&self) -> Vec<SubagentRoleInfo>` | Returns the currently available subagent roles and their descriptions. Default: empty. |
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SessionReplay {
-    /// The ordinary root-agent history in its original order and with its existing message metadata.
-    pub root_messages: Vec<DialogMessage>,
-    /// Only authenticated, registered child final replies selected by `max_child_replies`.
-    pub child_replies: Vec<SessionReplayChildReply>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SubagentRoleInfo {
-    pub name: String,
-    pub description: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SubagentResult {
-    pub child_agent_id: AgentId,
-    pub status: TurnCompletionStatus,
-    pub output: String,
-    pub total_usage: TokenUsage,
-}
-
-#[async_trait::async_trait]
-pub trait SubagentSpawner: Send + Sync {
-    /// Only a spawner that owns the diagnostic for every terminal child failure may opt in.
-    fn failure_feedback(&self) -> ToolFeedback { ToolFeedback::Standard }
-    /// Forks and runs a single subagent under `parent_scope`, awaiting its result.
-    ///
-    /// `captured_policy` is the caller's captured parent `WorkspacePolicy` snapshot, when one was
-    /// supplied. `Some` is the input to the normal monotonic child narrowing
-    /// (`WorkspacePolicy::narrow`, `PROTO-INV-02`), which can only narrow. `None` means no explicit
-    /// snapshot was supplied; it preserves the existing fallback: when `parent_scope` carries an
-    /// inherited `keys::WORKSPACE_POLICY`, the child policy is derived from that inherited value by
-    /// the same monotonic narrowing, and when `parent_scope` carries none, the child simply has no
-    /// workspace policy. `None` never causes a policy to be invented, and it never widens.
-    /// `parent_scope` remains the source for cancellation, agent context, turn state, services, the
-    /// session lease, and the live effective policy used by the fallback.
-    async fn run_subagent(
-        &self,
-        parent_scope: &Scope,
-        captured_policy: Option<&WorkspacePolicy>,
-        spec: SubagentSpec,
-    ) -> rcode_core::CoreResult<SubagentResult>;
-    /// Forks and runs multiple subagents concurrently under `parent_scope` (subject to concurrency quotas),
-    /// returning results in input order. `captured_policy` carries the same `Some`/`None` semantics
-    /// as `run_subagent`: `Some` feeds monotonic child narrowing for every spawned child, while
-    /// `None` keeps the existing `parent_scope` inheritance fallback (derive from the inherited
-    /// policy when present, no child policy when absent) without inventing a policy.
-    async fn run_subagents_parallel(
-        &self,
-        parent_scope: &Scope,
-        captured_policy: Option<&WorkspacePolicy>,
-        specs: Vec<SubagentSpec>,
-    ) -> rcode_core::CoreResult<Vec<SubagentResult>>;
-    /// Returns the currently available subagent roles and their descriptions.
-    fn available_roles(&self) -> Vec<SubagentRoleInfo> {
-        Vec::new()
-    }
-}
-```
+#### History and cache operations
 
 Child-history fork semantics (`PROTO-API-06`): Every successful `fork_messages` remains the exact compatibility operation: it copies the point-in-time source history without validation, filtering, or metadata interpretation. `fork_child_messages` is child-only and uses `child_history_prefix` (`PROTO-API-05`) on the source snapshot before any target-history mutation. With `None`, it retains and validates the entire source history. With `Some(active_call_ids)`, it excludes only the final assistant message whose complete ordered call-ID list matches the active batch, then validates the retained prefix. A validation or ID-mismatch error MUST leave the target history unchanged; the method does not register a child, and callers MUST NOT register one until this method succeeds. The backward-compatible trait default supports only `None`: while the parent history is paused, it loads and validates the source with `validate_tool_history` and delegates to exact `fork_messages` only on success. That default returns an existing `CoreError` without target mutation for invalid history; `Some` is explicitly unsupported by the default and returns an error without mutation. Official stores implement `Some`.
 
 Prompt-cache lease contract (`PROTO-API-06`): cache reads and merges address only the bound session and supplied `AgentId`; defaults preserve legacy implementations (`load_prompt_cache` returns empty and `store_prompt_cache` returns `false`). Cache reads and writes use the active lease, follow its cancellation/admission and released-handle rules, and do not reacquire a lease. Implementations merge only the supplied agent's records keyed by binding version and digest; callers cannot replace a session-wide map. Cache failures are optional and MUST NOT turn history, fork, restore, or turn operations into failures. The cache is not inherited by either fork method.
+
+#### Identity and session creation
 
 Session-store error semantics (`PROTO-API-06`): a duplicate `create_session` MUST fail without overwriting existing metadata or history; `delete_session` for a nonexistent session MUST return `Ok(StoreDeleteOutcome::NotFound)`; any other operation addressing a missing session — including `load_session` and `lease_session` — MUST return the existing `CoreError::External` variant populated with the store implementation's extension identity (for `rcode-session-store`, `extension: "session_store"`) — no new `CoreError` variant is introduced (`CTR-ERR-01`). A missing agent is not a session error: `SessionLease::load_messages` returns an empty history, and `SessionLease::fork_messages` from a missing source agent creates an empty target snapshot except for the explicitly declared JSONL case-variant storage-identity failures in `STR-API-03`. Those failures do not alter missing-source `load_messages` behavior. An operation attempted through an already-released lease MUST fail with the same identity-populated `CoreError::External` and MUST NOT write, reuse a cached writer, or resurrect the lease; `SessionLease::release` itself is the exception and remains idempotently successful.
 
 Operation correlation (`PROTO-API-06`, `PROTO-API-12`): `SessionController::create_session` now accepts the caller's `OperationContext` and returns `OperationResult<SessionMeta>`. The actual `session.created` payload carries that same `operation_id`; `EventEnvelope::id` remains the independent bus event ID and is never returned as a creation receipt. `create_session_with_receipt` is removed without an alias or compatibility shim. Publication does not itself prove that a particular observer received the event.
 A relative explicit `directory` is relative to the creation process cwd; `None` captures that cwd. The Controller resolves the chosen path to an existing canonical absolute directory before storing or creating the live handle. A missing, invalid or unrepresentable path fails without creating a session. Implicit creation also captures the creation process cwd. Restoring or attaching never resamples it.
 
-Listings and standalone reads (`PROTO-API-06`): `SessionStore::list_sessions` is the passive metadata read: it acquires no session lease and may observe storage concurrently with in-flight creates/deletes; it is sorted ascending by `SessionId` and, for a shared backend, shows sessions created by every cooperating process regardless of local liveness. The listing is deliberately non-atomic: it acquires no lease and holds no global lock, so an entry enumerated and then deleted by another cooperating process before its session directory or metadata is read MUST be treated as vanished and skipped — that vanished entry's `NotFound` MUST NOT fail the listing, and the remaining valid entries MUST still be returned in the required sort order. Only that pre-read disappearance is skippable: every other failure while listing — a permission error, malformed metadata, corruption, any other I/O error, or a `NotFound` that does not belong to the vanished entry itself — MUST propagate as the `list_sessions` error and MUST NOT be silently discarded as if the entry had been deleted. An absent backend namespace root is the initial empty namespace, not a vanished entry: the listing MUST succeed with an empty list and MUST NOT turn a missing root into an error. `SessionStore::load_session` is a standalone same-session read: it acquires that session's lease internally (waiting cancellation-safely like any other acquirer), reads the committed metadata under the lease, and releases the lease before returning. `SessionController::list_active_sessions` is process-local: it returns only sessions with a live handle and worker in this runtime (sorted ascending), excludes stored-only sessions, and is never a cluster-wide view. `attach_session` is the only transition from passive to active; it is idempotent and MUST NOT manufacture a `session.created` event or call `create_session`. `EventBus` notifications do not cross process boundaries: another process observes shared sessions through `SessionStore::list_sessions`/`load_session`, never by receiving this process's `session.*` events. The lease is a cooperative exclusion mechanism among trusted local processes, not a security sandbox; a process-local backend MAY satisfy `lease_session` with a process-local exclusive handle that never blocks on other processes.
+#### Listing and lease boundaries
 
-Shared-session lease propagation (`PROTO-API-06`, `PROTO-INV-04`): turn execution acquires exactly one `SessionLease` for its session before any store access and passes that same handle explicitly to every nested agent/subagent operation; nested work MUST NOT call `lease_session` again for the same session and MUST NOT release the turn's handle, which the turn releases on every exit path, including cancellation and failure. A second acquisition — from the same process or another — waits for the current holder; no process-global registry, thread-local flag, or implicit reentry may exempt an operation from the lease. Nested work receives the actual handle explicitly (typed turn/session scope state is acceptable carriage), never a boolean "already leased" marker. Acquisition waits, including those inside `create_session`/`delete_session`/`load_session`, are cancellation-safe: they do not block the async executor, no detached blocking waiter may remain after the future is dropped, and a dropped acquisition never releases a lease it does not own. Cached writers are lease-scoped: no writer state may survive a lease gap or be reused after release, and a later acquisition MUST discard rather than reuse a writer left from an earlier lease. `SessionLease::release` explicitly flushes and discards cached writers, releases the exclusive lease, surfaces cleanup errors, and is idempotent. Dropping the last handle MUST release the underlying lease synchronously without performing an asynchronous flush and without error reporting; it discards residual writer state rather than flushing it, and MUST NOT be treated as a durability or error-reporting path. Message reads and writes for a session happen only through its lease handle; `create_session`, `delete_session`, and `load_session` acquire the lease internally, while `list_sessions` is the only passive lease-free store read.
+`SessionStore::list_sessions` is the only passive lease-free metadata read. It takes no global lock and can race creates and deletes (see the store table for the exact disappearance exception). `SessionController::list_active_sessions` requires a live handle and worker in this process. Only explicit attach promotes a stored session to active. `EventBus` is process-local; cooperating processes discover shared state through store reads.
+
+Leases coordinate trusted local writers; they are not a security boundary. A process-local backend may use process-local exclusion. The turn owner releases its lease on every exit, including cancellation and failure. Nested work must neither release nor reacquire it. See `PROTO-INV-04` for acquisition, propagation and writer lifetime.
+
+#### Journal records and aggregation
 
 Turn metrics (`PROTO-API-06`): an optional supported journal belongs to the bound session. Its `TurnMetricsRecord` carries `record_id`, optional `parent_record_id`, `agent_id`, the original `turn_id`, `TurnCompletionStatus`, `completed_at_ms` (Unix milliseconds), `duration_ms` (monotonic execution duration), and `TurnMetricsTotals`. The runtime generates a distinct record ID per execution, preserving caller IDs including repeated `TurnId`s. A child links to its directly owning execution even when the parent's own record is unavailable; totals store exclusive counts, not previously summed descendants. Records contain no dialogue, tool payload, prompt, raw error, or configuration.
 
@@ -1885,17 +712,23 @@ Backward-compatible summary decoding (`PROTO-API-06`): adding `subagent_totals` 
 
 `TurnMetricsTotals.stream_output` remains the legacy optional field with its exact serialized name and `TurnStreamOutputMetrics` shape. Legacy records and summaries decode an absent field as `None` and preserve/merge present values as raw historical data; new observations never populate it. The additive `request_output` field defaults to `None` when absent and is omitted when `None`. Legacy data is never converted or backfilled into `request_output` using output-token counts, `stream_output_duration_ns`, `duration_ms`, or a former status value. The JSONL journal, checkpoint format, and version envelope are not rewritten or changed.
 
+#### Metric views and pagination
+
 `TurnMetricsView` serializes the fields of `record` at the top level and adds optional `total_tokens`. The combined value is `Some(u64)` equal to the checked sum of the normalized input and output known sums only when `completed_responses > 0` and `< u64::MAX`, both counts have `reported_responses == completed_responses` with `overflowed == false`, and the checked sum succeeds; otherwise it is `None`. Cache-read and cache-write input counts are subsets of input and MUST NOT be added again. `TurnCompletedEvent.turn_metrics` and `SubagentCompletedEvent.turn_metrics` are optional, default to absent when decoding legacy event JSON, and do not replace or change `total_usage` or the existing event topics.
 
 `TurnMetricsPage` contains `records` in the journal's append order, including independent root and child executions, plus `next_cursor`. A supported empty journal returns `Some` with an empty `records` vector and no cursor; unsupported implementations return `None`. Each page has a limit in `1..=64`; `after_record_id`, when supplied, MUST exactly identify a prior unique `record_id` in that same session, and an unknown cursor fails rather than restarting or returning an empty page. `next_cursor` is the last returned record ID only when more records exist. Lease and controller page reads use one non-frozen snapshot per call: later appends may appear on a subsequent page, and no multi-page snapshot token is implied. The controller method uses the exact supplied `SessionId` and its standalone lease read; neither method changes the existing summary semantics or journal/checkpoint format.
 
 Exact-record metric reads (`PROTO-API-06`): `SessionLease::load_turn_metrics_by_record_ids` accepts at most 2,000 supplied IDs; a larger slice returns a limit error without a partial result. The empty slice is supported as `Some(Vec::new())` by supporting stores. Duplicate supplied IDs are deduplicated, unknown IDs are omitted, and returned views are in the journal's append order, with no unrequested records. `SessionController::load_turn_metrics_by_record_ids(session_id, record_ids)` is an optional standalone read of that exact session: it acquires one lease, uses the same cap and result semantics, releases on every completed path, and neither attaches the session nor changes page/summary behavior. Legacy defaults return `None`.
 
+#### Anchored replay
+
 Anchored replay (`PROTO-API-01`, `PROTO-API-06`): `TURN_DISPLAY_ANCHOR_KEY` is reserved for a strict object matching `TurnDisplayAnchor`; anchors are Runtime-authored only. `ExecutionInput` marks the persisted root user message or that execution's child task. `FinalReply` marks only a nonempty accepted `Role::Assistant` message with no tool calls. Root anchors have `record_id == root_record_id`, no direct parent IDs, and no reply ordinal. Child input/final anchors carry both direct parent IDs and the root execution ID; only child final anchors carry a nonzero root-local reply ordinal. Partial parent IDs, wrong-role/shape placement, inconsistent origin, malformed objects, or duplicate/ambiguous matches are ineligible. The ordinal is assigned at the child final append boundary, is distinct and checked without wrapping for each root execution, and orders display only; identity is never inferred from message position, timestamps, or ordinal.
 
 `SessionReplay` leaves the root `DialogMessage` history unchanged and returns child content only as `SessionReplayChildReply { content, anchor }`; it contains no arbitrary child history, tasks, tools, or thinking. The controller uses one standalone lease to load root messages, enumerate existing child registrations once, and load each distinct registered candidate's history at most once. A child final is eligible only when its own child history contains the matching anchored input and its session/agent/turn/record/root/direct-parent provenance validates through the authoritative registration lineage back to the exact root input. Fork-copied anchors whose `agent_id` differs from the owning history, foreign/unregistered children, copied/forked provenance, and duplicate or ambiguous matches are rejected. Lineage is established from persisted anchors and registrations, not metrics-row presence, so missing intermediate/child metric rows do not erase captured root provenance. No child body is copied into root history or model context.
 
 `max_child_replies` MUST be in `0..=2000`; a larger value returns an error without a partial replay. The controller selects only the latest eligible replies by root-input order and distinct root-local reply ordinal, then returns them in display order. Child replies belong immediately before their matching root final answer; when no root final exists, they belong before the next root user input or at the end of the transcript. Missing/unsupported child enumeration or an unavailable individual child history omits only affected child replies and preserves ordinary root display. `None` from the controller method means the replay operation itself is unsupported. `load_session_messages` remains root-only with its existing semantics.
+
+#### Private child inspection
 
 **Private child inspection (`PROTO-API-06`, `DIR-INV-07`)**: Both optional controller queries default to `Ok(None)` for unsupported inspection. A supported list returns `Some` even when empty. Reject missing or retired live sessions, unknown children and invalid lineage, without implicit creation, attachment, subscription, operation identity or publication. Require a registered descendant of this exact session's root (including nested children); guard against cycles and stale incarnations. Return deterministic summaries with child and parent IDs, role, context mode, observed status and optional task summary. Distinguish process-local activity from historical registration; do not invent past outcomes. The view carries that summary, ordered display messages, current live display activity, applicable execution metrics and explicit truncation information.
 `ChildConversation.title` and `SubagentSummary.title` are optional immutable display metadata from the original spawn name. List and view expose the same registered title independently of running state or task summary. Omit absent titles on serialization and accept missing fields in older registrations, checkpoints and summaries. Never infer a title from history or a task prompt.
@@ -1907,7 +740,9 @@ Tool activity preserves the actual producer name, call identity, ordered stream 
 
 Child conversations (`PROTO-API-06`): registration identifies the original owning parent and role/mode in the session already bound to the lease. It never stores a prompt, raw configuration, historical permissions or live state. Identical registration is idempotent; conflicting identity cannot replace an existing registration. Default lease methods report unsupported or missing without changing fresh spawn behavior. A history file alone neither proves ownership nor makes a legacy child resumable. `SubagentSpec.resume_agent_id` requests explicit continuation under the same parent session; the runtime verifies direct ownership and current authorization (`AGT-API-05`). The child retains its `AgentId`, creates a fresh `TurnId` and scope, and does not fork or replace prior history on resume.
 
-Checkpoint fail-closed (`PROTO-API-06`): for a shared backend, checkpoint verification of a session MUST run under that session's lease and MUST fail closed when stored state changed after the checkpoint was taken; it MUST NOT overwrite newer shared state. That verification is point-in-time while the lease is held: the lease is released before the remaining restore preparation and apply, so subsequent shared-writer drift is expressly accepted and is neither revalidated nor overwritten by restore. The checkpoint participant contract itself is owned by `rcode-session-store` and the checkpoint subsystem, not by `rcode-protocol`.
+#### Restore, attach and live status
+
+Shared-backend checkpoint preflight follows `PROTO-INV-04`. The participant contract belongs to `rcode-session-store` and the checkpoint subsystem.
 
 Attach (`PROTO-API-06`): `SessionController::attach_session` is a standalone operation whose committed-metadata read is `SessionStore::load_session` — the lease-bound standalone read that waits cancellation-safely like any other acquirer — so attach never performs a passive metadata read and never re-enters the lease. For a session not already live in this process it reads the committed metadata via `load_session`, builds the live handle without calling `create_session`, and registers it atomically; it does not hold or acquire a `SessionLease` across handle construction, leaves stored metadata and history untouched, and emits no `session.created`. An already-live session is a no-op returning its metadata without calling the store. Two simultaneous attach calls for one ID MUST yield one live handle and both return the stored metadata; a missing stored session surfaces the store's identity error. Attach is explicit: submitting a turn for a stored-but-unattached session keeps the existing unknown-session/auto-create behavior, and this contract prescribes no frontend command.
 
@@ -1916,444 +751,174 @@ Stored-session discovery and live status (`PROTO-API-06`): `SessionController::l
 `SessionController::read_live_session_status` is a live-only, immediate in-memory read. It does not read `SessionStore`, acquire or wait for a `SessionLease`, attach, or activate a stored-only session. `Ok(None)` means the requested session is actually not live in this process; unsupported implementations return `Err(CoreError::External)` and MUST NOT substitute `None`, `busy: false`, or another pretend idle value. The snapshot is not atomic with a stored-session listing, a journal summary read, or any other source read. `busy` is the authoritative queued-or-running worker state; `turn_active` independently reports an active root execution, so queued-only work is busy but not turn-active. `primary_model` is the currently effective primary `ModelSpec` only when valid and available; it has no invented provider/model default and exposes no raw configuration. `background_busy_count` is populated only when requested, excludes the target session, and uses `Some(0)` for a measured zero and `None` when not requested. None of these additions changes legacy status providers or their values.
 `LiveSessionStatus.scope_id` comes from the same authoritative registered live handle as the status fields and is used for the live-incarnation status GET/watch fence and the private `frontend.presentation` routing fence. Correlate an envelope with that current scope (or use its `scope_lineage` to verify the current scope as the publisher's session ancestor); do not accept SessionId-only or arbitrary descendant-scope matches. A presentation requires the exact live session scope and lineage, not its descendants. This does not alter legacy `status.updated` forwarding or routing. `ScopeId` is not serde, wire, RPC, or display data: no new RPC returns it, and the pure status projector does not receive or project it.
 
-- **`PROTO-API-07` (`AgentMetrics` & Read-Only `MetricsReader` Service Trait)**: Enables frontends and user extensions to read live observability snapshots via root `Services` without depending on `rcode-observability` (`CTR-API-02`, `ARCH-INV-02`).
+### `PROTO-API-07` — Read-only metrics
 
-```rust
-// Spec: PROTO-API-07
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AgentMetrics {
-    pub total_turns: u64,
-    pub total_input_tokens: u64,
-    pub total_output_tokens: u64,
-    pub total_tool_calls: u64,
-    pub failed_tool_calls: u64,
-    pub total_subagents_spawned: u64,
-    pub config_reloads_succeeded: u64,
-    pub config_reloads_failed: u64,
-}
+Enables frontends and user extensions to read live observability snapshots via root `Services` without depending on `rcode-observability` (`CTR-API-02`, `ARCH-INV-02`).
 
-pub trait MetricsReader: Send + Sync {
-    fn global_snapshot(&self) -> AgentMetrics;
-    fn session_snapshot(&self, session_id: &SessionId) -> Option<AgentMetrics>;
-}
-```
+| Type | Fields or variants | Rules |
+| :--- | :--- | :--- |
+| `AgentMetrics` · Wire | `total_turns: u64`; `total_input_tokens: u64`; `total_output_tokens: u64`; `total_tool_calls: u64`; `failed_tool_calls: u64`; `total_subagents_spawned: u64`; `config_reloads_succeeded: u64`; `config_reloads_failed: u64` | Supports `Default`. |
 
-- **`PROTO-API-08` (Shared Command Registry, Grammar, Classification, Parsing & Completion Contract)**: Enables extensions and frontends to describe slash-command arguments once and share strict execution parsing, pre-admission query/action classification, and tolerant completion without coupling to frontends (`DIR-INV-02`, `ARCH-INV-02`). `CommandRegistry` remains the existing root `Services` service; no command-name whitelist or Core/bus dependency is added.
+**`MetricsReader`** (trait, `Send + Sync`)
 
-```rust
-// Spec: PROTO-API-08
-use std::collections::BTreeMap;
+- `global_snapshot(&self) -> AgentMetrics`
+- `session_snapshot(&self, session_id: &SessionId) -> Option<AgentMetrics>`
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CommandHistory {
-    None,
-    Process,
-    #[default]
-    Persistent,
-}
+### `PROTO-API-08` — Command grammar, execution and completion
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CommandInputPolicy {
-    pub history: CommandHistory,
-    pub echo: bool,
-}
+Enables extensions and frontends to describe slash-command arguments once and share strict execution parsing, pre-admission query/action classification, and tolerant completion without coupling to frontends (`DIR-INV-02`, `ARCH-INV-02`). `CommandRegistry` remains the existing root `Services` service; no command-name whitelist or Core/bus dependency is added.
 
-pub fn command_input_policy(input: &str, commands: &[CommandSpec]) -> CommandInputPolicy;
+#### Command descriptors and grammar
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CommandSpec {
-    pub name: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub aliases: Vec<String>,
-    pub usage: String,
-    pub summary: String,
-    pub grammar: CommandGrammar,
-    /// Defaults to persistent history and echo; omitted on the wire when default.
-    pub input_policy: CommandInputPolicy,
-}
+| Type | Fields or variants | Rules |
+| :--- | :--- | :--- |
+| `CommandHistory` (enum) · Wire | `None`; `Process`; `Persistent` | `snake_case` variants. Default: `Persistent`. |
+| `CommandInputPolicy` · Wire | `history: CommandHistory`; `echo: bool` |  |
+| `CommandSpec` · Wire | `name: String`; `aliases: Vec<String>` (omit); `usage: String`; `summary: String`; `grammar: CommandGrammar`; `input_policy: CommandInputPolicy` | `input_policy`: Defaults to persistent history and echo; omitted on the wire when default. |
+| `CommandGrammar` · Wire | `alternatives: Vec<CommandAlternative>` | `alternatives`: Complete argument sequences accepted by this command. An empty `arguments` sequence is the explicit no-argument form. |
+| `CommandAlternative` · Wire | `arguments: Vec<CommandArgSpec>`; `options: Vec<CommandOptionSpec>` (omit); `input_policy: Option<CommandInputPolicy>` (omit) |  |
+| `CommandOptionSpec` · Wire | `name: String`; `long: String`; `short: Option<char>`; `description: String`; `arity: CommandOptionArity`; `repeatable: bool` (default) |  |
+| `CommandOptionArity` (enum) · Wire | `Flag`; `Value { kind: CommandArgKind, candidate_source: Option<CommandCandidateSource> }` |  |
+| `CommandArgSpec` · Wire | `name: String`; `kind: CommandArgKind`; `cardinality: CommandArgCardinality`; `candidate_source: Option<CommandCandidateSource>` (omit) |  |
+| `CommandChoice` · Wire | `value: String`; `description: String` |  |
+| `CommandArgKind` (enum) · Wire | `Token`; `SessionId`; `Literal { value: String, description: String }`; `Choice { values: Vec<CommandChoice> }`; `FreeTextRemainder`; `RawRemainder` | Tag: `kind`, `snake_case`. Decode one token for `Token` and owner-interpreted `SessionId`; match literals and choices case-sensitively. Free text decodes remaining words preserving intervening whitespace; raw remainder is verbatim. |
+| `CommandArgCardinality` (enum) · Wire | `Required`; `Optional`; `ZeroOrMore`; `OneOrMore` | `snake_case` variants. |
+| `CommandCandidateSource` (enum) · Wire | `Sessions`; `Context { key: String }` | Tag: `kind`. `snake_case` variants. `Sessions`: Values and safe display metadata come from `CommandCompletionContext::sessions`. `Context`: Values and safe display metadata come from the matching context key. |
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CommandGrammar {
-    /// Complete argument sequences accepted by this command. An empty `arguments`
-    /// sequence is the explicit no-argument form.
-    pub alternatives: Vec<CommandAlternative>,
-}
+- `fn command_input_policy(input: &str, commands: &[CommandSpec]) -> CommandInputPolicy`
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CommandAlternative {
-    pub arguments: Vec<CommandArgSpec>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub options: Vec<CommandOptionSpec>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub input_policy: Option<CommandInputPolicy>,
-}
+#### Parsed input and results
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CommandOptionSpec {
-    pub name: String,
-    pub long: String,
-    pub short: Option<char>,
-    pub description: String,
-    pub arity: CommandOptionArity,
-    #[serde(default)]
-    pub repeatable: bool,
-}
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum CommandOptionArity {
-    Flag,
-    Value { kind: CommandArgKind, candidate_source: Option<CommandCandidateSource> },
-}
+| Type | Fields or variants | Rules |
+| :--- | :--- | :--- |
+| `CommandContext` · Wire | `session_id: Option<SessionId>` (omit); `extra: serde_json::Map<String, Value>` (omit) | Supports `Default`. |
+| `CommandByteSpan` · Wire | `start: usize`; `end: usize` | `start`: Inclusive UTF-8 byte offset in the original command line. `end`: Exclusive UTF-8 byte offset in the original command line. |
+| `CommandArgument` · Wire | `name: String`; `value: String`; `raw_span: CommandByteSpan` | `name`: The descriptor's name; repeated values produce repeated entries with this name. `value`: Decoded logical value, except `RawRemainder`, which is the exact source text. `raw_span`: Source byte bounds including quotes and escapes; a free-text bound can enclose removed options. |
+| `CommandInvocation` · Wire | `command_name: String`; `arguments: Vec<CommandArgument>`; `options: Vec<CommandOptionOccurrence>` (omit) | `command_name`: Always the canonical command name, even when the input used an alias. |
+| `CommandOptionOccurrence` · Wire | `name: String`; `value: Option<String>`; `option_span: CommandByteSpan`; `value_span: Option<CommandByteSpan>`; `preceding_positional_count: usize` |  |
+| `CommandOutput` · Wire | `content: String`; `is_error: bool` (default); `extra: serde_json::Map<String, Value>` (omit); `presentation: Option<Presentation>` (omit) |  |
+| `CommandKind` (enum) | `Query`; `Action`; `Caller` |  |
+| `CommandFeedback` (enum) | `Direct, OperationMessage` |  |
+| `CommandTerminal` (enum) | `None, Reload` |  |
+| `ToolFeedback` (enum) | `Standard, Delegated` |  |
+| `PreparedCommand` | Opaque | Non-cloneable, non-serializable result of parsing and classification before admission. |
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CommandArgSpec {
-    pub name: String,
-    pub kind: CommandArgKind,
-    pub cardinality: CommandArgCardinality,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub candidate_source: Option<CommandCandidateSource>,
-}
+**`PreparedCommand`**
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CommandChoice {
-    pub value: String,
-    pub description: String,
-}
+- `kind(&self) -> CommandKind`
+- `feedback(&self) -> CommandFeedback`
+- `terminal(&self) -> CommandTerminal`
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum CommandArgKind {
-    /// One decoded shell-like token.
-    Token,
-    /// One decoded token interpreted by the owner as a session identifier.
-    SessionId,
-    /// One token that must equal this case-sensitive literal.
-    Literal { value: String, description: String },
-    /// One token selected from these case-sensitive literal values.
-    Choice { values: Vec<CommandChoice> },
-    /// The remaining shell-like words as one decoded value, retaining whitespace
-    /// between source words.
-    FreeTextRemainder,
-    /// The remaining source text, passed verbatim to the command's embedded syntax.
-    RawRemainder,
-}
+**`SharedCommand`** (trait, `Send + Sync`)
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CommandArgCardinality {
-    Required,
-    Optional,
-    ZeroOrMore,
-    OneOrMore,
-}
+| Signature | Contract |
+| :--- | :--- |
+| `spec(&self) -> &CommandSpec` |  |
+| `kind(&self, invocation: &CommandInvocation) -> CommandKind` | Pure classification of this complete parsed form; required for every registered command. |
+| `feedback(&self) -> CommandFeedback` | Default: `CommandFeedback::Direct`. |
+| `terminal(&self, invocation: &CommandInvocation) -> CommandTerminal` | Default: `CommandTerminal::None`. |
+| `async execute(&self, scope: &Scope, operation: Option<OperationContext>, ctx: &CommandContext, invocation: &CommandInvocation) -> CoreResult<CommandOutput>` |  |
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum CommandCandidateSource {
-    /// Values and safe display metadata come from `CommandCompletionContext::sessions`.
-    Sessions,
-    /// Values and safe display metadata come from the matching context key.
-    Context { key: String },
-}
+#### Presentation and caller input
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CommandContext {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub session_id: Option<SessionId>,
-    #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
-    pub extra: serde_json::Map<String, Value>,
-}
+Resolve asynchronous inputs only for the selected caller. Startup and restore use synchronous checkpoint metadata; missing required metadata cannot authorize persistence. A preview invalidates its slot before execution. Only its handler may supply a replacement. Failure never arms it, and only the owning confirm may consume it, once.
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CommandByteSpan {
-    /// Inclusive UTF-8 byte offset in the original command line.
-    pub start: usize,
-    /// Exclusive UTF-8 byte offset in the original command line.
-    pub end: usize,
-}
+| Type | Fields or variants | Rules |
+| :--- | :--- | :--- |
+| `PresentationTarget` (enum) · Wire | `Message, Popup` | `snake_case` variants. |
+| `Presentation` · Wire | `target: PresentationTarget`; `template: String` |  |
+| `CommandConfirmation` (enum) | `None`, `Preview`, `Confirm` | Default: `None`. |
+| `CommandInputSource` | `key: &'static str`; `candidates: Vec<SegmentedCandidate>`; `list_separator: Option<char>` |  |
+| `CommandInputs` | Opaque | Immutable per-command input sources and history refinements (`Clone`, `Default`). |
+| `CommandCaller` | Opaque | Non-serializable per-origin continuation state (`Default`). |
+| `CallerCommandResult` | `operation_id: Option<OperationId>`; `output: CommandOutput` |  |
+| `RegisteredCommand` (enum) | `Shared(Arc<dyn SharedCommand>)`; `Caller(Arc<dyn CallerCommand>)` |  |
+| `CommandRegistry` | Opaque | Thread-safe; see registration rules below. |
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CommandArgument {
-    /// The descriptor's name; repeated values produce repeated entries with this name.
-    pub name: String,
-    /// Decoded logical value, except `RawRemainder`, which is the exact source text.
-    pub value: String,
-    /// Source byte bounds including quotes and escapes; a free-text bound can enclose removed options.
-    pub raw_span: CommandByteSpan,
-}
+**`Presentation`**
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CommandInvocation {
-    /// Always the canonical command name, even when the input used an alias.
-    pub command_name: String,
-    pub arguments: Vec<CommandArgument>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub options: Vec<CommandOptionOccurrence>,
-}
+- `message(template: impl Into<String>) -> Self`
+- `popup(template: impl Into<String>) -> Self`
+- `push_literal(&mut self, text: &str)`
+- `plain_text(&self) -> String`
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CommandOptionOccurrence {
-    pub name: String,
-    pub value: Option<String>,
-    pub option_span: CommandByteSpan,
-    pub value_span: Option<CommandByteSpan>,
-    pub preceding_positional_count: usize,
-}
+**`CommandOutput`**
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CommandOutput {
-    pub content: String,
-    #[serde(default)]
-    pub is_error: bool,
-    #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
-    pub extra: serde_json::Map<String, Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub presentation: Option<Presentation>,
-}
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CommandKind {
-    Query,
-    Action,
-    Caller,
-}
-pub enum CommandFeedback { Direct, OperationMessage }
-pub enum CommandTerminal { None, Reload }
-pub enum ToolFeedback { Standard, Delegated }
+- `presented(presentation: Presentation, is_error: bool) -> Self`
 
-/// Non-Clone, non-serializable parser/handler result classified before operation admission.
-pub struct PreparedCommand {
-    handler: RegisteredCommand,
-    invocation: CommandInvocation,
-    kind: CommandKind,
-}
-impl PreparedCommand {
-    pub fn kind(&self) -> CommandKind;
-    pub fn feedback(&self) -> CommandFeedback;
-    pub fn terminal(&self) -> CommandTerminal;
-}
+**`CommandInputs`**
 
-#[async_trait::async_trait]
-pub trait SharedCommand: Send + Sync {
-    fn spec(&self) -> &CommandSpec;
-    /// Pure classification of this complete parsed form; required for every registered command.
-    fn kind(&self, invocation: &CommandInvocation) -> CommandKind;
-    fn feedback(&self) -> CommandFeedback { CommandFeedback::Direct }
-    fn terminal(&self, invocation: &CommandInvocation) -> CommandTerminal { CommandTerminal::None }
-    async fn execute(
-        &self,
-        scope: &rcode_core::Scope,
-        operation: Option<OperationContext>,
-        ctx: &CommandContext,
-        invocation: &CommandInvocation,
-    ) -> rcode_core::CoreResult<CommandOutput>;
-}
+- `sources(&self) -> impl Iterator<Item = &CommandInputSource>`
+- `completion_sources(&self, input: &str) -> Vec<SegmentedSource<'_>>`
+- `history(&self, input: &str, eligibility: CommandHistory) -> CommandHistory`
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PresentationTarget { Message, Popup }
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Presentation {
-    pub target: PresentationTarget,
-    pub template: String,
-}
-impl Presentation {
-    pub fn message(template: impl Into<String>) -> Self;
-    pub fn popup(template: impl Into<String>) -> Self;
-    pub fn push_literal(&mut self, text: &str);
-    pub fn plain_text(&self) -> String;
-}
-impl CommandOutput {
-    pub fn presented(presentation: Presentation, is_error: bool) -> Self;
-}
+**`CommandCaller`**
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-// Resolve async input sources for the effective selected caller only (PROTO-API-08).
-// Startup and restoration use synchronous checkpoint metadata; refinements may never
-// authorize persistence when required metadata for a matching caller is unavailable.
-// A preview invalidates its old slot before execution. Only its handler may set a
-// replacement and only the owning Confirm may consume it, once. Failure never arms it.
-pub enum CommandConfirmation { #[default] None, Preview, Confirm }
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CommandInputSource {
-    pub key: &'static str,
-    pub candidates: Vec<SegmentedCandidate>,
-    pub list_separator: Option<char>,
-}
-#[derive(Clone, Default)]
-pub struct CommandInputs { /* immutable per-command sources and history refinements */ }
-impl CommandInputs {
-    pub fn sources(&self) -> impl Iterator<Item = &CommandInputSource>;
-    pub fn completion_sources(&self, input: &str) -> Vec<SegmentedSource<'_>>;
-    pub fn history(&self, input: &str, eligibility: CommandHistory) -> CommandHistory;
-}
-#[derive(Default)]
-pub struct CommandCaller { /* private, non-serializable per-origin continuation storage */ }
-impl CommandCaller {
-    pub fn insert<T: Send + Sync + 'static>(&mut self, value: T);
-    pub fn take<T: Send + Sync + 'static>(&mut self) -> Option<T>;
-    pub fn set_confirmation<T: Send + Sync + 'static>(&mut self, value: T);
-    pub fn take_confirmation<T: Send + Sync + 'static>(&mut self) -> Option<T>;
-    pub fn has_confirmation(&self) -> bool;
-    pub fn discard_confirmation(&mut self);
-}
-pub struct CallerCommandResult {
-    pub operation_id: Option<OperationId>,
-    pub output: CommandOutput,
-}
-#[async_trait::async_trait]
-pub trait CallerCommand: Send + Sync {
-    fn spec(&self) -> &CommandSpec;
-    fn checkpoint_sources(&self, scope: &rcode_core::Scope) -> Vec<CommandInputSource> { Vec::new() }
-    async fn input_sources(&self, scope: &rcode_core::Scope) -> Vec<CommandInputSource> { self.checkpoint_sources(scope) }
-    fn refine_history(&self, input: &str, sources: &[CommandInputSource], eligibility: CommandHistory) -> CommandHistory { eligibility }
-    fn confirmation(&self, invocation: &CommandInvocation) -> CommandConfirmation { CommandConfirmation::None }
-    async fn execute(&self, scope: &rcode_core::Scope, caller: &mut CommandCaller,
-        ctx: &CommandContext, invocation: &CommandInvocation)
-        -> rcode_core::CoreResult<CallerCommandResult>;
-}
-#[derive(Clone)]
-pub enum RegisteredCommand {
-    Shared(std::sync::Arc<dyn SharedCommand>),
-    Caller(std::sync::Arc<dyn CallerCommand>),
-}
-impl RegisteredCommand { pub fn spec(&self) -> &CommandSpec; }
+- `insert<T: Send + Sync + 'static>(&mut self, value: T)`
+- `take<T: Send + Sync + 'static>(&mut self) -> Option<T>`
+- `set_confirmation<T: Send + Sync + 'static>(&mut self, value: T)`
+- `take_confirmation<T: Send + Sync + 'static>(&mut self) -> Option<T>`
+- `has_confirmation(&self) -> bool`
+- `discard_confirmation(&mut self)`
 
-pub struct CommandRegistry {
-    /* thread-safe RwLock storage; Default pre-registers `/help` */
-}
+**`CallerCommand`** (trait, `Send + Sync`)
 
-impl CommandRegistry {
-    pub fn new() -> Self;
-    pub fn register(&self, command: std::sync::Arc<dyn SharedCommand>) -> rcode_core::CoreResult<()>;
-    pub fn register_caller(&self, command: std::sync::Arc<dyn CallerCommand>) -> rcode_core::CoreResult<()>;
-    pub fn get(&self, name_or_alias: &str) -> Option<RegisteredCommand>;
-    pub fn snapshot(&self) -> Self;
-    pub fn checkpoint_inputs(&self, scope: &rcode_core::Scope) -> CommandInputs;
-    pub async fn command_inputs(&self, scope: &rcode_core::Scope, input: &str) -> CommandInputs;
-    pub fn confirmation(&self, input: &str) -> CommandConfirmation;
-    pub async fn execute_caller(&self, scope: &rcode_core::Scope, caller: &mut CommandCaller,
-        ctx: &CommandContext, prepared: PreparedCommand) -> rcode_core::CoreResult<CallerCommandResult>;
-    pub fn specs(&self) -> Vec<CommandSpec>;
-    pub fn parse(&self, input: &str) -> rcode_core::CoreResult<CommandInvocation>;
-    pub fn prepare(&self, input: &str) -> rcode_core::CoreResult<PreparedCommand>;
-    pub async fn execute(
-        &self,
-        scope: &rcode_core::Scope,
-        operation: Option<OperationContext>,
-        ctx: &CommandContext,
-        prepared: PreparedCommand,
-    ) -> rcode_core::CoreResult<CommandOutput>;
-}
+| Signature | Contract |
+| :--- | :--- |
+| `spec(&self) -> &CommandSpec` |  |
+| `checkpoint_sources(&self, scope: &Scope) -> Vec<CommandInputSource>` | Default: empty. |
+| `async input_sources(&self, scope: &Scope) -> Vec<CommandInputSource>` | Default: delegate to `checkpoint_sources`. |
+| `refine_history(&self, input: &str, sources: &[CommandInputSource], eligibility: CommandHistory) -> CommandHistory` | Default: unchanged eligibility. |
+| `confirmation(&self, invocation: &CommandInvocation) -> CommandConfirmation` | Default: `CommandConfirmation::None`. |
+| `async execute(&self, scope: &Scope, caller: &mut CommandCaller, ctx: &CommandContext, invocation: &CommandInvocation) -> CoreResult<CallerCommandResult>` |  |
 
-pub fn parse_command(
-    input: &str,
-    commands: &[CommandSpec],
-) -> rcode_core::CoreResult<CommandInvocation>;
+`RegisteredCommand`: `spec(&self) -> &CommandSpec`
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CompletionSession {
-    pub id: SessionId,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub title: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub directory: Option<std::path::PathBuf>,
-    #[serde(default)]
-    pub focused: bool,
-    #[serde(default)]
-    pub busy: bool,
-}
+**`CommandRegistry`**
 
-pub fn short_session_id(id: &SessionId) -> String;
-pub fn completion_id_label(id: &str, title: Option<&str>) -> String;
-pub fn session_directory_label(directory: Option<&std::path::Path>) -> String;
+- `new() -> Self`
+- `register(&self, command: Arc<dyn SharedCommand>) -> CoreResult<()>`
+- `register_caller(&self, command: Arc<dyn CallerCommand>) -> CoreResult<()>`
+- `get(&self, name_or_alias: &str) -> Option<RegisteredCommand>`
+- `snapshot(&self) -> Self`
+- `checkpoint_inputs(&self, scope: &Scope) -> CommandInputs`
+- `async command_inputs(&self, scope: &Scope, input: &str) -> CommandInputs`
+- `confirmation(&self, input: &str) -> CommandConfirmation`
+- `async execute_caller(&self, scope: &Scope, caller: &mut CommandCaller, ctx: &CommandContext, prepared: PreparedCommand) -> CoreResult<CallerCommandResult>`
+- `specs(&self) -> Vec<CommandSpec>`
+- `parse(&self, input: &str) -> CoreResult<CommandInvocation>`
+- `prepare(&self, input: &str) -> CoreResult<PreparedCommand>`
+- `async execute(&self, scope: &Scope, operation: Option<OperationContext>, ctx: &CommandContext, prepared: PreparedCommand) -> CoreResult<CommandOutput>`
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CommandCandidateValue {
-    /// Logical decoded value; completion encodes it for the active lexical context.
-    pub value: String,
-    pub label: String,
-    #[serde(default)]
-    pub description: String,
-}
+- `fn parse_command(input: &str, commands: &[CommandSpec]) -> CoreResult<CommandInvocation>`
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CommandCompletionContext {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub session_id: Option<SessionId>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub sessions: Vec<CompletionSession>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub contextual_candidates: BTreeMap<String, Vec<CommandCandidateValue>>,
-}
+#### Completion data and helpers
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CompletionCandidate {
-    /// Full lexical insertion for the returned replacement range, not an unescaped value.
-    pub insert_text: String,
-    pub label: String,
-    pub description: String,
-    pub trailing_space: bool,
-}
+| Type | Fields or variants | Rules |
+| :--- | :--- | :--- |
+| `CompletionSession` · Wire | `id: SessionId`; `title: Option<String>` (omit); `directory: Option<PathBuf>` (omit); `focused: bool` (default); `busy: bool` (default) |  |
+| `CommandCandidateValue` · Wire | `value: String`; `label: String`; `description: String` (default) | `value`: Logical decoded value; completion encodes it for the active lexical context. |
+| `CommandCompletionContext` · Wire | `session_id: Option<SessionId>` (omit); `sessions: Vec<CompletionSession>` (omit); `contextual_candidates: BTreeMap<String, Vec<CommandCandidateValue>>` (omit) | Supports `Default`. |
+| `CompletionCandidate` · Wire | `insert_text: String`; `label: String`; `description: String`; `trailing_space: bool` | `insert_text`: Full lexical insertion for the returned replacement range, not an unescaped value. |
+| `CompletionResult` · Wire | `candidates: Vec<CompletionCandidate>`; `hint: String`; `replace_range: Option<(usize, usize)>` (omit) | `replace_range`: UTF-8 byte offsets, start-inclusive and end-exclusive, into the input. |
+| `SegmentBoundary` | `end: usize`; `description: &'static str` | Local navigation metadata, not a serialized command descriptor. |
+| `SegmentedCandidate` | `value: String`; `boundaries: Vec<SegmentBoundary>`; `label: String`; `description: String` | A display-safe logical leaf with optional intermediate completion stops. `boundaries`: Strictly increasing UTF-8 byte offsets after caller-defined separators. `label`: Display-only metadata for this supplied safe candidate. |
+| `ModelCatalogCompletionCandidates` | `providers: Vec<CommandCandidateValue>`; `specs: Vec<SegmentedCandidate>`; `specs_csv: Vec<SegmentedCandidate>` | Safe, precomputed sets matching the distinct catalog candidate sources declared by command grammar. |
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CompletionResult {
-    pub candidates: Vec<CompletionCandidate>,
-    pub hint: String,
-    /// UTF-8 byte offsets, start-inclusive and end-exclusive, into the input.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub replace_range: Option<(usize, usize)>,
-}
+- `fn short_session_id(id: &SessionId) -> String`
+- `fn completion_id_label(id: &str, title: Option<&str>) -> String`
+- `fn session_directory_label(directory: Option<&Path>) -> String`
+- `fn complete_input(input: &str, cursor: usize, commands: &[CommandSpec], context: &CommandCompletionContext) -> Option<CompletionResult>`
+- `fn model_catalog_completion_candidates(snapshot: &ModelCatalogSnapshot) -> ModelCatalogCompletionCandidates` — Purely projects a preloaded catalog snapshot; it performs no lookup or provider I/O.
+- `fn complete_input_with_segments(input: &str, cursor: usize, commands: &[CommandSpec], context: &CommandCompletionContext, source: &str, candidates: &[SegmentedCandidate], list_separator: Option<char>) -> Option<CompletionResult>` — `list_separator` is the active grammar’s optional delimiter for a repeated embedded list.
 
-pub fn complete_input(
-    input: &str,
-    cursor: usize,
-    commands: &[CommandSpec],
-    context: &CommandCompletionContext,
-) -> Option<CompletionResult>;
-
-/// Local navigation metadata, not a serialized command descriptor.
-pub struct SegmentBoundary {
-    pub end: usize,
-    pub description: &'static str,
-}
-
-/// A display-safe logical leaf with optional intermediate completion stops.
-pub struct SegmentedCandidate {
-    pub value: String,
-    /// Strictly increasing UTF-8 byte offsets after caller-defined separators.
-    pub boundaries: Vec<SegmentBoundary>,
-    /// Display-only metadata for this supplied safe candidate.
-    pub label: String,
-    pub description: String,
-}
-
-/// Safe, precomputed sets matching the distinct catalog candidate sources declared by command grammar.
-pub struct ModelCatalogCompletionCandidates {
-    pub providers: Vec<CommandCandidateValue>,
-    pub specs: Vec<SegmentedCandidate>,
-    pub specs_csv: Vec<SegmentedCandidate>,
-}
-
-/// Purely projects a preloaded catalog snapshot; it performs no lookup or provider I/O.
-pub fn model_catalog_completion_candidates(
-    snapshot: &ModelCatalogSnapshot,
-) -> ModelCatalogCompletionCandidates;
-
-pub fn complete_input_with_segments(
-    input: &str,
-    cursor: usize,
-    commands: &[CommandSpec],
-    context: &CommandCompletionContext,
-    source: &str,
-    candidates: &[SegmentedCandidate],
-    // Optional delimiter declared by the active grammar for a repeated embedded list.
-    list_separator: Option<char>,
-) -> Option<CompletionResult>;
-```
+#### Input and history policy
 
 Input policy (`PROTO-API-08`): command descriptors declare submission echo and history eligibility independently. `None` omits the submission from both histories, `Process` permits only volatile recall, and `Persistent` permits both recall and durable history when available. `CommandInputPolicy::default()` is `Persistent` with `echo = true`; absent command metadata decodes to that default. An alternative inherits its command policy unless it supplies an override. Unannotated descriptors retain their existing JSON shape.
 
 `command_input_policy` is pure and nonexecuting. Use the same raw slash recognition, verb decoding and aliases as `PROTO-API-10`, and the same first successful alternative as strict parsing. Apply its effective policy even if subsequent domain validation or execution fails. For a recognized command with invalid arguments, use the most restrictive history and echo settings across the command and its alternatives; for an ambiguous verb include every matching canonical name or alias. `None` is more restrictive than `Process`, which is more restrictive than `Persistent`; any suppressed echo wins. Ordinary prompts and inputs without a matching descriptor use the default. Resolving policy neither admits an action nor invokes a handler, authorizes input, changes parser diagnostics or returns user text. It does not change the policy-free lexical classifier.
+
+#### Registration and descriptions
 
 Command descriptor and registration semantics (`PROTO-API-08`): `CommandSpec` is a required, serializable grammar-bearing descriptor; there is no coarse `takes_argument`/`arg_kind` mode and no legacy unparsed-argument execution path. A grammar contains one or more complete alternatives; an empty argument list explicitly describes a no-argument form. Strict parsing selects the first complete match in declaration order subject to the reserved-keyword rule below. Tolerant completion merges compatible candidates from viable alternatives in declaration order, retaining the first candidate for an equivalent insertion in the active range. Within an alternative, optional and repeated arguments consume the longest match that still permits the remaining arguments to match. At a grammar position, an exact `Literal` or `Choice` value is reserved against a generic `Token` in sibling alternatives; selecting that keyword branch and then finding an invalid suffix does not fall back to the generic `Token` branch. `SessionId` is a distinct typed branch and may accept the same text when its complete alternative matches. Each argument has a stable non-empty name, kind, cardinality, and optional completion source. Repeated values appear as repeated `CommandArgument` entries. A free-text remainder decodes shell-like segments into one value while retaining whitespace between words; a raw remainder is the exact embedded-syntax source slice. Either remainder is final in its alternative and appears at most once. Literal and choice values are non-empty and unique by value, independently of descriptions; argument names within an alternative are unique. Completion sources are valid only for token-valued arguments. Registration rejects malformed command/alias names, malformed descriptors, duplicate names/aliases, and any alias colliding with a canonical name. Command and literal matching is case-sensitive. Names and aliases are one ASCII command token: `/` followed by one or more ASCII letters, digits, `_`, or `-`. `specs()` returns canonical descriptors in deterministic name order.
 
@@ -2365,6 +930,8 @@ Registered caller commands may supply safe segmented sources and narrow history 
 
 Confirmation classification is pure and invocation-specific. Only valid registered caller invocations can be previews or confirmations. The current `CommandCaller` holds one private, typed pending confirmation, distinct from its general typed state. The trusted frontend must associate the pending capability with the originating command, caller and exact armed preview generation. Arm only after successful rendering or delivery, bind at input ingress, and consume at most once. Never allow another command to claim a preview, restore an older preview, serialize the private state or accept a client-supplied generation. Failed delivery, cancellation, supersession and disconnect cannot leave a usable confirmation. No command-specific parser, fallback registry or command-name test belongs in Protocol or frontend interaction plumbing.
 
+#### Named options and strict parsing
+
 **Named options**: An alternative may declare optional long `--name` and one-character short `-n` spellings for a flag or a single required separate token value. Canonical names, long spellings, and short aliases are unique within the alternative and do not collide with its positional names. Reject remainder kinds for option values. Only raw, unquoted and unescaped option prefixes are recognized. A standalone `--` ends option recognition and is not a positional word. Numeric negative tokens remain positional unless consumed as values. Unknown options, grouped/attached spellings, missing values and duplicate non-repeatable names (including mixed aliases) reject the alternative. A quoted or escaped option-like word is ordinary data. An explicit terminator allows leading-hyphen text. Alternatives with no options retain their previous behavior.
 
 Parse option occurrences in source order into `CommandInvocation.options`; do not consume any positional slots. Each occurrence uses the canonical name, original byte spans and the count of preceding positional lexical words, excluding the command, options, values and terminator. A free-text argument decodes only remaining positional words, preserves the original gap for source-adjacent words, and joins over removed options with one space. Its span is a bounding span. Once a `RawRemainder` payload starts, no further option or lexer processing applies; preserve the exact raw bytes including apparent options and incomplete quotes. Input policy, strict parsing and completion agree on these rules.
@@ -2373,6 +940,8 @@ Parse option occurrences in source order into `CommandInvocation.options`; do no
 Slash-command recognition (`PROTO-API-08`): `parse_command`, `CommandRegistry::parse`, and `CommandRegistry::prepare` apply the unchanged strict raw-source rule: after leading Unicode whitespace, input must begin with an unquoted and unescaped literal `/`. A slash decoded from quoted or escaped text does not start a command. Strict preparation rejects input without the marker, and tolerant `complete_input` returns `None`; ordinary prompt text is never resolved as a command. Once the marker is present, existing shell-like tokenization and argument grammar apply unchanged. `CommandRegistry::execute` consumes only the already-prepared invocation and does not parse raw text.
 
 The shared lexer treats Unicode whitespace outside quotes as separators; concatenated unquoted, single-quoted, and double-quoted segments form one token. Single-quoted contents are literal. An unquoted backslash escapes the next character. Within double quotes, `\"` and `\\` decode to the escaped character; a backslash before any other character is retained literally with that character. Empty quoted segments form an empty token. Strict parsing rejects an unfinished quote or trailing escape. The parser accepts one command line only. It does not perform shell execution, interpolation, expansion, operators, comments, or wildcard matching. `RawRemainder` is opaque to this lexer after its separator; its owning command validates its embedded syntax. Domain validation and authorization remain with the command owner: completion candidates are suggestions, not an allowlist or permission to execute.
+
+#### Tolerant completion and ID labels
 
 `complete_input` is pure and zero-I/O. It uses the same command resolution, lexer, grammar alternatives, cardinalities, and literal matching as strict parsing, but tolerates an unfinished token/quote/escape solely to identify the argument slot and offer candidates. Tolerant completion never makes an input executable that strict parsing rejects. It matches `Literal`/`Choice` values and explicit `candidate_source` values; `Sessions` reads `CommandCompletionContext::sessions`, while `Context { key }` reads only the corresponding `contextual_candidates` entry. It does not infer candidates from `CommandContext::extra` or hidden application state. Candidate providers supply only display-safe values, labels, and descriptions.
 
@@ -2392,11 +961,15 @@ Protocol owns the pure `model_catalog_completion_candidates` projection over a p
 
 A shared, pure `complete_input_with_sources` entry point accepts flat contextual candidates and multiple borrowed segmented sources (source key, leaves, optional list separator) in the same grammar traversal. It chooses by the active descriptor argument, not the command spelling. Existing single-source completion delegates to the same logic. `ProviderModelCatalog` exposes a common safe status projection, and `ModelCatalogSnapshot` supplies the aggregate refresh status and count-only summary for action owners; neither publishes events.
 
+#### Caller isolation and presentation
+
 Caller-bound commands (`PROTO-API-08`): both registration paths share validation, deterministic listing and collision rules. A `CallerCommand` prepares as `CommandKind::Caller`. Only `execute_caller` accepts that route; it consumes the prepared invocation exactly once and borrows an exclusive per-origin `CommandCaller`, never serialized, supplied by a trusted ingress rather than request parameters. Ordinary `execute` and caller-bound execution reject the wrong route without invocation. Caller-bound handlers classify their specific parsed form and let the actual owner admit any mutation. Their optional returned ID is the owner-issued correlation, never new completion authority. A handler uses its own private typed continuation, replacing or taking it once; dropping a caller discards all continuations.
 
 An ingress may take an independent registry `snapshot()`, preserving every registered command and alias and binding `/help` to that snapshot. Listing, completion, help and preparation use the same effective registry. A privately composed fallback uses ordinary registration and preparation and may claim only a vacant name. Daemon registry selection never depends on connection type or origin (`DMN-API-03`).
 
 Presentation (`PROTO-API-08/09`): commands can explicitly return a formatted `message` in the main stream or a `popup` for a long result. `CommandOutput::presented` generates the corresponding plain `content` for unstyled clients. Ordinary output omits `presentation` and retains its previous JSON. Explicitly presented replies are private direct responses, never published to a topic, passed to generic display hooks, inferred from `extra` or reinterpreted as business effects. Independently, extensions may publish `FrontendPresentationEvent` on `frontend.presentation` from the exact live session scope matching the payload. No global audience, replay or automatic subscription; this is lossy UI delivery, not operation evidence. `operation.message` is a separate owner-published safe summary and is never derived from, or duplicated by, command output or presentation.
+
+#### Operation routing
 
 Command operation classification and propagation (`PROTO-API-08`, `PROTO-API-12`): A trusted frontend calls `CommandRegistry::prepare` after the unchanged raw slash scanner; `prepare` performs strict parsing and, for ordinary shared handlers, calls the parsed handler's required `kind` before admission. The following ordinary ingress rules exclude the separate `Caller` route. Only then does ingress issue one ID and root context for a top-level `Action`, before action admission; a standalone `Query` receives neither an ID nor an operation context. Preview-only and confirmation-prompt forms are `Query`; only the invocation that performs the mutation is `Action`. Nested commands receive `Some(nested())` with the existing ID, source identity, and no new permit, including nested queries. Every direct `SharedCommand::execute` caller likewise classifies the parsed invocation before admission. Outer action handlers retain their root permit and pass only nested contexts to delegated services; only the outer owner publishes the one required `operation.message`. Pre-ingress parse/classification rejection, direct Query, and preview feedback use direct results only and have no operation message. An action rejected at admission returns a correlated error but has no completion or message. A worker rejection after an action has been admitted is a terminal failure owned by that operation and does produce its single failed activity completion and, where the action is message-worthy, its one safe message attempt.
 
@@ -2406,160 +979,84 @@ The independent `CommandTerminal` capability requests private control delivery f
 
 CLI message draining (`PROTO-API-08`, `PROTO-API-12`): Plain/TUI clients establish their global `operation.message` consumer before admitting an action and drain it while awaiting the direct result. They perform a final drain across the operation's terminal boundary before returning to the next prompt, so an already-enqueued best-effort summary is not stranded until later input. This does not wait for observer delivery or change the independent direct result.
 
+### `PROTO-API-10` — Tolerant command-verb classification
 
+Provides pure, zero-I/O lexical classification of the first slash-command verb for callers that need to classify input before strict command parsing. It is generic lexical machinery and defines no command names, descriptor grammar, handler, or privacy policy.
 
-- **`PROTO-API-10` (Tolerant Generic Command-Verb Classification)**: Provides pure, zero-I/O lexical classification of the first slash-command verb for callers that need to classify input before strict command parsing. It is generic lexical machinery and defines no command names, descriptor grammar, handler, or privacy policy.
+| Type | Fields or variants | Rules |
+| :--- | :--- | :--- |
+| `CommandNameClassification` | `decoded_name: String`; `raw_span: CommandByteSpan`; `ambiguous: bool` | Include literal `/` in the decoded name. Unfinished quoting or a trailing escape marks ambiguity; return only the unambiguous prefix. UTF-8 byte span excludes uncertain suffix and arguments. |
 
-```rust
-// Spec: PROTO-API-10
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CommandNameClassification {
-    /// Fully decoded first token, or the unambiguous decoded prefix when `ambiguous`.
-    /// Always includes the raw, literal leading `/`.
-    pub decoded_name: String,
-    /// UTF-8 byte span for `decoded_name`; excludes an uncertain suffix and arguments.
-    pub raw_span: CommandByteSpan,
-    /// True only when an unfinished quote or trailing escape obscures the token boundary.
-    pub ambiguous: bool,
-}
-
-pub fn classify_command_name(input: &str) -> Option<CommandNameClassification>;
-```
+- `fn classify_command_name(input: &str) -> Option<CommandNameClassification>`
 
 `classify_command_name` skips leading Unicode whitespace and returns `None` unless the first non-whitespace source character is an unquoted, unescaped literal `/`, matching `PROTO-API-08` slash recognition. It uses the tolerant Protocol lexer but reads only the first token. When that token ends at unquoted Unicode whitespace or at input end with balanced quotes and escapes, it returns the fully decoded token and its exact raw span with `ambiguous = false`. When an unfinished quote or trailing escape occurs before the first token boundary, it returns only the decoded prefix before the first unfinished construct, with a raw span covering only that prefix and `ambiguous = true`; it does not return the obscured suffix or any following argument text. Malformed or incomplete quote/escape text after an unquoted separator does not affect the first-token result. Callers may compare a complete name exactly and may conservatively protect an owner-provided name that an ambiguous prefix could still become, but an ambiguous classification is never an executable parse result. The helper neither validates command-name syntax nor resolves a descriptor, parses arguments, relaxes strict parsing/completion, invokes a handler, nor decides whether input is private.
 
 The lexical examples `/con"fig"` and Rust input literal `"/con\\fig"` decode to `/config` when the first token is complete; `/config" hidden ...` instead returns an ambiguous `/config` prefix whose span ends before the unmatched quote. These examples describe lexical behavior only and do not register or define a command. Quoted or escaped leading slashes still return `None`. The result contains no original input or argument text. Command descriptor semantics remain owned by `CMD-API-01` in `contracts/command/spec.md`; Protocol neither duplicates those descriptors nor depends on `rcode-command-contract`.
 
-- **`PROTO-API-09` (Status Bar Provider Registry & Updates)**: Provides an extension-neutral, synchronous status-item registry for CLI/TUI and daemon frontends (`DIR-INV-02`, `ARCH-INV-02`).
+### `PROTO-API-09` — Status providers and templates
 
-```rust
-// Spec: PROTO-API-09
-use rcode_core::Scope;
-use std::collections::BTreeMap;
-use std::sync::{Arc, RwLock};
+Provides an extension-neutral, synchronous status-item registry for CLI/TUI and daemon frontends (`DIR-INV-02`, `ARCH-INV-02`).
 
-pub trait StatusBarItemProvider: Send + Sync {
-    fn key(&self) -> &'static str;
-    fn value(&self, scope: &Scope, session_id: Option<&SessionId>) -> Option<String>;
-}
+| Type | Fields or variants | Rules |
+| :--- | :--- | :--- |
+| `StatusBarRegistry` | Opaque | Thread-safe synchronous provider registry. |
 
-#[derive(Default)]
-pub struct StatusBarRegistry {
-    providers: RwLock<BTreeMap<&'static str, Arc<dyn StatusBarItemProvider>>>,
-}
+**`StatusBarItemProvider`** (trait, `Send + Sync`)
 
-impl StatusBarRegistry {
-    pub fn new() -> Self;
-    pub fn register(&self, provider: Arc<dyn StatusBarItemProvider>) -> rcode_core::CoreResult<()>;
-    pub fn items(&self, scope: &Scope, session_id: Option<&SessionId>) -> BTreeMap<String, String>;
-}
-pub const DEFAULT_TOP_STATUS_TEMPLATE: &[&str] = &["{session}"];
-pub const DEFAULT_BOTTOM_STATUS_TEMPLATE: &[&str] =
-    &["{turn_status}", "{background_busy}", "{model}", "config v{config_version}"];
+- `key(&self) -> &'static str`
+- `value(&self, scope: &Scope, session_id: Option<&SessionId>) -> Option<String>`
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StatusTemplateError {
-    ExpectedStringArray,
-}
+**`StatusBarRegistry`**
 
-/// Uses `default` only when the raw field is absent; an empty string array is valid.
-/// Returns a value-free error for every present non-array or array containing non-strings.
-pub fn status_template_from_raw(
-    raw: Option<&serde_json::Value>,
-    default: &[&str],
-) -> Result<Vec<String>, StatusTemplateError>;
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StatusTemplateStyle {
-    Bold,
-    Italic,
-    Dim,
-    Underline,
-    Rust,
-    ForegroundRgb(u8, u8, u8),
-    BackgroundRgb(u8, u8, u8),
-    Reset,
-}
+- `new() -> Self`
+- `register(&self, provider: Arc<dyn StatusBarItemProvider>) -> CoreResult<()>`
+- `items(&self, scope: &Scope, session_id: Option<&SessionId>) -> BTreeMap<String, String>`
 
-/// One borrowed token from a status template; escaped braces are emitted as single braces.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StatusTemplateToken<'a> {
-    Literal(&'a str),
-    EscapedBrace(char),
-    Placeholder(&'a str),
-    Style(StatusTemplateStyle),
-}
+- `const DEFAULT_TOP_STATUS_TEMPLATE: &[&str] = &["{session}"]`
+- `const DEFAULT_BOTTOM_STATUS_TEMPLATE: &[&str] = &["{turn_status}", "{background_busy}", "{model}", "config v{config_version}"]`
 
-/// Allocation-light, pure, single-pass scanner over a template string.
-pub struct StatusTemplateScanner<'a> { /* private borrowed cursor state */ }
-impl<'a> Iterator for StatusTemplateScanner<'a> {
-    type Item = StatusTemplateToken<'a>;
-    fn next(&mut self) -> Option<Self::Item>;
-}
-pub fn scan_status_template(template: &str) -> StatusTemplateScanner<'_>;
-/// Pure exact classification of built-in status keys backed by a durable summary.
-pub fn status_value_needs_summary(key: &str) -> bool;
+#### Template parsing
 
-// Spec: PROTO-API-11
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct StatusValueDemand {
-    pub session_metadata: bool,
-    pub session_activity: bool,
-    pub background_busy_count: bool,
-    pub primary_model: bool,
-    pub config_version: bool,
-    pub live_session_count: bool,
-    pub turn_metrics_summary: bool,
-}
+| Type | Fields or variants | Rules |
+| :--- | :--- | :--- |
+| `StatusTemplateError` (enum) | `ExpectedStringArray` |  |
+| `StatusTemplateStyle` (enum) | `Bold`; `Italic`; `Dim`; `Underline`; `Rust`; `ForegroundRgb(u8, u8, u8)`; `BackgroundRgb(u8, u8, u8)`; `Reset` |  |
+| `StatusTemplateToken<'a>` (enum) | `Literal(&'a str)`; `EscapedBrace(char)`; `Placeholder(&'a str)`; `Style(StatusTemplateStyle)` | One borrowed token from a status template; escaped braces are emitted as single braces. |
+| `StatusTemplateScanner<'a>` | Opaque | Borrowed single-pass scanner. |
 
-impl StatusValueDemand {
-    /// Combines requirements by logical OR in every field.
-    pub const fn union(self, other: Self) -> Self;
-}
+- `fn status_template_from_raw(raw: Option<&serde_json::Value>, default: &[&str]) -> Result<Vec<String>, StatusTemplateError>` — Uses `default` only when the raw field is absent; an empty string array is valid. Returns a value-free error for every present non-array or array containing non-strings.
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct StatusVariableDeclaration {
-    pub key: &'static str,
-    pub demand: StatusValueDemand,
-}
+`StatusTemplateScanner<'a>` implements `Iterator<Item = StatusTemplateToken<'a>>`.
 
-/// Finite built-in status-display declarations in ascending case-sensitive key order.
-pub fn status_variable_declarations() -> &'static [StatusVariableDeclaration];
-/// Returns `None` for an unknown key; otherwise returns its declared input demand.
-pub fn status_value_demand(key: &str) -> Option<StatusValueDemand>;
+- `fn scan_status_template(template: &str) -> StatusTemplateScanner<'_>`
+- `fn status_value_needs_summary(key: &str) -> bool` — Pure exact classification of built-in status keys backed by a durable summary.
 
+#### `PROTO-API-11` — Variable declarations and input demand
 
-/// Borrowed, typed facts for a pure status-value projection; no live scope identity is required.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct StatusDisplayInput<'a> {
-    /// `None` is a valid no-focus input.
-    pub session_id: Option<&'a SessionId>,
-    pub title: Option<&'a str>,
-    pub created_at_ms: Option<u64>,
-    pub busy: Option<bool>,
-    pub turn_active: Option<bool>,
-    pub primary_model: Option<&'a ModelSpec>,
-    pub config_version: Option<u64>,
-    /// Excludes the target session; `None` means not requested.
-    pub background_busy_count: Option<usize>,
-    pub summary: Option<&'a TurnMetricsSummary>,
-    pub live_session_count: Option<usize>,
-}
+| Type | Fields or variants | Rules |
+| :--- | :--- | :--- |
+| `StatusValueDemand` | `session_metadata: bool`; `session_activity: bool`; `background_busy_count: bool`; `primary_model: bool`; `config_version: bool`; `live_session_count: bool`; `turn_metrics_summary: bool` | Supports `Default`. |
+| `StatusVariableDeclaration` | `key: &'static str`; `demand: StatusValueDemand` |  |
 
-/// Returns a safe single-line title, or `None` for a blank title or one exposing a known ID.
-/// The caller supplies every known ID, including the target; this helper never adds a fallback.
-pub fn safe_status_title<'a>(
-    title: &'a str,
-    known_session_ids: impl IntoIterator<Item = &'a SessionId>,
-) -> Option<std::borrow::Cow<'a, str>>;
+**`StatusValueDemand`**
 
-/// Resolves only `key`, borrowing unchanged text and owning only formatted/sanitized output.
-pub fn project_status_value<'a>(
-    input: &StatusDisplayInput<'a>,
-    key: &str,
-    known_session_ids: impl IntoIterator<Item = &'a SessionId>,
-) -> Option<std::borrow::Cow<'a, str>>;
+| Signature | Contract |
+| :--- | :--- |
+| `const union(self, other: Self) -> Self` | Combines requirements by logical OR in every field. |
 
-```
+- `fn status_variable_declarations() -> &'static [StatusVariableDeclaration]` — Finite built-in status-display declarations in ascending case-sensitive key order.
+- `fn status_value_demand(key: &str) -> Option<StatusValueDemand>` — Returns `None` for an unknown key; otherwise returns its declared input demand.
+
+#### Status projection
+
+| Type | Fields or variants | Rules |
+| :--- | :--- | :--- |
+| `StatusDisplayInput<'a>` | `session_id: Option<&'a SessionId>`; `title: Option<&'a str>`; `created_at_ms: Option<u64>`; `busy: Option<bool>`; `turn_active: Option<bool>`; `primary_model: Option<&'a ModelSpec>`; `config_version: Option<u64>`; `background_busy_count: Option<usize>`; `summary: Option<&'a TurnMetricsSummary>`; `live_session_count: Option<usize>` | Supports `Default`. Borrowed facts; absent session means no focus. `background_busy_count` excludes the target and is absent when not requested. |
+
+- `fn safe_status_title<'a>(title: &'a str, known_session_ids: impl IntoIterator<Item = &'a SessionId>) -> Option<std::borrow::Cow<'a, str>>` — Returns a safe single-line title, or `None` for a blank title or one exposing a known ID. The caller supplies every known ID, including the target; this helper never adds a fallback.
+- `fn project_status_value<'a>(input: &StatusDisplayInput<'a>, key: &str, known_session_ids: impl IntoIterator<Item = &'a SessionId>) -> Option<std::borrow::Cow<'a, str>>` — Resolves only `key`, borrowing unchanged text and owning only formatted/sanitized output.
+
+#### Variable resolution
 
 Generic built-in status variables (`PROTO-API-11`): `status_variable_declarations()` is the finite, deterministic, static declaration table for every built-in key accepted by `project_status_value`, including `busy`; `status_value_demand` is its exact case-sensitive lookup, returning `None` for unknown keys. `StatusValueDemand::union` combines requirements without allocation. The table is the single source for declared key membership and demand, and `project_status_value` returns `None` for every key without a declaration: `session` and `session_created_at_ms` require `session_metadata`; `turn_status` and `session_state` require `session_metadata` and `session_activity`; `busy` requires `session_activity`; `background_busy` requires `background_busy_count`; `model` requires `primary_model`; `config_version` requires `config_version`; `live_session_count` requires `live_session_count`; and every summary-backed display key named below requires `turn_metrics_summary`.
 
@@ -2583,210 +1080,97 @@ Status invalidations and derived bar refreshes continue to follow `CTR-EVT-02`: 
 `StatusBarRegistry::default()` creates an empty registry, and provider-owning extensions share it through root `Services` using `scope.get_or_init_service(StatusBarRegistry::default)`. `register` rejects duplicate keys with `CoreError::External`. `items` evaluates providers synchronously and returns every `Some(value)` in deterministic key order (including empty strings), omitting `None`; registry access and provider callbacks perform no I/O or asynchronous work. `StatusBarUpdatedEvent` is declared in `PROTO-API-03`; `topics::STATUS_BAR_UPDATED` is the `Broadcast` topic `"status_bar.updated"`. Its existing provider-update semantics are unchanged (`session_id: None` means global, `key: None` means all provider items). The runtime-owned `key: Some("live_session_count")` event is the root-scoped global invalidation defined by `CTR-EVT-02`, not a provider key/value: it carries no count or session IDs and does not appear in `StatusBarRegistry::items()` or provider-value status results. A frontend that requests this derived value reads it separately from process-local live membership through `SessionController`, not from the synchronous registry.
 Shared template defaults and raw-field parsing (`PROTO-API-09`): The three shared string arrays are configured only at the top-level `[frontend]` paths `frontend.top_status_bar`, `frontend.status_bar`, and `frontend.turn_footer`, respectively; frontends do not read the legacy CLI-specific paths or use them as fallbacks. `top_status_bar`, `status_bar`, and `turn_footer` use `DEFAULT_TOP_STATUS_TEMPLATE`, `DEFAULT_BOTTOM_STATUS_TEMPLATE`, and `DEFAULT_TURN_FOOTER_TEMPLATE`, respectively. `status_template_from_raw` returns the supplied default only for an absent field; a present JSON array of strings, including an empty array, is returned as-is, while every other present shape returns `StatusTemplateError::ExpectedStringArray` without including the raw value in diagnostics. This pure helper lets a config owner interpret an effective raw field without depending on the CLI extension or its validator; the template grammar and rendering behavior remain unchanged.
 
-Per-turn footer projection (`PROTO-API-09`):
+#### Per-turn footer projection
 
-```rust
-pub const DEFAULT_TURN_FOOTER_TEMPLATE: &[&str] = &[
-    "in {turn_input_tokens}",
-    "out {turn_output_tokens}",
-    "cached {turn_cache_read_input_tokens}",
-    "{turn_duration_seconds} s",
-    "~{turn_estimated_output_tokens_per_second} tps",
-];
-
-/// True exactly for built-in per-turn metric placeholders.
-pub fn turn_status_value_needs_metrics(key: &str) -> bool;
-
-/// Projects one known key from one exact execution record; unknown/unreported values are absent.
-pub fn project_turn_status_value(view: &TurnMetricsView, key: &str) -> Option<String>;
-```
+- `const DEFAULT_TURN_FOOTER_TEMPLATE: &[&str] = &["in {turn_input_tokens}", "out {turn_output_tokens}", "cached {turn_cache_read_input_tokens}", "{turn_duration_seconds} s", "~{turn_estimated_output_tokens_per_second} tps"]`
+- `fn turn_status_value_needs_metrics(key: &str) -> bool` — True exactly for built-in per-turn metric placeholders.
+- `fn project_turn_status_value(view: &TurnMetricsView, key: &str) -> Option<String>` — Projects one known key from one exact execution record; unknown/unreported values are absent.
 
 The recognized per-turn keys are exactly `turn_input_tokens`, `turn_uncached_input_tokens`, `turn_output_tokens`, `turn_cache_read_input_tokens`, `turn_cache_write_input_tokens`, `turn_total_tokens`, `turn_completed_at_ms`, `turn_duration_ms`, `turn_duration_seconds`, and `turn_estimated_output_tokens_per_second`. `turn_status_value_needs_metrics` is true only for those keys. `project_turn_status_value` computes only the requested key and returns `None` for unknown keys or unavailable values. The retired `turn_output_tokens_per_second` name is not an alias: it is unknown, returns `None`, and does not make `turn_status_value_needs_metrics` true. Every present value is a base-10 numeric string with no embedded description or unit; the only nonnumeric prefix is `≥` for a truthful lower bound. Input, output, cache, and uncached-input token dimensions are unknown without reported responses, exact only with a positive nonsaturated completed-response count, complete response coverage, and no overflow, and otherwise use `≥<known_sum>` for partial coverage, overflow, or saturation; measured zero is `0`. Cache-read and cache-write values remain distinct and are not double-counted. `turn_total_tokens` is available only when the existing exact `TurnMetricsView.total_tokens` is `Some`; `turn_uncached_input_tokens`, `turn_cache_write_input_tokens`, `turn_total_tokens`, and `turn_completed_at_ms` are available recognized keys but are intentionally absent from the shared default.
-
 
 `turn_completed_at_ms` preserves the raw base-10 Unix-millisecond value; it never fabricates a start time. `turn_duration_ms` preserves the raw elapsed milliseconds as a base-10 string and prefixes `≥` when saturated at `u64::MAX`. `turn_duration_seconds` uses that same recorded duration, converted exactly with integer division and remainder: whole seconds plus up to three zero-padded fractional digits, with trailing fractional zeros and a now-empty decimal point removed. It performs no floating-point arithmetic or rounding; zero is `0`, and a saturated `u64::MAX` duration uses the same `≥` lower-bound prefix.
 
 `turn_estimated_output_tokens_per_second` is present only when `request_output` exists, `0 < completed_responses < u64::MAX`, `reported_responses == completed_responses`, both paired sums are positive, and `overflowed == false`; missing pairs, incomplete coverage, saturation, or overflow return `None`. It divides the summed paired output tokens by their summed successful-request durations in nanoseconds and rounds to the nearest tenth of a token per second, ties upward: compute `output_tokens * 10^10 / duration_ns` with `u128` arithmetic and round the resulting rational value to the nearest integer tenth. The result is a numeric string such as `12.3`, without a unit; the default template's recognized key, literal `~` prefix, and ` tps` suffix remain unchanged. The projector never consults legacy `stream_output` values and has no old-span or wall-time fallback. This estimate is distinct from whole-execution `duration_ms`; the recorded duration's start/end boundaries and its `turn_duration_ms` and `turn_duration_seconds` values remain unchanged. Runtime duration starts after lease admission and includes execution waits and tool work, ending at record creation before journal I/O and completion hooks; lease wait and journal I/O are excluded. Presentation labels and units belong in the template, so the shared TUI and daemon projector values are identical. The shared `scan_status_template` grammar, empty-item filtering, inert substitution rules, existing session-summary keys, and formatted top/bottom status behavior remain unchanged. The explicit five-item `DEFAULT_TURN_FOOTER_TEMPLATE` is the single absent-field default; an explicit empty array disables the footer.
 
+### `PROTO-API-12` — Operation identity and feedback
 
-- **`PROTO-API-12` (Operation Identity, Typed Activity Completion, Global Operation Messages, & Correlated Producer Operations)**: Defines generic correlation, activity-completion, and safe operation-message primitives for trusted frontends and operation-owning services. It does not define command grammar or a CQC editor API, grant authorization, or add a Core capability.
+Defines generic correlation, activity-completion, and safe operation-message primitives for trusted frontends and operation-owning services. It does not define command grammar or a CQC editor API, grant authorization, or add a Core capability.
 
-```rust
-// Spec: PROTO-API-12
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct OperationId(String);
-impl OperationId {
-    pub fn as_str(&self) -> &str;
-}
+#### Operation identity
 
-/// One process-wide issuer shared through root `Services` by every trusted frontend.
-pub struct OperationIdIssuer {
-    next: std::sync::atomic::AtomicU64,
-}
-impl OperationIdIssuer {
-    pub fn new() -> Self;
-    /// Atomically issues a non-reused process-local ID; exhaustion fails before admission.
-    pub fn issue(&self) -> rcode_core::CoreResult<OperationId>;
-}
+| Type | Fields or variants | Rules |
+| :--- | :--- | :--- |
+| `OperationId` · Wire | Opaque string | Transparent wire form; not a credential. |
+| `OperationIdIssuer` | Opaque | One process-wide issuer shared through root `Services`. |
 
-/// The one canonical closed set of operation-message kind identifiers (`PROTO-API-12`).
-pub mod operation_message_kinds {
-    pub const SESSION_CREATE: &'static str = "session.create";
-    pub const SESSION_CLOSE: &'static str = "session.close";
-    pub const SESSION_DELETE: &'static str = "session.delete";
-    pub const SESSION_MODEL_UPDATE: &'static str = "session.model.update";
-    pub const CONFIG_RELOAD: &'static str = "config.reload";
-    pub const CONFIG_SET: &'static str = "config.set";
-    pub const CONFIG_UNSET: &'static str = "config.unset";
-    pub const CONFIG_SAVE: &'static str = "config.save";
-    pub const SUBAGENT_FAILED: &'static str = "subagent.failed";
-    pub const SUBAGENT_CANCELLED: &'static str = "subagent.cancelled";
-    pub const SUBAGENT_MAX_ITERATIONS: &'static str = "subagent.max_iterations";
-    pub const MODEL_CATALOG_REFRESH: &'static str = "model.catalog.refresh";
-    pub const VAULT_KEY_FILE_FALLBACK: &'static str = "vault.key_file_fallback";
-    pub const CONFIG_EXTENSION_CONFLICT: &'static str = "config.extension.conflict";
-}
+**`OperationId`**
 
-/// Non-serializable typed terminal result, delivered only on the initiating operation's private route.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ReloadTerminalStatus {
-    Applied,
-    Partial,
-    Unchanged,
-    Failed(SafeReloadFailure),
-}
+- `as_str(&self) -> &str`
 
-/// Closed safe codes only; never contains error or warning text.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SafeReloadFailure {
-    Source,
-    Validation,
-    Rejected,
-    ObserverPanicked,
-    Cancelled,
-    Unavailable,
-    Other,
-}
+**`OperationIdIssuer`**
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ReloadTerminalEvent {
-    pub operation_id: OperationId,
-    pub status: ReloadTerminalStatus,
-    pub version: Option<u64>,
-}
+| Signature | Contract |
+| :--- | :--- |
+| `new() -> Self` |  |
+| `issue(&self) -> CoreResult<OperationId>` | Atomically issues a non-reused process-local ID; exhaustion fails before admission. |
 
-/// Non-blocking delivery into the one slot reserved for an explicit CLI reload before admission.
-pub trait ReloadTerminalObserver: Send + Sync {
-    /// MUST deliver unless that frontend is gone or the route has been sealed.
-    fn deliver_reserved(&self, event: ReloadTerminalEvent);
-}
+#### Private reload completion
 
-struct ReloadTerminalRoute {
-    observer: std::sync::Arc<dyn ReloadTerminalObserver>,
-    attempted: std::sync::atomic::AtomicBool,
-}
+| Type | Fields or variants | Rules |
+| :--- | :--- | :--- |
+| `ReloadTerminalStatus` (enum) | `Applied`; `Partial`; `Unchanged`; `Failed(SafeReloadFailure)` | Non-serializable typed terminal result, delivered only on the initiating operation's private route. |
+| `SafeReloadFailure` (enum) | `Source`; `Validation`; `Rejected`; `ObserverPanicked`; `Cancelled`; `Unavailable`; `Other` | Closed safe codes only; never contains error or warning text. |
+| `ReloadTerminalEvent` | `operation_id: OperationId`; `status: ReloadTerminalStatus`; `version: Option<u64>` |  |
 
-/// A non-serializable context; nested contexts retain identity and a private reload route,
-/// but cannot complete the outer action.
-pub struct OperationContext {
-    operation_id: OperationId,
-    completion: Option<ActivityCompletionPermit>,
-    reload_terminal: Option<std::sync::Arc<ReloadTerminalRoute>>,
-}
-impl OperationContext {
-    /// Constructed once by trusted direct ingress, or by the trusted consumer admitting an
-    /// event-driven action with its already-issued ID.
-    pub fn new(operation_id: OperationId) -> Self;
-    /// Trusted explicit CLI-reload ingress creates a root completion context and captures one
-    /// reserved private slot before admission.
-    pub fn with_reload_terminal_observer(
-        operation_id: OperationId,
-        reserved_slot: std::sync::Arc<dyn ReloadTerminalObserver>,
-    ) -> Self;
-    pub fn operation_id(&self) -> &OperationId;
-    /// True only when this context owns the root activity-completion permit.
-    pub fn is_completion_owner(&self) -> bool;
-    /// Same operation ID and shared private reload slot, with no completion permit.
-    pub fn nested(&self) -> Self;
-    /// Claims the one-shot private reload slot and delivers non-blockingly when its route is live.
-    /// Returns true iff this call claimed the slot, independent of frontend teardown.
-    pub fn notify_reload_terminal(
-        &self,
-        status: ReloadTerminalStatus,
-        version: Option<u64>,
-    ) -> bool;
-    /// Consumes the context; returns a permit only when this was the root owner context.
-    pub fn take_completion(self) -> Option<ActivityCompletionPermit>;
-}
+**`ReloadTerminalObserver`** (trait, `Send + Sync`)
 
-/// Non-Clone, single-owner authority to construct the outer operation's completion event.
-#[must_use]
-pub struct ActivityCompletionPermit {
-    operation_id: OperationId,
-}
-impl ActivityCompletionPermit {
-    pub fn into_event(
-        self,
-        kind: String,
-        status: ActivityStatus,
-        session_id: Option<SessionId>,
-    ) -> ActivityCompletedEvent;
-}
+Non-blocking delivery into the one slot reserved for an explicit CLI reload before admission.
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ActivityStatus {
-    Succeeded,
-    NoOp,
-    Partial,
-    Failed,
-    Cancelled,
-}
+| Signature | Contract |
+| :--- | :--- |
+| `deliver_reserved(&self, event: ReloadTerminalEvent)` | MUST deliver unless that frontend is gone or the route has been sealed. |
 
-/// Direct result envelope; wire shape is `{ "operation_id": ..., "outcome": ... }`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct OperationResult<T> {
-    pub operation_id: OperationId,
-    pub outcome: T,
-}
-#[async_trait::async_trait]
-pub trait OperationReloader: Send + Sync {
-    async fn reload_operation(
-        &self,
-        operation: OperationContext,
-    ) -> rcode_core::CoreResult<OperationResult<rcode_core::ConfigReloadOutcome>>;
-}
+#### Completion ownership
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SessionCloseOutcome {
-    /// False means the session was not live and no close transition occurred.
-    pub closed: bool,
-}
+| Type | Fields or variants | Rules |
+| :--- | :--- | :--- |
+| `OperationContext` | Opaque | Non-serializable. Nested contexts retain identity and the private reload route, but cannot complete the outer action. |
+| `ActivityCompletionPermit` | Opaque | Single-owner, non-cloneable, must-use authority to construct the outer completion event. |
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TurnCancelOutcome {
-    /// True means cancellation was accepted for a matching active turn; it is not terminality.
-    pub accepted: bool,
-}
+**`OperationContext`**
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SessionDeleteStatus {
-    Deleted,
-    NotFound,
-    ClosedButNotDeleted,
-}
+| Signature | Contract |
+| :--- | :--- |
+| `new(operation_id: OperationId) -> Self` | Constructed once by trusted direct ingress, or by the trusted consumer admitting an event-driven action with its already-issued ID. |
+| `with_reload_terminal_observer(operation_id: OperationId, reserved_slot: Arc<dyn ReloadTerminalObserver>) -> Self` | Trusted explicit CLI-reload ingress creates a root completion context and captures one reserved private slot before admission. |
+| `operation_id(&self) -> &OperationId` |  |
+| `is_completion_owner(&self) -> bool` | True only when this context owns the root activity-completion permit. |
+| `nested(&self) -> Self` | Same operation ID and shared private reload slot, with no completion permit. |
+| `notify_reload_terminal(&self, status: ReloadTerminalStatus, version: Option<u64>) -> bool` | Claims the one-shot private reload slot and delivers non-blockingly when its route is live. Returns true iff this call claimed the slot, independent of frontend teardown. |
+| `take_completion(self) -> Option<ActivityCompletionPermit>` | Consumes the context; returns a permit only when this was the root owner context. |
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SessionDeleteOutcome {
-    pub session_id: SessionId,
-    pub status: SessionDeleteStatus,
-    pub was_live: bool,
-}
-```
+**`ActivityCompletionPermit`**
+
+- `into_event(self, kind: String, status: ActivityStatus, session_id: Option<SessionId>) -> ActivityCompletedEvent`
+
+#### Result envelopes
+
+| Type | Fields or variants | Rules |
+| :--- | :--- | :--- |
+| `ActivityStatus` (enum) · Wire | `Succeeded`; `NoOp`; `Partial`; `Failed`; `Cancelled` | `snake_case` variants. |
+| `OperationResult<T>` · Wire | `operation_id: OperationId`; `outcome: T` | Direct result envelope; wire shape is `{ "operation_id": ..., "outcome": ... }`. |
+| `SessionCloseOutcome` · Wire | `closed: bool` | `closed`: False means the session was not live and no close transition occurred. |
+| `TurnCancelOutcome` · Wire | `accepted: bool` | `accepted`: True means cancellation was accepted for a matching active turn; it is not terminality. |
+| `SessionDeleteStatus` (enum) · Wire | `Deleted`; `NotFound`; `ClosedButNotDeleted` | `snake_case` variants. |
+| `SessionDeleteOutcome` · Wire | `session_id: SessionId`; `status: SessionDeleteStatus`; `was_live: bool` |  |
+
+**`OperationReloader`** (trait, `Send + Sync`)
+
+- `async reload_operation(&self, operation: OperationContext) -> CoreResult<OperationResult<ConfigReloadOutcome>>`
 
 Operation-message construction preserves the existing status and trusted `OperationSource` attribution. `OperationMessage::background` and `ActivityCompletionPermit::into_message_and_event` take the required `kind: &'static str` immediately before `content`; the latter retains the permit's operation identity and returns the corresponding activity event and one message.
+
+#### Correlation and authority
 
 `OperationId` is an opaque, non-credential correlation value issued by the one process-wide `OperationIdIssuer` in root `Services`, shared by every trusted frontend and concurrent connection. IDs are non-reused, not derived from JSON-RPC, session, turn, or event-envelope IDs, and are issued only for actions after command parsing/classification and before action admission/execution; rejected parse/classification has no action ID. A standalone query has no operation ID or context; a nested query inherits the outer ID through `nested()` without a completion permit. Each admitted outer action has exactly one issuer ID; nested actions never mint another. First-session-prompt creation and the ensuing turn submission are separate outer actions with distinct IDs.
 
@@ -2795,6 +1179,8 @@ Operation-message construction preserves the existing status and trusted `Operat
 `ActivityCompletedEvent` is the internal value-free terminal indication containing `operation_id`, a source-defined stable safe `kind` code, `ActivityStatus`, and an optional internal `session_id` routing key. `kind` MUST NOT contain a slash-command name/grammar, user input, or other user-controlled text. The `session_id` field is skipped by serialization and never appears in a wire payload. The event envelope uses the actual action owner's scope and lineage; it is not rebased merely to force global or session delivery. `session_id: Some(...)` marks a session-targeted action, and `None` is reserved for genuinely sessionless actions. A missing live session scope does not turn a session-targeted action into a global action. Activity supplements actual lifecycle/state events and never establishes or implies state by itself.
 
 The typed `OperationSource` on contexts, caller state and submitted turns is trusted ingress metadata; nested operations and children preserve it. `OperationMessage.source` projects to exactly one neutral identifier (`source_id`). Actual watcher, signal and internal reloads without operation context use the same publisher with no operation ID. A failed, cancelled or exhausted child gets one summary from its execution owner; `ToolCallCompletedEvent` carries internal `ToolFeedback` (`Standard` or `Delegated`) so delegated diagnostics do not also present the model body. Neither this marker nor the internal turn source changes existing wire payloads.
+
+#### Message kinds and ownership
 
 Message-worthy operations (`PROTO-API-12`, `CTR-EVT-03`) are admitted session create, close, delete, or model-mutation actions and admitted configuration reloads; each has exactly one `operation.message` attempt by its actual outer action owner, independent of the separate activity completion and actual lifecycle/config events. A caller-bound ConfigEditor action emits one per admitted mutation, including no-ops and failures; reads, previews, confirmation prompts, `NoEntries`, and other non-actions use only their private direct result. The same rule applies to CLI fallback paths. Summaries report only safe target/result facts and relevant counts, versions, or status; admitted no-op/partial/failure outcomes use safe status rather than raw diagnostics. Direct queries, previews, pre-admission errors, and parse/classification rejection never publish a message. A message is not evidence of state; consumers rely on the authoritative state/event or direct result as before.
 
@@ -2823,6 +1209,8 @@ First use of local key-file custody is a best-effort global background warning (
 
 For all `operation.message` producers, a safe target is a generic target description unless its public label is known to be owner-generated. Neither successful lookup nor sanitizing, truncating or recognizing the shape of a caller-assigned ID establishes that provenance. This restriction applies to summaries, not the structured identifiers of private results or lifecycle events.
 
+#### Operation results and lifecycle events
+
 Every actual public lifecycle event carries `operation_id: Option<OperationId>` when causally tied to an admitted operation; unrelated/background events use `None`. The producer runs all mutable payload hooks first, then stamps the trusted operation ID as the final payload mutation immediately before publication; hooks cannot forge, clear, or replace it. `session.created`, `session.closed`, `session.deleted`, `session.metadata_updated`, `session.turn.submitted`, `session.turn.started`, `session.turn.completed`, `agent.subagent.spawned`, and `agent.subagent.completed` otherwise retain existing payload fields, scopes, envelope IDs, and ownership. Nested events carry the same outer ID when causally part of that operation. Core-owned config events remain unchanged and report actual facts. Activity uses the actual action-owner scope; session-targeted completions are routed only to explicitly subscribed clients for that exact session, while safe global subscriptions receive only genuinely sessionless completions. `operation.message` is separately root/global and contains no session ID; it does not replace or duplicate any lifecycle fact. Explicit subscriptions, live-scope authorization, trusted provenance, no-replay cutoffs, and best-effort client forwarding remain independent. For lifecycle events, a root-lineage event is never routed to a session stream by payload `session_id` alone; activity's private session-routing key follows the distinct rules above.
 Connection-level event delivery remains explicitly controlled: only an explicit `events.subscribe` or `events.unsubscribe` for an eligible live session or safe global scope changes that connection's event stream. Session creation, turn submission, an operation ID/issuer, source identity, and creator status never implicitly enroll or route a connection; status GET/watch is a separate control plane. The daemon requires an explicit global selector for `operation.message`; its subscription acknowledgement returns the subscribing connection's own trusted `source_id`, which clients may compare locally. Subscription-control queries return direct replies only and publish no activity or event-bus control notifications. Wire notifications go only to currently subscribed clients, best-effort without replay or a creator exception. This does not alter the in-process `Reliable`/`Broadcast` EventBus modes or define daemon wire DTOs/barriers.
 
@@ -2832,7 +1220,9 @@ Direct business-action results use `OperationResult<T>` with the same `operation
 
 `SessionController::submit_turn_and_wait` is the direct terminal-turn entry: direct ingress supplies a root `OperationContext`, while a nested caller supplies `nested()`. It submits one input through the same admission/work path as event-driven `SESSION_TURN_SUBMITTED` and returns `OperationResult<TurnCompletedEvent>` from the actual accepted job. It MUST NOT execute the same input both directly and through a submission event. The result does not wait for `SESSION_TURN_COMPLETED` observation, but is returned only after the owner's required in-process `Reliable` lifecycle publications complete in order. Every accepted job settles exactly once, including a queued job cancelled by session close; that job returns a typed `Cancelled` terminal event with its original turn operation ID and still publishes its ordered reliable completion. Rejection before admission is a correlated direct error without activity completion. If an admitted event-driven `turn.submit` is rejected by the worker, the correlated error is returned and its action owner emits exactly one failed activity completion, but no fabricated `session.turn.completed` event. A worker rejection does not count as an accepted job. A first-prompt flow uses one operation ID for session creation and a distinct issuer ID for the subsequent turn submission. `cancel_turn` returns admission-only `TurnCancelOutcome { accepted }`; acceptance does not assert that the original turn has ended or that side effects were rolled back.
 
-`OperationReloader` is the Protocol-owned object-safe async root service trait `#[async_trait::async_trait] pub trait OperationReloader: Send + Sync { async fn reload_operation(&self, operation: OperationContext) -> rcode_core::CoreResult<OperationResult<rcode_core::ConfigReloadOutcome>>; }`, using Protocol's existing `async_trait` dependency. The ConfigLoader extension registers its implementation as `Arc<dyn OperationReloader>` in root `Services`, separately from Core's `Arc<dyn rcode_core::ConfigReloader>`; it adapts `ConfigReloader::reload_now` without changing that Core API or Core event fields. When passed a root permit, Loader owns activity completion and the single configuration-reload `operation.message` attempt; when passed a nested context, it leaves both to the outer owner. On every admitted explicit CLI reload terminal path Loader also attempts the private recovery signal as specified below. This covers `Applied`, `Partial`, `Unchanged`, rejection/source failure, and committed observer-panic failure; the safe public summary excludes raw errors/warnings, paths, and values. `Unchanged` may still publish the actual `config.restart_required` fact when the final pending path is cleared. Direct results do not await observers. Core `config.*` topics retain their existing `Broadcast` mode and order; they are not upgraded to `Reliable` or treated as a delivery barrier. Neither event observation nor private status is a substitute for actual state. Protocol imports no `ConfigContract`, daemon, or frontend transport types; config-editor private events remain owned by CQC.
+#### Reload and configuration operations
+
+`OperationReloader` is object-safe and uses `async_trait`. The ConfigLoader extension registers its implementation as `Arc<dyn OperationReloader>` in root `Services`, separately from Core's `Arc<dyn rcode_core::ConfigReloader>`; it adapts `ConfigReloader::reload_now` without changing that Core API or Core event fields. When passed a root permit, Loader owns activity completion and the single configuration-reload `operation.message` attempt; when passed a nested context, it leaves both to the outer owner. On every admitted explicit CLI reload terminal path Loader also attempts the private recovery signal as specified below. This covers `Applied`, `Partial`, `Unchanged`, rejection/source failure, and committed observer-panic failure; the safe public summary excludes raw errors/warnings, paths, and values. `Unchanged` may still publish the actual `config.restart_required` fact when the final pending path is cleared. Direct results do not await observers. Core `config.*` topics retain their existing `Broadcast` mode and order; they are not upgraded to `Reliable` or treated as a delivery barrier. Neither event observation nor private status is a substitute for actual state. Protocol imports no `ConfigContract`, daemon, or frontend transport types; config-editor private events remain owned by CQC.
 
 `OperationContext` is the trusted, non-serializable handoff for explicit CLI reload's private typed recovery route. Trusted CLI ingress reserves exactly one delivery slot for the initiating frontend and captures it with `with_reload_terminal_observer` before action admission; `nested()` shares the same `Arc`-backed slot while carrying no outer completion permit. `ReloadTerminalObserver::deliver_reserved` is synchronous and non-blocking: it MUST deliver to the reserved slot unless the frontend is gone or the route is sealed, and the slot cannot be dropped as full while that route remains present. `notify_reload_terminal` constructs the event using the context's operation ID and atomically claims the slot before one delivery; it returns false only when no slot exists or a nested caller already claimed it. The private, non-serializable `ReloadTerminalEvent { operation_id, status, version }` carries only `ReloadTerminalStatus::{Applied, Partial, Unchanged, Failed(SafeReloadFailure)}` and an optional version; `SafeReloadFailure` is a closed safe-code enum, never raw errors/warnings, config values/paths, generic UI data, or `CommandOutput`. The signal has no public `EventBus` topic, broadcast, or replay. Its sole purpose is CLI recovery after the terminal reload path; it is not rendered as a user-visible message, and its version is not proof of commit. Explicit CLI history recovery runs exactly once after its matching terminal signal for every admitted outcome, including `Unchanged`; no RPC return value or command output substitutes. No remote config editor or Protocol-owned editor event is introduced.
 The public safe reload summary is the outer owner's single `operation.message` attempt, separate from the private recovery route, direct operation result, and actual Core `config.*` facts. No second status/notification is derived from the private signal, command output, direct result, or config events. The private signal remains value-free and carries no raw diagnostics.
@@ -2843,7 +1233,11 @@ The shared caller-bound `/config` handler (`CCM-API-01..03`) dispatches parsed i
 - **`PROTO-INV-01` (Pure Contract Layer)**: `rcode-protocol` contains only DTOs, typed key/topic/hook constants, pure validation/narrowing helpers (`WorkspacePolicy::narrow`, `ToolDefinition::validate`, `ToolDefinition::normalize_arguments`), and thin thread-safe registries/traits with zero I/O, external schema retrieval, or async runtime spawning.
 - **`PROTO-INV-02` (Monotonic Permission Narrowing)**: `WorkspacePolicy::narrow` MUST stay purely lexical with zero filesystem I/O, reject any child `workspace_root` outside parent `workspace_root`, take `min()` of `default_timeout_ms` and `max_output_bytes`, and compute the intersection of `allowed_commands`. The returned `ancestor_roots` MUST be derived solely from the parent as the parent's existing chain followed by the parent's own root (lexically normalized; an empty or `.` root is appended as explicit `.`, never dropped), yielding a root-first chain containing every strict ancestor. `requested.ancestor_roots` MUST be ignored and never trusted: ancestry is seeded only on the root policy or derived through `narrow` by the sanctioned writers of `CTR-API-03` (`rcode-tool-runtime` seeds the root policy, `rcode-agent-runtime` derives nested policies), and no caller may inject, shorten, or widen a chain. `WorkspacePolicy` serializes `ancestor_roots` as a required JSON array; no serde default or other empty-substitution may silently erase missing ancestry.
 - **`PROTO-INV-03` (Tool Name Reservation, Visibility, & Definition Validity)**: A `ToolRegistry` name is either unreserved or owned by exactly one registry-lifetime `ToolReservation`; at most one callable `Tool` may be registered per name. A reservation is not a registration: reservation-only names are absent from `get`, `get_with_definition`, `list`, and `definitions`. Only visible callable registrations with valid current definitions whose names match their registered names are resolvable/listed/disclosed. `register` and `register_reserved` sample one definition, validate it outside registry locks, and reject invalid definitions without changing registration or reservation state. `get`, `get_with_definition`, `list`, and `definitions` recheck the current dynamic definition before disclosing a tool handle, current name, or schema; each operation samples a candidate's definition once, validates and uses that exact sample, and invokes neither `Tool::definition` nor schema validation while holding a registry lock. Invalid or name-mismatched dynamic definitions are omitted from `get`/`get_with_definition`/`list`/`definitions`; `is_registered` continues to report callable registration regardless of current validity or visibility. The executor resolves through `get_with_definition` and uses that exact definition snapshot for argument normalization and execution admission, without rereading `Tool::definition`; a failing definition/argument check produces no tool execution and is surfaced as the normal value-free tool error. A single-name visibility change is atomic for that name; `set_visibility_batch` validates every entry (registry ownership, existing callable registration, unique names) before committing any update, and a successful batch is one atomic visibility transition, so concurrent `get`/`list`/`definitions` never observe a partially applied group. `list` and `definitions` each derive registry membership and visibility from one read snapshot before dynamic definition validation outside the lock. Visibility changes affect only future lookups, never `Arc<dyn Tool>` handles already returned or tool executions already in flight. Duplicate reservations/registrations/names, foreign or mismatched reservations, invalid registration definitions, and reservation-only visibility changes are rejected instead of overwriting. Reservations and visibility stay fully generic: no official tool name, built-in enable flag, or extension-specific policy may be encoded in `rcode-protocol` (`PROTO-EXC-05`).
-- **`PROTO-INV-04` (Session Lease Scope, Propagation, & Writer Hygiene)**: A `SessionStore` backend that is shared by more than one process (for example the shared JSONL namespace) implements `lease_session` as a per-`SessionId` exclusive lease with these properties: (a) at most one lease per session is held across all cooperating processes, and distinct session IDs never block each other; (b) a turn acquires exactly one lease before its first store access and propagates that same handle explicitly to every nested agent/subagent operation, including forks (typed scope state may carry the handle, but never a boolean "already leased" marker); it never re-acquires, never retains a lease while idle, and never relies on a process-global or thread-local reentry bypass; (c) a second acquisition for a held session — same process or another — waits cancellation-safely without blocking the async executor, and dropping the acquisition future leaves no detached blocking waiter and releases nothing it does not own; (d) cached writers are lease-scoped: no writer state outlives a lease or is reused after a lease gap, `release` flushes and discards cached writer state and surfaces cleanup errors, while dropping the last handle releases the underlying lease without an asynchronous flush or error reporting, and any later acquisition MUST discard rather than reuse a writer left from a previous lease; (e) `create_session`, `delete_session`, and `load_session` serialize with turns on the same session through the same lease; (f) `list_sessions` is the only passive lease-free metadata read, while `load_session` is a standalone leased read that waits; the passive listing is non-atomic, so an entry deleted by another cooperating process before its metadata is read is skipped rather than failing the listing, while any non-`NotFound` failure (permission, malformed metadata, corruption, or any other I/O error) is propagated as the listing error and never swallowed, and an absent backend namespace root still yields an empty successful listing rather than an error; (g) checkpoint verification of shared session state happens under the same lease at restore preflight and fails closed when the state observed there changed after the checkpoint; the lease is held only for that preflight and released before the remaining restore preparation and apply, so later shared-writer drift is accepted and is never overwritten by restore. `SessionLease` is an opaque declaration: no file handle, OS-lock type, filesystem path, or blocking-wait primitive crosses `rcode-protocol` (`PROTO-INV-01`, `PROTO-EXC-01`).
+- **`PROTO-INV-04` (Session lease scope, propagation and writer hygiene)**:
+  - Exclude other holders of the same `SessionId` across cooperating processes without blocking distinct sessions. Even same-process contenders wait. Never block the async executor; cancelled acquisition leaves no detached waiter and releases nothing it does not own.
+  - Acquire one lease before the first store access in a turn. Pass the actual handle through all nested work, including forks, never a boolean or implicit global/thread-local reentry bypass. Typed scope state may carry the handle. Do not retain it while idle. Standalone create, delete and load serialize with turns; passive listing follows `PROTO-API-06`.
+  - Writers never survive or cross a lease gap. Explicit release flushes and discards writers and surfaces errors; last-handle drop releases synchronously and discards without flushing or reporting errors. Never use drop for durability.
+  - Verify shared state under the same lease at checkpoint preflight. Fail closed on changes since capture. Release before remaining prepare/apply; later drift is accepted, never revalidated or overwritten. Keep file handles, OS locks, paths and wait primitives outside the lease API (`PROTO-INV-01`, `PROTO-EXC-01`).
 
 ## What It MUST NOT Do
 
@@ -2882,12 +1276,12 @@ The shared caller-bound `/config` handler (`CCM-API-01..03`) dispatches parsed i
   - Constructing a registry from each real root binds it to that root's `ConfigStore`; a child cannot replace the root service. Plugin declarations succeed before freeze, fail after freeze, and remain init-only by caller obligation; exact duplicate IDs fail even after disable or capability drop. A successful reservation is initially absent from `get`/`list`, and disabling or dropping its owner never frees it. Foreign IDs and provider-ID mismatches cannot mutate another reservation.
   - Only one configured-provider owner can be claimed during startup. `validate_ids` is read-only, rejects duplicates and collisions with enabled or disabled plugin reservations, and leaves all providers unchanged. `replace_all` repeats the complete checks while holding the write lock; a conflicting batch leaves the old configured set unchanged, and concurrent readers observe only the old or new complete configured set. Configured updates cannot overwrite or remove plugin providers. `get` and sorted `list` include enabled providers only.
   - `ModelCatalogProducer` exposes the specified synchronous snapshot and asynchronous refresh handoff; only `ConfiguredProviderOwner::install_catalog` installs it, the owner retains the strong producer handle, and registry methods delegate without retaining a caller `Scope`. With no producer installed, enabled plugin IDs remain visible as `Unsupported`; disabling or replacing an instance prevents its stale catalog result from being surfaced. Catalog DTOs and `ModelCatalogUpdatedEvent` reject unknown fields.
-- **`PROTO-ACC-05`**: Deterministic tests verify `ToolDefinition::validate` and `normalize_arguments`, plus `ToolRegistry` reservation/visibility semantics. Schema cases cover forced Draft 2020-12, valid fragment-only `$ref`/`$dynamicRef`, rejection of non-fragment refs, another `$schema`, and unknown required vocabularies; format stays annotation-only, and no case requires network or filesystem access. Invalid root shape, property/type/required metadata mismatch, duplicate/empty names, malformed schemas, invalid defaults, and unknown keys without explicit permission return value-free errors. Required-before-default is preserved, omitted optional defaults are injected and validated, and supplied values plus injected defaults satisfy recursive object/array, enum, and other schema constraints. `register` and `register_reserved` reject invalid definitions without adding callable tools or changing reservations. Hidden registrations remain absent from `get`/`list`/`definitions` while `is_registered` stays `true`; reservation-only names report `is_reserved == true`/`is_registered == false`; `set_visibility` requires the owning reservation and a callable registration. A dynamic tool that changes its current name or schema is revalidated on each lookup: invalid or name-mismatched versions are absent from `get`/`list`/`definitions`, while valid versions expose the exact current schema. `get_with_definition` returns the exact single validated snapshot used for an invocation; the executor normalizes against it without a second definition read. An `Arc<dyn Tool>` returned before hiding remains usable while future lookups return `None`; `list`/`definitions` order stays deterministic (ascending tool name).
-- **`PROTO-ACC-06`**: Deterministic batch-visibility tests verify `set_visibility_batch` validate-all-before-commit: a batch containing one foreign/reservation-only reservation or a duplicate name is rejected and leaves every name's visibility unchanged; a valid multi-name batch switching a set of reserved tools from one visibility map to another applies as one atomic transition. Concurrent reader threads started behind a `std::sync::Barrier` repeatedly call `list`/`definitions`/`get` while the batch commits; every observed `list`/`definitions` result restricted to the batch names is exactly the old visibility map or exactly the new one (never mixed), each single-name `get` observes old or new, and an `Arc<dyn Tool>` obtained before the commit remains usable. Synchronization uses only barriers/oneshot-style gates, with no sleeps.
+- **`PROTO-ACC-05`**: Exercise `PROTO-API-04` and `PROTO-INV-03` offline. Verify Draft 2020-12, fragment-only `$ref` and `$dynamicRef`, annotation-only format, rejection of other schemas, external refs and unknown required vocabularies. Cover malformed root/properties, type or required mismatches, empty/duplicate names, invalid defaults and disallowed unknown keys. Validate missing required arguments before optional default injection, then apply recursive object, array and enum constraints to supplied and injected values. Errors are value-free. Verify atomic registration failure, reservation-only and hidden states, owner-only visibility, deterministic ascending lookup and dynamic name/schema revalidation. Invocation uses the exact single validated snapshot; hiding cannot revoke an existing handle.
+- **`PROTO-ACC-06`**: Exercise `set_visibility_batch` with deterministic synchronization, without sleeps. A foreign, unbound or duplicate reservation leaves the whole batch unchanged. During a valid multi-name transition, concurrent `list`/`definitions` readers see only the whole old or new set; `get` sees one of those states. Existing handles remain usable.
 - **`PROTO-ACC-07`**: Deterministic mock-based tests verify the session lease surface: `dyn SessionStore` and `dyn SessionLease` are object-safe and usable behind `Arc`; `lease_session` returns a handle whose `session_id` equals the acquired ID; `append_message`/`load_messages`/`fork_messages` take no session ID and operate only on that bound session; an explicit `release` is idempotent, and operations after release return the identity-populated `CoreError::External` without writing; cloning the `Arc` does not acquire a second lease; `SessionController::load_session_messages` defaults to returning an empty vector; and `cargo check -p rcode-protocol` still shows no direct `tokio`, filesystem, or `uuid` dependency (`PROTO-ACC-02`).
   - Existing third-party lease and controller implementations can omit the metrics methods and report the feature as unsupported. Journal operations on released built-in leases return the same identity-populated error as history operations.
   - Legacy `SubagentSpec` JSON omits the resume target and still requests a new child. Explicit target IDs round-trip verbatim. Unsupported lease implementations do not invent registered children.
-- **`PROTO-ACC-08`**: Deterministic mock-based tests verify passive-listing semantics under concurrent deletion (`PROTO-API-06`, `PROTO-INV-04`): `list_sessions` acquires no lease, so a call completes while another caller holds a session lease, and the listing is non-atomic by contract. When the store reports `NotFound` for an entry enumerated before its metadata is read (simulating another cooperating process deleting that session mid-listing), the listing skips that entry and returns the remaining metadata in ascending `SessionId` order; when the store reports any non-`NotFound` failure for an entry — permission, malformed metadata, corruption, or another I/O error — the `list_sessions` call fails with that propagated error instead of silently dropping the entry; and a store whose namespace root is absent (enumeration reports `NotFound` for the root itself) still returns `Ok` with an empty list, preserving the initial empty-root semantics rather than treating the root as a vanished entry.
+- **`PROTO-ACC-08`**: Check `PROTO-API-06` passive listing while a lease is held. Simulate concurrent deletion before reading metadata (skip only that entry; preserve order), an absent namespace (successful empty list), and unrelated failures (propagate permission, malformed metadata, corruption and I/O errors).
 - **`PROTO-ACC-09`**: Deterministic tests verify the grammar-bearing `CommandSpec` and argument/completion DTO JSON round-trips; registration rejects malformed command/alias syntax, duplicate/colliding names and aliases, and malformed descriptors; canonical-name and alias resolution produce a one-shot `PreparedCommand`. `prepare` and `execute` preserve the same parsed invocation, classification, ordered alternatives, reserved-literal precedence, and handler dispatch. Tests cover required/optional/alternative/repeated arguments, exact case-sensitive literals/choices, free-text whitespace and quote decoding, raw-remainder byte preservation, UTF-8 spans, and rejection of unknown/excess/missing/incomplete/malformed input before operation admission. The shared lexer still treats concatenated segments, single-quoted content, unquoted escapes, double-quote escapes (`\"`, `\\`, preserving unknown backslashes), and empty quoted tokens exactly as specified without shell expansion/operators/comments. Tolerant completion uses the same grammar but never authorizes a value rejected by strict preparation. Candidate sources, cursor clamping/UTF-8 boundaries, full-token replacement ranges, safe insertion escaping, and value-free diagnostics/hints retain their existing behavior.
   - Exercise flags before, among and after positional words with ordered spans and positional indices; aliases, missing and duplicate values, quoted/escaped literals, terminator, negative values, untouched raw tails, restrictive policy, and named-option completion with suffix and Unicode ranges.
   - Verify required descriptions survive descriptor serialization and completion, including aliases, each choice, long and short options, option values and intermediate stops. Reject invalid static metadata in both registration paths; test ordering, collisions and source isolation with repeated spellings in different slots.
@@ -2908,19 +1302,25 @@ The shared caller-bound `/config` handler (`CCM-API-01..03`) dispatches parsed i
 - **`PROTO-ACC-15`**: Deterministic tests verify the shared scanner emits borrowed literals/placeholders, one-brace escape tokens, and only the supported style tags/colors, while preserving unmatched/empty braces as literals without a token-vector allocation. They verify `status_value_needs_summary` is true exactly for every summary-backed display key (including all last-root and child-only keys) and false for `live_session_count` and every other key; demand is derived from actual placeholder tokens in selected templates only. Lazy per-key projection tests verify no-focus input, the `safe_status_title` `None` result for blank or complete known-ID titles, control replacement and borrowed unchanged titles, inclusion of the target and other known IDs in the safety check, and that only the `session` display key applies the exact `"session"` fallback. They also verify one requested key is computed, inserted braces/style tags remain inert, unknown metrics return `None` except the existing `"unknown"` session-state value, and typed model/journal/count values preserve measured-zero, partial, overflow/saturation lower-bound, and `subagent_totals` semantics; the default top template creates no journal demand.
 - **`PROTO-ACC-16`**: Deterministic protocol tests verify the closed version-1 prompt-cache binding, candidate, strategy, and record shapes; reject unknown versions/fields, malformed digests, and invalid strategy combinations; and round-trip normalized optional usage without raw prompts, endpoint/scope labels, credentials, native payloads, or remote IDs. Stream-candidate tests verify `From` yields an approved wrapper, `deferred` starts unapproved, `approve` enables `into_approved`, pending candidates return `None`, and wrapper/token types have no serde representation. Legacy `SessionLease` defaults return an empty load and unsupported `false` store. Legacy `LlmProvider` implementations called through `complete_with_cache` / `stream_with_cache` delegate exactly once to the original method and return no candidate; cache candidates remain outside `LlmResponse` and `LlmStreamEvent`.
 
-- **`PROTO-ACC-17`**: Protocol tests verify `TurnMetricsView` flattens `TurnMetricsRecord` fields, optional totals and optional event measurements round-trip, and legacy root/child event JSON without `turn_metrics` still decodes. Derivation returns a total only for non-saturated positive completed-response counts, fully reported non-overflowed input and output, and a successful checked sum; fully reported measured zero returns `Some(0)`. Missing, partial, overflowed, zero-completion, saturated-completion, and sum-overflow cases return `None`, while cache input subsets are not double-counted. Per-response `uncached_input_tokens` tests verify checked normalized input-minus-cache-read derivation only for present operands with successful subtraction, retained cache-write input, unreported missing or `cache_read_input_tokens > input_tokens` pairs without changing response acceptance or other dimensions, measured zero, partial coverage, sum overflow, and root/child summary merging. Serde tests verify absent legacy fields default to empty unknown without aggregate backfill, default-empty omission, and retention of measured zero; checkpoint format/version envelope remain unchanged. Page tests verify exact cursor, append order, child records, bounds, next-cursor semantics, unsupported `None` versus supported empty `Some`, and unknown-cursor failure. Legacy lease/controller defaults return unsupported `None`.
+- **`PROTO-ACC-17`**: Verify `PROTO-API-06` metric views, exact paging and legacy compatibility.
+  - Round-trip flattened records, optional totals and event measurements. Legacy root/child events may lack `turn_metrics`. Verify fully reported zero, missing or partial dimensions, overflow, zero or saturated completions, checked-sum overflow and no double-counting cache subsets.
+  - Check per-response uncached input with cache writes, missing operands, reads exceeding input, measured zero, partial coverage, overflow and root/child merges. Invalid pairs affect no other dimensions or response acceptance. Missing legacy dimensions remain unknown without backfill; omit default-empty fields but preserve measured zero and the checkpoint version/envelope.
+  - Exercise append order including children, limits, exact and unknown cursors, continuation and supported empty versus unsupported pages. Legacy leases and controllers return `None`.
   - `LlmResponse.request_output_duration_ns` serialization verifies nonzero round-trip, absent-field default to `None`, omission of `None`, and no alias or fallback from `stream_output_duration_ns`; provider-stream tests verify timing from immediately before successful-attempt dispatch after preparation through the read completing the accepted terminal, exclude failed attempts and retry backoff, allow a single buffered read, exclude EOF tail, and omit the duration for complete-only, synthetic, failed/cancelled, unavailable, or nonpositive cases. Strict Responses tests still require clean EOF/tail validation before publication, and Chat `[DONE]` remains accepted when `finish_reason` is missing.
-- **`PROTO-ACC-18`**: Deterministic tests verify strict `TurnDisplayAnchor` object serialization and role/kind/provenance rules; exact record batches enforce the 2,000-ID cap, deduplicate, preserve journal append order, distinguish unsupported from supported empty, and return only requested IDs; replay defaults unsupported and preserves root history while rejecting copied, foreign, unregistered, duplicate, and ambiguous child matches, selecting the latest bounded replies by anchored root-input order and unique ordinal without consulting metric-row presence. Per-turn projection tests cover all ten exact keys, including `turn_uncached_input_tokens` with unknown/unreported, measured-zero, exact full-coverage, and truthful partial/overflow/saturated lower-bound behavior; unknown keys, including retired `turn_output_tokens_per_second`, return `None`; exact combined totals; numeric-only values with no labels/units; raw completion milliseconds; saturated/zero duration; exact non-rounded duration seconds (`0 ms` → `0`, `1 ms` → `0.001`, `1,200 ms` → `1.2`, `1,000 ms` → `1`, and `u64::MAX` → its exact `≥` lower bound); and `turn_estimated_output_tokens_per_second` uses only `request_output`, requires complete nonsaturated paired coverage, positive paired sums, and no overflow, and returns no value when only legacy `stream_output` is present (even if complete). It sums paired output and successful-request durations, calculates `output_tokens * 10^10 / duration_ns` with `u128`, and rounds to the nearest tenth ties up; the key and default remain exactly `turn_estimated_output_tokens_per_second` and `"~{turn_estimated_output_tokens_per_second} tps"`, while the full default remains `["in {turn_input_tokens}", "out {turn_output_tokens}", "cached {turn_cache_read_input_tokens}", "{turn_duration_seconds} s", "~{turn_estimated_output_tokens_per_second} tps"]`; it continues to exclude `turn_uncached_input_tokens`; strict raw-array behavior is exact.
+- **`PROTO-ACC-18`**: Check replay (`PROTO-API-06`) and footer projection (`PROTO-API-09`).
+  - Verify strict `TurnDisplayAnchor` role/kind/provenance, the 2,000-ID bound, deduplication, requested-only append order, unsupported defaults and supported empty reads. Preserve root history. Reject copied, foreign, unregistered, duplicate and ambiguous child matches. Select bounded latest replies by anchored root input and unique ordinal independently of metrics.
+  - Exercise all ten keys, numeric-only values, exact totals, raw completion milliseconds and uncached input (unknown, zero, complete, partial, overflow and saturation). Unknown keys, including retired `turn_output_tokens_per_second`, return `None`. Check exact duration formatting at 0, 1, 1,000, 1,200 and `u64::MAX` ms, including the saturated lower bound.
+  - Verify the paired `request_output` estimate, tenths rounding including ties, incomplete or saturated coverage, nonpositive sums, overflow and legacy `stream_output` alone. Check strict raw-array parsing and the exact default footer including `~` and excluding `turn_uncached_input_tokens`.
 
 - **`PROTO-ACC-19`**: Deterministic tests verify `classify_command_name` accepts only a raw leading slash after optional Unicode whitespace; returns the fully decoded first token and exact UTF-8 byte span when complete; marks a token ambiguous when an unfinished quote or trailing escape prevents finding its boundary and returns only the unambiguous decoded prefix/span; and ignores malformed argument suffixes after an unquoted separator. Cover concatenated quote segments and escapes, including `/con"fig"` decoding to `/config` when complete and `/config" hidden ...` returning an ambiguous `/config` prefix without the suffix. Quoted or escaped leading slashes return `None`; the result contains no argument/full-input text, does not define a command, and leaves strict raw-marker recognition and shell-like tokenization after a recognized marker unchanged.
 - **`PROTO-ACC-20`**: Deterministic tests verify the static status declaration table exactly covers the built-in keys accepted by `project_status_value` in deterministic key order, with exact demand fields for session metadata/activity, background busy count, primary model, config version, live-session count, and turn-metrics summary. Unknown keys have no declaration, demand, or projected value; demand union is fieldwise logical OR; summary demand matches `status_value_needs_summary`; `busy` preserves unavailable versus `false`/`true`; and `live_session_count` preserves unavailable versus zero and positive decimal values without focus. Demand and projection use only supplied typed facts and perform no source lookup or hydration.
 - **`PROTO-ACC-21`**: Deterministic operation tests verify trusted frontends share one process-wide `OperationIdIssuer`, issuing non-reused IDs across concurrent operations/connections; IDs never substitute for JSON-RPC, session, turn, or event-envelope IDs. Trusted ingress supplies a stable opaque source identity per active client instance; source IDs are never taken from untrusted requests, command metadata, or raw actor IDs. First-prompt creation and submission use distinct IDs. Only root contexts own completion permits; nested contexts preserve identity without completion authority.
   - Command tests verify `CommandRegistry::prepare` parses and invokes required `SharedCommand::kind(&CommandInvocation)` before admission or action-ID allocation, with no command-name whitelist. Read-only, preview, and confirmation-prompt forms classify as `Query`; only mutation forms classify as `Action`. A top-level Action receives one root permit; nested Actions reuse the same operation through `nested()`. Independent Query dispatch uses `None` with no operation ID; nested Query dispatch uses `Some(nested())` without completion authority. `CommandRegistry::execute` rejects a Query with a root completion permit and rejects an Action without an operation.
-- Tests exercise direct service calls, prepared commands, direct `SharedCommand` execution, and owner fallback paths: outer action handlers retain their root permit and delegate with `nested()`; nested action handlers do not mint permits. `/reload` transfers the root context to Loader. `CommandOutput.content`, `is_error`, `extra` (including successful informational `deleted_session_id`), returned errors, and publication IDs never create, suppress, correlate, or deduplicate activity or an operation message or trigger UI follow-up.
-- Admitted action owners publish exactly one activity completion for each terminal outcome, including no-op, failure, and cancellation. For each admitted session create/close/delete/model-mutation and config reload, tests verify exactly one safe global operation-message attempt by the outer owner; ConfigEditor emits one for every admitted mutation, including failures and no-ops. The message carries a trusted source_id and safe target/result summary, has no session-routing key or raw/private content, and is independent of activity and business events. Queries, previews, confirmation prompts, rejected admissions, parse failures, and subscription control publish no message. Direct results do not wait on daemon observers, subscriber delivery, or event receipts. Required in-process `Reliable` lifecycle publications complete in producer order before a terminal result is returned; activity and operation-message `Broadcast` delivery remains independent.
-- Event-control tests verify that only explicit `events.subscribe`/`events.unsubscribe` for an eligible live session or safe global scope changes a connection's event stream. `operation.message` additionally requires an explicit global selector; its ack exposes the subscriber connection's own source_id, which clients compare locally without server-side `is_self`. Creation, turn submission, operation IDs, source IDs, and creator status never enroll or bypass authorization; controls return direct replies only, notifications reach only currently subscribed clients with best-effort/no-replay semantics and no creator exception, and status GET/watch remains separate.
-- Event round-trips verify optional lifecycle `operation_id` defaults to `None` for legacy/unrelated events. Producers stamp trusted correlation after mutable hooks and immediately before publish; hook mutation cannot forge or erase it. Envelope IDs and scopes remain unchanged. `OperationMessage` is root/global, independently projected with its source_id, and does not inherit a session ID or expose raw actor IDs; clients do not use source_id for authorization or deduplication. Activity serialization omits its internal `session_id`; session-targeted completions are not routed to global subscribers, and root-lineage lifecycle events are never routed into a session stream using payload `session_id` alone.
-- Controller tests verify create, attach, close, metadata update, `patch_session_model`, confirmed delete, cancel acceptance, and terminal-turn results retain their operation IDs. The applicable session mutation owner emits exactly one safe summary; a lifecycle-event or direct-result consumer creates no duplicate notice. `StoreDeleteOutcome` distinguishes actual deletion from absence under the store lease; only `Deleted` emits `session.deleted`, while a live close followed by absent/failed deletion returns `ClosedButNotDeleted` and emits only the real close. `StoreModelPatchOutcome { meta, changed }` returns authoritative post-operation metadata and accurately reports whether it changed. Concurrent model and unrelated metadata edits preserve both fields; patches merge under one lease without a separate load/whole-map write, missing sessions are not recreated, and unchanged `Preserve`/set/clear patches avoid writes across memory, JSONL, shared, and runtime-fallback stores.
+  - Tests exercise direct service calls, prepared commands, direct `SharedCommand` execution, and owner fallback paths: outer action handlers retain their root permit and delegate with `nested()`; nested action handlers do not mint permits. `/reload` transfers the root context to Loader. `CommandOutput.content`, `is_error`, `extra` (including successful informational `deleted_session_id`), returned errors, and publication IDs never create, suppress, correlate, or deduplicate activity or an operation message or trigger UI follow-up.
+  - Admitted action owners publish exactly one activity completion for each terminal outcome, including no-op, failure, and cancellation. For each admitted session create/close/delete/model-mutation and config reload, tests verify exactly one safe global operation-message attempt by the outer owner; ConfigEditor emits one for every admitted mutation, including failures and no-ops. The message carries a trusted source_id and safe target/result summary, has no session-routing key or raw/private content, and is independent of activity and business events. Queries, previews, confirmation prompts, rejected admissions, parse failures, and subscription control publish no message. Direct results do not wait on daemon observers, subscriber delivery, or event receipts. Required in-process `Reliable` lifecycle publications complete in producer order before a terminal result is returned; activity and operation-message `Broadcast` delivery remains independent.
+  - Event-control tests verify that only explicit `events.subscribe`/`events.unsubscribe` for an eligible live session or safe global scope changes a connection's event stream. `operation.message` additionally requires an explicit global selector; its ack exposes the subscriber connection's own source_id, which clients compare locally without server-side `is_self`. Creation, turn submission, operation IDs, source IDs, and creator status never enroll or bypass authorization; controls return direct replies only, notifications reach only currently subscribed clients with best-effort/no-replay semantics and no creator exception, and status GET/watch remains separate.
+  - Event round-trips verify optional lifecycle `operation_id` defaults to `None` for legacy/unrelated events. Producers stamp trusted correlation after mutable hooks and immediately before publish; hook mutation cannot forge or erase it. Envelope IDs and scopes remain unchanged. `OperationMessage` is root/global, independently projected with its source_id, and does not inherit a session ID or expose raw actor IDs; clients do not use source_id for authorization or deduplication. Activity serialization omits its internal `session_id`; session-targeted completions are not routed to global subscribers, and root-lineage lifecycle events are never routed into a session stream using payload `session_id` alone.
+  - Controller tests verify create, attach, close, metadata update, `patch_session_model`, confirmed delete, cancel acceptance, and terminal-turn results retain their operation IDs. The applicable session mutation owner emits exactly one safe summary; a lifecycle-event or direct-result consumer creates no duplicate notice. `StoreDeleteOutcome` distinguishes actual deletion from absence under the store lease; only `Deleted` emits `session.deleted`, while a live close followed by absent/failed deletion returns `ClosedButNotDeleted` and emits only the real close. `StoreModelPatchOutcome { meta, changed }` returns authoritative post-operation metadata and accurately reports whether it changed. Concurrent model and unrelated metadata edits preserve both fields; patches merge under one lease without a separate load/whole-map write, missing sessions are not recreated, and unchanged `Preserve`/set/clear patches avoid writes across memory, JSONL, shared, and runtime-fallback stores.
   - Accepted queued turns settle exactly once even if the session closes before execution; they return a typed cancelled terminal outcome and publish ordered reliable completion before the direct result. Rejection before action admission has no completion. An admitted `turn.submit` rejected by the worker returns a correlated error and one owner failure completion without a fabricated `session.turn.completed`; ordinary pre-ingress rejection has neither operation ID nor completion. Direct and event-driven paths share one execution and never execute the same input twice; direct results do not await bus observers.
   - `OperationReloader` tests verify object-safe root registration separately from Core `ConfigReloader`; explicit CLI reload reserves its mandatory typed private one-shot slot before admission and shares it through nested contexts. Delivery is non-blocking and required while the initiating frontend is live and unsealed; only a gone/sealed frontend suppresses it. Each admitted CLI terminal path emits at most one safe `ReloadTerminalEvent { operation_id, status, version }`, never broadcasts/replays or projects command output. Core `config.*` events retain their existing `Broadcast` mode and order, without becoming a delivery barrier. Effective-config processing remains independent; an event or version alone never attests a commit.
 
