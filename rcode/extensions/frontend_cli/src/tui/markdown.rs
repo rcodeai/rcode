@@ -23,6 +23,8 @@ use syntect::parsing::{
     ParseState, Scope, ScopeStack, SyntaxDefinition, SyntaxReference, SyntaxSet,
 };
 
+mod math;
+
 const PLAIN_OPEN: &str = "<plain-text>";
 const PLAIN_CLOSE: &str = "</plain-text>";
 const CODE_COLOR: Color = Color::Cyan;
@@ -166,10 +168,17 @@ pub(super) struct RowSpan {
 }
 
 #[derive(Clone, Debug)]
+pub(super) struct QuotePrefix {
+    pub(super) text: &'static str,
+    pub(super) style: Style,
+}
+
+#[derive(Clone, Debug)]
 pub(super) struct Row {
     pub(super) text: String,
     pub(super) spans: Vec<RowSpan>,
     pub(super) preserve_whitespace: bool,
+    pub(super) quote_prefix: Vec<QuotePrefix>,
 }
 
 impl Row {
@@ -178,6 +187,7 @@ impl Row {
             text: String::new(),
             spans: Vec::new(),
             preserve_whitespace,
+            quote_prefix: Vec::new(),
         }
     }
 
@@ -765,12 +775,13 @@ pub(super) fn render_block(
     }
     let (mut source, mut synthetic_lines, mut fence_line, _) =
         source_with_prefix(carry, &masked_lines, &scaffold, true);
+    source = protect_dollar_math_source(&source);
     let arena = Arena::new();
     let mut root = parse_document(&arena, &source, &markdown_options());
     if pending_opening(carry) && !fence_line.is_some_and(|line| has_fence_at_line(root, line)) {
         let (fallback, fallback_lines, fallback_fence, _) =
             source_with_prefix(carry, &masked_lines, &scaffold, false);
-        source = fallback;
+        source = protect_dollar_math_source(&fallback);
         synthetic_lines = fallback_lines;
         fence_line = fallback_fence;
         root = parse_document(&arena, &source, &markdown_options());
@@ -1349,7 +1360,226 @@ fn markdown_options() -> Options<'static> {
     options.extension.tasklist = true;
     options.extension.strikethrough = true;
     options.extension.autolink = true;
+    options.extension.cjk_friendly_emphasis = true;
+    options.extension.math_dollars = true;
     options
+}
+
+fn protect_dollar_math_source(source: &str) -> String {
+    let mut output = String::with_capacity(source.len());
+    let ends_with_newline = source.ends_with('\n');
+    let body = source.strip_suffix('\n').unwrap_or(source);
+    let mut fence: Option<(u8, usize)> = None;
+    for (index, line) in body.split('\n').enumerate() {
+        if index > 0 {
+            output.push('\n');
+        }
+        let content = strip_quote_prefix(line);
+        if fence.is_none() && is_indented_code(content) {
+            output.push_str(line);
+            continue;
+        }
+        if let Some((marker, minimum)) = fence {
+            if let Some((candidate, count, rest)) = fence_marker(content) {
+                if candidate == marker && count >= minimum && rest.trim().is_empty() {
+                    fence = None;
+                }
+            }
+            output.push_str(line);
+            continue;
+        }
+        if let Some((marker, count, _)) = fence_marker(content) {
+            fence = Some((marker, count));
+            output.push_str(line);
+            continue;
+        }
+        output.push_str(&protect_dollar_math_line(line));
+    }
+    if ends_with_newline {
+        output.push('\n');
+    }
+    output
+}
+
+fn strip_quote_prefix(line: &str) -> &str {
+    let mut rest = line;
+    loop {
+        let trimmed = rest.trim_start_matches(' ');
+        let Some(after) = trimmed.strip_prefix('>') else {
+            return rest;
+        };
+        rest = after.strip_prefix(' ').unwrap_or(after);
+    }
+}
+
+fn is_indented_code(line: &str) -> bool {
+    let mut columns = 0;
+    for character in line.chars() {
+        match character {
+            ' ' => {
+                columns += 1;
+                if columns >= 4 {
+                    return true;
+                }
+            }
+            '\t' => return true,
+            _ => return false,
+        }
+    }
+    false
+}
+
+fn protect_dollar_math_line(line: &str) -> String {
+    let bytes = line.as_bytes();
+    let mut output = String::with_capacity(line.len());
+    let mut cursor = 0;
+    while cursor < bytes.len() {
+        match bytes[cursor] {
+            b'\\' => {
+                output.push('\\');
+                cursor += 1;
+                if let Some(character) = line[cursor..].chars().next() {
+                    output.push(character);
+                    cursor += character.len_utf8();
+                }
+            }
+            b'`' => {
+                if let Some(end) = code_span_end(line, cursor) {
+                    output.push_str(&line[cursor..end]);
+                    cursor = end;
+                } else {
+                    output.push('`');
+                    cursor += 1;
+                }
+            }
+            b'<' => {
+                if let Some(end) = angle_span_end(line, cursor) {
+                    output.push_str(&line[cursor..end]);
+                    cursor = end;
+                } else {
+                    output.push('<');
+                    cursor += 1;
+                }
+            }
+            b'$' => {
+                let dollars = if bytes.get(cursor + 1) == Some(&b'$') {
+                    2
+                } else {
+                    1
+                };
+                if let Some(close) = find_math_close(line, cursor, dollars) {
+                    let end = close + dollars;
+                    output.push_str(&line[cursor..end]);
+                    cursor = end;
+                } else {
+                    for _ in 0..dollars {
+                        output.push('\\');
+                        output.push('$');
+                    }
+                    cursor += dollars;
+                }
+            }
+            _ => {
+                let character = line[cursor..]
+                    .chars()
+                    .next()
+                    .expect("cursor is within line");
+                output.push(character);
+                cursor += character.len_utf8();
+            }
+        }
+    }
+    output
+}
+
+fn code_span_end(line: &str, start: usize) -> Option<usize> {
+    let bytes = line.as_bytes();
+    let run = bytes[start..].iter().take_while(|byte| **byte == b'`').count();
+    let mut cursor = start + run;
+    while cursor < bytes.len() {
+        if bytes[cursor] == b'`' {
+            let other = bytes[cursor..].iter().take_while(|byte| **byte == b'`').count();
+            if other == run {
+                return Some(cursor + other);
+            }
+            cursor += other;
+        } else {
+            cursor += 1;
+        }
+    }
+    None
+}
+
+fn angle_span_end(line: &str, start: usize) -> Option<usize> {
+    let rest = line.get(start + 1..)?;
+    let first = *rest.as_bytes().first()?;
+    if !(first.is_ascii_alphabetic() || first == b'/' || first == b'!' || first == b'?') {
+        return None;
+    }
+    let offset = if let Some(comment) = rest.strip_prefix("!--") {
+        comment.find("-->").map(|end| start + 1 + 3 + end + 3)
+    } else {
+        rest.find('>').map(|end| start + 1 + end + 1)
+    }?;
+    Some(offset)
+}
+
+fn find_math_close(line: &str, open: usize, dollars: usize) -> Option<usize> {
+    let bytes = line.as_bytes();
+    let mut cursor = open + dollars;
+    if dollars == 1 && bytes.get(cursor).is_none_or(|byte| byte.is_ascii_whitespace()) {
+        return None;
+    }
+    while cursor < bytes.len() {
+        match bytes[cursor] {
+            b'\\' => {
+                let mut end = cursor;
+                while end < bytes.len() && bytes[end] == b'\\' {
+                    end += 1;
+                }
+                if end < bytes.len() && bytes[end] == b'$' && (end - cursor) % 2 == 1 {
+                    cursor = end + 1;
+                } else {
+                    cursor = end;
+                }
+            }
+            b'`' => {
+                if code_span_end(line, cursor).is_some() {
+                    return None;
+                }
+                cursor += 1;
+            }
+            b'<' => {
+                if angle_span_end(line, cursor).is_some() {
+                    return None;
+                }
+                cursor += 1;
+            }
+            b'$' => {
+                if dollars == 1 {
+                    if cursor <= open + 1 {
+                        return None;
+                    }
+                    if bytes[cursor - 1].is_ascii_whitespace() {
+                        return None;
+                    }
+                    if bytes.get(cursor + 1).is_some_and(|byte| byte.is_ascii_digit()) {
+                        return None;
+                    }
+                    return Some(cursor);
+                }
+                if bytes.get(cursor + 1) == Some(&b'$') {
+                    if cursor <= open + 2 {
+                        return None;
+                    }
+                    return Some(cursor);
+                }
+                cursor += 1;
+            }
+            _ => cursor += 1,
+        }
+    }
+    None
 }
 
 struct MaskedBlock<'a> {
@@ -1833,7 +2063,13 @@ impl Renderer<'_> {
                 let style = self.base.add_modifier(Modifier::DIM);
                 for item in &mut items {
                     match item {
-                        Item::Line(row) => row.prepend_span("│ ", style, None),
+                        Item::Line(row) => {
+                            row.quote_prefix.insert(0, QuotePrefix {
+                                text: "│ ",
+                                style,
+                            });
+                            row.prepend_span("│ ", style, None);
+                        }
                         Item::Table(table) => table.add_prefix("│ ", "│ ", style),
                     }
                 }
@@ -2070,6 +2306,24 @@ impl Renderer<'_> {
             NodeValue::Code(code) => {
                 let code_style = style.fg(CODE_COLOR);
                 self.push_text(last_row(rows), &code.literal, code_style);
+            }
+            NodeValue::Math(math) => {
+                let projected = if math.dollar_math && !math.display_math {
+                    math::project(&math.literal)
+                } else {
+                    None
+                };
+                if let Some(projected) = projected {
+                    self.push_text(last_row(rows), &projected, style);
+                } else {
+                    let delimiter = if math.display_math { "$$" } else { "$" };
+                    let mut literal =
+                        String::with_capacity(math.literal.len() + delimiter.len() * 2);
+                    literal.push_str(delimiter);
+                    literal.push_str(&math.literal);
+                    literal.push_str(delimiter);
+                    self.push_text(last_row(rows), &literal, style);
+                }
             }
             NodeValue::HtmlInline(html) => self.push_text(last_row(rows), html, style),
             NodeValue::Strong(_) => {
@@ -3385,5 +3639,150 @@ mod tests {
         assert!(wide[0].text.contains(" | "));
         let narrow = table.layout_row(2, 6);
         assert!(!narrow[0].text.ends_with(' '));
+    }
+
+    #[test]
+    fn cjk_emphasis_projects_strong_adjacent_to_cjk_and_quotes() {
+        let block = render_block(
+            &["我记得话题是**“绕地球的绳子”**: 中文**「重点」**后文 和 (括号)**加粗**结尾"],
+            Style::default(),
+            &Carry::default(),
+            false,
+        );
+        let row = line_rows(&block).remove(0);
+        assert_eq!(
+            row.text,
+            "我记得话题是“绕地球的绳子”: 中文「重点」后文 和 (括号)加粗结尾"
+        );
+        for (needle, bold) in [
+            ("“绕地球的绳子”", true),
+            ("「重点」", true),
+            ("加粗", true),
+            ("后文", false),
+        ] {
+            let item = span(&row, needle).unwrap_or_else(|| panic!("missing {needle:?}"));
+            assert_eq!(
+                item.base.add_modifier.contains(Modifier::BOLD),
+                bold,
+                "{needle:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn dollar_math_preserves_unsupported_currency_escapes_and_code() {
+        let block = render_block(
+            &[
+                "unsupported $\\unknown{x}$ and incomplete $\\frac{1}{$",
+                "display $$\\frac{1}{2}$$ and currency $5 and $10",
+                "escaped \\$C = 2\\pi r\\$ and code `$C = 2\\pi r$`",
+                "price $5 and `$x$`",
+                "$C = 2\\pi",
+                "r$",
+            ],
+            Style::default(),
+            &Carry::default(),
+            false,
+        );
+        assert_eq!(
+            text_rows(&block),
+            vec![
+                "unsupported $\\unknown{x}$ and incomplete $\\frac{1}{$",
+                "display $$\\frac{1}{2}$$ and currency $5 and $10",
+                "escaped $C = 2\\pi r$ and code $C = 2\\pi r$",
+                "price $5 and $x$",
+                "$C = 2\\pi",
+                "r$",
+            ]
+        );
+        let rows = line_rows(&block);
+        let code = rows[2]
+            .spans
+            .iter()
+            .find(|span| {
+                rows[2].text[span.start..span.end].contains("$C = 2\\pi r$")
+                    && span.base.fg == Some(CODE_COLOR)
+            })
+            .expect("code math stays literal");
+        assert_eq!(&rows[2].text[code.start..code.end], "$C = 2\\pi r$");
+        let code = rows[3]
+            .spans
+            .iter()
+            .find(|span| {
+                &rows[3].text[span.start..span.end] == "$x$"
+                    && span.base.fg == Some(CODE_COLOR)
+            })
+            .expect("currency does not swallow the code span");
+        assert_eq!(&rows[3].text[code.start..code.end], "$x$");
+    }
+
+    #[test]
+    fn screenshot_markdown_live_stream_matches_replay() {
+        use crate::config::CliConfig;
+        use crate::surface::OutputKind;
+        use rcode_protocol::{DialogMessage, SessionId, TurnId};
+
+        type Model = super::super::TuiModel;
+        let styles = |model: &Model, width: usize| {
+            model
+                .transcript_visual_lines(width)
+                .into_iter()
+                .map(|line| {
+                    line.spans
+                        .into_iter()
+                        .map(|span| (span.content.into_owned(), span.style))
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let chunks = [
+            "> 我记得上一轮思考的话题是*",
+            "*“绕地球的绳子”**: 由于 $C = 2\\",
+            "pi r$ 是线性关系, 半径增量 $\\Delta r = \\frac{1}{",
+            "2\\pi} \\approx 0.16$ 米, 与 $R^{1/",
+            "3}$ 成正比.",
+        ];
+        let config = CliConfig::default();
+        let session = SessionId::new("markdown-screenshot-session");
+        let turn = TurnId::new("markdown-screenshot-turn");
+        let mut live = Model::new(&config);
+        live.focus_session(Some(&session));
+        for chunk in chunks {
+            live.push_turn_for_session(
+                Some(&session),
+                &turn,
+                OutputKind::Content,
+                chunk,
+                true,
+            );
+        }
+        live.finish_turn_stream_for_session(Some(&session), &turn);
+        live.finish_session_block(Some(&session));
+
+        let mut replay = Model::new(&config);
+        replay.focus_session(Some(&session));
+        let message = DialogMessage::assistant(chunks.concat(), Vec::new(), 1);
+        replay.seed_session_history(&session, std::slice::from_ref(&message));
+
+        let live_styles = styles(&live, 400);
+        assert_eq!(live_styles, styles(&replay, 400));
+        let rendered = live_styles
+            .iter()
+            .flatten()
+            .map(|(text, _)| text.as_str())
+            .collect::<String>();
+        assert!(
+            rendered.contains(
+                "我记得上一轮思考的话题是“绕地球的绳子”: 由于 C = 2π r 是线性关系, 半径增量 Δ r = 1/(2π) ≈ 0.16 米, 与 R^(1/3) 成正比."
+            ),
+            "{rendered:?}"
+        );
+        assert!(live_styles.iter().flatten().any(|(text, style)| {
+            text.contains("绕地球的绳子")
+                && style.add_modifier.contains(Modifier::BOLD)
+        }));
+        assert!(!rendered.contains("$C ="));
+        assert!(!rendered.contains("\\Delta"));
     }
 }

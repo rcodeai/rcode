@@ -826,23 +826,210 @@ impl TuiLine {
     }
 }
 
-fn row_line<'a>(row: &'a markdown::Row, text: &'a str, highlight: bool) -> Line<'a> {
-    let text_start = text.as_ptr() as usize - row.text.as_ptr() as usize;
-    let text_end = text_start + text.len();
-    let mut spans = Vec::new();
+fn row_range_matches_style(row: &markdown::Row, start: usize, end: usize, style: Style) -> bool {
+    let mut cursor = start;
     for span in &row.spans {
-        let start = span.start.max(text_start);
-        let end = span.end.min(text_end);
-        if start < end {
-            let style = if highlight {
-                span.highlighted.unwrap_or(span.base)
-            } else {
-                span.base
-            };
-            spans.push(Span::styled(&row.text[start..end], style));
+        if span.end <= start || span.start >= end {
+            continue;
+        }
+        let span_start = span.start.max(start);
+        let span_end = span.end.min(end);
+        if span_start > cursor {
+            return false;
+        }
+        if span.base != style || span.highlighted.is_some() {
+            return false;
+        }
+        cursor = cursor.max(span_end);
+        if cursor >= end {
+            break;
         }
     }
-    Line::from(spans)
+    cursor == end
+}
+
+fn locate_quote_prefix(row: &markdown::Row) -> Option<(usize, usize)> {
+    if row.quote_prefix.is_empty() {
+        return None;
+    }
+    let mut expected = String::new();
+    for segment in &row.quote_prefix {
+        expected.push_str(segment.text);
+    }
+    if expected.is_empty() {
+        return None;
+    }
+    for (start, _) in row.text.match_indices(&expected) {
+        let mut cursor = start;
+        let mut matched = true;
+        for segment in &row.quote_prefix {
+            let next = cursor + segment.text.len();
+            if !row_range_matches_style(row, cursor, next, segment.style) {
+                matched = false;
+                break;
+            }
+            cursor = next;
+        }
+        if matched {
+            return Some((start, cursor));
+        }
+    }
+    None
+}
+
+fn quote_segment_spans(segments: &[markdown::QuotePrefix]) -> Vec<Span<'static>> {
+    let mut spans = Vec::new();
+    let mut current: Option<(String, Style)> = None;
+    for segment in segments {
+        let same_style = current
+            .as_ref()
+            .is_some_and(|(_, style)| *style == segment.style);
+        if same_style {
+            if let Some((text, _)) = current.as_mut() {
+                text.push_str(segment.text);
+            }
+        } else {
+            if let Some((text, style)) = current.take() {
+                spans.push(Span::styled(text, style));
+            }
+            current = Some((segment.text.to_string(), segment.style));
+        }
+    }
+    if let Some((text, style)) = current {
+        spans.push(Span::styled(text, style));
+    }
+    spans
+}
+
+fn quote_prefix_spans(
+    segments: &[markdown::QuotePrefix],
+    max_width: usize,
+) -> (Vec<Span<'static>>, usize) {
+    let mut spans: Vec<Span<'static>> = Vec::with_capacity(segments.len());
+    if max_width == 0 {
+        return (spans, 0);
+    }
+    let mut width = 0usize;
+    let mut current: Option<(String, Style)> = None;
+    for segment in segments {
+        let mut text = String::new();
+        let mut complete = true;
+        for grapheme in Line::raw(segment.text).styled_graphemes(Style::default()) {
+            let grapheme_width = str_display_width(grapheme.symbol);
+            if width.saturating_add(grapheme_width) > max_width {
+                complete = false;
+                break;
+            }
+            text.push_str(grapheme.symbol);
+            width = width.saturating_add(grapheme_width);
+        }
+        if !text.is_empty() {
+            let same_style = current
+                .as_ref()
+                .is_some_and(|(_, style)| *style == segment.style);
+            if same_style {
+                if let Some((existing, _)) = current.as_mut() {
+                    existing.push_str(&text);
+                }
+            } else {
+                if let Some((existing, style)) = current.take() {
+                    spans.push(Span::styled(existing, style));
+                }
+                current = Some((text, segment.style));
+            }
+        }
+        if !complete || width >= max_width {
+            break;
+        }
+    }
+    if let Some((existing, style)) = current {
+        spans.push(Span::styled(existing, style));
+    }
+    (spans, width)
+}
+
+fn wrap_row_text<'a>(row: &markdown::Row, text: &'a str, width: usize) -> Vec<&'a str> {
+    if row.preserve_whitespace {
+        wrap_str_verbatim(text, width)
+    } else {
+        wrap_str_words(text, width)
+    }
+}
+
+fn wrap_row_visual_lines(
+    row: &markdown::Row,
+    width: usize,
+    highlight: bool,
+) -> Vec<Vec<Span<'static>>> {
+    if width == 0 {
+        return Vec::new();
+    }
+    let Some((quote_start, quote_end)) = locate_quote_prefix(row) else {
+        return wrap_row_text(row, &row.text, width)
+            .into_iter()
+            .map(|text| owned_row_spans(row, text, highlight))
+            .collect();
+    };
+    let quote_width = row
+        .quote_prefix
+        .iter()
+        .map(|segment| str_display_width(segment.text))
+        .sum::<usize>();
+    let lead = &row.text[..quote_start];
+    let body = &row.text[quote_end..];
+    let lead_width = str_display_width(lead);
+    let body_min_width = if body.chars().any(|ch| char_display_width(ch) > 1) {
+        2
+    } else {
+        1
+    };
+    if lead_width
+        .saturating_add(quote_width)
+        .saturating_add(body_min_width)
+        <= width
+    {
+        let budget = width - lead_width - quote_width;
+        let mut lines = Vec::new();
+        let mut first_prefix = Some(owned_row_spans(row, &row.text[..quote_end], highlight));
+        let indent = " ".repeat(lead_width);
+        for text in wrap_row_text(row, body, budget) {
+            let mut spans = match first_prefix.take() {
+                Some(prefix) => prefix,
+                None => {
+                    let mut spans =
+                        Vec::with_capacity(row.quote_prefix.len() + usize::from(lead_width > 0));
+                    if lead_width > 0 {
+                        spans.push(Span::raw(indent.clone()));
+                    }
+                    spans.extend(quote_segment_spans(&row.quote_prefix));
+                    spans
+                }
+            };
+            spans.extend(owned_row_spans(row, text, highlight));
+            lines.push(spans);
+        }
+        return lines;
+    }
+    let mut lines = Vec::new();
+    if !lead.is_empty() {
+        for text in wrap_row_text(row, lead, width) {
+            lines.push(owned_row_spans(row, text, highlight));
+        }
+    }
+    let max_prefix = width.saturating_sub(body_min_width);
+    let (quote_spans, clamped) = quote_prefix_spans(&row.quote_prefix, max_prefix);
+    let budget = width.saturating_sub(clamped).max(1);
+    for text in wrap_row_text(row, body, budget) {
+        let mut spans = Vec::with_capacity(quote_spans.len() + 1);
+        spans.extend(
+            quote_spans
+                .iter()
+                .map(|span| Span::styled(span.content.as_ref().to_string(), span.style)),
+        );
+        spans.extend(owned_row_spans(row, text, highlight));
+        lines.push(spans);
+    }
+    lines
 }
 
 fn owned_row_spans<'a>(row: &markdown::Row, text: &str, highlight: bool) -> Vec<Span<'a>> {
@@ -5969,20 +6156,17 @@ impl TuiModel {
                 for item in items {
                     match item {
                         markdown::Item::Line(row) => {
-                            let wrapped = if row.preserve_whitespace {
-                                wrap_str_verbatim(&row.text, width)
-                            } else {
-                                wrap_str_words(&row.text, width)
-                            };
-                            for text in wrapped {
-                                if !text.trim().is_empty() {
+                            for spans in wrap_row_visual_lines(row, width, self.highlight) {
+                                if spans.iter().any(|span| {
+                                    span.content.chars().any(|ch| !ch.is_whitespace())
+                                }) {
                                     visible_text = true;
                                     if line.answer {
                                         answer_visible = true;
                                     }
                                 }
                                 visual_lines.push_source(block, line.source_line, || {
-                                    row_line(row, text, self.highlight)
+                                    Line::from(spans)
                                 });
                                 *emitted += 1;
                                 last_is_layout = false;
@@ -10449,6 +10633,231 @@ mod tests {
     }
 
     #[test]
+    fn screenshot_blockquote_repeats_styled_bars_across_live_and_replay_wraps() {
+        let config = CliConfig::default();
+        let session = SessionId::new("quote-screenshot");
+        let turn = TurnId::new("quote-screenshot-turn");
+        let source = "> 我记得上一轮思考的话题是**“绕地球的绳子”**: 由于 $C = 2\\pi r$ 是线性关系, 半径增量 $\\Delta r = \\frac{1}{2\\pi} \\approx 0.16$ 米, 与 $R^{1/3}$ 成正比.";
+        let mut live = TuiModel::new(&config);
+        live.focus_session(Some(&session));
+        live.push_turn_for_session(Some(&session), &turn, OutputKind::Content, source, true);
+        live.finish_turn_stream_for_session(Some(&session), &turn);
+        live.finish_session_block(Some(&session));
+        let stored = rcode_protocol::DialogMessage::assistant(source, Vec::new(), 1);
+        let mut replay = TuiModel::new(&config);
+        replay.focus_session(Some(&session));
+        replay.seed_session_history(&session, std::slice::from_ref(&stored));
+
+        let styles_at = |model: &TuiModel, width: usize| {
+            model
+                .transcript_visual_lines(width)
+                .into_iter()
+                .map(|line| {
+                    line.spans
+                        .into_iter()
+                        .map(|span| (span.content.into_owned(), span.style))
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>()
+        };
+        for width in [80usize, 24, 12, 9] {
+            assert_eq!(
+                transcript_text(&live, width),
+                transcript_text(&replay, width),
+                "live and replay agree at width {width}"
+            );
+            assert_eq!(styles_at(&live, width), styles_at(&replay, width));
+            let rows = live.transcript_visual_lines(width);
+            let visible = rows
+                .iter()
+                .filter(|line| line.spans.iter().any(|span| !span.content.trim().is_empty()))
+                .collect::<Vec<_>>();
+            assert!(visible.len() >= 2, "the quote wraps at width {width}");
+            for line in &visible {
+                let text = line
+                    .spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>();
+                assert!(text.starts_with("│ "), "missing quote bar at width {width}: {text:?}");
+                assert!(
+                    str_display_width(&text) <= width,
+                    "row overflows at width {width}: {text:?}"
+                );
+                let bar = &line.spans[0];
+                assert!(bar.content.starts_with('│'), "first span is the quote bar: {text:?}");
+                assert!(bar.style.add_modifier.contains(Modifier::DIM));
+                assert!(bar.style.bg.is_none());
+                assert!(!bar.style.add_modifier.contains(Modifier::REVERSED));
+            }
+            let compact = visible
+                .iter()
+                .flat_map(|line| line.spans.iter())
+                .map(|span| span.content.as_ref())
+                .collect::<String>()
+                .chars()
+                .filter(|ch| !ch.is_whitespace() && *ch != '│')
+                .collect::<String>();
+            for expected in ["我记得上一轮思考的话题是", "绕地球的绳子", "线性关系", "成正比"] {
+                assert!(
+                    compact.contains(expected),
+                    "missing {expected:?} at width {width}: {compact:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn nested_quotes_repeat_bars_and_preserve_body_at_narrow_widths() {
+        let config = CliConfig::default();
+        let source = "> > 界界界界 嵌套引用内容 wrapped quote";
+        let mut model = TuiModel::new(&config);
+        model.push(OutputKind::Content, source, false);
+
+        let wide = transcript_text(&model, 20);
+        let visible: Vec<_> = wide.iter().filter(|row| !row.trim().is_empty()).collect();
+        assert!(visible.len() >= 2);
+        for row in &visible {
+            assert!(row.starts_with("│ │ "), "nested bars missing: {row:?}");
+            assert!(str_display_width(row) <= 20);
+        }
+        let wide_lines = model.transcript_visual_lines(20);
+        for line in wide_lines
+            .iter()
+            .filter(|line| line.spans.iter().any(|span| !span.content.trim().is_empty()))
+        {
+            let bar = line.spans[0].clone();
+            assert!(bar.content.contains("│ │ "), "nested bars are styled: {bar:?}");
+            assert!(bar.style.add_modifier.contains(Modifier::DIM));
+        }
+
+        let expected_compact = "界界界界嵌套引用内容wrappedquote";
+        for width in [8usize, 5, 3] {
+            let rows = transcript_text(&model, width);
+            let compact = rows
+                .join("")
+                .chars()
+                .filter(|ch| !ch.is_whitespace() && *ch != '│')
+                .collect::<String>();
+            assert_eq!(compact, expected_compact, "body preserved at width {width}");
+            for row in rows.iter().filter(|row| !row.trim().is_empty()) {
+                assert!(
+                    str_display_width(row) <= width,
+                    "row overflows at width {width}: {row:?}"
+                );
+                assert!(row.contains('│'), "quote bar missing at width {width}: {row:?}");
+            }
+            let lines = model.transcript_visual_lines(width);
+            for line in lines
+                .iter()
+                .filter(|line| line.spans.iter().any(|span| !span.content.trim().is_empty()))
+            {
+                let bar = line
+                    .spans
+                    .iter()
+                    .find(|span| span.content.contains('│'))
+                    .expect("bar span");
+                assert!(bar.style.add_modifier.contains(Modifier::DIM));
+            }
+        }
+    }
+
+    #[test]
+    fn prompted_quotes_do_not_repeat_prompt_and_literal_bars_stay_inert() {
+        let config = CliConfig::default();
+        let session = SessionId::new("quote-prompt");
+        let source = "> 引用 **重点** 内容需要换行展示 prompt quote";
+        let mut live = TuiModel::new(&config);
+        live.echo_submitted(source);
+        let stored = rcode_protocol::DialogMessage::user(source, 1);
+        let mut replay = TuiModel::new(&config);
+        replay.focus_session(Some(&session));
+        replay.seed_session_history(&session, std::slice::from_ref(&stored));
+
+        let styles_at = |model: &TuiModel, width: usize| {
+            model
+                .transcript_visual_lines(width)
+                .into_iter()
+                .map(|line| {
+                    line.spans
+                        .into_iter()
+                        .map(|span| (span.content.into_owned(), span.style))
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>()
+        };
+        for width in [32usize, 6] {
+            let live_rows = transcript_text(&live, width);
+            let replay_rows = transcript_text(&replay, width);
+            assert_eq!(live_rows, replay_rows, "prompted quote agrees at width {width}");
+            assert_eq!(styles_at(&live, width), styles_at(&replay, width));
+            let joined = live_rows.join("\n");
+            assert_eq!(
+                joined.matches("rcode>").count(),
+                1,
+                "prompt appears once at width {width}: {joined:?}"
+            );
+            assert!(
+                live_rows.iter().any(|row| row.contains('│')),
+                "quote bars are visible at width {width}"
+            );
+            let compact = live_rows
+                .join("")
+                .chars()
+                .filter(|ch| !ch.is_whitespace() && *ch != '│')
+                .collect::<String>();
+            assert!(compact.contains("引用重点内容需要换行展示promptquote"), "{compact:?}");
+            let lines = live.transcript_visual_lines(width);
+            let prompt_rows = lines
+                .iter()
+                .filter(|line| line.spans.iter().any(|span| span.content.contains("rcode")))
+                .count();
+            assert_eq!(prompt_rows, 1, "prompt text is not repeated at width {width}");
+            let prompt_span = lines
+                .iter()
+                .flat_map(|line| &line.spans)
+                .find(|span| span.content.contains("rcode"))
+                .expect("prompt span");
+            assert_eq!(prompt_span.style.fg, Some(Color::Rgb(206, 65, 43)));
+            assert!(prompt_span.style.add_modifier.contains(Modifier::BOLD));
+            for line in lines.iter().skip(1).filter(|line| {
+                line.spans.iter().any(|span| span.content.contains('│'))
+            }) {
+                for span in &line.spans {
+                    if span.content.contains('│') {
+                        assert!(span.style.add_modifier.contains(Modifier::DIM));
+                    }
+                    assert!(!span.content.contains("rcode"));
+                }
+            }
+        }
+
+        let mut literal = TuiModel::new(&config);
+        literal.push(OutputKind::Content, "│ literal bar text that wraps", false);
+        for width in [12usize, 8] {
+            let rows = transcript_text(&literal, width);
+            assert_eq!(
+                rows.concat().matches('│').count(),
+                1,
+                "literal bar is not a quote prefix at width {width}: {rows:?}"
+            );
+        }
+
+        let mut quoted = TuiModel::new(&config);
+        quoted.push(OutputKind::Content, "> alpha │ beta gamma delta epsilon", false);
+        let rows = transcript_text(&quoted, 12);
+        let visible = rows.iter().filter(|row| !row.trim().is_empty()).count();
+        for row in rows.iter().filter(|row| !row.trim().is_empty()) {
+            assert!(row.starts_with("│ "), "quote bar missing: {row:?}");
+        }
+        assert_eq!(
+            rows.concat().matches('│').count(),
+            visible + 1,
+            "literal bar inside the quote is not repeated as a prefix: {rows:?}"
+        );
+    }
+
+    #[test]
     fn notices_and_plain_regions_keep_their_independent_styles() {
         let mut config = CliConfig::default();
         config.enable_syntax_highlighting = true;
@@ -11841,16 +12250,10 @@ mod tests {
         let text = "alpha beta gamma https://example.com/long-token 界面漢字 ending";
         model.push(OutputKind::Content, text, false);
 
-        let buffer = render_buffer_at(&mut model, 12, 16);
-        let mut rendered = String::new();
-        for y in 1..buffer.area.height - 3 {
-            for x in 0..buffer.area.width {
-                if let Some(cell) = buffer.cell((x, y)) {
-                    rendered.push_str(cell.symbol());
-                }
-            }
-        }
-        let compact = rendered
+        let width = 12u16;
+        let rows = render_transcript_rows(&mut model, width, 16);
+        let compact = rows
+            .join("")
             .chars()
             .filter(|ch| !ch.is_whitespace())
             .collect::<String>();
@@ -11858,7 +12261,7 @@ mod tests {
             compact,
             "alphabetagammahttps://example.com/long-token界面漢字ending"
         );
-        assert!(wrap_str_words(text, usize::from(buffer.area.width)).len() > 1);
+        assert!(wrap_str_words(text, usize::from(width)).len() > 1);
     }
 
     #[test]
