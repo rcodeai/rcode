@@ -2405,6 +2405,11 @@ fn child_display_dtos_are_safe_and_roundtrip() {
     assert_eq!(display.tool_call_names, vec!["read_file"]);
     assert_eq!(display.thinking, Some(thinking.clone()));
     assert_eq!(display.anchor, None);
+    assert_eq!(display.presentation, None);
+    assert!(serde_json::to_value(&display)
+        .expect("serialize display")
+        .get("presentation")
+        .is_none());
     assert_roundtrip(display.clone());
 
     let rendered = display.to_dialog();
@@ -2473,11 +2478,13 @@ fn child_display_dtos_are_safe_and_roundtrip() {
             SubagentActivity::ToolStarted {
                 call_id: "call-1".to_string(),
                 name: "read_file".to_string(),
+                presentation: None,
             },
             SubagentActivity::ToolChunk {
                 call_id: "call-1".to_string(),
                 stream: "stdout".to_string(),
                 text: "chunk".to_string(),
+                presentation: None,
             },
             SubagentActivity::ToolCompleted {
                 call_id: "call-1".to_string(),
@@ -2487,6 +2494,7 @@ fn child_display_dtos_are_safe_and_roundtrip() {
                 truncated: true,
                 duration_ms: 10,
                 delegated: true,
+                presentation: None,
             },
         ],
         metrics: vec![sample_turn_metrics_view()],
@@ -2503,6 +2511,7 @@ fn child_display_dtos_are_safe_and_roundtrip() {
         truncated: true,
         duration_ms: 10,
         delegated: true,
+        presentation: None,
     })
     .expect("serialize tool completion activity");
     assert_eq!(encoded_completion["kind"], json!("tool_completed"));
@@ -2521,6 +2530,7 @@ fn child_display_dtos_are_safe_and_roundtrip() {
     let encoded_activity = serde_json::to_value(SubagentActivity::ToolStarted {
         call_id: "call-1".to_string(),
         name: "read_file".to_string(),
+        presentation: None,
     })
     .expect("serialize tagged child activity");
     assert_eq!(encoded_activity["kind"], json!("tool_started"));
@@ -2528,4 +2538,271 @@ fn child_display_dtos_are_safe_and_roundtrip() {
         encoded_activity["data"],
         json!({"call_id": "call-1", "name": "read_file"})
     );
+    assert!(encoded_activity["data"].get("presentation").is_none());
+}
+
+fn child_tool_message(
+    session_id: &SessionId,
+    agent_id: &str,
+    call_id: &str,
+    name: &str,
+    output: &str,
+    mode: ToolPresentationMode,
+    child_agent_id: Option<&str>,
+) -> DialogMessage {
+    let call = ToolCallRequest {
+        id: call_id.to_string(),
+        name: name.to_string(),
+        arguments: Map::new(),
+    };
+    let result = ToolCallResult {
+        call_id: call_id.to_string(),
+        name: name.to_string(),
+        output: output.to_string(),
+        is_error: false,
+        truncated: false,
+    };
+    let owner = ToolPresentationOwner::new(ToolPresentation::running(
+        session_id.clone(),
+        AgentId::new(agent_id),
+        TurnId::new("turn-child"),
+        format!("exec-{call_id}"),
+        Some("exec-parent".to_string()),
+        false,
+        &call,
+    ));
+    let handle = owner.handle();
+    handle.configure(ToolPresentationHints {
+        mode,
+        title: Some(name.to_string()),
+        summary: Some("display summary".to_string()),
+    });
+    if let Some(child_agent_id) = child_agent_id {
+        handle.add_child(AgentId::new(child_agent_id));
+    }
+    let finished = owner
+        .finish(ToolPresentationStatus::Succeeded, Some(&result))
+        .expect("finish child tool presentation");
+    let mut message = DialogMessage::tool_result(&result, 42);
+    finished.write_metadata(&mut message);
+    message
+}
+
+#[test]
+fn child_tool_projection_sanitizes_reference_body_and_retains_typed_links() {
+    let session = SessionId::new("session-nested-child");
+    let reference = child_tool_message(
+        &session,
+        "agent-child-parent",
+        "call-nested",
+        "spawn_subagent",
+        "NESTED-BRIDGE-BODY-SENTINEL",
+        ToolPresentationMode::Reference,
+        Some("agent-child-nested"),
+    );
+    assert!(reference.content.contains("NESTED-BRIDGE-BODY-SENTINEL"));
+
+    let projected = SubagentMessage::from_dialog(&reference);
+    assert_eq!(projected.role, Role::Tool);
+    assert!(
+        projected.content.is_empty(),
+        "reference bridge body is removed from the projected message body"
+    );
+    let presentation = projected
+        .presentation
+        .as_ref()
+        .expect("tool message retains its typed presentation");
+    assert_eq!(presentation.mode, ToolPresentationMode::Reference);
+    assert_eq!(presentation.session_id, session);
+    assert_eq!(presentation.content, None);
+    assert_eq!(
+        presentation.references,
+        vec![ToolReference::Subagent {
+            child_agent_id: AgentId::new("agent-child-nested"),
+        }]
+    );
+    assert!(!presentation.summary.contains("NESTED-BRIDGE-BODY-SENTINEL"));
+    let encoded = serde_json::to_string(&projected).expect("serialize projected reference message");
+    assert!(!encoded.contains("NESTED-BRIDGE-BODY-SENTINEL"));
+    assert_roundtrip(projected);
+
+    let inline = child_tool_message(
+        &session,
+        "agent-child-parent",
+        "call-inline",
+        "read_file",
+        "VISIBLE-RESULT",
+        ToolPresentationMode::Inline,
+        Some("agent-child-nested"),
+    );
+    let projected_inline = SubagentMessage::from_dialog(&inline);
+    assert_eq!(projected_inline.content, "VISIBLE-RESULT");
+    let inline_presentation = projected_inline
+        .presentation
+        .as_ref()
+        .expect("non-reference tool keeps presentation");
+    assert_eq!(inline_presentation.mode, ToolPresentationMode::Inline);
+    assert_eq!(inline_presentation.session_id, session);
+    assert_eq!(inline_presentation.content.as_deref(), Some("VISIBLE-RESULT"));
+    assert_eq!(
+        inline_presentation.references,
+        vec![ToolReference::Subagent {
+            child_agent_id: AgentId::new("agent-child-nested"),
+        }]
+    );
+    assert_roundtrip(projected_inline);
+
+    let legacy = DialogMessage::tool_result(
+        &ToolCallResult {
+            call_id: "call-legacy".to_string(),
+            name: "read_file".to_string(),
+            output: "LEGACY-BODY".to_string(),
+            is_error: true,
+            truncated: false,
+        },
+        43,
+    );
+    let projected_legacy = SubagentMessage::from_dialog(&legacy);
+    let fallback = projected_legacy
+        .presentation
+        .expect("legacy tool messages use the generic fallback");
+    assert_eq!(fallback.mode, ToolPresentationMode::Collapsible);
+    assert_eq!(fallback.name, "tool");
+    assert_eq!(fallback.title, "tool");
+    assert_eq!(fallback.status, ToolPresentationStatus::Failed);
+    assert!(fallback.execution_id.starts_with("legacy-"));
+    assert_eq!(fallback.content.as_deref(), Some("LEGACY-BODY"));
+    assert!(fallback.references.is_empty());
+    assert_eq!(projected_legacy.content, "LEGACY-BODY");
+}
+
+#[test]
+fn child_tool_activity_presentation_roundtrips_and_borrowed_events_expose_snapshot() {
+    let call = ToolCallRequest {
+        id: "call-presented".to_string(),
+        name: "read_file".to_string(),
+        arguments: Map::new(),
+    };
+    let result = ToolCallResult {
+        call_id: "call-presented".to_string(),
+        name: "read_file".to_string(),
+        output: "activity-body".to_string(),
+        is_error: false,
+        truncated: false,
+    };
+    let mut presentation = ToolPresentation::running(
+        SessionId::new("session-presentation"),
+        AgentId::new("agent-root"),
+        TurnId::new("turn-1"),
+        "exec-presented".to_string(),
+        None,
+        true,
+        &call,
+    );
+    presentation.status = ToolPresentationStatus::Succeeded;
+    presentation.revision = 1;
+    presentation.content = Some("activity-body".to_string());
+    let started = ToolCallStartedEvent {
+        session_id: SessionId::new("session-presentation"),
+        agent_id: AgentId::new("agent-root"),
+        turn_id: TurnId::new("turn-1"),
+        call: call.clone(),
+    };
+    let chunk = ToolOutputChunkEvent {
+        session_id: SessionId::new("session-presentation"),
+        agent_id: AgentId::new("agent-root"),
+        turn_id: TurnId::new("turn-1"),
+        call_id: "call-presented".to_string(),
+        stream: "stdout".to_string(),
+        chunk: "chunk".to_string(),
+    };
+    let completed = ToolCallCompletedEvent {
+        session_id: SessionId::new("session-presentation"),
+        agent_id: AgentId::new("agent-root"),
+        turn_id: TurnId::new("turn-1"),
+        result,
+        duration_ms: 5,
+        feedback: ToolFeedback::Standard,
+    };
+
+    for (event, expected) in [
+        (
+            ChildDisplayEvent::ToolStarted {
+                event: &started,
+                presentation: Some(&presentation),
+            },
+            "started",
+        ),
+        (
+            ChildDisplayEvent::ToolChunk {
+                event: &chunk,
+                presentation: Some(&presentation),
+            },
+            "chunk",
+        ),
+        (
+            ChildDisplayEvent::ToolCompleted {
+                event: &completed,
+                presentation: Some(&presentation),
+            },
+            "completed",
+        ),
+    ] {
+        match event {
+            ChildDisplayEvent::ToolStarted {
+                event: started_event,
+                presentation: snapshot,
+            } => {
+                assert_eq!(expected, "started");
+                assert_eq!(started_event.call.id, "call-presented");
+                assert_eq!(snapshot, Some(&presentation));
+            }
+            ChildDisplayEvent::ToolChunk {
+                event: chunk_event,
+                presentation: snapshot,
+            } => {
+                assert_eq!(expected, "chunk");
+                assert_eq!(chunk_event.chunk, "chunk");
+                assert_eq!(snapshot, Some(&presentation));
+            }
+            ChildDisplayEvent::ToolCompleted {
+                event: completed_event,
+                presentation: snapshot,
+            } => {
+                assert_eq!(expected, "completed");
+                assert_eq!(completed_event.result.call_id, "call-presented");
+                assert_eq!(snapshot, Some(&presentation));
+            }
+            _ => panic!("unexpected borrowed child event"),
+        }
+    }
+
+    let activities = [
+        SubagentActivity::ToolStarted {
+            call_id: "call-presented".to_string(),
+            name: "read_file".to_string(),
+            presentation: Some(presentation.clone()),
+        },
+        SubagentActivity::ToolChunk {
+            call_id: "call-presented".to_string(),
+            stream: "stdout".to_string(),
+            text: "chunk".to_string(),
+            presentation: Some(presentation.clone()),
+        },
+        SubagentActivity::ToolCompleted {
+            call_id: "call-presented".to_string(),
+            name: "read_file".to_string(),
+            is_error: false,
+            content: "activity-body".to_string(),
+            truncated: false,
+            duration_ms: 5,
+            delegated: false,
+            presentation: Some(presentation),
+        },
+    ];
+    for activity in activities {
+        let encoded = serde_json::to_value(&activity).expect("serialize presented activity");
+        assert!(encoded["data"].get("presentation").is_some());
+        assert_roundtrip(activity);
+    }
 }

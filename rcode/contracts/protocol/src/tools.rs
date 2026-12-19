@@ -7,6 +7,8 @@ pub use validation::ToolDefinitionError;
 
 use crate::ToolCallRequest;
 use crate::ToolCallResult;
+use crate::ToolPresentationHandle;
+use crate::ToolPresentationHints;
 use crate::WorkspacePolicy;
 use rcode_core::{CoreError, CoreResult, Scope};
 use serde::{Deserialize, Serialize};
@@ -59,6 +61,13 @@ pub struct ToolDefinition {
 #[async_trait::async_trait]
 pub trait Tool: Send + Sync {
     fn definition(&self) -> ToolDefinition;
+    /// Declares display-only presentation hints for one invocation; undeclared tools use the
+    /// generic collapsible projection.
+    ///
+    /// Spec: PROTO-API-04, PROTO-API-13
+    fn presentation(&self, _call: &ToolCallRequest) -> ToolPresentationHints {
+        ToolPresentationHints::default()
+    }
     /// Executes the tool. `workspace_policy` is the caller-captured effective policy snapshot for
     /// this call, supplied explicitly by the executor; the `Scope` remains the source from which
     /// that live policy was captured and the source for cancellation, agent context, turn state,
@@ -71,6 +80,20 @@ pub trait Tool: Send + Sync {
         workspace_policy: &WorkspacePolicy,
         args: serde_json::Map<String, Value>,
     ) -> CoreResult<String>;
+    /// Executes the tool while observing the explicit per-invocation presentation handle.
+    ///
+    /// The default delegates unchanged to [`Tool::execute`] and ignores the handle.
+    ///
+    /// Spec: PROTO-API-13
+    async fn execute_presented(
+        &self,
+        scope: &Scope,
+        workspace_policy: &WorkspacePolicy,
+        args: serde_json::Map<String, Value>,
+        _presentation: ToolPresentationHandle,
+    ) -> CoreResult<String> {
+        self.execute(scope, workspace_policy, args).await
+    }
 }
 
 fn current_valid_definition(name: &str, tool: &dyn Tool) -> Option<ToolDefinition> {
@@ -401,4 +424,19 @@ pub trait ToolExecutor: Send + Sync {
         batch_id: String,
         calls: Vec<ToolCallRequest>,
     ) -> CoreResult<Vec<ToolCallResult>>;
+    /// Presentation-aware batch dispatch with input-aligned invocation handles.
+    ///
+    /// The default delegates unchanged to [`ToolExecutor::execute_batch`] and ignores the
+    /// handles.
+    ///
+    /// Spec: PROTO-API-13
+    async fn execute_batch_presented(
+        &self,
+        scope: &Scope,
+        batch_id: String,
+        calls: Vec<ToolCallRequest>,
+        _presentations: Vec<ToolPresentationHandle>,
+    ) -> CoreResult<Vec<ToolCallResult>> {
+        self.execute_batch(scope, batch_id, calls).await
+    }
 }

@@ -4,7 +4,7 @@
 
 use crate::{AgentId, DialogMessage, LlmRequest, LlmResponse, Presentation};
 use crate::{FinishReason, SessionId, SessionMeta, SubagentResult, SubagentSpec, TokenUsage};
-use crate::{ContextMode, ToolCallRequest, ToolCallResult, TurnId, TurnMetricsView};
+use crate::{ContextMode, ToolCallRequest, ToolCallResult, ToolPresentation, TurnId, TurnMetricsView};
 use rcode_core::{DeliveryMode, EventTopic, HookErrorPolicy, HookKey, ScopeId};
 use crate::{ActivityCompletedEvent, OperationId, OperationMessage, OperationSource};
 use serde::{Deserialize, Serialize};
@@ -488,6 +488,12 @@ pub mod topics {
         EventTopic::new("llm.error", DeliveryMode::Broadcast);
     pub const TOOL_BATCH_REQUESTED: EventTopic<ToolBatchRequestedEvent> =
         EventTopic::new("tool.batch.requested", DeliveryMode::Broadcast);
+    pub const TOOL_PRESENTATION_STARTED: EventTopic<ToolPresentation> =
+        EventTopic::new("tool.presentation.started", DeliveryMode::Broadcast);
+    pub const TOOL_PRESENTATION_UPDATED: EventTopic<ToolPresentation> =
+        EventTopic::new("tool.presentation.updated", DeliveryMode::Broadcast);
+    pub const TOOL_PRESENTATION_COMPLETED: EventTopic<ToolPresentation> =
+        EventTopic::new("tool.presentation.completed", DeliveryMode::Broadcast);
     pub const TOOL_CALL_STARTED: EventTopic<ToolCallStartedEvent> =
         EventTopic::new("tool.call.started", DeliveryMode::Broadcast);
     pub const TOOL_CALL_OUTPUT_CHUNK: EventTopic<ToolOutputChunkEvent> =

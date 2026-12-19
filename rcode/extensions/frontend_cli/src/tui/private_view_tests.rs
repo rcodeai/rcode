@@ -64,6 +64,7 @@ fn apply_tui_test_view(
         show_thinking,
         prompt_explicit: false,
         status_items: &status_items,
+        tool_summaries: &[],
         active_turns: &active_turns,
         busy: &busy,
     };
@@ -2099,9 +2100,41 @@ fn subagent_message(
         content: content.to_string(),
         tool_call_names: Vec::new(),
         thinking: None,
+        presentation: None,
         anchor: None,
     }
 }
+
+fn tool_presentation(
+    execution_id: &str,
+    title: &str,
+    mode: ToolPresentationMode,
+    status: ToolPresentationStatus,
+    summary: &str,
+    references: Vec<rcode_protocol::ToolReference>,
+    content: Option<&str>,
+) -> ToolPresentation {
+    ToolPresentation {
+        session_id: rcode_protocol::SessionId::new("tools-session"),
+        agent_id: rcode_protocol::AgentId::new("root-agent"),
+        turn_id: rcode_protocol::TurnId::new("tools-turn"),
+        execution_id: execution_id.to_string(),
+        call_id: format!("call-{execution_id}"),
+        name: "tool".to_string(),
+        title: title.to_string(),
+        summary: summary.to_string(),
+        is_root: true,
+        truncated: false,
+        revision: 1,
+        mode,
+        status,
+        references,
+        parent_execution_id: None,
+        content: content.map(str::to_string),
+        duration_ms: None,
+    }
+}
+
 
 #[tokio::test]
 async fn cli_api_06_subagent_completion_tracks_live_children_and_preserves_bare_input() {
@@ -2380,6 +2413,188 @@ async fn cli_api_06_subagent_completion_keeps_colliding_labels_selectable() {
     assert_eq!(surface.model.input, format!("/subagent {second_id}"));
 }
 
+#[tokio::test]
+async fn cli_api_10_tool_list_overlay_navigates_and_selects_detail() {
+    let config = CliConfig::default();
+    let (mut surface, _) = test_surface(&config, 100, 22);
+    let rows = vec![
+        tool_presentation(
+            "execution-first",
+            "Read input",
+            ToolPresentationMode::Inline,
+            ToolPresentationStatus::Running,
+            "reading",
+            Vec::new(),
+            None,
+        ),
+        tool_presentation(
+            "execution-second",
+            "Write result",
+            ToolPresentationMode::Inline,
+            ToolPresentationStatus::Succeeded,
+            "written",
+            Vec::new(),
+            None,
+        ),
+    ];
+    surface.model.show_tool_list(&rows);
+    let first = rendered(&draw_rows(&mut surface));
+    assert!(first.contains("> execution-first"));
+    assert!(first.contains("execution-second"));
+
+    assert_eq!(
+        process_inputs_again(&mut surface, vec![key(KeyCode::Tab, KeyModifiers::NONE)]).await,
+        None
+    );
+    let second = rendered(&draw_rows(&mut surface));
+    assert!(second.contains("> execution-second"));
+    assert!(!second.contains("> execution-first"));
+    assert_eq!(
+        process_inputs_again(
+            &mut surface,
+            vec![key(KeyCode::BackTab, KeyModifiers::SHIFT)],
+        )
+        .await,
+        None
+    );
+    let first_again = rendered(&draw_rows(&mut surface));
+    assert!(first_again.contains("> execution-first"));
+    assert!(!first_again.contains("> execution-second"));
+    assert_eq!(
+        process_inputs_again(&mut surface, vec![key(KeyCode::Tab, KeyModifiers::NONE)]).await,
+        None
+    );
+    let second_again = rendered(&draw_rows(&mut surface));
+    assert!(second_again.contains("> execution-second"));
+    assert_eq!(
+        process_inputs_again(&mut surface, vec![key(KeyCode::Enter, KeyModifiers::NONE)]).await,
+        Some(InputEvent::ToolDetail {
+            execution_id: "execution-second".to_string(),
+        })
+    );
+}
+
+#[tokio::test]
+async fn cli_api_10_reference_detail_hides_body_and_follows_selected_child() {
+    let config = CliConfig::default();
+    let (mut surface, _) = test_surface(&config, 110, 24);
+    let presentation = tool_presentation(
+        "execution-reference",
+        "Launch child",
+        ToolPresentationMode::Reference,
+        ToolPresentationStatus::Succeeded,
+        "child finished",
+        vec![
+            rcode_protocol::ToolReference::Subagent {
+                child_agent_id: rcode_protocol::AgentId::new("child-one"),
+            },
+            rcode_protocol::ToolReference::Subagent {
+                child_agent_id: rcode_protocol::AgentId::new("child-two"),
+            },
+        ],
+        Some("PRIVATE-REFERENCE-BRIDGE"),
+    );
+    surface
+        .show_tool_detail(&rcode_protocol::ToolPresentationDetail {
+            presentation,
+            next_offset: None,
+        })
+        .await
+        .expect("opens reference detail");
+    let expanded = rendered(&draw_rows(&mut surface));
+    assert!(expanded.contains("child child-one"));
+    assert!(expanded.contains("child child-two"));
+    assert!(!expanded.contains("PRIVATE-REFERENCE-BRIDGE"));
+
+    assert_eq!(
+        process_inputs_again(&mut surface, vec![key(KeyCode::Char(' '), KeyModifiers::NONE)]).await,
+        None
+    );
+    let collapsed = rendered(&draw_rows(&mut surface));
+    assert!(collapsed.contains("collapsed"));
+    assert!(!collapsed.contains("child-one"));
+    assert!(!collapsed.contains("PRIVATE-REFERENCE-BRIDGE"));
+
+    assert_eq!(
+        process_inputs_again(&mut surface, vec![key(KeyCode::Right, KeyModifiers::NONE)]).await,
+        None
+    );
+    assert_eq!(
+        process_inputs_again(&mut surface, vec![key(KeyCode::Tab, KeyModifiers::NONE)]).await,
+        None
+    );
+    let second_child = rendered(&draw_rows(&mut surface));
+    assert!(second_child.contains("> child child-two"));
+    assert!(!second_child.contains("PRIVATE-REFERENCE-BRIDGE"));
+    assert_eq!(
+        process_inputs_again(&mut surface, vec![key(KeyCode::Enter, KeyModifiers::NONE)]).await,
+        Some(InputEvent::ToolFollowChild {
+            child_agent_id: rcode_protocol::AgentId::new("child-two"),
+        })
+    );
+}
+
+#[tokio::test]
+async fn cli_api_10_tool_execution_completion_inserts_full_id() {
+    let config = CliConfig::default();
+    let (mut surface, _) = test_surface(&config, 110, 22);
+    let rows = vec![
+        tool_presentation(
+            "execution-alpha",
+            "Read source",
+            ToolPresentationMode::Inline,
+            ToolPresentationStatus::Succeeded,
+            "source text",
+            Vec::new(),
+            Some("PRIVATE-COMPLETION-BODY"),
+        ),
+        tool_presentation(
+            "execution-beta",
+            "Write output",
+            ToolPresentationMode::Collapsible,
+            ToolPresentationStatus::Failed,
+            "permission denied",
+            Vec::new(),
+            Some("PRIVATE-COMPLETION-BODY"),
+        ),
+    ];
+    surface.model.set_tool_summaries(&rows);
+    surface.model.input = "/tools execution-".to_string();
+    surface.model.cursor = surface.model.input.chars().count();
+
+    let popup = surface
+        .model
+        .completion_popup()
+        .expect("tool execution completion opens");
+    let candidate = popup
+        .candidates
+        .iter()
+        .find(|candidate| candidate.insert_text == "execution-beta")
+        .expect("full execution ID is a candidate");
+    assert_eq!(
+        candidate.label,
+        rcode_protocol::completion_id_label("execution-beta", Some("Write output"))
+    );
+    assert_eq!(
+        candidate.description,
+        "failed · collapsible · permission denied"
+    );
+    assert!(!candidate.label.contains("PRIVATE-COMPLETION-BODY"));
+    surface.model.selected_index = popup
+        .candidates
+        .iter()
+        .position(|candidate| candidate.insert_text == "execution-beta")
+        .expect("execution candidate is selectable");
+    assert!(rendered(&draw_rows(&mut surface)).contains(&candidate.label));
+
+    assert_eq!(
+        process_inputs_again(&mut surface, vec![key(KeyCode::Tab, KeyModifiers::NONE)]).await,
+        None
+    );
+    assert_eq!(surface.model.input.trim_end(), "/tools execution-beta");
+}
+
+
 
 
 
@@ -2430,6 +2645,7 @@ async fn cli_api_07_subagent_inspection_projects_transcript_and_preserves_parent
             turn_id: current_turn.clone(),
             text: "current thinking text".to_string(),
         }),
+        presentation: None,
         anchor: None,
     };
     let metrics = rcode_protocol::TurnMetricsView::from(rcode_protocol::TurnMetricsRecord {
@@ -2454,11 +2670,13 @@ async fn cli_api_07_subagent_inspection_projects_transcript_and_preserves_parent
             rcode_protocol::SubagentActivity::ToolStarted {
                 call_id: "call-1".to_string(),
                 name: "search".to_string(),
+                presentation: None,
             },
             rcode_protocol::SubagentActivity::ToolChunk {
                 call_id: "call-1".to_string(),
                 stream: "stdout".to_string(),
                 text: "live tool output".to_string(),
+                presentation: None,
             },
             rcode_protocol::SubagentActivity::ToolCompleted {
                 call_id: "call-1".to_string(),
@@ -2468,6 +2686,7 @@ async fn cli_api_07_subagent_inspection_projects_transcript_and_preserves_parent
                 truncated: false,
                 duration_ms: 5,
                 delegated: false,
+                presentation: None,
             },
             rcode_protocol::SubagentActivity::Error("child error notice".to_string()),
             rcode_protocol::SubagentActivity::Message(current_reply),
@@ -2586,6 +2805,266 @@ async fn cli_api_07_subagent_inspection_projects_transcript_and_preserves_parent
     let stopped_screen = rendered(&draw_rows(&mut surface));
     assert!(stopped_screen.contains("Status: not running"));
     assert!(!stopped_screen.contains("Status: completed"));
+}
+
+#[tokio::test]
+async fn cli_api_07_child_tool_streams_preserve_call_order_and_truncation() {
+    let config = CliConfig::default();
+    let (mut surface, _) = test_surface(&config, 100, 26);
+    let summary = subagent_summary("child-tool-streams", true);
+    let view = rcode_protocol::SubagentView {
+        summary,
+        messages: Vec::new(),
+        live: vec![
+            rcode_protocol::SubagentActivity::ToolStarted {
+                call_id: "call-search".to_string(),
+                name: "search".to_string(),
+                presentation: None,
+            },
+            rcode_protocol::SubagentActivity::ToolChunk {
+                call_id: "call-search".to_string(),
+                stream: "stdout".to_string(),
+                text: "**split ".to_string(),
+                presentation: None,
+            },
+            rcode_protocol::SubagentActivity::ToolStarted {
+                call_id: "call-read".to_string(),
+                name: "read".to_string(),
+                presentation: None,
+            },
+            rcode_protocol::SubagentActivity::ToolChunk {
+                call_id: "call-read".to_string(),
+                stream: "stderr".to_string(),
+                text: "stderr output".to_string(),
+                presentation: None,
+            },
+            rcode_protocol::SubagentActivity::ToolChunk {
+                call_id: "call-search".to_string(),
+                stream: "stdout".to_string(),
+                text: "result**".to_string(),
+                presentation: None,
+            },
+            rcode_protocol::SubagentActivity::ToolCompleted {
+                call_id: "call-search".to_string(),
+                name: "search".to_string(),
+                is_error: false,
+                content: String::new(),
+                truncated: true,
+                duration_ms: 8,
+                delegated: false,
+                presentation: None,
+            },
+            rcode_protocol::SubagentActivity::ToolCompleted {
+                call_id: "call-read".to_string(),
+                name: "read".to_string(),
+                is_error: true,
+                content: "read failed".to_string(),
+                truncated: true,
+                duration_ms: 2,
+                delegated: false,
+                presentation: None,
+            },
+        ],
+        metrics: Vec::new(),
+        truncated: false,
+    };
+
+    surface.set_subagents(std::slice::from_ref(&view.summary));
+    surface.begin_subagent(&view.summary.child_agent_id);
+    surface.show_subagent(&view);
+
+    let transcript = &surface
+        .model
+        .subagent_inspection
+        .as_ref()
+        .expect("child inspector is open")
+        .transcript;
+    let lines = &transcript.lines;
+    let search_started = lines
+        .iter()
+        .position(|line| line.text == "[tool] search started")
+        .expect("search start is projected");
+    let search_output = lines
+        .iter()
+        .position(|line| line.text == "**split result**")
+        .expect("search chunks for one call are continued together");
+    let read_started = lines
+        .iter()
+        .position(|line| line.text == "[tool] read started")
+        .expect("read start is projected");
+    let read_output = lines
+        .iter()
+        .position(|line| line.text == "stderr output")
+        .expect("stderr chunk is projected");
+    assert!(search_started < search_output);
+    assert!(search_output < read_started);
+    assert!(read_started < read_output);
+    assert_eq!(lines[read_output].kind, LineKind::Error);
+    assert!(lines
+        .iter()
+        .any(|line| line.text == "[tool] search ok (8 ms) (truncated)"));
+    assert!(lines
+        .iter()
+        .any(|line| line.text == "[tool] read error: read failed (truncated)"));
+
+    let screen = rendered(&draw_rows(&mut surface));
+    assert!(screen.contains("split result"));
+    assert!(screen.contains("[tool] search ok (8 ms) (truncated)"));
+    assert!(screen.contains("[tool] read error: read failed (truncated)"));
+}
+
+#[tokio::test]
+async fn cli_api_10_child_inspector_shows_typed_references_without_bridge_content() {
+    let config = CliConfig::default();
+    let (mut surface, _) = test_surface(&config, 100, 26);
+    let parent_summary = subagent_summary("child-parent", true);
+    let child_summary = subagent_summary("child-referenced", false);
+    let child_a = parent_summary.child_agent_id.clone();
+    let child_b = child_summary.child_agent_id.clone();
+    let session_id = rcode_protocol::SessionId::new("nested-session");
+
+    let mut history_reference = tool_presentation(
+        "execution-history-child",
+        "Nested history child",
+        ToolPresentationMode::Reference,
+        ToolPresentationStatus::Succeeded,
+        "child finished",
+        vec![rcode_protocol::ToolReference::Subagent {
+            child_agent_id: child_b.clone(),
+        }],
+        None,
+    );
+    history_reference.session_id = session_id.clone();
+    history_reference.agent_id = child_a.clone();
+    history_reference.is_root = false;
+
+    let mut tool_message = subagent_message(
+        rcode_protocol::Role::Tool,
+        "PRIVATE-HISTORY-BRIDGE child-other",
+    );
+    tool_message.presentation = Some(history_reference);
+
+    let mut live_started = tool_presentation(
+        "execution-live-child",
+        "Nested live child",
+        ToolPresentationMode::Reference,
+        ToolPresentationStatus::Running,
+        "running",
+        Vec::new(),
+        None,
+    );
+    live_started.session_id = session_id.clone();
+    live_started.agent_id = child_a.clone();
+    live_started.is_root = false;
+    live_started.revision = 1;
+
+    let mut live_chunk = live_started.clone();
+    live_chunk.revision = 2;
+    live_chunk.summary = "streaming".to_string();
+
+    let mut live_completed = live_started.clone();
+    live_completed.revision = 3;
+    live_completed.status = ToolPresentationStatus::Succeeded;
+    live_completed.summary = "done".to_string();
+    live_completed.references = vec![rcode_protocol::ToolReference::Subagent {
+        child_agent_id: child_b.clone(),
+    }];
+
+    let view_a = rcode_protocol::SubagentView {
+        summary: parent_summary.clone(),
+        messages: vec![
+            subagent_message(rcode_protocol::Role::User, "delegate work"),
+            tool_message,
+        ],
+        live: vec![
+            rcode_protocol::SubagentActivity::ToolStarted {
+                call_id: "call-live-child".to_string(),
+                name: "tool".to_string(),
+                presentation: Some(live_started),
+            },
+            rcode_protocol::SubagentActivity::ToolChunk {
+                call_id: "call-live-child".to_string(),
+                stream: "stdout".to_string(),
+                text: "PRIVATE-LIVE-CHUNK-BRIDGE".to_string(),
+                presentation: Some(live_chunk),
+            },
+            rcode_protocol::SubagentActivity::ToolCompleted {
+                call_id: "call-live-child".to_string(),
+                name: "tool".to_string(),
+                is_error: false,
+                content: "PRIVATE-LIVE-RESULT-BRIDGE".to_string(),
+                truncated: false,
+                duration_ms: 7,
+                delegated: true,
+                presentation: Some(live_completed),
+            },
+            rcode_protocol::SubagentActivity::Answer("child A summary".to_string()),
+        ],
+        metrics: Vec::new(),
+        truncated: false,
+    };
+    let view_b = rcode_protocol::SubagentView {
+        summary: child_summary.clone(),
+        messages: vec![subagent_message(
+            rcode_protocol::Role::Assistant,
+            "CHILD-B-ONLY-AFTER-OPEN",
+        )],
+        live: Vec::new(),
+        metrics: Vec::new(),
+        truncated: false,
+    };
+
+    surface.set_subagents(&[parent_summary, child_summary]);
+    surface.begin_subagent(&child_a);
+    surface.show_subagent(&view_a);
+
+    let transcript = &surface
+        .model
+        .subagent_inspection
+        .as_ref()
+        .expect("child A inspector is open")
+        .transcript;
+    let lines = &transcript.lines;
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|line| line.text == "  child: child-referenced")
+            .count(),
+        2,
+        "both the settled and completed live references retain the typed child link"
+    );
+    let live_rows = lines
+        .iter()
+        .filter(|line| line.text.contains("Nested live child"))
+        .collect::<Vec<_>>();
+    assert_eq!(live_rows.len(), 1, "live revisions update one row in place");
+    assert!(live_rows[0].text.contains("succeeded"));
+    assert!(
+        lines
+            .iter()
+            .all(|line| !line.text.contains("PRIVATE-")
+                && !line.text.contains("child-other")),
+        "no bridge body or untyped name-derived child link is projected"
+    );
+
+    let inspected_screen = rendered(&draw_rows(&mut surface));
+    assert!(inspected_screen.contains("child: child-referenced"));
+    assert!(inspected_screen.contains("child A summary"));
+    assert!(!inspected_screen.contains("CHILD-B-ONLY-AFTER-OPEN"));
+
+    let mut no_output_config = config.clone();
+    no_output_config.show_tool_output = false;
+    apply_tui_test_view(&mut surface, &no_output_config, true);
+    let hidden_screen = rendered(&draw_rows(&mut surface));
+    assert!(hidden_screen.contains("child: child-referenced"));
+    assert!(!hidden_screen.contains("PRIVATE-LIVE-CHUNK-BRIDGE"));
+    assert!(!hidden_screen.contains("PRIVATE-HISTORY-BRIDGE"));
+
+    surface.begin_subagent(&child_b);
+    surface.show_subagent(&view_b);
+    let opened_screen = rendered(&draw_rows(&mut surface));
+    assert!(opened_screen.contains("CHILD-B-ONLY-AFTER-OPEN"));
+    assert!(!opened_screen.contains("PRIVATE-HISTORY-BRIDGE"));
 }
 
 #[tokio::test]

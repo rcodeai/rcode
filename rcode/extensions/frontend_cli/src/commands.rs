@@ -12,6 +12,9 @@ use rcode_protocol::{
 };
 use std::collections::HashSet;
 
+/// Contextual completion key for focused-session tool execution identities (`CLI-API-10`).
+pub(crate) const TOOL_EXECUTION_COMPLETION_KEY: &str = "tool_execution_id";
+
 /// A parsed slash command or a normal prompt destined for the focused session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Command {
@@ -376,6 +379,7 @@ fn local_command_specs(tui: bool) -> Vec<CommandSpec> {
     let mut specs = vec![
         session_command_spec(),
         subagent_command_spec(),
+        tools_command_spec(),
         command_spec(
             "/exit",
             &["/q"],
@@ -507,6 +511,26 @@ fn subagent_command_spec() -> CommandSpec {
     );
     spec.input_policy.echo = false;
     spec
+}
+
+fn tools_command_spec() -> CommandSpec {
+    command_spec(
+        "/tools",
+        &[],
+        "/tools [<execution_id>]",
+        "list or inspect tool presentations",
+        vec![
+            Vec::new(),
+            vec![CommandArgSpec {
+                name: "execution_id".to_string(),
+                kind: CommandArgKind::Token,
+                cardinality: CommandArgCardinality::Required,
+                candidate_source: Some(CommandCandidateSource::Context {
+                    key: TOOL_EXECUTION_COMPLETION_KEY.to_string(),
+                }),
+            }],
+        ],
+    )
 }
 
 fn session_action(action: &str, description: &str) -> CommandArgSpec {

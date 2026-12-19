@@ -2,10 +2,10 @@
 //!
 //! Spec: TOOL-API-03, TOOL-API-04, TOOL-ACC-04, TOOL-ACC-09, CTR-EVT-01
 
-use rcode_core::{CoreError, CoreResult, Scope};
+use rcode_core::{CoreError, CoreResult, EventTopic, Scope};
 use rcode_protocol::{
     keys, topics, AgentContextState, AgentId, ChildDisplayEvent, SessionId, ToolOutputChunkEvent,
-    TurnId, TurnState,
+    ToolPresentation, ToolPresentationHandle, ToolPresentationMode, TurnId, TurnState,
 };
 
 pub(crate) const EVENT_SOURCE: &str = "rcode-tool-runtime";
@@ -71,6 +71,40 @@ pub(crate) fn record_child_display(scope: &Scope, event: ChildDisplayEvent<'_>) 
     }
 }
 
+/// Captures a presentation snapshot for synchronous child display without reference content.
+///
+/// Spec: TOOL-API-03, TOOL-API-04, PROTO-API-13
+pub(crate) fn capture_presentation_snapshot(
+    presentation: &ToolPresentationHandle,
+) -> ToolPresentation {
+    let mut snapshot = presentation.snapshot();
+    if snapshot.mode == ToolPresentationMode::Reference {
+        snapshot.content = None;
+    }
+    snapshot
+}
+
+/// Publishes one presentation snapshot; publication is observational and best-effort.
+///
+/// Spec: TOOL-API-03, PROTO-API-13, CTR-EVT-02
+pub(crate) async fn publish_presentation(
+    scope: &Scope,
+    topic: &EventTopic<ToolPresentation>,
+    snapshot: ToolPresentation,
+) {
+    if let Err(error) = scope
+        .event_bus()
+        .publish(topic, scope, EVENT_SOURCE, None, snapshot)
+        .await
+    {
+        tracing::warn!(
+            topic = topic.name(),
+            %error,
+            "failed to publish tool presentation event"
+        );
+    }
+}
+
 /// Publishes one real stdout/stderr chunk; publication is observational and best-effort.
 ///
 /// Spec: TOOL-API-04, TOOL-ACC-04, CTR-EVT-01
@@ -80,6 +114,7 @@ pub(crate) async fn publish_output_chunk(
     call_id: &str,
     stream: &'static str,
     chunk: String,
+    presentation: Option<&ToolPresentationHandle>,
 ) {
     let event = ToolOutputChunkEvent {
         session_id: identity.session_id.clone(),
@@ -89,7 +124,29 @@ pub(crate) async fn publish_output_chunk(
         stream: stream.to_string(),
         chunk,
     };
-    record_child_display(scope, ChildDisplayEvent::ToolChunk(&event));
+    let presentation_snapshot = presentation.map(capture_presentation_snapshot);
+    let sanitized: ToolOutputChunkEvent;
+    let capture_event = match presentation_snapshot.as_ref() {
+        Some(snapshot) if snapshot.mode == ToolPresentationMode::Reference => {
+            sanitized = ToolOutputChunkEvent {
+                session_id: event.session_id.clone(),
+                agent_id: event.agent_id.clone(),
+                turn_id: event.turn_id.clone(),
+                call_id: event.call_id.clone(),
+                stream: event.stream.clone(),
+                chunk: String::new(),
+            };
+            &sanitized
+        }
+        _ => &event,
+    };
+    record_child_display(
+        scope,
+        ChildDisplayEvent::ToolChunk {
+            event: capture_event,
+            presentation: presentation_snapshot.as_ref(),
+        },
+    );
     if let Err(error) = scope
         .event_bus()
         .publish(&topics::TOOL_CALL_OUTPUT_CHUNK, scope, EVENT_SOURCE, None, event)

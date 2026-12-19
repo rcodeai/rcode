@@ -84,7 +84,9 @@ Read methods return their listed result shape directly. Business actions return 
 | `session.list` | None; use `{}` or omit `params`. | Existing `SessionMeta` array: active sessions from the controller, or stored sessions from the store when the controller is absent. Recorded directories are included when present. |
 | `session.stored.list` | Strict `{}`. | Array of `{ session_id: string, title: string | null }` safe projections. |
 | `session.subagents.list` | Required `session_id` (string); strict parameter object. | `SubagentSummary[]` for the current live session, including nested children. |
-| `session.subagents.view` | Required `session_id` and `child_agent_id` (strings); strict parameter object. | Display-only `SubagentView` for that child in the current live session, including inherited context and in-flight output. |
+| `session.subagents.view` | Required `session_id` and `child_agent_id` (strings); strict parameter object. | Display-only `SubagentView` for that child in the current live session, including inherited context and in-flight output; child tool messages and live tool activities may carry optional typed `presentation` snapshots. |
+| `session.tools.list` | Strict parameters: required `session_id` (string), optional `cursor` (string), and optional `limit` (integer, default `50`, range `1..=100`). | Private `ToolPresentationPage` of ordered root tool-invocation summaries for the current live session, including in-flight work and settled history; summaries omit `content` and `next_cursor` is `null` when no more rows exist. |
+| `session.tools.view` | Strict parameters: required `session_id` and `execution_id` (strings), optional `offset` (UTF-8 byte offset, default `0`), and optional `limit` (UTF-8 bytes, default `16384`, range `1..=16384`). | Private `ToolPresentationDetail`: the snapshot with the requested `content` slice (omitted when no body or for `reference` mode) and `next_offset` (`null` when complete). |
 | `session.attach` | Required `session_id` (string). | `OperationResult<{ session_id: string, title: string | null }>` for the attached session. |
 | `session.close` | Required `session_id` (string); optional `reason` (string). | `OperationResult<{ closed: boolean }>`; closes live session state only and does not delete stored data. |
 | `session.delete` | Required `session_id` (string) and `confirm: true` (JSON boolean). | `OperationResult<{ session_id, status: "deleted" \| "not_found" \| "closed_but_not_deleted", was_live: boolean }>`; deletion is a separate confirmed action from close. |
@@ -134,6 +136,8 @@ To observe deletion, install a session selector containing `session.deleted` whi
 
 `session.subagents.list` and `session.subagents.view` are explicit `Read` methods for a live session. They do not use a daemon focus: each request names its `session_id`. The list returns `SubagentSummary` rows, including nested children. The view returns a display-only `SubagentView` with the child summary, visible messages, live activity, turn metrics, and a `truncated` flag. These are direct read results, not `OperationResult`s.
 
+`SubagentView` carries `summary`, `messages`, `live`, `metrics`, and `truncated`. A `SubagentMessage` has `role` and `content`, optional `tool_call_names`, `thinking`, `anchor`, and `presentation`; `presentation` is absent on non-tool messages and is omitted from wire JSON when absent. Live `SubagentActivity` entries are `{"kind": ..., "data": ...}` with `kind` one of `message`, `thinking`, `answer`, `error`, `tool_started`, `tool_chunk`, or `tool_completed`; the three tool kinds may carry the same optional `presentation`, omitted when absent, while the other kinds have no `presentation` field. A `reference` presentation in a child view keeps its typed `{"kind":"subagent","child_agent_id":"..."}` link and never includes a nested child's bridge body in `content` or any chunk; open that linked child only with its own authorized `session.subagents.view` request.
+
 ```json
 {"jsonrpc":"2.0","id":40,"method":"session.subagents.list","params":{"session_id":"sess-1"}}
 {"jsonrpc":"2.0","id":41,"method":"session.subagents.view","params":{"session_id":"sess-1","child_agent_id":"agent-2"}}
@@ -144,6 +148,45 @@ Both methods are fenced to the same live session incarnation before and after ea
 The returned conversation uses the same user-visible content as the CLI inspector, including inherited parent context and in-flight output. It is a snapshot: explicitly subscribe to `subagent.event` with `events.subscribe` for lifecycle hints, then call `session.subagents.list` or `session.subagents.view` again for a fresh view. Notifications are best-effort and are not a stream of ongoing transcript updates; the read methods do not subscribe or poll.
 
 Any peer accepted by the daemon can call these methods and read this user-visible content. The daemon does not authenticate peers or vary access by transport; protect the endpoint as you would the conversations it serves.
+
+#### Tool presentation
+
+`session.tools.list` and `session.tools.view` are private, read-only methods for the exact live session and return direct read results (not `OperationResult`s) (`PROTO-API-13`, `DMN-API-06`). The CLI-local `/tools` command is not a shared daemon command; use these methods for remote reads. The list returns ordered root tool-invocation summaries from live state plus settled history; the view returns one bounded detail. Both recheck the same live session incarnation before delivery. Unknown fields, wrong types, or an out-of-range `limit` are rejected as invalid parameters. A session that closes or is replaced during the read, a stored-only session that has not been attached, an unknown or foreign `execution_id`, a stale or unknown cursor, an offset beyond the body or that splits a UTF-8 code point, or a limit that cannot include the first remaining code point fails closed with a fixed RPC error. A stored-only session must be explicitly attached with `session.attach` first.
+
+These reads do not attach, create an operation ID, publish feedback, or subscribe the connection. Results omit tool arguments, arbitrary message metadata, and private provider data. List summaries omit `content`; `next_cursor` is the previous page's final stable execution identity and is `null` when no more rows exist. Detail reads return only the requested UTF-8 byte range in `presentation.content` with `next_offset` when more content remains (`null` when complete); a `reference` presentation never returns the canonical bridge body, and its `child_agent_id` is resolved only through `session.subagents.view`. Historical tool messages without valid presentation metadata use the generic `collapsible` projection with a stable session-local `legacy-…` execution ID; result text is never parsed to infer a name, status, or reference. A failed `collapsible` call keeps its failed status visible in list summaries; its body is not included there and requires an explicit `session.tools.view` read.
+
+Tool presentation updates are published on three session-scoped topics: `tool.presentation.started`, `tool.presentation.updated`, and `tool.presentation.completed`. A notification's `params` is the `ToolPresentation` object itself (no wrapper). Only verified current root-agent snapshots are forwarded; child presentations stay with the child view. These topics require explicit `events.subscribe` with a live-session selector and follow the same incarnation, lineage, cutoff, unsubscribe, bounded best-effort delivery, and no-replay rules as other session events. They are never globally subscribable.
+
+A `ToolPresentation` has `session_id`, `agent_id`, `turn_id`, `execution_id`, `call_id`, `name`, `title`, `summary`, `is_root`, `truncated`, `revision`, `mode`, `status`, and `references`; optional `parent_execution_id`, `content`, and `duration_ms` are omitted when absent. `mode` is `inline`, `collapsible`, `stream`, or `reference`; `status` is `running`, `succeeded`, `failed`, `cancelled`, or `outcome_unknown`; each reference is `{"kind":"subagent","child_agent_id":"..."}`. Revisions increase within one execution; merge by session and execution identity, ignore stale or duplicate revisions, never concatenate replacement snapshots, and treat a terminal snapshot as sealed. Missing started notifications are valid, so call `session.tools.list` or `session.tools.view` to recover after connect, reconnect, or dropped updates. `outcome_unknown` is display-only terminal settlement for interrupted work whose outcome was not observed; it does not create a raw tool completion event or metric.
+
+Raw `tool.event` notifications remain independent and unchanged. Subscribe explicitly to `tool.event` for actual `tool.call.started` and `tool.call.completed` events and separately to the presentation topics for display snapshots; neither subscription implies, suppresses, or replays the other, and list/view reads never subscribe.
+
+**List and read tool presentations**
+
+The list returns summary snapshots without bodies. Send `next_cursor` as the exact `cursor` value for the next page.
+
+```json
+{"jsonrpc":"2.0","id":42,"method":"session.tools.list","params":{"session_id":"sess-1","limit":2}}
+{"jsonrpc":"2.0","id":42,"result":{"items":[{"session_id":"sess-1","agent_id":"agent-1","turn_id":"turn-123e4567-e89b-42d3-a456-426614174000","execution_id":"tool:5:rec-1:0:0","call_id":"call-1","name":"execute_command","title":"Execute command","summary":"Command output stream","is_root":true,"truncated":false,"revision":2,"mode":"stream","status":"running","references":[]},{"session_id":"sess-1","agent_id":"agent-1","turn_id":"turn-123e4567-e89b-42d3-a456-426614174000","execution_id":"tool:5:rec-1:0:1","call_id":"call-2","name":"spawn_subagent","title":"Spawn subagent","summary":"Child subagent execution","is_root":true,"truncated":false,"revision":3,"mode":"reference","status":"succeeded","references":[{"kind":"subagent","child_agent_id":"agent-2"}],"duration_ms":42}],"next_cursor":"tool:5:rec-1:0:1"}}
+```
+
+The view returns the requested body slice and `next_offset` when more content remains. For a `reference` presentation, `content` is absent and the child ID is read through `session.subagents.view`.
+```json
+{"jsonrpc":"2.0","id":43,"method":"session.tools.view","params":{"session_id":"sess-1","execution_id":"tool:5:rec-1:0:0"}}
+{"jsonrpc":"2.0","id":43,"result":{"presentation":{"session_id":"sess-1","agent_id":"agent-1","turn_id":"turn-123e4567-e89b-42d3-a456-426614174000","execution_id":"tool:5:rec-1:0:0","call_id":"call-1","name":"execute_command","title":"Execute command","summary":"Command output stream","is_root":true,"truncated":false,"revision":3,"mode":"stream","status":"succeeded","references":[],"content":"example output\n","duration_ms":85},"next_offset":null}}
+```
+
+**Subscribe to live presentation updates**
+
+Subscribe with a live-session selector for the presentation topics you need. The example below receives snapshots for one execution as it progresses. The raw `tool.event` subscription is separate and still emits its unchanged `{ topic, payload }` shape.
+
+```json
+{"jsonrpc":"2.0","id":44,"method":"events.subscribe","params":{"session_id":"sess-1","events":["tool.presentation.started","tool.presentation.updated","tool.presentation.completed"]}}
+{"jsonrpc":"2.0","id":44,"result":{"scope":{"session_id":"sess-1"},"events":["tool.presentation.started","tool.presentation.updated","tool.presentation.completed"]}}
+{"jsonrpc":"2.0","method":"tool.presentation.started","params":{"session_id":"sess-1","agent_id":"agent-1","turn_id":"turn-123e4567-e89b-42d3-a456-426614174000","execution_id":"tool:5:rec-1:0:0","call_id":"call-1","name":"execute_command","title":"Execute command","summary":"Command output stream","is_root":true,"truncated":false,"revision":1,"mode":"stream","status":"running","references":[]}}
+{"jsonrpc":"2.0","method":"tool.presentation.updated","params":{"session_id":"sess-1","agent_id":"agent-1","turn_id":"turn-123e4567-e89b-42d3-a456-426614174000","execution_id":"tool:5:rec-1:0:0","call_id":"call-1","name":"execute_command","title":"Execute command","summary":"Command output stream","is_root":true,"truncated":false,"revision":2,"mode":"stream","status":"running","references":[],"content":"example"}}
+{"jsonrpc":"2.0","method":"tool.presentation.completed","params":{"session_id":"sess-1","agent_id":"agent-1","turn_id":"turn-123e4567-e89b-42d3-a456-426614174000","execution_id":"tool:5:rec-1:0:0","call_id":"call-1","name":"execute_command","title":"Execute command","summary":"Command output stream","is_root":true,"truncated":false,"revision":3,"mode":"stream","status":"succeeded","references":[],"content":"example output\n","duration_ms":85}}
+```
 
 #### Shared command RPC details
 
@@ -403,9 +446,9 @@ For `events.subscribe`, a session selector requires the target to be live in thi
 
 The exact event names accepted by a session selector are:
 
-`session.created`, `session.closed`, `session.deleted`, `session.metadata_updated`, `session.turn.started`, `session.turn.completed`, `turn.chunk`, `turn.call.completed`, `tool.event`, `subagent.event`, `status.updated`, `frontend.presentation`, `activity.completed`.
+`session.created`, `session.closed`, `session.deleted`, `session.metadata_updated`, `session.turn.started`, `session.turn.completed`, `turn.chunk`, `turn.call.completed`, `tool.event`, `tool.presentation.started`, `tool.presentation.updated`, `tool.presentation.completed`, `subagent.event`, `status.updated`, `frontend.presentation`, `activity.completed`.
 
-Global event selectors do not accept `frontend.presentation`; presentations are never routed to a global audience.
+Global event selectors do not accept `frontend.presentation` or the tool presentation topics; presentations and tool presentation snapshots are never routed to a global audience.
 
 The exact names accepted by a global selector are:
 
@@ -440,6 +483,7 @@ Every server notification is a JSON-RPC object without an `id`: `{"jsonrpc":"2.0
 | `turn.chunk` | `{ session_id, agent_id, turn_id, delta, llm_call_id? }`; `llm_call_id` is a JSON integer when present. |
 | `turn.call.completed` | `{ session_id, agent_id, turn_id, llm_call_id }` for an accepted real completion with a call ID; no message or usage data. |
 | `tool.event` | `{ topic, payload }` for an actual `tool.call.started` or `tool.call.completed` event. |
+| `tool.presentation.started`, `tool.presentation.updated`, `tool.presentation.completed` | The `ToolPresentation` object itself (no wrapper) for a verified current root-agent snapshot; optional fields are omitted when absent; session-scoped only. |
 | `subagent.event` | `{ topic, payload }` for an actual `agent.subagent.spawned` or `agent.subagent.completed` event. |
 | `status.updated` | Actual `{ session_id: string \| null, key: string \| null }` status event; scoped and global selectors receive only their respective scope. |
 | `frontend.presentation` | Exactly `{ session_id, presentation: { target: "message" \| "popup", template }, content }`; session-scoped only. `content` is the plain-text fallback from the presentation. |

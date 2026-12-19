@@ -29,6 +29,11 @@ pub(crate) struct ExecutionMetrics {
 }
 
 impl ExecutionMetrics {
+    /// Fresh per-execution identity retained even when metrics persistence is disabled.
+    pub(crate) fn execution_record_id(&self) -> &str {
+        &self.record_id
+    }
+
     pub(crate) fn root(agent_id: AgentId, turn_id: TurnId) -> Self {
         let record_id = Uuid::new_v4().to_string();
         Self {

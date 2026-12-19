@@ -6,7 +6,7 @@ use crate::{
     DialogMessage, FinishReason, LlmPromptCacheResponse, LlmPromptCacheStream, ModelCatalogProducer,
     ModelCatalogSnapshot, ModelCatalogStatus, ProviderModelCatalog, PromptCacheContext, Role,
     ThinkingLevel, TokenUsage, ToolCallRequest, ToolDefinition, PROVIDER_CONTINUATION_KEY,
-    THINKING_DISPLAY_KEY,
+    THINKING_DISPLAY_KEY, TOOL_PRESENTATION_KEY,
 };
 use crate::domain::DebugSafeExtra;
 use futures_core::Stream;
@@ -212,6 +212,9 @@ impl NativeContinuationExtra<'_> {
         if self.0.contains_key(PROVIDER_CONTINUATION_KEY) {
             entry_count -= 1;
         }
+        if self.0.contains_key(TOOL_PRESENTATION_KEY) {
+            entry_count -= 1;
+        }
         entry_count
     }
 }
@@ -223,7 +226,10 @@ impl Serialize for NativeContinuationExtra<'_> {
     {
         let mut map = serializer.serialize_map(Some(self.filtered_len()))?;
         for (key, value) in self.0 {
-            if key.as_str() == THINKING_DISPLAY_KEY || key.as_str() == PROVIDER_CONTINUATION_KEY {
+            if key.as_str() == THINKING_DISPLAY_KEY
+                || key.as_str() == PROVIDER_CONTINUATION_KEY
+                || key.as_str() == TOOL_PRESENTATION_KEY
+            {
                 continue;
             }
             map.serialize_entry(key, value)?;

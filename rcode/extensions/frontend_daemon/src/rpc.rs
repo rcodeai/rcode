@@ -28,7 +28,7 @@ use rcode_protocol::{
     AgentId, SessionController, SessionCreatedEvent, SessionDeletedEvent, SessionId,
     SessionMetadataUpdatedEvent, SessionModelPatch, SessionStore, StatusBarRegistry,
     StatusBarUpdatedEvent, SubagentCompletedEvent, SubagentSpawnedEvent, ToolCallCompletedEvent,
-    ToolCallStartedEvent, TurnCompletedEvent, TurnId, TurnStartedEvent,
+    ToolCallStartedEvent, ToolPresentation, TurnCompletedEvent, TurnId, TurnStartedEvent,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -1162,6 +1162,25 @@ struct SessionParams { session_id: SessionId }
 struct SubagentViewParams { session_id: SessionId, child_agent_id: AgentId }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct ToolListParams {
+    session_id: SessionId,
+    #[serde(default)]
+    cursor: Option<String>,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ToolViewParams {
+    session_id: SessionId,
+    execution_id: String,
+    #[serde(default)]
+    offset: Option<usize>,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct TurnStatusParams { session_id: SessionId, record_id: String }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1222,13 +1241,17 @@ enum SelectorScope { Session(SessionId), Global }
 #[derive(Clone)]
 struct Selector { scope: SelectorScope, events: Vec<EventName> }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum EventName { Created, Closed, Deleted, MetadataUpdated, TurnStarted, TurnCompleted, TurnChunk, TurnCallCompleted, Tool, Subagent, Activity, OperationMessage, ConfigReloaded, ConfigReloadFailed, ConfigRestartRequired, StatusUpdated, FrontendPresentation, ModelsUpdated }
+enum EventName { Created, Closed, Deleted, MetadataUpdated, TurnStarted, TurnCompleted, TurnChunk, TurnCallCompleted, Tool, ToolPresentationStarted, ToolPresentationUpdated, ToolPresentationCompleted, Subagent, Activity, OperationMessage, ConfigReloaded, ConfigReloadFailed, ConfigRestartRequired, StatusUpdated, FrontendPresentation, ModelsUpdated }
 impl EventName {
     fn as_str(self) -> &'static str { match self {
         Self::Created => "session.created", Self::Closed => "session.closed", Self::Deleted => "session.deleted",
         Self::MetadataUpdated => "session.metadata_updated", Self::TurnStarted => "session.turn.started",
         Self::TurnCompleted => "session.turn.completed", Self::TurnChunk => "turn.chunk",
-        Self::TurnCallCompleted => "turn.call.completed", Self::Tool => "tool.event", Self::Subagent => "subagent.event",
+        Self::TurnCallCompleted => "turn.call.completed", Self::Tool => "tool.event",
+        Self::ToolPresentationStarted => "tool.presentation.started",
+        Self::ToolPresentationUpdated => "tool.presentation.updated",
+        Self::ToolPresentationCompleted => "tool.presentation.completed",
+        Self::Subagent => "subagent.event",
         Self::Activity => "activity.completed", Self::OperationMessage => "operation.message", Self::ConfigReloaded => "config.reloaded",
         Self::ConfigReloadFailed => "config.reload.failed", Self::ConfigRestartRequired => "config.restart_required",
         Self::StatusUpdated => "status.updated", Self::FrontendPresentation => "frontend.presentation",
@@ -1240,6 +1263,9 @@ impl EventName {
             "session.metadata_updated" => Self::MetadataUpdated, "session.turn.started" => Self::TurnStarted,
             "session.turn.completed" => Self::TurnCompleted, "turn.chunk" => Self::TurnChunk,
             "turn.call.completed" => Self::TurnCallCompleted, "tool.event" => Self::Tool,
+            "tool.presentation.started" => Self::ToolPresentationStarted,
+            "tool.presentation.updated" => Self::ToolPresentationUpdated,
+            "tool.presentation.completed" => Self::ToolPresentationCompleted,
             "subagent.event" => Self::Subagent, "activity.completed" => Self::Activity, "operation.message" => Self::OperationMessage,
             "config.reloaded" => Self::ConfigReloaded, "config.reload.failed" => Self::ConfigReloadFailed,
             "config.restart_required" => Self::ConfigRestartRequired, "status.updated" => Self::StatusUpdated,
@@ -1434,6 +1460,8 @@ async fn dispatch(
         "turn.metrics.list" => turn_metrics_list(scope, params).await,
         "session.subagents.list" => session_subagents_list(scope, params).await,
         "session.subagents.view" => session_subagents_view(scope, params).await,
+        "session.tools.list" => session_tools_list(scope, params).await,
+        "session.tools.view" => session_tools_view(scope, params).await,
         "status.turn.get" => {
             if id.is_none() { return Ok(Value::Null); }
             let TurnStatusParams { session_id, record_id } = fixed_params(params)?;
@@ -1793,6 +1821,72 @@ async fn session_subagents_view(scope: &Scope, params: Value) -> Result<Value, R
     serde_json::to_value(view).map_err(|_| fixed_value_error())
 }
 
+// Spec: DMN-API-06 / PROTO-API-13. Private read-only summary page; strict params and bounds fail
+// before lookup, and the live incarnation is fenced around the controller read.
+async fn session_tools_list(scope: &Scope, params: Value) -> Result<Value, RpcError> {
+    let ToolListParams {
+        session_id,
+        cursor,
+        limit,
+    } = fixed_params(params)?;
+    let limit = limit.unwrap_or(rcode_protocol::TOOL_PRESENTATION_PAGE_DEFAULT_LIMIT);
+    if !(1..=rcode_protocol::TOOL_PRESENTATION_PAGE_MAX_LIMIT).contains(&limit) {
+        return Err(RpcError::invalid_params());
+    }
+    let controller = session_controller(scope).map_err(|_| fixed_value_error())?;
+    let initial = controller
+        .read_live_session_status(&session_id, false)
+        .await
+        .map_err(|_| fixed_value_error())?
+        .ok_or_else(fixed_value_error)?;
+    let page = controller
+        .list_tool_presentations(&session_id, cursor.as_deref(), limit)
+        .await;
+    let current = controller
+        .read_live_session_status(&session_id, false)
+        .await
+        .map_err(|_| fixed_value_error())?;
+    if !matches!(current, Some(status) if status.scope_id == initial.scope_id) {
+        return Err(fixed_value_error());
+    }
+    let page = page.map_err(|_| fixed_value_error())?.ok_or_else(fixed_value_error)?;
+    serde_json::to_value(page).map_err(|_| fixed_value_error())
+}
+
+// Spec: DMN-API-06 / PROTO-API-13. Private read-only detail with byte-paged content and the same
+// live incarnation fence; references stay typed and are never resolved here.
+async fn session_tools_view(scope: &Scope, params: Value) -> Result<Value, RpcError> {
+    let ToolViewParams {
+        session_id,
+        execution_id,
+        offset,
+        limit,
+    } = fixed_params(params)?;
+    let offset = offset.unwrap_or(0);
+    let limit = limit.unwrap_or(rcode_protocol::TOOL_PRESENTATION_DETAIL_DEFAULT_LIMIT);
+    if !(1..=rcode_protocol::TOOL_PRESENTATION_DETAIL_MAX_LIMIT).contains(&limit) {
+        return Err(RpcError::invalid_params());
+    }
+    let controller = session_controller(scope).map_err(|_| fixed_value_error())?;
+    let initial = controller
+        .read_live_session_status(&session_id, false)
+        .await
+        .map_err(|_| fixed_value_error())?
+        .ok_or_else(fixed_value_error)?;
+    let detail = controller
+        .view_tool_presentation(&session_id, &execution_id, offset, limit)
+        .await;
+    let current = controller
+        .read_live_session_status(&session_id, false)
+        .await
+        .map_err(|_| fixed_value_error())?;
+    if !matches!(current, Some(status) if status.scope_id == initial.scope_id) {
+        return Err(fixed_value_error());
+    }
+    let detail = detail.map_err(|_| fixed_value_error())?.ok_or_else(fixed_value_error)?;
+    serde_json::to_value(detail).map_err(|_| fixed_value_error())
+}
+
 
 fn check_serialized_size<T: Serialize>(value: &T, limit: usize) -> Result<(), RpcError> {
     let mut counter = SerializedSizeCounter { bytes: 0, limit };
@@ -1851,6 +1945,9 @@ struct ConnectionSubscriptions {
     llm_completed: EventReceiver<LlmResponseCompletedEvent>,
     tool_started: EventReceiver<ToolCallStartedEvent>,
     tool_completed: EventReceiver<ToolCallCompletedEvent>,
+    tool_presentation_started: EventReceiver<ToolPresentation>,
+    tool_presentation_updated: EventReceiver<ToolPresentation>,
+    tool_presentation_completed: EventReceiver<ToolPresentation>,
     subagent_spawned: EventReceiver<SubagentSpawnedEvent>,
     subagent_completed: EventReceiver<SubagentCompletedEvent>,
     status_updated: EventReceiver<StatusBarUpdatedEvent>,
@@ -1875,6 +1972,9 @@ impl ConnectionSubscriptions {
             llm_completed: bus.subscribe_observer(&topics::LLM_RESPONSE_COMPLETED, ScopeFilter::All)?,
             tool_started: bus.subscribe_observer(&topics::TOOL_CALL_STARTED, ScopeFilter::All)?,
             tool_completed: bus.subscribe_observer(&topics::TOOL_CALL_COMPLETED, ScopeFilter::All)?,
+            tool_presentation_started: bus.subscribe_observer(&topics::TOOL_PRESENTATION_STARTED, ScopeFilter::All)?,
+            tool_presentation_updated: bus.subscribe_observer(&topics::TOOL_PRESENTATION_UPDATED, ScopeFilter::All)?,
+            tool_presentation_completed: bus.subscribe_observer(&topics::TOOL_PRESENTATION_COMPLETED, ScopeFilter::All)?,
             subagent_spawned: bus.subscribe_observer(&topics::AGENT_SUBAGENT_SPAWNED, ScopeFilter::All)?,
             subagent_completed: bus.subscribe_observer(&topics::AGENT_SUBAGENT_COMPLETED, ScopeFilter::All)?,
             status_updated: bus.subscribe_observer(&topics::STATUS_BAR_UPDATED, ScopeFilter::All)?,
@@ -1900,6 +2000,9 @@ enum BusEvent {
     LlmCompleted(EventEnvelope<LlmResponseCompletedEvent>),
     ToolStarted(EventEnvelope<ToolCallStartedEvent>),
     ToolCompleted(EventEnvelope<ToolCallCompletedEvent>),
+    ToolPresentationStarted(EventEnvelope<ToolPresentation>),
+    ToolPresentationUpdated(EventEnvelope<ToolPresentation>),
+    ToolPresentationCompleted(EventEnvelope<ToolPresentation>),
     SubagentSpawned(EventEnvelope<SubagentSpawnedEvent>),
     SubagentCompleted(EventEnvelope<SubagentCompletedEvent>),
     Status(EventEnvelope<StatusBarUpdatedEvent>),
@@ -1992,6 +2095,9 @@ async fn forward_events(
             event = subs.llm_completed.recv() => event.map(|event| ForwardAction::Event(BusEvent::LlmCompleted(event))),
             event = subs.tool_started.recv() => event.map(|event| ForwardAction::Event(BusEvent::ToolStarted(event))),
             event = subs.tool_completed.recv() => event.map(|event| ForwardAction::Event(BusEvent::ToolCompleted(event))),
+            event = subs.tool_presentation_started.recv() => event.map(|event| ForwardAction::Event(BusEvent::ToolPresentationStarted(event))),
+            event = subs.tool_presentation_updated.recv() => event.map(|event| ForwardAction::Event(BusEvent::ToolPresentationUpdated(event))),
+            event = subs.tool_presentation_completed.recv() => event.map(|event| ForwardAction::Event(BusEvent::ToolPresentationCompleted(event))),
             event = subs.subagent_spawned.recv() => event.map(|event| ForwardAction::Event(BusEvent::SubagentSpawned(event))),
             event = subs.subagent_completed.recv() => event.map(|event| ForwardAction::Event(BusEvent::SubagentCompleted(event))),
             event = subs.status_updated.recv() => event.map(|event| ForwardAction::Event(BusEvent::Status(event))),
@@ -2229,6 +2335,51 @@ async fn handle_bus_event(
         }
         BusEvent::ToolStarted(event) => (event.id, event.scope_id, event.scope_lineage.to_vec(), EventName::Tool, Some(event.payload.session_id.clone()), json!({"topic":"tool.call.started","payload":event.payload.as_ref()}), false, false),
         BusEvent::ToolCompleted(event) => (event.id, event.scope_id, event.scope_lineage.to_vec(), EventName::Tool, Some(event.payload.session_id.clone()), json!({"topic":"tool.call.completed","payload":event.payload.as_ref()}), false, false),
+        BusEvent::ToolPresentationStarted(event) => {
+            let presentation = event.payload.as_ref();
+            if !root_presentation_eligible(presentation)
+                || !root_turn_presentation_eligible(
+                    scope,
+                    &presentation.session_id,
+                    event.scope_id,
+                    &event.scope_lineage,
+                )
+                .await
+            {
+                return;
+            }
+            (event.id, event.scope_id, event.scope_lineage.to_vec(), EventName::ToolPresentationStarted, Some(presentation.session_id.clone()), serde_json::to_value(presentation).unwrap_or(Value::Null), false, false)
+        }
+        BusEvent::ToolPresentationUpdated(event) => {
+            let presentation = event.payload.as_ref();
+            if !root_presentation_eligible(presentation)
+                || !root_turn_presentation_eligible(
+                    scope,
+                    &presentation.session_id,
+                    event.scope_id,
+                    &event.scope_lineage,
+                )
+                .await
+            {
+                return;
+            }
+            (event.id, event.scope_id, event.scope_lineage.to_vec(), EventName::ToolPresentationUpdated, Some(presentation.session_id.clone()), serde_json::to_value(presentation).unwrap_or(Value::Null), false, false)
+        }
+        BusEvent::ToolPresentationCompleted(event) => {
+            let presentation = event.payload.as_ref();
+            if !root_presentation_eligible(presentation)
+                || !root_turn_presentation_eligible(
+                    scope,
+                    &presentation.session_id,
+                    event.scope_id,
+                    &event.scope_lineage,
+                )
+                .await
+            {
+                return;
+            }
+            (event.id, event.scope_id, event.scope_lineage.to_vec(), EventName::ToolPresentationCompleted, Some(presentation.session_id.clone()), serde_json::to_value(presentation).unwrap_or(Value::Null), false, false)
+        }
         BusEvent::SubagentSpawned(event) => (event.id, event.scope_id, event.scope_lineage.to_vec(), EventName::Subagent, Some(event.payload.session_id.clone()), json!({"topic":"agent.subagent.spawned","payload":event.payload.as_ref()}), false, false),
         BusEvent::SubagentCompleted(event) => (event.id, event.scope_id, event.scope_lineage.to_vec(), EventName::Subagent, Some(event.payload.session_id.clone()), json!({"topic":"agent.subagent.completed","payload":event.payload.as_ref()}), false, false),
         BusEvent::Status(event) => {
@@ -2405,6 +2556,37 @@ async fn handle_bus_event(
     }
 }
 
+// Spec: DMN-API-03 / DMN-API-06. Only the session's deterministic root agent identity may
+// deliver root presentation snapshots into a live session stream.
+fn root_presentation_eligible(presentation: &ToolPresentation) -> bool {
+    presentation.is_root
+        && presentation.parent_execution_id.is_none()
+        && !presentation.execution_id.is_empty()
+        && presentation.agent_id
+            == AgentId::new(format!("{}.agent-0", presentation.session_id.0))
+}
+
+// Spec: DMN-API-06 / PROTO-API-13. Root snapshots must also be published from the production
+// root-turn scope tree: root -> session -> root agent -> turn. Child executions fork below
+// that turn and are rejected even when their payload claims root identity. The root check uses
+// the shared scope lineage head so a nested daemon scope remains safe.
+async fn root_turn_presentation_eligible(
+    scope: &Scope,
+    session_id: &SessionId,
+    event_scope: ScopeId,
+    lineage: &[ScopeId],
+) -> bool {
+    let Ok(Some(live_scope)) = status_api::live_scope(scope, session_id).await else {
+        return false;
+    };
+    let scope_lineage = scope.lineage();
+    lineage.len() == 4
+        && scope_lineage.first().copied() == Some(lineage[0])
+        && lineage[1] == live_scope
+        && lineage[3] == event_scope
+        && lineage.last().copied() == Some(event_scope)
+}
+
 fn lifecycle_params(session_id: &SessionId, operation_id: Option<&OperationId>) -> Value {
     let mut params = json!({"session_id":session_id});
     if let Some(operation_id) = operation_id {
@@ -2549,6 +2731,9 @@ async fn drain_queued(
     drain!(subs.llm_completed, LlmCompleted);
     drain!(subs.tool_started, ToolStarted);
     drain!(subs.tool_completed, ToolCompleted);
+    drain!(subs.tool_presentation_started, ToolPresentationStarted);
+    drain!(subs.tool_presentation_updated, ToolPresentationUpdated);
+    drain!(subs.tool_presentation_completed, ToolPresentationCompleted);
     drain!(subs.subagent_spawned, SubagentSpawned);
     drain!(subs.subagent_completed, SubagentCompleted);
     drain!(subs.status_updated, Status);
@@ -2598,6 +2783,21 @@ mod tests {
         assert_eq!(EventName::parse("session.created", true), None);
         assert_eq!(EventName::parse("config.reloaded", false), None);
         assert_eq!(EventName::parse("turn.chunk", false), Some(EventName::TurnChunk));
+        assert_eq!(
+            EventName::parse("tool.presentation.started", false),
+            Some(EventName::ToolPresentationStarted)
+        );
+        assert_eq!(
+            EventName::parse("tool.presentation.updated", false),
+            Some(EventName::ToolPresentationUpdated)
+        );
+        assert_eq!(
+            EventName::parse("tool.presentation.completed", false),
+            Some(EventName::ToolPresentationCompleted)
+        );
+        assert_eq!(EventName::parse("tool.presentation.started", true), None);
+        assert_eq!(EventName::parse("tool.presentation.updated", true), None);
+        assert_eq!(EventName::parse("tool.presentation.completed", true), None);
     }
 
     #[test]

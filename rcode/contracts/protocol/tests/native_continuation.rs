@@ -22,6 +22,7 @@ fn object(reverse: bool, entries: &[(&str, Value)]) -> Value {
 #[test]
 fn continuation_envelope_has_exact_v1_shape_and_redacted_debug() {
     assert_eq!(PROVIDER_CONTINUATION_KEY, "provider_continuation");
+    assert_eq!(TOOL_PRESENTATION_KEY, "tool_presentation");
     for (dialect, wire) in [
         (NativeContinuationDialect::AnthropicMessages, "anthropic_messages"),
         (NativeContinuationDialect::DeepseekChat, "deepseek_chat"),
@@ -242,6 +243,7 @@ fn prefix_request(reverse_map_order: bool) -> LlmRequest {
                 ),
                 (THINKING_DISPLAY_KEY, json!({"text": "display-private"})),
                 (PROVIDER_CONTINUATION_KEY, json!({"token": "native-private"})),
+                (TOOL_PRESENTATION_KEY, json!({"version": 1, "execution_id": "exec-private"})),
             ],
         ),
         ..DialogMessage::assistant(
@@ -354,6 +356,7 @@ fn prefix_request(reverse_map_order: bool) -> LlmRequest {
                 ),
                 (THINKING_DISPLAY_KEY, json!({"request_display": "request-display-private"})),
                 (PROVIDER_CONTINUATION_KEY, json!({"request_native": "request-native-private"})),
+                (TOOL_PRESENTATION_KEY, json!({"version": 1, "execution_id": "request-view"})),
             ],
         ),
     }
@@ -447,6 +450,7 @@ fn prefix_bytes_are_domain_separated_canonical_and_exclude_unbound_fields() {
         &[
             (THINKING_DISPLAY_KEY, json!({"display": "excluded"})),
             (PROVIDER_CONTINUATION_KEY, json!({"native": "excluded"})),
+            (TOOL_PRESENTATION_KEY, json!({"version": 1, "execution_id": "excluded"})),
         ],
     );
     let reserved_only_bytes = native_continuation_prefix_bytes(&reserved_only, 2)
@@ -469,6 +473,9 @@ fn prefix_bytes_are_domain_separated_canonical_and_exclude_unbound_fields() {
     ignored_changes
         .extra
         .insert(PROVIDER_CONTINUATION_KEY.to_string(), json!({"changed": true}));
+    ignored_changes
+        .extra
+        .insert(TOOL_PRESENTATION_KEY.to_string(), json!({"changed": true}));
     ignored_changes.messages[0].timestamp_ms = 901;
     ignored_changes.messages[1].timestamp_ms = 902;
     ignored_changes.messages[2] = DialogMessage::assistant("changed outside prefix", Vec::new(), 903);
@@ -478,6 +485,9 @@ fn prefix_bytes_are_domain_separated_canonical_and_exclude_unbound_fields() {
     ignored_changes.messages[0]
         .extra
         .insert(PROVIDER_CONTINUATION_KEY.to_string(), json!({"changed": true}));
+    ignored_changes.messages[0]
+        .extra
+        .insert(TOOL_PRESENTATION_KEY.to_string(), json!({"changed": true}));
     assert_eq!(
         bytes,
         native_continuation_prefix_bytes(&ignored_changes, 2)

@@ -24,7 +24,7 @@ use rcode_protocol::{
     CommandHistory, CommandInputPolicy, CommandInputSource, CommandInvocation, CommandOutput,
     CommandRegistry, CommandSpec, ContextMode, FrontendOutputDisplayEvent,
     FrontendOutputHookPayload, ModelFieldPatch, ModelSpec, OperationContext, OperationId,
-    OperationIdIssuer, LlmEventStream, LlmProvider, LlmRequest, LlmResponse,
+    OperationIdIssuer, LlmErrorEvent, LlmEventStream, LlmProvider, LlmRequest, LlmResponse,
     ModelCatalogProducer, ModelCatalogSnapshot, ModelCatalogStatus, ModelCatalogUpdatedEvent,
     ProviderModelCatalog, ProviderModelInfo, ProviderRegistry, parse_command,
     SegmentedCandidate,
@@ -34,9 +34,9 @@ use rcode_protocol::{
     SessionCreatedEvent, SessionDeleteOutcome, SessionDeleteStatus, SessionDeletedEvent,
     SessionId, SessionLease, SessionMeta, SessionMetadataUpdatedEvent, SessionModelPatch,
     SessionStore, SharedCommand, StoreDeleteOutcome, StoreModelPatchOutcome,
-    SubagentCompletedEvent, SubagentSpawnedEvent, TokenUsage, ToolCallCompletedEvent,
-    ToolCallRequest, ToolFeedback, LlmErrorEvent, ToolCallResult, ToolCallStartedEvent,
-    ToolOutputChunkEvent, TurnCancelOutcome, TurnCompletedEvent, TurnCompletionStatus, TurnId,
+    SubagentSpawnedEvent, TokenUsage, ToolPresentation, ToolPresentationDetail,
+    ToolPresentationMode, ToolPresentationPage, ToolPresentationStatus, TurnCancelOutcome,
+    TurnCompletedEvent, TurnCompletionStatus, TurnId,
 };
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, VecDeque};
@@ -317,6 +317,7 @@ fn apply_model_patch(
 struct ControllerState {
     sessions: Vec<SessionMeta>,
     stored_sessions: Vec<SessionMeta>,
+    tool_presentations: Vec<ToolPresentation>,
     attached: Vec<SessionId>,
     next_session: u64,
     created_operation_ids: Vec<OperationId>,
@@ -345,6 +346,10 @@ impl MockController {
             .expect("controller lock")
             .stored_sessions
             .push(meta);
+    }
+
+    fn set_tool_presentations(&self, presentations: Vec<ToolPresentation>) {
+        self.state.lock().expect("controller lock").tool_presentations = presentations;
     }
 
     fn attached_calls(&self) -> Vec<SessionId> {
@@ -863,6 +868,54 @@ impl SessionController for MockController {
             operation_id,
             outcome: terminal,
         })
+    }
+
+    async fn list_tool_presentations(
+        &self,
+        session_id: &SessionId,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> CoreResult<Option<ToolPresentationPage>> {
+        let rows = self
+            .state
+            .lock()
+            .expect("controller lock")
+            .tool_presentations
+            .iter()
+            .filter(|presentation| &presentation.session_id == session_id)
+            .cloned()
+            .collect::<Vec<_>>();
+        Ok(Some(rcode_protocol::tool_presentation_page(
+            &rows, cursor, limit,
+        )?))
+    }
+
+    async fn view_tool_presentation(
+        &self,
+        session_id: &SessionId,
+        execution_id: &str,
+        offset: usize,
+        limit: usize,
+    ) -> CoreResult<Option<ToolPresentationDetail>> {
+        let presentation = self
+            .state
+            .lock()
+            .expect("controller lock")
+            .tool_presentations
+            .iter()
+            .find(|presentation| {
+                &presentation.session_id == session_id
+                    && presentation.execution_id == execution_id
+            })
+            .cloned();
+        let Some(presentation) = presentation else {
+            return Ok(None);
+        };
+        Ok(Some(rcode_protocol::tool_presentation_detail(
+            &presentation,
+            offset,
+            limit,
+        )?))
     }
 }
 
@@ -1506,6 +1559,35 @@ async fn publish<T: Send + Sync + 'static>(
         .publish(topic, scope, "test", None, payload)
         .await
         .expect("event publishes");
+}
+
+fn tool_presentation_fixture(
+    session_id: &SessionId,
+    agent_id: &AgentId,
+    turn_id: &TurnId,
+    execution_id: &str,
+    call_id: &str,
+    name: &str,
+) -> ToolPresentation {
+    ToolPresentation {
+        session_id: session_id.clone(),
+        agent_id: agent_id.clone(),
+        turn_id: turn_id.clone(),
+        execution_id: execution_id.to_string(),
+        call_id: call_id.to_string(),
+        name: name.to_string(),
+        title: name.replace('_', " "),
+        summary: "running".to_string(),
+        is_root: true,
+        truncated: false,
+        revision: 0,
+        mode: ToolPresentationMode::Collapsible,
+        status: ToolPresentationStatus::Running,
+        references: Vec::new(),
+        parent_execution_id: None,
+        content: None,
+        duration_ms: None,
+    }
 }
 
 async fn publish_output_barrier(
@@ -3113,88 +3195,160 @@ async fn submits_focused_turn_and_isolates_background_events() {
         "no prompt is rendered while the turn is running"
     );
 
-    let call = ToolCallRequest {
-        id: "call-1".to_string(),
-        name: "read".to_string(),
-        arguments: serde_json::Map::new(),
-    };
+    let root_agent = AgentId::new("agent-1");
+    let mut first_started = tool_presentation_fixture(
+        &session_one,
+        &root_agent,
+        &turn_id,
+        "execution-read-first",
+        "repeated-call-id",
+        "read",
+    );
+    first_started.mode = ToolPresentationMode::Inline;
+    first_started.summary = "reading first result".to_string();
     publish(
         &scope,
-        &topics::TOOL_CALL_STARTED,
-        ToolCallStartedEvent {
-            session_id: session_one.clone(),
-            agent_id: AgentId::new("agent-1"),
-            turn_id: turn_id.clone(),
-            call: call.clone(),
-        },
+        &topics::TOOL_PRESENTATION_STARTED,
+        first_started.clone(),
     )
     .await;
+
+    let mut second_started = tool_presentation_fixture(
+        &session_one,
+        &root_agent,
+        &turn_id,
+        "execution-read-second",
+        "repeated-call-id",
+        "read",
+    );
+    second_started.mode = ToolPresentationMode::Inline;
+    second_started.summary = "reading second result".to_string();
     publish(
         &scope,
-        &topics::TOOL_CALL_OUTPUT_CHUNK,
-        ToolOutputChunkEvent {
-            session_id: session_one.clone(),
-            agent_id: AgentId::new("agent-1"),
-            turn_id: turn_id.clone(),
-            call_id: "call-1".to_string(),
-            stream: "stdout".to_string(),
-            chunk: "tool-data\n".to_string(),
-        },
+        &topics::TOOL_PRESENTATION_STARTED,
+        second_started.clone(),
     )
     .await;
+
+    let mut second_completed = second_started;
+    second_completed.revision = 1;
+    second_completed.status = ToolPresentationStatus::Succeeded;
+    second_completed.summary = "second result".to_string();
+    second_completed.content = Some("second-tool-data".to_string());
+    second_completed.duration_ms = Some(7);
     publish(
         &scope,
-        &topics::TOOL_CALL_COMPLETED,
-        ToolCallCompletedEvent {
-            session_id: session_one.clone(),
-            agent_id: AgentId::new("agent-1"),
-            turn_id: turn_id.clone(),
-            result: ToolCallResult {
-                call_id: "call-1".to_string(),
-                name: "read".to_string(),
-                output: "tool-data".to_string(),
-                is_error: false,
-                truncated: false,
-            },
-            duration_ms: 3,
-            feedback: ToolFeedback::Standard,
-        },
+        &topics::TOOL_PRESENTATION_COMPLETED,
+        second_completed,
     )
     .await;
+
+    let mut first_completed = first_started;
+    first_completed.revision = 1;
+    first_completed.status = ToolPresentationStatus::Succeeded;
+    first_completed.summary = "first result".to_string();
+    first_completed.content = Some("first-tool-data".to_string());
+    first_completed.duration_ms = Some(3);
+    publish(
+        &scope,
+        &topics::TOOL_PRESENTATION_COMPLETED,
+        first_completed,
+    )
+    .await;
+
+
+    let child_agent = AgentId::new("child-1");
     publish(
         &scope,
         &topics::AGENT_SUBAGENT_SPAWNED,
         SubagentSpawnedEvent {
             session_id: session_one.clone(),
-            parent_agent_id: AgentId::new("agent-1"),
-            child_agent_id: AgentId::new("child-1"),
+            parent_agent_id: root_agent.clone(),
+            child_agent_id: child_agent.clone(),
             depth: 0,
             context_mode: ContextMode::Isolated,
             task_summary: "inspect".to_string(),
             operation_id: None,
         },
-        )
+    )
     .await;
+    publish_output_barrier(&scope, &mut terminal, "child-registration-barrier").await;
+    let mut child_tool = tool_presentation_fixture(
+        &session_one,
+        &AgentId::new("child-1"),
+        &turn_id,
+        "execution-child-tool",
+        "child-call",
+        "child_secret_tool",
+    );
+    child_tool.is_root = false;
+    child_tool.parent_execution_id = Some("execution-read-first".to_string());
+    child_tool.mode = ToolPresentationMode::Inline;
+    child_tool.revision = 1;
+    child_tool.status = ToolPresentationStatus::Succeeded;
+    child_tool.content = Some("child-private-tool-data".to_string());
     publish(
         &scope,
-        &topics::AGENT_SUBAGENT_COMPLETED,
-        SubagentCompletedEvent {
-            session_id: session_one.clone(),
-            parent_agent_id: AgentId::new("agent-1"),
-            child_agent_id: AgentId::new("child-1"),
-            status: TurnCompletionStatus::Completed,
-            output: "done".to_string(),
-            total_usage: TokenUsage::default(),
-            turn_metrics: None,
-            operation_id: None,
-        },
-        )
+        &topics::TOOL_PRESENTATION_COMPLETED,
+        child_tool,
+    )
     .await;
+
+    publish(
+        &scope,
+        &topics::LLM_RESPONSE_CHUNK,
+        rcode_protocol::LlmResponseChunkEvent {
+            session_id: session_one.clone(),
+            agent_id: child_agent,
+            turn_id: turn_id.clone(),
+            llm_call_id: None,
+            delta: "child-private-answer".to_string(),
+        },
+    )
+    .await;
+    let mut background_tool = tool_presentation_fixture(
+        &session_two,
+        &AgentId::new("agent-2"),
+        &TurnId::new("background-turn"),
+        "execution-background",
+        "background-call",
+        "background_tool",
+    );
+    background_tool.mode = ToolPresentationMode::Inline;
+    background_tool.revision = 1;
+    background_tool.status = ToolPresentationStatus::Succeeded;
+    background_tool.content = Some("background-tool-data".to_string());
+    publish(
+        &scope,
+        &topics::TOOL_PRESENTATION_COMPLETED,
+        background_tool,
+    )
+    .await;
+
+    let mut failed_tool = tool_presentation_fixture(
+        &session_one,
+        &root_agent,
+        &turn_id,
+        "execution-failed-write",
+        "failed-write-call",
+        "write_file",
+    );
+    failed_tool.mode = ToolPresentationMode::Inline;
+    failed_tool.revision = 1;
+    failed_tool.status = ToolPresentationStatus::Failed;
+    failed_tool.summary = "write rejected".to_string();
+    failed_tool.content = Some("permission denied".to_string());
+    failed_tool.duration_ms = Some(4);
+    publish(
+        &scope,
+        &topics::TOOL_PRESENTATION_COMPLETED,
+        failed_tool,
+    )
+    .await;
+    publish_output_barrier(&scope, &mut terminal, "tool-presentation-barrier").await;
     terminal.wait_for("[tool] read started").await;
-    terminal.wait_for("tool-data").await;
-    terminal.wait_for("[tool] read ok (3 ms)").await;
-    terminal.wait_for("[subagent] child-1 spawned: inspect").await;
-    terminal.wait_for("[subagent] child-1 Completed").await;
+    terminal.wait_for("second-tool-data").await;
+    terminal.wait_for("first-tool-data").await;
 
     publish(
         &scope,
@@ -3239,8 +3393,174 @@ async fn submits_focused_turn_and_isolates_background_events() {
 
     assert!(output.contains("focused-delta"), "{output}");
     assert!(!output.contains("background-delta"), "{output}");
+    assert!(
+        output.contains("second-tool-data") && output.contains("first-tool-data"),
+        "interleaved root executions retain their own final content: {output}"
+    );
+    assert!(!output.contains("child-private-tool-data"), "{output}");
+    assert!(!output.contains("child-private-answer"), "{output}");
+    assert!(!output.contains("background-tool-data"), "{output}");
+    assert!(
+        output.contains("[tool] write file error") && output.contains("permission denied"),
+        "failed tool presentations retain their concise failure notice: {output}"
+    );
 }
 
+
+#[tokio::test]
+async fn plain_tools_command_lists_body_free_presentations_and_inspects_details() {
+    let config = CliConfig {
+        show_tool_output: false,
+        ..CliConfig::default()
+    };
+    let scope = scope_with(&config);
+    let controller = install_controller(&scope);
+    controller
+        .create_session(
+            test_operation(&scope),
+            Some("tools".to_string()),
+            Vec::new(),
+            BTreeMap::new(),
+            None,
+        )
+        .await
+        .expect("tool-inspection session creates");
+
+    let session_id = SessionId::new("s-1");
+    let mut presentation = tool_presentation_fixture(
+        &session_id,
+        &AgentId::new("agent-1"),
+        &TurnId::new("tool-turn"),
+        "execution-inspect",
+        "call-inspect",
+        "read_file",
+    );
+    presentation.title = "Read file".to_string();
+    presentation.summary = "result captured".to_string();
+    presentation.status = ToolPresentationStatus::Succeeded;
+    presentation.revision = 1;
+    presentation.content = Some("private tool result body".to_string());
+    presentation.duration_ms = Some(9);
+    controller.set_tool_presentations(vec![presentation]);
+
+    let (io, mut terminal) = TerminalHarness::new();
+    let (extension, handle) = start(&scope, io).await;
+    terminal.wait_for(PROMPT).await;
+    terminal.send_line("/tools").await;
+    terminal.wait_for("execution-inspect").await;
+    terminal.drain_available();
+    assert!(terminal.output.contains("Read file · succeeded · collapsible"));
+    assert!(
+        !terminal.output.contains("private tool result body"),
+        "the /tools list must not include presentation content: {}",
+        terminal.output
+    );
+
+    terminal.send_line("/tools execution-inspect").await;
+    terminal.wait_for("private tool result body").await;
+    terminal.send_line("/exit").await;
+    finish_run(handle).await;
+    let output = terminal.drain().await;
+    extension.shutdown(&scope).await.expect("shutdown");
+    assert!(output.contains("content:\nprivate tool result body"), "{output}");
+}
+
+#[tokio::test]
+async fn plain_tool_presentations_suppress_repeated_starts_and_hide_failed_collapsible_body() {
+    let mut config = CliConfig::default();
+    config.show_tool_output = true;
+    let scope = scope_with(&config);
+    let controller = install_controller(&scope);
+    let (io, mut terminal) = TerminalHarness::new();
+    let (extension, handle) = start(&scope, io).await;
+    terminal.wait_for(PROMPT).await;
+    terminal.send_line("/new alpha").await;
+    terminal.wait_for("[you · CLI] created session s-1").await;
+    terminal.drain_available();
+
+    let session_id = SessionId::new("s-1");
+    let agent_id = AgentId::new("agent-1");
+    let turn_id = TurnId::new("tool-turn");
+    let mut stream_tool = tool_presentation_fixture(
+        &session_id,
+        &agent_id,
+        &turn_id,
+        "execution-stream",
+        "call-stream",
+        "stream_tool",
+    );
+    stream_tool.mode = ToolPresentationMode::Stream;
+    stream_tool.status = ToolPresentationStatus::Running;
+    stream_tool.revision = 0;
+    publish(&scope, &topics::TOOL_PRESENTATION_STARTED, stream_tool.clone()).await;
+    for revision in 1..3 {
+        let mut update = stream_tool.clone();
+        update.revision = revision;
+        publish(&scope, &topics::TOOL_PRESENTATION_UPDATED, update).await;
+    }
+    let mut completed = stream_tool;
+    completed.revision = 3;
+    completed.status = ToolPresentationStatus::Succeeded;
+    completed.summary = "stream complete".to_string();
+    completed.content = Some("stream final body".to_string());
+    completed.duration_ms = Some(12);
+    publish(&scope, &topics::TOOL_PRESENTATION_COMPLETED, completed).await;
+
+    let mut failed_collapsible = tool_presentation_fixture(
+        &session_id,
+        &agent_id,
+        &turn_id,
+        "execution-failed-collapsible",
+        "call-failed-collapsible",
+        "write_file",
+    );
+    failed_collapsible.mode = ToolPresentationMode::Collapsible;
+    failed_collapsible.revision = 1;
+    failed_collapsible.status = ToolPresentationStatus::Failed;
+    failed_collapsible.summary = "write rejected".to_string();
+    failed_collapsible.content = Some("collapsible secret body".to_string());
+    failed_collapsible.duration_ms = Some(4);
+    controller.set_tool_presentations(vec![failed_collapsible.clone()]);
+    publish(
+        &scope,
+        &topics::TOOL_PRESENTATION_COMPLETED,
+        failed_collapsible,
+    )
+    .await;
+
+    publish_output_barrier(&scope, &mut terminal, "tool-presentation-regression-barrier").await;
+    terminal.wait_for("stream final body").await;
+    terminal.drain_available();
+    assert_eq!(
+        terminal.occurrences("[tool] stream tool started"),
+        1,
+        "repeated Plain starts collapse to one line: {}",
+        terminal.output
+    );
+    assert!(
+        terminal.output.contains("[tool] write file error · write rejected"),
+        "failed collapsible keeps its concise failure notice: {}",
+        terminal.output
+    );
+    assert!(
+        !terminal.output.contains("collapsible secret body"),
+        "failed collapsible body stays hidden until explicit inspection: {}",
+        terminal.output
+    );
+
+    terminal
+        .send_line("/tools execution-failed-collapsible")
+        .await;
+    terminal.wait_for("collapsible secret body").await;
+    terminal.send_line("/exit").await;
+    finish_run(handle).await;
+    let output = terminal.drain().await;
+    extension.shutdown(&scope).await.expect("shutdown");
+    assert!(
+        output.contains("content:\ncollapsible secret body"),
+        "explicit /tools inspection exposes the failed body: {output}"
+    );
+}
 #[tokio::test]
 async fn failed_turn_renders_the_error_and_restores_the_prompt() {
     let config = CliConfig::default();
@@ -4430,35 +4750,47 @@ async fn hot_reload_updates_config_live_and_persists_history_on_shutdown() {
     terminal.send_line("/new alpha").await;
     terminal.wait_for("[you · CLI] created session s-1").await;
 
-    // Hidden before the reload; the barrier is only rendered after both suppressed events.
+    // The root summary remains visible while its preview is hidden; child presentations stay isolated.
     let pre_reload_session = SessionId::new("s-1");
+    let mut hidden_tool = tool_presentation_fixture(
+        &pre_reload_session,
+        &AgentId::new("agent-1"),
+        &TurnId::new("pre-turn"),
+        "execution-hidden",
+        "call-hidden",
+        "hidden_tool",
+    );
+    hidden_tool.mode = ToolPresentationMode::Inline;
+    hidden_tool.revision = 1;
+    hidden_tool.status = ToolPresentationStatus::Succeeded;
+    hidden_tool.summary = "hidden summary".to_string();
+    hidden_tool.content = Some("pre-reload-hidden-body".to_string());
+    hidden_tool.duration_ms = Some(2);
     publish(
         &scope,
-        &topics::TOOL_CALL_STARTED,
-        ToolCallStartedEvent {
-            session_id: pre_reload_session.clone(),
-            agent_id: AgentId::new("agent-1"),
-            turn_id: TurnId::new("pre-turn"),
-            call: ToolCallRequest {
-                id: "call-hidden".to_string(),
-                name: "hidden_tool".to_string(),
-                arguments: serde_json::Map::new(),
-            },
-        },
+        &topics::TOOL_PRESENTATION_COMPLETED,
+        hidden_tool,
     )
     .await;
+
+    let mut hidden_child_tool = tool_presentation_fixture(
+        &pre_reload_session,
+        &AgentId::new("hidden-child"),
+        &TurnId::new("pre-turn"),
+        "execution-hidden-child",
+        "call-hidden-child",
+        "hidden_child_tool",
+    );
+    hidden_child_tool.is_root = false;
+    hidden_child_tool.parent_execution_id = Some("execution-hidden".to_string());
+    hidden_child_tool.mode = ToolPresentationMode::Inline;
+    hidden_child_tool.revision = 1;
+    hidden_child_tool.status = ToolPresentationStatus::Succeeded;
+    hidden_child_tool.content = Some("pre-reload-child-body".to_string());
     publish(
         &scope,
-        &topics::AGENT_SUBAGENT_SPAWNED,
-        SubagentSpawnedEvent {
-            session_id: pre_reload_session,
-            parent_agent_id: AgentId::new("agent-1"),
-            child_agent_id: AgentId::new("hidden-child"),
-            depth: 0,
-            context_mode: ContextMode::Isolated,
-            task_summary: "hidden".to_string(),
-            operation_id: None,
-        },
+        &topics::TOOL_PRESENTATION_COMPLETED,
+        hidden_child_tool,
     )
     .await;
     publish(
@@ -4473,8 +4805,13 @@ async fn hot_reload_updates_config_live_and_persists_history_on_shutdown() {
     .await;
     terminal.wait_for("pre-reload-barrier").await;
     terminal.drain_available();
-    assert_eq!(terminal.occurrences("[tool] hidden_tool started"), 0);
-    assert_eq!(terminal.occurrences("[subagent] hidden-child spawned"), 0);
+    assert!(
+        terminal.output.contains("[tool] hidden tool ok"),
+        "the concise root summary remains visible while previews are hidden: {}",
+        terminal.output
+    );
+    assert!(!terminal.output.contains("pre-reload-hidden-body"));
+    assert!(!terminal.output.contains("pre-reload-child-body"));
 
     let updated = CliConfig {
         prompt: "live> ".to_string(),
@@ -4502,57 +4839,49 @@ async fn hot_reload_updates_config_live_and_persists_history_on_shutdown() {
 
     let session_id = SessionId::new("s-1");
     let turn_id = TurnId::new("t-1");
+    let mut post_tool = tool_presentation_fixture(
+        &session_id,
+        &AgentId::new("agent-1"),
+        &turn_id,
+        "execution-post",
+        "call-post",
+        "post_tool",
+    );
+    post_tool.mode = ToolPresentationMode::Inline;
+    post_tool.revision = 1;
+    post_tool.status = ToolPresentationStatus::Succeeded;
+    post_tool.summary = "post reload summary".to_string();
+    post_tool.content = Some("post-reload-body".to_string());
+    post_tool.duration_ms = Some(5);
     publish(
         &scope,
-        &topics::TOOL_CALL_STARTED,
-        ToolCallStartedEvent {
-            session_id: session_id.clone(),
-            agent_id: AgentId::new("agent-1"),
-            turn_id: turn_id.clone(),
-            call: ToolCallRequest {
-                id: "call-post".to_string(),
-                name: "post_tool".to_string(),
-                arguments: serde_json::Map::new(),
-            },
-        },
+        &topics::TOOL_PRESENTATION_COMPLETED,
+        post_tool,
     )
     .await;
+
+    let mut post_child_tool = tool_presentation_fixture(
+        &session_id,
+        &AgentId::new("child-1"),
+        &turn_id,
+        "execution-post-child",
+        "call-post-child",
+        "post_child_tool",
+    );
+    post_child_tool.is_root = false;
+    post_child_tool.parent_execution_id = Some("execution-post".to_string());
+    post_child_tool.mode = ToolPresentationMode::Inline;
+    post_child_tool.revision = 1;
+    post_child_tool.status = ToolPresentationStatus::Succeeded;
+    post_child_tool.content = Some("post-reload-child-body".to_string());
     publish(
         &scope,
-        &topics::TOOL_CALL_COMPLETED,
-        ToolCallCompletedEvent {
-            session_id: session_id.clone(),
-            agent_id: AgentId::new("agent-1"),
-            turn_id: turn_id.clone(),
-            result: ToolCallResult {
-                call_id: "call-post".to_string(),
-                name: "post_tool".to_string(),
-                output: "ok".to_string(),
-                is_error: false,
-                truncated: false,
-            },
-            duration_ms: 5,
-            feedback: ToolFeedback::Standard,
-        },
+        &topics::TOOL_PRESENTATION_COMPLETED,
+        post_child_tool,
     )
     .await;
-    publish(
-        &scope,
-        &topics::AGENT_SUBAGENT_SPAWNED,
-        SubagentSpawnedEvent {
-            session_id: session_id.clone(),
-            parent_agent_id: AgentId::new("agent-1"),
-            child_agent_id: AgentId::new("child-1"),
-            depth: 0,
-            context_mode: ContextMode::Isolated,
-            task_summary: "audit".to_string(),
-            operation_id: None,
-        },
-    )
-    .await;
-    terminal.wait_for("[tool] post_tool started").await;
-    terminal.wait_for("[tool] post_tool ok (5 ms)").await;
-    terminal.wait_for("[subagent] child-1 spawned: audit").await;
+    terminal.wait_for("[tool] post tool ok (5 ms)").await;
+    terminal.wait_for("post-reload-body").await;
 
     terminal.send_line("/help").await;
     terminal.wait_for("commands:").await;
@@ -4562,6 +4891,13 @@ async fn hot_reload_updates_config_live_and_persists_history_on_shutdown() {
     let terminal_output = terminal.drain().await;
     extension.shutdown(&scope).await.expect("shutdown");
     assert!(!terminal_output.contains("config reloaded: v1 -> v2"), "{terminal_output}");
+    assert!(
+        terminal_output.contains("post-reload-body"),
+        "enabled tool previews appear after configuration reload: {terminal_output}"
+    );
+    assert!(!terminal_output.contains("pre-reload-hidden-body"));
+    assert!(!terminal_output.contains("pre-reload-child-body"));
+    assert!(!terminal_output.contains("post-reload-child-body"));
 
     let history = std::fs::read_to_string(&history_path).expect("history file is persisted");
     for expected in ["/help", "/exit"] {

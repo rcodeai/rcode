@@ -13,7 +13,8 @@ use async_trait::async_trait;
 use rcode_core::{CoreResult, Scope};
 use rcode_protocol::{
     AgentId, ContextMode, ModelSpec, ParamType, ParameterSpec, SubagentSpawner, SubagentSpec,
-    Tool, ToolDefinition, TurnCompletionStatus, WorkspacePolicy,
+    Tool, ToolCallRequest, ToolDefinition, ToolPresentationHandle, ToolPresentationHints,
+    ToolPresentationMode, TurnCompletionStatus, WorkspacePolicy,
 };
 use serde_json::{json, Map, Value};
 use std::sync::Arc;
@@ -111,6 +112,33 @@ impl SpawnSubagentTool {
         workspace_policy: &WorkspacePolicy,
         arguments: Map<String, Value>,
     ) -> CoreResult<SubagentToolOutcome> {
+        self.execute_for_runtime_with(scope, workspace_policy, arguments, None)
+            .await
+    }
+
+    pub(crate) async fn execute_for_runtime_presented(
+        &self,
+        scope: &Scope,
+        workspace_policy: &WorkspacePolicy,
+        arguments: Map<String, Value>,
+        presentation: ToolPresentationHandle,
+    ) -> CoreResult<SubagentToolOutcome> {
+        self.execute_for_runtime_with(
+            scope,
+            workspace_policy,
+            arguments,
+            Some(presentation),
+        )
+        .await
+    }
+
+    async fn execute_for_runtime_with(
+        &self,
+        scope: &Scope,
+        workspace_policy: &WorkspacePolicy,
+        arguments: Map<String, Value>,
+        presentation: Option<ToolPresentationHandle>,
+    ) -> CoreResult<SubagentToolOutcome> {
         let task = string_argument(&arguments, TASK_ARGUMENT)?;
         let role = string_argument(&arguments, ROLE_ARGUMENT)?.to_string();
         let context_mode = context_mode_argument(&arguments)?;
@@ -138,6 +166,7 @@ impl SpawnSubagentTool {
                 timeout_ms: None,
                 extra: Map::new(),
             },
+            presentation,
         )
         .await
     }
@@ -194,6 +223,14 @@ impl Tool for SpawnSubagentTool {
         }
     }
 
+    fn presentation(&self, _call: &ToolCallRequest) -> ToolPresentationHints {
+        ToolPresentationHints {
+            mode: ToolPresentationMode::Reference,
+            title: Some("Spawn subagent".to_string()),
+            summary: Some("Child subagent execution".to_string()),
+        }
+    }
+
     async fn execute(
         &self,
         scope: &Scope,
@@ -201,6 +238,18 @@ impl Tool for SpawnSubagentTool {
         arguments: Map<String, Value>,
     ) -> CoreResult<String> {
         self.execute_for_runtime(scope, workspace_policy, arguments)
+            .await?
+            .into_tool_result()
+    }
+
+    async fn execute_presented(
+        &self,
+        scope: &Scope,
+        workspace_policy: &WorkspacePolicy,
+        arguments: Map<String, Value>,
+        presentation: ToolPresentationHandle,
+    ) -> CoreResult<String> {
+        self.execute_for_runtime_presented(scope, workspace_policy, arguments, presentation)
             .await?
             .into_tool_result()
     }
@@ -217,6 +266,33 @@ impl SpawnCustomSubagentTool {
         scope: &Scope,
         workspace_policy: &WorkspacePolicy,
         arguments: Map<String, Value>,
+    ) -> CoreResult<SubagentToolOutcome> {
+        self.execute_for_runtime_with(scope, workspace_policy, arguments, None)
+            .await
+    }
+
+    pub(crate) async fn execute_for_runtime_presented(
+        &self,
+        scope: &Scope,
+        workspace_policy: &WorkspacePolicy,
+        arguments: Map<String, Value>,
+        presentation: ToolPresentationHandle,
+    ) -> CoreResult<SubagentToolOutcome> {
+        self.execute_for_runtime_with(
+            scope,
+            workspace_policy,
+            arguments,
+            Some(presentation),
+        )
+        .await
+    }
+
+    async fn execute_for_runtime_with(
+        &self,
+        scope: &Scope,
+        workspace_policy: &WorkspacePolicy,
+        arguments: Map<String, Value>,
+        presentation: Option<ToolPresentationHandle>,
     ) -> CoreResult<SubagentToolOutcome> {
         let task = string_argument(&arguments, TASK_ARGUMENT)?;
         let context_mode = context_mode_argument(&arguments)?;
@@ -262,6 +338,7 @@ impl SpawnCustomSubagentTool {
                 timeout_ms: None,
                 extra: Map::new(),
             },
+            presentation,
         )
         .await
     }
@@ -312,6 +389,14 @@ impl Tool for SpawnCustomSubagentTool {
         }
     }
 
+    fn presentation(&self, _call: &ToolCallRequest) -> ToolPresentationHints {
+        ToolPresentationHints {
+            mode: ToolPresentationMode::Reference,
+            title: Some("Spawn custom subagent".to_string()),
+            summary: Some("Child subagent execution".to_string()),
+        }
+    }
+
     async fn execute(
         &self,
         scope: &Scope,
@@ -319,6 +404,18 @@ impl Tool for SpawnCustomSubagentTool {
         arguments: Map<String, Value>,
     ) -> CoreResult<String> {
         self.execute_for_runtime(scope, workspace_policy, arguments)
+            .await?
+            .into_tool_result()
+    }
+
+    async fn execute_presented(
+        &self,
+        scope: &Scope,
+        workspace_policy: &WorkspacePolicy,
+        arguments: Map<String, Value>,
+        presentation: ToolPresentationHandle,
+    ) -> CoreResult<String> {
+        self.execute_for_runtime_presented(scope, workspace_policy, arguments, presentation)
             .await?
             .into_tool_result()
     }
@@ -356,12 +453,25 @@ async fn run_subagent(
     workspace_policy: &WorkspacePolicy,
     spawner: &dyn SubagentSpawner,
     spec: SubagentSpec,
+    presentation: Option<ToolPresentationHandle>,
 ) -> CoreResult<SubagentToolOutcome> {
     // Every built-in operation enforces the effective policy's canonical ancestry chain.
     policy::resolve_boundaries(workspace_policy).await?;
-    let result = spawner
-        .run_subagent(scope, Some(workspace_policy), spec)
-        .await?;
+    let result = match presentation.clone() {
+        Some(presentation) => {
+            spawner
+                .run_subagent_presented(scope, Some(workspace_policy), spec, presentation)
+                .await?
+        }
+        None => {
+            spawner
+                .run_subagent(scope, Some(workspace_policy), spec)
+                .await?
+        }
+    };
+    if let Some(presentation) = presentation {
+        presentation.add_child(result.child_agent_id.clone());
+    }
     // TOOL-API-04 / TOOL-ACC-04: preserve the child status alongside its output. Completed
     // and ShortCircuited are successful tool calls; the remaining terminal states are tool
     // errors so the caller and normal error hooks can observe the failure.

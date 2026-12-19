@@ -29,9 +29,10 @@ use rcode_protocol::{
     SessionModelPatch, SessionReplay, SessionReplayChildReply, SessionStore,
     StatusBarItemProvider, StatusBarRegistry, StatusBarUpdatedEvent, StoreDeleteOutcome,
     StoreModelPatchOutcome, SubagentActivity, SubagentSpawner,
-    SubagentSummary, SubagentView, TokenUsage, TurnCancelOutcome,
-    TurnCompletedEvent, TurnCompletionStatus, TurnDisplayAnchor, TurnDisplayAnchorKind,
-    TurnId, TurnMetricsPage, TurnMetricsSummary, TurnMetricsView, TurnSubmittedEvent,
+    SubagentSummary, SubagentView, TokenUsage, ToolPresentation, ToolPresentationDetail,
+    ToolPresentationPage, TurnCancelOutcome, TurnCompletedEvent, TurnCompletionStatus,
+    TurnDisplayAnchor, TurnDisplayAnchorKind, TurnId, TurnMetricsPage, TurnMetricsSummary,
+    TurnMetricsView, TurnSubmittedEvent,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::{poll_fn, Future};
@@ -390,6 +391,8 @@ pub(crate) struct SessionHandle {
     pub(crate) queue: mpsc::UnboundedSender<TurnJob>,
     /// Current execution-scoped display projections for registered children.
     pub(crate) child_displays: crate::child_display::ChildDisplays,
+    /// Live root and child tool invocation snapshots for controller and settlement reads.
+    pub(crate) tool_presentations: Arc<crate::tool_presentation::ToolPresentationLive>,
     /// Child IDs currently executing, shared by every turn in this session.
     pub(crate) active_children: Mutex<HashSet<AgentId>>,
     pub(crate) worker: Mutex<Option<JoinHandle<()>>>,
@@ -1209,6 +1212,31 @@ impl RuntimeCore {
                 _access_guard: Some(access_guard),
             });
         }
+    }
+
+    /// Reads the ordered live snapshot and durable root history for passive tool views.
+    ///
+    /// The live snapshot is captured before the durable read, and retirement happens only after
+    /// canonical append, so a committed row cannot disappear between the two reads. The
+    /// cancellable inspection lease waits for the lease coordination gate and borrows an active
+    /// turn lease instead of acquiring it recursively.
+    async fn read_root_tool_state(
+        &self,
+        handle: &Arc<SessionHandle>,
+    ) -> CoreResult<(Vec<ToolPresentation>, Vec<DialogMessage>)> {
+        let root_agent = root_agent_id(&handle.session_id);
+        let inspection_lease = self.acquire_child_inspection_lease(handle).await?;
+        let outcome: CoreResult<(Vec<ToolPresentation>, Vec<DialogMessage>)> = tokio::select! {
+            biased;
+            _ = self.root.cancellation().cancelled() => Err(CoreError::Cancelled),
+            _ = handle.scope.cancellation().cancelled() => Err(CoreError::Cancelled),
+            result = async {
+                let live = handle.tool_presentations.snapshots();
+                let messages = inspection_lease.lease().load_messages(&root_agent).await?;
+                Ok((live, messages))
+            } => result,
+        };
+        inspection_lease.finish(outcome).await
     }
 
     async fn finish_operation<T: Send>(
@@ -2289,6 +2317,9 @@ impl RuntimeCore {
             store,
             quota: SessionQuota::new(config.max_concurrent_subagents),
             child_displays: crate::child_display::ChildDisplays::default(),
+            tool_presentations: Arc::new(
+                crate::tool_presentation::ToolPresentationLive::default(),
+            ),
             active_children: Mutex::new(HashSet::new()),
             queue,
             worker: Mutex::new(None),
@@ -3934,6 +3965,83 @@ impl SessionController for RuntimeCore {
 
 
 
+    /// Lists root tool presentations as an ordered live-plus-persisted projection.
+    /// Spec: PROTO-API-13, AGT-API-03, CTR-EVT-02.
+    async fn list_tool_presentations(
+        &self,
+        session_id: &SessionId,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> CoreResult<Option<ToolPresentationPage>> {
+        let _admission = self.admit_lifecycle()?;
+        let handle = live_session(self, session_id)
+            .ok_or_else(|| CoreError::Config(format!("unknown session: {}", session_id.0)))?;
+        let scope_id = handle.scope.id();
+        self.ensure_current_inspection_session(&handle, scope_id)?;
+        let root_agent_id = Self::inspection_root_agent(&handle)?;
+        let (live, messages) = self.read_root_tool_state(&handle).await?;
+        self.ensure_current_inspection_session(&handle, scope_id)?;
+        let persisted = ToolPresentation::history_summaries(session_id, &messages);
+        let live = live
+            .into_iter()
+            .map(|mut row| {
+                row.content = None;
+                row
+            })
+            .collect::<Vec<_>>();
+        let mut rows = crate::tool_presentation::merge_root_presentations(
+            session_id,
+            &root_agent_id,
+            live,
+            persisted,
+        );
+        for row in &mut rows {
+            row.content = None;
+        }
+        let mut page = rcode_protocol::tool_presentation_page(&rows, cursor, limit)?;
+        for item in &mut page.items {
+            item.content = None;
+        }
+        Ok(Some(page))
+    }
+
+    /// Returns one root tool presentation's detail from live or persisted state.
+    /// Spec: PROTO-API-13, AGT-API-03, CTR-EVT-02.
+    async fn view_tool_presentation(
+        &self,
+        session_id: &SessionId,
+        execution_id: &str,
+        offset: usize,
+        limit: usize,
+    ) -> CoreResult<Option<ToolPresentationDetail>> {
+        let _admission = self.admit_lifecycle()?;
+        let handle = live_session(self, session_id)
+            .ok_or_else(|| CoreError::Config(format!("unknown session: {}", session_id.0)))?;
+        let scope_id = handle.scope.id();
+        self.ensure_current_inspection_session(&handle, scope_id)?;
+        let root_agent_id = Self::inspection_root_agent(&handle)?;
+        let (live, messages) = self.read_root_tool_state(&handle).await?;
+        self.ensure_current_inspection_session(&handle, scope_id)?;
+        if let Some(detail) =
+            ToolPresentation::history_detail(session_id, &messages, execution_id, offset, limit)?
+        {
+            return Ok(Some(detail));
+        }
+        let row = live
+            .into_iter()
+            .find(|row| {
+                row.session_id == *session_id
+                    && row.agent_id == root_agent_id
+                    && row.is_root
+                    && row.execution_id == execution_id
+            })
+            .ok_or_else(|| {
+                CoreError::Config(format!("unknown tool presentation: {execution_id}"))
+            })?;
+        let detail = rcode_protocol::tool_presentation_detail(&row, offset, limit)?;
+        Ok(Some(detail))
+    }
+
     /// Loads historical messages for the session's root agent via the active or fallback store
     /// (`AGT-API-03`).
     async fn load_session_messages(
@@ -5500,6 +5608,31 @@ impl SessionController for RuntimeServiceBinding {
     ) -> CoreResult<Option<SubagentView>> {
         let runtime = self.upgrade_runtime()?;
         runtime.inspect_subagent(session_id, child_agent_id).await
+    }
+
+    async fn list_tool_presentations(
+        &self,
+        session_id: &SessionId,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> CoreResult<Option<ToolPresentationPage>> {
+        let runtime = self.upgrade_runtime()?;
+        runtime
+            .list_tool_presentations(session_id, cursor, limit)
+            .await
+    }
+
+    async fn view_tool_presentation(
+        &self,
+        session_id: &SessionId,
+        execution_id: &str,
+        offset: usize,
+        limit: usize,
+    ) -> CoreResult<Option<ToolPresentationDetail>> {
+        let runtime = self.upgrade_runtime()?;
+        runtime
+            .view_tool_presentation(session_id, execution_id, offset, limit)
+            .await
     }
 }
 #[cfg(test)]

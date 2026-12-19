@@ -4,8 +4,9 @@
 
 use crate::{
     AgentId, ContextMode, DialogMessage, Role, ThinkingDisplay, ToolCallCompletedEvent,
-    ToolCallRequest, ToolCallStartedEvent, ToolOutputChunkEvent, TurnDisplayAnchor,
-    TurnId, TurnMetricsView, TURN_DISPLAY_ANCHOR_KEY, THINKING_DISPLAY_KEY,
+    ToolCallRequest, ToolCallStartedEvent, ToolOutputChunkEvent, ToolPresentation,
+    ToolPresentationMode, TurnDisplayAnchor, TurnId, TurnMetricsView, TURN_DISPLAY_ANCHOR_KEY,
+    THINKING_DISPLAY_KEY,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -37,7 +38,8 @@ pub struct SubagentView {
 
 /// A safe display projection of one persisted dialog message.
 ///
-/// Tool arguments, call IDs, timestamps, and arbitrary `DialogMessage::extra` data are excluded.
+/// Tool arguments, timestamps, and arbitrary `DialogMessage::extra` data are excluded; tool
+/// messages retain only the typed display presentation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubagentMessage {
     pub role: Role,
@@ -49,10 +51,17 @@ pub struct SubagentMessage {
     /// Only a correctly shaped anchor valid for the source message is retained.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub anchor: Option<TurnDisplayAnchor>,
+    /// Typed display projection for tool messages; never set on non-tool roles.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presentation: Option<ToolPresentation>,
 }
 
 impl SubagentMessage {
     /// Projects only public display fields from persisted history.
+    ///
+    /// Tool messages carry a typed presentation snapshot projected from their reserved metadata
+    /// before any private extras are discarded. Reference projections retain typed child links
+    /// while their canonical bridge content is removed from every display field.
     pub fn from_dialog(message: &DialogMessage) -> Self {
         let thinking = if message.role == Role::Assistant {
             message
@@ -63,10 +72,25 @@ impl SubagentMessage {
         } else {
             None
         };
+        let presentation = if message.role == Role::Tool {
+            crate::tool_presentation::child_tool_presentation(message)
+        } else {
+            None
+        };
+        let is_reference = presentation
+            .as_ref()
+            .is_some_and(|presentation| {
+                presentation.mode == ToolPresentationMode::Reference
+            });
+        let content = if is_reference {
+            String::new()
+        } else {
+            message.content.clone()
+        };
 
         Self {
             role: message.role,
-            content: message.content.clone(),
+            content,
             tool_call_names: if message.role == Role::Assistant {
                 message
                     .tool_calls
@@ -78,6 +102,7 @@ impl SubagentMessage {
             },
             thinking,
             anchor: message.turn_display_anchor(),
+            presentation,
         }
     }
 
@@ -148,11 +173,15 @@ pub enum SubagentActivity {
     ToolStarted {
         call_id: String,
         name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        presentation: Option<ToolPresentation>,
     },
     ToolChunk {
         call_id: String,
         stream: String,
         text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        presentation: Option<ToolPresentation>,
     },
     ToolCompleted {
         call_id: String,
@@ -162,6 +191,8 @@ pub enum SubagentActivity {
         truncated: bool,
         duration_ms: u64,
         delegated: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        presentation: Option<ToolPresentation>,
     },
 }
 
@@ -174,9 +205,18 @@ pub enum ChildDisplayEvent<'a> {
     Answer(&'a str),
     Completed(&'a DialogMessage),
     Error(&'a str),
-    ToolStarted(&'a ToolCallStartedEvent),
-    ToolChunk(&'a ToolOutputChunkEvent),
-    ToolCompleted(&'a ToolCallCompletedEvent),
+    ToolStarted {
+        event: &'a ToolCallStartedEvent,
+        presentation: Option<&'a ToolPresentation>,
+    },
+    ToolChunk {
+        event: &'a ToolOutputChunkEvent,
+        presentation: Option<&'a ToolPresentation>,
+    },
+    ToolCompleted {
+        event: &'a ToolCallCompletedEvent,
+        presentation: Option<&'a ToolPresentation>,
+    },
 }
 
 /// Synchronous display-only sink installed in an execution's child turn scope.

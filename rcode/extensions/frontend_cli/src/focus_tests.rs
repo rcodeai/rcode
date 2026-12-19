@@ -1897,7 +1897,11 @@ async fn replay_loads_once_and_hydrates_only_the_surface_retained_records() {
     assert!(controller.loaded.lock().expect("loaded lock").is_empty());
     let log = log.lock().expect("surface lock");
     assert_eq!(log.replayed, vec![(session.clone(), replay)]);
-    assert_eq!(log.seeded, vec![(session.clone(), root_messages)]);
+    assert_eq!(
+        log.seeded,
+        vec![(session.clone(), root_messages)],
+        "only root history seeds the parent transcript; child replies remain separate",
+    );
     assert_eq!(log.hydrated_metrics, vec![(session, vec![retained_metrics])]);
 }
 

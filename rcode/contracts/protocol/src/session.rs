@@ -4,8 +4,8 @@
 
 use crate::{
     child_history_prefix, AgentId, ContextMode, DialogMessage, ModelSpec, SessionId, SessionMeta,
-    SessionPromptCache, ThinkingLevel, TokenMeasurements, TokenUsage, TurnCompletionStatus, TurnId,
-    SubagentSummary, SubagentView,
+    SessionPromptCache, ThinkingLevel, TokenMeasurements, TokenUsage, ToolPresentationDetail,
+    ToolPresentationPage, TurnCompletionStatus, TurnId, SubagentSummary, SubagentView,
     TurnDisplayAnchor, WorkspacePolicy,
 };
 use crate::{OperationContext, OperationResult, TurnCompletedEvent};
@@ -789,6 +789,36 @@ pub trait SessionController: Send + Sync {
     ) -> CoreResult<Option<SubagentView>> {
         Ok(None)
     }
+    /// Lists ordered tool-presentation snapshots for one session, including live work.
+    ///
+    /// `cursor` is the opaque cursor from a prior page; `limit` must be in `1..=100`. `None` means
+    /// unsupported, while `Some` with an empty page is a supported empty view. The default reports
+    /// unsupported.
+    ///
+    /// Spec: PROTO-API-13
+    async fn list_tool_presentations(
+        &self,
+        _session_id: &SessionId,
+        _cursor: Option<&str>,
+        _limit: usize,
+    ) -> CoreResult<Option<ToolPresentationPage>> {
+        Ok(None)
+    }
+    /// Views one bounded UTF-8 byte range of a session tool presentation's content.
+    ///
+    /// `offset` defaults to zero and `limit` must be in `1..=16384`; `None` means unsupported or
+    /// not found. The default reports unsupported.
+    ///
+    /// Spec: PROTO-API-13
+    async fn view_tool_presentation(
+        &self,
+        _session_id: &SessionId,
+        _execution_id: &str,
+        _offset: usize,
+        _limit: usize,
+    ) -> CoreResult<Option<ToolPresentationDetail>> {
+        Ok(None)
+    }
 }
 
 /// One authenticated child final answer eligible for transcript replay.
@@ -918,6 +948,21 @@ pub trait SubagentSpawner: Send + Sync {
         captured_policy: Option<&WorkspacePolicy>,
         specs: Vec<SubagentSpec>,
     ) -> CoreResult<Vec<SubagentResult>>;
+    /// Presentation-aware single-subagent dispatch retaining the same captured-policy semantics.
+    ///
+    /// The default delegates unchanged to [`SubagentSpawner::run_subagent`] and ignores the
+    /// handle.
+    ///
+    /// Spec: PROTO-API-06, PROTO-API-13
+    async fn run_subagent_presented(
+        &self,
+        parent_scope: &Scope,
+        captured_policy: Option<&WorkspacePolicy>,
+        spec: SubagentSpec,
+        _presentation: crate::ToolPresentationHandle,
+    ) -> CoreResult<SubagentResult> {
+        self.run_subagent(parent_scope, captured_policy, spec).await
+    }
     /// Returns the currently available subagent roles and their descriptions.
     ///
     /// Spec: PROTO-API-06

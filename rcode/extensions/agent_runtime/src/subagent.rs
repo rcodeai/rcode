@@ -25,8 +25,9 @@ use rcode_protocol::{
     ChildDisplayEvent, ContextMode, ModelSpec, OperationId, OperationMessage, OperationSource,
     SessionId, SessionModelConfig, SubagentCompletedEvent, SubagentResult,
     SubagentResultHookPayload, SubagentRoleInfo, SubagentSpawnHookPayload, SubagentSpawner,
-    SubagentSpec, ToolFeedback, TurnCompletionStatus, TurnId, TurnMetricsRecord,
-    TurnMetricsView, TurnState, WorkspacePolicy, validate_tool_history,
+    SubagentSpec, ToolFeedback, ToolPresentationHandle, ToolPresentationStatus,
+    TurnCompletionStatus, TurnId,
+    TurnMetricsRecord, TurnMetricsView, TurnState, WorkspacePolicy, validate_tool_history,
 };
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -56,6 +57,19 @@ impl SubagentSpawner for RuntimeServiceBinding {
         let runtime = self.upgrade_runtime()?;
         runtime
             .spawn_subagent(parent_scope, captured_policy, spec)
+            .await
+    }
+
+    async fn run_subagent_presented(
+        &self,
+        parent_scope: &Scope,
+        captured_policy: Option<&WorkspacePolicy>,
+        spec: SubagentSpec,
+        presentation: ToolPresentationHandle,
+    ) -> CoreResult<SubagentResult> {
+        let runtime = self.upgrade_runtime()?;
+        runtime
+            .spawn_subagent_presented(parent_scope, captured_policy, spec, presentation)
             .await
     }
 
@@ -110,11 +124,97 @@ impl RuntimeCore {
 }
 
 impl RuntimeCore {
+    /// Binds a tool-supplied launch handle to the currently active registered invocation.
+    ///
+    /// The handle must share identity with a live registered handle, belong to the active tool
+    /// batch, and exactly match the calling scope's session, agent, turn, rootness, and inherited
+    /// launcher linkage. This rejects forged or foreign handles before any child side effects.
+    fn validate_presented_launch(
+        &self,
+        parent_scope: &Scope,
+        parent: &AgentContextState,
+        session: &crate::runtime::SessionHandle,
+        candidate: ToolPresentationHandle,
+    ) -> CoreResult<ToolPresentationHandle> {
+        let turn_state = parent_scope
+            .get_inherited(&keys::TURN_STATE)?
+            .ok_or_else(|| {
+                CoreError::Config(
+                    "presented subagent launch requires the active turn state".to_string(),
+                )
+            })?;
+        let active = session
+            .tool_presentations
+            .active_handle(&candidate)
+            .ok_or_else(|| {
+                CoreError::Config(
+                    "presented subagent launch handle is not an active invocation".to_string(),
+                )
+            })?;
+        let snapshot = active.snapshot();
+        let expected_parent = crate::tool_presentation::parent_tool_execution_id(parent_scope)?;
+        if snapshot.status != ToolPresentationStatus::Running
+            || snapshot.execution_id.is_empty()
+            || snapshot.session_id != session.session_id
+            || snapshot.session_id != parent.session_id
+            || snapshot.session_id != turn_state.session_id
+            || snapshot.agent_id != parent.agent_id
+            || snapshot.agent_id != turn_state.agent_id
+            || snapshot.turn_id != turn_state.turn_id
+            || snapshot.is_root != (parent.depth == 0)
+            || snapshot.parent_execution_id != expected_parent
+        {
+            return Err(CoreError::Config(
+                "presented subagent launch handle does not match the active invocation identity"
+                    .to_string(),
+            ));
+        }
+        let call_ids = current_batch_call_ids(parent_scope, &parent.agent_id).ok_or_else(|| {
+            CoreError::Config(
+                "presented subagent launch requires an active tool batch".to_string(),
+            )
+        })?;
+        if !call_ids.iter().any(|call_id| call_id == &snapshot.call_id) {
+            return Err(CoreError::Config(
+                "presented subagent launch handle does not belong to the active tool batch"
+                    .to_string(),
+            ));
+        }
+        Ok(active)
+    }
+
     async fn spawn_subagent(
         &self,
         parent_scope: &Scope,
         captured_policy: Option<&WorkspacePolicy>,
         spec: SubagentSpec,
+    ) -> CoreResult<SubagentResult> {
+        self.spawn_subagent_with_presentation(parent_scope, captured_policy, spec, None)
+            .await
+    }
+
+    async fn spawn_subagent_presented(
+        &self,
+        parent_scope: &Scope,
+        captured_policy: Option<&WorkspacePolicy>,
+        spec: SubagentSpec,
+        presentation: ToolPresentationHandle,
+    ) -> CoreResult<SubagentResult> {
+        self.spawn_subagent_with_presentation(
+            parent_scope,
+            captured_policy,
+            spec,
+            Some(presentation),
+        )
+        .await
+    }
+
+    async fn spawn_subagent_with_presentation(
+        &self,
+        parent_scope: &Scope,
+        captured_policy: Option<&WorkspacePolicy>,
+        spec: SubagentSpec,
+        presentation: Option<ToolPresentationHandle>,
     ) -> CoreResult<SubagentResult> {
         let _admission = self.admit_subagent_work()?;
 
@@ -138,6 +238,19 @@ impl RuntimeCore {
                 ))
             })?
         };
+        let presentation = match presentation {
+            Some(candidate) => Some(self.validate_presented_launch(
+                parent_scope,
+                &parent,
+                &session,
+                candidate,
+            )?),
+            None => None,
+        };
+        let parent_tool_execution_id = presentation
+            .as_ref()
+            .map(|handle| handle.snapshot().execution_id)
+            .filter(|execution_id| !execution_id.is_empty());
         let config = self.read_config_snapshot(&parent_scope.config())?;
         // Nested work never acquires its own lease: it must run under the spawning turn's handle
         // (`AGT-API-07`, `PROTO-INV-04`).
@@ -395,6 +508,10 @@ impl RuntimeCore {
         child_scope.set_local(&keys::AGENT_MAILBOX, Arc::clone(&child_mailbox));
         // Carry the same handle explicitly into the child scope; the child never re-acquires it.
         child_scope.set_local(&SESSION_LEASE, Arc::clone(&lease));
+        crate::tool_presentation::install_parent_tool_execution_id(
+            &child_scope,
+            parent_tool_execution_id,
+        );
         display_guard.attach(&child_scope);
         if let Some(policy) = &child_policy {
             child_scope.set_local(&keys::WORKSPACE_POLICY, policy.clone());
@@ -423,6 +540,10 @@ impl RuntimeCore {
         }
 
         self.register_agent_mailbox(&parent.session_id, &child_agent_id, &child_mailbox);
+
+        if let Some(presentation) = presentation.as_ref() {
+            presentation.add_child(child_agent_id.clone());
+        }
 
         let mut mailbox_guard = AgentMailboxGuard {
             runtime: self,

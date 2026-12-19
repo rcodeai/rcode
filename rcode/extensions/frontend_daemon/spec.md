@@ -137,6 +137,8 @@ Each ID-bearing request is dispatched independently after frame admission; a pen
 | `session.stored.list` | Read | Strict `{}` | `Vec<{ session_id: SessionId, title: Option<String> }>`; passive safe projection through `SessionController::list_stored_sessions`. |
 | `session.subagents.list` | Read | Strict `{ session_id: SessionId }` | Current live session only. `Vec<SubagentSummary>` from `PROTO-API-06`, including nested children. Both list entries and view summaries expose the optional registered `title` per `PROTO-API-06`. |
 | `session.subagents.view` | Read | Strict `{ session_id: SessionId, child_agent_id: AgentId }` | `SubagentView` from `PROTO-API-06` with the same display content as the CLI inspector, including inherited context and in-flight output. |
+| `session.tools.list` | Read | Private summary page (`DMN-API-06`) |
+| `session.tools.view` | Read | Private presentation detail (`DMN-API-06`) |
 | `session.attach` | Action | Strict `{ session_id: SessionId }` | `OperationResult<{ session_id: SessionId, title: Option<String> }>`; safe projection of the attached metadata. |
 | `session.close` | Action | `{ session_id: SessionId, reason?: String }` | `OperationResult<SessionCloseOutcome>` (`{ closed: bool }`); closes live state only, and omitted `reason` is passed as the empty string. |
 | `session.delete` | Action | Strict `{ session_id: SessionId, confirm: true }` | `OperationResult<SessionDeleteOutcome>` (`{ session_id, status: "deleted" \| "not_found" \| "closed_but_not_deleted", was_live: bool }`). |
@@ -204,7 +206,7 @@ The only way to enroll a connection for event notifications is `events.subscribe
 
 Their strict selector object has exactly one scope selector and a nonempty `events` array. Duplicate names, unknown names, both/neither scope selectors, `global` other than literal `true`, malformed arrays, or unknown fields fail with `-32602` and leave subscriptions unchanged. Names are canonical, case-sensitive wire notification names. `SessionEventName` is exactly:
 
-`session.created`, `session.closed`, `session.deleted`, `session.metadata_updated`, `session.turn.started`, `session.turn.completed`, `turn.chunk`, `turn.call.completed`, `tool.event`, `subagent.event`, `status.updated`, `frontend.presentation`, `activity.completed`.
+`session.created`, `session.closed`, `session.deleted`, `session.metadata_updated`, `session.turn.started`, `session.turn.completed`, `turn.chunk`, `turn.call.completed`, `tool.event`, `tool.presentation.started`, `tool.presentation.updated`, `tool.presentation.completed`, `subagent.event`, `status.updated`, `frontend.presentation`, `activity.completed`.
 
 `GlobalEventName` is exactly:
 
@@ -237,6 +239,7 @@ Every event notification is a JSON-RPC 2.0 object with no `id`: `{"jsonrpc":"2.0
 | `turn.chunk` | `{ session_id, agent_id, turn_id, delta, llm_call_id? }`, projected from the real `LlmResponseChunkEvent`; `llm_call_id` stays a raw JSON number and is omitted when absent. |
 | `turn.call.completed` | Exactly `{ session_id, agent_id, turn_id, llm_call_id }` from an accepted real `LlmResponseCompletedEvent` with `Some(llm_call_id)`; no message, text, usage, or finish reason. |
 | `tool.event` | One of `{ topic: "tool.call.started", payload: ToolCallStartedEvent { session_id, agent_id, turn_id, call: ToolCallRequest } }` or `{ topic: "tool.call.completed", payload: ToolCallCompletedEvent { session_id, agent_id, turn_id, result: ToolCallResult, duration_ms: u64 } }`. |
+| `tool.presentation.started`, `tool.presentation.updated`, `tool.presentation.completed` | `ToolPresentation` (`PROTO-API-13`), verified current root agent only |
 | `subagent.event` | One of `{ topic: "agent.subagent.spawned", payload: SubagentSpawnedEvent { session_id, parent_agent_id, child_agent_id, depth: u32, context_mode: ContextMode, task_summary, operation_id? } }` or `{ topic: "agent.subagent.completed", payload: SubagentCompletedEvent { session_id, parent_agent_id, child_agent_id, status: TurnCompletionStatus, output, total_usage: TokenUsage, turn_metrics?, operation_id? } }`. |
 | `status.updated` | The typed `StatusBarUpdatedEvent`: `{ session_id: SessionId \| null, key: String \| null }`; a session selector receives only its exact session ID, and a global selector only `session_id: null`. |
 | `frontend.presentation` | Exactly `{ session_id, presentation: { target, template }, content }` for an explicit session-only Protocol request. `content` is the style-free fallback. Require the selected live session, exact scope and generation, with the same subscription cutoffs, revocation and lossy queue rules. No global, deletion-only, replay, CLI output mirror or command-result route. |
@@ -311,6 +314,16 @@ Every current `DaemonConfig` and `ScheduledTrigger` field is declared under `CQC
   - Every phase MUST be safe after the `run` task already returned `Ok` (natural exit): it returns `Ok(())` promptly without blocking on an exited accept loop, scheduler, connection task, or receiver.
 - No phase may serialize connection/RPC state, mutate `[frontend.daemon]` configuration, rebind or create a listener/socket, or apply a private timeout shorter than the preparation deadline. `shutdown` keeps its existing 5-second per-layer teardown cap for forced/post-checkpoint teardown and Unix-socket cleanup (`DMN-API-01`, `DMN-ACC-04`).
 - **Isolated tests**: `DMN-ACC-11`.
+
+### `DMN-API-06` — Tool presentation
+
+Child inspection returns the optional typed tool presentation from `PROTO-API-06`, never nested bridge bodies. Presentation event delivery requires actual root invocation ancestry as well as root payload identity.
+
+Extend the `DMN-API-03` explicit session allowlist with `tool.presentation.started`, `tool.presentation.updated` and `tool.presentation.completed`. Forward root `PROTO-API-13` snapshots under exact incarnation, lineage, cutoff, unsubscribe and bounded best-effort delivery rules. No global enrollment, implicit subscription, replay or change to raw events.
+
+Add private, read-only `session.tools.list` (session_id, optional cursor and bounded limit) and `session.tools.view` (session_id, execution_id, bounded content paging). Return ordered summaries and explicit detail respectively, including current live work. Recheck live incarnation before delivery. Fail closed on foreign or stale IDs. Resolve references only via `session.subagents.view`. Do not attach, issue operations, publish feedback or include arguments, arbitrary metadata or private provider data. Strict list params: `session_id`, optional `cursor`, `limit`. Strict view params: `session_id`, `execution_id`, optional `offset`, `limit`. Bounds and results follow `PROTO-API-13`.
+
+**`DMN-ACC-22`**: Verify explicit routes, bounds, dropped-update recovery via reads, private detail, stale session rejection and independent raw subscriptions.
 
 ## What It MUST NOT Do
 

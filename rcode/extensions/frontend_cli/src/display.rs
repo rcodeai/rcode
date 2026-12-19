@@ -3,6 +3,11 @@
 //! Spec: CLI-API-03, CLI-API-06
 
 use crate::surface::OutputKind;
+use rcode_protocol::{
+    SessionId, ToolPresentation, ToolPresentationDetail, ToolPresentationMode,
+    ToolPresentationStatus, ToolReference, TOOL_PRESENTATION_LIVE_PREVIEW_MAX_BYTES,
+};
+use std::collections::HashMap;
 
 pub(crate) fn llm_error_notice(message: &str, retryable: bool) -> String {
     if retryable {
@@ -53,6 +58,255 @@ pub(crate) fn tool_completed_notice(
             format!("[tool] {name} ok ({duration_ms} ms)"),
         ))
     }
+}
+
+pub(crate) fn tool_status_label(status: ToolPresentationStatus) -> &'static str {
+    match status {
+        ToolPresentationStatus::Running => "running",
+        ToolPresentationStatus::Succeeded => "succeeded",
+        ToolPresentationStatus::Failed => "failed",
+        ToolPresentationStatus::Cancelled => "cancelled",
+        ToolPresentationStatus::OutcomeUnknown => "outcome unknown",
+    }
+}
+
+pub(crate) fn tool_mode_label(mode: ToolPresentationMode) -> &'static str {
+    match mode {
+        ToolPresentationMode::Inline => "inline",
+        ToolPresentationMode::Collapsible => "collapsible",
+        ToolPresentationMode::Stream => "stream",
+        ToolPresentationMode::Reference => "reference",
+    }
+}
+
+pub(crate) fn tool_display_title(presentation: &ToolPresentation) -> String {
+    single_line_display_text(&presentation.title)
+        .or_else(|| single_line_display_text(&presentation.name))
+        .unwrap_or_else(|| "tool".to_string())
+}
+
+pub(crate) fn tool_display_summary(presentation: &ToolPresentation) -> Option<String> {
+    let summary = single_line_display_text(&presentation.summary)?;
+    let status = tool_status_label(presentation.status);
+    (summary != status && summary != "outcome_unknown").then_some(summary)
+}
+
+pub(crate) fn tool_reference_ids(presentation: &ToolPresentation) -> Vec<String> {
+    presentation
+        .references
+        .iter()
+        .map(|reference| {
+            let ToolReference::Subagent { child_agent_id } = reference;
+            single_line_display_text(&child_agent_id.0)
+                .unwrap_or_else(|| child_agent_id.0.clone())
+        })
+        .collect()
+}
+
+pub(crate) fn stream_preview_content(content: &str) -> (&str, bool) {
+    if content.len() <= TOOL_PRESENTATION_LIVE_PREVIEW_MAX_BYTES {
+        return (content, false);
+    }
+    let mut start = content.len() - TOOL_PRESENTATION_LIVE_PREVIEW_MAX_BYTES;
+    while start < content.len() && !content.is_char_boundary(start) {
+        start += 1;
+    }
+    (&content[start..], start > 0)
+}
+
+#[cfg(feature = "tui")]
+pub(crate) fn tool_presentation_header(presentation: &ToolPresentation) -> String {
+    let mut header = format!(
+        "[tool] {} · {}",
+        tool_display_title(presentation),
+        tool_status_label(presentation.status)
+    );
+    if let Some(summary) = tool_display_summary(presentation) {
+        header.push_str(" · ");
+        header.push_str(&summary);
+    }
+    if let Some(duration_ms) = presentation.duration_ms {
+        header.push_str(&format!(" · {duration_ms} ms"));
+    }
+    if presentation.truncated && presentation.mode != ToolPresentationMode::Reference {
+        header.push_str(" · truncated");
+    }
+    header
+}
+
+fn tool_preview_for_mode(presentation: &ToolPresentation) -> Option<String> {
+    let content = presentation.content.as_deref().filter(|content| !content.is_empty())?;
+    let text = match presentation.mode {
+        ToolPresentationMode::Inline => content,
+        ToolPresentationMode::Stream => stream_preview_content(content).0,
+        ToolPresentationMode::Collapsible | ToolPresentationMode::Reference => return None,
+    };
+    (!text.is_empty()).then(|| text.to_string())
+}
+
+pub(crate) fn plain_tool_presentation(
+    presentation: &ToolPresentation,
+    show_tool_output: bool,
+) -> Option<(OutputKind, String)> {
+    plain_tool_presentation_for(presentation, show_tool_output, true)
+}
+
+fn plain_tool_presentation_for(
+    presentation: &ToolPresentation,
+    show_tool_output: bool,
+    require_root: bool,
+) -> Option<(OutputKind, String)> {
+    if require_root && !presentation.is_root {
+        return None;
+    }
+    let title = tool_display_title(presentation);
+    let mut line = match presentation.status {
+        ToolPresentationStatus::Running => format!("[tool] {title} started"),
+        ToolPresentationStatus::Succeeded => match presentation.duration_ms {
+            Some(duration_ms) => format!("[tool] {title} ok ({duration_ms} ms)"),
+            None => format!("[tool] {title} ok"),
+        },
+        ToolPresentationStatus::Failed => format!("[tool] {title} error"),
+        ToolPresentationStatus::Cancelled => format!("[tool] {title} cancelled"),
+        ToolPresentationStatus::OutcomeUnknown => {
+            format!("[tool] {title} outcome unknown")
+        }
+    };
+    if let Some(summary) = tool_display_summary(presentation) {
+        line.push_str(" · ");
+        line.push_str(&summary);
+    }
+    let kind = if presentation.status == ToolPresentationStatus::Failed {
+        OutputKind::Error
+    } else {
+        OutputKind::Content
+    };
+    if show_tool_output && presentation.mode != ToolPresentationMode::Reference {
+        if let Some(content) = presentation.content.as_deref().filter(|content| !content.is_empty())
+        {
+            if presentation.status == ToolPresentationStatus::Failed {
+                if presentation.mode != ToolPresentationMode::Collapsible {
+                    let snippet = truncate_chars(
+                        &single_line_display_text(content).unwrap_or_default(),
+                        200,
+                    );
+                    if !snippet.is_empty() {
+                        line.push_str(": ");
+                        line.push_str(&snippet);
+                    }
+                }
+            } else if presentation.status != ToolPresentationStatus::Running {
+                if let Some(preview) = tool_preview_for_mode(presentation) {
+                    let snippet = truncate_chars(&preview, 400);
+                    if !snippet.is_empty() {
+                        line.push('\n');
+                        line.push_str(&snippet);
+                    }
+                }
+            }
+        }
+    }
+    if presentation.mode == ToolPresentationMode::Reference {
+        for child in tool_reference_ids(presentation) {
+            line.push_str("\n  child ");
+            line.push_str(&child);
+            line.push_str(" · inspect with /subagent ");
+            line.push_str(&child);
+        }
+    }
+    Some((kind, line))
+}
+
+pub(crate) fn tool_presentation_list_line(presentation: &ToolPresentation) -> String {
+    let mut parts = vec![
+        single_line_display_text(&presentation.execution_id)
+            .unwrap_or_else(|| presentation.execution_id.clone()),
+        tool_display_title(presentation),
+        tool_status_label(presentation.status).to_string(),
+        tool_mode_label(presentation.mode).to_string(),
+    ];
+    if let Some(summary) = tool_display_summary(presentation) {
+        parts.push(summary);
+    }
+    if let Some(duration_ms) = presentation.duration_ms {
+        parts.push(format!("{duration_ms} ms"));
+    }
+    let references = tool_reference_ids(presentation);
+    if !references.is_empty() {
+        parts.push(format!("children: {}", references.join(", ")));
+    }
+    parts.join(" · ")
+}
+
+pub(crate) fn plain_tool_list(rows: &[ToolPresentation]) -> String {
+    if rows.is_empty() {
+        return "no tool presentations in the focused session".to_string();
+    }
+    rows.iter()
+        .map(tool_presentation_list_line)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+pub(crate) fn tool_detail_lines(detail: &ToolPresentationDetail) -> Vec<String> {
+    let presentation = &detail.presentation;
+    let mut lines = vec![
+        format!(
+            "{} · {}",
+            tool_display_title(presentation),
+            single_line_display_text(&presentation.execution_id)
+                .unwrap_or_else(|| presentation.execution_id.clone())
+        ),
+        format!(
+            "status: {} · mode: {}",
+            tool_status_label(presentation.status),
+            tool_mode_label(presentation.mode)
+        ),
+    ];
+    if let Some(summary) = tool_display_summary(presentation) {
+        lines.push(format!("summary: {summary}"));
+    }
+    if let Some(duration_ms) = presentation.duration_ms {
+        lines.push(format!("duration: {duration_ms} ms"));
+    }
+    if presentation.truncated
+        && presentation.mode != ToolPresentationMode::Reference
+    {
+        lines.push("truncated: yes".to_string());
+    }
+    let references = tool_reference_ids(presentation);
+    if presentation.mode == ToolPresentationMode::Reference {
+        lines.push("references:".to_string());
+        if references.is_empty() {
+            lines.push("  (no child references)".to_string());
+        } else {
+            for child in references {
+                lines.push(format!("  child {child} · inspect with /subagent {child}"));
+            }
+        }
+        return lines;
+    }
+    if !references.is_empty() {
+        lines.push("references:".to_string());
+        for child in references {
+            lines.push(format!("  child {child} · inspect with /subagent {child}"));
+        }
+    }
+    match presentation.content.as_deref() {
+        Some(content) if !content.is_empty() => {
+            lines.push("content:".to_string());
+            lines.push(content.to_string());
+        }
+        _ if detail.next_offset.is_some() => {
+            lines.push("(content continues; reopen to load more)".to_string());
+        }
+        _ => lines.push("(no content)".to_string()),
+    }
+    lines
+}
+
+pub(crate) fn plain_tool_detail(detail: &ToolPresentationDetail) -> String {
+    tool_detail_lines(detail).join("\n")
 }
 
 pub(crate) fn truncate_chars(text: &str, max_chars: usize) -> String {
@@ -121,6 +375,53 @@ pub(crate) fn plain_subagent_summary(summary: &rcode_protocol::SubagentSummary) 
     parts.join(" · ")
 }
 
+#[derive(Default)]
+struct PlainChildToolState {
+    latest: Option<ToolPresentation>,
+    printed_start: bool,
+    printed_terminal: bool,
+}
+
+fn append_plain_child_tool_presentation(
+    lines: &mut Vec<String>,
+    presentation: &ToolPresentation,
+    show_tool_output: bool,
+    states: &mut HashMap<String, PlainChildToolState>,
+) {
+    if presentation.execution_id.is_empty() {
+        return;
+    }
+    let state = states
+        .entry(presentation.execution_id.clone())
+        .or_default();
+    if let Some(latest) = state.latest.as_ref() {
+        if !latest.accepts(presentation) {
+            return;
+        }
+    }
+    let running = presentation.status == ToolPresentationStatus::Running;
+    let should_print = if running {
+        !state.printed_start
+    } else {
+        !state.printed_terminal
+    };
+    if running {
+        state.printed_start = true;
+    } else {
+        state.printed_terminal = true;
+    }
+    state.latest = Some(presentation.clone());
+    if should_print {
+        if let Some((_, text)) =
+            plain_tool_presentation_for(presentation, show_tool_output, false)
+        {
+            if !text.is_empty() {
+                lines.push(text);
+            }
+        }
+    }
+}
+
 pub(crate) fn plain_subagent_view(
     view: &rcode_protocol::SubagentView,
     show_thinking: bool,
@@ -133,7 +434,42 @@ pub(crate) fn plain_subagent_view(
         message: &SubagentMessage,
         show_thinking: bool,
         show_tool_output: bool,
+        tool_states: &mut HashMap<String, PlainChildToolState>,
     ) {
+        if message.role == Role::Tool {
+            match message.presentation.as_ref() {
+                Some(presentation) => append_plain_child_tool_presentation(
+                    lines,
+                    presentation,
+                    show_tool_output,
+                    tool_states,
+                ),
+                None => {
+                    let dialog = message.to_dialog();
+                    if let Some(presentation) = ToolPresentation::history(
+                        &SessionId(String::new()),
+                        std::slice::from_ref(&dialog),
+                    )
+                    .into_iter()
+                    .next()
+                    {
+                        if let Some((_, text)) =
+                            plain_tool_presentation_for(&presentation, show_tool_output, false)
+                        {
+                            if !text.is_empty() {
+                                lines.push(text);
+                            }
+                        }
+                    }
+                }
+            }
+            if show_thinking {
+                if let Some(thinking) = message.thinking.as_ref() {
+                    lines.push(format!("thinking: {}", thinking.text));
+                }
+            }
+            return;
+        }
         let role = match message.role {
             Role::Assistant => "assistant",
             Role::User => "user",
@@ -176,14 +512,25 @@ pub(crate) fn plain_subagent_view(
     if view.truncated {
         lines.push("Child display was truncated".to_string());
     }
+    let mut tool_states = HashMap::new();
     for message in &view.messages {
-        append_message(&mut lines, message, show_thinking, show_tool_output);
+        append_message(
+            &mut lines,
+            message,
+            show_thinking,
+            show_tool_output,
+            &mut tool_states,
+        );
     }
     for activity in &view.live {
         match activity {
-            SubagentActivity::Message(message) => {
-                append_message(&mut lines, message, show_thinking, show_tool_output)
-            }
+            SubagentActivity::Message(message) => append_message(
+                &mut lines,
+                message,
+                show_thinking,
+                show_tool_output,
+                &mut tool_states,
+            ),
             SubagentActivity::Thinking(text) if show_thinking => {
                 lines.push(format!("thinking: {text}"))
             }
@@ -192,33 +539,61 @@ pub(crate) fn plain_subagent_view(
             SubagentActivity::Error(message) => {
                 lines.push(llm_error_notice(message, false));
             }
-            SubagentActivity::ToolStarted { name, .. } if show_tool_output => {
-                lines.push(tool_started_notice(name));
-            }
-            SubagentActivity::ToolStarted { .. } => {}
+            SubagentActivity::ToolStarted {
+                name, presentation, ..
+            } => match presentation {
+                Some(presentation) => append_plain_child_tool_presentation(
+                    &mut lines,
+                    presentation,
+                    show_tool_output,
+                    &mut tool_states,
+                ),
+                None if show_tool_output => lines.push(tool_started_notice(name)),
+                None => {}
+            },
             SubagentActivity::ToolChunk {
-                call_id, text, ..
-            } if show_tool_output => lines.push(format!("[tool] {call_id}: {text}")),
-            SubagentActivity::ToolChunk { .. } => {}
+                call_id,
+                text,
+                presentation,
+                ..
+            } => match presentation {
+                Some(presentation) => append_plain_child_tool_presentation(
+                    &mut lines,
+                    presentation,
+                    show_tool_output,
+                    &mut tool_states,
+                ),
+                None if show_tool_output => lines.push(format!("[tool] {call_id}: {text}")),
+                None => {}
+            },
             SubagentActivity::ToolCompleted {
                 name,
                 is_error,
                 content,
                 duration_ms,
                 delegated,
+                presentation,
                 ..
-            } => {
-                if let Some((_, notice)) = tool_completed_notice(
-                    name,
-                    *is_error,
-                    content,
-                    *duration_ms,
+            } => match presentation {
+                Some(presentation) => append_plain_child_tool_presentation(
+                    &mut lines,
+                    presentation,
                     show_tool_output,
-                    *delegated,
-                ) {
-                    lines.push(notice);
+                    &mut tool_states,
+                ),
+                None => {
+                    if let Some((_, notice)) = tool_completed_notice(
+                        name,
+                        *is_error,
+                        content,
+                        *duration_ms,
+                        show_tool_output,
+                        *delegated,
+                    ) {
+                        lines.push(notice);
+                    }
                 }
-            }
+            },
         }
     }
     lines.join("\n")
@@ -226,20 +601,58 @@ pub(crate) fn plain_subagent_view(
 
 #[cfg(test)]
 mod tests {
-    use super::plain_subagent_summary;
-    use rcode_protocol::{AgentId, ContextMode, SubagentSummary};
+    use super::{plain_subagent_summary, plain_subagent_view, plain_tool_presentation};
+    use crate::surface::OutputKind;
+    use rcode_protocol::{
+        AgentId, ContextMode, Role, SessionId, SubagentActivity, SubagentMessage,
+        SubagentSummary, SubagentView, ToolPresentation, ToolPresentationMode,
+        ToolPresentationStatus, ToolReference, TurnId,
+    };
 
-    #[test]
-    fn plain_subagent_summary_prefers_title_then_safe_task_fallback() {
-        let mut summary = SubagentSummary {
+    fn test_presentation(
+        execution_id: &str,
+        mode: ToolPresentationMode,
+        status: ToolPresentationStatus,
+        revision: u64,
+        content: &str,
+        is_root: bool,
+    ) -> ToolPresentation {
+        ToolPresentation {
+            session_id: SessionId::new("s-1"),
+            agent_id: AgentId::new("agent-1"),
+            turn_id: TurnId::new("t-1"),
+            execution_id: execution_id.to_string(),
+            call_id: format!("call-{execution_id}"),
+            name: "shell".to_string(),
+            title: "Shell".to_string(),
+            summary: String::new(),
+            is_root,
+            truncated: false,
+            revision,
+            mode,
+            status,
+            references: Vec::new(),
+            parent_execution_id: None,
+            content: Some(content.to_string()),
+            duration_ms: Some(4),
+        }
+    }
+
+    fn test_summary() -> SubagentSummary {
+        SubagentSummary {
             child_agent_id: AgentId::new("child-1"),
             parent_agent_id: AgentId::new("parent-1"),
-            title: Some(" Child\n title ".to_string()),
             role: Some(" writer\trole ".to_string()),
+            title: Some(" Child\n title ".to_string()),
             context_mode: ContextMode::ForkedSnapshot,
             running: true,
             task_summary: Some("task summary".to_string()),
-        };
+        }
+    }
+
+    #[test]
+    fn plain_subagent_summary_prefers_title_then_safe_task_fallback() {
+        let mut summary = test_summary();
 
         assert_eq!(
             plain_subagent_summary(&summary),
@@ -257,6 +670,204 @@ mod tests {
         assert_eq!(
             plain_subagent_summary(&summary),
             "writer role · running · child-1"
+        );
+    }
+
+    #[test]
+    fn plain_tool_presentation_hides_failed_collapsible_and_reference_bodies() {
+        let mut failed_collapsible = test_presentation(
+            "exec-fail-collapsible",
+            ToolPresentationMode::Collapsible,
+            ToolPresentationStatus::Failed,
+            1,
+            "collapsible secret body",
+            true,
+        );
+        failed_collapsible.summary = "permission denied".to_string();
+        let (kind, text) = plain_tool_presentation(&failed_collapsible, true)
+            .expect("root failed collapsible presentation renders");
+        assert_eq!(kind, OutputKind::Error);
+        assert!(text.contains("[tool] Shell error · permission denied"), "{text}");
+        assert!(!text.contains("collapsible secret body"), "{text}");
+
+        let failed_inline = test_presentation(
+            "exec-fail-inline",
+            ToolPresentationMode::Inline,
+            ToolPresentationStatus::Failed,
+            1,
+            "inline failure detail",
+            true,
+        );
+        let (_, text) = plain_tool_presentation(&failed_inline, true)
+            .expect("root failed inline presentation renders");
+        assert!(text.contains("inline failure detail"), "{text}");
+
+        let mut reference = test_presentation(
+            "exec-reference",
+            ToolPresentationMode::Reference,
+            ToolPresentationStatus::Succeeded,
+            1,
+            "presentation bridge body",
+            true,
+        );
+        reference.name = "subagent".to_string();
+        reference.title = "Subagent".to_string();
+        reference.references = vec![ToolReference::Subagent {
+            child_agent_id: AgentId::new("child-2"),
+        }];
+        let (_, text) = plain_tool_presentation(&reference, true)
+            .expect("root reference presentation renders");
+        assert!(
+            text.contains("  child child-2 · inspect with /subagent child-2"),
+            "{text}"
+        );
+        assert!(!text.contains("presentation bridge body"), "{text}");
+
+        let child_scoped = test_presentation(
+            "exec-child",
+            ToolPresentationMode::Inline,
+            ToolPresentationStatus::Succeeded,
+            1,
+            "child body",
+            false,
+        );
+        assert!(plain_tool_presentation(&child_scoped, true).is_none());
+    }
+
+    #[test]
+    fn plain_subagent_view_uses_typed_presentations_and_merges_live_updates() {
+        let mut reference = test_presentation(
+            "exec-reference",
+            ToolPresentationMode::Reference,
+            ToolPresentationStatus::Succeeded,
+            1,
+            "PRESENTATION BRIDGE BODY",
+            false,
+        );
+        reference.name = "subagent".to_string();
+        reference.title = "Subagent".to_string();
+        reference.references = vec![ToolReference::Subagent {
+            child_agent_id: AgentId::new("child-2"),
+        }];
+        let historical_reference = SubagentMessage {
+            role: Role::Tool,
+            content: "BRIDGE LEAK BODY".to_string(),
+            tool_call_names: Vec::new(),
+            thinking: None,
+            anchor: None,
+            presentation: Some(reference),
+        };
+        let legacy_tool = SubagentMessage {
+            role: Role::Tool,
+            content: "LEGACY RAW BODY".to_string(),
+            tool_call_names: Vec::new(),
+            thinking: None,
+            anchor: None,
+            presentation: None,
+        };
+        let started = test_presentation(
+            "exec-live",
+            ToolPresentationMode::Inline,
+            ToolPresentationStatus::Running,
+            0,
+            "starting preview",
+            false,
+        );
+        let chunk = test_presentation(
+            "exec-live",
+            ToolPresentationMode::Inline,
+            ToolPresentationStatus::Running,
+            1,
+            "PARTIAL BRIDGE BODY",
+            false,
+        );
+        let completed = test_presentation(
+            "exec-live",
+            ToolPresentationMode::Inline,
+            ToolPresentationStatus::Succeeded,
+            2,
+            "final body",
+            false,
+        );
+        let view = SubagentView {
+            summary: test_summary(),
+            messages: vec![
+                SubagentMessage {
+                    role: Role::Assistant,
+                    content: "working".to_string(),
+                    tool_call_names: Vec::new(),
+                    thinking: None,
+                    anchor: None,
+                    presentation: None,
+                },
+                historical_reference,
+                legacy_tool,
+            ],
+            live: vec![
+                SubagentActivity::ToolStarted {
+                    call_id: started.call_id.clone(),
+                    name: started.name.clone(),
+                    presentation: Some(started),
+                },
+                SubagentActivity::ToolChunk {
+                    call_id: chunk.call_id.clone(),
+                    stream: "stdout".to_string(),
+                    text: "RAW CHUNK LEAK".to_string(),
+                    presentation: Some(chunk.clone()),
+                },
+                SubagentActivity::ToolChunk {
+                    call_id: chunk.call_id.clone(),
+                    stream: "stdout".to_string(),
+                    text: "RAW CHUNK LEAK".to_string(),
+                    presentation: Some(chunk),
+                },
+                SubagentActivity::ToolCompleted {
+                    call_id: completed.call_id.clone(),
+                    name: completed.name.clone(),
+                    is_error: false,
+                    content: "raw completion bridge".to_string(),
+                    truncated: false,
+                    duration_ms: 4,
+                    delegated: false,
+                    presentation: Some(completed),
+                },
+            ],
+            metrics: Vec::new(),
+            truncated: false,
+        };
+
+        let output = plain_subagent_view(&view, false, true);
+        assert!(output.contains("assistant: working"), "{output}");
+        assert!(
+            output.contains("  child child-2 · inspect with /subagent child-2"),
+            "{output}"
+        );
+        assert_eq!(output.matches("[tool] Shell started").count(), 1, "{output}");
+        assert_eq!(
+            output.matches("[tool] Shell ok (4 ms)").count(),
+            1,
+            "{output}"
+        );
+        assert!(output.contains("[tool] tool ok"), "{output}");
+        assert!(output.contains("final body"), "{output}");
+        for leaked in [
+            "BRIDGE LEAK BODY",
+            "PRESENTATION BRIDGE BODY",
+            "PARTIAL BRIDGE BODY",
+            "RAW CHUNK LEAK",
+            "raw completion bridge",
+            "LEGACY RAW BODY",
+        ] {
+            assert!(!output.contains(leaked), "{leaked} leaked into: {output}");
+        }
+
+        let hidden = plain_subagent_view(&view, false, false);
+        assert!(hidden.contains("[tool] Shell started"), "{hidden}");
+        assert!(hidden.contains("[tool] Shell ok (4 ms)"), "{hidden}");
+        assert!(!hidden.contains("final body"), "{hidden}");
+        assert!(
+            hidden.contains("  child child-2 · inspect with /subagent child-2"),
+            "{hidden}"
         );
     }
 }

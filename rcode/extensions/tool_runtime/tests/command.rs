@@ -18,7 +18,9 @@ use rcode_protocol::{
     ToolExecuteHookPayload, ToolRegistry, TurnId,
 };
 #[cfg(unix)]
-use rcode_protocol::{keys, ChildDisplayEvent, ChildDisplaySink, ToolFeedback};
+use rcode_protocol::{
+    keys, ChildDisplayEvent, ChildDisplaySink, ToolFeedback, ToolPresentationMode,
+};
 use serde_json::json;
 #[cfg(unix)]
 use std::sync::{Arc, Mutex};
@@ -32,13 +34,23 @@ const RENAMED_COMMAND_NAME: &str = "execute_command_renamed";
 #[cfg(unix)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum CapturedToolDisplayEvent {
-    Started { call_id: String, name: String },
-    Chunk { call_id: String, stream: String, text: String },
+    Started {
+        call_id: String,
+        name: String,
+        presentation_mode: Option<ToolPresentationMode>,
+    },
+    Chunk {
+        call_id: String,
+        stream: String,
+        text: String,
+        presentation_mode: Option<ToolPresentationMode>,
+    },
     Completed {
         call_id: String,
         output: String,
         is_error: bool,
         delegated: bool,
+        presentation_mode: Option<ToolPresentationMode>,
     },
 }
 
@@ -50,21 +62,30 @@ struct CapturingChildDisplaySink(Mutex<Vec<CapturedToolDisplayEvent>>);
 impl ChildDisplaySink for CapturingChildDisplaySink {
     fn record(&self, event: ChildDisplayEvent<'_>) {
         let captured = match event {
-            ChildDisplayEvent::ToolStarted(event) => CapturedToolDisplayEvent::Started {
-                call_id: event.call.id.clone(),
-                name: event.call.name.clone(),
-            },
-            ChildDisplayEvent::ToolChunk(event) => CapturedToolDisplayEvent::Chunk {
-                call_id: event.call_id.clone(),
-                stream: event.stream.clone(),
-                text: event.chunk.clone(),
-            },
-            ChildDisplayEvent::ToolCompleted(event) => CapturedToolDisplayEvent::Completed {
-                call_id: event.result.call_id.clone(),
-                output: event.result.output.clone(),
-                is_error: event.result.is_error,
-                delegated: event.feedback == ToolFeedback::Delegated,
-            },
+            ChildDisplayEvent::ToolStarted { event, presentation } => {
+                CapturedToolDisplayEvent::Started {
+                    call_id: event.call.id.clone(),
+                    name: event.call.name.clone(),
+                    presentation_mode: presentation.map(|presentation| presentation.mode),
+                }
+            }
+            ChildDisplayEvent::ToolChunk { event, presentation } => {
+                CapturedToolDisplayEvent::Chunk {
+                    call_id: event.call_id.clone(),
+                    stream: event.stream.clone(),
+                    text: event.chunk.clone(),
+                    presentation_mode: presentation.map(|presentation| presentation.mode),
+                }
+            }
+            ChildDisplayEvent::ToolCompleted { event, presentation } => {
+                CapturedToolDisplayEvent::Completed {
+                    call_id: event.result.call_id.clone(),
+                    output: event.result.output.clone(),
+                    is_error: event.result.is_error,
+                    delegated: event.feedback == ToolFeedback::Delegated,
+                    presentation_mode: presentation.map(|presentation| presentation.mode),
+                }
+            }
             _ => return,
         };
         self.0.lock().expect("display sink lock").push(captured);
@@ -776,6 +797,7 @@ async fn child_display_sink_captures_command_start_chunks_and_success_and_error_
                 Some(&CapturedToolDisplayEvent::Started {
                     call_id: call_id.to_string(),
                     name: "execute_command".to_string(),
+                    presentation_mode: Some(ToolPresentationMode::Stream),
                 })
             );
             assert_eq!(
@@ -785,6 +807,7 @@ async fn child_display_sink_captures_command_start_chunks_and_success_and_error_
                     output: result_output.to_string(),
                     is_error,
                     delegated: false,
+                    presentation_mode: Some(ToolPresentationMode::Stream),
                 })
             );
             let chunks = events[1..events.len() - 1]
@@ -794,9 +817,11 @@ async fn child_display_sink_captures_command_start_chunks_and_success_and_error_
                         call_id: chunk_call_id,
                         stream,
                         text,
+                        presentation_mode,
                     } => {
                         assert_eq!(chunk_call_id, call_id);
                         assert_eq!(stream, "stdout");
+                        assert_eq!(*presentation_mode, Some(ToolPresentationMode::Stream));
                         text.as_str()
                     }
                     event => panic!("unexpected event between start and completion: {event:?}"),
@@ -844,6 +869,66 @@ async fn child_display_sink_captures_command_start_chunks_and_success_and_error_
         &failure[0].output,
         true,
     );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn direct_command_chunk_capture_without_handle_has_no_presentation() {
+    let temp = TempDir::new().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir(&workspace).expect("workspace dir");
+    let (root, _) = common::initialized(section_with(
+        &workspace,
+        json!({
+            "allowed_commands": ["sh"],
+            "max_output_bytes": 4_096,
+            "default_timeout_ms": 30_000
+        }),
+    ))
+    .await;
+    let caller = caller(&root);
+    let sink = Arc::new(CapturingChildDisplaySink::default());
+    caller.set_local(
+        &keys::CHILD_DISPLAY_SINK,
+        sink.clone() as Arc<dyn ChildDisplaySink>,
+    );
+    let tool = common::registry(&root)
+        .get("execute_command")
+        .expect("execute_command tool");
+    let mut arguments = call(
+        "direct-capture",
+        "execute_command",
+        json!({"program": "sh", "args": ["-c", "printf direct"]}),
+    )
+    .arguments;
+    arguments.insert("__rcode_call_id".to_string(), json!("direct-capture"));
+    let policy = workspace_policy(&caller);
+    let output = tool
+        .execute(&caller, &policy, arguments)
+        .await
+        .expect("direct command");
+    assert_eq!(output, "direct");
+
+    let events = std::mem::take(&mut *sink.0.lock().expect("display sink lock"));
+    assert!(!events.is_empty(), "expected direct command chunks");
+    let mut text = String::new();
+    for event in &events {
+        match event {
+            CapturedToolDisplayEvent::Chunk {
+                call_id,
+                stream,
+                text: chunk,
+                presentation_mode,
+            } => {
+                assert_eq!(call_id, "direct-capture");
+                assert_eq!(stream, "stdout");
+                assert_eq!(*presentation_mode, None);
+                text.push_str(chunk);
+            }
+            other => panic!("unexpected direct capture event: {other:?}"),
+        }
+    }
+    assert_eq!(text, "direct");
 }
 
 #[cfg(unix)]

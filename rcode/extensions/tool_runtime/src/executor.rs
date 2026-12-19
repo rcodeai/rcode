@@ -16,12 +16,29 @@ use rcode_protocol::{
     hooks, keys, topics, AgentId, ChildDisplayEvent, SessionId, Tool, ToolBatchCompletedEvent,
     ToolBatchRequestedEvent, ToolCallCompletedEvent, ToolCallRequest, ToolCallResult,
     ToolCallStartedEvent, ToolErrorHookPayload, ToolExecuteHookPayload, ToolExecutor,
-    ToolFeedback, ToolRegistry, ToolResultHookPayload, TurnId,
+    ToolFeedback, ToolPresentation, ToolPresentationHandle, ToolPresentationMode,
+    ToolPresentationOwner, ToolPresentationStatus, ToolRegistry, ToolResultHookPayload, TurnId,
 };
 use serde_json::Value;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
+
+static NEXT_STANDALONE_EXECUTION_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_standalone_execution_id() -> String {
+    let sequence = NEXT_STANDALONE_EXECUTION_ID.fetch_add(1, Ordering::Relaxed);
+    format!("standalone-tool-{sequence}")
+}
+
+async fn publish_presentation_start(scope: &Scope, presentation: &ToolPresentationHandle) {
+    events::publish_presentation(
+        scope,
+        &topics::TOOL_PRESENTATION_STARTED,
+        presentation.snapshot(),
+    )
+    .await;
+}
 
 /// Immutable identity and effective tool allowlist captured once per batch.
 struct CallerContext {
@@ -29,6 +46,7 @@ struct CallerContext {
     agent_id: AgentId,
     turn_id: TurnId,
     allowed_tools: Option<Vec<String>>,
+    is_root: bool,
 }
 
 impl CallerContext {
@@ -39,12 +57,14 @@ impl CallerContext {
         let agent = events::require_agent_context(scope)?;
         let turn = events::require_turn_state(scope)?;
         let identity = Identity::from_states(&agent, &turn);
+        let is_root = agent.depth == 0;
         let allowed_tools = agent.allowed_tools;
         Ok(Self {
             session_id: identity.session_id,
             agent_id: identity.agent_id,
             turn_id: identity.turn_id,
             allowed_tools,
+            is_root,
         })
     }
 }
@@ -162,7 +182,111 @@ impl ToolExecutor for ToolRuntimeExecutor {
         calls: Vec<ToolCallRequest>,
     ) -> CoreResult<Vec<ToolCallResult>> {
         let caller = CallerContext::from_scope(scope)?;
+        let owners = calls
+            .iter()
+            .map(|call| {
+                ToolPresentationOwner::new(ToolPresentation::running(
+                    caller.session_id.clone(),
+                    caller.agent_id.clone(),
+                    caller.turn_id.clone(),
+                    next_standalone_execution_id(),
+                    None,
+                    caller.is_root,
+                    call,
+                ))
+            })
+            .collect::<Vec<_>>();
+        let presentations = owners
+            .iter()
+            .map(ToolPresentationOwner::handle)
+            .collect::<Vec<_>>();
+        self.execute_batch_with_presentations(
+            scope,
+            caller,
+            batch_id,
+            calls,
+            presentations,
+            Some(owners),
+        )
+        .await
+    }
 
+    async fn execute_batch_presented(
+        &self,
+        scope: &Scope,
+        batch_id: String,
+        calls: Vec<ToolCallRequest>,
+        presentations: Vec<ToolPresentationHandle>,
+    ) -> CoreResult<Vec<ToolCallResult>> {
+        let caller = CallerContext::from_scope(scope)?;
+        validate_presented_batch(&caller, &calls, &presentations)?;
+        self.execute_batch_with_presentations(
+            scope,
+            caller,
+            batch_id,
+            calls,
+            presentations,
+            None,
+        )
+        .await
+    }
+}
+
+fn presentation_binding_error(message: &str) -> CoreError {
+    CoreError::External {
+        extension: "rcode-tool-runtime".to_string(),
+        message: message.to_string(),
+    }
+}
+
+fn validate_presented_batch(
+    caller: &CallerContext,
+    calls: &[ToolCallRequest],
+    presentations: &[ToolPresentationHandle],
+) -> CoreResult<()> {
+    if presentations.len() != calls.len() {
+        return Err(presentation_binding_error(
+            "presentation handle count must match call count",
+        ));
+    }
+    for (call, presentation) in calls.iter().zip(presentations) {
+        let snapshot = presentation.snapshot();
+        if snapshot.session_id != caller.session_id
+            || snapshot.agent_id != caller.agent_id
+            || snapshot.turn_id != caller.turn_id
+            || snapshot.call_id != call.id
+            || snapshot.name != call.name
+            || snapshot.execution_id.is_empty()
+            || snapshot.status != ToolPresentationStatus::Running
+        {
+            return Err(presentation_binding_error(
+                "tool presentation handle does not match its call identity",
+            ));
+        }
+    }
+    for (index, presentation) in presentations.iter().enumerate() {
+        if presentations[index + 1..]
+            .iter()
+            .any(|other| presentation.same_invocation(other))
+        {
+            return Err(presentation_binding_error(
+                "duplicate tool presentation handle",
+            ));
+        }
+    }
+    Ok(())
+}
+
+impl ToolRuntimeExecutor {
+    async fn execute_batch_with_presentations(
+        &self,
+        scope: &Scope,
+        caller: CallerContext,
+        batch_id: String,
+        calls: Vec<ToolCallRequest>,
+        presentations: Vec<ToolPresentationHandle>,
+        owners: Option<Vec<ToolPresentationOwner>>,
+    ) -> CoreResult<Vec<ToolCallResult>> {
         self.publish(
             scope,
             &topics::TOOL_BATCH_REQUESTED,
@@ -179,10 +303,34 @@ impl ToolExecutor for ToolRuntimeExecutor {
         let max_parallel = self.max_parallel_calls.load(Ordering::Relaxed).max(1);
         let expected = calls.len();
         let caller = &caller;
-        let ordered = stream::iter(calls.into_iter().enumerate().map(|(index, call)| {
-            let caller = caller;
-            async move { (index, self.execute_call(scope, caller, call).await) }
-        }))
+        let owners = match owners {
+            Some(owners) => owners.into_iter().map(Some).collect::<Vec<_>>(),
+            None => (0..expected).map(|_| None).collect::<Vec<_>>(),
+        };
+        let pairs = calls
+            .into_iter()
+            .zip(presentations)
+            .zip(owners)
+            .map(|((call, presentation), owner)| (call, presentation, owner))
+            .collect::<Vec<_>>();
+        let ordered = stream::iter(pairs.into_iter().enumerate().map(
+            |(index, (call, presentation, owner))| {
+                let caller = caller;
+                async move {
+                    (
+                        index,
+                        self.execute_call_with_presentation(
+                            scope,
+                            caller,
+                            call,
+                            presentation,
+                            owner,
+                        )
+                        .await,
+                    )
+                }
+            },
+        ))
         .buffered(max_parallel)
         .collect::<Vec<_>>()
         .await;
@@ -209,47 +357,77 @@ impl ToolExecutor for ToolRuntimeExecutor {
 
         Ok(results)
     }
-}
 
-impl ToolRuntimeExecutor {
+    async fn execute_call_with_presentation(
+        &self,
+        scope: &Scope,
+        caller: &CallerContext,
+        call: ToolCallRequest,
+        presentation: ToolPresentationHandle,
+        owner: Option<ToolPresentationOwner>,
+    ) -> ToolCallResult {
+        let (result, status) = self
+            .execute_call(scope, caller, call, presentation)
+            .await;
+        if let Some(owner) = owner {
+            if let Some(snapshot) = owner.finish(status, Some(&result)) {
+                events::publish_presentation(
+                    scope,
+                    &topics::TOOL_PRESENTATION_COMPLETED,
+                    snapshot,
+                )
+                .await;
+            }
+        }
+        result
+    }
+
     async fn execute_call(
         &self,
         scope: &Scope,
         caller: &CallerContext,
         call: ToolCallRequest,
-    ) -> ToolCallResult {
+        presentation: ToolPresentationHandle,
+    ) -> (ToolCallResult, ToolPresentationStatus) {
         let started = Instant::now();
-        let ToolCallRequest { id, name, arguments } = call;
 
         let registry = scope
             .service::<ToolRegistry>()
             .unwrap_or_else(|| Arc::clone(&self.registry));
-        let Some((tool, definition)) = registry.get_with_definition(&name) else {
+        let resolved = registry.get_with_definition(&call.name);
+        let Some((tool, definition)) = resolved else {
+            publish_presentation_start(scope, &presentation).await;
             return self
                 .reject_pre_capture(
                     scope,
                     caller,
-                    &id,
-                    &name,
-                    format!("unknown tool '{name}'"),
+                    &presentation,
+                    &call.id,
+                    &call.name,
+                    format!("unknown tool '{}'", call.name),
                     started,
+                    ToolPresentationStatus::Failed,
                 )
                 .await;
         };
+        let ToolCallRequest { id, name, arguments } = call;
         // A child scope may shadow the registry service with a foreign tool under the reserved
         // name; name equality alone must never grant it the built-in's internal context.
         let is_bound_command = Arc::ptr_eq(&tool, &self.command_tool);
 
         if let Some(allowed) = caller.allowed_tools.as_ref() {
             if !allowed.iter().any(|allowed_name| allowed_name == &name) {
+                publish_presentation_start(scope, &presentation).await;
                 return self
                     .reject_pre_capture(
                         scope,
                         caller,
+                        &presentation,
                         &id,
                         &name,
                         format!("tool '{name}' is not allowed for this agent"),
                         started,
+                        ToolPresentationStatus::Failed,
                     )
                     .await;
             }
@@ -258,24 +436,33 @@ impl ToolRuntimeExecutor {
         let arguments = match definition.normalize_arguments(arguments) {
             Ok(arguments) => arguments,
             Err(reason) => {
+                publish_presentation_start(scope, &presentation).await;
                 return self
                     .reject_pre_capture(
                         scope,
                         caller,
+                        &presentation,
                         &id,
                         &name,
                         format!("invalid arguments for tool '{name}': {reason}"),
                         started,
+                        ToolPresentationStatus::Failed,
                     )
                     .await;
             }
         };
 
+        let call = ToolCallRequest { id, name, arguments };
+        // Custom display hints are consulted only after authorization and argument normalization;
+        // rejected calls keep the generic collapsible start snapshot.
+        presentation.configure(tool.presentation(&call));
+        publish_presentation_start(scope, &presentation).await;
+
         let mut before = ToolExecuteHookPayload {
             session_id: caller.session_id.clone(),
             agent_id: caller.agent_id.clone(),
             turn_id: caller.turn_id.clone(),
-            call: ToolCallRequest { id, name, arguments },
+            call,
             short_circuit_result: None,
         };
         match scope
@@ -297,25 +484,33 @@ impl ToolRuntimeExecutor {
                         truncated: false,
                     }
                 });
+                let status = if result.is_error {
+                    ToolPresentationStatus::Failed
+                } else {
+                    ToolPresentationStatus::Succeeded
+                };
                 self.publish_completed(
                     scope,
                     caller,
+                    &presentation,
                     result.clone(),
                     started,
                     ToolFeedback::Standard,
                 )
-                    .await;
-                return result;
+                .await;
+                return (result, status);
             }
             Err(error) => {
                 return self
                     .reject_pre_capture(
                         scope,
                         caller,
+                        &presentation,
                         &before.call.id,
                         &before.call.name,
                         format!("tool.before_execute hook failed: {error}"),
                         started,
+                        ToolPresentationStatus::Failed,
                     )
                     .await;
             }
@@ -329,10 +524,12 @@ impl ToolRuntimeExecutor {
                         .reject_pre_capture(
                             scope,
                             caller,
+                            &presentation,
                             &id,
                             &name,
                             format!("invalid arguments for tool '{name}': {reason}"),
                             started,
+                            ToolPresentationStatus::Failed,
                         )
                         .await;
                 }
@@ -348,7 +545,14 @@ impl ToolRuntimeExecutor {
             turn_id: caller.turn_id.clone(),
             call: call.clone(),
         };
-        events::record_child_display(scope, ChildDisplayEvent::ToolStarted(&started_event));
+        let started_presentation = events::capture_presentation_snapshot(&presentation);
+        events::record_child_display(
+            scope,
+            ChildDisplayEvent::ToolStarted {
+                event: &started_event,
+                presentation: Some(&started_presentation),
+            },
+        );
         self.publish(scope, &topics::TOOL_CALL_STARTED, started_event)
             .await;
 
@@ -360,10 +564,12 @@ impl ToolRuntimeExecutor {
                     .reject_pre_capture(
                         scope,
                         caller,
+                        &presentation,
                         &call.id,
                         &call.name,
                         "workspace policy is not initialized".to_string(),
                         started,
+                        ToolPresentationStatus::Failed,
                     )
                     .await;
             }
@@ -372,10 +578,12 @@ impl ToolRuntimeExecutor {
                     .reject_pre_capture(
                         scope,
                         caller,
+                        &presentation,
                         &call.id,
                         &call.name,
                         format!("failed to read the workspace policy: {error}"),
                         started,
+                        ToolPresentationStatus::Failed,
                     )
                     .await;
             }
@@ -392,11 +600,13 @@ impl ToolRuntimeExecutor {
                         .reject_post_capture(
                             scope,
                             caller,
+                            &presentation,
                             &call.id,
                             &call.name,
                             format!("failed to read session metadata: {error}"),
                             started,
                             workspace_policy.max_output_bytes,
+                            ToolPresentationStatus::Failed,
                         )
                         .await;
                 }
@@ -408,11 +618,13 @@ impl ToolRuntimeExecutor {
                 .reject_post_capture(
                     scope,
                     caller,
+                    &presentation,
                     &call.id,
                     &call.name,
                     error.to_string(),
                     started,
                     workspace_policy.max_output_bytes,
+                    ToolPresentationStatus::Failed,
                 )
                 .await;
         }
@@ -432,19 +644,30 @@ impl ToolRuntimeExecutor {
         }
 
         let policy = &workspace_policy;
+        let execution_presentation = presentation.clone();
         let executed = {
             let invocation = async move {
                 match subagent_dispatch {
                     Some(SubagentToolDispatch::SpawnSubagent(bridge)) => bridge
-                        .execute_for_runtime(scope, policy, arguments)
+                        .execute_for_runtime_presented(
+                            scope,
+                            policy,
+                            arguments,
+                            execution_presentation,
+                        )
                         .await
                         .map(ExecutionOutcome::Subagent),
                     Some(SubagentToolDispatch::SpawnCustomSubagent(bridge)) => bridge
-                        .execute_for_runtime(scope, policy, arguments)
+                        .execute_for_runtime_presented(
+                            scope,
+                            policy,
+                            arguments,
+                            execution_presentation,
+                        )
                         .await
                         .map(ExecutionOutcome::Subagent),
                     None => tool
-                        .execute(scope, policy, arguments)
+                        .execute_presented(scope, policy, arguments, execution_presentation)
                         .await
                         .map(ExecutionOutcome::Output),
                 }
@@ -478,25 +701,33 @@ impl ToolRuntimeExecutor {
                     .reject_post_capture_with_feedback(
                         scope,
                         caller,
+                        &presentation,
                         &call.id,
                         &call.name,
                         body,
                         started,
                         workspace_policy.max_output_bytes,
                         feedback,
+                        ToolPresentationStatus::Failed,
                     )
                     .await;
             }
             Err(error) => {
+                let status = match &error {
+                    CoreError::Cancelled => ToolPresentationStatus::Cancelled,
+                    _ => ToolPresentationStatus::Failed,
+                };
                 return self
                     .reject_post_capture(
                         scope,
                         caller,
+                        &presentation,
                         &call.id,
                         &call.name,
                         error.to_string(),
                         started,
                         workspace_policy.max_output_bytes,
+                        status,
                     )
                     .await;
             }
@@ -528,26 +759,34 @@ impl ToolRuntimeExecutor {
                 .reject_post_capture(
                     scope,
                     caller,
+                    &presentation,
                     &after.result.call_id,
                     &after.result.name,
                     format!("tool.after_execute hook failed: {error}"),
                     started,
                     workspace_policy.max_output_bytes,
+                    ToolPresentationStatus::Failed,
                 )
                 .await;
         }
 
         // Re-apply the cap so a post-processing hook can never expand output past policy.
         let result = output::cap_result(after.result, workspace_policy.max_output_bytes);
+        let status = if result.is_error {
+            ToolPresentationStatus::Failed
+        } else {
+            ToolPresentationStatus::Succeeded
+        };
         self.publish_completed(
             scope,
             caller,
+            &presentation,
             result.clone(),
             started,
             ToolFeedback::Standard,
         )
             .await;
-        result
+        (result, status)
     }
 
     /// Rejects a failure before the call's `WorkspacePolicy` has been captured.
@@ -560,11 +799,13 @@ impl ToolRuntimeExecutor {
         &self,
         scope: &Scope,
         caller: &CallerContext,
+        presentation: &ToolPresentationHandle,
         call_id: &str,
         tool_name: &str,
         message: String,
         started: Instant,
-    ) -> ToolCallResult {
+        status: ToolPresentationStatus,
+    ) -> (ToolCallResult, ToolPresentationStatus) {
         let max_output_bytes = scope
             .get_inherited(&keys::WORKSPACE_POLICY)
             .ok()
@@ -573,12 +814,14 @@ impl ToolRuntimeExecutor {
         self.reject_with_cap(
             scope,
             caller,
+            presentation,
             call_id,
             tool_name,
             message,
             started,
             max_output_bytes,
             ToolFeedback::Standard,
+            status,
         )
         .await
     }
@@ -593,21 +836,25 @@ impl ToolRuntimeExecutor {
         &self,
         scope: &Scope,
         caller: &CallerContext,
+        presentation: &ToolPresentationHandle,
         call_id: &str,
         tool_name: &str,
         message: String,
         started: Instant,
         max_output_bytes: usize,
-    ) -> ToolCallResult {
+        status: ToolPresentationStatus,
+    ) -> (ToolCallResult, ToolPresentationStatus) {
         self.reject_with_cap(
             scope,
             caller,
+            presentation,
             call_id,
             tool_name,
             message,
             started,
             Some(max_output_bytes),
             ToolFeedback::Standard,
+            status,
         )
         .await
     }
@@ -615,22 +862,26 @@ impl ToolRuntimeExecutor {
         &self,
         scope: &Scope,
         caller: &CallerContext,
+        presentation: &ToolPresentationHandle,
         call_id: &str,
         tool_name: &str,
         message: String,
         started: Instant,
         max_output_bytes: usize,
         feedback: ToolFeedback,
-    ) -> ToolCallResult {
+        status: ToolPresentationStatus,
+    ) -> (ToolCallResult, ToolPresentationStatus) {
         self.reject_with_cap(
             scope,
             caller,
+            presentation,
             call_id,
             tool_name,
             message,
             started,
             Some(max_output_bytes),
             feedback,
+            status,
         )
         .await
     }
@@ -642,13 +893,15 @@ impl ToolRuntimeExecutor {
         &self,
         scope: &Scope,
         caller: &CallerContext,
+        presentation: &ToolPresentationHandle,
         call_id: &str,
         tool_name: &str,
         message: String,
         started: Instant,
         max_output_bytes: Option<usize>,
         feedback: ToolFeedback,
-    ) -> ToolCallResult {
+        status: ToolPresentationStatus,
+    ) -> (ToolCallResult, ToolPresentationStatus) {
         // TOOL-API-04 / TOOL-ACC-04: error results are tool output too. Apply the effective
         // output cap and report truncation accurately instead of letting an error bypass it.
         let (message, truncated) = match max_output_bytes {
@@ -664,9 +917,9 @@ impl ToolRuntimeExecutor {
             is_error: true,
             truncated,
         };
-        self.publish_completed(scope, caller, result.clone(), started, feedback)
+        self.publish_completed(scope, caller, presentation, result.clone(), started, feedback)
             .await;
-        result
+        (result, status)
     }
 
     async fn trigger_error(
@@ -698,6 +951,7 @@ impl ToolRuntimeExecutor {
         &self,
         scope: &Scope,
         caller: &CallerContext,
+        presentation: &ToolPresentationHandle,
         result: ToolCallResult,
         started: Instant,
         feedback: ToolFeedback,
@@ -711,7 +965,35 @@ impl ToolRuntimeExecutor {
             duration_ms,
             feedback,
         };
-        events::record_child_display(scope, ChildDisplayEvent::ToolCompleted(&completed_event));
+        let presentation_snapshot = events::capture_presentation_snapshot(presentation);
+        let sanitized: ToolCallCompletedEvent;
+        let capture_event = match presentation_snapshot.mode {
+            ToolPresentationMode::Reference => {
+                sanitized = ToolCallCompletedEvent {
+                    session_id: completed_event.session_id.clone(),
+                    agent_id: completed_event.agent_id.clone(),
+                    turn_id: completed_event.turn_id.clone(),
+                    result: ToolCallResult {
+                        call_id: completed_event.result.call_id.clone(),
+                        name: completed_event.result.name.clone(),
+                        output: String::new(),
+                        is_error: completed_event.result.is_error,
+                        truncated: completed_event.result.truncated,
+                    },
+                    duration_ms: completed_event.duration_ms,
+                    feedback: completed_event.feedback,
+                };
+                &sanitized
+            }
+            _ => &completed_event,
+        };
+        events::record_child_display(
+            scope,
+            ChildDisplayEvent::ToolCompleted {
+                event: capture_event,
+                presentation: Some(&presentation_snapshot),
+            },
+        );
         self.publish(scope, &topics::TOOL_CALL_COMPLETED, completed_event)
             .await;
     }

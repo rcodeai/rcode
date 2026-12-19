@@ -13,7 +13,10 @@ use async_trait::async_trait;
 use futures_util::future::{self, Either};
 use futures_util::pin_mut;
 use rcode_core::{CoreError, CoreResult, Scope};
-use rcode_protocol::{ParamType, Tool, ToolDefinition, WorkspacePolicy};
+use rcode_protocol::{
+    topics, ParamType, Tool, ToolCallRequest, ToolDefinition, ToolPresentationHandle,
+    ToolPresentationHints, ToolPresentationMode, WorkspacePolicy,
+};
 use serde_json::{Map, Value};
 use std::io::ErrorKind;
 use std::path::Path;
@@ -72,11 +75,48 @@ impl Tool for ExecuteCommandTool {
         }
     }
 
+    fn presentation(&self, _call: &ToolCallRequest) -> ToolPresentationHints {
+        ToolPresentationHints {
+            mode: ToolPresentationMode::Stream,
+            title: Some("Execute command".to_string()),
+            summary: Some("Command output stream".to_string()),
+        }
+    }
+
     async fn execute(
         &self,
         scope: &Scope,
         workspace_policy: &WorkspacePolicy,
+        arguments: Map<String, Value>,
+    ) -> CoreResult<String> {
+        self.execute_with_presentation(scope, workspace_policy, arguments, None)
+            .await
+    }
+
+    async fn execute_presented(
+        &self,
+        scope: &Scope,
+        workspace_policy: &WorkspacePolicy,
+        arguments: Map<String, Value>,
+        presentation: ToolPresentationHandle,
+    ) -> CoreResult<String> {
+        self.execute_with_presentation(
+            scope,
+            workspace_policy,
+            arguments,
+            Some(presentation),
+        )
+        .await
+    }
+}
+
+impl ExecuteCommandTool {
+    async fn execute_with_presentation(
+        &self,
+        scope: &Scope,
+        workspace_policy: &WorkspacePolicy,
         mut arguments: Map<String, Value>,
+        presentation: Option<ToolPresentationHandle>,
     ) -> CoreResult<String> {
         let call_id = arguments
             .remove(CALL_ID_ARGUMENT)
@@ -145,6 +185,7 @@ impl Tool for ExecuteCommandTool {
                 scope,
                 identity.as_ref(),
                 call_id.as_deref(),
+                presentation.as_ref(),
             );
             let timed = tokio::time::timeout(Duration::from_millis(timeout_ms), capture);
             pin_mut!(timed);
@@ -187,6 +228,7 @@ async fn capture_output<'a>(
     scope: &'a Scope,
     identity: Option<&'a Identity>,
     call_id: Option<&'a str>,
+    presentation: Option<&'a ToolPresentationHandle>,
 ) -> std::io::Result<(String, ExitStatus)> {
     let mut stdout = child.stdout.take().ok_or_else(|| {
         std::io::Error::new(ErrorKind::Other, "command stdout pipe is unavailable")
@@ -200,11 +242,16 @@ async fn capture_output<'a>(
     let mut stderr_buffer = [0_u8; 8192];
     let mut stdout_open = true;
     let mut stderr_open = true;
-    let mut emitter = match (identity, call_id) {
-        (Some(identity), Some(call_id)) => {
-            Some(ChunkEmitter::new(scope, identity, call_id, cap))
-        }
-        _ => None,
+    let mut emitter = if (identity.is_some() && call_id.is_some()) || presentation.is_some() {
+        Some(ChunkEmitter::new(
+            scope,
+            identity,
+            call_id,
+            presentation,
+            cap,
+        ))
+    } else {
+        None
     };
 
     while stdout_open || stderr_open {
@@ -318,8 +365,9 @@ impl Stream {
 /// Spec: TOOL-API-04, TOOL-ACC-04, CTR-EVT-01
 struct ChunkEmitter<'a> {
     scope: &'a Scope,
-    identity: &'a Identity,
-    call_id: &'a str,
+    identity: Option<&'a Identity>,
+    call_id: Option<&'a str>,
+    presentation: Option<&'a ToolPresentationHandle>,
     budget: usize,
     emitted: usize,
     exhausted: bool,
@@ -328,11 +376,18 @@ struct ChunkEmitter<'a> {
 }
 
 impl<'a> ChunkEmitter<'a> {
-    fn new(scope: &'a Scope, identity: &'a Identity, call_id: &'a str, budget: usize) -> Self {
+    fn new(
+        scope: &'a Scope,
+        identity: Option<&'a Identity>,
+        call_id: Option<&'a str>,
+        presentation: Option<&'a ToolPresentationHandle>,
+        budget: usize,
+    ) -> Self {
         Self {
             scope,
             identity,
             call_id,
+            presentation,
             budget,
             emitted: 0,
             exhausted: false,
@@ -374,7 +429,28 @@ impl<'a> ChunkEmitter<'a> {
             text
         };
         self.emitted = self.emitted.saturating_add(chunk.len());
-        events::publish_output_chunk(self.scope, self.identity, self.call_id, stream, chunk).await;
+        let snapshot = self
+            .presentation
+            .and_then(|presentation| presentation.chunk(&chunk));
+        if let (Some(identity), Some(call_id)) = (self.identity, self.call_id) {
+            events::publish_output_chunk(
+                self.scope,
+                identity,
+                call_id,
+                stream,
+                chunk,
+                self.presentation,
+            )
+            .await;
+        }
+        if let Some(snapshot) = snapshot {
+            events::publish_presentation(
+                self.scope,
+                &topics::TOOL_PRESENTATION_UPDATED,
+                snapshot,
+            )
+            .await;
+        }
         if truncated || self.emitted >= self.budget {
             self.exhaust();
         }

@@ -101,6 +101,10 @@ A caller-side cancellation/drop while `execute_batch` is in flight does not auth
 When either subagent tool delegates through `SubagentSpawner`, forward the trusted opaque `source_id` from the caller's approved operation/turn provenance unchanged; never derive or accept it from `ToolCallRequest.arguments`, call/tool names, IDs, output, or other user-controlled data. The tool executor is not the producer of child-operation feedback and MUST NOT emit `operation.message` from a `ToolCallResult`, `SubagentResult`, tool event, output chunk, or model-facing diagnostic. `agent_runtime` owns the single child failure diagnostic under `AGT-API-05`. Preserve all existing tool result DTO contents, status mapping, hooks, event payloads, scopes, and ordering.
 The bridge propagates `SubagentSpawner::failure_feedback()` on actual child failures. A spawner without delegated diagnostic ownership retains standard tool error presentation. A failure before child execution always uses standard feedback. Presentation ownership never alters the truncated body supplied to the model and error hook.
 
+**Tool presentation (`TOOL-API-03`, `PROTO-API-13`)**: Preserve caller scope and the raw tool lifecycle. After identity preflight publish starts and bounded replacement updates from real chunks, including display for rejected calls without manufacturing raw starts. Seal standalone calls only; managed calls are sealed by Agent Runtime. A tool declares display hints without changing its definition or model output. Default undeclared tools to generic summaries. Streaming commands use stream previews. Child-launch tools declare reference mode and pass the exact invocation handle to the spawner; retain actual child references, not guessed IDs. Child diagnostics remain owned by `AGT-API-05`. Verify ordinary, rejected, streaming and delegated tools including concurrent invocations and unchanged raw results.
+
+Supply presentation metadata to the child capture path for real tool activity. Reference content is excluded from child display capture, not from execution.
+
 
 ### `TOOL-API-04`: Built-in Tools & Security Invariants
 

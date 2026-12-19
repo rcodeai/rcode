@@ -10,6 +10,7 @@ mod prompt_cache;
 mod runtime;
 mod settlement;
 mod subagent;
+mod tool_presentation;
 mod turn;
 mod util;
 

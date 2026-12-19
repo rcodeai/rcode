@@ -20,42 +20,33 @@ impl SubagentInspection {
 
         let session_id = view_session_id(view)
             .unwrap_or_else(|| SessionId(String::new()));
-        let messages = view
+        let child_agent_id = &view.summary.child_agent_id;
+        let dialogs = view
             .messages
             .iter()
-            .map(rcode_protocol::SubagentMessage::to_dialog)
+            .map(inspected_dialog)
             .collect::<Vec<_>>();
-        seed_transcript_history_with_child_agent(
-            &mut transcript.lines,
-            &mut transcript.stream_open,
-            &mut transcript.streams,
-            &mut transcript.current_history_seeded,
-            &transcript.prompt_text,
+        seed_inspected_history(
+            &mut transcript,
             &session_id,
-            &messages,
-            &[],
-            transcript.highlight,
-            Some(&view.summary.child_agent_id),
+            child_agent_id,
+            &view.messages,
+            &dialogs,
         );
 
         let turn_id = view_turn_id(view);
         for activity in &view.live {
             match activity {
                 SubagentActivity::Message(message) => {
-                    let message = message.to_dialog();
-                    let anchor = inspected_final_anchor(
-                        &message,
+                    let dialog = inspected_dialog(message);
+                    let anchor =
+                        inspected_final_anchor(&dialog, &session_id, child_agent_id);
+                    append_inspected_message(
+                        &mut transcript,
+                        message,
+                        &dialog,
                         &session_id,
-                        &view.summary.child_agent_id,
-                    );
-                    append_dialog_message(
-                        &mut transcript.lines,
-                        &mut transcript.stream_open,
-                        &mut transcript.streams,
-                        &transcript.prompt_text,
-                        &message,
                         anchor,
-                        transcript.highlight,
                     );
                 }
                 SubagentActivity::Thinking(text) => push_thinking_transcript(
@@ -89,18 +80,22 @@ impl SubagentInspection {
                         transcript.highlight,
                     );
                 }
-                SubagentActivity::ToolStarted { call_id, name } => {
-                    if transcript.show_tool_output {
+                SubagentActivity::ToolStarted {
+                    call_id,
+                    name,
+                    presentation,
+                } => {
+                    if let Some(presentation) = valid_presentation(presentation.as_ref()) {
+                        append_inspected_tool_presentation(&mut transcript, presentation);
+                    } else if presentation.is_none() && transcript.show_tool_output {
                         let notice = crate::display::tool_started_notice(name);
-                        push_tool_transcript(
-                            &mut transcript.lines,
-                            &mut transcript.streams,
+                        push_inspector_tool_transcript(
+                            &mut transcript,
                             &turn_id,
                             call_id,
                             OutputKind::Content,
                             &notice,
                             false,
-                            transcript.highlight,
                         );
                     }
                 }
@@ -108,11 +103,13 @@ impl SubagentInspection {
                     call_id,
                     stream,
                     text,
+                    presentation,
                 } => {
-                    if transcript.show_tool_output {
-                        push_tool_transcript(
-                            &mut transcript.lines,
-                            &mut transcript.streams,
+                    if let Some(presentation) = valid_presentation(presentation.as_ref()) {
+                        append_inspected_tool_presentation(&mut transcript, presentation);
+                    } else if presentation.is_none() && transcript.show_tool_output {
+                        push_inspector_tool_transcript(
+                            &mut transcript,
                             &turn_id,
                             call_id,
                             if stream == "stderr" {
@@ -122,7 +119,6 @@ impl SubagentInspection {
                             },
                             text,
                             true,
-                            transcript.highlight,
                         );
                     }
                 }
@@ -131,36 +127,39 @@ impl SubagentInspection {
                     name,
                     is_error,
                     content,
+                    truncated,
                     duration_ms,
                     delegated,
+                    presentation,
                     ..
                 } => {
-                    if let Some((kind, notice)) = crate::display::tool_completed_notice(
-                        name,
-                        *is_error,
-                        content,
-                        *duration_ms,
-                        transcript.show_tool_output,
-                        *delegated,
-                    ) {
-                        push_tool_transcript(
-                            &mut transcript.lines,
-                            &mut transcript.streams,
-                            &turn_id,
-                            call_id,
-                            kind,
-                            &notice,
-                            false,
-                            transcript.highlight,
-                        );
+                    if let Some(presentation) = valid_presentation(presentation.as_ref()) {
+                        append_inspected_tool_presentation(&mut transcript, presentation);
+                    } else if presentation.is_none() {
+                        if let Some((kind, notice)) = crate::display::tool_completed_notice(
+                            name,
+                            *is_error,
+                            content,
+                            *duration_ms,
+                            transcript.show_tool_output,
+                            *delegated,
+                        ) {
+                            let notice = if *truncated {
+                                format!("{notice} (truncated)")
+                            } else {
+                                notice
+                            };
+                            push_inspector_tool_transcript(
+                                &mut transcript,
+                                &turn_id,
+                                call_id,
+                                kind,
+                                &notice,
+                                false,
+                            );
+                        }
                     }
-                    finish_tool_transcript(
-                        &mut transcript.lines,
-                        &mut transcript.streams,
-                        &turn_id,
-                        call_id,
-                        transcript.highlight,
-                    );
+                    finish_inspector_tool_transcript(&mut transcript, &turn_id, call_id);
                 }
             }
         }
@@ -370,6 +369,127 @@ impl SubagentInspection {
     }
 
 }
+fn valid_presentation(presentation: Option<&ToolPresentation>) -> Option<&ToolPresentation> {
+    presentation.filter(|presentation| !presentation.execution_id.is_empty())
+}
+
+fn inspected_dialog(message: &rcode_protocol::SubagentMessage) -> rcode_protocol::DialogMessage {
+    if message.role == rcode_protocol::Role::Tool
+        && valid_presentation(message.presentation.as_ref()).is_some()
+    {
+        return rcode_protocol::DialogMessage {
+            role: rcode_protocol::Role::Tool,
+            content: String::new(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            timestamp_ms: 0,
+            extra: serde_json::Map::new(),
+        };
+    }
+    message.to_dialog()
+}
+
+fn seed_inspected_history(
+    transcript: &mut TuiModel,
+    session_id: &SessionId,
+    child_agent_id: &AgentId,
+    messages: &[rcode_protocol::SubagentMessage],
+    dialogs: &[rcode_protocol::DialogMessage],
+) {
+    if transcript.current_history_seeded {
+        return;
+    }
+    transcript.current_history_seeded = true;
+    if transcript.lines.is_empty() {
+        let roots = root_input_anchors(session_id, dialogs);
+        let root_finals = unique_root_final_anchors(session_id, dialogs, &roots);
+        for (index, message) in messages.iter().enumerate() {
+            let dialog = &dialogs[index];
+            let final_anchor = root_finals.get(&index).cloned().or_else(|| {
+                dialog.turn_display_anchor().filter(|anchor| {
+                    anchor.agent_id == *child_agent_id
+                        && valid_child_final_anchor(anchor, session_id)
+                })
+            });
+            append_inspected_message(transcript, message, dialog, session_id, final_anchor);
+        }
+        finish_transcript_block(
+            &mut transcript.lines,
+            &mut transcript.streams,
+            transcript.highlight,
+        );
+    }
+    let trimmed = trim_transcript_lines(&mut transcript.lines, &transcript.streams, None);
+    apply_trim(
+        &mut transcript.lines,
+        &mut transcript.streams,
+        trimmed,
+        transcript.highlight,
+        None,
+    );
+}
+
+fn append_inspected_message(
+    transcript: &mut TuiModel,
+    message: &rcode_protocol::SubagentMessage,
+    dialog: &rcode_protocol::DialogMessage,
+    session_id: &SessionId,
+    anchor: Option<TurnDisplayAnchor>,
+) {
+    if message.role == rcode_protocol::Role::Tool {
+        match message.presentation.as_ref() {
+            Some(presentation) => {
+                if let Some(presentation) = valid_presentation(Some(presentation)) {
+                    append_inspected_tool_presentation(transcript, presentation);
+                }
+            }
+            None => {
+                if let Some(presentation) =
+                    ToolPresentation::history(session_id, std::slice::from_ref(dialog))
+                        .into_iter()
+                        .next()
+                {
+                    append_inspected_tool_presentation(transcript, &presentation);
+                }
+            }
+        }
+        return;
+    }
+    append_dialog_message(
+        &mut transcript.lines,
+        &mut transcript.stream_open,
+        &mut transcript.streams,
+        &transcript.prompt_text,
+        dialog,
+        anchor,
+        transcript.highlight,
+        None,
+        transcript.show_tool_output,
+        false,
+    );
+}
+
+fn append_inspected_tool_presentation(
+    transcript: &mut TuiModel,
+    presentation: &ToolPresentation,
+) -> bool {
+    let merged = merge_tool_presentation_in(
+        &mut transcript.lines,
+        &mut transcript.streams,
+        presentation,
+        transcript.show_tool_output,
+        false,
+    );
+    if merged {
+        finish_transcript_block(
+            &mut transcript.lines,
+            &mut transcript.streams,
+            transcript.highlight,
+        );
+    }
+    merged
+}
+
 fn new_child_transcript(parent: &TuiModel) -> Box<TuiModel> {
     let mut transcript = Box::new(TuiModel::new_with_templates(
         &CliConfig::default(),
@@ -385,6 +505,77 @@ fn new_child_transcript(parent: &TuiModel) -> Box<TuiModel> {
     transcript.hidden_notifications.clone_from(&parent.hidden_notifications);
     transcript.turn_footer.clone_from(&parent.turn_footer);
     transcript
+}
+fn push_inspector_tool_transcript(
+    transcript: &mut TuiModel,
+    turn_id: &TurnId,
+    call_id: &str,
+    kind: OutputKind,
+    content: &str,
+    stream_chunk: bool,
+) {
+    let line_kind = match kind {
+        OutputKind::Error => LineKind::Error,
+        OutputKind::Notice => LineKind::Notice,
+        OutputKind::Content => LineKind::Text,
+    };
+    let key = (turn_id.clone(), call_id.to_string());
+    let highlight = transcript.highlight;
+    let appended = if stream_chunk {
+        if !transcript.streams.inspector_tools.contains_key(&key) {
+            let cursor = transcript.streams.new_cursor(line_kind, Some(turn_id));
+            transcript.streams.inspector_tools.insert(key.clone(), cursor);
+        }
+        let mut cursor = transcript
+            .streams
+            .inspector_tools
+            .remove(&key)
+            .expect("inspector tool cursor exists");
+        let appended = append_stream_block(
+            &mut transcript.lines,
+            &mut transcript.streams,
+            &mut cursor,
+            content,
+            false,
+            highlight,
+        );
+        transcript.streams.inspector_tools.insert(key, cursor);
+        appended
+    } else {
+        if let Some(cursor) = transcript.streams.inspector_tools.remove(&key) {
+            finish_stream_block(&mut transcript.lines, cursor.block, highlight);
+        }
+        if content.is_empty() {
+            false
+        } else {
+            let mut cursor = transcript.streams.new_cursor(line_kind, Some(turn_id));
+            append_stream_block(
+                &mut transcript.lines,
+                &mut transcript.streams,
+                &mut cursor,
+                content,
+                false,
+                highlight,
+            )
+        }
+    };
+    if appended {
+        transcript.streams.display_order.take();
+    }
+}
+
+fn finish_inspector_tool_transcript(
+    transcript: &mut TuiModel,
+    turn_id: &TurnId,
+    call_id: &str,
+) {
+    if let Some(cursor) = transcript
+        .streams
+        .inspector_tools
+        .remove(&(turn_id.clone(), call_id.to_string()))
+    {
+        finish_stream_block(&mut transcript.lines, cursor.block, transcript.highlight);
+    }
 }
 
 fn remap_reading(previous: &TuiModel, replacement: &TuiModel) -> TranscriptReading {
@@ -494,6 +685,28 @@ fn view_session_id(view: &SubagentView) -> Option<SessionId> {
                     .anchor
                     .as_ref()
                     .map(|anchor| anchor.session_id.clone()),
+                _ => None,
+            })
+        })
+        .or_else(|| {
+            view.messages.iter().find_map(|message| {
+                message
+                    .presentation
+                    .as_ref()
+                    .map(|presentation| presentation.session_id.clone())
+            })
+        })
+        .or_else(|| {
+            view.live.iter().find_map(|activity| match activity {
+                SubagentActivity::Message(message) => message
+                    .presentation
+                    .as_ref()
+                    .map(|presentation| presentation.session_id.clone()),
+                SubagentActivity::ToolStarted { presentation, .. }
+                | SubagentActivity::ToolChunk { presentation, .. }
+                | SubagentActivity::ToolCompleted { presentation, .. } => presentation
+                    .as_ref()
+                    .map(|presentation| presentation.session_id.clone()),
                 _ => None,
             })
         })

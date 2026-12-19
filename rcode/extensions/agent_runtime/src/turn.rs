@@ -30,11 +30,11 @@ use rcode_protocol::{
     NativeContinuationDialect, OperationId, OperationSource, ProviderContinuation,
     ProviderRegistry, Role, SessionLease, SessionModelConfig, ThinkingDisplay,
     TurnDisplayAnchor, PromptCacheCandidate, PromptCacheContext, TokenUsage, ToolCallRequest,
-    ToolCallResult, ToolDefinition, ToolExecutor, ToolRegistry, TurnCompleteHookPayload,
-    TurnCompletionStatus, TurnId, TurnInputHookPayload, TurnMetricsView, TurnStartedEvent,
-    TurnState, TurnSubmittedEvent, PROVIDER_CONTINUATION_KEY, THINKING_DISPLAY_KEY,
-    TURN_DISPLAY_ANCHOR_KEY, TOOL_RESULT_IS_ERROR_KEY, TOOL_RESULT_OUTCOME_KEY,
-    active_tool_history_start, validate_tool_history,
+    ToolCallResult, ToolDefinition, ToolExecutor, ToolPresentationHandle, ToolRegistry,
+    TurnCompleteHookPayload, TurnCompletionStatus, TurnId, TurnInputHookPayload, TurnMetricsView,
+    TurnStartedEvent, TurnState, TurnSubmittedEvent, PROVIDER_CONTINUATION_KEY,
+    THINKING_DISPLAY_KEY, TURN_DISPLAY_ANCHOR_KEY, TOOL_PRESENTATION_KEY, TOOL_RESULT_IS_ERROR_KEY,
+    TOOL_RESULT_OUTCOME_KEY, active_tool_history_start, validate_tool_history,
 };
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
@@ -396,10 +396,12 @@ fn mask_request_message_keys(request: &mut LlmRequest) {
     request.extra.remove(THINKING_DISPLAY_KEY);
     request.extra.remove(PROVIDER_CONTINUATION_KEY);
     request.extra.remove(TURN_DISPLAY_ANCHOR_KEY);
+    request.extra.remove(TOOL_PRESENTATION_KEY);
     for message in &mut request.messages {
         message.extra.remove(THINKING_DISPLAY_KEY);
         message.extra.remove(PROVIDER_CONTINUATION_KEY);
         message.extra.remove(TURN_DISPLAY_ANCHOR_KEY);
+        message.extra.remove(TOOL_PRESENTATION_KEY);
     }
 }
 
@@ -407,9 +409,11 @@ fn mask_response_keys(response: &mut LlmResponse) {
     response.extra.remove(THINKING_DISPLAY_KEY);
     response.extra.remove(PROVIDER_CONTINUATION_KEY);
     response.extra.remove(TURN_DISPLAY_ANCHOR_KEY);
+    response.extra.remove(TOOL_PRESENTATION_KEY);
     response.message.extra.remove(THINKING_DISPLAY_KEY);
     response.message.extra.remove(PROVIDER_CONTINUATION_KEY);
     response.message.extra.remove(TURN_DISPLAY_ANCHOR_KEY);
+    response.message.extra.remove(TOOL_PRESENTATION_KEY);
 }
 
 
@@ -433,7 +437,10 @@ fn native_history_message_matches(authoritative: &DialogMessage, request: &Dialo
     let is_runtime_key = |key: &str| {
         matches!(
             key,
-            THINKING_DISPLAY_KEY | PROVIDER_CONTINUATION_KEY | TURN_DISPLAY_ANCHOR_KEY
+            THINKING_DISPLAY_KEY
+                | PROVIDER_CONTINUATION_KEY
+                | TURN_DISPLAY_ANCHOR_KEY
+                | TOOL_PRESENTATION_KEY
         )
     };
     authoritative.role == request.role
@@ -788,7 +795,10 @@ impl RuntimeCore {
                         execution_metrics.clone(),
                     );
                     let mut prompt_cache = PromptCacheExecution::new(agent.agent_id.clone());
-                    let (outcome, settlement) = match install_root_state(&turn_scope) {
+                    let (outcome, settlement) = match install_root_state(
+                        &turn_scope,
+                        Some(Arc::clone(&session.tool_presentations)),
+                    ) {
                         Ok(settlement) => {
                             let execution = AssertUnwindSafe(self.execute_session_turn(
                                 &turn_scope,
@@ -1161,6 +1171,10 @@ impl RuntimeCore {
                     "agent mailbox state is missing from the agent context scope",
                 )
             }
+            Err(error) => return TurnOutcome::failed(error),
+        };
+        let parent_execution_id = match crate::tool_presentation::parent_tool_execution_id(turn_scope) {
+            Ok(parent_execution_id) => parent_execution_id,
             Err(error) => return TurnOutcome::failed(error),
         };
 
@@ -1643,6 +1657,7 @@ impl RuntimeCore {
             // Only this turn's completed thinking may persist; provider-supplied keys never survive.
             assistant.extra.remove(THINKING_DISPLAY_KEY);
             assistant.extra.remove(TURN_DISPLAY_ANCHOR_KEY);
+            assistant.extra.remove(TOOL_PRESENTATION_KEY);
             if let Some(thinking) = completed_thinking {
                 if let Ok(display) = serde_json::to_value(ThinkingDisplay {
                     turn_id: turn_id.clone(),
@@ -1664,18 +1679,52 @@ impl RuntimeCore {
                         )
                     }
                 };
+                let presentations = tool_calls
+                    .iter()
+                    .enumerate()
+                    .map(|(position, call)| {
+                        crate::tool_presentation::new_invocation_owner(
+                            execution_metrics.execution_record_id(),
+                            iteration,
+                            position,
+                            &session.session_id,
+                            &agent.agent_id,
+                            turn_id,
+                            parent_execution_id.clone(),
+                            agent.depth == 0,
+                            call,
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                let presentation_handles = presentations
+                    .iter()
+                    .map(|owner| owner.handle())
+                    .collect::<Vec<_>>();
+                if let Err(error) = crate::tool_presentation::validate_invocation_handles(
+                    &session.session_id,
+                    &agent.agent_id,
+                    turn_id,
+                    &tool_calls,
+                    &presentation_handles,
+                ) {
+                    return TurnOutcome::failed(error);
+                }
                 let batch = match registry.enroll(
                     turn_scope,
                     &agent.agent_id,
                     batch_id.clone(),
                     tool_calls.clone(),
+                    presentations,
                     Arc::clone(lease),
                     assistant.clone(),
                 ) {
                     Ok(batch) => batch,
                     Err(error) => return TurnOutcome::failed(error),
                 };
-                Some((batch_id, batch))
+                for handle in &presentation_handles {
+                    session.tool_presentations.register(handle.clone());
+                }
+                Some((batch_id, batch, presentation_handles))
             } else {
                 None
             };
@@ -1697,7 +1746,7 @@ impl RuntimeCore {
             } else {
                 None
             };
-            if let Some((_, batch)) = batch.as_ref() {
+            if let Some((_, batch, _)) = batch.as_ref() {
                 if let Err(error) = batch.flush_assistant().await {
                     return TurnOutcome::failed(error);
                 }
@@ -1768,7 +1817,7 @@ impl RuntimeCore {
             }
             last_content = Some(content);
 
-            let (batch_id, batch) = match batch {
+            let (batch_id, batch, presentations) = match batch {
                 Some(batch) => batch,
                 None => return TurnOutcome::failed("tool batch settlement state is missing"),
             };
@@ -1779,6 +1828,7 @@ impl RuntimeCore {
                     &agent.agent_id,
                     &batch,
                     &tool_calls,
+                    presentations,
                     config,
                 )
                 .await
@@ -1789,7 +1839,7 @@ impl RuntimeCore {
             };
             let (results, record_metrics) = tool_results;
             if let Err(error) = validate_tool_results(&tool_calls, &results) {
-                batch.discard_malformed_results();
+                batch.discard_malformed_results().await;
                 return TurnOutcome::failed(error);
             }
             if let Err(error) =
@@ -2269,6 +2319,7 @@ impl RuntimeCore {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn invoke_tools(
         &self,
         turn_scope: &Scope,
@@ -2276,6 +2327,7 @@ impl RuntimeCore {
         agent_id: &AgentId,
         batch: &ToolBatch,
         calls: &[ToolCallRequest],
+        presentations: Vec<ToolPresentationHandle>,
         config: &AgentRuntimeConfig,
     ) -> Result<Vec<ToolCallResult>, ToolFailure> {
         // Minimal compositions may omit tool_runtime: model the calls as errored results
@@ -2295,7 +2347,12 @@ impl RuntimeCore {
         };
         let scope_id = turn_scope.id();
         let agent_id = agent_id.clone();
-        let mut execution = Box::pin(executor.execute_batch(turn_scope, batch_id, calls.to_vec()));
+        let mut execution = Box::pin(executor.execute_batch_presented(
+            turn_scope,
+            batch_id,
+            calls.to_vec(),
+            presentations,
+        ));
         let call_ids = batch.call_ids();
         let mut active_guard = None;
         let mut dispatched = false;

@@ -1,0 +1,1176 @@
+//! `PROTO-API-13`, `AGT-API-03`, `AGT-API-04`, `AGT-API-05`, `CTR-EVT-02`:
+//! root and concurrent tool-presentation reads, body-free pages with detail slices, metadata
+//! persistence, request sanitation, cancellation settlement, and nested launch linkage.
+
+mod common;
+
+use common::{
+    as_provider, as_store, subagent_spec, within, FakeProvider, Gate, Harness, MemoryStore,
+    Respond,
+};
+use async_trait::async_trait;
+use futures_util::FutureExt;
+use rcode_agent_runtime::AgentRuntimeConfig;
+use rcode_core::{BoxFuture, CoreError, CoreResult, HookOutcome, Scope};
+use rcode_protocol::{
+    hooks, keys, topics, AgentContextState, AgentId, ContextMode, DialogMessage, LlmRequest,
+    LlmRequestHookPayload, LlmResponse, LlmResponseHookPayload, Role, SessionStore,
+    SubagentSpawner, ToolCallRequest, ToolCallResult, ToolExecutor, ToolPresentation,
+    ToolPresentationHandle, ToolPresentationHints, ToolPresentationMode,
+    ToolPresentationStatus, ToolReference, TurnCompletionStatus, TurnId, TOOL_PRESENTATION_KEY,
+};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+fn agent_context(scope: &Scope) -> AgentContextState {
+    scope
+        .get_inherited(&keys::AGENT_CONTEXT)
+        .expect("agent context lookup")
+        .expect("agent context")
+}
+
+fn last_role(request: &LlmRequest) -> Option<Role> {
+    request.messages.last().map(|message| message.role)
+}
+
+fn has_presentation_extra(request: &LlmRequest) -> bool {
+    request.extra.contains_key(TOOL_PRESENTATION_KEY)
+        || request
+            .messages
+            .iter()
+            .any(|message| message.extra.contains_key(TOOL_PRESENTATION_KEY))
+}
+
+fn inject_presentation_before<'a>(
+    _scope: &'a Scope,
+    payload: &'a mut LlmRequestHookPayload,
+) -> BoxFuture<'a, CoreResult<HookOutcome>> {
+    Box::pin(async move {
+        payload
+            .request
+            .extra
+            .insert(TOOL_PRESENTATION_KEY.to_string(), serde_json::json!({"forged": true}));
+        for message in &mut payload.request.messages {
+            message.extra.insert(
+                TOOL_PRESENTATION_KEY.to_string(),
+                serde_json::json!({"forged": true}),
+            );
+        }
+        Ok(HookOutcome::Continue)
+    })
+}
+
+fn inject_presentation_after<'a>(
+    _scope: &'a Scope,
+    payload: &'a mut LlmResponseHookPayload,
+) -> BoxFuture<'a, CoreResult<HookOutcome>> {
+    Box::pin(async move {
+        payload
+            .response
+            .extra
+            .insert(TOOL_PRESENTATION_KEY.to_string(), serde_json::json!({"forged": true}));
+        payload.response.message.extra.insert(
+            TOOL_PRESENTATION_KEY.to_string(),
+            serde_json::json!({"forged": true}),
+        );
+        Ok(HookOutcome::Continue)
+    })
+}
+
+struct GatedExecutor {
+    entered: Gate,
+    release: Gate,
+}
+
+#[async_trait]
+impl ToolExecutor for GatedExecutor {
+    async fn execute_batch(
+        &self,
+        _scope: &Scope,
+        _batch_id: String,
+        _calls: Vec<ToolCallRequest>,
+    ) -> CoreResult<Vec<ToolCallResult>> {
+        Err(CoreError::Config(
+            "gated executor requires presented dispatch".to_string(),
+        ))
+    }
+
+    async fn execute_batch_presented(
+        &self,
+        _scope: &Scope,
+        _batch_id: String,
+        calls: Vec<ToolCallRequest>,
+        presentations: Vec<ToolPresentationHandle>,
+    ) -> CoreResult<Vec<ToolCallResult>> {
+        if let Some(presentation) = presentations.first() {
+            presentation.chunk("live preview");
+        }
+        self.entered.open();
+        self.release.wait().await;
+        Ok(common::ok_results(&calls))
+    }
+}
+
+struct PendingExecutor {
+    entered: Gate,
+}
+
+#[async_trait]
+impl ToolExecutor for PendingExecutor {
+    async fn execute_batch(
+        &self,
+        _scope: &Scope,
+        _batch_id: String,
+        _calls: Vec<ToolCallRequest>,
+    ) -> CoreResult<Vec<ToolCallResult>> {
+        Err(CoreError::Config(
+            "pending executor requires presented dispatch".to_string(),
+        ))
+    }
+
+    async fn execute_batch_presented(
+        &self,
+        _scope: &Scope,
+        _batch_id: String,
+        _calls: Vec<ToolCallRequest>,
+        _presentations: Vec<ToolPresentationHandle>,
+    ) -> CoreResult<Vec<ToolCallResult>> {
+        self.entered.open();
+        std::future::pending::<()>().await;
+        unreachable!("pending executor never completes")
+    }
+}
+
+struct SpawnAwareExecutor {
+    child_presentation: Mutex<Option<ToolPresentation>>,
+    child_entered: Gate,
+    release_child_call: Gate,
+}
+
+#[async_trait]
+impl ToolExecutor for SpawnAwareExecutor {
+    async fn execute_batch(
+        &self,
+        _scope: &Scope,
+        _batch_id: String,
+        _calls: Vec<ToolCallRequest>,
+    ) -> CoreResult<Vec<ToolCallResult>> {
+        Err(CoreError::Config(
+            "spawn executor requires presented dispatch".to_string(),
+        ))
+    }
+
+    async fn execute_batch_presented(
+        &self,
+        scope: &Scope,
+        _batch_id: String,
+        calls: Vec<ToolCallRequest>,
+        presentations: Vec<ToolPresentationHandle>,
+    ) -> CoreResult<Vec<ToolCallResult>> {
+        if calls.len() == 1 && calls[0].name == "spawn_subagent" {
+            let presentation = presentations[0].clone();
+            presentation.configure(ToolPresentationHints {
+                mode: ToolPresentationMode::Reference,
+                title: Some("Spawn subagent".to_string()),
+                summary: Some("Child subagent execution".to_string()),
+            });
+            let spawner = scope.require_service::<dyn SubagentSpawner>()?;
+            let forged = ToolPresentationHandle::new(presentation.snapshot());
+            assert!(spawner
+                .run_subagent_presented(
+                    scope,
+                    None,
+                    subagent_spec("forged invocation", ContextMode::Isolated),
+                    forged,
+                )
+                .await
+                .is_err());
+            spawner
+                .run_subagent_presented(
+                    scope,
+                    None,
+                    subagent_spec("nested child task", ContextMode::Isolated),
+                    presentation,
+                )
+                .await?;
+            return Ok(common::ok_results(&calls));
+        }
+        let snapshot = presentations
+            .first()
+            .expect("child call presentation")
+            .snapshot();
+        *self.child_presentation.lock().unwrap() = Some(snapshot);
+        self.child_entered.open();
+        self.release_child_call.wait().await;
+        Ok(common::ok_results(&calls))
+    }
+}
+
+fn ready_payloads<T: Send + Sync + 'static>(
+    receiver: &mut rcode_core::EventReceiver<T>,
+) -> Vec<Arc<T>> {
+    let mut payloads = Vec::new();
+    while let Some(envelope) = receiver.recv().now_or_never().flatten() {
+        payloads.push(Arc::clone(&envelope.payload));
+    }
+    payloads
+}
+
+#[tokio::test]
+async fn root_tool_presentations_keep_live_and_legacy_order_without_second_lease() {
+    within(async {
+        let config = AgentRuntimeConfig {
+            default_provider: "fake".to_string(),
+            stream_responses: false,
+            ..AgentRuntimeConfig::default()
+        };
+        let responder: Respond = Arc::new(
+            |_scope: Scope, request: LlmRequest, _index: usize| -> BoxFuture<
+                'static,
+                CoreResult<LlmResponse>,
+            > {
+                Box::pin(async move {
+                    if last_role(&request) == Some(Role::Tool) {
+                        Ok(common::text_response("done"))
+                    } else {
+                        Ok(common::tool_response(
+                            "working",
+                            vec![common::tool_call("call-live", "echo", &[])],
+                        ))
+                    }
+                })
+            },
+        );
+        let provider = FakeProvider::new("fake", responder);
+        let store = MemoryStore::new();
+        let executor = Arc::new(GatedExecutor {
+            entered: Gate::new(),
+            release: Gate::new(),
+        });
+        let harness = Harness::start(&config, {
+            let provider = Arc::clone(&provider);
+            let store = Arc::clone(&store);
+            let executor = Arc::clone(&executor);
+            move |root, providers, _tools| {
+                providers.declare_provider(as_provider(provider));
+                root.register_service::<dyn SessionStore>(as_store(store))
+                    .unwrap();
+                let executor: Arc<dyn ToolExecutor> = executor;
+                root.register_service::<dyn ToolExecutor>(executor).unwrap();
+            }
+        })
+        .await;
+        let session = harness.create_session().await;
+        let root_agent = AgentId::new(format!("{}.agent-0", session.session_id.0));
+        let legacy_calls = vec![common::tool_call("call-legacy", "echo", &[])];
+        let mut legacy = vec![
+            DialogMessage::user("earlier", 1),
+            DialogMessage::assistant("legacy batch", legacy_calls.clone(), 2),
+        ];
+        legacy.extend(
+            common::ok_results(&legacy_calls)
+                .iter()
+                .map(|result| DialogMessage::tool_result(result, 3)),
+        );
+        legacy.push(DialogMessage::assistant("earlier done", Vec::new(), 4));
+        store.seed_messages(&session.session_id, &root_agent, legacy);
+
+        let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+        harness.submit(&session.session_id, "turn-a", "continue").await;
+        executor.entered.wait().await;
+        assert_eq!(store.lease_session_calls(), 1);
+
+        let active_page = tokio::time::timeout(
+            Duration::from_secs(3),
+            harness
+                .controller
+                .list_tool_presentations(&session.session_id, None, 50),
+        )
+        .await
+        .expect("active tool list must not wait for the turn lease")
+        .expect("active tool list")
+        .expect("tool presentations are supported");
+        assert_eq!(active_page.items.len(), 2);
+        assert_eq!(active_page.items[0].call_id, "call-legacy");
+        assert!(active_page.items[0].execution_id.starts_with("legacy-"));
+        assert_eq!(active_page.items[1].call_id, "call-live");
+        assert_eq!(active_page.items[1].status, ToolPresentationStatus::Running);
+        assert!(active_page
+            .items
+            .iter()
+            .all(|item| item.content.is_none()));
+        let active_execution_id = active_page.items[1].execution_id.clone();
+        let active_view = tokio::time::timeout(
+            Duration::from_secs(3),
+            harness.controller.view_tool_presentation(
+                &session.session_id,
+                &active_execution_id,
+                0,
+                64,
+            ),
+        )
+        .await
+        .expect("active tool view must not wait for the turn lease")
+        .expect("active tool view")
+        .expect("tool detail is supported");
+        assert_eq!(
+            active_view.presentation.status,
+            ToolPresentationStatus::Running
+        );
+        assert_eq!(
+            active_view.presentation.content.as_deref(),
+            Some("live preview")
+        );
+        assert_eq!(active_view.next_offset, None);
+        assert_eq!(store.lease_session_calls(), 1);
+
+        executor.release.open();
+        let first = Harness::next_completion(&mut completed, &TurnId::new("turn-a")).await;
+        assert_eq!(first.status, TurnCompletionStatus::Completed);
+
+        let settled_page = harness
+            .controller
+            .list_tool_presentations(&session.session_id, None, 50)
+            .await
+            .expect("settled tool list")
+            .expect("tool presentations are supported");
+        assert_eq!(settled_page.items.len(), 2);
+        assert_eq!(settled_page.items[0].call_id, "call-legacy");
+        assert_eq!(settled_page.items[1].call_id, "call-live");
+        assert_eq!(
+            settled_page.items[1].status,
+            ToolPresentationStatus::Succeeded
+        );
+        assert_eq!(settled_page.items[1].execution_id, active_execution_id);
+        assert!(settled_page
+            .items
+            .iter()
+            .all(|item| item.content.is_none()));
+        let settled_detail = harness
+            .controller
+            .view_tool_presentation(&session.session_id, &active_execution_id, 0, 8)
+            .await
+            .expect("settled tool detail")
+            .expect("tool detail is supported");
+        assert_eq!(
+            settled_detail.presentation.content.as_deref(),
+            Some("executed")
+        );
+        assert_eq!(settled_detail.next_offset, Some(8));
+        let settled_tail = harness
+            .controller
+            .view_tool_presentation(&session.session_id, &active_execution_id, 8, 64)
+            .await
+            .expect("settled tool detail tail")
+            .expect("tool detail is supported");
+        assert_eq!(
+            settled_tail.presentation.content.as_deref(),
+            Some(":echo")
+        );
+        assert_eq!(settled_tail.next_offset, None);
+
+        harness
+            .submit(&session.session_id, "turn-b", "again")
+            .await;
+        let second = Harness::next_completion(&mut completed, &TurnId::new("turn-b")).await;
+        assert_eq!(second.status, TurnCompletionStatus::Completed);
+
+        let repeated_page = harness
+            .controller
+            .list_tool_presentations(&session.session_id, None, 50)
+            .await
+            .expect("repeated-call tool list")
+            .expect("tool presentations are supported");
+        assert_eq!(repeated_page.items.len(), 3);
+        assert!(repeated_page
+            .items
+            .iter()
+            .all(|item| item.content.is_none()));
+        assert_eq!(
+            repeated_page
+                .items
+                .iter()
+                .map(|item| item.call_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["call-legacy", "call-live", "call-live"]
+        );
+        let mut execution_ids = repeated_page
+            .items
+            .iter()
+            .map(|item| item.execution_id.as_str())
+            .collect::<Vec<_>>();
+        let unique_count = execution_ids.len();
+        execution_ids.sort_unstable();
+        execution_ids.dedup();
+        assert_eq!(execution_ids.len(), unique_count);
+
+        for request in provider.requests() {
+            assert!(
+                !has_presentation_extra(&request),
+                "tool presentation metadata reached a provider request"
+            );
+        }
+        let stored_tool_messages: Vec<_> = store
+            .messages(&session.session_id, &root_agent)
+            .into_iter()
+            .filter(|message| message.role == Role::Tool)
+            .collect();
+        assert_eq!(stored_tool_messages.len(), 3);
+        assert!(!stored_tool_messages[0]
+            .extra
+            .contains_key(TOOL_PRESENTATION_KEY));
+        for message in &stored_tool_messages[1..] {
+            let metadata = message
+                .extra
+                .get(TOOL_PRESENTATION_KEY)
+                .expect("runtime-authored tool presentation metadata");
+            assert_eq!(metadata["version"], serde_json::json!(1));
+            assert!(metadata.get("content").is_none());
+        }
+        for message in store.messages(&session.session_id, &root_agent) {
+            if message.role == Role::Assistant {
+                assert!(!message.extra.contains_key(TOOL_PRESENTATION_KEY));
+            }
+        }
+        harness.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn concurrent_tool_presentation_inspection_borrows_active_lease_and_keeps_history_visible() {
+    within(async {
+        let config = AgentRuntimeConfig {
+            default_provider: "fake".to_string(),
+            stream_responses: false,
+            ..AgentRuntimeConfig::default()
+        };
+        let responder: Respond = Arc::new(
+            |_scope: Scope, request: LlmRequest, _index: usize| -> BoxFuture<
+                'static,
+                CoreResult<LlmResponse>,
+            > {
+                Box::pin(async move {
+                    if last_role(&request) == Some(Role::Tool) {
+                        Ok(common::text_response("done"))
+                    } else {
+                        Ok(common::tool_response(
+                            "working",
+                            vec![common::tool_call("call-live", "echo", &[])],
+                        ))
+                    }
+                })
+            },
+        );
+        let provider = FakeProvider::new("fake", responder);
+        let store = MemoryStore::new();
+        let executor = Arc::new(GatedExecutor {
+            entered: Gate::new(),
+            release: Gate::new(),
+        });
+        let harness = Harness::start(&config, {
+            let provider = Arc::clone(&provider);
+            let store = Arc::clone(&store);
+            let executor = Arc::clone(&executor);
+            move |root, providers, _tools| {
+                providers.declare_provider(as_provider(provider));
+                root.register_service::<dyn SessionStore>(as_store(store))
+                    .unwrap();
+                let executor: Arc<dyn ToolExecutor> = executor;
+                root.register_service::<dyn ToolExecutor>(executor).unwrap();
+            }
+        })
+        .await;
+        let session = harness.create_session().await;
+        let root_agent = AgentId::new(format!("{}.agent-0", session.session_id.0));
+        let legacy_calls = vec![common::tool_call("call-legacy", "echo", &[])];
+        let mut legacy = vec![
+            DialogMessage::user("earlier", 1),
+            DialogMessage::assistant("legacy batch", legacy_calls.clone(), 2),
+        ];
+        legacy.extend(
+            common::ok_results(&legacy_calls)
+                .iter()
+                .map(|result| DialogMessage::tool_result(result, 3)),
+        );
+        legacy.push(DialogMessage::assistant("earlier done", Vec::new(), 4));
+        let legacy_id = {
+            let rows = ToolPresentation::history_summaries(&session.session_id, &legacy);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].call_id, "call-legacy");
+            assert!(rows[0].content.is_none());
+            rows[0].execution_id.clone()
+        };
+        store.seed_messages(&session.session_id, &root_agent, legacy);
+
+        let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+        harness
+            .submit(&session.session_id, "turn-concurrent", "continue")
+            .await;
+        executor.entered.wait().await;
+        assert_eq!(store.lease_session_calls(), 1);
+        assert_eq!(store.active_lease_count(), 1);
+
+        let (full_page, first_page, cursor_page, legacy_head, legacy_tail) = tokio::join!(
+            harness
+                .controller
+                .list_tool_presentations(&session.session_id, None, 50),
+            harness
+                .controller
+                .list_tool_presentations(&session.session_id, None, 1),
+            harness
+                .controller
+                .list_tool_presentations(
+                    &session.session_id,
+                    Some(legacy_id.as_str()),
+                    50,
+                ),
+            harness.controller.view_tool_presentation(
+                &session.session_id,
+                &legacy_id,
+                0,
+                8,
+            ),
+            harness.controller.view_tool_presentation(
+                &session.session_id,
+                &legacy_id,
+                8,
+                64,
+            ),
+        );
+        let full_page = full_page
+            .expect("concurrent full list")
+            .expect("tool presentations are supported");
+        assert_eq!(full_page.items.len(), 2);
+        assert_eq!(
+            full_page
+                .items
+                .iter()
+                .map(|item| item.call_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["call-legacy", "call-live"]
+        );
+        assert!(full_page
+            .items
+            .iter()
+            .all(|item| item.content.is_none()));
+
+        let first_page = first_page
+            .expect("concurrent first page")
+            .expect("tool presentations are supported");
+        assert_eq!(first_page.items.len(), 1);
+        assert_eq!(first_page.items[0].call_id, "call-legacy");
+        assert!(first_page.items[0].content.is_none());
+        assert_eq!(
+            first_page.next_cursor.as_deref(),
+            Some(legacy_id.as_str())
+        );
+
+        let cursor_page = cursor_page
+            .expect("concurrent cursor page")
+            .expect("tool presentations are supported");
+        assert_eq!(cursor_page.items.len(), 1);
+        assert_eq!(cursor_page.items[0].call_id, "call-live");
+        assert_eq!(
+            cursor_page.items[0].status,
+            ToolPresentationStatus::Running
+        );
+        assert!(cursor_page.items[0].content.is_none());
+        let live_execution_id = cursor_page.items[0].execution_id.clone();
+
+        let legacy_head = legacy_head
+            .expect("concurrent legacy detail head")
+            .expect("tool detail is supported");
+        assert_eq!(
+            legacy_head.presentation.status,
+            ToolPresentationStatus::Succeeded
+        );
+        assert_eq!(
+            legacy_head.presentation.content.as_deref(),
+            Some("executed")
+        );
+        assert_eq!(legacy_head.next_offset, Some(8));
+        let legacy_tail = legacy_tail
+            .expect("concurrent legacy detail tail")
+            .expect("tool detail is supported");
+        assert_eq!(
+            legacy_tail.presentation.content.as_deref(),
+            Some(":echo")
+        );
+        assert_eq!(legacy_tail.next_offset, None);
+        assert_eq!(store.lease_session_calls(), 1);
+        assert_eq!(store.active_lease_count(), 1);
+
+        let (live_detail, live_detail_again) = tokio::join!(
+            harness.controller.view_tool_presentation(
+                &session.session_id,
+                &live_execution_id,
+                0,
+                64,
+            ),
+            harness.controller.view_tool_presentation(
+                &session.session_id,
+                &live_execution_id,
+                0,
+                64,
+            ),
+        );
+        for detail in [live_detail, live_detail_again] {
+            let detail = detail
+                .expect("concurrent live detail")
+                .expect("tool detail is supported");
+            assert_eq!(detail.presentation.status, ToolPresentationStatus::Running);
+            assert_eq!(
+                detail.presentation.content.as_deref(),
+                Some("live preview")
+            );
+            assert_eq!(detail.next_offset, None);
+        }
+        assert_eq!(store.lease_session_calls(), 1);
+        assert_eq!(store.active_lease_count(), 1);
+
+        executor.release.open();
+        let completion =
+            Harness::next_completion(&mut completed, &TurnId::new("turn-concurrent")).await;
+        assert_eq!(completion.status, TurnCompletionStatus::Completed);
+
+        let settled_page = harness
+            .controller
+            .list_tool_presentations(&session.session_id, None, 50)
+            .await
+            .expect("settled concurrent tool list")
+            .expect("tool presentations are supported");
+        assert_eq!(settled_page.items.len(), 2);
+        assert!(settled_page
+            .items
+            .iter()
+            .all(|item| item.content.is_none()));
+        let settled_live = harness
+            .controller
+            .view_tool_presentation(&session.session_id, &live_execution_id, 0, 64)
+            .await
+            .expect("settled live detail")
+            .expect("tool detail is supported");
+        assert_eq!(
+            settled_live.presentation.status,
+            ToolPresentationStatus::Succeeded
+        );
+        assert_eq!(
+            settled_live.presentation.content.as_deref(),
+            Some("executed:echo")
+        );
+        harness.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn provider_requests_and_responses_drop_reserved_presentation_metadata() {
+    within(async {
+        let config = AgentRuntimeConfig {
+            default_provider: "fake".to_string(),
+            stream_responses: false,
+            ..AgentRuntimeConfig::default()
+        };
+        let responder: Respond = Arc::new(
+            |_scope: Scope, request: LlmRequest, _index: usize| -> BoxFuture<
+                'static,
+                CoreResult<LlmResponse>,
+            > {
+                Box::pin(async move {
+                    if last_role(&request) == Some(Role::Tool) {
+                        Ok(common::text_response("done"))
+                    } else {
+                        let mut response = common::tool_response(
+                            "working",
+                            vec![common::tool_call("call-sanitize", "echo", &[])],
+                        );
+                        response.message.extra.insert(
+                            TOOL_PRESENTATION_KEY.to_string(),
+                            serde_json::json!({"forged": true}),
+                        );
+                        response.extra.insert(
+                            TOOL_PRESENTATION_KEY.to_string(),
+                            serde_json::json!({"forged": true}),
+                        );
+                        Ok(response)
+                    }
+                })
+            },
+        );
+        let provider = FakeProvider::new("fake", responder);
+        let store = MemoryStore::new();
+        let harness = Harness::start(&config, {
+            let provider = Arc::clone(&provider);
+            let store = Arc::clone(&store);
+            move |root, providers, _tools| {
+                providers.declare_provider(as_provider(provider));
+                root.register_service::<dyn SessionStore>(as_store(store))
+                    .unwrap();
+                let executor = common::FakeExecutor::new(Arc::new(
+                    |_scope: Scope,
+                     _batch: String,
+                     calls: Vec<ToolCallRequest>|
+                     -> BoxFuture<'static, CoreResult<Vec<ToolCallResult>>> {
+                        common::respond_ok_results(calls)
+                    },
+                ));
+                let executor: Arc<dyn ToolExecutor> = executor;
+                root.register_service::<dyn ToolExecutor>(executor).unwrap();
+            }
+        })
+        .await;
+        harness
+            .root
+            .hooks()
+            .register(&hooks::LLM_BEFORE_REQUEST, 0, inject_presentation_before)
+            .unwrap();
+        harness
+            .root
+            .hooks()
+            .register(&hooks::LLM_AFTER_RESPONSE, 0, inject_presentation_after)
+            .unwrap();
+        let session = harness.create_session().await;
+        let root_agent = AgentId::new(format!("{}.agent-0", session.session_id.0));
+        let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+        harness
+            .submit(&session.session_id, "sanitize", "go")
+            .await;
+        let done = Harness::next_completion(&mut completed, &TurnId::new("sanitize")).await;
+        assert_eq!(done.status, TurnCompletionStatus::Completed);
+        for request in provider.requests() {
+            assert!(!has_presentation_extra(&request));
+        }
+        let history = store.messages(&session.session_id, &root_agent);
+        let assistant = history
+            .iter()
+            .find(|message| message.role == Role::Assistant && !message.tool_calls.is_empty())
+            .expect("assistant tool call committed");
+        assert!(!assistant.extra.contains_key(TOOL_PRESENTATION_KEY));
+        let tool_message = history
+            .iter()
+            .find(|message| message.role == Role::Tool)
+            .expect("tool result committed");
+        assert!(tool_message.extra.contains_key(TOOL_PRESENTATION_KEY));
+        harness.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn cancelled_dispatched_batch_persists_unknown_metadata_and_display_only_terminal() {
+    within(async {
+        let config = AgentRuntimeConfig {
+            default_provider: "fake".to_string(),
+            stream_responses: false,
+            ..AgentRuntimeConfig::default()
+        };
+        let responder: Respond = Arc::new(
+            |_scope: Scope, request: LlmRequest, _index: usize| -> BoxFuture<
+                'static,
+                CoreResult<LlmResponse>,
+            > {
+                Box::pin(async move {
+                    if last_role(&request) == Some(Role::Tool) {
+                        Ok(common::text_response("unexpected continuation"))
+                    } else {
+                        Ok(common::tool_response(
+                            "two calls",
+                            vec![
+                                common::tool_call("unknown-1", "echo", &[]),
+                                common::tool_call("unknown-2", "echo", &[]),
+                            ],
+                        ))
+                    }
+                })
+            },
+        );
+        let provider = FakeProvider::new("fake", responder);
+        let store = MemoryStore::new();
+        let executor = Arc::new(PendingExecutor {
+            entered: Gate::new(),
+        });
+        let harness = Harness::start(&config, {
+            let provider = Arc::clone(&provider);
+            let store = Arc::clone(&store);
+            let executor = Arc::clone(&executor);
+            move |root, providers, _tools| {
+                providers.declare_provider(as_provider(provider));
+                root.register_service::<dyn SessionStore>(as_store(store))
+                    .unwrap();
+                let executor: Arc<dyn ToolExecutor> = executor;
+                root.register_service::<dyn ToolExecutor>(executor).unwrap();
+            }
+        })
+        .await;
+        let session = harness.create_session().await;
+        let root_agent = AgentId::new(format!("{}.agent-0", session.session_id.0));
+        let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+        let mut presentations = harness.subscribe(&topics::TOOL_PRESENTATION_COMPLETED);
+        let mut tool_calls = harness.subscribe(&topics::TOOL_CALL_COMPLETED);
+        let mut tool_batches = harness.subscribe(&topics::TOOL_BATCH_COMPLETED);
+
+        harness
+            .submit(&session.session_id, "cancel-batch", "go")
+            .await;
+        executor.entered.wait().await;
+        let cancel = harness
+            .controller
+            .cancel_turn(
+                common::operation_context(),
+                &session.session_id,
+                Some(&TurnId::new("cancel-batch")),
+            )
+            .await
+            .expect("cancel turn");
+        assert!(cancel.outcome.accepted);
+        let done =
+            Harness::next_completion(&mut completed, &TurnId::new("cancel-batch")).await;
+        assert_eq!(done.status, TurnCompletionStatus::Cancelled);
+        assert_eq!(provider.call_count(), 1);
+
+        let terminal = ready_payloads(&mut presentations);
+        assert_eq!(terminal.len(), 2);
+        for presentation in &terminal {
+            assert_eq!(presentation.status, ToolPresentationStatus::OutcomeUnknown);
+            assert_eq!(presentation.content, None);
+            assert!(presentation.duration_ms.is_some());
+        }
+        assert!(ready_payloads(&mut tool_calls).is_empty());
+        assert!(ready_payloads(&mut tool_batches).is_empty());
+
+        let history = store.messages(&session.session_id, &root_agent);
+        let tool_messages: Vec<_> = history
+            .iter()
+            .filter(|message| message.role == Role::Tool)
+            .collect();
+        assert_eq!(tool_messages.len(), 2);
+        assert_eq!(
+            tool_messages
+                .iter()
+                .map(|message| message.tool_call_id.as_deref().unwrap_or(""))
+                .collect::<Vec<_>>(),
+            vec!["unknown-1", "unknown-2"]
+        );
+        for message in tool_messages {
+            assert_eq!(
+                message.extra.get("tool_result_outcome"),
+                Some(&serde_json::json!("outcome_unknown"))
+            );
+            let metadata = message
+                .extra
+                .get(TOOL_PRESENTATION_KEY)
+                .expect("unknown settlement metadata");
+            assert_eq!(metadata["version"], serde_json::json!(1));
+            assert_eq!(metadata["status"], serde_json::json!("outcome_unknown"));
+            assert!(metadata.get("content").is_none());
+        }
+        let page = harness
+            .controller
+            .list_tool_presentations(&session.session_id, None, 50)
+            .await
+            .expect("cancelled tool list")
+            .expect("tool presentations are supported");
+        assert_eq!(page.items.len(), 2);
+        assert_eq!(
+            page.items
+                .iter()
+                .map(|item| item.call_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["unknown-1", "unknown-2"]
+        );
+        assert!(page
+            .items
+            .iter()
+            .all(|item| item.status == ToolPresentationStatus::OutcomeUnknown
+                && item.content.is_none()));
+        for item in &page.items {
+            let detail = harness
+                .controller
+                .view_tool_presentation(
+                    &session.session_id,
+                    &item.execution_id,
+                    0,
+                    64,
+                )
+                .await
+                .expect("cancelled tool detail")
+                .expect("tool detail is supported");
+            assert_eq!(
+                detail.presentation.status,
+                ToolPresentationStatus::OutcomeUnknown
+            );
+            assert_eq!(
+                detail.presentation.content.as_deref(),
+                Some("No tool outcome was observed; side effects may have occurred.")
+            );
+            assert_eq!(detail.next_offset, None);
+        }
+        harness.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn nested_launch_carries_parent_identity_and_reference_during_child_execution() {
+    within(async {
+        let config = AgentRuntimeConfig {
+            default_provider: "fake".to_string(),
+            stream_responses: false,
+            ..AgentRuntimeConfig::default()
+        };
+        let child_entered = Gate::new();
+        let release_child = Gate::new();
+        let child_id = Arc::new(Mutex::new(None::<AgentId>));
+        let responder: Respond = Arc::new({
+            let child_entered = child_entered.clone();
+            let release_child = release_child.clone();
+            let child_id = Arc::clone(&child_id);
+            move |scope: Scope, request: LlmRequest, _index: usize| -> BoxFuture<
+                'static,
+                CoreResult<LlmResponse>,
+            > {
+                let child_entered = child_entered.clone();
+                let release_child = release_child.clone();
+                let child_id = Arc::clone(&child_id);
+                Box::pin(async move {
+                    let context = agent_context(&scope);
+                    if context.depth == 0 {
+                        if last_role(&request) == Some(Role::Tool) {
+                            Ok(common::text_response("parent done"))
+                        } else {
+                            Ok(common::tool_response(
+                                "delegate",
+                                vec![common::tool_call("launch-1", "spawn_subagent", &[])],
+                            ))
+                        }
+                    } else if last_role(&request) == Some(Role::Tool) {
+                        Ok(common::text_response("child done"))
+                    } else {
+                        *child_id.lock().unwrap() = Some(context.agent_id.clone());
+                        child_entered.open();
+                        release_child.wait().await;
+                        Ok(common::tool_response(
+                            "child work",
+                            vec![common::tool_call("child-echo", "echo", &[])],
+                        ))
+                    }
+                })
+            }
+        });
+        let provider = FakeProvider::new("fake", responder);
+        let store = MemoryStore::new();
+        let child_call_entered = Gate::new();
+        let release_child_call = Gate::new();
+        let executor = Arc::new(SpawnAwareExecutor {
+            child_presentation: Mutex::new(None),
+            child_entered: child_call_entered.clone(),
+            release_child_call: release_child_call.clone(),
+        });
+        let harness = Harness::start(&config, {
+            let provider = Arc::clone(&provider);
+            let store = Arc::clone(&store);
+            let executor = Arc::clone(&executor);
+            move |root, providers, _tools| {
+                providers.declare_provider(as_provider(provider));
+                root.register_service::<dyn SessionStore>(as_store(store))
+                    .unwrap();
+                let executor: Arc<dyn ToolExecutor> = executor;
+                root.register_service::<dyn ToolExecutor>(executor).unwrap();
+            }
+        })
+        .await;
+        let session = harness.create_session().await;
+        let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+        harness
+            .submit(&session.session_id, "nested-launch", "start")
+            .await;
+        child_entered.wait().await;
+        let actual_child_id = child_id
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("child context captured");
+
+        let active_page = tokio::time::timeout(
+            Duration::from_secs(3),
+            harness
+                .controller
+                .list_tool_presentations(&session.session_id, None, 50),
+        )
+        .await
+        .expect("active nested launch list must not block")
+        .expect("active nested launch list")
+        .expect("tool presentations are supported");
+        assert_eq!(active_page.items.len(), 1);
+        let launch = &active_page.items[0];
+        assert_eq!(launch.call_id, "launch-1");
+        assert_eq!(launch.status, ToolPresentationStatus::Running);
+        assert_eq!(launch.mode, ToolPresentationMode::Reference);
+        assert_eq!(
+            launch.references,
+            vec![ToolReference::Subagent {
+                child_agent_id: actual_child_id.clone()
+            }]
+        );
+        let launch_execution_id = launch.execution_id.clone();
+        assert_eq!(store.lease_session_calls(), 1);
+        let active_detail = tokio::time::timeout(
+            Duration::from_secs(3),
+            harness.controller.view_tool_presentation(
+                &session.session_id,
+                &launch_execution_id,
+                0,
+                64,
+            ),
+        )
+        .await
+        .expect("active nested launch detail must not block")
+        .expect("active nested launch detail")
+        .expect("tool detail is supported");
+        assert_eq!(
+            active_detail.presentation.status,
+            ToolPresentationStatus::Running
+        );
+        assert_eq!(
+            active_detail.presentation.mode,
+            ToolPresentationMode::Reference
+        );
+        assert_eq!(active_detail.presentation.content, None);
+        assert_eq!(
+            active_detail.presentation.references,
+            vec![ToolReference::Subagent {
+                child_agent_id: actual_child_id.clone()
+            }]
+        );
+
+        release_child.open();
+        child_call_entered.wait().await;
+        let (child_running_page, child_running_detail) = tokio::join!(
+            harness
+                .controller
+                .list_tool_presentations(&session.session_id, None, 50),
+            harness.controller.view_tool_presentation(
+                &session.session_id,
+                &launch_execution_id,
+                0,
+                64,
+            ),
+        );
+        let child_running_page = child_running_page
+            .expect("nested child running list must not block")
+            .expect("tool presentations are supported");
+        assert_eq!(child_running_page.items.len(), 1);
+        let launch_during_child = &child_running_page.items[0];
+        assert_eq!(launch_during_child.execution_id, launch_execution_id);
+        assert_eq!(
+            launch_during_child.status,
+            ToolPresentationStatus::Running
+        );
+        assert_eq!(launch_during_child.content, None);
+        assert_eq!(
+            launch_during_child.references,
+            vec![ToolReference::Subagent {
+                child_agent_id: actual_child_id.clone()
+            }]
+        );
+        let child_running_detail = child_running_detail
+            .expect("nested child running detail must not block")
+            .expect("tool detail is supported");
+        assert_eq!(
+            child_running_detail.presentation.status,
+            ToolPresentationStatus::Running
+        );
+        assert_eq!(child_running_detail.presentation.content, None);
+        assert_eq!(store.lease_session_calls(), 1);
+
+        release_child_call.open();
+        let done =
+            Harness::next_completion(&mut completed, &TurnId::new("nested-launch")).await;
+        assert_eq!(done.status, TurnCompletionStatus::Completed);
+
+        let child_snapshot = executor
+            .child_presentation
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("child tool invocation captured");
+        assert_eq!(child_snapshot.call_id, "child-echo");
+        assert_eq!(child_snapshot.status, ToolPresentationStatus::Running);
+        assert_eq!(child_snapshot.agent_id, actual_child_id);
+        assert!(!child_snapshot.is_root);
+        assert_eq!(
+            child_snapshot.parent_execution_id.as_deref(),
+            Some(launch_execution_id.as_str())
+        );
+
+        let settled_page = harness
+            .controller
+            .list_tool_presentations(&session.session_id, None, 50)
+            .await
+            .expect("settled nested tool list")
+            .expect("tool presentations are supported");
+        assert_eq!(settled_page.items.len(), 1);
+        let settled = &settled_page.items[0];
+        assert_eq!(settled.execution_id, launch_execution_id);
+        assert_eq!(settled.status, ToolPresentationStatus::Succeeded);
+        assert_eq!(settled.mode, ToolPresentationMode::Reference);
+        assert_eq!(settled.content, None);
+        assert_eq!(
+            settled.references,
+            vec![ToolReference::Subagent {
+                child_agent_id: actual_child_id.clone()
+            }]
+        );
+        let detail = harness
+            .controller
+            .view_tool_presentation(&session.session_id, &launch_execution_id, 0, 64)
+            .await
+            .expect("reference detail")
+            .expect("tool detail is supported");
+        assert_eq!(detail.presentation.content, None);
+
+        let root_agent = AgentId::new(format!("{}.agent-0", session.session_id.0));
+        let root_history = store.messages(&session.session_id, &root_agent);
+        let launch_message = root_history
+            .iter()
+            .find(|message| message.tool_call_id.as_deref() == Some("launch-1"))
+            .expect("launch tool message persisted");
+        let launch_metadata = launch_message
+            .extra
+            .get(TOOL_PRESENTATION_KEY)
+            .expect("launch metadata persisted");
+        assert_eq!(launch_metadata["mode"], serde_json::json!("reference"));
+        assert!(launch_metadata.get("content").is_none());
+        let child_history = store.messages(&session.session_id, &actual_child_id);
+        let child_message = child_history
+            .iter()
+            .find(|message| message.tool_call_id.as_deref() == Some("child-echo"))
+            .expect("child tool message persisted");
+        let child_metadata = child_message
+            .extra
+            .get(TOOL_PRESENTATION_KEY)
+            .expect("child metadata persisted");
+        assert_eq!(child_metadata["is_root"], serde_json::json!(false));
+        assert_eq!(
+            child_metadata["parent_execution_id"],
+            serde_json::json!(launch_execution_id)
+        );
+        assert_eq!(child_metadata["status"], serde_json::json!("succeeded"));
+        assert!(child_metadata.get("content").is_none());
+        assert_eq!(child_message.content, "executed:echo");
+
+        let child_view = harness
+            .controller
+            .inspect_subagent(&session.session_id, &actual_child_id)
+            .await
+            .expect("child inspection")
+            .expect("child exists");
+        assert!(child_view
+            .messages
+            .iter()
+            .any(|message| message.content == "executed:echo"));
+        harness.stop().await;
+    })
+    .await;
+}

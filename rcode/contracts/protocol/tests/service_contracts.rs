@@ -130,6 +130,42 @@ fn tool_executes_under_the_caller_scope() {
     );
 }
 
+#[test]
+fn tool_presentation_defaults_are_generic_and_presented_execution_delegates() {
+    let scope = new_scope();
+    let tool: Arc<dyn Tool> = Arc::new(CountingTool);
+    let call = tool_call("call-1", "count");
+    assert_eq!(tool.presentation(&call), ToolPresentationHints::default());
+
+    let presentation = ToolPresentation::running(
+        SessionId::new("session-1"),
+        AgentId::new("agent-1"),
+        TurnId::new("turn-1"),
+        "exec-1".to_string(),
+        None,
+        true,
+        &call,
+    );
+    let handle = ToolPresentationHandle::new(presentation);
+    let mut args = Map::new();
+    args.insert("only".to_string(), Value::from(1));
+    assert_eq!(
+        poll_ready(tool.execute_presented(
+            &scope,
+            &workspace_policy(),
+            args,
+            handle.clone(),
+        ))
+        .expect("default presented execution delegates"),
+        "1"
+    );
+    assert_eq!(
+        handle.snapshot().status,
+        ToolPresentationStatus::Running,
+        "a default tool execution does not finish its handle"
+    );
+}
+
 // --- PROTO-API-04: ToolExecutor ---
 
 struct ScopeCheckingExecutor {
@@ -178,6 +214,45 @@ fn tool_executor_receives_the_callers_scope_and_preserves_order() {
     assert_eq!(results[1].call_id, "call-b");
     assert_eq!(results[0].output, "batch-7#0:same_scope=true");
     assert_eq!(results[1].output, "batch-7#1:same_scope=true");
+}
+
+#[test]
+fn tool_executor_presented_batch_defaults_to_unpresented_execution() {
+    let scope = new_scope();
+    let executor: Arc<dyn ToolExecutor> = Arc::new(ScopeCheckingExecutor {
+        expected_scope: scope.id(),
+    });
+    let calls = vec![tool_call("call-a", "read_file"), tool_call("call-b", "write_file")];
+    let presentations: Vec<ToolPresentationHandle> = calls
+        .iter()
+        .enumerate()
+        .map(|(index, call)| {
+            ToolPresentationHandle::new(ToolPresentation::running(
+                SessionId::new("session-1"),
+                AgentId::new("agent-1"),
+                TurnId::new("turn-1"),
+                format!("exec-{index}"),
+                None,
+                true,
+                call,
+            ))
+        })
+        .collect();
+
+    let results = poll_ready(executor.execute_batch_presented(
+        &scope,
+        "batch-8".to_string(),
+        calls,
+        presentations.clone(),
+    ))
+    .expect("presented batch default delegates");
+
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0].output, "batch-8#0:same_scope=true");
+    assert_eq!(results[1].output, "batch-8#1:same_scope=true");
+    assert!(presentations
+        .iter()
+        .all(|handle| handle.snapshot().status == ToolPresentationStatus::Running));
 }
 
 // --- PROTO-API-05: LlmProvider ---
@@ -1570,6 +1645,26 @@ fn subagent_spawner_runs_single_and_parallel_specs() {
     let outputs: Vec<&str> = parallel.iter().map(|result| result.output.as_str()).collect();
     assert_eq!(outputs, vec!["first", "second", "third"], "input order preserved");
     assert_eq!(parallel[2].child_agent_id, AgentId::new("child-2"));
+
+    let call = tool_call("call-spawn", "spawn_subagent");
+    let handle = ToolPresentationHandle::new(ToolPresentation::running(
+        SessionId::new("session-1"),
+        AgentId::new("agent-1"),
+        TurnId::new("turn-1"),
+        "exec-spawn".to_string(),
+        None,
+        true,
+        &call,
+    ));
+    let presented = poll_ready(spawner.run_subagent_presented(
+        &scope,
+        None,
+        spec("presented docs"),
+        handle,
+    ))
+    .expect("presented single run delegates");
+    assert_eq!(presented.child_agent_id, AgentId::new("child-single"));
+    assert_eq!(presented.output, "presented docs");
 }
 
 // --- PROTO-API-07: MetricsReader ---
@@ -1812,6 +1907,25 @@ fn turn_metrics_service_methods_default_to_unsupported() {
             &AgentId::new("agent-child")
         ))
         .expect("unsupported child inspection returns none"),
+        None
+    );
+    assert_eq!(
+        poll_ready(controller.list_tool_presentations(
+            &session_id,
+            None,
+            TOOL_PRESENTATION_PAGE_DEFAULT_LIMIT
+        ))
+        .expect("unsupported tool presentation list returns none"),
+        None
+    );
+    assert_eq!(
+        poll_ready(controller.view_tool_presentation(
+            &session_id,
+            "exec-1",
+            0,
+            TOOL_PRESENTATION_DETAIL_DEFAULT_LIMIT
+        ))
+        .expect("unsupported tool presentation view returns none"),
         None
     );
 }

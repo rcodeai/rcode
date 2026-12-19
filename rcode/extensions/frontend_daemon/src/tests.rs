@@ -32,7 +32,9 @@ use rcode_protocol::{
     SessionModelConfig, SessionModelPatch, SharedCommand, StatusBarItemProvider, StatusBarRegistry,
     StatusBarUpdatedEvent, StoreModelPatchOutcome, SubagentCompletedEvent, SubagentSpawnedEvent,
     SegmentedCandidate, TokenUsage, ToolCallCompletedEvent, ToolCallRequest, ToolCallResult,
-    ToolFeedback, ToolCallStartedEvent, ToolOutputChunkEvent, TurnCancelOutcome, TurnCompletedEvent,
+    ToolFeedback, ToolCallStartedEvent, ToolOutputChunkEvent, ToolPresentation,
+    ToolPresentationMode, ToolPresentationStatus, ToolReference, TurnCancelOutcome,
+    TurnCompletedEvent,
     TurnCompletionStatus, TurnId, TurnMetricCount, TurnMetricsPage, TurnMetricsRecord,
     TurnMetricsTotals, TurnMetricsView, TurnStartedEvent, TurnRequestOutputMetrics,
     TurnStreamOutputMetrics, SubagentMessage, SubagentSummary, SubagentView,
@@ -6209,6 +6211,8 @@ struct ApiTestControllerCalls {
     turn_metrics_record_calls: Vec<(String, Vec<String>)>,
     subagent_list_calls: Vec<String>,
     subagent_view_calls: Vec<(String, String)>,
+    tool_list_calls: Vec<(String, Option<String>, usize)>,
+    tool_view_calls: Vec<(String, String, usize, usize)>,
 }
 
 struct ApiTestController {
@@ -6229,6 +6233,9 @@ struct ApiTestController {
     fail_subagent_view: AtomicBool,
     subagent_list_gate: Mutex<Option<Arc<TestDispatchGate>>>,
     subagent_view_gate: Mutex<Option<Arc<TestDispatchGate>>>,
+    tool_presentations: Mutex<BTreeMap<String, Option<Vec<ToolPresentation>>>>,
+    tool_list_gate: Mutex<Option<Arc<TestDispatchGate>>>,
+    tool_view_gate: Mutex<Option<Arc<TestDispatchGate>>>,
 }
 
 impl ApiTestController {
@@ -6251,6 +6258,9 @@ impl ApiTestController {
             fail_subagent_view: AtomicBool::new(false),
             subagent_list_gate: Mutex::new(None),
             subagent_view_gate: Mutex::new(None),
+            tool_presentations: Mutex::new(BTreeMap::new()),
+            tool_list_gate: Mutex::new(None),
+            tool_view_gate: Mutex::new(None),
         }
     }
 
@@ -6351,6 +6361,23 @@ impl ApiTestController {
 
     fn gate_subagent_view_read(&self, gate: Arc<TestDispatchGate>) {
         *lock_or_recover(&self.subagent_view_gate) = Some(gate);
+    }
+
+    fn set_tool_presentations(
+        &self,
+        session_id: &str,
+        rows: Option<Vec<ToolPresentation>>,
+    ) {
+        lock_or_recover(&self.tool_presentations)
+            .insert(session_id.to_string(), rows);
+    }
+
+    fn gate_tool_list_read(&self, gate: Arc<TestDispatchGate>) {
+        *lock_or_recover(&self.tool_list_gate) = Some(gate);
+    }
+
+    fn gate_tool_view_read(&self, gate: Arc<TestDispatchGate>) {
+        *lock_or_recover(&self.tool_view_gate) = Some(gate);
     }
 }
 
@@ -6508,6 +6535,73 @@ impl SessionController for ApiTestController {
             .get(&(session_id.0.clone(), child_agent_id.0.clone()))
             .cloned()
             .unwrap_or(None))
+    }
+
+    async fn list_tool_presentations(
+        &self,
+        session_id: &SessionId,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> CoreResult<Option<rcode_protocol::ToolPresentationPage>> {
+        lock_or_recover(&self.calls).tool_list_calls.push((
+            session_id.0.clone(),
+            cursor.map(str::to_string),
+            limit,
+        ));
+        let gate = { lock_or_recover(&self.tool_list_gate).take() };
+        if let Some(gate) = gate {
+            gate.entered.add_permits(1);
+            let permit = gate
+                .proceed
+                .acquire()
+                .await
+                .expect("test tool list gate proceed semaphore closed");
+            permit.forget();
+        }
+        let rows = lock_or_recover(&self.tool_presentations)
+            .get(&session_id.0)
+            .cloned()
+            .unwrap_or(None);
+        let Some(rows) = rows else {
+            return Ok(None);
+        };
+        rcode_protocol::tool_presentation_page(&rows, cursor, limit).map(Some)
+    }
+
+    async fn view_tool_presentation(
+        &self,
+        session_id: &SessionId,
+        execution_id: &str,
+        offset: usize,
+        limit: usize,
+    ) -> CoreResult<Option<rcode_protocol::ToolPresentationDetail>> {
+        lock_or_recover(&self.calls).tool_view_calls.push((
+            session_id.0.clone(),
+            execution_id.to_string(),
+            offset,
+            limit,
+        ));
+        let gate = { lock_or_recover(&self.tool_view_gate).take() };
+        if let Some(gate) = gate {
+            gate.entered.add_permits(1);
+            let permit = gate
+                .proceed
+                .acquire()
+                .await
+                .expect("test tool view gate proceed semaphore closed");
+            permit.forget();
+        }
+        let rows = lock_or_recover(&self.tool_presentations)
+            .get(&session_id.0)
+            .cloned()
+            .unwrap_or(None);
+        let Some(rows) = rows else {
+            return Ok(None);
+        };
+        rows.iter()
+            .find(|row| row.execution_id == execution_id)
+            .map(|row| rcode_protocol::tool_presentation_detail(row, offset, limit))
+            .transpose()
     }
     async fn attach_session(
         &self,
@@ -6988,6 +7082,7 @@ fn api_subagent_view(summary: SubagentSummary, inherited_context: &str) -> Subag
             content: inherited_context.to_string(),
             tool_call_names: Vec::new(),
             thinking: None,
+            presentation: None,
             anchor: None,
         }],
         live: vec![rcode_protocol::SubagentActivity::Answer(
@@ -7117,6 +7212,89 @@ async fn session_subagents_reads_return_live_snapshots_without_side_effects() {
             .await
             .is_empty(),
         "child reads do not subscribe to ordinary session events"
+    );
+
+    scope.request_shutdown();
+    finish_run(run_task).await.expect("daemon shutdown");
+}
+
+// Spec: DMN-API-06 / PROTO-API-06 / PROTO-API-13.
+#[tokio::test]
+async fn session_subagents_view_omits_nested_reference_bridge_body() {
+    let config = api_test_config();
+    let scope = Scope::new_root(document(&config));
+    let session_id = "child-bridge-session";
+    let session_scope = scope.fork();
+    let meta = session_meta(session_id);
+    let controller = Arc::new(ApiTestController::new(scope.id(), Vec::new()));
+    controller.add_live(
+        meta.clone(),
+        api_live_status(&meta, session_scope.id(), false, false, Some(0)),
+        None,
+    );
+    let child_agent_id = "child-bridge-agent";
+    let summary = api_subagent_summary(child_agent_id, "child-bridge-parent-agent");
+    let bridge_body = "nested child bridge body must not reach RPC";
+    let mut presentation = api_tool_presentation(
+        session_id,
+        "exec-nested-bridge",
+        "presentation content",
+    );
+    presentation.agent_id = AgentId::new(child_agent_id);
+    presentation.is_root = false;
+    presentation.mode = ToolPresentationMode::Reference;
+    presentation.status = ToolPresentationStatus::Succeeded;
+    presentation.summary = "opened nested child".to_string();
+    presentation.references = vec![ToolReference::Subagent {
+        child_agent_id: AgentId::new("nested-child-agent"),
+    }];
+    presentation.revision = 2;
+    let mut tool_message = DialogMessage {
+        role: rcode_protocol::Role::Tool,
+        content: bridge_body.to_string(),
+        tool_calls: Vec::new(),
+        tool_call_id: Some(presentation.call_id.clone()),
+        timestamp_ms: 0,
+        extra: serde_json::Map::new(),
+    };
+    presentation.write_metadata(&mut tool_message);
+    let mut view = api_subagent_view(summary.clone(), "inherited parent context");
+    view.messages
+        .push(SubagentMessage::from_dialog(&tool_message));
+    controller.set_subagents(session_id, Some(vec![summary]));
+    controller.set_subagent_view(session_id, child_agent_id, Some(view));
+    scope
+        .register_service::<dyn SessionController>(controller)
+        .expect("register session controller");
+    let extension = Arc::new(FrontendDaemonExtension::new());
+    initialize_daemon(&extension, &scope).await;
+    let addr = tcp_endpoint(extension.as_ref());
+    let run_task = spawn_run(&extension, &scope);
+    let mut client = tcp_client(addr).await;
+
+    let view_id = client
+        .send_request(
+            "session.subagents.view",
+            json!({
+                "session_id": session_id,
+                "child_agent_id": child_agent_id,
+            }),
+        )
+        .await;
+    let (view_response, notifications) = client.read_until_response(view_id).await;
+    assert!(notifications.is_empty());
+    let messages = view_response["result"]["messages"]
+        .as_array()
+        .expect("subagent view messages");
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[1]["presentation"]["mode"], json!("reference"));
+    assert_eq!(
+        messages[1]["presentation"]["references"],
+        json!([{ "kind": "subagent", "child_agent_id": "nested-child-agent" }])
+    );
+    assert!(
+        !view_response.to_string().contains(bridge_body),
+        "nested reference bridge body must stay out of RPC"
     );
 
     scope.request_shutdown();
@@ -14371,4 +14549,938 @@ async fn superseded_unwritten_confirmation_ready_is_suppressed() {
     finish_run(serve_task)
         .await
         .expect("daemon connection shutdown");
+}
+
+// --- DMN-API-06 / DMN-ACC-22 / PROTO-API-13: tool presentation streams and reads ---
+
+fn api_tool_presentation(
+    session_id: &str,
+    execution_id: &str,
+    content: &str,
+) -> ToolPresentation {
+    ToolPresentation {
+        session_id: SessionId::new(session_id),
+        agent_id: AgentId::new(format!("{session_id}.agent-0")),
+        turn_id: TurnId::new("turn-tools"),
+        execution_id: execution_id.to_string(),
+        call_id: format!("call-{execution_id}"),
+        name: "execute_command".to_string(),
+        title: "Run command".to_string(),
+        summary: "running".to_string(),
+        is_root: true,
+        truncated: false,
+        revision: 1,
+        mode: ToolPresentationMode::Collapsible,
+        status: ToolPresentationStatus::Running,
+        references: vec![ToolReference::Subagent {
+            child_agent_id: AgentId::new("child-tool-agent"),
+        }],
+        parent_execution_id: None,
+        content: Some(content.to_string()),
+        duration_ms: None,
+    }
+}
+
+// Spec: DMN-ACC-22 / DMN-API-06 / DMN-API-03.
+#[tokio::test]
+async fn tool_presentation_subscriptions_are_explicit_root_fenced_and_unsubscribable() {
+    let config = api_test_config();
+    let scope = Scope::new_root(document(&config));
+    let controller = Arc::new(MockController::new(&scope));
+    scope
+        .register_service::<dyn SessionController>(controller.clone())
+        .expect("register session controller");
+    let extension = Arc::new(FrontendDaemonExtension::new());
+    initialize_daemon(&extension, &scope).await;
+    let addr = tcp_endpoint(extension.as_ref());
+    let run_task = spawn_run(&extension, &scope);
+    let mut client = tcp_client(addr).await;
+    let session_id = client.create_session("presentation-events").await;
+    let other_session_id = client.create_session("presentation-events-other").await;
+    let session_scope = controller
+        .session_scope(&SessionId::new(session_id.clone()))
+        .expect("live session scope");
+    let agent_scope = session_scope.fork();
+    let turn_scope = agent_scope.fork_pinned();
+    let child_scope = turn_scope.fork();
+    let child_turn_scope = child_scope.fork_pinned();
+    let other_scope = controller
+        .session_scope(&SessionId::new(other_session_id.clone()))
+        .expect("other live session scope");
+    let other_agent_scope = other_scope.fork();
+    let other_turn_scope = other_agent_scope.fork_pinned();
+    let presentation_events = [
+        "tool.presentation.started",
+        "tool.presentation.updated",
+        "tool.presentation.completed",
+    ];
+
+    for event in presentation_events {
+        let (global, notifications) = client.subscribe_global_events(&[event]).await;
+        assert_fixed_error(&global, -32602, "Invalid params");
+        assert!(notifications.is_empty());
+    }
+
+    let pre_subscription =
+        api_tool_presentation(&session_id, "exec-pre", "pre-subscribe");
+    turn_scope
+        .event_bus()
+        .publish(
+            &topics::TOOL_PRESENTATION_STARTED,
+            &turn_scope,
+            "presentation_test",
+            None,
+            pre_subscription,
+        )
+        .await
+        .expect("publish pre-subscription presentation");
+    extension
+        .quiesce(&scope, QuiescePhase::DrainObservers)
+        .await
+        .expect("drain pre-subscription presentation");
+
+    let (subscribe, subscribe_notifications) = client
+        .subscribe_session_events(&session_id, &presentation_events)
+        .await;
+    assert_eq!(
+        subscribe["result"],
+        json!({
+            "scope": { "session_id": session_id },
+            "events": presentation_events,
+        })
+    );
+    assert!(subscribe_notifications.is_empty(), "subscriptions do not replay");
+
+    let started = api_tool_presentation(&session_id, "exec-root", "live preview");
+    let mut updated = started.clone();
+    updated.revision = 2;
+    updated.summary = "streaming".to_string();
+    updated.content = Some("live preview update".to_string());
+    let mut completed = updated.clone();
+    completed.revision = 3;
+    completed.status = ToolPresentationStatus::Succeeded;
+    completed.summary = "succeeded".to_string();
+    completed.content = Some("final output".to_string());
+    completed.duration_ms = Some(7);
+
+    let mut child = started.clone();
+    child.is_root = false;
+    child.agent_id = AgentId::new("child-agent");
+    child.execution_id = "exec-child".to_string();
+    let mut wrong_agent = started.clone();
+    wrong_agent.agent_id = AgentId::new("foreign-agent");
+    wrong_agent.execution_id = "exec-wrong-agent".to_string();
+    let mut wrong_parent = started.clone();
+    wrong_parent.parent_execution_id = Some("parent-exec".to_string());
+    wrong_parent.execution_id = "exec-wrong-parent".to_string();
+    let mut spoof = started.clone();
+    spoof.execution_id = "exec-spoof".to_string();
+    let mut child_claim_started = started.clone();
+    child_claim_started.execution_id = "exec-child-claim-start".to_string();
+    let mut child_claim_updated = updated.clone();
+    child_claim_updated.execution_id = "exec-child-claim-update".to_string();
+    let mut session_claim_completed = completed.clone();
+    session_claim_completed.execution_id = "exec-session-claim".to_string();
+
+    // Invalid candidates precede valid snapshots on the same topics, so any leak would displace
+    // the expected notification.
+    turn_scope
+        .event_bus()
+        .publish(
+            &topics::TOOL_PRESENTATION_STARTED,
+            &turn_scope,
+            "presentation_test",
+            None,
+            child,
+        )
+        .await
+        .expect("publish child presentation");
+    turn_scope
+        .event_bus()
+        .publish(
+            &topics::TOOL_PRESENTATION_UPDATED,
+            &turn_scope,
+            "presentation_test",
+            None,
+            wrong_agent,
+        )
+        .await
+        .expect("publish wrong-agent presentation");
+    turn_scope
+        .event_bus()
+        .publish(
+            &topics::TOOL_PRESENTATION_COMPLETED,
+            &turn_scope,
+            "presentation_test",
+            None,
+            wrong_parent,
+        )
+        .await
+        .expect("publish wrong-parent presentation");
+    other_turn_scope
+        .event_bus()
+        .publish(
+            &topics::TOOL_PRESENTATION_STARTED,
+            &other_turn_scope,
+            "presentation_test",
+            None,
+            spoof,
+        )
+        .await
+        .expect("publish foreign-scope presentation");
+    child_scope
+        .event_bus()
+        .publish(
+            &topics::TOOL_PRESENTATION_STARTED,
+            &child_scope,
+            "presentation_test",
+            None,
+            child_claim_started,
+        )
+        .await
+        .expect("publish child-claiming-root start");
+    child_turn_scope
+        .event_bus()
+        .publish(
+            &topics::TOOL_PRESENTATION_UPDATED,
+            &child_turn_scope,
+            "presentation_test",
+            None,
+            child_claim_updated,
+        )
+        .await
+        .expect("publish child-turn-claiming-root update");
+    session_scope
+        .event_bus()
+        .publish(
+            &topics::TOOL_PRESENTATION_COMPLETED,
+            &session_scope,
+            "presentation_test",
+            None,
+            session_claim_completed,
+        )
+        .await
+        .expect("publish session-claiming-root completion");
+
+    turn_scope
+        .event_bus()
+        .publish(
+            &topics::TOOL_PRESENTATION_STARTED,
+            &turn_scope,
+            "presentation_test",
+            None,
+            started.clone(),
+        )
+        .await
+        .expect("publish root presentation start");
+    turn_scope
+        .event_bus()
+        .publish(
+            &topics::TOOL_PRESENTATION_UPDATED,
+            &turn_scope,
+            "presentation_test",
+            None,
+            updated.clone(),
+        )
+        .await
+        .expect("publish root presentation update");
+    turn_scope
+        .event_bus()
+        .publish(
+            &topics::TOOL_PRESENTATION_COMPLETED,
+            &turn_scope,
+            "presentation_test",
+            None,
+            completed.clone(),
+        )
+        .await
+        .expect("publish root presentation completion");
+    extension
+        .quiesce(&scope, QuiescePhase::DrainObservers)
+        .await
+        .expect("drain presentation events");
+
+    let mut by_method = BTreeMap::new();
+    for _ in 0..3 {
+        let notification = client.read_next_frame().await;
+        assert_eq!(notification["jsonrpc"], json!("2.0"));
+        assert!(notification.get("id").is_none());
+        let method = notification["method"]
+            .as_str()
+            .expect("presentation notification method")
+            .to_string();
+        assert!(
+            by_method
+                .insert(method, notification["params"].clone())
+                .is_none(),
+            "duplicate presentation notification"
+        );
+    }
+    assert_eq!(
+        by_method.get("tool.presentation.started"),
+        Some(&serde_json::to_value(&started).expect("serialize started presentation"))
+    );
+    assert_eq!(
+        by_method.get("tool.presentation.updated"),
+        Some(&serde_json::to_value(&updated).expect("serialize updated presentation"))
+    );
+    assert_eq!(
+        by_method.get("tool.presentation.completed"),
+        Some(&serde_json::to_value(&completed).expect("serialize completed presentation"))
+    );
+
+    let (unsubscribe, unsubscribe_notifications) = client
+        .unsubscribe_session_events(&session_id, &["tool.presentation.completed"])
+        .await;
+    assert_eq!(
+        unsubscribe["result"],
+        json!({
+            "scope": { "session_id": session_id },
+            "events": ["tool.presentation.completed"],
+        })
+    );
+    assert!(unsubscribe_notifications.is_empty());
+
+    let (other_subscribe, other_notifications) = client
+        .subscribe_session_events(&other_session_id, &["tool.presentation.completed"])
+        .await;
+    assert_eq!(
+        other_subscribe["result"]["events"],
+        json!(["tool.presentation.completed"])
+    );
+    assert!(other_notifications.is_empty());
+
+    let mut after_unsubscribe = completed.clone();
+    after_unsubscribe.execution_id = "exec-after-unsubscribe".to_string();
+    after_unsubscribe.revision = 4;
+    let mut other_marker =
+        api_tool_presentation(&other_session_id, "exec-other-marker", "other marker");
+    other_marker.status = ToolPresentationStatus::Succeeded;
+    turn_scope
+        .event_bus()
+        .publish(
+            &topics::TOOL_PRESENTATION_COMPLETED,
+            &turn_scope,
+            "presentation_test",
+            None,
+            after_unsubscribe,
+        )
+        .await
+        .expect("publish post-unsubscribe presentation");
+    other_turn_scope
+        .event_bus()
+        .publish(
+            &topics::TOOL_PRESENTATION_COMPLETED,
+            &other_turn_scope,
+            "presentation_test",
+            None,
+            other_marker,
+        )
+        .await
+        .expect("publish other-session marker");
+    extension
+        .quiesce(&scope, QuiescePhase::DrainObservers)
+        .await
+        .expect("drain post-unsubscribe events");
+
+    let marker = client.read_next_frame().await;
+    assert_eq!(marker["method"], json!("tool.presentation.completed"));
+    assert_eq!(marker["params"]["session_id"], json!(other_session_id));
+    assert_eq!(marker["params"]["execution_id"], json!("exec-other-marker"));
+
+    scope.request_shutdown();
+    finish_run(run_task).await.expect("graceful daemon shutdown");
+}
+
+// Spec: DMN-ACC-22 / DMN-API-06.
+#[tokio::test]
+async fn raw_tool_event_subscriptions_remain_independent_of_presentation_streams() {
+    let config = api_test_config();
+    let scope = Scope::new_root(document(&config));
+    let controller = Arc::new(MockController::new(&scope));
+    scope
+        .register_service::<dyn SessionController>(controller.clone())
+        .expect("register session controller");
+    let extension = Arc::new(FrontendDaemonExtension::new());
+    initialize_daemon(&extension, &scope).await;
+    let addr = tcp_endpoint(extension.as_ref());
+    let run_task = spawn_run(&extension, &scope);
+    let mut presentation_client = tcp_client(addr).await;
+    let mut raw_client = tcp_client(addr).await;
+    let session_id = presentation_client
+        .create_session("presentation-raw-isolation")
+        .await;
+    let session_scope = controller
+        .session_scope(&SessionId::new(session_id.clone()))
+        .expect("live session scope");
+    let agent_scope = session_scope.fork();
+    let turn_scope = agent_scope.fork_pinned();
+    let agent_id = AgentId::new(format!("{session_id}.agent-0"));
+    let turn_id = TurnId::new("turn-tools");
+
+    let (presentation_subscribe, presentation_notes) = presentation_client
+        .subscribe_session_events(&session_id, &["tool.presentation.updated"])
+        .await;
+    assert_eq!(
+        presentation_subscribe["result"]["events"],
+        json!(["tool.presentation.updated"])
+    );
+    assert!(presentation_notes.is_empty());
+    let (raw_subscribe, raw_notes) = raw_client
+        .subscribe_session_events(&session_id, &["tool.event"])
+        .await;
+    assert_eq!(raw_subscribe["result"]["events"], json!(["tool.event"]));
+    assert!(raw_notes.is_empty());
+
+    let raw_started = ToolCallStartedEvent {
+        session_id: SessionId::new(session_id.clone()),
+        agent_id: agent_id.clone(),
+        turn_id: turn_id.clone(),
+        call: ToolCallRequest {
+            id: "call-raw".to_string(),
+            name: "execute_command".to_string(),
+            arguments: serde_json::Map::new(),
+        },
+    };
+    turn_scope
+        .event_bus()
+        .publish(
+            &topics::TOOL_CALL_STARTED,
+            &turn_scope,
+            "presentation_test",
+            None,
+            raw_started,
+        )
+        .await
+        .expect("publish raw tool start");
+    extension
+        .quiesce(&scope, QuiescePhase::DrainObservers)
+        .await
+        .expect("drain raw tool start");
+    let raw_frame = raw_client.read_next_frame().await;
+    assert_eq!(raw_frame["method"], json!("tool.event"));
+    assert_eq!(raw_frame["params"]["topic"], json!("tool.call.started"));
+
+    let mut updated = api_tool_presentation(&session_id, "exec-stream", "stream preview");
+    updated.mode = ToolPresentationMode::Stream;
+    updated.revision = 2;
+    session_scope
+        .event_bus()
+        .publish(
+            &topics::TOOL_PRESENTATION_UPDATED,
+            &turn_scope,
+            "presentation_test",
+            None,
+            updated.clone(),
+        )
+        .await
+        .expect("publish presentation update");
+    extension
+        .quiesce(&scope, QuiescePhase::DrainObservers)
+        .await
+        .expect("drain presentation update");
+
+    let raw_completed = ToolCallCompletedEvent {
+        session_id: SessionId::new(session_id.clone()),
+        agent_id,
+        turn_id,
+        result: ToolCallResult {
+            call_id: "call-raw".to_string(),
+            name: "execute_command".to_string(),
+            output: "done".to_string(),
+            is_error: false,
+            truncated: false,
+        },
+        duration_ms: 3,
+        feedback: ToolFeedback::Standard,
+    };
+    turn_scope
+        .event_bus()
+        .publish(
+            &topics::TOOL_CALL_COMPLETED,
+            &turn_scope,
+            "presentation_test",
+            None,
+            raw_completed,
+        )
+        .await
+        .expect("publish raw tool completion");
+    extension
+        .quiesce(&scope, QuiescePhase::DrainObservers)
+        .await
+        .expect("drain raw tool completion");
+
+    let raw_frame = raw_client.read_next_frame().await;
+    assert_eq!(raw_frame["method"], json!("tool.event"));
+    assert_eq!(raw_frame["params"]["topic"], json!("tool.call.completed"));
+    let presentation_frame = presentation_client.read_next_frame().await;
+    assert_eq!(
+        presentation_frame["method"],
+        json!("tool.presentation.updated")
+    );
+    assert_eq!(
+        presentation_frame["params"],
+        serde_json::to_value(&updated).expect("serialize presentation update")
+    );
+
+    scope.request_shutdown();
+    finish_run(run_task).await.expect("graceful daemon shutdown");
+}
+
+// Spec: DMN-ACC-22 / DMN-API-06 / PROTO-API-13.
+#[tokio::test]
+async fn session_tools_reads_page_live_work_bounds_and_private_detail() {
+    let config = api_test_config();
+    let scope = Scope::new_root(document(&config));
+    let session_id = "tools-read-session";
+    let other_session_id = "tools-read-other";
+    let nonlive_session_id = "tools-read-nonlive";
+    let session_scope = scope.fork();
+    let other_scope = scope.fork();
+    let meta = session_meta(session_id);
+    let other_meta = session_meta(other_session_id);
+    let controller = Arc::new(ApiTestController::new(scope.id(), vec![meta.clone()]));
+    controller.add_live(
+        meta.clone(),
+        api_live_status(&meta, session_scope.id(), true, false, Some(0)),
+        None,
+    );
+    controller.add_live(
+        other_meta.clone(),
+        api_live_status(&other_meta, other_scope.id(), false, false, Some(0)),
+        None,
+    );
+    let mut live_tool = api_tool_presentation(session_id, "exec-live", "αβγ");
+    live_tool.revision = 2;
+    live_tool.summary = "running live preview".to_string();
+    live_tool.truncated = true;
+    let mut finished_tool = api_tool_presentation(session_id, "exec-done", "done");
+    finished_tool.status = ToolPresentationStatus::Succeeded;
+    finished_tool.summary = "succeeded".to_string();
+    finished_tool.revision = 3;
+    finished_tool.duration_ms = Some(25);
+    controller.set_tool_presentations(
+        session_id,
+        Some(vec![live_tool.clone(), finished_tool.clone()]),
+    );
+    controller.set_tool_presentations(
+        other_session_id,
+        Some(vec![api_tool_presentation(
+            other_session_id,
+            "exec-foreign",
+            "foreign private body",
+        )]),
+    );
+    scope
+        .register_service::<dyn SessionController>(controller.clone())
+        .expect("register session controller");
+    let extension = Arc::new(FrontendDaemonExtension::new());
+    initialize_daemon(&extension, &scope).await;
+    let addr = tcp_endpoint(extension.as_ref());
+    let run_task = spawn_run(&extension, &scope);
+    let mut client = tcp_client(addr).await;
+
+    let list_id = client
+        .send_request(
+            "session.tools.list",
+            json!({ "session_id": session_id }),
+        )
+        .await;
+    let (list_response, notifications) = client.read_until_response(list_id).await;
+    assert!(notifications.is_empty());
+    let page = &list_response["result"];
+    let items = page["items"].as_array().expect("tool page items");
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0]["execution_id"], json!("exec-live"));
+    assert_eq!(items[0]["status"], json!("running"));
+    assert_eq!(items[0]["truncated"], json!(true));
+    assert!(items[0].get("content").is_none(), "list summaries omit bodies");
+    assert_eq!(
+        items[0]["references"],
+        json!([{ "kind": "subagent", "child_agent_id": "child-tool-agent" }])
+    );
+    assert_eq!(items[1]["execution_id"], json!("exec-done"));
+    assert_eq!(items[1]["duration_ms"], json!(25));
+    assert!(items[1].get("content").is_none());
+    assert_eq!(page["next_cursor"], Value::Null);
+
+    let calls = controller.calls();
+    assert_eq!(
+        calls.tool_list_calls,
+        vec![(session_id.to_string(), None, 50)]
+    );
+    assert!(calls.tool_view_calls.is_empty());
+    assert_eq!(
+        calls.live_status_calls,
+        vec![(session_id.to_string(), false), (session_id.to_string(), false)]
+    );
+    assert!(calls.attach_calls.is_empty());
+    assert_eq!(calls.create_calls, 0);
+    assert_eq!(calls.stored_list_calls, 0);
+
+    let first_page_id = client
+        .send_request(
+            "session.tools.list",
+            json!({ "session_id": session_id, "limit": 1 }),
+        )
+        .await;
+    let (first_page, notifications) = client.read_until_response(first_page_id).await;
+    assert!(notifications.is_empty());
+    assert_eq!(first_page["result"]["items"].as_array().map(Vec::len), Some(1));
+    assert_eq!(first_page["result"]["items"][0]["execution_id"], json!("exec-live"));
+    assert_eq!(first_page["result"]["next_cursor"], json!("exec-live"));
+
+    let second_page_id = client
+        .send_request(
+            "session.tools.list",
+            json!({
+                "session_id": session_id,
+                "cursor": "exec-live",
+                "limit": 1
+            }),
+        )
+        .await;
+    let (second_page, notifications) = client.read_until_response(second_page_id).await;
+    assert!(notifications.is_empty());
+    assert_eq!(second_page["result"]["items"].as_array().map(Vec::len), Some(1));
+    assert_eq!(second_page["result"]["items"][0]["execution_id"], json!("exec-done"));
+    assert_eq!(second_page["result"]["next_cursor"], Value::Null);
+
+    let stale_cursor_id = client
+        .send_request(
+            "session.tools.list",
+            json!({ "session_id": session_id, "cursor": "stale-cursor" }),
+        )
+        .await;
+    let (stale_cursor, notifications) = client.read_until_response(stale_cursor_id).await;
+    assert!(notifications.is_empty());
+    assert_fixed_error(&stale_cursor, -32000, "Operation failed");
+    assert!(!stale_cursor.to_string().contains("stale-cursor"));
+    assert!(!stale_cursor.to_string().contains(session_id));
+
+    let view_id = client
+        .send_request(
+            "session.tools.view",
+            json!({ "session_id": session_id, "execution_id": "exec-live" }),
+        )
+        .await;
+    let (view_response, notifications) = client.read_until_response(view_id).await;
+    assert!(notifications.is_empty());
+    let detail = &view_response["result"];
+    assert_eq!(detail["presentation"]["execution_id"], json!("exec-live"));
+    assert_eq!(detail["presentation"]["content"], json!("αβγ"));
+    assert_eq!(
+        detail["presentation"]["references"],
+        json!([{ "kind": "subagent", "child_agent_id": "child-tool-agent" }])
+    );
+    assert_eq!(detail["next_offset"], Value::Null);
+
+    let slice_id = client
+        .send_request(
+            "session.tools.view",
+            json!({
+                "session_id": session_id,
+                "execution_id": "exec-live",
+                "offset": 2,
+                "limit": 2
+            }),
+        )
+        .await;
+    let (slice_response, notifications) = client.read_until_response(slice_id).await;
+    assert!(notifications.is_empty());
+    assert_eq!(slice_response["result"]["presentation"]["content"], json!("β"));
+    assert_eq!(slice_response["result"]["next_offset"], json!(4));
+
+    let tail_id = client
+        .send_request(
+            "session.tools.view",
+            json!({
+                "session_id": session_id,
+                "execution_id": "exec-live",
+                "offset": 4,
+                "limit": 2
+            }),
+        )
+        .await;
+    let (tail_response, notifications) = client.read_until_response(tail_id).await;
+    assert!(notifications.is_empty());
+    assert_eq!(tail_response["result"]["presentation"]["content"], json!("γ"));
+    assert_eq!(tail_response["result"]["next_offset"], Value::Null);
+
+    let split_offset_id = client
+        .send_request(
+            "session.tools.view",
+            json!({
+                "session_id": session_id,
+                "execution_id": "exec-live",
+                "offset": 1,
+                "limit": 2
+            }),
+        )
+        .await;
+    let (split_offset, notifications) = client.read_until_response(split_offset_id).await;
+    assert!(notifications.is_empty());
+    assert_fixed_error(&split_offset, -32000, "Operation failed");
+
+    let foreign_execution_id = client
+        .send_request(
+            "session.tools.view",
+            json!({
+                "session_id": session_id,
+                "execution_id": "exec-foreign"
+            }),
+        )
+        .await;
+    let (foreign_execution, notifications) =
+        client.read_until_response(foreign_execution_id).await;
+    assert!(notifications.is_empty());
+    assert_fixed_error(&foreign_execution, -32000, "Operation failed");
+    assert!(!foreign_execution.to_string().contains("foreign private body"));
+
+    let other_session_execution_id = client
+        .send_request(
+            "session.tools.view",
+            json!({
+                "session_id": other_session_id,
+                "execution_id": "exec-live"
+            }),
+        )
+        .await;
+    let (other_session_execution, notifications) =
+        client.read_until_response(other_session_execution_id).await;
+    assert!(notifications.is_empty());
+    assert_fixed_error(&other_session_execution, -32000, "Operation failed");
+
+    let calls_before_invalid = controller.calls();
+    for (method, params) in [
+        (
+            "session.tools.list",
+            json!({ "session_id": session_id, "limit": 0 }),
+        ),
+        (
+            "session.tools.list",
+            json!({ "session_id": session_id, "limit": 101 }),
+        ),
+        (
+            "session.tools.list",
+            json!({ "session_id": session_id, "unexpected": true }),
+        ),
+        (
+            "session.tools.list",
+            json!({ "cursor": "exec-live" }),
+        ),
+        (
+            "session.tools.view",
+            json!({
+                "session_id": session_id,
+                "execution_id": "exec-live",
+                "limit": 0
+            }),
+        ),
+        (
+            "session.tools.view",
+            json!({
+                "session_id": session_id,
+                "execution_id": "exec-live",
+                "limit": 16385
+            }),
+        ),
+        (
+            "session.tools.view",
+            json!({
+                "session_id": session_id,
+                "execution_id": "exec-live",
+                "unexpected": true
+            }),
+        ),
+        (
+            "session.tools.view",
+            json!({ "session_id": session_id }),
+        ),
+        (
+            "session.tools.view",
+            json!({
+                "session_id": session_id,
+                "execution_id": "exec-live",
+                "offset": -1
+            }),
+        ),
+    ] {
+        let id = client.send_request(method, params).await;
+        let (response, notifications) = client.read_until_response(id).await;
+        assert!(notifications.is_empty());
+        assert_fixed_error(&response, -32602, "Invalid params");
+    }
+    let calls_after_invalid = controller.calls();
+    assert_eq!(
+        calls_after_invalid.tool_list_calls,
+        calls_before_invalid.tool_list_calls
+    );
+    assert_eq!(
+        calls_after_invalid.tool_view_calls,
+        calls_before_invalid.tool_view_calls
+    );
+    assert_eq!(
+        calls_after_invalid.live_status_calls,
+        calls_before_invalid.live_status_calls
+    );
+
+    let nonlive_list_id = client
+        .send_request(
+            "session.tools.list",
+            json!({ "session_id": nonlive_session_id }),
+        )
+        .await;
+    let (nonlive_list, notifications) = client.read_until_response(nonlive_list_id).await;
+    assert!(notifications.is_empty());
+    assert_fixed_error(&nonlive_list, -32000, "Operation failed");
+    assert!(!nonlive_list.to_string().contains(nonlive_session_id));
+
+    let nonlive_view_id = client
+        .send_request(
+            "session.tools.view",
+            json!({
+                "session_id": nonlive_session_id,
+                "execution_id": "exec-live"
+            }),
+        )
+        .await;
+    let (nonlive_view, notifications) = client.read_until_response(nonlive_view_id).await;
+    assert!(notifications.is_empty());
+    assert_fixed_error(&nonlive_view, -32000, "Operation failed");
+    assert!(!nonlive_view.to_string().contains(nonlive_session_id));
+
+    let calls = controller.calls();
+    assert_eq!(
+        calls.tool_list_calls,
+        vec![
+            (session_id.to_string(), None, 50),
+            (session_id.to_string(), None, 1),
+            (session_id.to_string(), Some("exec-live".to_string()), 1),
+            (session_id.to_string(), Some("stale-cursor".to_string()), 50),
+        ]
+    );
+    assert_eq!(
+        calls.tool_view_calls,
+        vec![
+            (session_id.to_string(), "exec-live".to_string(), 0, 16_384),
+            (session_id.to_string(), "exec-live".to_string(), 2, 2),
+            (session_id.to_string(), "exec-live".to_string(), 4, 2),
+            (session_id.to_string(), "exec-live".to_string(), 1, 2),
+            (session_id.to_string(), "exec-foreign".to_string(), 0, 16_384),
+            (other_session_id.to_string(), "exec-live".to_string(), 0, 16_384),
+        ]
+    );
+    assert!(!calls
+        .live_status_calls
+        .iter()
+        .any(|(_, include_background)| *include_background));
+    assert!(calls.attach_calls.is_empty());
+    assert_eq!(calls.create_calls, 0);
+    assert_eq!(calls.stored_list_calls, 0);
+
+    scope.request_shutdown();
+    finish_run(run_task).await.expect("graceful daemon shutdown");
+}
+
+// Spec: DMN-ACC-22 / DMN-API-06.
+#[tokio::test]
+async fn session_tools_reads_fence_the_live_incarnation_around_controller_reads() {
+    let config = api_test_config();
+    let scope = Scope::new_root(document(&config));
+    let session_id = "tools-stale-session";
+    let initial_scope = scope.fork();
+    let meta = session_meta(session_id);
+    let controller = Arc::new(ApiTestController::new(scope.id(), vec![meta.clone()]));
+    controller.add_live(
+        meta.clone(),
+        api_live_status(&meta, initial_scope.id(), false, false, Some(0)),
+        None,
+    );
+    controller.set_tool_presentations(
+        session_id,
+        Some(vec![api_tool_presentation(
+            session_id,
+            "exec-fenced",
+            "fenced body",
+        )]),
+    );
+    scope
+        .register_service::<dyn SessionController>(controller.clone())
+        .expect("register session controller");
+    let extension = Arc::new(FrontendDaemonExtension::new());
+    initialize_daemon(&extension, &scope).await;
+    let addr = tcp_endpoint(extension.as_ref());
+    let run_task = spawn_run(&extension, &scope);
+    let mut client = tcp_client(addr).await;
+
+    let list_gate = TestDispatchGate::new();
+    controller.gate_tool_list_read(Arc::clone(&list_gate));
+    let list_id = client
+        .send_request(
+            "session.tools.list",
+            json!({ "session_id": session_id }),
+        )
+        .await;
+    tokio::time::timeout(Duration::from_secs(5), list_gate.entered.acquire())
+        .await
+        .expect("tool list read did not enter the gate")
+        .expect("tool list gate closed")
+        .forget();
+    controller.set_live_scope(session_id, scope.fork().id());
+    list_gate.proceed.add_permits(1);
+    let (list_response, notifications) = client.read_until_response(list_id).await;
+    assert!(notifications.is_empty());
+    assert_fixed_error(&list_response, -32000, "Operation failed");
+    assert!(!list_response.to_string().contains(session_id));
+
+    let view_gate = TestDispatchGate::new();
+    controller.gate_tool_view_read(Arc::clone(&view_gate));
+    let view_id = client
+        .send_request(
+            "session.tools.view",
+            json!({
+                "session_id": session_id,
+                "execution_id": "exec-fenced"
+            }),
+        )
+        .await;
+    tokio::time::timeout(Duration::from_secs(5), view_gate.entered.acquire())
+        .await
+        .expect("tool view read did not enter the gate")
+        .expect("tool view gate closed")
+        .forget();
+    controller.set_live_scope(session_id, scope.fork().id());
+    view_gate.proceed.add_permits(1);
+    let (view_response, notifications) = client.read_until_response(view_id).await;
+    assert!(notifications.is_empty());
+    assert_fixed_error(&view_response, -32000, "Operation failed");
+    assert!(!view_response.to_string().contains(session_id));
+
+    controller.remove_live(session_id);
+    let closed_id = client
+        .send_request(
+            "session.tools.list",
+            json!({ "session_id": session_id }),
+        )
+        .await;
+    let (closed_response, notifications) = client.read_until_response(closed_id).await;
+    assert!(notifications.is_empty());
+    assert_fixed_error(&closed_response, -32000, "Operation failed");
+
+    let calls = controller.calls();
+    assert_eq!(
+        calls.tool_list_calls,
+        vec![(session_id.to_string(), None, 50)]
+    );
+    assert_eq!(
+        calls.tool_view_calls,
+        vec![(session_id.to_string(), "exec-fenced".to_string(), 0, 16_384)]
+    );
+    assert_eq!(calls.live_status_calls.len(), 5);
+    assert!(calls.attach_calls.is_empty());
+    assert_eq!(calls.create_calls, 0);
+
+    scope.request_shutdown();
+    finish_run(run_task).await.expect("graceful daemon shutdown");
 }

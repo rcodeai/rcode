@@ -5,7 +5,8 @@ use async_trait::async_trait;
 use rcode_core::{CoreResult, ScopeId};
 use rcode_protocol::{CommandSpec, SessionId, SessionMeta, TurnId};
 #[cfg(feature = "tui")]
-use rcode_protocol::{AgentId, CommandInputs, SubagentSummary, SubagentView};
+use rcode_protocol::{CommandInputs, SubagentSummary, SubagentView};
+use rcode_protocol::{AgentId, ToolPresentation, ToolPresentationDetail};
 #[cfg(feature = "tui")]
 use rcode_protocol::{SessionReplay, TurnDisplayAnchor, TurnMetricsView};
 use std::collections::{HashMap, HashSet};
@@ -74,6 +75,11 @@ pub(crate) enum InputEvent {
     /// Dismisses the local child inspector without submitting input
     /// (`CLI-API-06`, `DIR-INV-07`).
     SubagentClose,
+    /// Opens one local `/tools` detail overlay without submitting input (`CLI-API-10`).
+    ToolDetail { execution_id: String },
+    /// Opens the private child inspector for one tool reference without submitting input
+    /// (`CLI-API-10`).
+    ToolFollowChild { child_agent_id: AgentId },
 }
 
 /// Immutable, lock-guarded view of frontend state for surface synchronization.
@@ -99,6 +105,8 @@ pub(crate) struct UiView<'a> {
     pub(crate) busy: &'a HashSet<SessionId>,
     #[cfg(feature = "tui")]
     pub(crate) model_catalog: Arc<rcode_protocol::ModelCatalogCompletionCandidates>,
+    #[cfg(feature = "tui")]
+    pub(crate) tool_summaries: &'a [ToolPresentation],
 
 }
 
@@ -226,27 +234,31 @@ pub(crate) trait Surface: Send {
     ) -> CoreResult<()> {
         Ok(())
     }
-    /// Writes tool output with its call identity so concurrent tool streams remain isolated.
-    async fn write_session_tool(
+    /// Writes one accepted tool presentation snapshot for live rendering (`CLI-API-10`).
+    async fn write_tool_presentation(
         &mut self,
         session_id: Option<&SessionId>,
-        turn_id: &TurnId,
-        _call_id: &str,
-        kind: OutputKind,
-        content: &str,
-        stream_chunk: bool,
+        presentation: &ToolPresentation,
+        show_tool_output: bool,
     ) -> CoreResult<()> {
-        self.write_session_turn(session_id, turn_id, kind, content, stream_chunk).await
+        if let Some((kind, text)) =
+            crate::display::plain_tool_presentation(presentation, show_tool_output)
+        {
+            self.write_session(session_id, kind, &text, false).await?;
+        }
+        Ok(())
     }
 
-    /// Discards parser state for one completed tool call.
-    async fn finish_tool_stream(
-        &mut self,
-        _session_id: Option<&SessionId>,
-        _turn_id: &TurnId,
-        _call_id: &str,
-    ) -> CoreResult<()> {
-        Ok(())
+    /// Shows the focused session's body-free tool presentation list (`CLI-API-10`).
+    async fn show_tool_list(&mut self, rows: &[ToolPresentation]) -> CoreResult<()> {
+        self.write_private(&crate::display::plain_tool_list(rows))
+            .await
+    }
+
+    /// Shows one explicit tool presentation detail (`CLI-API-10`).
+    async fn show_tool_detail(&mut self, detail: &ToolPresentationDetail) -> CoreResult<()> {
+        self.write_private(&crate::display::plain_tool_detail(detail))
+            .await
     }
 
     /// Appends one provider-supplied thinking fragment to the TUI transcript.

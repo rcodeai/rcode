@@ -7,9 +7,7 @@ use crate::bus::{session_generation_fence, BusEvent, EventStreams, SequencedBusE
 use crate::checkpoint::DrainControl;
 use crate::bindings::CliBindings;
 use crate::commands::{parse, Command};
-use crate::display::{
-    llm_error_notice, tool_completed_notice, tool_started_notice, turn_error_notice,
-};
+use crate::display::{llm_error_notice, turn_error_notice};
 #[cfg(all(test, feature = "tui"))]
 use crate::config::CliConfig;
 use crate::config::{read_section, CONFIG_NAMESPACE};
@@ -42,8 +40,11 @@ use rcode_protocol::{
     ModelSpec, OperationContext, OperationId, OperationIdIssuer, OperationReloader,
     PreparedCommand, Presentation, ReloadTerminalEvent, ReloadTerminalObserver,
     ReloadTerminalStatus, SafeReloadFailure, SessionController, SessionId,
-    SessionMeta, SessionModelPatch, SessionStore, TurnCompletionStatus, TurnId, TurnSubmittedEvent,
-    SubagentSummary, SubagentView,
+    SessionMeta, SessionModelPatch, SessionStore, ToolPresentation, ToolPresentationDetail,
+    ToolPresentationMode, ToolPresentationStatus, TurnCompletionStatus, TurnId,
+    TurnSubmittedEvent,
+    SubagentSummary, SubagentView, TOOL_PRESENTATION_DETAIL_MAX_LIMIT,
+    TOOL_PRESENTATION_PAGE_MAX_LIMIT,
 };
 use rcode_protocol::{CommandFeedback, OperationSource};
 use rcode_protocol::operation_message_kinds;
@@ -79,7 +80,6 @@ type ScopedAnswerKey = (
 );
 #[cfg(feature = "tui")]
 type ScopedAnswerTurnKey = (SessionId, AgentId, TurnId, ScopeId, Option<ScopeId>, Option<ScopeId>);
-type ToolOutputKey = (SessionId, TurnId, String);
 type ChildTerminalKey = (SessionId, ScopeId);
 
 #[derive(Clone, Copy)]
@@ -257,13 +257,6 @@ fn footer_record_key(
     record_id: &str,
 ) -> FooterRecordKey {
     (session_id.clone(), session_scope, record_id.to_string())
-}
-
-#[derive(Clone)]
-struct ToolStreamGeneration {
-    event_id: u64,
-    stream_id: String,
-    completed: bool,
 }
 
 enum LineOutcome {
@@ -745,7 +738,10 @@ pub(crate) struct Ui {
     session_turn_submission_fences: HashMap<SessionId, u64>,
     /// Parent agent observed for an unbound active turn, anchoring subagent notices.
     unbound_turn_agents: HashMap<SessionId, AgentId>,
-    tool_streams: HashMap<ToolOutputKey, ToolStreamGeneration>,
+    child_agents: HashMap<SessionId, HashSet<AgentId>>,
+    tool_presentations: HashMap<(SessionId, String), ToolPresentation>,
+    #[cfg(feature = "tui")]
+    tool_summaries: Vec<ToolPresentation>,
     #[cfg(feature = "tui")]
     local_state_dir: Option<PathBuf>,
     #[cfg(feature = "tui")]
@@ -795,7 +791,6 @@ pub(crate) struct Ui {
     evicted_live_close_floor: Option<u64>,
     /// Display destinations changed by output hooks, so each projected block can be closed.
     turn_redirects: HashMap<(SessionId, TurnId), HashSet<Option<SessionId>>>,
-    tool_redirects: HashMap<ToolOutputKey, HashSet<Option<SessionId>>>,
     answer_output_handles: HashMap<ScopedAnswerKey, AnswerOutputHandle>,
     child_terminal_cursors: HashMap<ChildTerminalKey, u64>,
     child_terminal_cursor_order: VecDeque<ChildTerminalKey>,
@@ -1039,7 +1034,6 @@ impl Ui {
             live_close_watermarks: VecDeque::new(),
             evicted_live_close_floor: None,
             turn_redirects: HashMap::new(),
-            tool_redirects: HashMap::new(),
             answer_output_handles: HashMap::new(),
             child_terminal_cursors: HashMap::new(),
             child_terminal_cursor_order: VecDeque::new(),
@@ -1059,7 +1053,10 @@ impl Ui {
             session_event_floor: HashMap::new(),
             session_turn_submission_fences: HashMap::new(),
             unbound_turn_agents: HashMap::new(),
-            tool_streams: HashMap::new(),
+            child_agents: HashMap::new(),
+            tool_presentations: HashMap::new(),
+            #[cfg(feature = "tui")]
+            tool_summaries: Vec::new(),
             #[cfg(feature = "tui")]
             thinking_override: None,
             interrupt_count: 0,
@@ -1502,12 +1499,160 @@ impl Ui {
 
     async fn seed_and_commit_focus(&mut self, session_id: &SessionId) -> CoreResult<()> {
         self.seed_session_history(session_id).await?;
+        #[cfg(feature = "tui")]
+        let tool_summaries_changed = self.refresh_tool_summaries(session_id).await;
+        #[cfg(not(feature = "tui"))]
+        let tool_summaries_changed = false;
         let preference_changed = self.set_preferred_session_directory(session_id, true);
         let focus_changed = self.commit_focus(Some(session_id.clone()))?;
-        if preference_changed && !focus_changed {
+        if (preference_changed || tool_summaries_changed) && !focus_changed {
             self.sync()?;
         }
         Ok(())
+    }
+
+    /// Loads every body-free root tool presentation summary page for one session.
+    async fn load_tool_presentations(
+        &mut self,
+        session_id: &SessionId,
+    ) -> CoreResult<Option<Vec<ToolPresentation>>> {
+        let Some(controller) = self.scope.service::<dyn SessionController>() else {
+            return Ok(None);
+        };
+        let mut rows = Vec::new();
+        let mut cursor: Option<String> = None;
+        let mut seen_cursors = HashSet::new();
+        loop {
+            let page = controller
+                .list_tool_presentations(
+                    session_id,
+                    cursor.as_deref(),
+                    TOOL_PRESENTATION_PAGE_MAX_LIMIT,
+                )
+                .await?;
+            let Some(page) = page else {
+                return Ok(None);
+            };
+            rows.extend(page.items);
+            let Some(next) = page.next_cursor else {
+                break;
+            };
+            if !seen_cursors.insert(next.clone()) {
+                return Err(CoreError::External {
+                    extension: "frontend_cli".to_string(),
+                    message: "tool presentation page cursor repeated".to_string(),
+                });
+            }
+            cursor = Some(next);
+        }
+        Ok(Some(rows))
+    }
+
+    /// Loads and assembles one explicit tool presentation detail through bounded pages.
+    async fn load_tool_detail(
+        &mut self,
+        session_id: &SessionId,
+        execution_id: &str,
+    ) -> CoreResult<Option<ToolPresentationDetail>> {
+        let Some(controller) = self.scope.service::<dyn SessionController>() else {
+            return Ok(None);
+        };
+        let Some(mut detail) = controller
+            .view_tool_presentation(
+                session_id,
+                execution_id,
+                0,
+                TOOL_PRESENTATION_DETAIL_MAX_LIMIT,
+            )
+            .await?
+        else {
+            return Ok(None);
+        };
+        if detail.presentation.mode == ToolPresentationMode::Reference {
+            detail.presentation.content = None;
+            detail.next_offset = None;
+            return Ok(Some(detail));
+        }
+        let mut content = detail.presentation.content.take().unwrap_or_default();
+        let mut next = detail.next_offset.take();
+        let mut page_count = 0usize;
+        while let Some(offset) = next {
+            page_count = page_count.saturating_add(1);
+            if page_count > 100_000 {
+                return Err(CoreError::External {
+                    extension: "frontend_cli".to_string(),
+                    message: "tool presentation detail paging did not terminate".to_string(),
+                });
+            }
+            let Some(mut page) = controller
+                .view_tool_presentation(
+                    session_id,
+                    execution_id,
+                    offset,
+                    TOOL_PRESENTATION_DETAIL_MAX_LIMIT,
+                )
+                .await?
+            else {
+                return Ok(None);
+            };
+            if let Some(chunk) = page.presentation.content.take() {
+                content.push_str(&chunk);
+            }
+            let next_offset = page.next_offset.take();
+            if let Some(next_offset) = next_offset {
+                if next_offset <= offset {
+                    return Err(CoreError::External {
+                        extension: "frontend_cli".to_string(),
+                        message: "tool presentation detail offset did not advance".to_string(),
+                    });
+                }
+            }
+            detail.presentation = page.presentation;
+            next = next_offset;
+        }
+        detail.presentation.content = Some(content);
+        detail.next_offset = None;
+        Ok(Some(detail))
+    }
+
+    #[cfg(feature = "tui")]
+    async fn refresh_tool_summaries(&mut self, session_id: &SessionId) -> bool {
+        if !self.surface.supports_status_bar() {
+            return false;
+        }
+        let rows = match self.load_tool_presentations(session_id).await {
+            Ok(Some(rows)) => rows,
+            Ok(None) => Vec::new(),
+            Err(error) => {
+                tracing::debug!(%error, "unable to load tool presentation summaries");
+                Vec::new()
+            }
+        };
+        if self.tool_summaries == rows {
+            return false;
+        }
+        self.tool_summaries = rows;
+        true
+    }
+
+    #[cfg(feature = "tui")]
+    fn remember_tool_summary(&mut self, presentation: &ToolPresentation) {
+        if !self.surface.supports_status_bar() || !presentation.is_root {
+            return;
+        }
+        let mut summary = presentation.clone();
+        summary.content = None;
+        if let Some(existing) = self
+            .tool_summaries
+            .iter_mut()
+            .find(|row| row.execution_id == summary.execution_id)
+        {
+            if existing.accepts(&summary) {
+                *existing = summary;
+            }
+            return;
+        }
+        self.tool_summaries.push(summary);
     }
 
     fn set_preferred_session_directory(
@@ -1772,9 +1917,7 @@ impl Ui {
             BusEvent::LlmThinking(payload) => Some((&payload.session_id, &payload.agent_id)),
             BusEvent::LlmCompleted(payload) => Some((&payload.session_id, &payload.agent_id)),
             BusEvent::LlmError(payload) => Some((&payload.session_id, &payload.agent_id)),
-            BusEvent::ToolStarted(payload) => Some((&payload.session_id, &payload.agent_id)),
-            BusEvent::ToolOutput(payload) => Some((&payload.session_id, &payload.agent_id)),
-            BusEvent::ToolCompleted(payload) => Some((&payload.session_id, &payload.agent_id)),
+            BusEvent::ToolPresentation(payload) => Some((&payload.session_id, &payload.agent_id)),
             _ => None,
         };
         if activity.is_some_and(|(session_id, agent_id)| {
@@ -2355,6 +2498,8 @@ impl Ui {
                 .is_some_and(|section| section.contains_key("prompt")),
             #[cfg(feature = "tui")]
             status_items: &empty_status_items,
+            #[cfg(feature = "tui")]
+            tool_summaries: &[],
             active_turns: &empty_active_turns,
             busy: &empty_busy,
         };
@@ -2424,6 +2569,8 @@ impl Ui {
                 .is_some_and(|section| section.contains_key("prompt")),
             #[cfg(feature = "tui")]
             status_items: &status_items,
+            #[cfg(feature = "tui")]
+            tool_summaries: &self.tool_summaries,
             active_turns: &state.active_turns,
             busy: &state.busy,
         };
@@ -2460,8 +2607,47 @@ impl Ui {
         lock(&self.state).config.cli.show_tool_output
     }
 
-    fn show_subagent_tree(&self) -> bool {
-        lock(&self.state).config.cli.show_subagent_tree
+    /// Whether the surface renders every live tool snapshot rather than concise Plain summaries.
+    fn surface_writes_live_tool_updates(&self) -> bool {
+        #[cfg(feature = "tui")]
+        {
+            self.surface.supports_status_bar()
+        }
+        #[cfg(not(feature = "tui"))]
+        {
+            false
+        }
+    }
+
+    /// Whether an event belongs to a child execution rather than the root transcript
+    /// (`CLI-API-10`).
+    fn child_execution_event(
+        &self,
+        session_id: &SessionId,
+        agent_id: &AgentId,
+        scope_id: ScopeId,
+        scope_lineage: &[ScopeId],
+    ) -> bool {
+        if self
+            .child_agents
+            .get(session_id)
+            .is_some_and(|children| children.contains(agent_id))
+        {
+            return true;
+        }
+        if let Some(live) = self.live_session_scopes.get(session_id) {
+            if let Some(position) = scope_lineage
+                .iter()
+                .position(|scope| *scope == live.scope_id)
+            {
+                if scope_lineage.last().copied() == Some(scope_id)
+                    && scope_lineage.len() > position.saturating_add(3)
+                {
+                    return true;
+                }
+            }
+        }
+        scope_lineage.len() > self.scope.lineage().len().saturating_add(3)
     }
 
     async fn show_prompt(&mut self) -> CoreResult<()> {
@@ -2517,11 +2703,12 @@ impl Ui {
             destinations.retain(|destination| destination.as_ref() != Some(session_id));
             origin != session_id && !destinations.is_empty()
         });
-        self.tool_redirects.retain(|(origin, _, _), destinations| {
-            destinations.retain(|destination| destination.as_ref() != Some(session_id));
-            origin != session_id && !destinations.is_empty()
-        });
-        self.tool_streams.retain(|(origin, _, _), _| origin != session_id);
+        self.child_agents.remove(session_id);
+        self.tool_presentations
+            .retain(|(origin, _), _| origin != session_id);
+        #[cfg(feature = "tui")]
+        self.tool_summaries
+            .retain(|presentation| &presentation.session_id != session_id);
         self.recent_error_notices.retain(|notice| {
             &notice.identity.0 != session_id && notice.destination.as_ref() != Some(session_id)
         });
@@ -2575,6 +2762,7 @@ impl Ui {
             BusEvent::TurnCompleted(payload) => Some(&payload.session_id),
             BusEvent::LlmChunk(payload) => Some(&payload.session_id),
             BusEvent::LlmCompleted(payload) => Some(&payload.session_id),
+            BusEvent::ToolPresentation(payload) => Some(&payload.session_id),
             BusEvent::SubagentCompleted(payload) => Some(&payload.session_id),
             _ => None,
         }
@@ -2603,13 +2791,7 @@ impl Ui {
             BusEvent::LlmError(payload) => {
                 Some((&payload.session_id, &payload.turn_id, &payload.agent_id))
             }
-            BusEvent::ToolStarted(payload) => {
-                Some((&payload.session_id, &payload.turn_id, &payload.agent_id))
-            }
-            BusEvent::ToolOutput(payload) => {
-                Some((&payload.session_id, &payload.turn_id, &payload.agent_id))
-            }
-            BusEvent::ToolCompleted(payload) => {
+            BusEvent::ToolPresentation(payload) => {
                 Some((&payload.session_id, &payload.turn_id, &payload.agent_id))
             }
             _ => None,
@@ -3207,7 +3389,6 @@ impl Ui {
         metrics: Option<&TurnMetricsView>,
         transcript_snapshot_lagged: bool,
     ) -> CoreResult<()> {
-        #[cfg(not(feature = "tui"))]
         let _ = (
             child_agent_id,
             parent_agent_id,
@@ -3233,23 +3414,6 @@ impl Ui {
                 evicted_session_scope,
             )
             .await?;
-        }
-        #[cfg(feature = "tui")]
-        if !transcript_snapshot_lagged {
-            if let (Some(session_scope), Some(metrics)) = (session_scope, metrics) {
-                if &metrics.record.agent_id == child_agent_id
-                    && metrics.record.parent_record_id.is_some()
-                {
-                    self.observe_terminal_turn_metrics(
-                        session_id,
-                        session_scope,
-                        child_scope,
-                        metrics.clone(),
-                        Some(parent_agent_id.clone()),
-                    )
-                    .await?;
-                }
-            }
         }
         self.retire_child_answer_state(session_id, child_scope, session_scope)
             .await
@@ -3605,106 +3769,7 @@ impl Ui {
                 }
             }
         }
-        let tool_keys = self.tool_redirects.keys()
-            .filter(|(origin, turn, _)| origin == session_id && turn == turn_id)
-            .cloned()
-            .collect::<Vec<_>>();
-        for key in tool_keys {
-            if let Some(destinations) = self.tool_redirects.remove(&key) {
-                for destination in destinations {
-                    self.open_streams.remove(&destination);
-                    self.surface.finish_tool_stream(destination.as_ref(), &key.1, &key.2).await?;
-                }
-            }
-        }
         Ok(())
-    }
-
-    async fn finish_tool_output(
-        &mut self,
-        session_id: &SessionId,
-        turn_id: &TurnId,
-        call_id: &str,
-    ) -> CoreResult<()> {
-        self.surface.finish_tool_stream(Some(session_id), turn_id, call_id).await?;
-        let key = (session_id.clone(), turn_id.clone(), call_id.to_string());
-        if let Some(destinations) = self.tool_redirects.remove(&key) {
-            for destination in destinations {
-                self.open_streams.remove(&destination);
-                self.surface.finish_tool_stream(destination.as_ref(), turn_id, call_id).await?;
-            }
-        }
-        Ok(())
-    }
-
-    async fn start_tool_generation(
-        &mut self,
-        session_id: &SessionId,
-        turn_id: &TurnId,
-        call_id: &str,
-        event_id: u64,
-    ) -> CoreResult<Option<String>> {
-        let key = (session_id.clone(), turn_id.clone(), call_id.to_string());
-        if let Some(previous) = self.tool_streams.get(&key).cloned() {
-            if event_id <= previous.event_id {
-                return Ok(None);
-            }
-            if !previous.completed {
-                self.finish_tool_output(session_id, turn_id, &previous.stream_id).await?;
-            }
-        }
-        let stream_id = format!("{call_id}@{event_id}");
-        self.tool_streams.insert(key, ToolStreamGeneration {
-            event_id,
-            stream_id: stream_id.clone(),
-            completed: false,
-        });
-        Ok(Some(stream_id))
-    }
-
-    fn tool_generation_for_output(
-        &mut self,
-        session_id: &SessionId,
-        turn_id: &TurnId,
-        call_id: &str,
-        event_id: u64,
-    ) -> Option<String> {
-        let key = (session_id.clone(), turn_id.clone(), call_id.to_string());
-        if let Some(generation) = self.tool_streams.get(&key) {
-            return (event_id >= generation.event_id && !generation.completed)
-                .then(|| generation.stream_id.clone());
-        }
-        let stream_id = format!("{call_id}@{event_id}");
-        self.tool_streams.insert(key, ToolStreamGeneration {
-            event_id,
-            stream_id: stream_id.clone(),
-            completed: false,
-        });
-        Some(stream_id)
-    }
-
-    fn complete_tool_generation(
-        &mut self,
-        session_id: &SessionId,
-        turn_id: &TurnId,
-        call_id: &str,
-        event_id: u64,
-    ) -> Option<String> {
-        let key = (session_id.clone(), turn_id.clone(), call_id.to_string());
-        if let Some(generation) = self.tool_streams.get_mut(&key) {
-            if event_id < generation.event_id || generation.completed {
-                return None;
-            }
-            generation.completed = true;
-            return Some(generation.stream_id.clone());
-        }
-        let stream_id = format!("{call_id}@{event_id}");
-        self.tool_streams.insert(key, ToolStreamGeneration {
-            event_id,
-            stream_id: stream_id.clone(),
-            completed: true,
-        });
-        Some(stream_id)
     }
 
     async fn write_local_message(&mut self, message: LocalMessage<'_>) -> CoreResult<()> {
@@ -3789,7 +3854,6 @@ impl Ui {
             None,
             None,
             None,
-            None,
         )
         .await
     }
@@ -3812,7 +3876,6 @@ impl Ui {
             publish,
             turn,
             None,
-            None,
             origin,
             answer_scope_context,
         )
@@ -3832,32 +3895,7 @@ impl Ui {
             false,
             publish,
             None,
-            None,
             Some(candidate),
-            None,
-            None,
-        )
-        .await
-    }
-
-    async fn render_tool_content(
-        &mut self,
-        kind: OutputKind,
-        session_id: Option<SessionId>,
-        content: String,
-        is_stream_chunk: bool,
-        publish: bool,
-        tool: (&SessionId, &TurnId, &str),
-    ) -> CoreResult<bool> {
-        self.render_content_with_identity(
-            kind,
-            session_id,
-            content,
-            is_stream_chunk,
-            publish,
-            None,
-            Some(tool),
-            None,
             None,
             None,
         )
@@ -3872,7 +3910,6 @@ impl Ui {
         is_stream_chunk: bool,
         publish: bool,
         turn: Option<(&SessionId, &TurnId)>,
-        tool: Option<(&SessionId, &TurnId, &str)>,
         error_notice: Option<ErrorNoticeCandidate<'_>>,
         answer_origin: Option<&AnswerOrigin>,
         answer_scope_context: Option<AnswerScopeContext>,
@@ -3949,19 +3986,6 @@ impl Ui {
             }
             #[cfg(not(feature = "tui"))]
             let _ = handle;
-        } else if let Some((origin, turn_id, call_id)) = tool {
-            self.surface
-                .write_session_tool(session_id.as_ref(), turn_id, call_id, kind, &content, is_stream_chunk)
-                .await?;
-            if is_stream_chunk && session_id.as_ref() != Some(origin) {
-                let destination = session_id.clone().or_else(|| lock(&self.state).focused.clone());
-                if destination.as_ref() != Some(origin) {
-                    self.tool_redirects
-                        .entry((origin.clone(), turn_id.clone(), call_id.to_string()))
-                        .or_default()
-                        .insert(destination);
-                }
-            }
         } else if let Some((origin, turn_id)) = turn {
             self.surface
                 .write_session_turn(session_id.as_ref(), turn_id, kind, &content, is_stream_chunk)
@@ -4269,11 +4293,18 @@ impl Ui {
                     } else if let Some((event_session, parent_agent_id)) =
                         Self::unbound_subagent_parent(&event)
                     {
-                        if event_session != session_id
-                            || active_turn.is_none()
-                            || self.unbound_turn_agents.get(session_id) != Some(parent_agent_id)
-                        {
+                        if event_session != session_id || active_turn.is_none() {
                             return Ok(false);
+                        }
+                        match self.unbound_turn_agents.get(session_id) {
+                            Some(agent_id) if agent_id != parent_agent_id => {
+                                return Ok(false);
+                            }
+                            Some(_) => {}
+                            None => {
+                                self.unbound_turn_agents
+                                    .insert(session_id.clone(), parent_agent_id.clone());
+                            }
                         }
                     } else {
                         return Ok(false);
@@ -4328,6 +4359,8 @@ impl Ui {
                     known
                 };
                 if focus_was_closed {
+                    #[cfg(feature = "tui")]
+                    self.tool_summaries.clear();
                     self.sync()?;
                 }
                 if focus_was_closed || self.surface.isolates_session_transcripts() {
@@ -4399,6 +4432,8 @@ impl Ui {
                     }
                 }
                 if focus_was_deleted {
+                    #[cfg(feature = "tui")]
+                    self.tool_summaries.clear();
                     self.sync()?;
                 }
                 if focus_was_deleted || self.surface.isolates_session_transcripts() {
@@ -4416,6 +4451,14 @@ impl Ui {
                 Ok(false)
             }
             BusEvent::TurnCompleted(payload) => {
+                if self.child_execution_event(
+                    &payload.session_id,
+                    &payload.agent_id,
+                    scope_id,
+                    &scope_lineage,
+                ) {
+                    return Ok(false);
+                }
                 let session_id = payload.session_id.clone();
                 let parent_scope = scope_lineage.iter().rev().nth(1).copied();
                 #[cfg(feature = "tui")]
@@ -4583,9 +4626,6 @@ impl Ui {
                     }
                 }
                 self.finish_turn_output(&session_id, &payload.turn_id).await?;
-                self.tool_streams.retain(|(origin, turn, _), _| {
-                    origin != &session_id || turn != &payload.turn_id
-                });
                 self.surface
                     .finish_session_block(Some(&session_id))
                     .await?;
@@ -4600,6 +4640,14 @@ impl Ui {
                 Ok(false)
             }
             BusEvent::TurnStarted(payload) => {
+                if self.child_execution_event(
+                    &payload.session_id,
+                    &payload.agent_id,
+                    scope_id,
+                    &scope_lineage,
+                ) {
+                    return Ok(false);
+                }
                 let parent_scope = scope_lineage.iter().rev().nth(1).copied();
                 #[cfg(feature = "tui")]
                 let session_scope = self.current_session_scope_for_event(
@@ -4660,6 +4708,14 @@ impl Ui {
                 Ok(false)
             }
             BusEvent::LlmChunk(payload) => {
+                if self.child_execution_event(
+                    &payload.session_id,
+                    &payload.agent_id,
+                    scope_id,
+                    &scope_lineage,
+                ) {
+                    return Ok(false);
+                }
                 if self.child_answer_is_closed(&payload.session_id, event_id, &scope_lineage) {
                     return Ok(false);
                 }
@@ -4720,6 +4776,14 @@ impl Ui {
             }
             #[cfg(feature = "tui")]
             BusEvent::LlmThinking(payload) => {
+                if self.child_execution_event(
+                    &payload.session_id,
+                    &payload.agent_id,
+                    scope_id,
+                    &scope_lineage,
+                ) {
+                    return Ok(false);
+                }
                 if self.child_answer_is_closed(&payload.session_id, event_id, &scope_lineage) {
                     return Ok(false);
                 }
@@ -4732,6 +4796,14 @@ impl Ui {
                 Ok(false)
             }
             BusEvent::LlmCompleted(payload) => {
+                if self.child_execution_event(
+                    &payload.session_id,
+                    &payload.agent_id,
+                    scope_id,
+                    &scope_lineage,
+                ) {
+                    return Ok(false);
+                }
                 if self.child_answer_is_closed(&payload.session_id, event_id, &scope_lineage) {
                     return Ok(false);
                 }
@@ -4901,6 +4973,14 @@ impl Ui {
                 Ok(focused && wrote)
             }
             BusEvent::LlmError(payload) => {
+                if self.child_execution_event(
+                    &payload.session_id,
+                    &payload.agent_id,
+                    scope_id,
+                    &scope_lineage,
+                ) {
+                    return Ok(false);
+                }
                 let focused = self.is_focused(&payload.session_id);
                 if !focused && !self.surface.isolates_session_transcripts() {
                     return Ok(false);
@@ -4933,121 +5013,55 @@ impl Ui {
                 self.finish_turn_output(&payload.session_id, &payload.turn_id).await?;
                 Ok(focused && wrote)
             }
-            BusEvent::ToolStarted(payload) => {
-                let Some(stream_id) = self.start_tool_generation(
-                    &payload.session_id, &payload.turn_id, &payload.call.id, event_id,
-                ).await? else {
-                    return Ok(false);
-                };
-                let focused = self.is_focused(&payload.session_id);
-                if (!focused && !self.surface.isolates_session_transcripts())
-                    || !self.show_tool_output()
+            BusEvent::ToolPresentation(payload) => {
+                if self.child_execution_event(
+                    &payload.session_id,
+                    &payload.agent_id,
+                    scope_id,
+                    &scope_lineage,
+                ) || !payload.is_root
                 {
                     return Ok(false);
                 }
-                let wrote = self
-                    .render_tool_content(
-                        OutputKind::Content,
-                        Some(payload.session_id.clone()),
-                        tool_started_notice(&payload.call.name),
-                        false,
-                        focused,
-                        (&payload.session_id, &payload.turn_id, &stream_id),
-                    )
-                    .await?;
-                Ok(focused && wrote)
-            }
-            BusEvent::ToolOutput(payload) => {
-                let Some(stream_id) = self.tool_generation_for_output(
-                    &payload.session_id, &payload.turn_id, &payload.call_id, event_id,
-                ) else {
-                    return Ok(false);
+                let key = (payload.session_id.clone(), payload.execution_id.clone());
+                let running_update = if let Some(existing) = self.tool_presentations.get(&key) {
+                    if !existing.accepts(&payload) {
+                        return Ok(false);
+                    }
+                    existing.status == ToolPresentationStatus::Running
+                        && payload.status == ToolPresentationStatus::Running
+                } else {
+                    false
                 };
-                let focused = self.is_focused(&payload.session_id);
-                if (!focused && !self.surface.isolates_session_transcripts())
-                    || !self.show_tool_output()
-                {
-                    return Ok(false);
-                }
-                let wrote = self
-                    .render_tool_content(
-                        OutputKind::Content,
-                        Some(payload.session_id.clone()),
-                        payload.chunk.clone(),
-                        true,
-                        focused,
-                        (&payload.session_id, &payload.turn_id, &stream_id),
-                    )
-                    .await?;
-                Ok(focused && wrote)
-            }
-            BusEvent::ToolCompleted(payload) => {
-                let Some(stream_id) = self.complete_tool_generation(
-                    &payload.session_id, &payload.turn_id, &payload.result.call_id, event_id,
-                ) else {
-                    return Ok(false);
-                };
+                self.tool_presentations
+                    .insert(key, payload.as_ref().clone());
                 let focused = self.is_focused(&payload.session_id);
                 if !focused && !self.surface.isolates_session_transcripts() {
-                    self.finish_tool_output(
-                        &payload.session_id, &payload.turn_id, &stream_id,
-                    ).await?;
                     return Ok(false);
                 }
-                let show = self.show_tool_output();
-                let delegated =
-                    matches!(&payload.feedback, rcode_protocol::ToolFeedback::Delegated);
-                let Some((kind, text)) = tool_completed_notice(
-                    &payload.result.name,
-                    payload.result.is_error,
-                    &payload.result.output,
-                    payload.duration_ms,
-                    show,
-                    delegated,
-                ) else {
+                #[cfg(feature = "tui")]
+                if focused {
+                    self.remember_tool_summary(payload.as_ref());
+                }
+                if self.surface_writes_live_tool_updates() || !running_update {
+                    let show_tool_output = self.show_tool_output();
                     self.finish_stream_for(Some(&payload.session_id)).await?;
-                    self.finish_tool_output(
-                        &payload.session_id, &payload.turn_id, &stream_id,
-                    ).await?;
-                    return Ok(false);
-                };
-                let wrote = self
-                    .render_tool_content(
-                        kind,
-                        Some(payload.session_id.clone()),
-                        text,
-                        false,
-                        focused,
-                        (&payload.session_id, &payload.turn_id, &stream_id),
-                    )
-                    .await?;
-                self.finish_tool_output(
-                    &payload.session_id, &payload.turn_id, &stream_id,
-                ).await?;
-                Ok(focused && wrote)
+                    self.surface
+                        .write_tool_presentation(
+                            Some(&payload.session_id),
+                            payload.as_ref(),
+                            show_tool_output,
+                        )
+                        .await?;
+                }
+                Ok(focused)
             }
             BusEvent::SubagentSpawned(payload) => {
-                let focused = self.is_focused(&payload.session_id);
-                if (!focused && !self.surface.isolates_session_transcripts())
-                    || !self.show_subagent_tree()
-                {
-                    return Ok(false);
-                }
-                let indent =
-                    "  ".repeat(usize::try_from(payload.depth).unwrap_or(8).min(8));
-                let wrote = self
-                    .render_content(
-                        OutputKind::Content,
-                        Some(payload.session_id.clone()),
-                        format!(
-                            "{indent}[subagent] {} spawned: {}",
-                            payload.child_agent_id.0, payload.task_summary
-                        ),
-                        false,
-                        focused,
-                    )
-                    .await?;
-                Ok(focused && wrote)
+                self.child_agents
+                    .entry(payload.session_id.clone())
+                    .or_default()
+                    .insert(payload.child_agent_id.clone());
+                Ok(false)
             }
             BusEvent::SubagentCompleted(payload) => {
                 #[cfg(feature = "tui")]
@@ -5072,40 +5086,7 @@ impl Ui {
                     )
                     .await?;
                 }
-                #[cfg(feature = "tui")]
-                if self.subagent_focus.as_ref().is_some_and(|focus| {
-                    &focus.session_id == &payload.session_id
-                        && self.current_subagent_focus().as_ref() == Some(focus)
-                }) {
-                    self.request_subagent_refresh();
-                }
-                if matches!(
-                    payload.status,
-                    TurnCompletionStatus::Failed
-                        | TurnCompletionStatus::Cancelled
-                        | TurnCompletionStatus::MaxIterationsReached
-                ) {
-                    return Ok(false);
-                }
-                let focused = self.is_focused(&payload.session_id);
-                if (!focused && !self.surface.isolates_session_transcripts())
-                    || !self.show_subagent_tree()
-                {
-                    return Ok(false);
-                }
-                let wrote = self
-                    .render_content(
-                        OutputKind::Content,
-                        Some(payload.session_id.clone()),
-                        format!(
-                            "[subagent] {} {:?}",
-                            payload.child_agent_id.0, payload.status
-                        ),
-                        false,
-                        focused,
-                    )
-                    .await?;
-                Ok(focused && wrote)
+                Ok(false)
             }
             BusEvent::OutputDisplay(payload, source) => {
                 if source == FRONTEND_SOURCE {
@@ -5296,6 +5277,28 @@ impl Ui {
                 }
                 Ok(LineOutcome::Continue)
             }
+            InputEvent::ToolDetail { execution_id } => {
+                #[cfg(feature = "tui")]
+                if self.surface.supports_status_bar() {
+                    self.open_tool_detail_overlay(&execution_id).await?;
+                }
+                #[cfg(not(feature = "tui"))]
+                let _ = execution_id;
+                Ok(LineOutcome::Continue)
+            }
+            InputEvent::ToolFollowChild { child_agent_id } => {
+                #[cfg(feature = "tui")]
+                if self.surface.supports_status_bar()
+                    && !self.open_subagent_inspector(child_agent_id)
+                {
+                    self.surface
+                        .write_private("child inspection is not available")
+                        .await?;
+                }
+                #[cfg(not(feature = "tui"))]
+                let _ = child_agent_id;
+                Ok(LineOutcome::Continue)
+            }
             InputEvent::Interrupt => self.handle_interrupt().await,
         }?;
         #[cfg(feature = "tui")]
@@ -5453,9 +5456,9 @@ impl Ui {
         if command_name.is_some() {
             self.refresh_command_view()?;
         }
-        let private_subagent = command_name
-            .as_ref()
-            .is_some_and(|classification| classification.decoded_name == "/subagent");
+        let private_local = command_name.as_ref().is_some_and(|classification| {
+            matches!(classification.decoded_name.as_str(), "/subagent" | "/tools")
+        });
         let caller_prefix = command_name.as_ref().is_some_and(|classification| {
             classification.ambiguous
                 && self
@@ -5594,8 +5597,8 @@ impl Ui {
             Err(error) => {
                 let message = crate::commands::usage_for_input(line, self.command_view.specs())
                     .unwrap_or_else(|| error.to_string());
-                if private_subagent {
-                    self.write_private_subagent_message(&message, true).await?;
+                if private_local {
+                    self.write_private_popup_message(&message, true).await?;
                 } else {
                     self.notice(&message).await?;
                 }
@@ -6226,7 +6229,7 @@ impl Ui {
         self.finish_command().await
     }
 
-    async fn write_private_subagent_message(
+    async fn write_private_popup_message(
         &mut self,
         content: &str,
         is_error: bool,
@@ -6253,7 +6256,7 @@ impl Ui {
         if self.surface.supports_status_bar() {
             if self.current_subagent_focus().is_none() {
                 drop(permit);
-                self.write_private_subagent_message("no focused live session", true)
+                self.write_private_popup_message("no focused live session", true)
                     .await?;
                 self.finish_command().await?;
                 return Ok(LineOutcome::Continue);
@@ -6262,7 +6265,7 @@ impl Ui {
                 Some(child_agent_id) => {
                     if !self.open_subagent_inspector(AgentId(child_agent_id.to_string())) {
                         drop(permit);
-                        self.write_private_subagent_message("no focused live session", true)
+                        self.write_private_popup_message("no focused live session", true)
                             .await?;
                         self.finish_command().await?;
                         return Ok(LineOutcome::Continue);
@@ -6277,7 +6280,7 @@ impl Ui {
 
         let Some(focus) = self.current_subagent_focus() else {
             drop(permit);
-            self.write_private_subagent_message("no focused live session", true)
+            self.write_private_popup_message("no focused live session", true)
                 .await?;
             self.finish_command().await?;
             return Ok(LineOutcome::Continue);
@@ -6349,7 +6352,149 @@ impl Ui {
             }
         };
         drop(permit);
-        self.write_private_subagent_message(&content, is_error).await?;
+        self.write_private_popup_message(&content, is_error).await?;
+        self.finish_command().await?;
+        Ok(LineOutcome::Continue)
+    }
+
+    #[cfg(feature = "tui")]
+    async fn open_tool_detail_overlay(&mut self, execution_id: &str) -> CoreResult<()> {
+        if !self.surface.supports_status_bar() {
+            return Ok(());
+        }
+        let Some(session_id) = lock(&self.state).focused.clone() else {
+            self.surface.write_private("no focused session").await?;
+            return Ok(());
+        };
+        let Some(permit) = self.control.try_admit() else {
+            return Ok(());
+        };
+        let result = self.load_tool_detail(&session_id, execution_id).await;
+        let still_focused = lock(&self.state).focused.as_ref() == Some(&session_id);
+        drop(permit);
+        if !still_focused {
+            self.surface
+                .write_private("focused session changed while loading tool presentation")
+                .await?;
+            return Ok(());
+        }
+        match result {
+            Ok(Some(detail)) => {
+                self.finish_stream().await?;
+                self.surface.show_tool_detail(&detail).await?;
+            }
+            Ok(None) => {
+                self.surface
+                    .write_private("tool presentation is not available")
+                    .await?;
+            }
+            Err(error) => {
+                tracing::debug!(%error, "tool presentation detail query failed");
+                self.surface
+                    .write_private("unable to inspect tool presentation")
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Handles CLI-local `/tools` list and detail reads (`CLI-API-10`).
+    async fn dispatch_tool_command(
+        &mut self,
+        execution_id: Option<&str>,
+    ) -> CoreResult<LineOutcome> {
+        let Some(permit) = self.control.try_admit() else {
+            self.finish_command().await?;
+            return Ok(LineOutcome::Continue);
+        };
+        let Some(session_id) = lock(&self.state).focused.clone() else {
+            drop(permit);
+            self.write_private_popup_message("no focused session", true)
+                .await?;
+            self.finish_command().await?;
+            return Ok(LineOutcome::Continue);
+        };
+        match execution_id {
+            None => {
+                let result = self.load_tool_presentations(&session_id).await;
+                let still_focused = lock(&self.state).focused.as_ref() == Some(&session_id);
+                drop(permit);
+                if !still_focused {
+                    self.write_private_popup_message(
+                        "focused session changed while loading tool presentations",
+                        true,
+                    )
+                    .await?;
+                } else {
+                    match result {
+                        Ok(Some(rows)) if rows.is_empty() => {
+                            self.write_private_popup_message(
+                                "no tool presentations in the focused session",
+                                false,
+                            )
+                            .await?;
+                        }
+                        Ok(Some(rows)) => {
+                            #[cfg(feature = "tui")]
+                            if self.surface.supports_status_bar() {
+                                self.tool_summaries = rows.clone();
+                            }
+                            self.finish_stream().await?;
+                            self.surface.show_tool_list(&rows).await?;
+                        }
+                        Ok(None) => {
+                            self.write_private_popup_message(
+                                "tool inspection is not supported",
+                                true,
+                            )
+                            .await?;
+                        }
+                        Err(error) => {
+                            tracing::debug!(%error, "tool presentation list query failed");
+                            self.write_private_popup_message(
+                                "unable to list tool presentations",
+                                true,
+                            )
+                            .await?;
+                        }
+                    }
+                }
+            }
+            Some(execution_id) => {
+                let result = self.load_tool_detail(&session_id, execution_id).await;
+                let still_focused = lock(&self.state).focused.as_ref() == Some(&session_id);
+                drop(permit);
+                if !still_focused {
+                    self.write_private_popup_message(
+                        "focused session changed while loading tool presentation",
+                        true,
+                    )
+                    .await?;
+                } else {
+                    match result {
+                        Ok(Some(detail)) => {
+                            self.finish_stream().await?;
+                            self.surface.show_tool_detail(&detail).await?;
+                        }
+                        Ok(None) => {
+                            self.write_private_popup_message(
+                                "tool presentation is not available",
+                                true,
+                            )
+                            .await?;
+                        }
+                        Err(error) => {
+                            tracing::debug!(%error, "tool presentation detail query failed");
+                            self.write_private_popup_message(
+                                "unable to inspect tool presentation",
+                                true,
+                            )
+                            .await?;
+                        }
+                    }
+                }
+            }
+        }
         self.finish_command().await?;
         Ok(LineOutcome::Continue)
     }
@@ -6362,6 +6507,11 @@ impl Ui {
         if invocation.command_name == "/subagent" {
             return self
                 .dispatch_subagent_command(command_argument(&invocation, "child_agent_id"))
+                .await;
+        }
+        if invocation.command_name == "/tools" {
+            return self
+                .dispatch_tool_command(command_argument(&invocation, "execution_id"))
                 .await;
         }
         if invocation.command_name == "/model" {
@@ -7499,11 +7649,10 @@ mod transcript_isolation_tests {
     use super::*;
     use rcode_core::ConfigDocument;
     use rcode_protocol::{
-        AgentId, DialogMessage, LlmResponseChunkEvent, SessionClosedEvent, SessionCreatedEvent,
-        TokenUsage, ToolCallCompletedEvent, ToolCallRequest, ToolCallResult,
-        ToolCallStartedEvent, ToolOutputChunkEvent, TurnCompletedEvent, TurnId,
-        ContextMode, LiveSessionStatus, Role, SubagentActivity, SubagentMessage, SubagentSummary,
-        SubagentView,
+        AgentId, ContextMode, DialogMessage, LiveSessionStatus, LlmResponseChunkEvent,
+        SessionClosedEvent, SessionCreatedEvent, SubagentActivity, SubagentMessage,
+        SubagentSummary, SubagentView, TokenUsage, ToolPresentationMode,
+        ToolPresentationStatus, TurnCompletedEvent, TurnId,
     };
 
     #[derive(Default)]
@@ -7513,8 +7662,6 @@ mod transcript_isolation_tests {
         finished_blocks: Vec<Option<SessionId>>,
         seeded: Vec<(SessionId, Vec<DialogMessage>)>,
         prompts: Vec<String>,
-        tool_writes: Vec<(String, String, bool)>,
-        tool_finishes: Vec<String>,
         #[cfg(feature = "tui")]
         subagent_candidates: Vec<Vec<SubagentSummary>>,
         #[cfg(feature = "tui")]
@@ -7569,31 +7716,6 @@ mod transcript_isolation_tests {
                 .expect("surface log lock")
                 .writes
                 .push((session_id.cloned(), kind, content.to_string(), stream_chunk));
-            Ok(())
-        }
-
-        async fn write_session_tool(
-            &mut self,
-            _session_id: Option<&SessionId>,
-            _turn_id: &TurnId,
-            call_id: &str,
-            _kind: OutputKind,
-            content: &str,
-            stream_chunk: bool,
-        ) -> CoreResult<()> {
-            self.log.lock().expect("surface log lock").tool_writes
-                .push((call_id.to_string(), content.to_string(), stream_chunk));
-            Ok(())
-        }
-
-        async fn finish_tool_stream(
-            &mut self,
-            _session_id: Option<&SessionId>,
-            _turn_id: &TurnId,
-            call_id: &str,
-        ) -> CoreResult<()> {
-            self.log.lock().expect("surface log lock").tool_finishes
-                .push(call_id.to_string());
             Ok(())
         }
 
@@ -7759,6 +7881,7 @@ mod transcript_isolation_tests {
         scope_after_list: Option<ScopeId>,
         subagents: Vec<SubagentSummary>,
         subagent_views: HashMap<AgentId, SubagentView>,
+        tool_presentations: Option<Vec<ToolPresentation>>,
         #[cfg(feature = "tui")]
         subagent_sequences: Option<Mutex<VecDeque<Vec<SubagentSummary>>>>,
         #[cfg(feature = "tui")]
@@ -7939,6 +8062,53 @@ mod transcript_isolation_tests {
         ) -> CoreResult<Option<SubagentView>> {
             Ok(self.subagent_views.get(child_agent_id).cloned())
         }
+
+        async fn list_tool_presentations(
+            &self,
+            session_id: &SessionId,
+            cursor: Option<&str>,
+            limit: usize,
+        ) -> CoreResult<Option<rcode_protocol::ToolPresentationPage>> {
+            let Some(presentations) = &self.tool_presentations else {
+                return Ok(None);
+            };
+            let rows = presentations
+                .iter()
+                .filter(|presentation| {
+                    presentation.is_root && &presentation.session_id == session_id
+                })
+                .cloned()
+                .map(|mut presentation| {
+                    presentation.content = None;
+                    presentation
+                })
+                .collect::<Vec<_>>();
+            Ok(Some(rcode_protocol::tool_presentation_page(
+                &rows, cursor, limit,
+            )?))
+        }
+
+        async fn view_tool_presentation(
+            &self,
+            session_id: &SessionId,
+            execution_id: &str,
+            offset: usize,
+            limit: usize,
+        ) -> CoreResult<Option<rcode_protocol::ToolPresentationDetail>> {
+            let Some(presentation) = self.tool_presentations.as_ref().and_then(|presentations| {
+                presentations.iter().find(|presentation| {
+                    &presentation.session_id == session_id
+                        && presentation.execution_id == execution_id
+                })
+            }) else {
+                return Ok(None);
+            };
+            Ok(Some(rcode_protocol::tool_presentation_detail(
+                presentation,
+                offset,
+                limit,
+            )?))
+        }
     }
 
     fn session_meta(id: &str) -> SessionMeta {
@@ -7953,9 +8123,39 @@ mod transcript_isolation_tests {
         }
     }
 
+    fn tool_presentation(
+        session_id: &SessionId,
+        turn_id: &TurnId,
+        execution_id: &str,
+        is_root: bool,
+        mode: ToolPresentationMode,
+        status: ToolPresentationStatus,
+        content: &str,
+    ) -> ToolPresentation {
+        ToolPresentation {
+            session_id: session_id.clone(),
+            agent_id: AgentId::new("agent-1"),
+            turn_id: turn_id.clone(),
+            execution_id: execution_id.to_string(),
+            call_id: format!("call-{execution_id}"),
+            name: "shell".to_string(),
+            title: "Shell".to_string(),
+            summary: String::new(),
+            is_root,
+            truncated: false,
+            revision: 0,
+            mode,
+            status,
+            references: Vec::new(),
+            parent_execution_id: None,
+            content: Some(content.to_string()),
+            duration_ms: Some(1),
+        }
+    }
+
     #[cfg(not(feature = "tui"))]
     #[tokio::test]
-    async fn plain_child_terminals_retire_answer_state_and_bound_repeated_scopes() {
+    async fn plain_child_terminals_stay_out_of_root_transcript_and_bound_repeated_scopes() {
         let scope = Scope::new_root(ConfigDocument::new());
         let state = Arc::new(Mutex::new(CliState::default()));
         let session_id = SessionId::new("reused-child-session");
@@ -7972,25 +8172,59 @@ mod transcript_isolation_tests {
             events,
             Arc::new(ConfigResolutionContext::new(None)),
         );
+        // Production ancestry: root -> session -> root agent -> turn. Children fork below the
+        // root turn, so their streams cannot enter the main transcript.
         let session_scope = scope.fork();
+        let root_agent_scope = session_scope.fork();
+        let root_turn_scope = root_agent_scope.fork();
+        ui.live_session_scopes.insert(
+            session_id.clone(),
+            LiveSessionScope::new(session_scope.id(), 0),
+        );
+        let root_agent = AgentId::new("root-agent");
         let child_agent_id = AgentId::new("shared-child-agent");
         let turn_id = TurnId::new("reused-turn");
 
+        assert!(
+            ui.handle_event_in_scope(
+                1,
+                BusEvent::LlmChunk(Arc::new(LlmResponseChunkEvent {
+                    session_id: session_id.clone(),
+                    agent_id: root_agent,
+                    turn_id: turn_id.clone(),
+                    llm_call_id: None,
+                    delta: "root only".to_string(),
+                })),
+                root_turn_scope.id(),
+                root_turn_scope.lineage(),
+            )
+            .await
+            .expect("root answer chunk renders")
+        );
+        {
+            let mut log = log.lock().expect("surface log lock");
+            assert!(log
+                .writes
+                .iter()
+                .any(|(_, _, content, _)| content == "root only"));
+            log.writes.clear();
+        }
+
         for index in 0..(MAX_CHILD_TERMINAL_CURSORS + 8) {
-            let child_scope = session_scope.fork();
-            let turn_scope = child_scope.fork();
+            let child_scope = root_turn_scope.fork();
+            let child_turn_scope = child_scope.fork();
             let answer_key = scoped_answer_key(
                 &session_id,
                 &child_agent_id,
                 &turn_id,
-                turn_scope.id(),
+                child_turn_scope.id(),
                 Some(child_scope.id()),
                 None,
                 None,
             );
-            let event_id = (index as u64) * 2;
+            let event_id = 10 + (index as u64) * 2;
             assert!(
-                ui.handle_event_in_scope(
+                !ui.handle_event_in_scope(
                     event_id + 1,
                     BusEvent::LlmChunk(Arc::new(LlmResponseChunkEvent {
                         session_id: session_id.clone(),
@@ -7999,13 +8233,15 @@ mod transcript_isolation_tests {
                         llm_call_id: None,
                         delta: "reply".to_string(),
                     })),
-                    turn_scope.id(),
-                    turn_scope.lineage(),
+                    child_turn_scope.id(),
+                    child_turn_scope.lineage(),
                 )
                 .await
-                .expect("child answer chunk is accepted")
+                .expect("child answer chunk is handled")
             );
-            assert!(ui.streamed_answers.contains(&answer_key));
+            assert!(!ui.streamed_answers.contains(&answer_key));
+            assert!(!ui.rendered_answers.contains(&answer_key));
+            assert!(!ui.answer_output_handles.contains_key(&answer_key));
 
             ui.handle_event_in_scope(
                 event_id + 2,
@@ -8023,20 +8259,48 @@ mod transcript_isolation_tests {
                 child_scope.lineage(),
             )
             .await
-            .expect("child terminal retires its answer");
+            .expect("child terminal is tracked");
 
             assert!(!ui.streamed_answers.contains(&answer_key));
             assert!(!ui.rendered_answers.contains(&answer_key));
             assert!(!ui.answer_output_handles.contains_key(&answer_key));
-            assert!(ui.streamed_answers.is_empty());
-            assert!(ui.rendered_answers.is_empty());
-            assert!(ui.answer_output_handles.is_empty());
             assert!(ui.child_terminal_cursors.len() <= MAX_CHILD_TERMINAL_CURSORS);
             assert_eq!(
                 ui.child_terminal_cursor_order.len(),
                 ui.child_terminal_cursors.len()
             );
         }
+        let child_scope = root_turn_scope.fork();
+        let child_turn_scope = child_scope.fork();
+        let mut child_tool = tool_presentation(
+            &session_id,
+            &turn_id,
+            "exec-child-tool",
+            true,
+            ToolPresentationMode::Inline,
+            ToolPresentationStatus::Running,
+            "child tool body",
+        );
+        child_tool.agent_id = child_agent_id.clone();
+        assert!(
+            !ui.handle_event_in_scope(
+                1000,
+                BusEvent::ToolPresentation(Arc::new(child_tool)),
+                child_turn_scope.id(),
+                child_turn_scope.lineage(),
+            )
+            .await
+            .expect("child tool presentation is handled")
+        );
+        assert!(!ui
+            .tool_presentations
+            .contains_key(&(session_id.clone(), "exec-child-tool".to_string())));
+        let log = log.lock().expect("surface log lock");
+        assert!(
+            !log.writes.iter().any(|(_, _, content, _)| content.contains("reply")
+                || content.contains("child tool body")),
+            "child answer chunks and tool rows never enter the Plain transcript"
+        );
     }
 
     #[tokio::test]
@@ -8063,20 +8327,45 @@ mod transcript_isolation_tests {
             Arc::new(ConfigResolutionContext::new(None)),
         );
 
-        assert!(
-            ui.handle_event_in_scope(
-                10,
-                BusEvent::SessionCreated(Arc::new(SessionCreatedEvent {
-                    meta: session_meta("closing-session"),
-                    scope_id: closed_generation_scope.id(),
-                    operation_id: None,
-                })),
-                closed_generation_scope.id(),
-                closed_generation_scope.lineage(),
-            )
-            .await
-            .expect("the closed generation is accepted")
+        ui.handle_event_in_scope(
+            10,
+            BusEvent::SessionCreated(Arc::new(SessionCreatedEvent {
+                meta: session_meta("closing-session"),
+                scope_id: closed_generation_scope.id(),
+                operation_id: None,
+            })),
+            closed_generation_scope.id(),
+            closed_generation_scope.lineage(),
+        )
+        .await
+        .expect("the closed generation is accepted");
+        assert_eq!(
+            ui.live_session_scopes
+                .get(&session_id)
+                .map(|live| live.scope_id),
+            Some(closed_generation_scope.id())
         );
+
+        let presentation = tool_presentation(
+            &session_id,
+            &closed_turn_id,
+            "exec-closed",
+            true,
+            ToolPresentationMode::Inline,
+            ToolPresentationStatus::Running,
+            "old generation tool",
+        );
+        ui.handle_event_in_scope(
+            11,
+            BusEvent::ToolPresentation(Arc::new(presentation.clone())),
+            closed_generation_scope.id(),
+            closed_generation_scope.lineage(),
+        )
+        .await
+        .expect("the old generation presentation is handled before close");
+        assert!(ui
+            .tool_presentations
+            .contains_key(&(session_id.clone(), "exec-closed".to_string())));
         {
             let mut state = lock(&state);
             state.busy.insert(session_id.clone());
@@ -8086,20 +8375,21 @@ mod transcript_isolation_tests {
         }
         ui.open_streams.insert(Some(session_id.clone()));
 
-        assert!(
-            ui.handle_event_in_scope(
-                20,
-                BusEvent::SessionClosed(Arc::new(SessionClosedEvent {
-                    session_id: session_id.clone(),
-                    reason: "test close".to_string(),
-                    operation_id: None,
-                })),
-                closed_generation_scope.id(),
-                closed_generation_scope.lineage(),
-            )
-            .await
-            .expect("the matching generation close is accepted")
-        );
+        ui.handle_event_in_scope(
+            20,
+            BusEvent::SessionClosed(Arc::new(SessionClosedEvent {
+                session_id: session_id.clone(),
+                reason: "test close".to_string(),
+                operation_id: None,
+            })),
+            closed_generation_scope.id(),
+            closed_generation_scope.lineage(),
+        )
+        .await
+        .expect("the matching generation close is handled");
+        assert!(!ui
+            .tool_presentations
+            .contains_key(&(session_id.clone(), "exec-closed".to_string())));
         {
             let state = lock(&state);
             assert!(!state.busy.contains(&session_id));
@@ -8107,20 +8397,18 @@ mod transcript_isolation_tests {
         }
         assert!(!ui.open_streams.contains(&Some(session_id.clone())));
 
-        assert!(
-            !ui.handle_event_in_scope(
-                30,
-                BusEvent::SessionCreated(Arc::new(SessionCreatedEvent {
-                    meta: session_meta("closing-session"),
-                    scope_id: current_generation_scope.id(),
-                    operation_id: None,
-                })),
-                current_generation_scope.id(),
-                current_generation_scope.lineage(),
-            )
-            .await
-            .expect("the recreated generation is admitted without a duplicate notice")
-        );
+        ui.handle_event_in_scope(
+            30,
+            BusEvent::SessionCreated(Arc::new(SessionCreatedEvent {
+                meta: session_meta("closing-session"),
+                scope_id: current_generation_scope.id(),
+                operation_id: None,
+            })),
+            current_generation_scope.id(),
+            current_generation_scope.lineage(),
+        )
+        .await
+        .expect("the recreated generation is admitted");
         assert_eq!(
             ui.live_session_scopes
                 .get(&session_id)
@@ -8143,26 +8431,37 @@ mod transcript_isolation_tests {
             log.finished_blocks.clear();
         }
 
-        assert!(
-            !ui.handle_event_in_scope(
-                19,
-                BusEvent::TurnCompleted(Arc::new(TurnCompletedEvent {
-                    session_id: session_id.clone(),
-                    agent_id: AgentId::new("agent-1"),
-                    turn_id: closed_turn_id,
-                    status: TurnCompletionStatus::Failed,
-                    final_content: None,
-                    error: Some("provider failure".to_string()),
-                    total_usage: TokenUsage::default(),
-                    turn_metrics: None,
-                    operation_id: None,
-                })),
-                delayed_turn_scope.id(),
-                delayed_turn_scope.lineage(),
-            )
-            .await
-            .expect("the delayed completion from the closed generation is rejected")
-        );
+        let mut stale_presentation = presentation;
+        stale_presentation.revision = 1;
+        stale_presentation.content = Some("late old generation tool".to_string());
+        ui.handle_event_in_scope(
+            31,
+            BusEvent::ToolPresentation(Arc::new(stale_presentation)),
+            closed_generation_scope.id(),
+            closed_generation_scope.lineage(),
+        )
+        .await
+        .expect("old generation presentation is handled after recreation");
+        assert!(ui.tool_presentations.is_empty());
+
+        ui.handle_event_in_scope(
+            19,
+            BusEvent::TurnCompleted(Arc::new(TurnCompletedEvent {
+                session_id: session_id.clone(),
+                agent_id: AgentId::new("agent-1"),
+                turn_id: closed_turn_id,
+                status: TurnCompletionStatus::Failed,
+                final_content: None,
+                error: Some("provider failure".to_string()),
+                total_usage: TokenUsage::default(),
+                turn_metrics: None,
+                operation_id: None,
+            })),
+            delayed_turn_scope.id(),
+            delayed_turn_scope.lineage(),
+        )
+        .await
+        .expect("the delayed completion from the closed generation is handled");
 
         let state = lock(&state);
         assert!(state.busy.contains(&session_id));
@@ -8723,7 +9022,7 @@ mod transcript_isolation_tests {
     }
 
     #[tokio::test]
-    async fn reused_tool_call_id_keeps_parser_generations_separate() {
+    async fn tool_presentation_updates_merge_in_place_and_reject_stale_revisions() {
         let scope = Scope::new_root(ConfigDocument::new());
         let session = SessionId::new("tool-session");
         let turn = TurnId::new("tool-turn");
@@ -8731,6 +9030,7 @@ mod transcript_isolation_tests {
         lock(&state).focused = Some(session.clone());
         let log = Arc::new(Mutex::new(SurfaceLog::default()));
         let events = EventStreams::subscribe(&scope).expect("event subscriptions");
+        let scope_id = scope.id();
         let mut ui = Ui::new(
             scope,
             Arc::clone(&state),
@@ -8739,62 +9039,256 @@ mod transcript_isolation_tests {
             events,
             Arc::new(ConfigResolutionContext::new(None)),
         );
-        let start = || BusEvent::ToolStarted(Arc::new(ToolCallStartedEvent {
-            session_id: session.clone(),
-            agent_id: AgentId::new("agent-0"),
-            turn_id: turn.clone(),
-            call: ToolCallRequest {
-                id: "call-reused".to_string(),
-                name: "shell".to_string(),
-                arguments: serde_json::Map::new(),
-            },
-        }));
-        let output = |chunk: &str| BusEvent::ToolOutput(Arc::new(ToolOutputChunkEvent {
-            session_id: session.clone(),
-            agent_id: AgentId::new("agent-0"),
-            turn_id: turn.clone(),
-            call_id: "call-reused".to_string(),
-            stream: "stdout".to_string(),
-            chunk: chunk.to_string(),
-        }));
-        let completed = || BusEvent::ToolCompleted(Arc::new(ToolCallCompletedEvent {
-            session_id: session.clone(),
-            agent_id: AgentId::new("agent-0"),
-            turn_id: turn.clone(),
-            result: ToolCallResult {
-                call_id: "call-reused".to_string(),
-                name: "shell".to_string(),
-                output: String::new(),
-                is_error: false,
-                truncated: false,
-            },
-            duration_ms: 1,
-            feedback: rcode_protocol::ToolFeedback::Standard,
-        }));
+        ui.live_session_scopes
+            .insert(session.clone(), LiveSessionScope::new(scope_id, 0));
+        let presentation = |revision: u64,
+                            status: ToolPresentationStatus,
+                            content: &str,
+                            is_root: bool,
+                            agent_id: &str,
+                            execution_id: &str| {
+            let mut presentation = tool_presentation(
+                &session,
+                &turn,
+                execution_id,
+                is_root,
+                ToolPresentationMode::Inline,
+                status,
+                content,
+            );
+            presentation.agent_id = AgentId::new(agent_id);
+            presentation.revision = revision;
+            BusEvent::ToolPresentation(Arc::new(presentation))
+        };
 
-        ui.handle_sequenced_event(10, start()).await.expect("first call starts");
-        ui.handle_sequenced_event(11, output("first partial **")).await.expect("first output streams");
-        ui.handle_sequenced_event(20, start()).await.expect("reused call starts a new generation");
-        assert!(!ui.handle_sequenced_event(12, output("stale output")).await.expect("old output is ignored"));
-        assert!(!ui.handle_sequenced_event(15, completed()).await.expect("old completion is ignored"));
-        ui.handle_sequenced_event(21, output("second partial **")).await.expect("second output streams");
-        ui.handle_sequenced_event(22, completed()).await.expect("second completion finishes");
-        ui.handle_sequenced_event(30, start()).await.expect("completed call ID can be reused");
-        ui.handle_sequenced_event(31, output("third partial **")).await.expect("reused call streams independently");
-        ui.handle_sequenced_event(32, completed()).await.expect("reused call completes independently");
+        ui.handle_sequenced_event(
+            10,
+            presentation(
+                0,
+                ToolPresentationStatus::Running,
+                "started",
+                true,
+                "agent-0",
+                "exec-reused",
+            ),
+        )
+        .await
+        .expect("start is handled");
+        ui.handle_sequenced_event(
+            11,
+            presentation(
+                1,
+                ToolPresentationStatus::Succeeded,
+                "final",
+                true,
+                "agent-0",
+                "exec-reused",
+            ),
+        )
+        .await
+        .expect("completion is handled");
+        ui.handle_sequenced_event(
+            12,
+            presentation(
+                0,
+                ToolPresentationStatus::Running,
+                "stale revision",
+                true,
+                "agent-0",
+                "exec-reused",
+            ),
+        )
+        .await
+        .expect("stale revision is handled");
+        ui.handle_sequenced_event(
+            13,
+            presentation(
+                1,
+                ToolPresentationStatus::Succeeded,
+                "duplicate",
+                true,
+                "agent-0",
+                "exec-reused",
+            ),
+        )
+        .await
+        .expect("duplicate revision is handled");
+        ui.handle_sequenced_event(
+            14,
+            presentation(
+                2,
+                ToolPresentationStatus::Running,
+                "late",
+                true,
+                "agent-0",
+                "exec-reused",
+            ),
+        )
+        .await
+        .expect("post-terminal update is handled");
+        ui.handle_sequenced_event(
+            15,
+            presentation(
+                0,
+                ToolPresentationStatus::Running,
+                "child presentation",
+                false,
+                "agent-0",
+                "exec-child",
+            ),
+        )
+        .await
+        .expect("child presentation is handled");
+        let child_agent = AgentId::new("child-agent");
+        ui.child_agents
+            .entry(session.clone())
+            .or_default()
+            .insert(child_agent.clone());
+        ui.handle_sequenced_event(
+            16,
+            presentation(
+                0,
+                ToolPresentationStatus::Running,
+                "nested presentation",
+                true,
+                &child_agent.0,
+                "exec-nested",
+            ),
+        )
+        .await
+        .expect("nested child event is handled");
 
+        assert_eq!(ui.tool_presentations.len(), 1);
+        let stored = ui
+            .tool_presentations
+            .get(&(session.clone(), "exec-reused".to_string()))
+            .expect("only the current root execution is retained");
+        assert_eq!(stored.revision, 1);
+        assert_eq!(stored.status, ToolPresentationStatus::Succeeded);
+        assert_eq!(stored.content.as_deref(), Some("final"));
         let log = lock(&log);
-        assert!(log.tool_writes.iter().any(|(id, content, chunk)| {
-            id == "call-reused@10" && content == "first partial **" && *chunk
+        assert!(log
+            .writes
+            .iter()
+            .any(|(_, _, content, _)| content.contains("[tool] Shell") && content.contains("started")));
+        assert!(log
+            .writes
+            .iter()
+            .any(|(_, _, content, _)| content.ends_with("final")));
+        assert_eq!(
+            log.writes
+                .iter()
+                .filter(|(_, _, content, _)| content.contains("[tool] Shell"))
+                .count(),
+            2,
+            "stale, duplicate, terminal, child and nested presentations never render"
+        );
+        assert!(!log.writes.iter().any(|(_, _, content, _)| {
+            ["stale revision", "duplicate", "late", "child presentation", "nested presentation"]
+                .iter()
+                .any(|marker| content.contains(marker))
         }));
-        assert!(log.tool_writes.iter().any(|(id, content, chunk)| {
-            id == "call-reused@20" && content == "second partial **" && *chunk
-        }));
-        assert!(log.tool_writes.iter().any(|(id, content, chunk)| {
-            id == "call-reused@30" && content == "third partial **" && *chunk
-        }));
-        assert!(!log.tool_writes.iter().any(|(_, content, _)| content == "stale output"));
-        assert_eq!(log.tool_finishes, vec!["call-reused@10", "call-reused@20", "call-reused@30"]);
+    }
+
+    #[tokio::test]
+    async fn plain_tool_presentations_print_one_start_and_hide_failed_collapsible_body() {
+        let scope = Scope::new_root(ConfigDocument::new());
+        let session = SessionId::new("tool-session");
+        let turn = TurnId::new("tool-turn");
+        let state = Arc::new(Mutex::new(CliState::default()));
+        {
+            let mut state = lock(&state);
+            state.focused = Some(session.clone());
+            state.config.cli.show_tool_output = true;
+        }
+        let log = Arc::new(Mutex::new(SurfaceLog::default()));
+        let events = EventStreams::subscribe(&scope).expect("event subscriptions");
+        let scope_id = scope.id();
+        let mut ui = Ui::new(
+            scope,
+            Arc::clone(&state),
+            Arc::new(DrainControl::new()),
+            Box::new(IsolatingSurface { log: Arc::clone(&log) }),
+            events,
+            Arc::new(ConfigResolutionContext::new(None)),
+        );
+        ui.live_session_scopes
+            .insert(session.clone(), LiveSessionScope::new(scope_id, 0));
+
+        for revision in 0..3u64 {
+            let mut presentation = tool_presentation(
+                &session,
+                &turn,
+                "exec-stream",
+                true,
+                ToolPresentationMode::Inline,
+                ToolPresentationStatus::Running,
+                "streaming progress",
+            );
+            presentation.revision = revision;
+            ui.handle_sequenced_event(
+                10 + revision,
+                BusEvent::ToolPresentation(Arc::new(presentation)),
+            )
+            .await
+            .expect("running update is handled");
+        }
+        let mut completed = tool_presentation(
+            &session,
+            &turn,
+            "exec-stream",
+            true,
+            ToolPresentationMode::Inline,
+            ToolPresentationStatus::Succeeded,
+            "stream final",
+        );
+        completed.revision = 3;
+        ui.handle_sequenced_event(20, BusEvent::ToolPresentation(Arc::new(completed)))
+            .await
+            .expect("completion is handled");
+
+        let mut failed = tool_presentation(
+            &session,
+            &turn,
+            "exec-failed",
+            true,
+            ToolPresentationMode::Collapsible,
+            ToolPresentationStatus::Failed,
+            "collapsible secret body",
+        );
+        failed.revision = 1;
+        failed.summary = "permission denied".to_string();
+        ui.handle_sequenced_event(21, BusEvent::ToolPresentation(Arc::new(failed)))
+            .await
+            .expect("failed collapsible presentation is handled");
+
+        assert_eq!(ui.tool_presentations.len(), 2);
+        let log = lock(&log);
+        let tool_writes = log
+            .writes
+            .iter()
+            .filter(|(_, _, content, _)| content.contains("[tool] Shell"))
+            .map(|(_, _, content, _)| content.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(tool_writes.len(), 3, "{tool_writes:?}");
+        assert_eq!(
+            tool_writes
+                .iter()
+                .filter(|content| content.contains("started"))
+                .count(),
+            1,
+            "repeated Plain running revisions print one start: {tool_writes:?}"
+        );
+        assert!(tool_writes
+            .iter()
+            .any(|content| content.contains("ok (1 ms)") && content.contains("stream final")));
+        assert!(tool_writes
+            .iter()
+            .any(|content| content.contains("error") && content.contains("permission denied")));
+        assert!(!log
+            .writes
+            .iter()
+            .any(|(_, _, content, _)| content.contains("collapsible secret body")));
     }
     #[tokio::test]
     async fn background_events_stay_scoped_and_focus_paths_seed_history() {
@@ -8815,6 +9309,7 @@ mod transcript_isolation_tests {
             scope_after_list: None,
             subagents: Vec::new(),
             subagent_views: HashMap::new(),
+            tool_presentations: None,
             #[cfg(feature = "tui")]
             subagent_sequences: None,
             #[cfg(feature = "tui")]
@@ -8921,6 +9416,108 @@ mod transcript_isolation_tests {
         );
     }
 
+
+    #[tokio::test]
+    async fn plain_tools_command_lists_summaries_and_inspects_explicit_details() {
+        let scope = Scope::new_root(ConfigDocument::new());
+        let session_id = SessionId::new("tool-session");
+        let turn_id = TurnId::new("tool-turn");
+        let inline = tool_presentation(
+            &session_id,
+            &turn_id,
+            "exec-inline",
+            true,
+            ToolPresentationMode::Inline,
+            ToolPresentationStatus::Succeeded,
+            "inline detail body",
+        );
+        let mut reference = tool_presentation(
+            &session_id,
+            &turn_id,
+            "exec-reference",
+            true,
+            ToolPresentationMode::Reference,
+            ToolPresentationStatus::Succeeded,
+            "bridge body stays private",
+        );
+        reference.references.push(rcode_protocol::ToolReference::Subagent {
+            child_agent_id: AgentId::new("child-1"),
+        });
+        let controller = Arc::new(HistoryController {
+            messages: Vec::new(),
+            loaded: Mutex::new(Vec::new()),
+            live_scope: Mutex::new(Some(scope.id())),
+            scope_after_list: None,
+            subagents: Vec::new(),
+            subagent_views: HashMap::new(),
+            tool_presentations: Some(vec![inline, reference]),
+            #[cfg(feature = "tui")]
+            subagent_sequences: None,
+            #[cfg(feature = "tui")]
+            subagent_list_gate: None,
+            #[cfg(feature = "tui")]
+            subagent_list_started: None,
+        });
+        let service: Arc<dyn SessionController> = controller;
+        scope
+            .register_service::<dyn SessionController>(service)
+            .expect("controller service registers");
+        let state = Arc::new(Mutex::new(CliState::default()));
+        {
+            let mut state = lock(&state);
+            state.sessions.push(session_meta("tool-session"));
+            state.focused = Some(session_id);
+            state.config.cli.show_tool_output = false;
+        }
+        let log = Arc::new(Mutex::new(SurfaceLog::default()));
+        let events = EventStreams::subscribe(&scope).expect("event subscriptions");
+        let mut ui = Ui::new(
+            scope,
+            state,
+            Arc::new(DrainControl::new()),
+            Box::new(IsolatingSurface {
+                log: Arc::clone(&log),
+            }),
+            events,
+            Arc::new(ConfigResolutionContext::new(None)),
+        );
+
+        ui.handle_line("/tools")
+            .await
+            .expect("tool list command succeeds");
+        ui.handle_line("/tools exec-inline")
+            .await
+            .expect("explicit inline detail succeeds");
+        ui.handle_line("/tools exec-reference")
+            .await
+            .expect("explicit reference detail succeeds");
+
+        let log = lock(&log);
+        let notices = log
+            .writes
+            .iter()
+            .filter(|(session, _, _, _)| session.is_none())
+            .map(|(_, _, content, _)| content.as_str())
+            .collect::<Vec<_>>();
+        let list = notices
+            .iter()
+            .find(|content| content.contains("exec-inline") && content.contains("exec-reference"))
+            .expect("list shows both root executions");
+        assert!(list.contains("Shell · succeeded · inline"));
+        assert!(!list.contains("inline detail body"));
+        assert!(!list.contains("bridge body stays private"));
+        let inline_detail = notices
+            .iter()
+            .find(|content| content.contains("inline detail body"))
+            .expect("explicit detail shows the full inline body despite hidden previews");
+        assert!(inline_detail.contains("status: succeeded"));
+        let reference_detail = notices
+            .iter()
+            .find(|content| content.contains("inspect with /subagent child-1"))
+            .expect("reference detail offers the existing child inspector");
+        assert!(!reference_detail.contains("bridge body stays private"));
+    }
+
     fn subagent_summary() -> SubagentSummary {
         SubagentSummary {
             child_agent_id: AgentId::new("child-1"),
@@ -8937,10 +9534,11 @@ mod transcript_isolation_tests {
         SubagentView {
             summary,
             messages: vec![SubagentMessage {
-                role: Role::User,
+                role: rcode_protocol::Role::User,
                 content: "inherited parent instruction".to_string(),
                 tool_call_names: Vec::new(),
                 thinking: None,
+                presentation: None,
                 anchor: None,
             }],
             live: vec![
@@ -8948,6 +9546,7 @@ mod transcript_isolation_tests {
                 SubagentActivity::ToolStarted {
                     call_id: "call-1".to_string(),
                     name: "search".to_string(),
+                    presentation: None,
                 },
                 SubagentActivity::ToolCompleted {
                     call_id: "call-1".to_string(),
@@ -8957,6 +9556,7 @@ mod transcript_isolation_tests {
                     truncated: false,
                     duration_ms: 4,
                     delegated: false,
+                    presentation: None,
                 },
             ],
             metrics: Vec::new(),
@@ -8980,6 +9580,7 @@ mod transcript_isolation_tests {
                 child_agent_id,
                 subagent_view(summary),
             )]),
+            tool_presentations: None,
             #[cfg(feature = "tui")]
             subagent_sequences: None,
             #[cfg(feature = "tui")]
@@ -9070,6 +9671,7 @@ mod transcript_isolation_tests {
             scope_after_list: Some(changed_scope),
             subagents: vec![summary],
             subagent_views: HashMap::new(),
+            tool_presentations: None,
             #[cfg(feature = "tui")]
             subagent_sequences: None,
             #[cfg(feature = "tui")]
@@ -9116,6 +9718,7 @@ mod transcript_isolation_tests {
             scope_after_list: None,
             subagents: Vec::new(),
             subagent_views: HashMap::new(),
+            tool_presentations: None,
             #[cfg(feature = "tui")]
             subagent_sequences: None,
             #[cfg(feature = "tui")]
@@ -9377,6 +9980,7 @@ mod transcript_isolation_tests {
             scope_after_list: None,
             subagents: Vec::new(),
             subagent_views: HashMap::new(),
+            tool_presentations: None,
             subagent_sequences: Some(Mutex::new(VecDeque::from([
                 vec![running.clone()],
                 vec![settled.clone()],
@@ -10217,7 +10821,7 @@ mod thinking_tests {
         let session_scope = scope.fork();
         let root_agent_scope = session_scope.fork();
         let root_turn_scope = root_agent_scope.fork();
-        let child_agent_scope = root_agent_scope.fork();
+        let child_agent_scope = root_turn_scope.fork();
         let child_turn_scope = child_agent_scope.fork();
         ui.live_session_scopes.insert(
             session.clone(),
@@ -10275,14 +10879,7 @@ mod thinking_tests {
 
         let child_agent = AgentId::new("child-agent");
         let child_turn = TurnId::new("child-turn");
-        let child_origin = AnswerOrigin {
-            session_id: session.clone(),
-            agent_id: child_agent.clone(),
-            turn_id: child_turn.clone(),
-            turn_scope: child_turn_scope.id(),
-            llm_call_id: Some(22),
-        };
-        assert!(ui
+        assert!(!ui
             .handle_event_in_scope(
                 3,
                 BusEvent::LlmChunk(Arc::new(LlmResponseChunkEvent {
@@ -10296,7 +10893,7 @@ mod thinking_tests {
                 child_turn_scope.lineage(),
             )
             .await
-            .expect("child partial answer streams"));
+            .expect("child partial answer is handled"));
         let child_anchor = final_reply_anchor(
             &session,
             &child_agent,
@@ -10307,79 +10904,66 @@ mod thinking_tests {
             None,
             None,
         );
-        ui.handle_event_in_scope(
-            4,
-            anchored_response_with_call_id(
-                &session,
-                &child_agent,
-                &child_turn,
-                Some(22),
-                anchored_message("child completed", child_anchor.clone()),
-            ),
-            child_turn_scope.id(),
-            child_turn_scope.lineage(),
-        )
-        .await
-        .expect("child completion reconciles");
+        assert!(!ui
+            .handle_event_in_scope(
+                4,
+                anchored_response_with_call_id(
+                    &session,
+                    &child_agent,
+                    &child_turn,
+                    Some(22),
+                    anchored_message("child completed", child_anchor.clone()),
+                ),
+                child_turn_scope.id(),
+                child_turn_scope.lineage(),
+            )
+            .await
+            .expect("child completion is handled"));
 
         let root_handle = AnswerOutputHandle {
             session_id: session.clone(),
             transcript_id: 1,
             block_id: 1,
         };
-        let child_handle = AnswerOutputHandle {
-            session_id: session.clone(),
-            transcript_id: 1,
-            block_id: 2,
-        };
         let log = log.lock().expect("thinking log lock");
         assert_eq!(
             log.reconciliations,
-            vec![
-                (
-                    root_origin,
-                    root_handle.clone(),
-                    "root completed".to_string(),
-                    true,
-                ),
-                (
-                    child_origin,
-                    child_handle.clone(),
-                    "child completed".to_string(),
-                    true,
-                ),
-            ]
+            vec![(
+                root_origin,
+                root_handle.clone(),
+                "root completed".to_string(),
+                true,
+            )]
         );
+        assert_eq!(log.answer_blocks.len(), 1);
         assert_eq!(
             log.answer_blocks.get(&root_handle.block_id).map(String::as_str),
             Some("root completed")
         );
-        assert_eq!(
-            log.answer_blocks.get(&child_handle.block_id).map(String::as_str),
-            Some("child completed")
-        );
-        assert_eq!(log.marked_replies.len(), 2);
+        assert_eq!(log.marked_replies.len(), 1);
         assert_eq!(log.marked_replies[0], (root_handle, root_anchor));
-        assert_eq!(log.marked_replies[1], (child_handle, child_anchor));
+        assert!(!log
+            .marked_replies
+            .iter()
+            .any(|(_, anchor)| anchor == &child_anchor));
         assert_eq!(
             log.answer_lifecycle,
-            vec![
-                ("reconcile", 1),
-                ("anchor", 1),
-                ("close", 1),
-                ("reconcile", 2),
-                ("anchor", 2),
-                ("close", 2),
-            ]
+            vec![("reconcile", 1), ("anchor", 1), ("close", 1)]
         );
         assert_eq!(
             log.answer_writes
                 .iter()
                 .map(|(_, _, content, _)| content.as_str())
                 .collect::<Vec<_>>(),
-            vec!["root partial", "child partial"]
+            vec!["root partial"]
         );
-        assert_eq!(log.writes.len(), 2, "completion does not redisplay the answer");
+        assert_eq!(log.writes.len(), 1, "completion does not redisplay the answer");
+        assert!(
+            !log.writes
+                .iter()
+                .any(|(_, content, _)| content.contains("child")),
+            "child replies remain outside the root transcript"
+        );
     }
 
 
@@ -11633,7 +12217,7 @@ mod thinking_tests {
     }
 
     #[tokio::test]
-    async fn child_metrics_match_exact_record_and_do_not_cross_session_generations() {
+    async fn child_metrics_stay_out_of_root_transcript_and_do_not_cross_session_generations() {
         let scope = scope_with(false);
         let session = SessionId::new("s-1");
         let state = Arc::new(Mutex::new(CliState::default()));
@@ -11643,9 +12227,9 @@ mod thinking_tests {
         let session_scope = scope.fork();
         let root_agent_scope = session_scope.fork();
         let root_turn_scope = root_agent_scope.fork();
-        let child_agent_scope = root_agent_scope.fork();
+        let child_agent_scope = root_turn_scope.fork();
         let child_turn_scope = child_agent_scope.fork();
-        let sibling_agent_scope = root_agent_scope.fork();
+        let sibling_agent_scope = root_turn_scope.fork();
         let sibling_turn_scope = sibling_agent_scope.fork();
         ui.live_session_scopes.insert(
             session.clone(),
@@ -11680,20 +12264,21 @@ mod thinking_tests {
         .await
         .expect("root metrics arrive");
 
-        ui.handle_event_in_scope(
-            11,
-            BusEvent::LlmChunk(Arc::new(LlmResponseChunkEvent {
-                session_id: session.clone(),
-                agent_id: child_agent.clone(),
-                turn_id: shared_turn.clone(),
-                llm_call_id: None,
-                delta: "new child reply".to_string(),
-            })),
-            sibling_turn_scope.id(),
-            sibling_turn_scope.lineage(),
-        )
-        .await
-        .expect("same-agent sibling stream starts");
+        assert!(!ui
+            .handle_event_in_scope(
+                11,
+                BusEvent::LlmChunk(Arc::new(LlmResponseChunkEvent {
+                    session_id: session.clone(),
+                    agent_id: child_agent.clone(),
+                    turn_id: shared_turn.clone(),
+                    llm_call_id: None,
+                    delta: "new child reply".to_string(),
+                })),
+                sibling_turn_scope.id(),
+                sibling_turn_scope.lineage(),
+            )
+            .await
+            .expect("same-agent sibling stream is handled"));
 
         let child_metrics = turn_metrics(
             "child-record",
@@ -11724,19 +12309,20 @@ mod thinking_tests {
             Some(root_agent.clone()),
             Some(1),
         );
-        ui.handle_event_in_scope(
-            19,
-            anchored_response(
-                &session,
-                &child_agent,
-                &shared_turn,
-                anchored_message("child reply", child_anchor),
-            ),
-            child_turn_scope.id(),
-            child_turn_scope.lineage(),
-        )
-        .await
-        .expect("child final response marks its retained block");
+        assert!(!ui
+            .handle_event_in_scope(
+                19,
+                anchored_response(
+                    &session,
+                    &child_agent,
+                    &shared_turn,
+                    anchored_message("child reply", child_anchor),
+                ),
+                child_turn_scope.id(),
+                child_turn_scope.lineage(),
+            )
+            .await
+            .expect("child final response is handled"));
         ui.handle_event_in_scope(
             20,
             child_completion(),
@@ -11764,49 +12350,47 @@ mod thinking_tests {
             Some(root_agent.clone()),
             Some(1),
         );
-        ui.handle_event_in_scope(
-            21,
-            anchored_response(
-                &session,
-                &child_agent,
-                &shared_turn,
-                anchored_message("new child reply", sibling_anchor),
-            ),
-            sibling_turn_scope.id(),
-            sibling_turn_scope.lineage(),
-        )
-        .await
-        .expect("same-agent sibling completion remains independent");
+        assert!(!ui
+            .handle_event_in_scope(
+                21,
+                anchored_response(
+                    &session,
+                    &child_agent,
+                    &shared_turn,
+                    anchored_message("new child reply", sibling_anchor),
+                ),
+                sibling_turn_scope.id(),
+                sibling_turn_scope.lineage(),
+            )
+            .await
+            .expect("same-agent sibling completion is handled"));
 
         {
             let log = log.lock().expect("thinking log lock");
-            assert_eq!(
-                log.hydrated_metrics,
-                vec![(session.clone(), vec![child_metrics])]
-            );
-            assert_eq!(log.marked_replies.len(), 2);
-            assert_eq!(
-                log.answer_writes
-                    .iter()
-                    .filter(|(_, _, content, _)| content == "new child reply")
-                    .count(),
-                1,
-                "another child scope with the same AgentId must retain its stream dedup state"
-            );
+            assert!(log.hydrated_metrics.is_empty());
+            assert!(log.marked_replies.is_empty());
+            assert!(!log
+                .answer_writes
+                .iter()
+                .any(|(_, _, content, _)| content.contains("child reply")));
+            assert!(!log
+                .writes
+                .iter()
+                .any(|(_, content, _)| content.contains("child reply")));
         }
         assert!(ui.pending_turn_footer_records.contains_key(&footer_record_key(
             &session,
             session_scope.id(),
             "root-record",
         )));
-        assert!(ui.pending_turn_footer_records.contains_key(&footer_record_key(
+        assert!(!ui.pending_turn_footer_records.contains_key(&footer_record_key(
             &session,
             session_scope.id(),
             "sibling-record",
         )));
 
         let stale_turn = TurnId::new("reattached-turn");
-        let stale_child_scope = root_agent_scope.fork();
+        let stale_child_scope = root_turn_scope.fork();
         let stale_child_turn_scope = stale_child_scope.fork();
         let stale_metrics = turn_metrics(
             "reattached-record",

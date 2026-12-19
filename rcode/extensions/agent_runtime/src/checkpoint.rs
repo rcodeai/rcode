@@ -781,6 +781,9 @@ impl RuntimeCore {
             worker: Mutex::new(None),
             activity: Mutex::new(WorkerActivity::new_accepting()),
             child_displays: crate::child_display::ChildDisplays::default(),
+            tool_presentations: Arc::new(
+                crate::tool_presentation::ToolPresentationLive::default(),
+            ),
             active_children: Mutex::new(HashSet::new()),
             active_turn: Mutex::new(None),
         });

@@ -2,8 +2,9 @@ use crate::util::lock_or_recover;
 use rcode_core::{Scope, StateKey};
 use rcode_protocol::{
     keys, ChildDisplayEvent, ChildDisplaySink, DialogMessage, Role, SubagentActivity,
-    SubagentMessage, ThinkingDisplay, ToolFeedback, TurnDisplayAnchor, TurnDisplayAnchorKind, TurnId,
-    THINKING_DISPLAY_KEY,
+    SubagentMessage, ThinkingDisplay, ToolFeedback, ToolPresentation, ToolPresentationMode,
+    ToolPresentationStatus, ToolReference, TurnDisplayAnchor, TurnDisplayAnchorKind, TurnId,
+    THINKING_DISPLAY_KEY, TOOL_PRESENTATION_KEY,
 };
 use serde_json::Value;
 use std::collections::HashMap;
@@ -16,6 +17,7 @@ const MAX_CAPTURE_ITEMS: usize = 256;
 const MAX_BASELINE_BYTES: usize = MAX_CAPTURE_BYTES / 2;
 const MAX_BASELINE_ITEMS: usize = MAX_CAPTURE_ITEMS / 2;
 const MAX_ITEM_BYTES: usize = 32 * 1024;
+const MAX_ACTIVITY_PRESENTATION_BYTES: usize = MAX_ITEM_BYTES / 2;
 const MAX_TASK_SUMMARY_BYTES: usize = 1024;
 
 #[derive(Debug, Default)]
@@ -186,10 +188,13 @@ struct PartialCall {
     thinking: Option<usize>,
     answer: Option<usize>,
 }
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct ToolCallCapture {
     generation: u64,
     streamed: bool,
+    reference: bool,
+    presentation: Option<ToolPresentation>,
+    presentation_bytes: usize,
 }
 
 #[derive(Debug)]
@@ -347,9 +352,15 @@ impl CaptureState {
             ChildDisplayEvent::Answer(text) => self.append_partial(false, text),
             ChildDisplayEvent::Completed(message) => self.completed(message),
             ChildDisplayEvent::Error(message) => self.error(message),
-            ChildDisplayEvent::ToolStarted(event) => self.tool_started(event),
-            ChildDisplayEvent::ToolChunk(event) => self.tool_chunk(event),
-            ChildDisplayEvent::ToolCompleted(event) => self.tool_completed(event),
+            ChildDisplayEvent::ToolStarted { event, presentation } => {
+                self.tool_started(event, presentation)
+            }
+            ChildDisplayEvent::ToolChunk { event, presentation } => {
+                self.tool_chunk(event, presentation)
+            }
+            ChildDisplayEvent::ToolCompleted { event, presentation } => {
+                self.tool_completed(event, presentation)
+            }
         }
     }
 
@@ -393,6 +404,7 @@ impl CaptureState {
             tool_call_names: Vec::new(),
             thinking: None,
             anchor,
+            presentation: None,
         };
         let activity = SubagentActivity::Message(message);
         let bytes = activity_size(&activity);
@@ -576,13 +588,22 @@ impl CaptureState {
         self.push_text_activity(TextActivity::Error, message);
     }
 
-    fn tool_started(&mut self, event: &rcode_protocol::ToolCallStartedEvent) {
+    fn tool_started(
+        &mut self,
+        event: &rcode_protocol::ToolCallStartedEvent,
+        presentation: Option<&ToolPresentation>,
+    ) {
         let call_id = event.call.id.as_str();
         if call_id.len() > MAX_ITEM_BYTES / 2 {
             self.truncated = true;
             return;
         }
-        self.begin_tool_call(call_id);
+        self.begin_tool_call(call_id, presentation);
+        let reference = self
+            .active_tool_calls
+            .get(call_id)
+            .is_some_and(|capture| capture.reference)
+            || presentation.is_some_and(presentation_is_reference);
         let base_size = size_of::<SubagentActivity>()
             .saturating_add(size_of::<Option<u64>>())
             .saturating_add(call_id.len());
@@ -590,9 +611,34 @@ impl CaptureState {
             self.truncated = true;
             return;
         }
-        let available = MAX_ITEM_BYTES
-            .saturating_sub(base_size)
-            .min(MAX_CAPTURE_BYTES.saturating_sub(self.retained_bytes.saturating_add(base_size)));
+        let total_cap = MAX_ITEM_BYTES.min(
+            MAX_CAPTURE_BYTES.saturating_sub(self.retained_bytes),
+        );
+        if base_size > total_cap {
+            self.truncated = true;
+            return;
+        }
+        let room = total_cap.saturating_sub(base_size);
+        let presentation_budget = (room / 2).min(MAX_ACTIVITY_PRESENTATION_BYTES);
+        let (activity_presentation, clipped_presentation) = match presentation {
+            Some(snapshot) => match bounded_presentation(
+                snapshot,
+                reference,
+                presentation_budget,
+                Some(presentation_budget),
+            ) {
+                Some((snapshot, clipped)) => (Some(snapshot), clipped),
+                None => (None, true),
+            },
+            None => (None, false),
+        };
+        if clipped_presentation {
+            self.truncated = true;
+        }
+        let presentation_bytes = activity_presentation
+            .as_ref()
+            .map_or(0, tool_presentation_size);
+        let available = room.saturating_sub(presentation_bytes);
         let name = prefix(&event.call.name, available);
         if name.len() < event.call.name.len() {
             self.truncated = true;
@@ -600,17 +646,32 @@ impl CaptureState {
         let _ = self.push_activity(SubagentActivity::ToolStarted {
             call_id: call_id.to_owned(),
             name: name.to_owned(),
+            presentation: activity_presentation,
         });
     }
 
-    fn tool_chunk(&mut self, event: &rcode_protocol::ToolOutputChunkEvent) {
+    fn tool_chunk(
+        &mut self,
+        event: &rcode_protocol::ToolOutputChunkEvent,
+        presentation: Option<&ToolPresentation>,
+    ) {
         if event.call_id.len().saturating_add(event.stream.len()) > MAX_ITEM_BYTES / 2 {
             self.truncated = true;
             return;
         }
-        let Some(generation) = self.current_tool_call_generation(&event.call_id) else {
+        let Some(generation) = self.current_tool_call_generation(&event.call_id, presentation)
+        else {
             return;
         };
+        let reference = self
+            .active_tool_calls
+            .get(&event.call_id)
+            .is_some_and(|capture| capture.reference)
+            || presentation.is_some_and(presentation_is_reference);
+        if reference {
+            // Reference presentations never carry bridge content or chunks into a parent view.
+            return;
+        }
         if event.chunk.is_empty() {
             return;
         }
@@ -623,7 +684,7 @@ impl CaptureState {
                 )
         });
         if let Some(index) = last_index {
-            if self.append_tool_chunk(index, &event.chunk) {
+            if self.append_tool_chunk(index, &event.chunk, presentation, false) {
                 self.mark_tool_call_streamed(&event.call_id, generation);
             }
             return;
@@ -636,9 +697,34 @@ impl CaptureState {
             self.truncated = true;
             return;
         }
-        let available = MAX_ITEM_BYTES
-            .saturating_sub(base_size)
-            .min(MAX_CAPTURE_BYTES.saturating_sub(self.retained_bytes.saturating_add(base_size)));
+        let total_cap = MAX_ITEM_BYTES.min(
+            MAX_CAPTURE_BYTES.saturating_sub(self.retained_bytes),
+        );
+        if base_size > total_cap {
+            self.truncated = true;
+            return;
+        }
+        let room = total_cap.saturating_sub(base_size);
+        let presentation_budget = (room / 2).min(MAX_ACTIVITY_PRESENTATION_BYTES);
+        let (activity_presentation, clipped_presentation) = match presentation {
+            Some(snapshot) => match bounded_presentation(
+                snapshot,
+                false,
+                presentation_budget,
+                Some(presentation_budget),
+            ) {
+                Some((snapshot, clipped)) => (Some(snapshot), clipped),
+                None => (None, true),
+            },
+            None => (None, false),
+        };
+        if clipped_presentation {
+            self.truncated = true;
+        }
+        let presentation_bytes = activity_presentation
+            .as_ref()
+            .map_or(0, tool_presentation_size);
+        let available = room.saturating_sub(presentation_bytes);
         let text = prefix(&event.chunk, available);
         if text.len() < event.chunk.len() {
             self.truncated = true;
@@ -650,52 +736,122 @@ impl CaptureState {
             call_id: event.call_id.clone(),
             stream: event.stream.clone(),
             text: text.to_owned(),
+            presentation: activity_presentation,
         };
         if self.push_activity_with_tool_generation(activity, Some(generation)) {
             self.mark_tool_call_streamed(&event.call_id, generation);
         }
     }
 
-    fn append_tool_chunk(&mut self, index: usize, text: &str) -> bool {
-        let Some(SubagentActivity::ToolChunk { text: existing, .. }) = self.live.get(index) else {
+    fn append_tool_chunk(
+        &mut self,
+        index: usize,
+        text: &str,
+        presentation: Option<&ToolPresentation>,
+        reference: bool,
+    ) -> bool {
+        let (call_id_len, stream_len, existing_len, existing_presentation) =
+            match self.live.get(index) {
+                Some(SubagentActivity::ToolChunk {
+                    call_id,
+                    stream,
+                    text,
+                    presentation,
+                }) => (
+                    call_id.len(),
+                    stream.len(),
+                    text.len(),
+                    presentation.clone(),
+                ),
+                _ => return false,
+            };
+        let old_size = activity_size(&self.live[index]);
+        let base_overhead = size_of::<SubagentActivity>()
+            .saturating_add(size_of::<Option<u64>>())
+            .saturating_add(call_id_len)
+            .saturating_add(stream_len);
+        let capture_available = MAX_CAPTURE_BYTES
+            .saturating_sub(self.retained_bytes.saturating_sub(old_size));
+        let activity_budget = MAX_ITEM_BYTES.min(capture_available);
+        if base_overhead.saturating_add(existing_len) > activity_budget {
             return false;
+        }
+        let available_total = activity_budget.saturating_sub(base_overhead);
+        let (new_presentation, clipped_presentation) = if let Some(snapshot) = presentation {
+            let budget = (available_total.saturating_sub(existing_len) / 2)
+                .min(MAX_ACTIVITY_PRESENTATION_BYTES);
+            match bounded_presentation(snapshot, reference, budget, Some(budget)) {
+                Some((snapshot, clipped)) => (Some(snapshot), clipped),
+                None => (existing_presentation, true),
+            }
+        } else {
+            (existing_presentation, false)
         };
-        let text_len = existing.len();
-        let fixed_size = activity_size(&self.live[index]).saturating_sub(text_len);
-        let max_total = MAX_ITEM_BYTES.saturating_sub(fixed_size).min(
-            MAX_CAPTURE_BYTES
-                .saturating_sub(self.retained_bytes.saturating_sub(text_len)),
-        );
-        let appended = prefix(text, max_total.saturating_sub(text_len));
+        if clipped_presentation {
+            self.truncated = true;
+        }
+        let presentation_bytes = new_presentation
+            .as_ref()
+            .map_or(0, tool_presentation_size);
+        let max_text_bytes = available_total.saturating_sub(presentation_bytes);
+        if max_text_bytes < existing_len {
+            return false;
+        }
+        let appended = prefix(text, max_text_bytes - existing_len);
         if appended.len() < text.len() {
             self.truncated = true;
         }
         if appended.is_empty() {
             return false;
         }
-        if let Some(SubagentActivity::ToolChunk { text: existing, .. }) = self.live.get_mut(index) {
-            existing.push_str(appended);
-            self.retained_bytes = self.retained_bytes.saturating_add(appended.len());
-            true
-        } else {
-            false
+        let new_size = base_overhead
+            .saturating_add(existing_len)
+            .saturating_add(appended.len())
+            .saturating_add(presentation_bytes);
+        if new_size > activity_budget {
+            return false;
         }
+        if let Some(SubagentActivity::ToolChunk {
+            text: existing,
+            presentation: slot,
+            ..
+        }) = self.live.get_mut(index)
+        {
+            existing.push_str(appended);
+            *slot = new_presentation;
+        }
+        self.retained_bytes = self
+            .retained_bytes
+            .saturating_sub(old_size)
+            .saturating_add(new_size);
+        true
     }
 
-    fn tool_completed(&mut self, event: &rcode_protocol::ToolCallCompletedEvent) {
+    fn tool_completed(
+        &mut self,
+        event: &rcode_protocol::ToolCallCompletedEvent,
+        presentation: Option<&ToolPresentation>,
+    ) {
         let call_id = event.result.call_id.as_str();
         if call_id.len() > MAX_ITEM_BYTES / 2 {
             self.truncated = true;
             return;
         }
-        let streamed = self
-            .remove_tool_call(call_id)
-            .is_some_and(|capture| capture.streamed);
+        let capture = self.remove_tool_call(call_id);
+        let tracked_reference = capture
+            .as_ref()
+            .is_some_and(|capture| capture.reference);
+        let tracked_presentation = capture
+            .as_ref()
+            .and_then(|capture| capture.presentation.clone());
+        let streamed = capture.as_ref().is_some_and(|capture| capture.streamed);
+        let reference =
+            tracked_reference || presentation.is_some_and(presentation_is_reference);
         let delegated = event.feedback == ToolFeedback::Delegated;
         if event.result.truncated {
             self.truncated = true;
         }
-        let result_content = if delegated || streamed {
+        let result_content = if reference || delegated || streamed {
             ""
         } else {
             event.result.output.as_str()
@@ -707,14 +863,106 @@ impl CaptureState {
             self.truncated = true;
             return;
         }
-        let available = MAX_ITEM_BYTES
-            .saturating_sub(base_size)
-            .min(MAX_CAPTURE_BYTES.saturating_sub(self.retained_bytes.saturating_add(base_size)));
+        let total_cap = MAX_ITEM_BYTES.min(
+            MAX_CAPTURE_BYTES.saturating_sub(self.retained_bytes),
+        );
+        if base_size > total_cap {
+            self.truncated = true;
+            return;
+        }
+        let room = total_cap.saturating_sub(base_size);
+
+        let source_presentation = match presentation {
+            Some(snapshot) => Some(snapshot),
+            None => tracked_presentation.as_ref(),
+        };
+        let mut completed_presentation = source_presentation.and_then(|snapshot| {
+            bounded_presentation(
+                snapshot,
+                reference,
+                room.min(MAX_ACTIVITY_PRESENTATION_BYTES),
+                None,
+            )
+            .map(|(snapshot, _)| snapshot)
+        });
+        if let Some(snapshot) = completed_presentation.as_mut() {
+            if let Some(tracked) = tracked_presentation.as_ref() {
+                extend_presentation_references(snapshot, &tracked.references);
+            }
+            let previous_status = snapshot.status;
+            let terminal_status = if event.result.is_error {
+                ToolPresentationStatus::Failed
+            } else {
+                ToolPresentationStatus::Succeeded
+            };
+            snapshot.status = terminal_status;
+            if snapshot.summary == tool_presentation_status_label(previous_status) {
+                snapshot.summary = tool_presentation_status_label(terminal_status).to_string();
+            }
+            snapshot.truncated = event.result.truncated;
+            snapshot.duration_ms = Some(event.duration_ms);
+            snapshot.revision = snapshot.revision.saturating_add(1);
+            if reference {
+                snapshot.mode = ToolPresentationMode::Reference;
+            }
+            snapshot.content = None;
+        }
+        let mut presentation_bytes = completed_presentation
+            .as_ref()
+            .map_or(0, tool_presentation_size);
+        if presentation_bytes > room {
+            completed_presentation = None;
+            presentation_bytes = 0;
+            self.truncated = true;
+        }
+        let available = room.saturating_sub(presentation_bytes);
         let name = prefix(&event.result.name, available);
-        let content = prefix(result_content, available.saturating_sub(name.len()));
-        let truncated = event.result.truncated
+        let name_len = name.len();
+        let content_room = available.saturating_sub(name_len);
+        let presentation_content = if reference || delegated {
+            None
+        } else if !result_content.is_empty() {
+            Some(result_content)
+        } else if completed_presentation.is_some() {
+            source_presentation.and_then(|snapshot| snapshot.content.as_deref())
+        } else {
+            None
+        };
+        let mut content_limit = content_room;
+        let mut presentation_content_limit = 0usize;
+        if completed_presentation.is_some() {
+            if let Some(source_content) = presentation_content {
+                if result_content.is_empty() {
+                    presentation_content_limit = content_room.min(source_content.len());
+                } else {
+                    let half = content_room / 2;
+                    presentation_content_limit = half;
+                    content_limit = content_room - half;
+                }
+            }
+        }
+        let content = prefix(result_content, content_limit);
+        let mut truncated = event.result.truncated
             || name.len() < event.result.name.len()
             || content.len() < result_content.len();
+        let mut clipped_presentation = false;
+        if let (Some(snapshot), Some(source_content)) =
+            (completed_presentation.as_mut(), presentation_content)
+        {
+            if presentation_content_limit > 0 {
+                let content_piece = prefix(source_content, presentation_content_limit);
+                if content_piece.len() < source_content.len() {
+                    snapshot.truncated = true;
+                    clipped_presentation = true;
+                }
+                if !content_piece.is_empty() {
+                    snapshot.content = Some(content_piece.to_owned());
+                }
+            }
+        }
+        if clipped_presentation {
+            truncated = true;
+        }
         if truncated {
             self.truncated = true;
         }
@@ -726,18 +974,56 @@ impl CaptureState {
             truncated,
             duration_ms: event.duration_ms,
             delegated,
+            presentation: completed_presentation,
         });
     }
 
-    fn begin_tool_call(&mut self, call_id: &str) -> Option<u64> {
-        self.remove_tool_call(call_id);
-        let bytes = tool_call_capture_size(call_id);
+    fn begin_tool_call(
+        &mut self,
+        call_id: &str,
+        presentation: Option<&ToolPresentation>,
+    ) -> Option<u64> {
+        let prior = self.remove_tool_call(call_id);
+        let prior_reference = prior.as_ref().is_some_and(|capture| capture.reference);
+        let prior_presentation = prior.and_then(|capture| capture.presentation);
+        let reference = prior_reference || presentation.is_some_and(presentation_is_reference);
+        let metadata_source = match presentation {
+            Some(snapshot) => Some(snapshot),
+            None => prior_presentation.as_ref(),
+        };
+        let mut metadata = metadata_source.and_then(|snapshot| {
+            bounded_presentation(
+                snapshot,
+                reference,
+                MAX_ACTIVITY_PRESENTATION_BYTES,
+                None,
+            )
+            .map(|(snapshot, _)| snapshot)
+        });
+        if let (Some(snapshot), Some(prior)) =
+            (metadata.as_mut(), prior_presentation.as_ref())
+        {
+            extend_presentation_references(snapshot, &prior.references);
+        }
+        let base_bytes = size_of::<String>()
+            .saturating_add(size_of::<ToolCallCapture>())
+            .saturating_add(call_id.len());
+        let mut presentation_bytes = metadata.as_ref().map_or(0, tool_presentation_size);
+        let mut bytes = base_bytes.saturating_add(presentation_bytes);
         if self.active_tool_calls.len() >= MAX_CAPTURE_ITEMS
             || bytes > MAX_ITEM_BYTES
             || self.retained_bytes.saturating_add(bytes) > MAX_CAPTURE_BYTES
         {
+            metadata = None;
+            presentation_bytes = 0;
+            bytes = base_bytes;
             self.truncated = true;
-            return None;
+            if self.active_tool_calls.len() >= MAX_CAPTURE_ITEMS
+                || bytes > MAX_ITEM_BYTES
+                || self.retained_bytes.saturating_add(bytes) > MAX_CAPTURE_BYTES
+            {
+                return None;
+            }
         }
         let generation = self.next_tool_generation;
         self.next_tool_generation = self.next_tool_generation.wrapping_add(1).max(1);
@@ -747,16 +1033,80 @@ impl CaptureState {
             ToolCallCapture {
                 generation,
                 streamed: false,
+                reference,
+                presentation: metadata,
+                presentation_bytes,
             },
         );
         Some(generation)
     }
 
-    fn current_tool_call_generation(&mut self, call_id: &str) -> Option<u64> {
-        if let Some(capture) = self.active_tool_calls.get(call_id) {
-            Some(capture.generation)
+    fn current_tool_call_generation(
+        &mut self,
+        call_id: &str,
+        presentation: Option<&ToolPresentation>,
+    ) -> Option<u64> {
+        if self.active_tool_calls.contains_key(call_id) {
+            self.update_tool_call_presentation(call_id, presentation);
+            self.active_tool_calls
+                .get(call_id)
+                .map(|capture| capture.generation)
         } else {
-            self.begin_tool_call(call_id)
+            self.begin_tool_call(call_id, presentation)
+        }
+    }
+
+    fn update_tool_call_presentation(
+        &mut self,
+        call_id: &str,
+        presentation: Option<&ToolPresentation>,
+    ) {
+        let Some(existing) = self.active_tool_calls.get(call_id) else {
+            return;
+        };
+        let reference =
+            existing.reference || presentation.is_some_and(presentation_is_reference);
+        if presentation.is_none() && reference == existing.reference {
+            return;
+        }
+        let old_bytes = existing.presentation_bytes;
+        let old_presentation = existing.presentation.clone();
+        let mut new_presentation = if let Some(snapshot) = presentation {
+            bounded_presentation(
+                snapshot,
+                reference,
+                MAX_ACTIVITY_PRESENTATION_BYTES,
+                None,
+            )
+            .map(|(snapshot, _)| snapshot)
+            .or_else(|| old_presentation.clone())
+        } else {
+            old_presentation.clone()
+        };
+        if let (Some(new), Some(old)) =
+            (new_presentation.as_mut(), old_presentation.as_ref())
+        {
+            extend_presentation_references(new, &old.references);
+        }
+        let new_bytes = new_presentation
+            .as_ref()
+            .map_or(0, tool_presentation_size);
+        let fits = new_bytes <= MAX_ITEM_BYTES
+            && self
+                .retained_bytes
+                .saturating_sub(old_bytes)
+                .saturating_add(new_bytes)
+                <= MAX_CAPTURE_BYTES;
+        if let Some(capture) = self.active_tool_calls.get_mut(call_id) {
+            capture.reference |= reference;
+            if fits {
+                self.retained_bytes = self
+                    .retained_bytes
+                    .saturating_sub(old_bytes)
+                    .saturating_add(new_bytes);
+                capture.presentation = new_presentation;
+                capture.presentation_bytes = new_bytes;
+            }
         }
     }
 
@@ -770,9 +1120,8 @@ impl CaptureState {
 
     fn remove_tool_call(&mut self, call_id: &str) -> Option<ToolCallCapture> {
         let capture = self.active_tool_calls.remove(call_id)?;
-        self.retained_bytes = self
-            .retained_bytes
-            .saturating_sub(tool_call_capture_size(call_id));
+        let bytes = tool_call_capture_size(call_id, &capture);
+        self.retained_bytes = self.retained_bytes.saturating_sub(bytes);
         Some(capture)
     }
     fn push_activity(&mut self, activity: SubagentActivity) -> bool {
@@ -840,7 +1189,18 @@ fn prefix(text: &str, max_bytes: usize) -> &str {
 }
 
 fn dialog_message_size(message: &DialogMessage) -> usize {
-    let mut bytes = size_of::<SubagentMessage>().saturating_add(message.content.len());
+    let reference_tool = message.role == Role::Tool
+        && message
+            .extra
+            .get(TOOL_PRESENTATION_KEY)
+            .and_then(|value| value.get("mode"))
+            .and_then(Value::as_str)
+            == Some("reference");
+    let mut bytes = size_of::<SubagentMessage>().saturating_add(if reference_tool {
+        0
+    } else {
+        message.content.len()
+    });
     if message.role == Role::Assistant {
         for call in &message.tool_calls {
             bytes = bytes
@@ -848,6 +1208,11 @@ fn dialog_message_size(message: &DialogMessage) -> usize {
                 .saturating_add(call.name.len());
         }
         if let Some(value) = message.extra.get(THINKING_DISPLAY_KEY) {
+            bytes = bytes.saturating_add(json_value_size(value));
+        }
+    }
+    if message.role == Role::Tool {
+        if let Some(value) = message.extra.get(TOOL_PRESENTATION_KEY) {
             bytes = bytes.saturating_add(json_value_size(value));
         }
     }
@@ -875,6 +1240,9 @@ fn message_size(message: &SubagentMessage) -> usize {
     }
     if let Some(anchor) = message.anchor.as_ref() {
         bytes = bytes.saturating_add(anchor_size(anchor));
+    }
+    if let Some(presentation) = message.presentation.as_ref() {
+        bytes = bytes.saturating_add(tool_presentation_size(presentation));
     }
     bytes
 }
@@ -922,10 +1290,120 @@ fn project_history_with_limits(
     (projected, truncated)
 }
 
-fn tool_call_capture_size(call_id: &str) -> usize {
+fn presentation_is_reference(presentation: &ToolPresentation) -> bool {
+    presentation.mode == ToolPresentationMode::Reference
+}
+
+fn tool_presentation_status_label(status: ToolPresentationStatus) -> &'static str {
+    match status {
+        ToolPresentationStatus::Running => "running",
+        ToolPresentationStatus::Succeeded => "succeeded",
+        ToolPresentationStatus::Failed => "failed",
+        ToolPresentationStatus::Cancelled => "cancelled",
+        ToolPresentationStatus::OutcomeUnknown => "outcome_unknown",
+    }
+}
+
+fn tool_presentation_base_size(presentation: &ToolPresentation) -> usize {
+    let mut bytes = size_of::<ToolPresentation>()
+        .saturating_add(presentation.session_id.0.len())
+        .saturating_add(presentation.agent_id.0.len())
+        .saturating_add(presentation.turn_id.0.len())
+        .saturating_add(presentation.execution_id.len())
+        .saturating_add(presentation.call_id.len())
+        .saturating_add(presentation.name.len())
+        .saturating_add(presentation.title.len())
+        .saturating_add(presentation.summary.len())
+        .saturating_add(
+            presentation
+                .parent_execution_id
+                .as_ref()
+                .map_or(0, String::len),
+        );
+    for reference in &presentation.references {
+        bytes = bytes
+            .saturating_add(size_of::<ToolReference>())
+            .saturating_add(match reference {
+                ToolReference::Subagent { child_agent_id } => child_agent_id.0.len(),
+            });
+    }
+    bytes
+}
+
+fn tool_presentation_size(presentation: &ToolPresentation) -> usize {
+    tool_presentation_base_size(presentation)
+        .saturating_add(presentation.content.as_ref().map_or(0, String::len))
+}
+
+fn bounded_presentation(
+    presentation: &ToolPresentation,
+    force_reference: bool,
+    max_bytes: usize,
+    content_limit: Option<usize>,
+) -> Option<(ToolPresentation, bool)> {
+    let reference = force_reference || presentation_is_reference(presentation);
+    let mut copy = ToolPresentation {
+        session_id: presentation.session_id.clone(),
+        agent_id: presentation.agent_id.clone(),
+        turn_id: presentation.turn_id.clone(),
+        execution_id: presentation.execution_id.clone(),
+        call_id: presentation.call_id.clone(),
+        name: presentation.name.clone(),
+        title: presentation.title.clone(),
+        summary: presentation.summary.clone(),
+        is_root: presentation.is_root,
+        truncated: presentation.truncated,
+        revision: presentation.revision,
+        mode: if reference {
+            ToolPresentationMode::Reference
+        } else {
+            presentation.mode
+        },
+        status: presentation.status,
+        references: presentation.references.clone(),
+        parent_execution_id: presentation.parent_execution_id.clone(),
+        content: None,
+        duration_ms: presentation.duration_ms,
+    };
+    let base = tool_presentation_base_size(&copy);
+    if base > max_bytes {
+        return None;
+    }
+    let mut clipped = false;
+    if !reference {
+        if let (Some(limit), Some(content)) =
+            (content_limit, presentation.content.as_deref())
+        {
+            let limit = limit.min(max_bytes.saturating_sub(base));
+            if limit > 0 && !content.is_empty() {
+                let piece = prefix(content, limit);
+                if piece.len() < content.len() {
+                    copy.truncated = true;
+                    clipped = true;
+                }
+                copy.content = Some(piece.to_owned());
+            }
+        }
+    }
+    Some((copy, clipped))
+}
+
+fn extend_presentation_references(
+    target: &mut ToolPresentation,
+    additional: &[ToolReference],
+) {
+    for reference in additional {
+        if !target.references.contains(reference) {
+            target.references.push(reference.clone());
+        }
+    }
+}
+
+fn tool_call_capture_size(call_id: &str, capture: &ToolCallCapture) -> usize {
     size_of::<String>()
         .saturating_add(size_of::<ToolCallCapture>())
         .saturating_add(call_id.len())
+        .saturating_add(capture.presentation_bytes)
 }
 
 fn anchor_size(anchor: &TurnDisplayAnchor) -> usize {
@@ -951,26 +1429,35 @@ fn activity_size(activity: &SubagentActivity) -> usize {
         SubagentActivity::Thinking(text)
         | SubagentActivity::Answer(text)
         | SubagentActivity::Error(text) => text.len(),
-        SubagentActivity::ToolStarted { call_id, name } => {
-            call_id.len().saturating_add(name.len())
-        }
+        SubagentActivity::ToolStarted {
+            call_id,
+            name,
+            presentation,
+        } => call_id
+            .len()
+            .saturating_add(name.len())
+            .saturating_add(presentation.as_ref().map_or(0, tool_presentation_size)),
         SubagentActivity::ToolChunk {
             call_id,
             stream,
             text,
+            presentation,
         } => call_id
             .len()
             .saturating_add(stream.len())
-            .saturating_add(text.len()),
+            .saturating_add(text.len())
+            .saturating_add(presentation.as_ref().map_or(0, tool_presentation_size)),
         SubagentActivity::ToolCompleted {
             call_id,
             name,
             content,
+            presentation,
             ..
         } => call_id
             .len()
             .saturating_add(name.len())
-            .saturating_add(content.len()),
+            .saturating_add(content.len())
+            .saturating_add(presentation.as_ref().map_or(0, tool_presentation_size)),
     })
 }
 
@@ -1006,7 +1493,8 @@ mod tests {
     use rcode_core::{ConfigDocument, Scope};
     use rcode_protocol::{
         AgentId, SessionId, ToolCallCompletedEvent, ToolCallRequest, ToolCallResult,
-        ToolCallStartedEvent, ToolOutputChunkEvent,
+        ToolCallStartedEvent, ToolOutputChunkEvent, ToolPresentation, ToolPresentationHints,
+        ToolPresentationMode, ToolPresentationOwner, ToolPresentationStatus, ToolReference,
     };
 
     fn tool_completed(
@@ -1252,8 +1740,8 @@ mod tests {
             .saturating_add(
                 state
                     .active_tool_calls
-                    .keys()
-                    .map(|call_id| tool_call_capture_size(call_id))
+                    .iter()
+                    .map(|(call_id, capture)| tool_call_capture_size(call_id, capture))
                     .fold(0usize, usize::saturating_add),
             );
         assert_eq!(state.retained_bytes, retained_bytes);
@@ -1325,11 +1813,29 @@ mod tests {
             true,
             ToolFeedback::Standard,
         );
-        record(&turn_scope, ChildDisplayEvent::ToolStarted(&started));
+        record(
+            &turn_scope,
+            ChildDisplayEvent::ToolStarted {
+                event: &started,
+                presentation: None,
+            },
+        );
         for chunk in &chunks {
-            record(&turn_scope, ChildDisplayEvent::ToolChunk(chunk));
+            record(
+                &turn_scope,
+                ChildDisplayEvent::ToolChunk {
+                    event: chunk,
+                    presentation: None,
+                },
+            );
         }
-        record(&turn_scope, ChildDisplayEvent::ToolCompleted(&completed));
+        record(
+            &turn_scope,
+            ChildDisplayEvent::ToolCompleted {
+                event: &completed,
+                presentation: None,
+            },
+        );
 
         let display = displays.snapshot(&child);
         assert!(display.truncated);
@@ -1391,9 +1897,24 @@ mod tests {
             false,
             ToolFeedback::Delegated,
         );
-        record(&turn_scope, ChildDisplayEvent::Error("private hook failure sentinel"));
-        record(&turn_scope, ChildDisplayEvent::ToolCompleted(&rejected));
-        record(&turn_scope, ChildDisplayEvent::ToolCompleted(&delegated));
+        record(
+            &turn_scope,
+            ChildDisplayEvent::Error("private hook failure sentinel"),
+        );
+        record(
+            &turn_scope,
+            ChildDisplayEvent::ToolCompleted {
+                event: &rejected,
+                presentation: None,
+            },
+        );
+        record(
+            &turn_scope,
+            ChildDisplayEvent::ToolCompleted {
+                event: &delegated,
+                presentation: None,
+            },
+        );
         record(&turn_scope, ChildDisplayEvent::Error("Subagent failed"));
 
         let display = displays.snapshot(&child);
@@ -1423,5 +1944,212 @@ mod tests {
         let rendered = format!("{:?}", display.live);
         assert!(!rendered.contains("private hook failure sentinel"));
         assert!(!rendered.contains("private delegated failure sentinel"));
+    }
+
+    #[test]
+    fn live_reference_capture_suppresses_bridge_content_and_keeps_typed_child_reference() {
+        let root = Scope::new_root(ConfigDocument::new());
+        let turn_scope = root.fork();
+        let child = AgentId::new("child-reference".to_string());
+        let nested = AgentId::new("nested-child-b".to_string());
+        let session_id = SessionId::new("session-reference".to_string());
+        let turn_id = TurnId::new("turn-reference".to_string());
+        let call = ToolCallRequest {
+            id: "launch-call".to_string(),
+            name: "spawn_subagent".to_string(),
+            arguments: Default::default(),
+        };
+        let displays = ChildDisplays::default();
+        let _guard = displays.begin(
+            child.clone(),
+            Some("reference task".to_string()),
+            turn_id.clone(),
+            None,
+            &[],
+            true,
+        );
+        _guard.attach(&turn_scope);
+        let owner = ToolPresentationOwner::new(ToolPresentation::running(
+            session_id.clone(),
+            child.clone(),
+            turn_id.clone(),
+            "exec-reference".to_string(),
+            None,
+            false,
+            &call,
+        ));
+        let handle = owner.handle();
+        handle.configure(ToolPresentationHints {
+            mode: ToolPresentationMode::Reference,
+            title: Some("Launch child".to_string()),
+            summary: Some("child subagent execution".to_string()),
+        });
+        let mut started_snapshot = handle.snapshot();
+        assert_eq!(started_snapshot.mode, ToolPresentationMode::Reference);
+        started_snapshot.content = Some("started bridge body sentinel".to_string());
+        let started = ToolCallStartedEvent {
+            session_id: session_id.clone(),
+            agent_id: child.clone(),
+            turn_id: turn_id.clone(),
+            call: call.clone(),
+        };
+        record(
+            &turn_scope,
+            ChildDisplayEvent::ToolStarted {
+                event: &started,
+                presentation: Some(&started_snapshot),
+            },
+        );
+        let chunk = ToolOutputChunkEvent {
+            session_id: session_id.clone(),
+            agent_id: child.clone(),
+            turn_id: turn_id.clone(),
+            call_id: call.id.clone(),
+            stream: "stdout".to_string(),
+            chunk: "chunk bridge body sentinel".to_string(),
+        };
+        record(
+            &turn_scope,
+            ChildDisplayEvent::ToolChunk {
+                event: &chunk,
+                presentation: None,
+            },
+        );
+        handle.add_child(nested.clone());
+        let mut completed_snapshot = handle.snapshot();
+        completed_snapshot.content = Some("completed bridge body sentinel".to_string());
+        let completed = tool_completed(
+            session_id,
+            child.clone(),
+            turn_id,
+            &call.id,
+            &call.name,
+            "child agent id: nested-child-b\nsubagent status: completed\nB answer sentinel",
+            false,
+            false,
+            ToolFeedback::Standard,
+        );
+        record(
+            &turn_scope,
+            ChildDisplayEvent::ToolCompleted {
+                event: &completed,
+                presentation: Some(&completed_snapshot),
+            },
+        );
+
+        let display = displays.snapshot(&child);
+        assert_eq!(display.live.len(), 2);
+        assert!(matches!(
+            &display.live[0],
+            SubagentActivity::ToolStarted {
+                presentation: Some(presentation),
+                ..
+            } if presentation.mode == ToolPresentationMode::Reference
+                && presentation.content.is_none()
+                && presentation.references.is_empty()
+        ));
+        let (content, presentation) = match &display.live[1] {
+            SubagentActivity::ToolCompleted {
+                content,
+                presentation,
+                duration_ms,
+                ..
+            } => {
+                assert_eq!(*duration_ms, 7);
+                let presentation = presentation
+                    .as_ref()
+                    .expect("completed tool keeps its typed presentation");
+                assert_eq!(presentation.mode, ToolPresentationMode::Reference);
+                assert_eq!(presentation.status, ToolPresentationStatus::Succeeded);
+                assert_eq!(presentation.content, None);
+                assert_eq!(presentation.summary, "child subagent execution");
+                assert_eq!(
+                    presentation.references,
+                    vec![ToolReference::Subagent {
+                        child_agent_id: nested
+                    }]
+                );
+                (content, presentation)
+            }
+            other => panic!("expected reference tool completion, got {other:?}"),
+        };
+        assert!(content.is_empty());
+        assert_eq!(presentation.content, None);
+        let rendered = format!("{:?}", display.live);
+        let encoded = serde_json::to_string(&display.live).expect("serialize live activities");
+        for sentinel in [
+            "started bridge body sentinel",
+            "chunk bridge body sentinel",
+            "completed bridge body sentinel",
+            "B answer sentinel",
+        ] {
+            assert!(!rendered.contains(sentinel), "debug leaked {sentinel}");
+            assert!(!encoded.contains(sentinel), "json leaked {sentinel}");
+        }
+    }
+
+    #[test]
+    fn settled_reference_projection_sanitizes_bridge_body_and_preserves_child_reference() {
+        let child = AgentId::new("child-settled".to_string());
+        let nested = AgentId::new("nested-child-settled".to_string());
+        let session_id = SessionId::new("session-settled".to_string());
+        let turn_id = TurnId::new("turn-settled".to_string());
+        let call = ToolCallRequest {
+            id: "launch-settled".to_string(),
+            name: "spawn_subagent".to_string(),
+            arguments: Default::default(),
+        };
+        let owner = ToolPresentationOwner::new(ToolPresentation::running(
+            session_id,
+            child,
+            turn_id,
+            "exec-settled".to_string(),
+            None,
+            false,
+            &call,
+        ));
+        owner.handle().configure(ToolPresentationHints {
+            mode: ToolPresentationMode::Reference,
+            title: Some("Launch child".to_string()),
+            summary: Some("child subagent execution".to_string()),
+        });
+        owner.handle().add_child(nested.clone());
+        let result = ToolCallResult {
+            call_id: call.id.clone(),
+            name: call.name.clone(),
+            output: "child agent id: nested-child-settled\nsubagent status: completed\nB answer sentinel"
+                .to_string(),
+            is_error: false,
+            truncated: false,
+        };
+        let sealed = owner
+            .finish(ToolPresentationStatus::Succeeded, Some(&result))
+            .expect("reference presentation seals");
+        let mut message = DialogMessage::tool_result(&result, 1);
+        sealed.write_metadata(&mut message);
+        assert!(message.content.contains("B answer sentinel"));
+
+        let (projected, truncated) = ChildDisplays::project_history(&[message]);
+        assert!(!truncated);
+        assert_eq!(projected.len(), 1);
+        assert_eq!(projected[0].role, Role::Tool);
+        assert!(projected[0].content.is_empty());
+        let presentation = projected[0]
+            .presentation
+            .as_ref()
+            .expect("settled tool keeps its typed presentation");
+        assert_eq!(presentation.mode, ToolPresentationMode::Reference);
+        assert_eq!(presentation.status, ToolPresentationStatus::Succeeded);
+        assert_eq!(presentation.content, None);
+        assert_eq!(
+            presentation.references,
+            vec![ToolReference::Subagent {
+                child_agent_id: nested
+            }]
+        );
+        let rendered = format!("{:?}", projected);
+        let encoded = serde_json::to_string(&projected).expect("serialize settled projection");
+        assert!(!rendered.contains("B answer sentinel"));
+        assert!(!encoded.contains("B answer sentinel"));
     }
 }

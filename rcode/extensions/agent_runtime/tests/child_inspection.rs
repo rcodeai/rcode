@@ -6,12 +6,15 @@ use common::{
     as_executor, as_provider, as_store, subagent_spec, within, FakeExecutor,
     FakeProvider, Gate, Harness, MemoryStore,
 };
+use async_trait::async_trait;
 use rcode_agent_runtime::AgentRuntimeConfig;
 use rcode_core::{BoxFuture, CoreError, CoreResult, Scope};
 use rcode_protocol::{
-    keys, topics, AgentId, ContextMode, DialogMessage, LlmRequest, LlmResponse, Role,
-    SubagentActivity, SubagentSpawner, ToolCallRequest, ToolCallResult, TurnCompletionStatus,
-    TurnId,
+    keys, topics, AgentId, ChildDisplayEvent, ChildDisplaySink, ContextMode, DialogMessage,
+    LlmRequest, LlmResponse, Role, SessionStore, SubagentActivity, SubagentSpawner,
+    ToolCallCompletedEvent, ToolCallRequest, ToolCallResult, ToolCallStartedEvent, ToolExecutor,
+    ToolFeedback, ToolPresentationHandle, ToolPresentationHints, ToolPresentationMode,
+    ToolPresentationStatus, ToolReference, TurnCompletionStatus, TurnId,
 };
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -445,6 +448,368 @@ async fn controller_lists_nested_children_and_inspects_resumed_fork_history() {
                 "nested child display omitted inherited or local content {expected:?}"
             );
         }
+
+        harness.stop().await;
+    })
+    .await;
+}
+
+struct NestedReferenceExecutor;
+
+#[async_trait]
+impl ToolExecutor for NestedReferenceExecutor {
+    async fn execute_batch(
+        &self,
+        _scope: &Scope,
+        _batch_id: String,
+        _calls: Vec<ToolCallRequest>,
+    ) -> CoreResult<Vec<ToolCallResult>> {
+        Err(CoreError::Config(
+            "nested reference executor requires presented dispatch".to_string(),
+        ))
+    }
+
+    async fn execute_batch_presented(
+        &self,
+        scope: &Scope,
+        _batch_id: String,
+        calls: Vec<ToolCallRequest>,
+        presentations: Vec<ToolPresentationHandle>,
+    ) -> CoreResult<Vec<ToolCallResult>> {
+        let context = scope
+            .get_inherited(&keys::AGENT_CONTEXT)?
+            .expect("agent context");
+        let turn = scope
+            .get_inherited(&keys::TURN_STATE)?
+            .expect("turn state");
+        let call = calls
+            .first()
+            .cloned()
+            .ok_or_else(|| CoreError::Config("expected a tool call".to_string()))?;
+        let presentation = presentations
+            .first()
+            .cloned()
+            .ok_or_else(|| CoreError::Config("expected a presentation handle".to_string()))?;
+        presentation.configure(ToolPresentationHints {
+            mode: ToolPresentationMode::Reference,
+            title: Some("Launch child".to_string()),
+            summary: Some("child subagent execution".to_string()),
+        });
+        let started_snapshot = presentation.snapshot();
+        let started_event = ToolCallStartedEvent {
+            session_id: turn.session_id.clone(),
+            agent_id: context.agent_id.clone(),
+            turn_id: turn.turn_id.clone(),
+            call: call.clone(),
+        };
+        if let Ok(Some(sink)) =
+            scope.get_inherited::<Arc<dyn ChildDisplaySink>>(&keys::CHILD_DISPLAY_SINK)
+        {
+            sink.record(ChildDisplayEvent::ToolStarted {
+                event: &started_event,
+                presentation: Some(&started_snapshot),
+            });
+        }
+        let spawner = scope.require_service::<dyn SubagentSpawner>()?;
+        let result = match context.depth {
+            0 => {
+                spawner
+                    .run_subagent_presented(
+                        scope,
+                        None,
+                        subagent_spec("child A task", ContextMode::Isolated),
+                        presentation.clone(),
+                    )
+                    .await?
+            }
+            1 => {
+                spawner
+                    .run_subagent_presented(
+                        scope,
+                        None,
+                        subagent_spec("child B task", ContextMode::Isolated),
+                        presentation.clone(),
+                    )
+                    .await?
+            }
+            depth => {
+                return Err(CoreError::Config(format!(
+                    "unexpected nested reference depth {depth}"
+                )))
+            }
+        };
+        let bridge_body = format!(
+            "child agent id: {}\nsubagent status: completed\n{}",
+            result.child_agent_id.0, result.output
+        );
+        let completed_result = ToolCallResult {
+            call_id: call.id.clone(),
+            name: call.name.clone(),
+            output: bridge_body,
+            is_error: false,
+            truncated: false,
+        };
+        let completed_event = ToolCallCompletedEvent {
+            session_id: turn.session_id.clone(),
+            agent_id: context.agent_id.clone(),
+            turn_id: turn.turn_id.clone(),
+            result: completed_result.clone(),
+            duration_ms: 5,
+            feedback: ToolFeedback::Standard,
+        };
+        let completed_snapshot = presentation.snapshot();
+        if let Ok(Some(sink)) =
+            scope.get_inherited::<Arc<dyn ChildDisplaySink>>(&keys::CHILD_DISPLAY_SINK)
+        {
+            sink.record(ChildDisplayEvent::ToolCompleted {
+                event: &completed_event,
+                presentation: Some(&completed_snapshot),
+            });
+        }
+        Ok(calls
+            .into_iter()
+            .map(|current| {
+                if current.id == completed_result.call_id {
+                    completed_result.clone()
+                } else {
+                    ToolCallResult {
+                        call_id: current.id,
+                        name: current.name.clone(),
+                        output: format!("executed:{}", current.name),
+                        is_error: false,
+                        truncated: false,
+                    }
+                }
+            })
+            .collect())
+    }
+}
+
+/// Spec: AGT-API-05, PROTO-API-02, PROTO-API-06, PROTO-API-13.
+#[tokio::test]
+async fn nested_reference_inspection_never_leaks_child_body_live_or_settled() {
+    within(async {
+        let config = AgentRuntimeConfig {
+            default_provider: "fake".to_string(),
+            stream_responses: false,
+            ..AgentRuntimeConfig::default()
+        };
+        let a_holding = Gate::new();
+        let release_a_final = Gate::new();
+        let a_id = Arc::new(Mutex::new(None::<AgentId>));
+        let b_id = Arc::new(Mutex::new(None::<AgentId>));
+        let provider = FakeProvider::new(
+            "fake",
+            Arc::new({
+                let a_holding = a_holding.clone();
+                let release_a_final = release_a_final.clone();
+                let a_id = Arc::clone(&a_id);
+                let b_id = Arc::clone(&b_id);
+                move |scope: Scope,
+                      request: LlmRequest,
+                      _index: usize|
+                      -> BoxFuture<'static, CoreResult<LlmResponse>> {
+                    let a_holding = a_holding.clone();
+                    let release_a_final = release_a_final.clone();
+                    let a_id = Arc::clone(&a_id);
+                    let b_id = Arc::clone(&b_id);
+                    Box::pin(async move {
+                        let context = scope
+                            .get_inherited(&keys::AGENT_CONTEXT)?
+                            .expect("agent context");
+                        match context.depth {
+                            0 => {
+                                if last_is_tool_result(&request) {
+                                    Ok(common::text_response("root done"))
+                                } else {
+                                    Ok(common::tool_response(
+                                        "root work",
+                                        vec![common::tool_call("root-launch", "launch", &[])],
+                                    ))
+                                }
+                            }
+                            1 => {
+                                if last_is_tool_result(&request) {
+                                    a_holding.open();
+                                    release_a_final.wait().await;
+                                    Ok(common::text_response("A final answer"))
+                                } else {
+                                    *a_id.lock().unwrap() = Some(context.agent_id.clone());
+                                    Ok(common::tool_response(
+                                        "A work",
+                                        vec![common::tool_call("a-launch", "launch", &[])],
+                                    ))
+                                }
+                            }
+                            2 => {
+                                *b_id.lock().unwrap() = Some(context.agent_id.clone());
+                                Ok(common::text_response("B secret answer"))
+                            }
+                            depth => Err(CoreError::Config(format!(
+                                "unexpected nested reference provider depth {depth}"
+                            ))),
+                        }
+                    })
+                }
+            }),
+        );
+        let store = MemoryStore::new();
+        let executor = Arc::new(NestedReferenceExecutor);
+        let harness = Harness::start(&config, {
+            let provider = Arc::clone(&provider);
+            let store = Arc::clone(&store);
+            let executor = Arc::clone(&executor);
+            move |root, providers, _tools| {
+                providers.declare_provider(as_provider(provider));
+                root.register_service::<dyn SessionStore>(as_store(store))
+                    .unwrap();
+                let executor: Arc<dyn ToolExecutor> = executor;
+                root.register_service::<dyn ToolExecutor>(executor).unwrap();
+            }
+        })
+        .await;
+
+        let session = harness.create_session().await;
+        let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+        harness
+            .submit(&session.session_id, "nested-reference", "parent root task")
+            .await;
+        a_holding.wait().await;
+        let child_a = a_id
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("child A context captured");
+        let child_b = b_id
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("child B context captured");
+
+        let live_a = harness
+            .controller
+            .inspect_subagent(&session.session_id, &child_a)
+            .await
+            .expect("live nested child inspection")
+            .expect("child A exists");
+        assert!(live_a.summary.running);
+        let live_json =
+            serde_json::to_string(&live_a).expect("serialize live A child view");
+        assert!(
+            !live_json.contains("B secret answer"),
+            "live parent child view leaked nested child body: {live_json}"
+        );
+        assert!(
+            !format!("{:?}", live_a).contains("B secret answer"),
+            "live debug view leaked nested child body"
+        );
+        let live_completion = live_a
+            .live
+            .iter()
+            .find_map(|activity| match activity {
+                SubagentActivity::ToolCompleted {
+                    call_id,
+                    content,
+                    presentation,
+                    ..
+                } if call_id == "a-launch" => Some((content, presentation)),
+                _ => None,
+            })
+            .expect("nested launch completion in live child view");
+        assert!(
+            live_completion.0.is_empty(),
+            "reference completion content leaked the bridge body"
+        );
+        let live_presentation = live_completion
+            .1
+            .as_ref()
+            .expect("live completion retains typed presentation");
+        assert_eq!(live_presentation.mode, ToolPresentationMode::Reference);
+        assert_eq!(
+            live_presentation.status,
+            ToolPresentationStatus::Succeeded
+        );
+        assert_eq!(live_presentation.content, None);
+        assert_eq!(
+            live_presentation.references,
+            vec![ToolReference::Subagent {
+                child_agent_id: child_b.clone()
+            }]
+        );
+
+        release_a_final.open();
+        let done =
+            Harness::next_completion(&mut completed, &TurnId::new("nested-reference")).await;
+        assert_eq!(done.status, TurnCompletionStatus::Completed);
+
+        let settled_a = harness
+            .controller
+            .inspect_subagent(&session.session_id, &child_a)
+            .await
+            .expect("settled nested child inspection")
+            .expect("child A exists");
+        assert!(!settled_a.summary.running);
+        assert!(settled_a.live.is_empty());
+        let settled_json =
+            serde_json::to_string(&settled_a).expect("serialize settled A child view");
+        assert!(
+            !settled_json.contains("B secret answer"),
+            "settled parent child view leaked nested child body: {settled_json}"
+        );
+        assert!(
+            !format!("{:?}", settled_a).contains("B secret answer"),
+            "settled debug view leaked nested child body"
+        );
+        let settled_tool = settled_a
+            .messages
+            .iter()
+            .find(|message| {
+                message.role == Role::Tool
+                    && message
+                        .presentation
+                        .as_ref()
+                        .is_some_and(|presentation| presentation.call_id == "a-launch")
+            })
+            .expect("settled nested launch tool message");
+        assert!(settled_tool.content.is_empty());
+        let settled_presentation = settled_tool
+            .presentation
+            .as_ref()
+            .expect("settled tool retains typed presentation");
+        assert_eq!(
+            settled_presentation.mode,
+            ToolPresentationMode::Reference
+        );
+        assert_eq!(settled_presentation.content, None);
+        assert_eq!(
+            settled_presentation.references,
+            vec![ToolReference::Subagent {
+                child_agent_id: child_b.clone()
+            }]
+        );
+
+        let raw_a = store.messages(&session.session_id, &child_a);
+        let raw_launch = raw_a
+            .iter()
+            .find(|message| message.tool_call_id.as_deref() == Some("a-launch"))
+            .expect("persisted child A tool message");
+        assert!(
+            raw_launch.content.contains("B secret answer"),
+            "test setup must retain the canonical bridge body before projection"
+        );
+
+        let child_b_view = harness
+            .controller
+            .inspect_subagent(&session.session_id, &child_b)
+            .await
+            .expect("nested child B inspection")
+            .expect("child B exists");
+        let child_b_json =
+            serde_json::to_string(&child_b_view).expect("serialize child B view");
+        assert!(
+            child_b_json.contains("B secret answer"),
+            "explicitly opening child B exposes its own content"
+        );
 
         harness.stop().await;
     })

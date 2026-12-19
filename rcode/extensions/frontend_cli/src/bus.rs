@@ -10,8 +10,7 @@ use rcode_protocol::{
     LlmResponseChunkEvent, ModelCatalogUpdatedEvent, OperationMessage, LlmResponseCompletedEvent,
     SessionClosedEvent, SessionCreatedEvent, SessionDeletedEvent, SessionMetadataUpdatedEvent,
     SessionMeta, StatusBarUpdatedEvent, SubagentCompletedEvent, SubagentSpawnedEvent,
-    ToolCallCompletedEvent, ToolCallStartedEvent, ToolOutputChunkEvent, TurnCompletedEvent,
-    TurnStartedEvent,
+    ToolPresentation, TurnCompletedEvent, TurnStartedEvent,
 };
 
 #[cfg(feature = "tui")]
@@ -37,9 +36,7 @@ pub(crate) enum BusEvent {
     LlmThinking(Arc<LlmThinkingChunkEvent>),
     LlmCompleted(Arc<LlmResponseCompletedEvent>),
     LlmError(Arc<LlmErrorEvent>),
-    ToolStarted(Arc<ToolCallStartedEvent>),
-    ToolOutput(Arc<ToolOutputChunkEvent>),
-    ToolCompleted(Arc<ToolCallCompletedEvent>),
+    ToolPresentation(Arc<ToolPresentation>),
     SubagentSpawned(Arc<SubagentSpawnedEvent>),
     SubagentCompleted(Arc<SubagentCompletedEvent>),
     OutputDisplay(Arc<FrontendOutputDisplayEvent>, String),
@@ -62,9 +59,7 @@ impl BusEvent {
             Self::LlmThinking(event) => Some(&event.session_id),
             Self::LlmCompleted(event) => Some(&event.session_id),
             Self::LlmError(event) => Some(&event.session_id),
-            Self::ToolStarted(event) => Some(&event.session_id),
-            Self::ToolOutput(event) => Some(&event.session_id),
-            Self::ToolCompleted(event) => Some(&event.session_id),
+            Self::ToolPresentation(event) => Some(&event.session_id),
             Self::SubagentSpawned(event) => Some(&event.session_id),
             Self::SubagentCompleted(event) => Some(&event.session_id),
             Self::StatusBarUpdated { payload, .. } => payload.session_id.as_ref(),
@@ -98,6 +93,16 @@ pub(crate) struct SequencedBusEvent {
     pub(crate) scope_lineage: Arc<[ScopeId]>,
     pub(crate) event: BusEvent,
     pub(crate) transcript_snapshot_lagged: bool,
+    #[cfg(feature = "tui")]
+    presentation_slot: Option<TranscriptSlot>,
+}
+
+#[cfg(feature = "tui")]
+impl SequencedBusEvent {
+    fn with_presentation_slot(mut self, slot: TranscriptSlot) -> Self {
+        self.presentation_slot = Some(slot);
+        self
+    }
 }
 
 fn sequence_event<T: Send + Sync + 'static>(
@@ -114,6 +119,8 @@ fn sequence_event<T: Send + Sync + 'static>(
         scope_lineage,
         event,
         transcript_snapshot_lagged: false,
+        #[cfg(feature = "tui")]
+        presentation_slot: None,
     }
 }
 
@@ -130,6 +137,9 @@ enum TranscriptSlot {
     Thinking,
     TurnStarted,
     TurnCompleted,
+    ToolStarted,
+    ToolUpdated,
+    ToolCompleted,
 }
 
 /// Classifies ready lifecycle and transcript events for envelope-id ordering.
@@ -165,6 +175,9 @@ struct TranscriptHeads {
     thinking: Option<SequencedBusEvent>,
     turn_started: Option<SequencedBusEvent>,
     turn_completed: Option<SequencedBusEvent>,
+    tool_started: Option<SequencedBusEvent>,
+    tool_updated: Option<SequencedBusEvent>,
+    tool_completed: Option<SequencedBusEvent>,
 }
 
 #[cfg(feature = "tui")]
@@ -178,6 +191,9 @@ impl TranscriptHeads {
             && self.thinking.is_none()
             && self.turn_started.is_none()
             && self.turn_completed.is_none()
+            && self.tool_started.is_none()
+            && self.tool_updated.is_none()
+            && self.tool_completed.is_none()
     }
 
     /// Stores one ready head; the blocking select only runs with no retained heads, so it is free.
@@ -191,6 +207,9 @@ impl TranscriptHeads {
             TranscriptSlot::Thinking => &mut self.thinking,
             TranscriptSlot::TurnStarted => &mut self.turn_started,
             TranscriptSlot::TurnCompleted => &mut self.turn_completed,
+            TranscriptSlot::ToolStarted => &mut self.tool_started,
+            TranscriptSlot::ToolUpdated => &mut self.tool_updated,
+            TranscriptSlot::ToolCompleted => &mut self.tool_completed,
         };
         debug_assert!(target.is_none(), "ready event head slot is acquired twice");
         *target = Some(event);
@@ -208,6 +227,9 @@ impl TranscriptHeads {
             TranscriptSlot::Thinking => self.thinking.take(),
             TranscriptSlot::TurnStarted => self.turn_started.take(),
             TranscriptSlot::TurnCompleted => self.turn_completed.take(),
+            TranscriptSlot::ToolStarted => self.tool_started.take(),
+            TranscriptSlot::ToolUpdated => self.tool_updated.take(),
+            TranscriptSlot::ToolCompleted => self.tool_completed.take(),
         }
     }
 
@@ -238,6 +260,9 @@ impl TranscriptHeads {
             (TranscriptSlot::Thinking, self.thinking.as_ref()),
             (TranscriptSlot::TurnStarted, self.turn_started.as_ref()),
             (TranscriptSlot::TurnCompleted, self.turn_completed.as_ref()),
+            (TranscriptSlot::ToolStarted, self.tool_started.as_ref()),
+            (TranscriptSlot::ToolUpdated, self.tool_updated.as_ref()),
+            (TranscriptSlot::ToolCompleted, self.tool_completed.as_ref()),
         ]
         .into_iter()
         .filter_map(|(slot, head)| head.map(|head| (head.id, slot)))
@@ -461,9 +486,9 @@ struct DomainStreams {
     llm_chunk: EventReceiver<LlmResponseChunkEvent>,
     llm_completed: EventReceiver<LlmResponseCompletedEvent>,
     llm_error: EventReceiver<LlmErrorEvent>,
-    tool_started: EventReceiver<ToolCallStartedEvent>,
-    tool_output: EventReceiver<ToolOutputChunkEvent>,
-    tool_completed: EventReceiver<ToolCallCompletedEvent>,
+    tool_presentation_started: EventReceiver<ToolPresentation>,
+    tool_presentation_updated: EventReceiver<ToolPresentation>,
+    tool_presentation_completed: EventReceiver<ToolPresentation>,
     subagent_spawned: EventReceiver<SubagentSpawnedEvent>,
     subagent_completed: EventReceiver<SubagentCompletedEvent>,
     output_display: EventReceiver<FrontendOutputDisplayEvent>,
@@ -693,7 +718,10 @@ impl EventStreams {
                 self.stage_child_terminal(sequenced);
                 continue;
             }
-            let Some(slot) = transcript_slot(&sequenced.event) else {
+            let Some(slot) = sequenced
+                .presentation_slot
+                .or_else(|| transcript_slot(&sequenced.event))
+            else {
                 return Ok(Some(sequenced));
             };
             self.heads.acquire(slot, sequenced);
@@ -857,6 +885,27 @@ impl EventStreams {
                     Some(sequence_event(envelope, |payload, _, _| BusEvent::LlmThinking(payload)));
             }
         }
+        if self.heads.tool_started.is_none() {
+            if let Some(envelope) = try_recv(&mut self.domain.tool_presentation_started).await {
+                self.heads.tool_started = Some(sequence_event(envelope, |payload, _, _| {
+                    BusEvent::ToolPresentation(payload)
+                }));
+            }
+        }
+        if self.heads.tool_updated.is_none() {
+            if let Some(envelope) = try_recv(&mut self.domain.tool_presentation_updated).await {
+                self.heads.tool_updated = Some(sequence_event(envelope, |payload, _, _| {
+                    BusEvent::ToolPresentation(payload)
+                }));
+            }
+        }
+        if self.heads.tool_completed.is_none() {
+            if let Some(envelope) = try_recv(&mut self.domain.tool_presentation_completed).await {
+                self.heads.tool_completed = Some(sequence_event(envelope, |payload, _, _| {
+                    BusEvent::ToolPresentation(payload)
+                }));
+            }
+        }
     }
 }
 
@@ -893,9 +942,18 @@ impl DomainStreams {
             llm_chunk: bus.subscribe(&topics::LLM_RESPONSE_CHUNK, ScopeFilter::All)?,
             llm_completed: bus.subscribe(&topics::LLM_RESPONSE_COMPLETED, ScopeFilter::All)?,
             llm_error: bus.subscribe(&topics::LLM_ERROR, ScopeFilter::All)?,
-            tool_started: bus.subscribe(&topics::TOOL_CALL_STARTED, ScopeFilter::All)?,
-            tool_output: bus.subscribe(&topics::TOOL_CALL_OUTPUT_CHUNK, ScopeFilter::All)?,
-            tool_completed: bus.subscribe(&topics::TOOL_CALL_COMPLETED, ScopeFilter::All)?,
+            tool_presentation_started: bus.subscribe(
+                &topics::TOOL_PRESENTATION_STARTED,
+                ScopeFilter::All,
+            )?,
+            tool_presentation_updated: bus.subscribe(
+                &topics::TOOL_PRESENTATION_UPDATED,
+                ScopeFilter::All,
+            )?,
+            tool_presentation_completed: bus.subscribe(
+                &topics::TOOL_PRESENTATION_COMPLETED,
+                ScopeFilter::All,
+            )?,
             subagent_spawned: bus.subscribe(&topics::AGENT_SUBAGENT_SPAWNED, ScopeFilter::All)?,
             subagent_completed: bus
                 .subscribe(&topics::AGENT_SUBAGENT_COMPLETED, ScopeFilter::All)?,
@@ -979,21 +1037,36 @@ impl DomainStreams {
                     sequence_event(envelope, |payload, _, _| BusEvent::LlmError(payload))
                 })
                 .ok_or_else(|| closed("llm.error")),
-            envelope = self.tool_started.recv() => envelope
+            envelope = self.tool_presentation_started.recv() => envelope
                 .map(|envelope| {
-                    sequence_event(envelope, |payload, _, _| BusEvent::ToolStarted(payload))
+                    let event = sequence_event(envelope, |payload, _, _| {
+                        BusEvent::ToolPresentation(payload)
+                    });
+                    #[cfg(feature = "tui")]
+                    let event = event.with_presentation_slot(TranscriptSlot::ToolStarted);
+                    event
                 })
-                .ok_or_else(|| closed("tool.call.started")),
-            envelope = self.tool_output.recv() => envelope
+                .ok_or_else(|| closed("tool.presentation.started")),
+            envelope = self.tool_presentation_updated.recv() => envelope
                 .map(|envelope| {
-                    sequence_event(envelope, |payload, _, _| BusEvent::ToolOutput(payload))
+                    let event = sequence_event(envelope, |payload, _, _| {
+                        BusEvent::ToolPresentation(payload)
+                    });
+                    #[cfg(feature = "tui")]
+                    let event = event.with_presentation_slot(TranscriptSlot::ToolUpdated);
+                    event
                 })
-                .ok_or_else(|| closed("tool.call.output_chunk")),
-            envelope = self.tool_completed.recv() => envelope
+                .ok_or_else(|| closed("tool.presentation.updated")),
+            envelope = self.tool_presentation_completed.recv() => envelope
                 .map(|envelope| {
-                    sequence_event(envelope, |payload, _, _| BusEvent::ToolCompleted(payload))
+                    let event = sequence_event(envelope, |payload, _, _| {
+                        BusEvent::ToolPresentation(payload)
+                    });
+                    #[cfg(feature = "tui")]
+                    let event = event.with_presentation_slot(TranscriptSlot::ToolCompleted);
+                    event
                 })
-                .ok_or_else(|| closed("tool.call.completed")),
+                .ok_or_else(|| closed("tool.presentation.completed")),
             envelope = self.subagent_spawned.recv() => envelope
                 .map(|envelope| {
                     sequence_event(envelope, |payload, _, _| BusEvent::SubagentSpawned(payload))
@@ -1179,27 +1252,27 @@ impl DomainStreams {
         )
         .await;
         append_ready_through(
-            &mut self.tool_started,
+            &mut self.tool_presentation_started,
             cutoff,
             ready,
             pending,
-            |payload, _, _| BusEvent::ToolStarted(payload),
+            |payload, _, _| BusEvent::ToolPresentation(payload),
         )
         .await;
         append_ready_through(
-            &mut self.tool_output,
+            &mut self.tool_presentation_updated,
             cutoff,
             ready,
             pending,
-            |payload, _, _| BusEvent::ToolOutput(payload),
+            |payload, _, _| BusEvent::ToolPresentation(payload),
         )
         .await;
         append_ready_through(
-            &mut self.tool_completed,
+            &mut self.tool_presentation_completed,
             cutoff,
             ready,
             pending,
-            |payload, _, _| BusEvent::ToolCompleted(payload),
+            |payload, _, _| BusEvent::ToolPresentation(payload),
         )
         .await;
         append_ready_through(
@@ -1330,8 +1403,9 @@ mod tests {
     use rcode_protocol::{
         ActivityStatus, AgentId, DialogMessage, FinishReason, LlmResponseChunkEvent,
         LlmResponseCompletedEvent, OperationMessage, OperationSource, SessionId,
-        SessionMetadataUpdatedEvent, SubagentCompletedEvent, TokenUsage, ToolOutputChunkEvent,
-        TurnCompletionStatus, TurnId, TurnStartedEvent,
+        SessionMetadataUpdatedEvent, SubagentCompletedEvent, TokenUsage, ToolPresentation,
+        ToolPresentationMode, ToolPresentationStatus, TurnCompletionStatus, TurnId,
+        TurnStartedEvent,
     };
 
     fn session() -> SessionId {
@@ -1401,14 +1475,25 @@ mod tests {
         }
     }
 
-    fn tool_output() -> ToolOutputChunkEvent {
-        ToolOutputChunkEvent {
+    fn tool_output() -> ToolPresentation {
+        ToolPresentation {
             session_id: session(),
             agent_id: agent(),
             turn_id: turn(),
+            execution_id: "exec-1".to_string(),
             call_id: "call-1".to_string(),
-            stream: "stdout".to_string(),
-            chunk: "out".to_string(),
+            name: "tool".to_string(),
+            title: "tool".to_string(),
+            summary: "out".to_string(),
+            is_root: true,
+            truncated: false,
+            revision: 0,
+            mode: ToolPresentationMode::Inline,
+            status: ToolPresentationStatus::Running,
+            references: Vec::new(),
+            parent_execution_id: None,
+            content: Some("out".to_string()),
+            duration_ms: None,
         }
     }
 
@@ -1450,7 +1535,9 @@ mod tests {
             BusEvent::LlmThinking(event) => format!("thinking:{}", event.delta),
             BusEvent::LlmChunk(event) => format!("chunk:{}", event.delta),
             BusEvent::LlmCompleted(_) => "completed".to_string(),
-            BusEvent::ToolOutput(event) => format!("tool:{}", event.chunk),
+            BusEvent::ToolPresentation(event) => {
+                format!("tool:{}", event.content.clone().unwrap_or_default())
+            }
             BusEvent::TurnStarted(_) => "turn.started".to_string(),
             BusEvent::TurnCompleted(_) => "turn.completed".to_string(),
             BusEvent::SessionMetadataUpdated(meta) => {
@@ -1711,12 +1798,40 @@ mod tests {
     #[tokio::test]
     async fn queued_tool_output_keeps_priority_over_turn_completion() {
         let (scope, mut events) = streams();
-        publish(&scope, &topics::TOOL_CALL_OUTPUT_CHUNK, tool_output()).await;
+        publish(&scope, &topics::TOOL_PRESENTATION_UPDATED, tool_output()).await;
         publish(&scope, &topics::SESSION_TURN_COMPLETED, turn_completed()).await;
 
         assert_eq!(
             take(&mut events, 2).await,
             vec!["tool:out".to_string(), "turn.completed".to_string()]
+        );
+    }
+
+    /// Ready presentation events merge with answer chunks and thinking by envelope id.
+    #[tokio::test]
+    async fn ready_tool_presentations_merge_between_queued_answer_events() {
+        let (scope, mut events) = streams();
+        publish(&scope, &topics::LLM_THINKING_CHUNK, thinking("A")).await;
+        let mut started = tool_output();
+        started.content = Some("started".to_string());
+        publish(&scope, &topics::TOOL_PRESENTATION_STARTED, started).await;
+        let mut updated = tool_output();
+        updated.content = Some("updated".to_string());
+        publish(&scope, &topics::TOOL_PRESENTATION_UPDATED, updated).await;
+        let mut completed_tool = tool_output();
+        completed_tool.content = Some("completed".to_string());
+        publish(&scope, &topics::TOOL_PRESENTATION_COMPLETED, completed_tool).await;
+        publish(&scope, &topics::LLM_RESPONSE_CHUNK, chunk("B")).await;
+
+        assert_eq!(
+            take(&mut events, 5).await,
+            vec![
+                "thinking:A".to_string(),
+                "tool:started".to_string(),
+                "tool:updated".to_string(),
+                "tool:completed".to_string(),
+                "chunk:B".to_string(),
+            ]
         );
     }
     #[tokio::test]

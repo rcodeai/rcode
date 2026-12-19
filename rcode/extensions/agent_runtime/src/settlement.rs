@@ -1,10 +1,12 @@
 //! Root-owned continuation and cancellation settlement for tool-call batches.
 
 use crate::execution_metrics::ExecutionMetrics;
+use crate::tool_presentation::ToolPresentationLive;
 use crate::util::{lock_or_recover, now_ms};
 use rcode_core::{CoreError, CoreResult, Scope, ScopeId};
 use rcode_protocol::{
     AgentId, DialogMessage, OperationMessage, SessionLease, ToolCallRequest, ToolCallResult,
+    ToolPresentation, ToolPresentationOwner, ToolPresentationStatus,
 };
 use std::collections::VecDeque;
 use std::future::Future;
@@ -39,6 +41,7 @@ struct BatchState {
     writes: VecDeque<AppendFuture>,
     failure: Option<String>,
     metrics_observed: bool,
+    pending_presentations: VecDeque<ToolPresentation>,
 }
 
 struct AppendState {
@@ -56,10 +59,13 @@ struct StandaloneAppendEntry {
 
 struct ToolBatchEntry {
     identity: BatchIdentity,
+    scope: Scope,
     scope_lineage: Arc<[ScopeId]>,
     calls: Vec<ToolCallRequest>,
+    presentations: Vec<ToolPresentationOwner>,
     call_ids: Arc<[String]>,
     lease: Arc<dyn SessionLease>,
+    live_presentations: Option<Arc<ToolPresentationLive>>,
     state: Mutex<BatchState>,
     polling: AtomicBool,
     wakeup: Notify,
@@ -90,6 +96,7 @@ pub(crate) struct SettlementRegistry {
     entries: Mutex<Vec<Arc<ToolBatchEntry>>>,
     appends: Mutex<Vec<Arc<StandaloneAppendEntry>>>,
     child_diagnostics: Mutex<Vec<Arc<ChildDiagnosticEntry>>>,
+    live_presentations: Option<Arc<ToolPresentationLive>>,
 }
 
 /// Handle for the current turn-loop tool batch.
@@ -99,11 +106,12 @@ pub(crate) struct ToolBatch {
 }
 
 impl SettlementRegistry {
-    pub(crate) fn new() -> Arc<Self> {
+    pub(crate) fn new(live_presentations: Option<Arc<ToolPresentationLive>>) -> Arc<Self> {
         Arc::new(Self {
             entries: Mutex::new(Vec::new()),
             appends: Mutex::new(Vec::new()),
             child_diagnostics: Mutex::new(Vec::new()),
+            live_presentations,
         })
     }
 
@@ -142,9 +150,23 @@ impl SettlementRegistry {
         agent_id: &AgentId,
         batch_id: String,
         calls: Vec<ToolCallRequest>,
+        presentations: Vec<ToolPresentationOwner>,
         lease: Arc<dyn SessionLease>,
         assistant: DialogMessage,
     ) -> CoreResult<ToolBatch> {
+        if presentations.len() != calls.len() {
+            return Err(CoreError::Config(
+                "tool presentation handles are not aligned with the tool batch".to_string(),
+            ));
+        }
+        for (call, owner) in calls.iter().zip(&presentations) {
+            let snapshot = owner.handle().snapshot();
+            if snapshot.call_id != call.id || snapshot.name != call.name {
+                return Err(CoreError::Config(
+                    "tool presentation owner does not match its call identity".to_string(),
+                ));
+            }
+        }
         let identity = BatchIdentity {
             scope_id: scope.id(),
             agent_id: agent_id.clone(),
@@ -159,15 +181,19 @@ impl SettlementRegistry {
             append_owned(Arc::clone(&lease), agent_id.clone(), assistant);
         let entry = Arc::new(ToolBatchEntry {
             identity: identity.clone(),
+            scope: scope.clone(),
             scope_lineage: scope.lineage(),
             calls,
+            presentations,
             call_ids,
             lease,
+            live_presentations: self.live_presentations.clone(),
             state: Mutex::new(BatchState {
                 outcome: BatchOutcome::PreDispatch,
                 writes: VecDeque::from([assistant_write]),
                 failure: None,
                 metrics_observed: false,
+                pending_presentations: VecDeque::new(),
             }),
             polling: AtomicBool::new(false),
             wakeup: Notify::new(),
@@ -392,51 +418,83 @@ impl ToolBatch {
         execution_metrics: &ExecutionMetrics,
         record_metrics: bool,
     ) -> CoreResult<()> {
-        let writes = results
-            .iter()
-            .map(|result| {
-                append_owned(
-                    Arc::clone(lease),
-                    self.entry.identity.agent_id.clone(),
-                    DialogMessage::tool_result(result, now_ms()),
-                )
-            })
-            .collect::<Vec<_>>();
-        let should_observe = {
-            let mut state = lock_or_recover(&self.entry.state);
-            if state.failure.is_some()
-                || !matches!(
-                    state.outcome,
-                    BatchOutcome::PreDispatch | BatchOutcome::Dispatched
-                )
-            {
-                return Err(CoreError::Config(
-                    "tool batch no longer accepts validated results".to_string(),
-                ));
+        if results.len() != self.entry.calls.len()
+            || results.len() != self.entry.presentations.len()
+        {
+            return Err(CoreError::Config(
+                "tool results are not aligned with the enrolled tool batch".to_string(),
+            ));
+        }
+        let mut state = lock_or_recover(&self.entry.state);
+        if state.failure.is_some()
+            || !matches!(
+                state.outcome,
+                BatchOutcome::PreDispatch | BatchOutcome::Dispatched
+            )
+        {
+            return Err(CoreError::Config(
+                "tool batch no longer accepts validated results".to_string(),
+            ));
+        }
+        let mut pending = Vec::with_capacity(results.len());
+        for (result, owner) in results.iter().zip(&self.entry.presentations) {
+            let sealed = crate::tool_presentation::seal_invocation(
+                owner,
+                crate::tool_presentation::status_for_result(result),
+                Some(result),
+            );
+            let mut message = DialogMessage::tool_result(result, now_ms());
+            crate::tool_presentation::write_presentation_metadata(
+                owner,
+                sealed.as_ref(),
+                &mut message,
+            );
+            if let Some(snapshot) = sealed {
+                pending.push(snapshot);
             }
-            state.outcome = BatchOutcome::Known;
-            state.writes.extend(writes);
-            let observe = record_metrics && !state.metrics_observed;
-            state.metrics_observed |= record_metrics;
-            observe
-        };
-        if should_observe {
+            state.writes.push_back(append_owned(
+                Arc::clone(lease),
+                self.entry.identity.agent_id.clone(),
+                message,
+            ));
+        }
+        state.outcome = BatchOutcome::Known;
+        state.pending_presentations.extend(pending);
+        let observe = record_metrics && !state.metrics_observed;
+        state.metrics_observed |= record_metrics;
+        drop(state);
+        if observe {
             execution_metrics.observe_tools(results);
         }
         Ok(())
     }
 
     /// Preserves the existing malformed-result failure behavior without inventing outcomes.
-    pub(crate) fn discard_malformed_results(&self) {
-        let mut state = lock_or_recover(&self.entry.state);
-        if matches!(
-            state.outcome,
-            BatchOutcome::PreDispatch | BatchOutcome::Dispatched
-        ) {
-            state.outcome = BatchOutcome::Invalid;
+    pub(crate) async fn discard_malformed_results(&self) {
+        let mut snapshots = Vec::new();
+        {
+            let mut state = lock_or_recover(&self.entry.state);
+            if matches!(
+                state.outcome,
+                BatchOutcome::PreDispatch | BatchOutcome::Dispatched
+            ) {
+                state.outcome = BatchOutcome::Invalid;
+            }
+            snapshots.extend(state.pending_presentations.drain(..));
         }
-        drop(state);
+        for owner in &self.entry.presentations {
+            if let Some(snapshot) = crate::tool_presentation::seal_invocation(
+                owner,
+                ToolPresentationStatus::OutcomeUnknown,
+                None,
+            ) {
+                snapshots.push(snapshot);
+            }
+        }
         self.registry.remove(&self.entry);
+        for snapshot in snapshots {
+            crate::tool_presentation::publish_completed(&self.entry.scope, snapshot).await;
+        }
     }
 
     /// Finishes known result writes and removes the settled batch from the root registry.
@@ -462,6 +520,19 @@ fn append_owned(
     Box::pin(async move { lease.append_message(&agent_id, message).await })
 }
 
+async fn publish_pending_presentations(entry: &Arc<ToolBatchEntry>) {
+    loop {
+        let next = {
+            let mut state = lock_or_recover(&entry.state);
+            state.pending_presentations.pop_front()
+        };
+        let Some(presentation) = next else {
+            break;
+        };
+        crate::tool_presentation::publish_completed(&entry.scope, presentation).await;
+    }
+}
+
 async fn drive_entry(
     entry: &Arc<ToolBatchEntry>,
     settle_unresolved: bool,
@@ -469,8 +540,24 @@ async fn drive_entry(
 ) -> CoreResult<()> {
     let _poller = acquire_poller(&entry.polling, &entry.wakeup).await;
     loop {
-        if poll_next_write(entry).await? {
-            continue;
+        publish_pending_presentations(entry).await;
+        match poll_next_write(entry).await {
+            Ok(true) => continue,
+            Ok(false) => {}
+            Err(error) => {
+                // An interrupted append path still seals outstanding displays without
+                // inventing result messages, so no managed invocation remains running.
+                for owner in &entry.presentations {
+                    if let Some(snapshot) = crate::tool_presentation::seal_invocation(
+                        owner,
+                        ToolPresentationStatus::OutcomeUnknown,
+                        None,
+                    ) {
+                        crate::tool_presentation::publish_completed(&entry.scope, snapshot).await;
+                    }
+                }
+                return Err(error);
+            }
         }
         let next = {
             let mut state = lock_or_recover(&entry.state);
@@ -481,10 +568,9 @@ async fn drive_entry(
                 continue;
             }
             match state.outcome {
-                
                 BatchOutcome::PreDispatch if settle_unresolved => {
                     state.outcome = BatchOutcome::Known;
-                    for call in &entry.calls {
+                    for (call, owner) in entry.calls.iter().zip(&entry.presentations) {
                         let result = ToolCallResult {
                             call_id: call.id.clone(),
                             name: call.name.clone(),
@@ -492,18 +578,46 @@ async fn drive_entry(
                             is_error: true,
                             truncated: false,
                         };
+                        let sealed = crate::tool_presentation::seal_invocation(
+                            owner,
+                            ToolPresentationStatus::Failed,
+                            Some(&result),
+                        );
+                        let mut message = DialogMessage::tool_result(&result, now_ms());
+                        crate::tool_presentation::write_presentation_metadata(
+                            owner,
+                            sealed.as_ref(),
+                            &mut message,
+                        );
+                        if let Some(snapshot) = sealed {
+                            state.pending_presentations.push_back(snapshot);
+                        }
                         state.writes.push_back(append_owned(
                             Arc::clone(&entry.lease),
                             entry.identity.agent_id.clone(),
-                            DialogMessage::tool_result(&result, now_ms()),
+                            message,
                         ));
                     }
                     DriveNext::Continue
                 }
                 BatchOutcome::Dispatched if settle_unresolved => {
                     state.outcome = BatchOutcome::Unknown;
-                    for call in &entry.calls {
-                        let marker = DialogMessage::tool_outcome_unknown(call.id.clone(), now_ms());
+                    for (call, owner) in entry.calls.iter().zip(&entry.presentations) {
+                        let sealed = crate::tool_presentation::seal_invocation(
+                            owner,
+                            ToolPresentationStatus::OutcomeUnknown,
+                            None,
+                        );
+                        let mut marker =
+                            DialogMessage::tool_outcome_unknown(call.id.clone(), now_ms());
+                        crate::tool_presentation::write_presentation_metadata(
+                            owner,
+                            sealed.as_ref(),
+                            &mut marker,
+                        );
+                        if let Some(snapshot) = sealed {
+                            state.pending_presentations.push_back(snapshot);
+                        }
                         state.writes.push_back(append_owned(
                             Arc::clone(&entry.lease),
                             entry.identity.agent_id.clone(),
@@ -520,7 +634,11 @@ async fn drive_entry(
                     state.outcome = BatchOutcome::Complete;
                     DriveNext::Complete
                 }
-                BatchOutcome::Invalid | BatchOutcome::Complete => {
+                BatchOutcome::Invalid => {
+                    state.outcome = BatchOutcome::Complete;
+                    DriveNext::Return
+                }
+                BatchOutcome::Complete => {
                     state.outcome = BatchOutcome::Complete;
                     DriveNext::Complete
                 }
@@ -529,7 +647,18 @@ async fn drive_entry(
         };
         match next {
             DriveNext::Continue => continue,
-            DriveNext::Complete => return Ok(()),
+            DriveNext::Complete => {
+                if let Some(live) = &entry.live_presentations {
+                    let handles = entry
+                        .presentations
+                        .iter()
+                        .map(|owner| owner.handle())
+                        .collect::<Vec<_>>();
+                    live.retire(&handles);
+                }
+                publish_pending_presentations(entry).await;
+                return Ok(());
+            }
             DriveNext::Return => return Ok(()),
         }
     }
@@ -697,8 +826,11 @@ impl Drop for ActiveToolBatchGuard {
     }
 }
 
-pub(crate) fn install_root_state(scope: &Scope) -> CoreResult<Arc<SettlementRegistry>> {
-    let registry = SettlementRegistry::new();
+pub(crate) fn install_root_state(
+    scope: &Scope,
+    live_presentations: Option<Arc<ToolPresentationLive>>,
+) -> CoreResult<Arc<SettlementRegistry>> {
+    let registry = SettlementRegistry::new(live_presentations);
     scope.register_service(Arc::clone(&registry))?;
     install_execution_state(scope)?;
     Ok(registry)
@@ -716,4 +848,3 @@ pub(crate) fn current_batch_call_ids(
         .service::<ActiveToolBatchState>()
         .and_then(|state| state.current_for(scope.id(), agent_id))
 }
-

@@ -121,6 +121,21 @@ fn event_topics_match_ctr_evt_02() {
         DeliveryMode::Broadcast,
     );
     assert_topic(
+        &topics::TOOL_PRESENTATION_STARTED,
+        "tool.presentation.started",
+        DeliveryMode::Broadcast,
+    );
+    assert_topic(
+        &topics::TOOL_PRESENTATION_UPDATED,
+        "tool.presentation.updated",
+        DeliveryMode::Broadcast,
+    );
+    assert_topic(
+        &topics::TOOL_PRESENTATION_COMPLETED,
+        "tool.presentation.completed",
+        DeliveryMode::Broadcast,
+    );
+    assert_topic(
         &topics::TOOL_CALL_STARTED,
         "tool.call.started",
         DeliveryMode::Broadcast,
@@ -178,6 +193,9 @@ fn event_topics_match_ctr_evt_02() {
         topics::LLM_RESPONSE_COMPLETED.name(),
         topics::LLM_ERROR.name(),
         topics::TOOL_BATCH_REQUESTED.name(),
+        topics::TOOL_PRESENTATION_STARTED.name(),
+        topics::TOOL_PRESENTATION_UPDATED.name(),
+        topics::TOOL_PRESENTATION_COMPLETED.name(),
         topics::TOOL_CALL_STARTED.name(),
         topics::TOOL_CALL_OUTPUT_CHUNK.name(),
         topics::TOOL_CALL_COMPLETED.name(),

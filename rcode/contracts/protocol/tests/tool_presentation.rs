@@ -1,0 +1,1010 @@
+//! Focused `PROTO-API-13` tool-presentation projection, handle, metadata, and paging tests.
+//!
+//! CTR-INV-07: every test builds local in-memory values and shares no global state.
+
+use rcode_protocol::*;
+use serde_json::{json, Map, Value};
+use std::collections::HashSet;
+
+fn tool_call(id: &str, name: &str) -> ToolCallRequest {
+    ToolCallRequest {
+        id: id.to_string(),
+        name: name.to_string(),
+        arguments: Map::new(),
+    }
+}
+
+fn result_for(
+    call_id: &str,
+    name: &str,
+    output: &str,
+    is_error: bool,
+    truncated: bool,
+) -> ToolCallResult {
+    ToolCallResult {
+        call_id: call_id.to_string(),
+        name: name.to_string(),
+        output: output.to_string(),
+        is_error,
+        truncated,
+    }
+}
+
+fn session_id() -> SessionId {
+    SessionId::new("session-presentation")
+}
+
+fn running_root(call: &ToolCallRequest, execution_id: &str) -> ToolPresentation {
+    ToolPresentation::running(
+        session_id(),
+        AgentId::new("agent-root"),
+        TurnId::new("turn-1"),
+        execution_id.to_string(),
+        None,
+        true,
+        call,
+    )
+}
+
+fn finished_root(call_id: &str, name: &str, execution_id: &str, content: &str) -> ToolPresentation {
+    let call = tool_call(call_id, name);
+    let mut presentation = running_root(&call, execution_id);
+    presentation.status = ToolPresentationStatus::Succeeded;
+    presentation.revision = 1;
+    presentation.content = Some(content.to_string());
+    presentation
+}
+
+#[test]
+fn tool_presentation_dto_roundtrips_all_modes_statuses_and_references() {
+    assert_eq!(TOOL_PRESENTATION_KEY, "tool_presentation");
+
+    for (mode, wire) in [
+        (ToolPresentationMode::Inline, "inline"),
+        (ToolPresentationMode::Collapsible, "collapsible"),
+        (ToolPresentationMode::Stream, "stream"),
+        (ToolPresentationMode::Reference, "reference"),
+    ] {
+        assert_eq!(serde_json::to_value(mode).expect("serialize mode"), json!(wire));
+        let decoded: ToolPresentationMode =
+            serde_json::from_value(json!(wire)).expect("deserialize mode");
+        assert_eq!(decoded, mode);
+    }
+    assert_eq!(
+        ToolPresentationMode::default(),
+        ToolPresentationMode::Collapsible
+    );
+
+    for (status, wire) in [
+        (ToolPresentationStatus::Running, "running"),
+        (ToolPresentationStatus::Succeeded, "succeeded"),
+        (ToolPresentationStatus::Failed, "failed"),
+        (ToolPresentationStatus::Cancelled, "cancelled"),
+        (ToolPresentationStatus::OutcomeUnknown, "outcome_unknown"),
+    ] {
+        assert_eq!(serde_json::to_value(status).expect("serialize status"), json!(wire));
+        let decoded: ToolPresentationStatus =
+            serde_json::from_value(json!(wire)).expect("deserialize status");
+        assert_eq!(decoded, status);
+    }
+
+    let reference = ToolReference::Subagent {
+        child_agent_id: AgentId::new("child-1"),
+    };
+    let reference_value = serde_json::to_value(&reference).expect("serialize reference");
+    assert_eq!(
+        reference_value,
+        json!({"kind": "subagent", "child_agent_id": "child-1"})
+    );
+    assert_eq!(
+        serde_json::from_value::<ToolReference>(reference_value).expect("reference roundtrip"),
+        reference
+    );
+    assert!(serde_json::from_value::<ToolReference>(
+        json!({"kind": "subagent", "child_agent_id": "child-1", "extra": true})
+    )
+    .is_err());
+
+    let call = tool_call("call-1", "read_file");
+    let initial = running_root(&call, "exec-1");
+    let initial_json = serde_json::to_value(&initial).expect("serialize initial");
+    assert!(initial_json.get("parent_execution_id").is_none());
+    assert!(initial_json.get("content").is_none());
+    assert!(initial_json.get("duration_ms").is_none());
+
+    let full = ToolPresentation {
+        session_id: session_id(),
+        agent_id: AgentId::new("agent-child"),
+        turn_id: TurnId::new("turn-2"),
+        execution_id: "exec-full".to_string(),
+        call_id: "call-full".to_string(),
+        name: "spawn_subagent".to_string(),
+        title: "Spawn".to_string(),
+        summary: "child started".to_string(),
+        is_root: false,
+        truncated: true,
+        revision: 7,
+        mode: ToolPresentationMode::Reference,
+        status: ToolPresentationStatus::OutcomeUnknown,
+        references: vec![reference],
+        parent_execution_id: Some("exec-parent".to_string()),
+        content: Some("body".to_string()),
+        duration_ms: Some(25),
+    };
+    let encoded = serde_json::to_string(&full).expect("serialize full presentation");
+    let decoded: ToolPresentation =
+        serde_json::from_str(&encoded).expect("deserialize full presentation");
+    assert_eq!(decoded, full);
+    let encoded_value: Value = serde_json::from_str(&encoded).expect("json value");
+    assert_eq!(encoded_value["mode"], json!("reference"));
+    assert_eq!(encoded_value["status"], json!("outcome_unknown"));
+    assert_eq!(encoded_value["duration_ms"], json!(25));
+    assert_eq!(encoded_value["parent_execution_id"], json!("exec-parent"));
+}
+
+#[test]
+fn handle_configures_streams_bounded_previews_links_children_and_seals_once() {
+    let call = tool_call("call-1", "read_file");
+    let initial = running_root(&call, "exec-1");
+    assert_eq!(initial.mode, ToolPresentationMode::Collapsible);
+    assert_eq!(initial.status, ToolPresentationStatus::Running);
+    assert_eq!(initial.title, "read_file");
+    assert_eq!(initial.summary, "running");
+    assert_eq!(initial.revision, 0);
+    assert_eq!(initial.content, None);
+
+    let owner = ToolPresentationOwner::new(initial.clone());
+    let handle = owner.handle();
+    let clone = handle.clone();
+    assert!(handle.same_invocation(&clone));
+    assert!(handle.same_invocation(&owner.handle()));
+    assert!(owner.same_invocation(&clone));
+    assert!(!handle.same_invocation(&ToolPresentationHandle::new(initial.clone())));
+    handle.configure(ToolPresentationHints {
+        mode: ToolPresentationMode::Stream,
+        title: Some("Read file".to_string()),
+        summary: Some("reading".to_string()),
+    });
+    let configured = clone.snapshot();
+    assert_eq!(configured.mode, ToolPresentationMode::Stream);
+    assert_eq!(configured.title, "Read file");
+    assert_eq!(configured.summary, "reading");
+    assert!(configured.revision > initial.revision);
+
+    assert_eq!(handle.chunk(""), None);
+    let first = handle.chunk("hello").expect("first chunk updates preview");
+    assert_eq!(first.content.as_deref(), Some("hello"));
+    assert!(first.revision > configured.revision);
+    assert_eq!(first.summary, "reading");
+    assert_eq!(clone.snapshot(), first);
+
+    let oversized = "x".repeat(TOOL_PRESENTATION_LIVE_PREVIEW_MAX_BYTES + 500);
+    let bounded = handle.chunk(&oversized).expect("large chunk updates bounded preview");
+    let preview = bounded.content.as_deref().expect("preview content");
+    assert_eq!(preview.len(), TOOL_PRESENTATION_LIVE_PREVIEW_MAX_BYTES);
+    assert!(preview.bytes().all(|byte| byte == b'x'));
+
+    let unicode_handle = ToolPresentationHandle::new(running_root(&call, "exec-unicode"));
+    unicode_handle.configure(ToolPresentationHints {
+        mode: ToolPresentationMode::Stream,
+        title: None,
+        summary: None,
+    });
+    let repeated = "é".repeat(3_000);
+    let unicode = unicode_handle
+        .chunk(&repeated)
+        .expect("unicode chunk updates preview");
+    let unicode_preview = unicode.content.as_deref().expect("unicode preview");
+    assert!(unicode_preview.len() <= TOOL_PRESENTATION_LIVE_PREVIEW_MAX_BYTES);
+    assert!(unicode_preview.chars().all(|character| character == 'é'));
+
+    let before_children = handle.snapshot();
+    handle.add_child(AgentId::new("child-1"));
+    let with_child = handle.snapshot();
+    assert_eq!(
+        with_child.references,
+        vec![ToolReference::Subagent {
+            child_agent_id: AgentId::new("child-1"),
+        }]
+    );
+    assert!(with_child.revision > before_children.revision);
+    handle.add_child(AgentId::new("child-1"));
+    assert_eq!(handle.snapshot(), with_child, "duplicate child links are ignored");
+    handle.add_child(AgentId::new(""));
+    handle.add_child(AgentId::new("agent-root"));
+    assert_eq!(handle.snapshot(), with_child, "empty and self links are rejected");
+
+    let result = result_for("call-1", "read_file", "FINAL-BODY-SENTINEL", false, true);
+    let finished = owner
+        .finish(ToolPresentationStatus::Succeeded, Some(&result))
+        .expect("first finish seals");
+    assert_eq!(finished.status, ToolPresentationStatus::Succeeded);
+    assert_eq!(finished.content.as_deref(), Some("FINAL-BODY-SENTINEL"));
+    assert!(finished.truncated);
+    assert!(finished.duration_ms.is_some());
+    assert_eq!(finished.summary, "reading");
+    assert!(!finished.summary.contains("FINAL-BODY-SENTINEL"));
+    assert!(finished.revision > with_child.revision);
+    assert_eq!(handle.snapshot(), finished);
+
+    assert_eq!(
+        owner.finish(ToolPresentationStatus::Failed, None),
+        None,
+        "finish seals exactly once"
+    );
+    assert_eq!(owner.finish(ToolPresentationStatus::Running, None), None);
+    assert_eq!(handle.chunk("late chunk"), None);
+    handle.configure(ToolPresentationHints {
+        mode: ToolPresentationMode::Inline,
+        title: Some("Late".to_string()),
+        summary: Some("late".to_string()),
+    });
+    handle.add_child(AgentId::new("child-late"));
+    assert_eq!(handle.snapshot(), finished, "sealed handles ignore later updates");
+}
+
+#[test]
+fn owner_rejects_running_and_clones_share_the_only_sealing_capability() {
+    let call = tool_call("call-owner", "read_file");
+    let initial = running_root(&call, "exec-owner");
+    let owner = ToolPresentationOwner::new(initial.clone());
+    let handle = owner.handle();
+    let owner_clone = owner.clone();
+
+    assert!(handle.same_invocation(&owner_clone.handle()));
+    assert!(!handle.same_invocation(&ToolPresentationHandle::new(initial)));
+
+    assert_eq!(
+        owner.finish(ToolPresentationStatus::Running, None),
+        None,
+        "running is rejected without sealing"
+    );
+    assert_eq!(handle.snapshot().status, ToolPresentationStatus::Running);
+    assert_eq!(handle.snapshot().duration_ms, None);
+
+    let sealed = owner_clone
+        .finish(ToolPresentationStatus::Succeeded, None)
+        .expect("terminal status seals once");
+    assert_eq!(sealed.status, ToolPresentationStatus::Succeeded);
+    assert_eq!(handle.snapshot(), sealed);
+    assert_eq!(
+        owner.finish(ToolPresentationStatus::Failed, None),
+        None,
+        "only one terminal seal succeeds across owner clones"
+    );
+    assert_eq!(handle.snapshot(), sealed);
+}
+
+#[test]
+fn reference_and_unknown_settlement_never_copy_or_invent_a_body() {
+    let call = tool_call("call-ref", "spawn_subagent");
+    let owner = ToolPresentationOwner::new(running_root(&call, "exec-ref"));
+    let handle = owner.handle();
+    handle.configure(ToolPresentationHints {
+        mode: ToolPresentationMode::Reference,
+        title: Some("Spawn".to_string()),
+        summary: Some("spawn".to_string()),
+    });
+    assert_eq!(handle.chunk("bridge streaming body"), None);
+    assert_eq!(handle.snapshot().content, None);
+    let result = result_for(
+        "call-ref",
+        "spawn_subagent",
+        "canonical bridge body",
+        false,
+        false,
+    );
+    let finished = owner
+        .finish(ToolPresentationStatus::Succeeded, Some(&result))
+        .expect("reference seals");
+    assert_eq!(finished.mode, ToolPresentationMode::Reference);
+    assert_eq!(finished.content, None);
+    assert!(!finished.summary.contains("canonical bridge body"));
+    assert!(finished.duration_ms.is_some());
+
+    let unknown_call = tool_call("call-unknown", "execute_command");
+    let unknown_owner = ToolPresentationOwner::new(running_root(&unknown_call, "exec-unknown"));
+    let unknown_handle = unknown_owner.handle();
+    unknown_handle
+        .chunk("observed partial output")
+        .expect("preview updates");
+    let sealed = unknown_owner
+        .finish(ToolPresentationStatus::OutcomeUnknown, None)
+        .expect("unknown settlement seals");
+    assert_eq!(sealed.status, ToolPresentationStatus::OutcomeUnknown);
+    assert_eq!(sealed.content.as_deref(), Some("observed partial output"));
+    assert_eq!(sealed.summary, "outcome_unknown");
+    assert!(!sealed.truncated);
+    assert!(sealed.duration_ms.is_some());
+    assert_eq!(
+        unknown_owner.finish(ToolPresentationStatus::Succeeded, None),
+        None
+    );
+}
+
+#[test]
+fn accepts_requires_identity_revision_progress_and_valid_linkage() {
+    let call = tool_call("call-1", "read_file");
+    let base = running_root(&call, "exec-1");
+    let mut newer = base.clone();
+    newer.revision = 1;
+    newer.content = Some("replacement".to_string());
+    assert!(base.accepts(&newer));
+    assert!(!base.accepts(&base), "duplicate revisions are ignored");
+
+    let mut stale = base.clone();
+    stale.revision = 0;
+    stale.content = Some("stale".to_string());
+    assert!(!base.accepts(&stale));
+
+    let mut different_session = newer.clone();
+    different_session.revision = 2;
+    different_session.session_id = SessionId::new("session-other");
+    assert!(!base.accepts(&different_session));
+
+    let mut different_execution = newer.clone();
+    different_execution.revision = 2;
+    different_execution.execution_id = "exec-other".to_string();
+    assert!(!base.accepts(&different_execution));
+
+    let mut different_call = newer.clone();
+    different_call.revision = 2;
+    different_call.call_id = "call-other".to_string();
+    assert!(!base.accepts(&different_call));
+
+    let mut different_name = newer.clone();
+    different_name.revision = 2;
+    different_name.name = "write_file".to_string();
+    assert!(!base.accepts(&different_name));
+
+    let mut invalid_root_parent = newer.clone();
+    invalid_root_parent.revision = 2;
+    invalid_root_parent.parent_execution_id = Some("exec-parent".to_string());
+    assert!(!base.accepts(&invalid_root_parent));
+
+    let mut self_reference = newer.clone();
+    self_reference.revision = 2;
+    self_reference.references = vec![ToolReference::Subagent {
+        child_agent_id: AgentId::new("agent-root"),
+    }];
+    assert!(!base.accepts(&self_reference));
+
+    let mut duplicate_reference = newer.clone();
+    duplicate_reference.revision = 2;
+    duplicate_reference.references = vec![
+        ToolReference::Subagent {
+            child_agent_id: AgentId::new("child-1"),
+        },
+        ToolReference::Subagent {
+            child_agent_id: AgentId::new("child-1"),
+        },
+    ];
+    assert!(!base.accepts(&duplicate_reference));
+
+    let mut terminal = base.clone();
+    terminal.revision = 1;
+    terminal.status = ToolPresentationStatus::Succeeded;
+    let mut after_terminal = terminal.clone();
+    after_terminal.revision = 2;
+    assert!(!terminal.accepts(&after_terminal));
+
+    let child = ToolPresentation::running(
+        session_id(),
+        AgentId::new("agent-child"),
+        TurnId::new("turn-child"),
+        "exec-child".to_string(),
+        Some("exec-1".to_string()),
+        false,
+        &call,
+    );
+    let mut child_newer = child.clone();
+    child_newer.revision = 1;
+    assert!(child.accepts(&child_newer), "a linked child presentation merges");
+    let mut unlinked_child = child.clone();
+    unlinked_child.parent_execution_id = None;
+    unlinked_child.revision = 1;
+    assert!(
+        !child.accepts(&unlinked_child),
+        "parent linkage is part of execution identity"
+    );
+
+    let parentless_child = ToolPresentation::running(
+        session_id(),
+        AgentId::new("agent-child-direct"),
+        TurnId::new("turn-direct"),
+        "exec-direct".to_string(),
+        None,
+        false,
+        &call,
+    );
+    let mut parentless_newer = parentless_child.clone();
+    parentless_newer.revision = 1;
+    assert!(
+        parentless_child.accepts(&parentless_newer),
+        "a direct non-root invocation may omit a parent tool execution"
+    );
+    let mut parentless_with_parent = parentless_child.clone();
+    parentless_with_parent.parent_execution_id = Some("exec-1".to_string());
+    parentless_with_parent.revision = 1;
+    assert!(!parentless_child.accepts(&parentless_with_parent));
+}
+
+#[test]
+fn metadata_is_versioned_body_free_and_history_restores_full_bodies_except_reference() {
+    let call = tool_call("call-body", "read_file");
+    let result = result_for("call-body", "read_file", "body-sentinel", false, true);
+    let owner = ToolPresentationOwner::new(running_root(&call, "exec-body"));
+    let handle = owner.handle();
+    handle.configure(ToolPresentationHints {
+        mode: ToolPresentationMode::Stream,
+        title: Some("Read body".to_string()),
+        summary: Some("reading".to_string()),
+    });
+    let finished = owner
+        .finish(ToolPresentationStatus::Succeeded, Some(&result))
+        .expect("finish");
+
+    let mut message = DialogMessage::tool_result(&result, 42);
+    message
+        .extra
+        .insert("opaque_extension".to_string(), json!({"kept": true}));
+    finished.write_metadata(&mut message);
+    let metadata = message
+        .extra
+        .get(TOOL_PRESENTATION_KEY)
+        .expect("metadata written");
+    assert_eq!(metadata["version"], json!(1));
+    assert!(metadata.get("content").is_none());
+    assert!(
+        !serde_json::to_string(metadata)
+            .expect("serialize metadata")
+            .contains("body-sentinel"),
+        "metadata must not copy the canonical body"
+    );
+    assert_eq!(message.extra["opaque_extension"], json!({"kept": true}));
+
+    let messages = vec![
+        DialogMessage::user("input", 1),
+        DialogMessage::assistant("calling", vec![call.clone()], 2),
+        message.clone(),
+    ];
+    let history = ToolPresentation::history(&session_id(), &messages);
+    assert_eq!(history, vec![finished.clone()]);
+
+    let reference_call = tool_call("call-ref", "spawn_subagent");
+    let reference_result = result_for(
+        "call-ref",
+        "spawn_subagent",
+        "bridge-body-sentinel",
+        false,
+        false,
+    );
+    let reference_owner =
+        ToolPresentationOwner::new(running_root(&reference_call, "exec-ref"));
+    let reference_handle = reference_owner.handle();
+    reference_handle.configure(ToolPresentationHints {
+        mode: ToolPresentationMode::Reference,
+        title: Some("Child".to_string()),
+        summary: Some("spawned".to_string()),
+    });
+    let reference_finished = reference_owner
+        .finish(
+            ToolPresentationStatus::Succeeded,
+            Some(&reference_result),
+        )
+        .expect("reference finish");
+    let mut reference_message = DialogMessage::tool_result(&reference_result, 43);
+    reference_finished.write_metadata(&mut reference_message);
+    assert!(reference_message.content.contains("bridge-body-sentinel"));
+    let reference_history =
+        ToolPresentation::history(&session_id(), &[reference_message.clone()]);
+    assert_eq!(reference_history.len(), 1);
+    assert_eq!(reference_history[0], reference_finished);
+    assert_eq!(reference_history[0].content, None);
+
+    let mut mismatched_message = DialogMessage::tool_result(
+        &result_for("other-call", "read_file", "other-body", false, false),
+        44,
+    );
+    finished.write_metadata(&mut mismatched_message);
+    assert!(!mismatched_message.extra.contains_key(TOOL_PRESENTATION_KEY));
+    let fallback = ToolPresentation::history(&session_id(), &[mismatched_message]);
+    assert_eq!(fallback.len(), 1);
+    assert!(fallback[0].execution_id.starts_with("legacy-"));
+    assert_eq!(fallback[0].content.as_deref(), Some("other-body"));
+
+    let mut user_message = DialogMessage::user("not a tool result", 45);
+    finished.write_metadata(&mut user_message);
+    assert!(!user_message.extra.contains_key(TOOL_PRESENTATION_KEY));
+
+    let parentless_call = tool_call("call-direct", "read_file");
+    let parentless_result = result_for("call-direct", "read_file", "direct body", false, false);
+    let parentless_owner = ToolPresentationOwner::new(ToolPresentation::running(
+        session_id(),
+        AgentId::new("agent-child-direct"),
+        TurnId::new("turn-direct"),
+        "exec-direct".to_string(),
+        None,
+        false,
+        &parentless_call,
+    ));
+    let parentless_finished = parentless_owner
+        .finish(ToolPresentationStatus::Succeeded, Some(&parentless_result))
+        .expect("parentless direct invocation seals");
+    let mut parentless_message = DialogMessage::tool_result(&parentless_result, 46);
+    parentless_finished.write_metadata(&mut parentless_message);
+    assert!(parentless_message.extra.contains_key(TOOL_PRESENTATION_KEY));
+    assert_eq!(
+        ToolPresentation::history(&session_id(), &[parentless_message]),
+        vec![parentless_finished]
+    );
+}
+
+#[test]
+fn invalid_or_incompatible_metadata_falls_back_to_generic_legacy_projection() {
+    let session = session_id();
+    let call = tool_call("call-1", "read_file");
+    let result = result_for("call-1", "read_file", "canonical body", false, false);
+    let finished = {
+        let owner = ToolPresentationOwner::new(running_root(&call, "exec-1"));
+        owner
+            .finish(ToolPresentationStatus::Succeeded, Some(&result))
+            .expect("finish")
+    };
+    let mut message = DialogMessage::tool_result(&result, 10);
+    finished.write_metadata(&mut message);
+
+    let other_session = ToolPresentation::history(&SessionId::new("session-other"), &[message.clone()]);
+    assert_eq!(other_session.len(), 1);
+    assert!(other_session[0].execution_id.starts_with("legacy-"));
+    assert_eq!(other_session[0].content.as_deref(), Some("canonical body"));
+
+    let mut other_version = message.clone();
+    other_version.extra.insert(
+        TOOL_PRESENTATION_KEY.to_string(),
+        json!({
+            "version": 2,
+            "session_id": "session-presentation",
+            "agent_id": "agent-root",
+            "turn_id": "turn-1",
+            "execution_id": "exec-1",
+            "call_id": "call-1",
+            "name": "read_file",
+            "title": "read_file",
+            "summary": "succeeded",
+            "is_root": true,
+            "truncated": false,
+            "revision": 1,
+            "mode": "collapsible",
+            "status": "succeeded",
+            "references": []
+        }),
+    );
+    let fallback = ToolPresentation::history(&session, &[other_version]);
+    assert!(fallback[0].execution_id.starts_with("legacy-"));
+
+    let mut with_content = message.clone();
+    with_content
+        .extra
+        .get_mut(TOOL_PRESENTATION_KEY)
+        .and_then(Value::as_object_mut)
+        .expect("metadata object")
+        .insert("content".to_string(), json!("must not be stored"));
+    let fallback = ToolPresentation::history(&session, &[with_content]);
+    assert!(fallback[0].execution_id.starts_with("legacy-"));
+
+    let mut invalid_parent = message.clone();
+    invalid_parent
+        .extra
+        .get_mut(TOOL_PRESENTATION_KEY)
+        .and_then(Value::as_object_mut)
+        .expect("metadata object")
+        .insert("parent_execution_id".to_string(), json!("exec-parent"));
+    let fallback = ToolPresentation::history(&session, &[invalid_parent]);
+    assert!(fallback[0].execution_id.starts_with("legacy-"));
+    assert_eq!(fallback[0].parent_execution_id, None);
+
+    let mut wrong_call = message.clone();
+    wrong_call.tool_call_id = Some("different-call".to_string());
+    let fallback = ToolPresentation::history(&session, &[wrong_call]);
+    assert!(fallback[0].execution_id.starts_with("legacy-"));
+    assert_eq!(fallback[0].call_id, "different-call");
+}
+
+#[test]
+fn legacy_projection_identity_is_stable_across_pruning_and_keeps_repeated_call_ids_distinct() {
+    let session = session_id();
+    let mut success = DialogMessage::tool_result(
+        &result_for("same-call", "read_file", "first body", false, false),
+        10,
+    );
+    success
+        .extra
+        .insert("opaque".to_string(), json!({"kept": true}));
+    let failed = DialogMessage::tool_result(
+        &result_for("same-call", "read_file", "second body", true, false),
+        20,
+    );
+    let unknown = DialogMessage::tool_outcome_unknown("same-call".to_string(), 30);
+    let mut malformed = DialogMessage::tool_result(
+        &result_for("same-call", "read_file", "third body", false, false),
+        40,
+    );
+    malformed
+        .extra
+        .insert(TOOL_RESULT_IS_ERROR_KEY.to_string(), json!("true"));
+
+    let messages = vec![
+        DialogMessage::user("request", 1),
+        success,
+        failed,
+        unknown,
+        malformed,
+    ];
+    let history = ToolPresentation::history(&session, &messages);
+    assert_eq!(history.len(), 4);
+    for presentation in &history {
+        assert_eq!(presentation.mode, ToolPresentationMode::Collapsible);
+        assert_eq!(presentation.name, "tool");
+        assert_eq!(presentation.title, "tool");
+        assert!(presentation.is_root);
+        assert_eq!(presentation.parent_execution_id, None);
+        assert_eq!(presentation.references, Vec::new());
+        assert!(presentation.execution_id.starts_with("legacy-"));
+        assert!(!presentation.execution_id.contains("first body"));
+        assert!(!presentation.summary.contains("body"));
+    }
+    assert_eq!(
+        history
+            .iter()
+            .map(|presentation| presentation.status)
+            .collect::<Vec<_>>(),
+        vec![
+            ToolPresentationStatus::Succeeded,
+            ToolPresentationStatus::Failed,
+            ToolPresentationStatus::OutcomeUnknown,
+            ToolPresentationStatus::Succeeded,
+        ]
+    );
+    assert_eq!(history[0].content.as_deref(), Some("first body"));
+    assert_eq!(history[1].content.as_deref(), Some("second body"));
+    assert_eq!(
+        history[2].content.as_deref(),
+        Some("No tool outcome was observed; side effects may have occurred.")
+    );
+    assert_eq!(history[3].content.as_deref(), Some("third body"));
+    let unique: HashSet<&str> = history
+        .iter()
+        .map(|presentation| presentation.execution_id.as_str())
+        .collect();
+    assert_eq!(unique.len(), 4, "repeated call IDs remain distinct");
+
+    let pruned = ToolPresentation::history(&session, &messages[2..]);
+    assert_eq!(pruned.len(), 3);
+    assert_eq!(pruned[0].execution_id, history[1].execution_id);
+    assert_eq!(pruned[1].execution_id, history[2].execution_id);
+    assert_eq!(pruned[2].execution_id, history[3].execution_id);
+
+    let empty = ToolPresentation::history(&session, &[]);
+    assert!(empty.is_empty());
+    let non_tool = ToolPresentation::history(
+        &session,
+        &[DialogMessage::assistant("answer", Vec::new(), 1)],
+    );
+    assert!(non_tool.is_empty());
+}
+
+#[test]
+fn pages_bind_cursors_to_stable_identities_and_reject_stale_or_invalid_limits() {
+    let rows: Vec<ToolPresentation> = (1..=5)
+        .map(|index| {
+            finished_root(
+                &format!("call-{index}"),
+                "read_file",
+                &format!("exec-{index}"),
+                &format!("body-{index}"),
+            )
+        })
+        .collect();
+    let ids = |items: &[ToolPresentation]| -> Vec<String> {
+        items
+            .iter()
+            .map(|presentation| presentation.execution_id.clone())
+            .collect()
+    };
+
+    let first = tool_presentation_page(&rows, None, 2).expect("first page");
+    assert_eq!(ids(&first.items), vec!["exec-1", "exec-2"]);
+    assert_eq!(first.next_cursor.as_deref(), Some("exec-2"));
+    assert!(first.items.iter().all(|item| item.content.is_none()));
+
+    let second =
+        tool_presentation_page(&rows, first.next_cursor.as_deref(), 2).expect("second page");
+    assert_eq!(ids(&second.items), vec!["exec-3", "exec-4"]);
+    assert_eq!(second.next_cursor.as_deref(), Some("exec-4"));
+    assert!(second.items.iter().all(|item| item.content.is_none()));
+
+    let third =
+        tool_presentation_page(&rows, second.next_cursor.as_deref(), 2).expect("third page");
+    assert_eq!(ids(&third.items), vec!["exec-5"]);
+    assert_eq!(third.next_cursor, None);
+    assert!(third.items.iter().all(|item| item.content.is_none()));
+
+    let after_last = tool_presentation_page(&rows, Some("exec-5"), 2).expect("after last row");
+    assert!(after_last.items.is_empty());
+    assert_eq!(after_last.next_cursor, None);
+
+    for invalid_limit in [0, TOOL_PRESENTATION_PAGE_MAX_LIMIT + 1] {
+        assert!(tool_presentation_page(&rows, None, invalid_limit).is_err());
+    }
+    assert!(tool_presentation_page(&rows, Some("missing"), 2).is_err());
+    assert!(tool_presentation_page(&rows, Some(""), 2).is_err());
+    assert!(tool_presentation_page(&[], Some("exec-1"), 2).is_err());
+    let empty = tool_presentation_page(&[], None, 2).expect("empty page");
+    assert!(empty.items.is_empty());
+    assert_eq!(empty.next_cursor, None);
+
+    let pruned = &rows[2..];
+    assert!(
+        tool_presentation_page(pruned, Some("exec-1"), 2).is_err(),
+        "a cursor naming a pruned row is stale rather than an offset"
+    );
+    let resumed =
+        tool_presentation_page(pruned, None, 2).expect("resumed page over pruned view");
+    assert_eq!(ids(&resumed.items), vec!["exec-3", "exec-4"]);
+    assert!(resumed.items.iter().all(|item| item.content.is_none()));
+    let continued = tool_presentation_page(
+        pruned,
+        resumed.next_cursor.as_deref(),
+        2,
+    )
+    .expect("identity cursor continues after pruning");
+    assert_eq!(ids(&continued.items), vec!["exec-5"]);
+    assert!(continued.items.iter().all(|item| item.content.is_none()));
+
+    let session = session_id();
+    let legacy_messages = vec![
+        DialogMessage::tool_result(&result_for("call-a", "x", "a", false, false), 1),
+        DialogMessage::tool_result(&result_for("call-b", "x", "b", false, false), 2),
+        DialogMessage::tool_result(&result_for("call-c", "x", "c", false, false), 3),
+    ];
+    let legacy_rows = ToolPresentation::history(&session, &legacy_messages);
+    let pruned_legacy = ToolPresentation::history(&session, &legacy_messages[1..]);
+    assert_eq!(
+        pruned_legacy[0].execution_id, legacy_rows[1].execution_id,
+        "legacy identities stay bound to the validated view"
+    );
+    let legacy_page = tool_presentation_page(
+        &pruned_legacy,
+        Some(legacy_rows[1].execution_id.as_str()),
+        1,
+    )
+    .expect("legacy cursor remains valid after earlier pruning");
+    assert_eq!(ids(&legacy_page.items), vec![legacy_rows[2].execution_id.clone()]);
+    assert_eq!(legacy_page.next_cursor, None);
+    assert!(legacy_page.items.iter().all(|item| item.content.is_none()));
+}
+
+#[test]
+fn detail_pages_utf8_bytes_rejects_splits_and_never_reprints_reference_bodies() {
+    let row = finished_root("call-1", "read_file", "exec-1", "aé😀z");
+    assert_eq!(row.content.as_deref().map(str::len), Some(8));
+
+    let full = tool_presentation_detail(&row, 0, TOOL_PRESENTATION_DETAIL_DEFAULT_LIMIT)
+        .expect("full detail");
+    assert_eq!(full.presentation.content.as_deref(), Some("aé😀z"));
+    assert_eq!(full.next_offset, None);
+
+    let first = tool_presentation_detail(&row, 0, 2).expect("first byte page");
+    assert_eq!(first.presentation.content.as_deref(), Some("a"));
+    assert_eq!(first.next_offset, Some(1));
+
+    let second = tool_presentation_detail(&row, 1, 2).expect("second byte page");
+    assert_eq!(second.presentation.content.as_deref(), Some("é"));
+    assert_eq!(second.next_offset, Some(3));
+
+    let third = tool_presentation_detail(&row, 3, 4).expect("third byte page");
+    assert_eq!(third.presentation.content.as_deref(), Some("😀"));
+    assert_eq!(third.next_offset, Some(7));
+
+    let fourth = tool_presentation_detail(&row, 7, 1).expect("final byte page");
+    assert_eq!(fourth.presentation.content.as_deref(), Some("z"));
+    assert_eq!(fourth.next_offset, None);
+
+    let at_end = tool_presentation_detail(&row, 8, 1).expect("offset at content end");
+    assert_eq!(at_end.presentation.content.as_deref(), Some(""));
+    assert_eq!(at_end.next_offset, None);
+
+    for offset in [2, 4, 9] {
+        assert!(
+            tool_presentation_detail(&row, offset, 4).is_err(),
+            "split codepoint or out-of-range offset is rejected"
+        );
+    }
+    for invalid_limit in [0, TOOL_PRESENTATION_DETAIL_MAX_LIMIT + 1] {
+        assert!(tool_presentation_detail(&row, 0, invalid_limit).is_err());
+    }
+
+    let mut split_limit = row.clone();
+    split_limit.content = Some("é".to_string());
+    assert!(
+        tool_presentation_detail(&split_limit, 0, 1).is_err(),
+        "a limit that cannot include the first codepoint is rejected"
+    );
+
+    let mut no_content = row.clone();
+    no_content.content = None;
+    let absent = tool_presentation_detail(&no_content, 0, 8).expect("absent content detail");
+    assert_eq!(absent.presentation.content, None);
+    assert_eq!(absent.next_offset, None);
+    assert!(tool_presentation_detail(&no_content, 1, 8).is_err());
+
+    let mut reference = row.clone();
+    reference.mode = ToolPresentationMode::Reference;
+    reference.content = Some("canonical bridge body".to_string());
+    let reference_detail =
+        tool_presentation_detail(&reference, 0, 1024).expect("reference detail");
+    assert_eq!(reference_detail.presentation.content, None);
+    assert_eq!(reference_detail.next_offset, None);
+    assert!(tool_presentation_detail(&reference, 1, 1024).is_err());
+}
+
+#[test]
+fn history_summaries_and_detail_never_copy_bodies_into_summaries() {
+    let session = session_id();
+
+    let metadata_call = tool_call("call-meta", "read_file");
+    let metadata_result = result_for("call-meta", "read_file", "aé😀z", false, true);
+    let metadata_owner = ToolPresentationOwner::new(running_root(&metadata_call, "exec-meta"));
+    let metadata_handle = metadata_owner.handle();
+    metadata_handle.configure(ToolPresentationHints {
+        mode: ToolPresentationMode::Stream,
+        title: Some("Read".to_string()),
+        summary: Some("reading".to_string()),
+    });
+    let metadata_finished = metadata_owner
+        .finish(ToolPresentationStatus::Succeeded, Some(&metadata_result))
+        .expect("metadata finish");
+    let mut metadata_message = DialogMessage::tool_result(&metadata_result, 10);
+    metadata_finished.write_metadata(&mut metadata_message);
+
+    let reference_call = tool_call("call-ref", "spawn_subagent");
+    let reference_result = result_for(
+        "call-ref",
+        "spawn_subagent",
+        "bridge-body-hidden",
+        false,
+        false,
+    );
+    let reference_owner = ToolPresentationOwner::new(running_root(&reference_call, "exec-ref"));
+    let reference_handle = reference_owner.handle();
+    reference_handle.configure(ToolPresentationHints {
+        mode: ToolPresentationMode::Reference,
+        title: Some("Child".to_string()),
+        summary: Some("spawn".to_string()),
+    });
+    let reference_finished = reference_owner
+        .finish(ToolPresentationStatus::Succeeded, Some(&reference_result))
+        .expect("reference finish");
+    let mut reference_message = DialogMessage::tool_result(&reference_result, 20);
+    reference_finished.write_metadata(&mut reference_message);
+
+    let legacy_result = result_for("call-legacy", "write_file", "legacy-body-😀", true, false);
+    let legacy_message = DialogMessage::tool_result(&legacy_result, 30);
+
+    let messages = vec![
+        DialogMessage::user("input", 1),
+        metadata_message,
+        reference_message,
+        legacy_message,
+    ];
+
+    let summaries = ToolPresentation::history_summaries(&session, &messages);
+    let history = ToolPresentation::history(&session, &messages);
+    assert_eq!(summaries.len(), 3);
+    assert_eq!(history.len(), 3);
+    assert!(
+        summaries.iter().all(|summary| summary.content.is_none()),
+        "summaries never carry canonical bodies"
+    );
+    assert_eq!(summaries[0].execution_id, metadata_finished.execution_id);
+    assert_eq!(summaries[0].status, ToolPresentationStatus::Succeeded);
+    assert!(summaries[0].truncated);
+    assert_eq!(summaries[0].title, "Read");
+    assert_eq!(summaries[1], reference_finished);
+    assert_eq!(summaries[1].content, None);
+    assert_eq!(summaries[2].execution_id, history[2].execution_id);
+    assert_eq!(summaries[2].status, ToolPresentationStatus::Failed);
+    assert!(summaries[2].execution_id.starts_with("legacy-"));
+    assert_eq!(history[0].content.as_deref(), Some("aé😀z"));
+    assert_eq!(history[1].content, None);
+    assert_eq!(history[2].content.as_deref(), Some("legacy-body-😀"));
+
+    let metadata_detail = ToolPresentation::history_detail(
+        &session,
+        &messages,
+        &metadata_finished.execution_id,
+        1,
+        2,
+    )
+    .expect("metadata detail")
+    .expect("metadata row found");
+    let expected_metadata = ToolPresentation {
+        content: Some("é".to_string()),
+        ..history[0].clone()
+    };
+    assert_eq!(metadata_detail.presentation, expected_metadata);
+    assert_eq!(metadata_detail.next_offset, Some(3));
+
+    let metadata_full = ToolPresentation::history_detail(
+        &session,
+        &messages,
+        &metadata_finished.execution_id,
+        0,
+        TOOL_PRESENTATION_DETAIL_DEFAULT_LIMIT,
+    )
+    .expect("full metadata detail")
+    .expect("metadata row found");
+    assert_eq!(metadata_full.presentation.content.as_deref(), Some("aé😀z"));
+    assert_eq!(metadata_full.next_offset, None);
+
+    let reference_detail = ToolPresentation::history_detail(
+        &session,
+        &messages,
+        &reference_finished.execution_id,
+        0,
+        TOOL_PRESENTATION_DETAIL_DEFAULT_LIMIT,
+    )
+    .expect("reference detail")
+    .expect("reference row found");
+    assert_eq!(reference_detail.presentation, reference_finished);
+    assert_eq!(reference_detail.presentation.content, None);
+    assert_eq!(reference_detail.next_offset, None);
+    assert!(ToolPresentation::history_detail(
+        &session,
+        &messages,
+        &reference_finished.execution_id,
+        1,
+        TOOL_PRESENTATION_DETAIL_DEFAULT_LIMIT,
+    )
+    .is_err());
+
+    let legacy_id = history[2].execution_id.as_str();
+    let legacy_detail = ToolPresentation::history_detail(&session, &messages, legacy_id, 0, 6)
+        .expect("legacy detail")
+        .expect("legacy row found");
+    assert_eq!(legacy_detail.presentation.content.as_deref(), Some("legacy"));
+    assert_eq!(legacy_detail.next_offset, Some(6));
+    let legacy_rest = ToolPresentation::history_detail(&session, &messages, legacy_id, 6, 64)
+        .expect("legacy rest")
+        .expect("legacy row found");
+    assert_eq!(
+        legacy_rest.presentation.content.as_deref(),
+        Some("-body-😀")
+    );
+    assert_eq!(legacy_rest.next_offset, None);
+
+    assert_eq!(
+        ToolPresentation::history_detail(&session, &messages, "missing-execution", 0, 16)
+            .expect("missing row is none"),
+        None
+    );
+    for invalid_limit in [0, TOOL_PRESENTATION_DETAIL_MAX_LIMIT + 1] {
+        assert!(ToolPresentation::history_detail(
+            &session,
+            &messages,
+            &metadata_finished.execution_id,
+            0,
+            invalid_limit,
+        )
+        .is_err());
+    }
+    assert!(ToolPresentation::history_detail(
+        &session,
+        &messages,
+        legacy_id,
+        13,
+        4,
+    )
+    .is_err());
+}
