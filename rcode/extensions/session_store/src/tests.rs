@@ -527,6 +527,8 @@ async fn exercise_child_registry(
         role: Some("worker".to_string()),
         title: Some("Research child".to_string()),
         context_mode: ContextMode::ForkedSnapshot,
+        created_at: None,
+        resumed_at: None,
     };
     let second = ChildConversation {
         child_agent_id: first.child_agent_id.clone(),
@@ -534,6 +536,8 @@ async fn exercise_child_registry(
         role: Some("reviewer".to_string()),
         title: Some("Review child".to_string()),
         context_mode: ContextMode::SharedWorkspace,
+        created_at: None,
+        resumed_at: None,
     };
     let lease = store.lease_session(first_session).await.expect("first registry lease");
     assert_eq!(
@@ -588,6 +592,186 @@ async fn exercise_child_registry(
     lease.release().await.expect("release second registry lease");
     (first, second)
 }
+
+async fn exercise_child_resume(
+    store: &dyn SessionStore,
+    session_id: &SessionId,
+) -> ChildConversation {
+    store
+        .create_session(rich_meta(session_id, 100))
+        .await
+        .expect("create child resume session");
+    let registration = ChildConversation {
+        child_agent_id: AgentId::new("resumed-child"),
+        parent_agent_id: AgentId::new("resume-parent"),
+        role: Some("worker".to_string()),
+        title: Some("Resumable child".to_string()),
+        context_mode: ContextMode::ForkedSnapshot,
+        created_at: Some(100),
+        resumed_at: None,
+    };
+    let lease = store.lease_session(session_id).await.expect("lease child resume session");
+    assert!(
+        lease
+            .record_child_resume(&AgentId::new("orphan-child"), 150)
+            .await
+            .is_err(),
+        "resume updates never create an unregistered child"
+    );
+    assert!(lease
+        .register_child_conversation(&registration)
+        .await
+        .expect("register child before resume"));
+    assert!(lease
+        .record_child_resume(&registration.child_agent_id, 200)
+        .await
+        .expect("record first admitted resume"));
+
+    // Re-registering the immutable identity must not clear the mutable resume timestamp.
+    assert!(lease
+        .register_child_conversation(&registration)
+        .await
+        .expect("idempotently re-register child"));
+    let conflicting = ChildConversation {
+        created_at: Some(101),
+        ..registration.clone()
+    };
+    assert!(
+        lease.register_child_conversation(&conflicting).await.is_err(),
+        "registration cannot replace its first creation timestamp"
+    );
+    assert!(lease
+        .record_child_resume(&registration.child_agent_id, 300)
+        .await
+        .expect("record latest admitted resume"));
+
+    let expected = ChildConversation {
+        resumed_at: Some(300),
+        ..registration
+    };
+    assert_eq!(
+        lease
+            .load_child_conversation(&expected.child_agent_id)
+            .await
+            .expect("load resumed child"),
+        Some(expected.clone())
+    );
+    assert_eq!(
+        lease
+            .list_child_conversations()
+            .await
+            .expect("list resumed child")
+            .expect("official backend supports child listing"),
+        vec![expected.clone()]
+    );
+    lease.release().await.expect("release child resume lease");
+    expected
+}
+
+#[tokio::test]
+async fn memory_child_resume_updates_registered_identity() {
+    let harness = setup(memory_config()).await;
+    let session = SessionId::new("memory-child-resume");
+    let expected = exercise_child_resume(&*harness.store, &session).await;
+    let lease = harness.store.lease_session(&session).await.expect("lease resumed child");
+    assert_eq!(
+        lease
+            .load_child_conversation(&expected.child_agent_id)
+            .await
+            .expect("reload resumed child"),
+        Some(expected)
+    );
+    lease.release().await.expect("release reloaded child lease");
+}
+
+#[tokio::test]
+async fn jsonl_child_resume_is_tagged_durable_and_preserves_legacy_creation_time() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let mut config = jsonl_config(temp.path());
+    config.fsync_on_append = true;
+    let harness = setup(config.clone()).await;
+    let session = SessionId::new("jsonl-child-resume");
+    let expected = exercise_child_resume(&*harness.store, &session).await;
+
+    let legacy_registration = ChildConversation {
+        child_agent_id: AgentId::new("legacy-child"),
+        parent_agent_id: AgentId::new("resume-parent"),
+        role: None,
+        title: None,
+        context_mode: ContextMode::Isolated,
+        created_at: None,
+        resumed_at: None,
+    };
+    let lease = harness.store.lease_session(&session).await.expect("lease legacy child");
+    assert!(lease
+        .register_child_conversation(&legacy_registration)
+        .await
+        .expect("register legacy-shaped child"));
+    assert!(lease
+        .record_child_resume(&legacy_registration.child_agent_id, 400)
+        .await
+        .expect("resume legacy-shaped child"));
+    let legacy_expected = ChildConversation {
+        resumed_at: Some(400),
+        ..legacy_registration
+    };
+    assert_eq!(
+        lease
+            .load_child_conversation(&legacy_expected.child_agent_id)
+            .await
+            .expect("load resumed legacy child"),
+        Some(legacy_expected.clone())
+    );
+    lease.release().await.expect("release legacy child lease");
+
+    let registry_path = temp
+        .path()
+        .join("sessions")
+        .join(&session.0)
+        .join("children.jsonl");
+    let registry = std::fs::read(&registry_path).expect("read child registry journal");
+    let lines = std::str::from_utf8(&registry)
+        .expect("child registry UTF-8")
+        .lines()
+        .collect::<Vec<_>>();
+    assert_eq!(lines.len(), 5, "resume calls append separate journal rows");
+    let registration: Value = serde_json::from_str(lines[0]).expect("registration JSON");
+    assert!(registration.get("kind").is_none(), "registration format stays unchanged");
+    assert_eq!(registration["created_at"], 100);
+    for (line, timestamp) in [(lines[1], 200), (lines[2], 300)] {
+        let update: Value = serde_json::from_str(line).expect("tagged resume JSON");
+        assert_eq!(update["kind"], "resume");
+        assert_eq!(update["child_agent_id"], "resumed-child");
+        assert_eq!(update["resumed_at"], timestamp);
+    }
+    let legacy_row: Value = serde_json::from_str(lines[3]).expect("legacy registration JSON");
+    assert!(legacy_row.get("created_at").is_none());
+    assert!(legacy_row.get("resumed_at").is_none());
+    let legacy_update: Value = serde_json::from_str(lines[4]).expect("legacy resume JSON");
+    assert_eq!(legacy_update["kind"], "resume");
+    assert_eq!(legacy_update["child_agent_id"], "legacy-child");
+    assert_eq!(legacy_update["resumed_at"], 400);
+
+    let reopened = setup(config).await;
+    let lease = reopened.store.lease_session(&session).await.expect("reopen child journal");
+    assert_eq!(
+        lease
+            .load_child_conversation(&expected.child_agent_id)
+            .await
+            .expect("load durable resume update"),
+        Some(expected)
+    );
+    assert_eq!(
+        lease
+            .load_child_conversation(&legacy_expected.child_agent_id)
+            .await
+            .expect("load durable legacy child update"),
+        Some(legacy_expected),
+        "resume updates preserve an unknown legacy creation timestamp"
+    );
+    lease.release().await.expect("release reopened child journal lease");
+}
+
 
 
 fn rich_messages() -> Vec<DialogMessage> {
@@ -2611,6 +2795,8 @@ async fn jsonl_turn_journal_round_trips_and_is_deleted_with_session() {
         role: Some("worker".to_string()),
         title: Some("Metrics child".to_string()),
         context_mode: ContextMode::SharedWorkspace,
+        created_at: None,
+        resumed_at: None,
     };
     let lease = harness.store.lease_session(&session).await.expect("metrics child lease");
     assert!(lease.register_child_conversation(&child).await.expect("register child"));
@@ -5849,20 +6035,26 @@ async fn exercise_optional_replay_reads(
         role: Some("lower".to_string()),
         title: None,
         context_mode: ContextMode::ForkedSnapshot,
+        created_at: None,
+        resumed_at: None,
     };
     let child_upper = ChildConversation {
         child_agent_id: AgentId::new("Child-a"),
         parent_agent_id: AgentId::new("parent-upper"),
         role: Some("upper".to_string()),
-        context_mode: ContextMode::SharedWorkspace,
         title: Some("Upper child".to_string()),
+        context_mode: ContextMode::SharedWorkspace,
+        created_at: None,
+        resumed_at: None,
     };
     let child_z = ChildConversation {
         child_agent_id: AgentId::new("child-z"),
         parent_agent_id: AgentId::new("parent-z"),
         role: Some("last".to_string()),
-        context_mode: ContextMode::ForkedSnapshot,
         title: None,
+        context_mode: ContextMode::ForkedSnapshot,
+        created_at: None,
+        resumed_at: None,
     };
     let lease = store.lease_session(first_session).await.expect("lease first replay session");
     assert!(lease.register_child_conversation(&child_z).await.expect("register last child"));
@@ -5959,6 +6151,8 @@ async fn exercise_optional_replay_reads(
         role: Some("other-session".to_string()),
         context_mode: ContextMode::SharedWorkspace,
         title: None,
+        created_at: None,
+        resumed_at: None,
     };
     let lease = store.lease_session(second_session).await.expect("lease second replay session");
     assert!(
@@ -6338,6 +6532,8 @@ async fn jsonl_session_identity_fences_all_lease_entry_paths() {
             role: Some("worker".to_string()),
             context_mode: ContextMode::ForkedSnapshot,
             title: Some("Identity child".to_string()),
+            created_at: None,
+            resumed_at: None,
         })
         .await
         .expect("register exact session child"));

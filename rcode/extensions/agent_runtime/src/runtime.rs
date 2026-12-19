@@ -2888,6 +2888,8 @@ fn subagent_summary(
         role: registration.role.clone(),
         title: registration.title.clone(),
         context_mode: registration.context_mode.clone(),
+        created_at: registration.created_at,
+        resumed_at: registration.resumed_at,
         running,
         task_summary: if running { task_summary } else { None },
     }
@@ -4217,6 +4219,8 @@ mod child_inspection_tests {
             role: None,
             title: None,
             context_mode: ContextMode::Isolated,
+            created_at: None,
+            resumed_at: None,
         }
     }
 
@@ -4541,6 +4545,8 @@ mod replay_tests {
                 role: None,
                 title: None,
                 context_mode: ContextMode::Isolated,
+                created_at: None,
+                resumed_at: None,
             })
             .await
             .expect("register child");

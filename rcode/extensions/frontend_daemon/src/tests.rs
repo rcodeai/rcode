@@ -7071,6 +7071,8 @@ fn api_subagent_summary(child_agent_id: &str, parent_agent_id: &str) -> Subagent
         context_mode: ContextMode::ForkedSnapshot,
         running: true,
         task_summary: Some("Review inherited context".to_string()),
+        created_at: Some(1_234),
+        resumed_at: Some(5_678),
     }
 }
 
@@ -7143,6 +7145,8 @@ async fn session_subagents_reads_return_live_snapshots_without_side_effects() {
         serde_json::to_value(vec![summary.clone()]).expect("serialize child summary")
     );
     assert_eq!(list["result"][0]["title"], json!("Registered reviewer"));
+    assert_eq!(list["result"][0]["created_at"], json!(1_234));
+    assert_eq!(list["result"][0]["resumed_at"], json!(5_678));
 
     let view_id = client
         .send_request(
@@ -7162,6 +7166,14 @@ async fn session_subagents_reads_return_live_snapshots_without_side_effects() {
     assert_eq!(
         view_response["result"]["summary"]["title"],
         json!("Registered reviewer")
+    );
+    assert_eq!(
+        view_response["result"]["summary"]["created_at"],
+        json!(1_234)
+    );
+    assert_eq!(
+        view_response["result"]["summary"]["resumed_at"],
+        json!(5_678)
     );
     assert_eq!(
         view_response["result"]["messages"][0]["content"],
@@ -7327,6 +7339,8 @@ async fn session_subagents_reads_accept_legacy_summaries_without_titles() {
     }))
     .expect("deserialize legacy summary without title");
     assert!(summary.title.is_none());
+    assert!(summary.created_at.is_none());
+    assert!(summary.resumed_at.is_none());
     controller.set_subagents(session_id, Some(vec![summary.clone()]));
     controller.set_subagent_view(
         session_id,
@@ -7355,6 +7369,8 @@ async fn session_subagents_reads_accept_legacy_summaries_without_titles() {
     assert!(notifications.is_empty());
     assert_eq!(list["result"].as_array().map(Vec::len), Some(1));
     assert!(list["result"][0].get("title").is_none());
+    assert!(list["result"][0].get("created_at").is_none());
+    assert!(list["result"][0].get("resumed_at").is_none());
 
     let view_id = client
         .send_request(
@@ -7368,6 +7384,8 @@ async fn session_subagents_reads_accept_legacy_summaries_without_titles() {
     let (view, notifications) = client.read_until_response(view_id).await;
     assert!(notifications.is_empty());
     assert!(view["result"]["summary"].get("title").is_none());
+    assert!(view["result"]["summary"].get("created_at").is_none());
+    assert!(view["result"]["summary"].get("resumed_at").is_none());
 
     scope.request_shutdown();
     finish_run(run_task).await.expect("daemon shutdown");

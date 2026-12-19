@@ -55,8 +55,9 @@
 //! before releasing that state lock (`STR-ACC-09`).
 
 use crate::common::{
-    data_error, duplicate_session, model_metadata_is_valid, patch_session_model_meta,
-    prune_messages, released, released_lease, sort_sessions, unknown_session,
+    child_registration_matches, data_error, duplicate_session, model_metadata_is_valid,
+    patch_session_model_meta, prune_messages, released, released_lease, sort_sessions,
+    unknown_session,
 };
 use crate::id;
 use crate::locks::{shared_session_gate, KeyedLocks};
@@ -72,7 +73,7 @@ use rcode_protocol::{
     TURN_METRICS_PAGE_MAX_LIMIT,
 };
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -1123,7 +1124,7 @@ impl SessionLease for JsonlSessionLease {
     }
 
 
-    // Spec: STR-API-05
+    // Spec: PROTO-API-06, STR-API-05
     async fn register_child_conversation(
         &self,
         conversation: &ChildConversation,
@@ -1149,6 +1150,40 @@ impl SessionLease for JsonlSessionLease {
         .await
     }
 
+    // Spec: PROTO-API-06, STR-API-05
+    async fn record_child_resume(
+        &self,
+        child_agent_id: &AgentId,
+        resumed_at: u64,
+    ) -> CoreResult<bool> {
+        let operation = self.begin_operation().await?;
+        id::validate_agent_id(child_agent_id)?;
+        let journal_guard = Arc::clone(&self.journal_lock).lock_owned().await;
+        let path = self.store.child_conversations_path(&self.session_id);
+        let child_agent_id = child_agent_id.clone();
+        let encoded = serde_json::to_vec(&ChildConversationJournalRecord::Resume {
+            child_agent_id: child_agent_id.clone(),
+            resumed_at,
+        })
+        .map_err(|error| data_error(format!("failed to encode child resume update: {error}")))?;
+        let fsync = self.store.runtime.hot().fsync_on_append;
+        run_blocking(operation, move || {
+            let _journal_guard = journal_guard;
+            #[cfg(test)]
+            let appended = append_child_resume_sync(
+                &path,
+                &encoded,
+                &child_agent_id,
+                fsync,
+                None,
+            );
+            #[cfg(not(test))]
+            let appended =
+                append_child_resume_sync(&path, &encoded, &child_agent_id, fsync);
+            appended
+        })
+        .await
+    }
 
     async fn load_child_conversation(
         &self,
@@ -1172,7 +1207,6 @@ impl SessionLease for JsonlSessionLease {
         })
         .await
     }
-
 
     // Spec: STR-API-05
     async fn list_child_conversations(&self) -> CoreResult<Option<Vec<ChildConversation>>> {
@@ -1596,6 +1630,14 @@ fn capture_checkpoint_sync(
 
 const CHILD_CONVERSATIONS_PENDING_FILE: &str = ".children.jsonl.pending";
 
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum ChildConversationJournalRecord {
+    Resume {
+        child_agent_id: AgentId,
+        resumed_at: u64,
+    },
+}
 
 fn scan_child_conversations_sync<F>(
     path: &Path,
@@ -1623,7 +1665,7 @@ where
         Err(_) => return Err(data_error("children.jsonl: cannot open registry")),
     };
     let mut reader = BufReader::new(file);
-    let mut child_ids = HashSet::new();
+    let mut conversations = HashMap::<AgentId, ChildConversation>::new();
     let mut line = Vec::new();
     let mut byte_len = 0u64;
     let mut digest = fingerprint.then(Sha256::new);
@@ -1647,15 +1689,34 @@ where
         if line.is_empty() {
             return Err(data_error("children.jsonl: empty record"));
         }
-        let conversation = serde_json::from_slice::<ChildConversation>(&line)
+
+        let record = serde_json::from_slice::<serde_json::Value>(&line)
             .map_err(|_| data_error("children.jsonl: invalid record"))?;
-        id::validate_agent_id(&conversation.child_agent_id)
-            .map_err(|_| data_error("children.jsonl: invalid child agent id"))?;
-        id::validate_agent_id(&conversation.parent_agent_id)
-            .map_err(|_| data_error("children.jsonl: invalid parent agent id"))?;
-        if !child_ids.insert(conversation.child_agent_id.clone()) {
-            return Err(data_error("children.jsonl: duplicate child agent id"));
+        if record.get("kind").is_some() {
+            let ChildConversationJournalRecord::Resume { child_agent_id, resumed_at } =
+                serde_json::from_value(record)
+                    .map_err(|_| data_error("children.jsonl: invalid resume update"))?;
+            id::validate_agent_id(&child_agent_id)
+                .map_err(|_| data_error("children.jsonl: invalid child agent id"))?;
+            let conversation = conversations.get_mut(&child_agent_id).ok_or_else(|| {
+                data_error("children.jsonl: resume update references an unregistered child")
+            })?;
+            conversation.resumed_at = Some(resumed_at);
+        } else {
+            let conversation = serde_json::from_value::<ChildConversation>(record)
+                .map_err(|_| data_error("children.jsonl: invalid record"))?;
+            id::validate_agent_id(&conversation.child_agent_id)
+                .map_err(|_| data_error("children.jsonl: invalid child agent id"))?;
+            id::validate_agent_id(&conversation.parent_agent_id)
+                .map_err(|_| data_error("children.jsonl: invalid parent agent id"))?;
+            if conversations.contains_key(&conversation.child_agent_id) {
+                return Err(data_error("children.jsonl: duplicate child agent id"));
+            }
+            conversations.insert(conversation.child_agent_id.clone(), conversation);
         }
+    }
+
+    for conversation in conversations.into_values() {
         observe(conversation)?;
     }
 
@@ -1664,6 +1725,13 @@ where
         byte_len,
         sha256: digest.finalize().into(),
     }))
+}
+
+fn child_conversation_registration_matches(
+    existing: &ChildConversation,
+    candidate: &ChildConversation,
+) -> bool {
+    child_registration_matches(existing, candidate)
 }
 
 fn append_child_conversation_sync(
@@ -1681,7 +1749,7 @@ fn append_child_conversation_sync(
         Ok(())
     })?;
     if let Some(existing) = existing {
-        return if existing == *conversation {
+        return if child_conversation_registration_matches(&existing, conversation) {
             Ok(true)
         } else {
             Err(data_error(format!(
@@ -1689,6 +1757,55 @@ fn append_child_conversation_sync(
                 conversation.child_agent_id.0
             )))
         };
+    }
+    let scan_contents = |path: &Path| {
+        scan_child_conversations_contents_sync(path, true, |_| Ok(()))
+    };
+    #[cfg(test)]
+    let appended = append_journal_record_sync(
+        path,
+        CHILD_CONVERSATIONS_PENDING_FILE,
+        "children.jsonl",
+        "registry",
+        encoded,
+        fsync,
+        original,
+        scan_contents,
+        failure,
+    );
+    #[cfg(not(test))]
+    let appended = append_journal_record_sync(
+        path,
+        CHILD_CONVERSATIONS_PENDING_FILE,
+        "children.jsonl",
+        "registry",
+        encoded,
+        fsync,
+        original,
+        scan_contents,
+    );
+    appended
+}
+
+fn append_child_resume_sync(
+    path: &Path,
+    encoded: &[u8],
+    child_agent_id: &AgentId,
+    fsync: bool,
+    #[cfg(test)] failure: Option<TurnMetricsAppendFailure>,
+) -> CoreResult<bool> {
+    let mut registered = false;
+    let original = scan_child_conversations_sync(path, true, |conversation| {
+        if conversation.child_agent_id == *child_agent_id {
+            registered = true;
+        }
+        Ok(())
+    })?;
+    if !registered {
+        return Err(data_error(format!(
+            "child conversation '{}' is not registered",
+            child_agent_id.0
+        )));
     }
     let scan_contents = |path: &Path| {
         scan_child_conversations_contents_sync(path, true, |_| Ok(()))
@@ -2307,6 +2424,8 @@ mod turn_metrics_append_tests {
             role: Some("worker".to_string()),
             title: Some("Initial child".to_string()),
             context_mode: rcode_protocol::ContextMode::Isolated,
+            created_at: None,
+            resumed_at: None,
         };
         let encoded = serde_json::to_vec(&initial).expect("encode initial child");
         assert!(append_child_conversation_sync(&path, &encoded, &initial, false, None)

@@ -979,6 +979,8 @@ mod tests {
             role: Some("worker".to_string()),
             title: Some("persisted child title".to_string()),
             context_mode: ContextMode::Isolated,
+            created_at: Some(11),
+            resumed_at: Some(22),
         };
         runtime.fallback_store.replace_all(vec![FallbackSessionSnapshot {
             meta: meta.clone(),

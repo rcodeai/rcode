@@ -544,7 +544,7 @@ impl SessionLease for MemorySessionLease {
     }
 
 
-    // Spec: STR-API-05
+    // Spec: PROTO-API-06, STR-API-05
     async fn register_child_conversation(
         &self,
         conversation: &ChildConversation,
@@ -555,7 +555,9 @@ impl SessionLease for MemorySessionLease {
         let session = self.store.session(&self.session_id)?;
         let mut conversations = crate::locks::lock_or_recover(&session.child_conversations);
         match conversations.get(&conversation.child_agent_id) {
-            Some(existing) if existing == conversation => Ok(true),
+            Some(existing) if crate::common::child_registration_matches(existing, conversation) => {
+                Ok(true)
+            }
             Some(_) => Err(crate::common::data_error(format!(
                 "conflicting child conversation registration for '{}'",
                 conversation.child_agent_id.0
@@ -567,6 +569,25 @@ impl SessionLease for MemorySessionLease {
         }
     }
 
+    // Spec: PROTO-API-06, STR-API-05
+    async fn record_child_resume(
+        &self,
+        child_agent_id: &AgentId,
+        resumed_at: u64,
+    ) -> CoreResult<bool> {
+        let _state = self.open().await?;
+        id::validate_agent_id(child_agent_id)?;
+        let session = self.store.session(&self.session_id)?;
+        let mut conversations = crate::locks::lock_or_recover(&session.child_conversations);
+        let conversation = conversations.get_mut(child_agent_id).ok_or_else(|| {
+            crate::common::data_error(format!(
+                "child conversation '{}' is not registered",
+                child_agent_id.0
+            ))
+        })?;
+        conversation.resumed_at = Some(resumed_at);
+        Ok(true)
+    }
 
     // Spec: STR-API-05
     async fn load_child_conversation(
@@ -582,7 +603,6 @@ impl SessionLease for MemorySessionLease {
         Ok(conversation)
     }
 
-
     // Spec: STR-API-05
     async fn list_child_conversations(&self) -> CoreResult<Option<Vec<ChildConversation>>> {
         let _state = self.open().await?;
@@ -596,6 +616,8 @@ impl SessionLease for MemorySessionLease {
         });
         Ok(Some(conversations))
     }
+
+
 
 
     async fn load_prompt_cache(&self, agent_id: &AgentId) -> CoreResult<Vec<SessionPromptCache>> {

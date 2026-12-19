@@ -2,8 +2,8 @@
 
 use rcode_core::{CoreError, CoreResult};
 use rcode_protocol::{
-    session_metadata_keys, DialogMessage, ModelFieldPatch, ModelSpec, Role, SessionId, SessionMeta,
-    SessionModelPatch,
+    session_metadata_keys, ChildConversation, DialogMessage, ModelFieldPatch, ModelSpec, Role,
+    SessionId, SessionMeta, SessionModelPatch,
 };
 
 
@@ -27,6 +27,21 @@ pub(crate) fn duplicate_session(session_id: &SessionId) -> CoreError {
 pub(crate) fn data_error(message: impl Into<String>) -> CoreError {
     CoreError::External { extension: "session_store".to_string(), message: message.into() }
 }
+/// Compares the immutable identity fields of a child registration.
+///
+/// Resume time is updated only through the lease's explicit resume operation.
+pub(crate) fn child_registration_matches(
+    existing: &ChildConversation,
+    candidate: &ChildConversation,
+) -> bool {
+    existing.child_agent_id == candidate.child_agent_id
+        && existing.parent_agent_id == candidate.parent_agent_id
+        && existing.role == candidate.role
+        && existing.title == candidate.title
+        && existing.context_mode == candidate.context_mode
+        && existing.created_at == candidate.created_at
+}
+
 /// Checks reserved model-selection fields without changing metadata (`PROTO-API-01`, `STR-API-06`).
 pub(crate) fn model_metadata_is_valid(meta: &SessionMeta) -> bool {
     rcode_protocol::SessionModelConfig::from_metadata(&meta.metadata).is_ok()

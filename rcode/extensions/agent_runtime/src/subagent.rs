@@ -493,6 +493,12 @@ impl RuntimeCore {
             })?
         };
 
+        if requested_resume_id.is_some() {
+            let _ = lease
+                .record_child_resume(&child_agent_id, now_ms())
+                .await?;
+        }
+
         let child_scope = parent_scope.fork();
         let child_mailbox = Arc::new(AgentMailbox::new(config.mailbox_capacity));
         let child_context = AgentContextState {
@@ -535,6 +541,8 @@ impl RuntimeCore {
                     role: spec.role.clone(),
                     context_mode: spec.context_mode,
                     title: spec.name.clone().filter(|name| !name.trim().is_empty()),
+                    created_at: Some(now_ms()),
+                    resumed_at: None,
                 })
                 .await?;
         }

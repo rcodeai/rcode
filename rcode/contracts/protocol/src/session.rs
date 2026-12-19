@@ -548,6 +548,16 @@ pub trait SessionLease: Send + Sync {
     async fn register_child_conversation(&self, _child: &ChildConversation) -> CoreResult<bool> {
         Ok(false)
     }
+    /// Updates only the last resume time of an existing registration under this session lease.
+    /// Returns `false` when resume-time updates are unsupported; never creates or authorizes a
+    /// child.
+    async fn record_child_resume(
+        &self,
+        _child_agent_id: &AgentId,
+        _resumed_at: u64,
+    ) -> CoreResult<bool> {
+        Ok(false)
+    }
     /// Loads a registered child identity; `None` means unsupported or not registered.
     async fn load_child_conversation(
         &self,
@@ -884,6 +894,10 @@ pub struct ChildConversation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     pub context_mode: ContextMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resumed_at: Option<u64>,
 }
 
 /// Information about one available subagent role.

@@ -1186,6 +1186,8 @@ fn session_lease_child_conversation_methods_default_to_unsupported() {
         role: Some("writer".to_string()),
         title: None,
         context_mode: ContextMode::ForkedSnapshot,
+        created_at: None,
+        resumed_at: None,
     };
 
     assert!(
@@ -1193,11 +1195,16 @@ fn session_lease_child_conversation_methods_default_to_unsupported() {
             .expect("default child registration result"),
         "the default method reports unsupported registration"
     );
+    assert!(
+        !poll_ready(lease.record_child_resume(&child.child_agent_id, 42))
+            .expect("default child resume-time update result"),
+        "the default resume-time update reports unsupported"
+    );
     assert_eq!(
         poll_ready(lease.load_child_conversation(&child.child_agent_id))
             .expect("default child registration lookup"),
         None,
-        "the default method reports no supported or registered child"
+        "the default resume-time update must not create or authorize a child"
     );
     poll_ready(lease.release()).expect("release lease");
 }

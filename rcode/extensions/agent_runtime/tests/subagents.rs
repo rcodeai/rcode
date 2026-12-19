@@ -3520,6 +3520,7 @@ async fn resume_uses_existing_child_history_and_parent_lease() {
             ),
         );
         let store = MemoryStore::new();
+        let store_for_executor = Arc::clone(&store);
         let provider_for_executor = Arc::clone(&provider);
         let executor = FakeExecutor::new(Arc::new(
             move |scope: Scope,
@@ -3527,12 +3528,14 @@ async fn resume_uses_existing_child_history_and_parent_lease() {
                   calls: Vec<ToolCallRequest>|
                   -> BoxFuture<'static, CoreResult<Vec<ToolCallResult>>> {
                 let provider = Arc::clone(&provider_for_executor);
+                let store = Arc::clone(&store_for_executor);
                 Box::pin(async move {
                     let spawner = scope.require_service::<dyn SubagentSpawner>()?;
-                    let parent_agent = scope
+                    let parent_context = scope
                         .get_inherited(&keys::AGENT_CONTEXT)?
-                        .expect("agent context")
-                        .agent_id;
+                        .expect("agent context");
+                    let parent_agent = parent_context.agent_id.clone();
+                    let session_id = parent_context.session_id.clone();
                     let provider_calls_before_self_resume = provider.call_count();
                     let mut self_resume =
                         subagent_spec("impossible root child", ContextMode::ForkedSnapshot);
@@ -3547,23 +3550,27 @@ async fn resume_uses_existing_child_history_and_parent_lease() {
                     first.name = Some("Original child name".to_string());
                     let first_result =
                         spawner.run_subagent(&scope, None, first.clone()).await?;
-                    first.resume_agent_id = Some(first_result.child_agent_id.clone());
-                    first.task = "resumed child task".to_string();
-                    first.name = Some("Replacement child name".to_string());
-                    first.allowed_tools = Some(Vec::new());
-                    let resumed = spawner.run_subagent(&scope, None, first.clone()).await?;
-                    assert_eq!(resumed.child_agent_id, first_result.child_agent_id);
+                    let initial_registration = store
+                        .child_conversation(&session_id, &first_result.child_agent_id)
+                        .expect("initial child registration");
+                    assert!(initial_registration.created_at.is_some());
+                    assert_eq!(initial_registration.resumed_at, None);
+                    let mut resume = first.clone();
+                    resume.resume_agent_id = Some(first_result.child_agent_id.clone());
+                    resume.task = "resumed child task".to_string();
+                    resume.name = Some("Replacement child name".to_string());
+                    resume.allowed_tools = Some(Vec::new());
                     let calls_before_rejections = provider.call_count();
-                    let mut mismatch = first.clone();
+                    let mut mismatch = resume.clone();
                     mismatch.context_mode = ContextMode::SharedWorkspace;
                     assert!(spawner.run_subagent(&scope, None, mismatch).await.is_err());
-                    let mut role_mismatch = first.clone();
+                    let mut role_mismatch = resume.clone();
                     role_mismatch.role = Some("task".to_string());
                     assert!(spawner
                         .run_subagent(&scope, None, role_mismatch)
                         .await
                         .is_err());
-                    let mut unavailable_role = first.clone();
+                    let mut unavailable_role = resume.clone();
                     unavailable_role.resume_agent_id =
                         Some(rcode_protocol::AgentId::new("retired-child"));
                     unavailable_role.role = Some("retired".to_string());
@@ -3571,14 +3578,30 @@ async fn resume_uses_existing_child_history_and_parent_lease() {
                         .run_subagent(&scope, None, unavailable_role)
                         .await
                         .is_err());
-                    let mut unowned = first.clone();
+                    let mut unowned = resume.clone();
                     unowned.resume_agent_id =
                         Some(rcode_protocol::AgentId::new("unowned-child"));
                     assert!(spawner.run_subagent(&scope, None, unowned).await.is_err());
-                    let mut unknown = first.clone();
+                    let mut unknown = resume.clone();
                     unknown.resume_agent_id = Some(rcode_protocol::AgentId::new("unknown-child"));
                     assert!(spawner.run_subagent(&scope, None, unknown).await.is_err());
                     assert_eq!(provider.call_count(), calls_before_rejections);
+                    let still_unresumed = store
+                        .child_conversation(&session_id, &first_result.child_agent_id)
+                        .expect("invalid resumes do not unregister the child");
+                    assert_eq!(still_unresumed.created_at, initial_registration.created_at);
+                    assert_eq!(still_unresumed.resumed_at, None);
+                    let resumed = spawner.run_subagent(&scope, None, resume).await?;
+                    assert_eq!(resumed.child_agent_id, first_result.child_agent_id);
+                    let resumed_registration = store
+                        .child_conversation(&session_id, &first_result.child_agent_id)
+                        .expect("resumed child registration");
+                    assert_eq!(resumed_registration.created_at, initial_registration.created_at);
+                    assert!(resumed_registration.resumed_at.is_some());
+                    assert_eq!(
+                        resumed_registration.title.as_deref(),
+                        Some("Original child name")
+                    );
                     Ok(common::ok_results(&calls))
                 })
             },
@@ -3605,6 +3628,8 @@ async fn resume_uses_existing_child_history_and_parent_lease() {
                 role: None,
                 title: None,
                 context_mode: ContextMode::ForkedSnapshot,
+                created_at: None,
+                resumed_at: None,
             },
         );
         store.seed_messages(&session.session_id, &root_agent, older_history.clone());
@@ -3616,6 +3641,8 @@ async fn resume_uses_existing_child_history_and_parent_lease() {
                 role: None,
                 title: None,
                 context_mode: ContextMode::ForkedSnapshot,
+                created_at: None,
+                resumed_at: None,
             },
         );
         store.seed_child_conversation(
@@ -3626,6 +3653,8 @@ async fn resume_uses_existing_child_history_and_parent_lease() {
                 role: Some("retired".to_string()),
                 title: None,
                 context_mode: ContextMode::ForkedSnapshot,
+                created_at: None,
+                resumed_at: None,
             },
         );
         let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
@@ -4292,6 +4321,8 @@ async fn registered_empty_history_resumes_but_unknown_child_is_rejected() {
                 role: None,
                 title: None,
                 context_mode: ContextMode::Isolated,
+                created_at: None,
+                resumed_at: None,
             },
         );
         store.seed_child_conversation(
@@ -4302,6 +4333,8 @@ async fn registered_empty_history_resumes_but_unknown_child_is_rejected() {
                 role: None,
                 title: None,
                 context_mode: ContextMode::Isolated,
+                created_at: None,
+                resumed_at: None,
             },
         );
         store.seed_messages(&session.session_id, &malformed_child_id, malformed_history.clone());

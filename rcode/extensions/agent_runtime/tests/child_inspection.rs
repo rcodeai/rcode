@@ -398,6 +398,10 @@ async fn controller_lists_nested_children_and_inspects_resumed_fork_history() {
         assert_eq!(child.context_mode, ContextMode::ForkedSnapshot);
         assert_eq!(nested.context_mode, ContextMode::ForkedSnapshot);
         assert_eq!(child.title.as_deref(), Some("Original child title"));
+        assert!(child.created_at.is_some());
+        assert!(child.resumed_at.is_some());
+        assert!(nested.created_at.is_some());
+        assert_eq!(nested.resumed_at, None);
         assert_eq!(nested.title, None, "blank names do not infer titles from tasks");
 
         let child_view = harness
@@ -410,6 +414,8 @@ async fn controller_lists_nested_children_and_inspects_resumed_fork_history() {
             child_view.summary.title.as_deref(),
             Some("Original child title")
         );
+        assert_eq!(child_view.summary.created_at, child.created_at);
+        assert_eq!(child_view.summary.resumed_at, child.resumed_at);
         let child_contents = display_contents(&child_view.messages);
         for expected in [
             "older parent prompt",

@@ -645,6 +645,8 @@ mod tests {
             role: Some(" writer\trole ".to_string()),
             title: Some(" Child\n title ".to_string()),
             context_mode: ContextMode::ForkedSnapshot,
+            created_at: None,
+            resumed_at: None,
             running: true,
             task_summary: Some("task summary".to_string()),
         }

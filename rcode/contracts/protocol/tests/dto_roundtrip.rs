@@ -1345,6 +1345,8 @@ fn tool_llm_subagent_and_metrics_dtos_roundtrip() {
         role: Some("writer".to_string()),
         title: None,
         context_mode: ContextMode::ForkedSnapshot,
+        created_at: None,
+        resumed_at: None,
     });
 
     let subagent_spec_without_role_and_thinking = SubagentSpec {
@@ -1400,6 +1402,8 @@ fn child_titles_are_optional_and_legacy_wire_compatible() {
     let legacy_child: ChildConversation = serde_json::from_value(legacy_child_wire.clone())
         .expect("legacy child registration without a title must deserialize");
     assert_eq!(legacy_child.title, None);
+    assert_eq!(legacy_child.created_at, None);
+    assert_eq!(legacy_child.resumed_at, None);
     assert_eq!(
         serde_json::to_value(&legacy_child).expect("serialize legacy child registration"),
         legacy_child_wire
@@ -1437,6 +1441,8 @@ fn child_titles_are_optional_and_legacy_wire_compatible() {
     let legacy_summary: SubagentSummary = serde_json::from_value(legacy_summary_wire.clone())
         .expect("legacy subagent summary without a title must deserialize");
     assert_eq!(legacy_summary.title, None);
+    assert_eq!(legacy_summary.created_at, None);
+    assert_eq!(legacy_summary.resumed_at, None);
     assert_eq!(
         serde_json::to_value(&legacy_summary).expect("serialize legacy subagent summary"),
         legacy_summary_wire
@@ -1463,6 +1469,37 @@ fn child_titles_are_optional_and_legacy_wire_compatible() {
         serde_json::from_value::<SubagentSummary>(populated_summary_wire)
             .expect("deserialize titled subagent summary"),
         titled_summary
+    );
+    let created_at = 1_700_000_000_123;
+    let resumed_at = 1_700_000_000_456;
+    let timestamped_child = ChildConversation {
+        created_at: Some(created_at),
+        resumed_at: Some(resumed_at),
+        ..titled_child
+    };
+    let timestamped_child_wire =
+        serde_json::to_value(&timestamped_child).expect("serialize timestamped child");
+    assert_eq!(timestamped_child_wire["created_at"], json!(created_at));
+    assert_eq!(timestamped_child_wire["resumed_at"], json!(resumed_at));
+    assert_eq!(
+        serde_json::from_value::<ChildConversation>(timestamped_child_wire)
+            .expect("deserialize timestamped child"),
+        timestamped_child
+    );
+
+    let timestamped_summary = SubagentSummary {
+        created_at: Some(created_at),
+        resumed_at: Some(resumed_at),
+        ..titled_summary
+    };
+    let timestamped_summary_wire =
+        serde_json::to_value(&timestamped_summary).expect("serialize timestamped summary");
+    assert_eq!(timestamped_summary_wire["created_at"], json!(created_at));
+    assert_eq!(timestamped_summary_wire["resumed_at"], json!(resumed_at));
+    assert_eq!(
+        serde_json::from_value::<SubagentSummary>(timestamped_summary_wire)
+            .expect("deserialize timestamped summary"),
+        timestamped_summary
     );
 }
 
@@ -2466,6 +2503,8 @@ fn child_display_dtos_are_safe_and_roundtrip() {
         context_mode: ContextMode::ForkedSnapshot,
         running: true,
         task_summary: Some("Draft a concise report".to_string()),
+        created_at: None,
+        resumed_at: None,
     };
     let view = SubagentView {
         summary: summary.clone(),

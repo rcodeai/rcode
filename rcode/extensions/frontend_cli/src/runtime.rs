@@ -337,6 +337,15 @@ enum SubagentHydrationCommand {
     Refresh(SubagentHydrationRequest),
 }
 
+fn sort_subagent_summaries(children: &mut [SubagentSummary]) {
+    children.sort_by(|left, right| {
+        right
+            .resumed_at
+            .or(right.created_at)
+            .cmp(&left.resumed_at.or(left.created_at))
+    });
+}
+
 async fn load_subagent_hydration(
     controller: Option<Arc<dyn SessionController>>,
     request: SubagentHydrationRequest,
@@ -446,7 +455,7 @@ async fn load_subagent_hydration(
             *child = view.summary.clone();
         }
     }
-    children.sort_by(|left, right| left.child_agent_id.0.cmp(&right.child_agent_id.0));
+    sort_subagent_summaries(&mut children);
     SubagentHydrationResult {
         #[cfg(feature = "tui")]
         request,
@@ -9525,6 +9534,8 @@ mod transcript_isolation_tests {
             title: Some("Review requested files".to_string()),
             role: Some("worker".to_string()),
             context_mode: ContextMode::ForkedSnapshot,
+            created_at: None,
+            resumed_at: None,
             running: false,
             task_summary: Some("inspect the requested files".to_string()),
         }
@@ -9702,6 +9713,77 @@ mod transcript_isolation_tests {
         assert!(result.children.is_empty());
         assert!(result.view.is_none());
     }
+
+    #[tokio::test]
+    async fn subagent_hydration_sorts_by_latest_timestamp_stably() {
+        let scope = Scope::new_root(ConfigDocument::new());
+        let scope_id = scope.id();
+        let child = |id: &str, created_at: Option<u64>, resumed_at: Option<u64>| {
+            let mut summary = subagent_summary();
+            summary.child_agent_id = AgentId::new(id);
+            summary.created_at = created_at;
+            summary.resumed_at = resumed_at;
+            summary
+        };
+        let controller = Arc::new(HistoryController {
+            messages: Vec::new(),
+            loaded: Mutex::new(Vec::new()),
+            live_scope: Mutex::new(Some(scope_id)),
+            scope_after_list: None,
+            subagents: vec![
+                child("resumed-first", Some(1), Some(40)),
+                child("created-newest", Some(50), None),
+                child("created-equal", Some(40), None),
+                child("resumed-equal", Some(100), Some(40)),
+                child("unknown-first", None, None),
+                child("unknown-second", None, None),
+            ],
+            subagent_views: HashMap::new(),
+            tool_presentations: None,
+            #[cfg(feature = "tui")]
+            subagent_sequences: None,
+            #[cfg(feature = "tui")]
+            subagent_list_gate: None,
+            #[cfg(feature = "tui")]
+            subagent_list_started: None,
+        });
+        let service: Arc<dyn SessionController> = controller;
+        let result = load_subagent_hydration(
+            Some(service),
+            SubagentHydrationRequest {
+                focus: SubagentFocusKey {
+                    session_id: SessionId::new("s-1"),
+                    scope_id,
+                },
+                #[cfg(feature = "tui")]
+                focus_generation: 1,
+                #[cfg(feature = "tui")]
+                selection_generation: 0,
+                #[cfg(feature = "tui")]
+                revision: 1,
+                selected_child: None,
+            },
+        )
+        .await;
+
+        assert!(result.list_status == SubagentReadStatus::Available);
+        assert_eq!(
+            result
+                .children
+                .iter()
+                .map(|child| child.child_agent_id.0.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "created-newest",
+                "resumed-first",
+                "created-equal",
+                "resumed-equal",
+                "unknown-first",
+                "unknown-second",
+            ]
+        );
+    }
+
 
     #[cfg(feature = "tui")]
     #[tokio::test]

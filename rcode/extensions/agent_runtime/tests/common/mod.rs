@@ -622,6 +622,18 @@ impl MemoryStore {
             .unwrap()
             .insert((session.clone(), child.child_agent_id.clone()), child);
     }
+    pub fn child_conversation(
+        &self,
+        session: &SessionId,
+        child_agent_id: &AgentId,
+    ) -> Option<ChildConversation> {
+        self.inner
+            .children
+            .lock()
+            .unwrap()
+            .get(&(session.clone(), child_agent_id.clone()))
+            .cloned()
+    }
     pub fn seed_messages(
         &self,
         session: &SessionId,
@@ -1367,13 +1379,36 @@ impl rcode_protocol::SessionLease for MemoryLease {
         let key = (self.session_id.clone(), child.child_agent_id.clone());
         let mut children = self.inner.children.lock().unwrap();
         match children.get(&key) {
-            Some(existing) if existing == child => Ok(true),
+            Some(existing)
+                if existing.child_agent_id == child.child_agent_id
+                    && existing.parent_agent_id == child.parent_agent_id
+                    && existing.role == child.role
+                    && existing.title == child.title
+                    && existing.context_mode == child.context_mode
+                    && existing.created_at == child.created_at =>
+            {
+                Ok(true)
+            }
             Some(_) => Err(store_external("conflicting child registration".to_string())),
             None => {
                 children.insert(key, child.clone());
                 Ok(true)
             }
         }
+    }
+    async fn record_child_resume(
+        &self,
+        child_agent_id: &AgentId,
+        resumed_at: u64,
+    ) -> CoreResult<bool> {
+        self.ensure_active()?;
+        let key = (self.session_id.clone(), child_agent_id.clone());
+        let mut children = self.inner.children.lock().unwrap();
+        let child = children
+            .get_mut(&key)
+            .ok_or_else(|| store_external("child conversation is not registered".to_string()))?;
+        child.resumed_at = Some(resumed_at);
+        Ok(true)
     }
 
     async fn load_child_conversation(

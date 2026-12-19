@@ -582,7 +582,16 @@ impl SessionLease for InMemorySessionLease {
         self.with_active(|| {
             let mut children = lock_or_recover(&self.slot.child_conversations);
             match children.get(&child.child_agent_id) {
-                Some(existing) if existing == child => Ok(true),
+                Some(existing)
+                    if existing.child_agent_id == child.child_agent_id
+                        && existing.parent_agent_id == child.parent_agent_id
+                        && existing.role == child.role
+                        && existing.title == child.title
+                        && existing.context_mode == child.context_mode
+                        && existing.created_at == child.created_at =>
+                {
+                    Ok(true)
+                }
                 Some(_) => Err(external(
                     "child conversation registration conflicts".to_string(),
                 )),
@@ -591,6 +600,20 @@ impl SessionLease for InMemorySessionLease {
                     Ok(true)
                 }
             }
+        })
+    }
+    async fn record_child_resume(
+        &self,
+        child_agent_id: &AgentId,
+        resumed_at: u64,
+    ) -> CoreResult<bool> {
+        self.with_active(|| {
+            let mut children = lock_or_recover(&self.slot.child_conversations);
+            let child = children.get_mut(child_agent_id).ok_or_else(|| {
+                external("child conversation is not registered".to_string())
+            })?;
+            child.resumed_at = Some(resumed_at);
+            Ok(true)
         })
     }
 
@@ -1988,6 +2011,8 @@ mod tests {
             role: None,
             title: None,
             context_mode: rcode_protocol::ContextMode::Isolated,
+            created_at: Some(1),
+            resumed_at: None,
         };
         let child_a = ChildConversation {
             child_agent_id: AgentId::new("child-a"),
@@ -1995,6 +2020,8 @@ mod tests {
             role: None,
             title: None,
             context_mode: rcode_protocol::ContextMode::Isolated,
+            created_at: Some(2),
+            resumed_at: None,
         };
         assert!(lease
             .register_child_conversation(&child_z)
@@ -2009,7 +2036,22 @@ mod tests {
             .await
             .expect("list children")
             .expect("fallback supports child listing");
-        assert_eq!(listed, vec![child_a, child_z]);
+        assert_eq!(listed, vec![child_a.clone(), child_z.clone()]);
+        assert!(lease
+            .record_child_resume(&child_a.child_agent_id, 7)
+            .await
+            .expect("record child resume"));
+        assert!(lease
+            .register_child_conversation(&child_a)
+            .await
+            .expect("identical registration remains idempotent"));
+        let resumed_child = lease
+            .load_child_conversation(&child_a.child_agent_id)
+            .await
+            .expect("load resumed child")
+            .expect("child remains registered");
+        assert_eq!(resumed_child.created_at, Some(2));
+        assert_eq!(resumed_child.resumed_at, Some(7));
 
         let excessive_ids =
             vec!["ignored".to_string(); MAX_TURN_METRICS_RECORD_IDS + 1];

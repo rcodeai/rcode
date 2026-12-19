@@ -697,14 +697,25 @@ async fn memory_checkpoint_v2_round_trips_child_conversations_and_accepts_legacy
     let harness = setup(memory_document(None)).await;
     let session = SessionId::new("memory-child-conversation");
     create_session(&harness.store, rich_meta(&session, 100)).await;
-    let conversation = ChildConversation {
+    let mut conversation = ChildConversation {
         child_agent_id: AgentId::new(SUB_AGENT),
         parent_agent_id: AgentId::new(ROOT_AGENT),
         role: Some("worker".to_string()),
         context_mode: ContextMode::ForkedSnapshot,
         title: Some("Worker title".to_string()),
+        created_at: Some(100),
+        resumed_at: None,
     };
     register_child_conversation(&harness.store, &session, &conversation).await;
+    let resume_lease = must_complete(harness.store.lease_session(&session))
+        .await
+        .expect("lease for child resume");
+    assert!(resume_lease
+        .record_child_resume(&conversation.child_agent_id, 500)
+        .await
+        .expect("record checkpointed child resume"));
+    must_complete(resume_lease.release()).await.expect("release child resume lease");
+    conversation.resumed_at = Some(500);
 
     let payload = capture_payload(&harness).await;
     assert_eq!(
@@ -1662,14 +1673,25 @@ async fn jsonl_checkpoint_captures_and_preflights_child_registry() {
     let session = SessionId::new("jsonl-child-registry");
     let meta = rich_meta(&session, 100);
     create_session(&jsonl.harness.store, meta.clone()).await;
-    let conversation = ChildConversation {
+    let mut conversation = ChildConversation {
         child_agent_id: AgentId::new(SUB_AGENT),
         parent_agent_id: AgentId::new(ROOT_AGENT),
         role: Some("worker".to_string()),
         context_mode: ContextMode::Isolated,
         title: Some("Checkpoint child".to_string()),
+        created_at: Some(100),
+        resumed_at: None,
     };
     register_child_conversation(&jsonl.harness.store, &session, &conversation).await;
+    let resume_lease = must_complete(jsonl.harness.store.lease_session(&session))
+        .await
+        .expect("lease for JSONL child resume");
+    assert!(resume_lease
+        .record_child_resume(&conversation.child_agent_id, 500)
+        .await
+        .expect("record JSONL child resume"));
+    must_complete(resume_lease.release()).await.expect("release JSONL child resume lease");
+    conversation.resumed_at = Some(500);
     register_controller(
         &jsonl.harness,
         Arc::new(MockController::new(vec![meta])),
@@ -1729,12 +1751,12 @@ async fn jsonl_checkpoint_captures_and_preflights_child_registry() {
     let newline = registry_before
         .iter()
         .position(|byte| *byte == b'\n')
-        .expect("child registry record terminator");
+        .expect("child registry registration terminator");
     let record = serde_json::from_slice::<Value>(&registry_before[..newline])
-        .expect("parse child registry record");
+        .expect("parse child registration record");
     let mut fields: Vec<_> = record
         .as_object()
-        .expect("child registry record object")
+        .expect("child registration record object")
         .iter()
         .map(|(key, value)| (key.clone(), value.clone()))
         .collect();
@@ -1745,25 +1767,44 @@ async fn jsonl_checkpoint_captures_and_preflights_child_registry() {
     }
     let reordered = serde_json::to_vec(&Value::Object(reordered_fields))
         .expect("serialize reordered child registration");
+    let mut raw_registration = conversation.clone();
+    raw_registration.resumed_at = None;
     assert_eq!(
         serde_json::from_slice::<ChildConversation>(&reordered)
             .expect("parse reordered child registration"),
-        conversation,
-        "same parsed registration with reordered fields"
+        raw_registration,
+        "the registration row retains its own timestamp while resume is a later journal record"
     );
     assert_eq!(reordered.len(), newline, "field order preserves record byte length");
     assert_ne!(
         reordered.as_slice(),
         &registry_before[..newline],
-        "field order changes registry bytes"
+        "field order changes registration bytes"
     );
     let mut drift = reordered;
-    drift.push(b'\n');
+    drift.extend_from_slice(&registry_before[newline..]);
+    assert_eq!(
+        drift.len(),
+        registry_before.len(),
+        "reordering leaves the complete journal length unchanged"
+    );
     std::fs::write(
         managed_path(jsonl.data_dir(), &session, "children.jsonl"),
         &drift,
     )
     .expect("write parsed-but-byte-different registry");
+    let lease = must_complete(jsonl.harness.store.lease_session(&session))
+        .await
+        .expect("lease reordered child registry");
+    assert_eq!(
+        lease
+            .load_child_conversation(&conversation.child_agent_id)
+            .await
+            .expect("fold reordered registration and resume record"),
+        Some(conversation.clone()),
+        "the reordered registration plus its existing resume update has unchanged semantics"
+    );
+    must_complete(lease.release()).await.expect("release reordered registry lease");
     assert_prepare_checkpoint_error(
         &jsonl.harness,
         &payload,
@@ -1797,6 +1838,8 @@ async fn jsonl_checkpoint_captures_and_preflights_child_registry() {
         role: None,
         title: None,
         context_mode: ContextMode::SharedWorkspace,
+        created_at: None,
+        resumed_at: None,
     };
     register_child_conversation(&jsonl.harness.store, &session, &later).await;
     assert_prepare_checkpoint_error(

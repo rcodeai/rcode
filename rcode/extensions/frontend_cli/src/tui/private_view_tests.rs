@@ -2291,6 +2291,8 @@ fn subagent_summary(id: &str, running: bool) -> rcode_protocol::SubagentSummary 
         title: Some("Review inherited context".to_string()),
         role: Some("researcher".to_string()),
         context_mode: rcode_protocol::ContextMode::ForkedSnapshot,
+        created_at: None,
+        resumed_at: None,
         running,
         task_summary: Some("inspect inherited context".to_string()),
     }

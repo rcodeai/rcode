@@ -135,7 +135,7 @@ Each ID-bearing request is dispatched independently after frame admission; a pen
 | `session.create` | Action | `{ title?: String, metadata?: BTreeMap<String,String>, directory?: String }` | `OperationResult<SessionMeta>`. An omitted directory uses daemon process cwd; a supplied path follows `PROTO-API-06`. Existing directories are accepted independent of transport; no process-wide cwd change. |
 | `session.list` | Read | `{}` | Existing `Vec<SessionMeta>` source/result contract: active sessions from the controller, or stored sessions from the store when the controller is absent. |
 | `session.stored.list` | Read | Strict `{}` | `Vec<{ session_id: SessionId, title: Option<String> }>`; passive safe projection through `SessionController::list_stored_sessions`. |
-| `session.subagents.list` | Read | Strict `{ session_id: SessionId }` | Current live session only. `Vec<SubagentSummary>` from `PROTO-API-06`, including nested children. Both list entries and view summaries expose the optional registered `title` per `PROTO-API-06`. |
+| `session.subagents.list` | Read | Strict `{ session_id: SessionId }` | Current live session only. `Vec<SubagentSummary>` from `PROTO-API-06`, including nested children. Both list entries and view summaries expose the optional registered `title`, `created_at` and `resumed_at` per `PROTO-API-06`. |
 | `session.subagents.view` | Read | Strict `{ session_id: SessionId, child_agent_id: AgentId }` | `SubagentView` from `PROTO-API-06` with the same display content as the CLI inspector, including inherited context and in-flight output. |
 | `session.tools.list` | Read | Private summary page (`DMN-API-06`) |
 | `session.tools.view` | Read | Private presentation detail (`DMN-API-06`) |
