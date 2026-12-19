@@ -207,6 +207,39 @@ fn rendered(rows: &[String]) -> String {
     rows.join("\n")
 }
 
+fn colored_separator_rows(buffer: &Buffer, color: Color) -> Vec<usize> {
+    (0..usize::from(buffer.area.height))
+        .filter(|&row| {
+            if buffer.area.width == 0 {
+                return false;
+            }
+            let mut horizontal = 0usize;
+            for x in 0..buffer.area.width {
+                let Some(cell) = buffer.cell((x, row as u16)) else {
+                    return false;
+                };
+                if cell.fg != color {
+                    return false;
+                }
+                match cell.symbol() {
+                    "─" => horizontal += 1,
+                    "┌" | "┐" | "└" | "┘" => {}
+                    _ => return false,
+                }
+            }
+            horizontal > 0
+        })
+        .collect()
+}
+
+fn is_separator_row_text(row: &str) -> bool {
+    !row.is_empty()
+        && row.contains('─')
+        && row
+            .chars()
+            .all(|character| matches!(character, '─' | '┌' | '┐' | '└' | '┘'))
+}
+
 fn hint_row<'a>(rows: &'a [String], hint: &str) -> &'a str {
     rows.iter()
         .find(|row| row.contains(hint))
@@ -726,6 +759,178 @@ fn one_and_two_row_overlays_show_content_first() {
             assert!(rendered(&rows).contains("Any other input closes"));
         }
     }
+}
+
+#[tokio::test]
+async fn popup_separators_follow_configured_color_and_keep_body_usable() {
+    const SEPARATOR: Color = Color::Rgb(0x12, 0xAB, 0x34);
+    let mut config = CliConfig::default();
+    config.divider_color = "#12AB34".to_string();
+
+    // Child inspector: pinned title / separator / scrollable body / separator / footer.
+    let (mut surface, _) = test_surface(&config, 80, 18);
+    let summary = subagent_summary("child-separator", true);
+    let view = rcode_protocol::SubagentView {
+        summary,
+        messages: (0..40)
+            .map(|index| {
+                subagent_message(
+                    rcode_protocol::Role::System,
+                    &format!("CHILD-BODY-{index:02}"),
+                )
+            })
+            .collect(),
+        live: Vec::new(),
+        metrics: Vec::new(),
+        truncated: false,
+    };
+    surface.set_subagents(std::slice::from_ref(&view.summary));
+    surface.begin_subagent(&view.summary.child_agent_id);
+    surface.show_subagent(&view);
+
+    let rows = draw_rows(&mut surface);
+    let buffer = surface.terminal.backend().buffer();
+    let separator_rows = colored_separator_rows(buffer, SEPARATOR);
+    let title_row = rows
+        .iter()
+        .position(|row| row.contains("researcher · child-separator"))
+        .expect("pinned child title is visible");
+    let task_row = rows
+        .iter()
+        .position(|row| row.contains("Task: inspect inherited context"))
+        .expect("pinned child task is visible");
+    let footer_row = rows
+        .iter()
+        .position(|row| row.contains("Tab/Shift+Tab"))
+        .expect("child footer hint is visible");
+    assert!(title_row < task_row && task_row < footer_row);
+    let popup_separators = separator_rows
+        .iter()
+        .copied()
+        .filter(|&row| row > task_row && row < footer_row)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        popup_separators.len(),
+        2,
+        "child inspector renders both themed separators around its body:\n{}",
+        rendered(&rows)
+    );
+    let (top_separator, bottom_separator) = (popup_separators[0], popup_separators[1]);
+    assert!(is_separator_row_text(&rows[top_separator]));
+    assert!(is_separator_row_text(&rows[bottom_separator]));
+    assert!(
+        rows[top_separator + 1..bottom_separator]
+            .iter()
+            .any(|row| row.contains("CHILD-BODY-")),
+        "scrollable child body sits between the separators:\n{}",
+        rendered(&rows)
+    );
+    assert!(rows[bottom_separator + 1..]
+        .join("")
+        .contains("Press Esc to close"));
+
+    let header_before = rows[..top_separator].to_vec();
+    let footer_before = rows[bottom_separator..].to_vec();
+    let body_before = rows[top_separator + 1..bottom_separator].to_vec();
+    assert_eq!(
+        process_inputs_again(&mut surface, vec![key(KeyCode::PageUp, KeyModifiers::NONE)]).await,
+        None
+    );
+    let scrolled = draw_rows(&mut surface);
+    assert_eq!(scrolled[..top_separator], header_before[..]);
+    assert_eq!(scrolled[bottom_separator..], footer_before[..]);
+    assert_ne!(scrolled[top_separator + 1..bottom_separator], body_before[..]);
+    assert_eq!(
+        colored_separator_rows(surface.terminal.backend().buffer(), SEPARATOR),
+        separator_rows
+    );
+
+    // Titleless popup: scrollable body / separator / footer, without a promoted title separator.
+    let (mut titleless, _) = test_surface(&config, 80, 12);
+    titleless
+        .model
+        .set_presentation_feedback(long_unicode_output("TITLELESS", 24));
+    let rows = draw_rows(&mut titleless);
+    let buffer = titleless.terminal.backend().buffer();
+    let separator_rows = colored_separator_rows(buffer, SEPARATOR);
+    let body_row = rows
+        .iter()
+        .position(|row| row.contains("TITLELESS-"))
+        .expect("titleless popup begins with body content");
+    let footer_row = rows
+        .iter()
+        .position(|row| row.contains("Any other input closes"))
+        .expect("titleless popup renders its footer");
+    let body_to_footer = separator_rows
+        .iter()
+        .copied()
+        .filter(|&row| body_row < row && row < footer_row)
+        .collect::<Vec<_>>();
+    assert_eq!(body_to_footer.len(), 1);
+    let bottom_separator = body_to_footer[0];
+    assert!(is_separator_row_text(&rows[bottom_separator]));
+    assert_eq!(
+        body_row,
+        separator_rows
+            .iter()
+            .copied()
+            .find(|&row| row < body_row)
+            .expect("top layout divider remains visible")
+            + 1,
+        "titleless popup has no top separator before its body:\n{}",
+        rendered(&rows)
+    );
+    let before_scroll = rows[bottom_separator..].to_vec();
+    assert_eq!(
+        process_inputs_again(
+            &mut titleless,
+            vec![key(KeyCode::PageDown, KeyModifiers::NONE)],
+        )
+        .await,
+        None
+    );
+    let scrolled = draw_rows(&mut titleless);
+    assert_eq!(scrolled[bottom_separator..], before_scroll[..]);
+    assert_ne!(scrolled[body_row..bottom_separator], rows[body_row..bottom_separator]);
+
+    // Tiny heights keep content usable and retain the bottom separator only when it fits.
+    let (mut three_rows, _) = test_surface(&config, 80, 8);
+    three_rows
+        .model
+        .set_presentation_feedback(output("TINY-BODY"));
+    let rows = draw_rows(&mut three_rows);
+    let separator_rows = colored_separator_rows(
+        three_rows.terminal.backend().buffer(),
+        SEPARATOR,
+    );
+    let body_row = rows
+        .iter()
+        .position(|row| row.contains("TINY-BODY"))
+        .expect("tiny popup keeps its body");
+    let footer_row = rows
+        .iter()
+        .position(|row| row.contains("Any other input closes"))
+        .expect("three-row popup keeps its footer");
+    let tiny_separators = separator_rows
+        .iter()
+        .copied()
+        .filter(|&row| body_row < row && row < footer_row)
+        .collect::<Vec<_>>();
+    assert_eq!(tiny_separators.len(), 1);
+    assert!(is_separator_row_text(&rows[tiny_separators[0]]));
+
+    let (mut two_rows, _) = test_surface(&config, 80, 4);
+    two_rows
+        .model
+        .set_presentation_feedback(output("TINY-BODY-TWO"));
+    let rows = draw_rows(&mut two_rows);
+    let screen = rendered(&rows);
+    assert!(screen.contains("TINY-BODY-TWO"), "{screen}");
+    assert!(screen.contains("Any other input closes"), "{screen}");
+    assert!(
+        colored_separator_rows(two_rows.terminal.backend().buffer(), SEPARATOR).is_empty(),
+        "content and footer remain usable without a separator at two rows:\n{screen}"
+    );
 }
 
 #[tokio::test]
@@ -3164,12 +3369,18 @@ async fn cli_api_07_subagent_inspection_preserves_scroll_and_routes_readonly_key
                 .position(|line| line.contains("Task: inspect inherited context"))
                 .expect("pinned child task header is visible");
             assert!(
-                screen_rows.get(task_row + 1).is_some_and(|row| row.is_empty()),
+                screen_rows
+                    .get(task_row + 1)
+                    .is_some_and(|row| is_separator_row_text(row)),
+                "a popup separator follows the pinned child task header:\n{screen}"
+            );
+            assert!(
+                screen_rows.get(task_row + 2).is_some_and(|row| row.is_empty()),
                 "the top transcript row is the anchored layout blank after {anchored_text}:\n{screen}"
             );
             assert!(
                 screen_rows
-                    .get(task_row + 2)
+                    .get(task_row + 3)
                     .is_some_and(|row| row.contains(expected_first_visible_entry.as_str())),
                 "the first visible child entry follows the anchored layout blank; expected {expected_first_visible_entry}:\n{screen}"
             );

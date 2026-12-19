@@ -1403,6 +1403,7 @@ fn is_standalone_modifier(key: &KeyEvent) -> bool {
 }
 
 struct PrivateFeedback {
+    header: Option<StyledText>,
     output: StyledText,
     notices: Vec<PrivateNotice>,
     operation_messages: Vec<PrivateOperationMessage>,
@@ -1422,6 +1423,7 @@ impl PrivateFeedback {
         policy: OverlayPolicy,
     ) -> Self {
         Self {
+            header: None,
             output,
             notices: Vec::new(),
             operation_messages: Vec::new(),
@@ -1664,6 +1666,46 @@ fn private_notice_output(text: &str, separated: bool) -> StyledText {
     output
 }
 
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct PopupVerticalLayout {
+    header_height: usize,
+    top_separator_height: usize,
+    body_height: usize,
+    bottom_separator_height: usize,
+    footer_height: usize,
+}
+
+/// Allocate a popup's header, body, and footer plus one-row separators where both
+/// sides are actually present and the body keeps at least one usable row.
+fn popup_vertical_layout(height: usize, header_rows: usize, footer_rows: usize) -> PopupVerticalLayout {
+    if height == 0 {
+        return PopupVerticalLayout::default();
+    }
+    let footer_height = footer_rows.min(height.saturating_sub(1));
+    let after_footer = height - footer_height;
+    let bottom_separator_height = usize::from(footer_height > 0 && after_footer >= 2);
+    let remaining = after_footer - bottom_separator_height;
+    let header_height = if header_rows == 0 || remaining <= 1 {
+        0
+    } else if remaining >= 3 {
+        header_rows.min(remaining - 2)
+    } else {
+        header_rows.min(remaining - 1)
+    };
+    let top_separator_height =
+        usize::from(header_height > 0 && remaining >= header_height + 2);
+    let body_height = remaining
+        .saturating_sub(header_height)
+        .saturating_sub(top_separator_height);
+    PopupVerticalLayout {
+        header_height,
+        top_separator_height,
+        body_height,
+        bottom_separator_height,
+        footer_height,
+    }
+}
 
 fn wrap_private_text(text: &str, max_width: usize) -> Vec<Range<usize>> {
     let max_width = max_width.max(1);
@@ -3478,6 +3520,21 @@ fn styled_overlay_lines(lines: Vec<(String, Style)>) -> StyledText {
     rendered
 }
 
+fn tool_overlay_header(overlay: &ToolOverlay) -> Option<StyledText> {
+    match overlay {
+        ToolOverlay::List { .. } => None,
+        ToolOverlay::Detail { presentation, .. } => {
+            let header = styled_overlay_lines(vec![(
+                crate::display::tool_presentation_header(presentation),
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            )]);
+            (!header.text.is_empty()).then_some(header)
+        }
+    }
+}
+
 fn render_tool_overlay(overlay: &ToolOverlay) -> StyledText {
     match overlay {
         ToolOverlay::List { rows, selected } => {
@@ -3510,29 +3567,20 @@ fn render_tool_overlay(overlay: &ToolOverlay) -> StyledText {
             expanded,
             selected_reference,
         } => {
-            let header_style = Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD);
             let label_style = Style::default()
                 .fg(Color::Yellow)
                 .add_modifier(Modifier::BOLD);
             let selected_style = Style::default()
                 .fg(Color::Yellow)
                 .add_modifier(Modifier::BOLD | Modifier::REVERSED);
-            let mut lines = vec![
-                (
-                    crate::display::tool_presentation_header(presentation),
-                    header_style,
+            let mut lines = vec![(
+                format!(
+                    "execution: {}",
+                    crate::display::single_line_display_text(&presentation.execution_id)
+                        .unwrap_or_else(|| presentation.execution_id.clone())
                 ),
-                (
-                    format!(
-                        "execution: {}",
-                        crate::display::single_line_display_text(&presentation.execution_id)
-                            .unwrap_or_else(|| presentation.execution_id.clone())
-                    ),
-                    Style::default(),
-                ),
-            ];
+                Style::default(),
+            )];
             if !*expanded {
                 lines.push((
                     "(collapsed; press Enter or Space to expand)".to_string(),
@@ -5716,6 +5764,7 @@ impl TuiModel {
 
     fn set_tool_overlay_feedback(&mut self, overlay: ToolOverlay) -> bool {
         let output = render_tool_overlay(&overlay);
+        let header = tool_overlay_header(&overlay);
         self.subagent_inspection = None;
         self.tool_overlay = Some(overlay);
         let policy = OverlayPolicy::new(
@@ -5723,6 +5772,7 @@ impl TuiModel {
             Some(Box::new(|_| {})),
         );
         let mut feedback = PrivateFeedback::new(output, policy);
+        feedback.header = header;
         feedback.set_hidden_notifications(&self.hidden_notifications);
         self.private_feedback = Some(feedback);
         true
@@ -5756,12 +5806,14 @@ impl TuiModel {
             return false;
         };
         let output = render_tool_overlay(overlay);
+        let header = tool_overlay_header(overlay);
         let Some(feedback) = self.private_feedback.as_mut() else {
             return false;
         };
         if feedback.pending_anchor.is_none() {
             feedback.pending_anchor = feedback.current_anchor();
         }
+        feedback.header = header;
         feedback.output = output;
         feedback.layout_dirty = true;
         true
@@ -6345,40 +6397,108 @@ impl TuiModel {
         let width = usize::from(area.width);
         let height = usize::from(area.height);
         let hint = self.private_feedback_hint(width, height);
-        let hint_height = hint.as_ref().map_or(0, |(_, rows)| rows.len());
-        let text_height = height.saturating_sub(hint_height);
-        let text_area = ratatui::layout::Rect::new(area.x, area.y, area.width, text_height as u16);
-        let feedback = self.private_feedback.as_mut().expect("private view is present");
-        feedback.ensure_layout(width, text_height);
+        let footer_height = hint.as_ref().map_or(0, |(_, rows)| rows.len());
+        let header_ranges = self
+            .private_feedback
+            .as_ref()
+            .and_then(|feedback| feedback.header.as_ref())
+            .map(|header| wrap_private_text(&header.text, width));
+        let header_rows = header_ranges.as_ref().map_or(0, Vec::len);
+        let layout = popup_vertical_layout(height, header_rows, footer_height);
         frame.render_widget(Clear, area);
-        if text_height > 0 {
-            let range = visual_row_range(feedback.rows.len(), text_height, feedback.scroll);
-            let visible = feedback
-                .rows
-                .iter()
-                .skip(range.start)
-                .take(range.end.saturating_sub(range.start))
-                .map(|row| {
-                    let output = match row.source {
-                        PrivateFeedbackSource::Result => &feedback.output,
-                        PrivateFeedbackSource::Notice(index) => {
-                            &feedback.notices[index].output
-                        }
-                        PrivateFeedbackSource::OperationMessage(index) => {
-                            &feedback.operation_messages[index].output
-                        }
-                    };
-                    private_feedback_line(output, &row.range)
-                })
-                .collect::<Vec<_>>();
-            frame.render_widget(Paragraph::new(visible), text_area);
+        if layout.header_height > 0 {
+            if let (Some(header), Some(ranges)) = (
+                self.private_feedback
+                    .as_ref()
+                    .and_then(|feedback| feedback.header.as_ref()),
+                header_ranges.as_ref(),
+            ) {
+                let lines = ranges
+                    .iter()
+                    .take(layout.header_height)
+                    .map(|range| private_feedback_line(header, range))
+                    .collect::<Vec<_>>();
+                let header_area = ratatui::layout::Rect::new(
+                    area.x,
+                    area.y,
+                    area.width,
+                    layout.header_height as u16,
+                );
+                frame.render_widget(Paragraph::new(lines), header_area);
+            }
+        }
+        if layout.top_separator_height > 0 {
+            let separator_y = area.y.saturating_add(layout.header_height as u16);
+            self.render_divider(
+                frame,
+                ratatui::layout::Rect::new(
+                    area.x,
+                    separator_y,
+                    area.width,
+                    layout.top_separator_height as u16,
+                ),
+            );
+        }
+        let body_y = area
+            .y
+            .saturating_add((layout.header_height + layout.top_separator_height) as u16);
+        if layout.bottom_separator_height > 0 {
+            let separator_y = body_y.saturating_add(layout.body_height as u16);
+            self.render_divider(
+                frame,
+                ratatui::layout::Rect::new(
+                    area.x,
+                    separator_y,
+                    area.width,
+                    layout.bottom_separator_height as u16,
+                ),
+            );
+        }
+        let body_area = ratatui::layout::Rect::new(
+            area.x,
+            body_y,
+            area.width,
+            layout.body_height as u16,
+        );
+        {
+            let feedback = self.private_feedback.as_mut().expect("private view is present");
+            feedback.ensure_layout(width, layout.body_height);
+            if layout.body_height > 0 {
+                let range = visual_row_range(
+                    feedback.rows.len(),
+                    layout.body_height,
+                    feedback.scroll,
+                );
+                let visible = feedback
+                    .rows
+                    .iter()
+                    .skip(range.start)
+                    .take(range.end.saturating_sub(range.start))
+                    .map(|row| {
+                        let output = match row.source {
+                            PrivateFeedbackSource::Result => &feedback.output,
+                            PrivateFeedbackSource::Notice(index) => {
+                                &feedback.notices[index].output
+                            }
+                            PrivateFeedbackSource::OperationMessage(index) => {
+                                &feedback.operation_messages[index].output
+                            }
+                        };
+                        private_feedback_line(output, &row.range)
+                    })
+                    .collect::<Vec<_>>();
+                frame.render_widget(Paragraph::new(visible), body_area);
+            }
         }
         if let Some((hint, hint_rows)) = hint {
+            let footer_y = area
+                .y
+                .saturating_add((height - layout.footer_height) as u16);
             let hint_area = ratatui::layout::Rect::new(
                 area.x,
-                area.y.saturating_add(text_height as u16),
+                footer_y,
                 area.width,
-                hint_height as u16,
+                layout.footer_height as u16,
             );
             let hint_style = Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD);
             let hint_lines = hint_rows
@@ -6398,82 +6518,129 @@ impl TuiModel {
         let width = usize::from(area.width);
         let height = usize::from(area.height);
         let hint = self.private_feedback_hint(width, height);
-        let hint_height = hint.as_ref().map_or(0, |(_, rows)| rows.len());
-        let text_height = height.saturating_sub(hint_height);
-        let feedback = self
-            .private_feedback
-            .as_mut()
-            .expect("subagent inspector has a private result overlay");
-        let current_notice_height = feedback.height;
-        feedback.ensure_layout(width, current_notice_height);
+        let footer_height = hint.as_ref().map_or(0, |(_, rows)| rows.len());
         let header_rows = self
             .subagent_inspection
             .as_ref()
             .expect("subagent inspector is present")
             .header_lines(width);
-        let header_height = header_rows.len().min(text_height.saturating_sub(1));
-        let notice_height = feedback
-            .rows
-            .len()
-            .min(text_height.saturating_sub(header_height.saturating_add(1)))
+        let layout = popup_vertical_layout(height, header_rows.len(), footer_height);
+        let feedback_rows = {
+            let feedback = self
+                .private_feedback
+                .as_mut()
+                .expect("subagent inspector has a private result overlay");
+            let current_notice_height = feedback.height;
+            feedback.ensure_layout(width, current_notice_height);
+            feedback.rows.len()
+        };
+        let notice_height = feedback_rows
+            .min(layout.body_height.saturating_sub(1))
             .min(MAX_SUBAGENT_NOTICE_ROWS);
-        feedback.ensure_layout(width, notice_height);
-        let notice_range = visual_row_range(feedback.rows.len(), notice_height, feedback.scroll);
-        let notice_lines = feedback
-            .rows
-            .iter()
-            .skip(notice_range.start)
-            .take(notice_range.end.saturating_sub(notice_range.start))
-            .map(|row| {
-                let output = match row.source {
-                    PrivateFeedbackSource::Result => &feedback.output,
-                    PrivateFeedbackSource::Notice(index) => &feedback.notices[index].output,
-                    PrivateFeedbackSource::OperationMessage(index) => {
-                        &feedback.operation_messages[index].output
-                    }
-                };
-                private_feedback_line(output, &row.range)
-            })
-            .collect::<Vec<_>>();
-        let transcript_height = text_height
-            .saturating_sub(header_height)
-            .saturating_sub(notice_height);
+        let transcript_height = layout.body_height.saturating_sub(notice_height);
+        {
+            let feedback = self
+                .private_feedback
+                .as_mut()
+                .expect("subagent inspector has a private result overlay");
+            feedback.ensure_layout(width, notice_height);
+        }
         frame.render_widget(Clear, area);
-        if header_height > 0 {
-            let header_area =
-                ratatui::layout::Rect::new(area.x, area.y, area.width, header_height as u16);
+        if layout.header_height > 0 {
+            let header_area = ratatui::layout::Rect::new(
+                area.x,
+                area.y,
+                area.width,
+                layout.header_height as u16,
+            );
             frame.render_widget(
-                Paragraph::new(header_rows.into_iter().take(header_height).collect::<Vec<_>>()),
+                Paragraph::new(
+                    header_rows
+                        .into_iter()
+                        .take(layout.header_height)
+                        .collect::<Vec<_>>(),
+                ),
                 header_area,
             );
         }
-        let transcript_area = ratatui::layout::Rect::new(
-            area.x,
-            area.y.saturating_add(header_height as u16),
-            area.width,
-            transcript_height as u16,
-        );
-        self.subagent_inspection
-            .as_mut()
-            .expect("subagent inspector is present")
-            .render_transcript(frame, transcript_area);
+        let body_y = area
+            .y
+            .saturating_add((layout.header_height + layout.top_separator_height) as u16);
+        if layout.top_separator_height > 0 {
+            let separator_y = area.y.saturating_add(layout.header_height as u16);
+            self.render_divider(
+                frame,
+                ratatui::layout::Rect::new(
+                    area.x,
+                    separator_y,
+                    area.width,
+                    layout.top_separator_height as u16,
+                ),
+            );
+        }
+        if transcript_height > 0 {
+            let transcript_area = ratatui::layout::Rect::new(
+                area.x,
+                body_y,
+                area.width,
+                transcript_height as u16,
+            );
+            self.subagent_inspection
+                .as_mut()
+                .expect("subagent inspector is present")
+                .render_transcript(frame, transcript_area);
+        }
         if notice_height > 0 {
             let notice_area = ratatui::layout::Rect::new(
                 area.x,
-                area.y
-                    .saturating_add(header_height as u16)
-                    .saturating_add(transcript_height as u16),
+                body_y.saturating_add(transcript_height as u16),
                 area.width,
                 notice_height as u16,
             );
+            let feedback = self
+                .private_feedback
+                .as_ref()
+                .expect("subagent inspector has a private result overlay");
+            let range = visual_row_range(feedback.rows.len(), notice_height, feedback.scroll);
+            let notice_lines = feedback
+                .rows
+                .iter()
+                .skip(range.start)
+                .take(range.end.saturating_sub(range.start))
+                .map(|row| {
+                    let output = match row.source {
+                        PrivateFeedbackSource::Result => &feedback.output,
+                        PrivateFeedbackSource::Notice(index) => &feedback.notices[index].output,
+                        PrivateFeedbackSource::OperationMessage(index) => {
+                            &feedback.operation_messages[index].output
+                        }
+                    };
+                    private_feedback_line(output, &row.range)
+                })
+                .collect::<Vec<_>>();
             frame.render_widget(Paragraph::new(notice_lines), notice_area);
         }
+        if layout.bottom_separator_height > 0 {
+            let separator_y = body_y.saturating_add(layout.body_height as u16);
+            self.render_divider(
+                frame,
+                ratatui::layout::Rect::new(
+                    area.x,
+                    separator_y,
+                    area.width,
+                    layout.bottom_separator_height as u16,
+                ),
+            );
+        }
         if let Some((hint, hint_rows)) = hint {
+            let footer_y = area
+                .y
+                .saturating_add((height - layout.footer_height) as u16);
             let hint_area = ratatui::layout::Rect::new(
                 area.x,
-                area.y.saturating_add(text_height as u16),
+                footer_y,
                 area.width,
-                hint_height as u16,
+                layout.footer_height as u16,
             );
             let hint_style = Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD);
             let hint_lines = hint_rows
@@ -7942,6 +8109,7 @@ mod tests {
         terminal
             .draw(|frame| {
                 let area = frame.area();
+                model.viewport_width = usize::from(area.width);
                 model.render_transcript(frame, area)
             })
             .expect("renders transcript to the test backend");
