@@ -10,6 +10,7 @@ use crate::config::{ConfigDocument, ConfigValidationPayload, HOOK_CONFIG_VALIDAT
 use crate::error::{CoreError, CoreResult};
 use crate::keys::HookOutcome;
 use crate::scope::Scope;
+use crate::sources::{PreparedSources, SourceContext, SourceInputs, SourcePass};
 use async_trait::async_trait;
 use std::collections::{BinaryHeap, HashSet};
 use std::sync::Arc;
@@ -26,6 +27,15 @@ pub trait Extension: Send + Sync {
     fn after(&self) -> &[&str] { &[] }
     /// REQUIRED (no default): explicit statelessness or this extension's checkpoint participant.
     fn checkpoint_participation(&self) -> CheckpointParticipation;
+    async fn prepare_source_inputs(
+        &self,
+        _scope: &Scope,
+        _inputs: &mut SourceInputs,
+    ) -> CoreResult<()> {
+        Ok(())
+    }
+
+    async fn prepare_sources(&self, _ctx: &mut SourceContext<'_>) -> CoreResult<()> { Ok(()) }
     async fn init(&self, scope: &Scope) -> CoreResult<()> { let _ = scope; Ok(()) }
     async fn post_init(&self, scope: &Scope) -> CoreResult<()> { let _ = scope; Ok(()) }
     /// Optional graceful-quiescence hook driven by `Engine` checkpoint preparation.
@@ -168,8 +178,17 @@ impl EngineBuilder {
         let mut participant_ids: Vec<String> =
             participants.iter().map(|binding| binding.id.clone()).collect();
         participant_ids.sort();
+        let source_extensions = order
+            .iter()
+            .map(|index| {
+                let extension = &extensions[*index];
+                (extension.name().to_string(), Arc::downgrade(extension))
+            })
+            .collect();
+        let root = Scope::new_root(initial_config);
+        root.register_service(Arc::new(SourcePass::new(source_extensions)))?;
         Ok(Engine {
-            root: Scope::new_root(initial_config),
+            root,
             extensions,
             order,
             participants,
@@ -292,17 +311,23 @@ pub struct Engine {
 }
 impl Engine {
     pub fn root_scope(&self) -> Scope { self.root.clone() }
+
+    fn clear_startup_source_inputs(&self) {
+        if let Some(prepared) = self.root.service::<PreparedSources>() {
+            prepared.inputs().clear_values();
+        }
+    }
     pub async fn run_lifecycle(&self) -> CoreResult<()> {
         self.init().await?;
         let run_result = self.run().await;
         let shutdown_result = self.shutdown().await;
         run_result.and(shutdown_result)
     }
-    /// Phase 1: topological init, one startup `HOOK_CONFIG_VALIDATE` pass, restart-registry
-    /// freeze, then topological `post_init`.
+    /// Phase 1: a topological `prepare_sources` pass, then topological init, one startup
+    /// `HOOK_CONFIG_VALIDATE` pass, restart-registry freeze, then topological `post_init`.
     ///
-    /// Any init, validation, or post-init failure rolls initialized extensions back in reverse
-    /// order, cancels the root token, and leaves the engine terminal `ShutDown`. A failed
+    /// Any source preparation, init, validation, or post-init failure rolls initialized extensions
+    /// back in reverse order, cancels the root token, and leaves the engine terminal `ShutDown`.
     /// startup validation leaves the config store unfrozen; `post_init` failure occurs after the
     /// freeze and still drives the normal reverse shutdown. Services, hooks, and subscriptions
     /// registered before the failure may remain visible in the cancelled root scope; external
@@ -317,6 +342,7 @@ impl Engine {
                 Ok(())
             }
             Err(error) => {
+                self.clear_startup_source_inputs();
                 for index in initialized.iter().rev() {
                     if let Err(shutdown_error) = self.extensions[*index].shutdown(&self.root).await {
                         tracing::warn!(
@@ -333,10 +359,35 @@ impl Engine {
         }
     }
     async fn startup(&self, initialized: &mut Vec<usize>) -> CoreResult<()> {
+        let source_pass = self.root.require_service::<SourcePass>()?;
+        let mut inputs = SourceInputs::default();
+        for index in &self.order {
+            let extension = &self.extensions[*index];
+            if extension
+                .prepare_source_inputs(&self.root, &mut inputs)
+                .await
+                .is_err()
+            {
+                return Err(inputs
+                    .take_failure_error(extension.name())
+                    .unwrap_or_else(|| {
+                        CoreError::Config(format!(
+                            "configuration source input preparation failed for owner '{}'; inspect this extension's source setup",
+                            extension.name()
+                        ))
+                    }));
+            }
+            inputs.clear_failure();
+        }
+        let prepared_sources = source_pass.collect(&self.root, inputs).await?;
+        self.root.register_service(Arc::new(prepared_sources))?;
+
         for index in &self.order {
             self.extensions[*index].init(&self.root).await?;
             initialized.push(*index);
         }
+
+        self.clear_startup_source_inputs();
         let snapshot = self.root.config();
         let mut payload = ConfigValidationPayload {
             current: Arc::clone(&snapshot), candidate: snapshot,

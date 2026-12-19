@@ -17,6 +17,7 @@ use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 use tokio::sync::{watch, Mutex};
 /// Schema-agnostic root configuration document (`CORE-DEC-04`).
+pub type ConfigValue = serde_json::Value;
 pub type ConfigDocument = serde_json::Map<String, serde_json::Value>;
 /// A non-empty array of object-key segments identifying one configuration value path.
 ///
@@ -361,6 +362,17 @@ impl ConfigStore {
         scope: &Scope,
         desired: ConfigDocument,
     ) -> CoreResult<ConfigReloadOutcome> {
+        self.propose_reload_with_snapshot(scope, desired)
+            .await
+            .map(|(outcome, _)| outcome)
+    }
+    /// Same transaction as `propose_reload`; on success, returns the exact active snapshot
+    /// selected inside it, including when the effective document does not change.
+    pub async fn propose_reload_with_snapshot(
+        &self,
+        scope: &Scope,
+        desired: ConfigDocument,
+    ) -> CoreResult<(ConfigReloadOutcome, Arc<ConfigSnapshot>)> {
         let _serialized = self.inner.reload.lock().await;
         if let Some(error) = self.terminal_error() {
             return Err(error);
@@ -407,6 +419,8 @@ impl ConfigStore {
         let pending_changed = previous_pending != pending;
         let effective_changed = effective.document() != current.document();
         let version = if effective_changed { desired.version } else { current.version };
+        let snapshot =
+            if effective_changed { Arc::clone(&effective) } else { Arc::clone(&current) };
         let mut panicked = None;
         if effective_changed {
             let observers = lock_or_recover(&self.inner.registry).observers.clone();
@@ -455,14 +469,14 @@ impl ConfigStore {
             (true, true) => ConfigReloadStatus::Applied,
             (false, true) => ConfigReloadStatus::Unchanged,
         };
-        Ok(ConfigReloadOutcome { status, version, pending_paths: pending })
+        Ok((ConfigReloadOutcome { status, version, pending_paths: pending }, snapshot))
     }
-    async fn reject(
+    async fn reject<T>(
         &self,
         scope: &Scope,
         active_version: u64,
         reason: String,
-    ) -> CoreResult<ConfigReloadOutcome> {
+    ) -> CoreResult<T> {
         self.publish(
             scope,
             &TOPIC_CONFIG_RELOAD_FAILED,

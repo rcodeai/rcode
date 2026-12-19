@@ -13,6 +13,7 @@ mod events;
 mod hooks;
 mod keys;
 mod scope;
+mod sources;
 mod util;
 pub use checkpoint::{
     CheckpointBackend, CheckpointData, CheckpointParticipant, CheckpointParticipation,
@@ -20,7 +21,7 @@ pub use checkpoint::{
     QuiescePhase, CHECKPOINT_FORMAT_VERSION, ROOT_PARTICIPANT_ID,
 };
 pub use config::{
-    ConfigComparator, ConfigDocument, ConfigPath, ConfigReloadFailedEvent, ConfigReloadOutcome,
+    ConfigComparator, ConfigDocument, ConfigPath, ConfigValue, ConfigReloadFailedEvent, ConfigReloadOutcome,
     ConfigReloadStatus, ConfigReloadedEvent, ConfigReloader, ConfigRestartRequiredEvent,
     ConfigSnapshot, ConfigStore, ConfigValidationPayload, InterruptSignalPayload,
     HOOK_CONFIG_VALIDATE, HOOK_SIGNAL_INTERRUPT, TOPIC_CONFIG_RELOAD_FAILED, TOPIC_CONFIG_RELOADED,
@@ -39,3 +40,4 @@ pub use keys::{
     StateKey,
 };
 pub use scope::{Scope, ScopeId};
+pub use sources::{PreparedSources, SourceContext, SourceInputs, SourcePass};

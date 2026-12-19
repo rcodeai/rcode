@@ -251,7 +251,13 @@ async fn observers_receive_previous_and_effective_in_registration_order() {
     }
 
     store.freeze_startup().unwrap();
-    let outcome = store.propose_reload(&scope, document(json!({ "value": 1 }))).await.unwrap();
+    let (outcome, snapshot) = store
+        .propose_reload_with_snapshot(&scope, document(json!({ "value": 1 })))
+        .await
+        .unwrap();
+    assert!(Arc::ptr_eq(&snapshot, &store.current()));
+    assert_eq!(snapshot.version(), outcome.version);
+    assert_eq!(snapshot.document(), &document(json!({ "value": 1 })));
     assert_eq!(outcome.status, ConfigReloadStatus::Applied);
     assert_eq!(outcome.version, 2);
 
@@ -285,27 +291,37 @@ async fn observers_skip_silent_rejected_and_pending_only_transactions() {
     store.replace_initial(document(json!({ "value": 1 }))).unwrap();
     store.declare_restart_required(path(&["restart"])).unwrap();
     store.freeze_startup().unwrap();
+    let initial_snapshot = store.current();
 
-    let outcome = store.propose_reload(&scope, document(json!({ "value": 1 }))).await.unwrap();
+    let (outcome, snapshot) = store
+        .propose_reload_with_snapshot(&scope, document(json!({ "value": 1 })))
+        .await
+        .unwrap();
     assert_eq!(outcome.status, ConfigReloadStatus::Unchanged);
+    assert!(Arc::ptr_eq(&snapshot, &initial_snapshot));
+    assert!(Arc::ptr_eq(&snapshot, &store.current()));
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 
-    let outcome = store
-        .propose_reload(&scope, document(json!({ "value": 1, "restart": 2 })))
+    let (outcome, snapshot) = store
+        .propose_reload_with_snapshot(&scope, document(json!({ "value": 1, "restart": 2 })))
         .await
         .unwrap();
     assert_eq!(outcome.status, ConfigReloadStatus::Partial);
     assert_eq!(outcome.version, 1);
     assert_eq!(outcome.pending_paths, vec![path(&["restart"])]);
+    assert!(Arc::ptr_eq(&snapshot, &initial_snapshot));
+    assert!(Arc::ptr_eq(&snapshot, &store.current()));
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 
     // A `Partial` whose effective document raw-changed invokes observers exactly once.
-    let outcome = store
-        .propose_reload(&scope, document(json!({ "value": 2, "restart": 2 })))
+    let (outcome, snapshot) = store
+        .propose_reload_with_snapshot(&scope, document(json!({ "value": 2, "restart": 2 })))
         .await
         .unwrap();
     assert_eq!(outcome.status, ConfigReloadStatus::Partial);
     assert_eq!(outcome.version, 2);
+    assert!(Arc::ptr_eq(&snapshot, &store.current()));
+    assert!(!Arc::ptr_eq(&snapshot, &initial_snapshot));
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 
     scope.hooks().register(&HOOK_CONFIG_VALIDATE, 0, reject_validation()).unwrap();

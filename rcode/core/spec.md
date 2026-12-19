@@ -42,6 +42,8 @@ pub trait Extension: Send + Sync {
     fn after(&self) -> &[&str] { &[] }
     /// REQUIRED (no default): explicit statelessness or this extension's checkpoint participant.
     fn checkpoint_participation(&self) -> CheckpointParticipation;
+    async fn prepare_source_inputs(&self, _scope: &Scope, _inputs: &mut SourceInputs) -> CoreResult<()> { Ok(()) }
+    async fn prepare_sources(&self, _ctx: &mut SourceContext<'_>) -> CoreResult<()> { Ok(()) }
     async fn init(&self, scope: &Scope) -> CoreResult<()> { Ok(()) }
     async fn post_init(&self, scope: &Scope) -> CoreResult<()> { Ok(()) }
     /// Optional graceful-quiescence hook driven by `Engine` checkpoint preparation:
@@ -95,7 +97,7 @@ pub struct Engine { /* ... */ }
 impl Engine {
     /// Convenience full lifecycle: init() -> run() -> guaranteed shutdown().
     pub async fn run_lifecycle(&self) -> CoreResult<()>;
-    /// Phase 1: topological sequential `init`, one startup `HOOK_CONFIG_VALIDATE` pass, freeze of the
+    /// Phase 1: a topological `prepare_sources` pass, then topological sequential `init`, one startup `HOOK_CONFIG_VALIDATE` pass, freeze of the
     /// restart-required config registry, sequential topological `post_init`, then the mandatory
     /// `dyn CheckpointBackend` check and two-phase restore (`CORE-API-09`, `CORE-API-10`); rolls back
     /// all initialized extensions in reverse order on any error, force-cancels the root work token,
@@ -113,6 +115,37 @@ impl Engine {
     pub fn root_scope(&self) -> Scope;
 }
 ```
+
+Source preparation (`CORE-API-01/02`): after graph checks and before any init, run all default-no-op async `prepare_source_inputs` hooks in topological order with one typed input set (duplicate types fail; no activation or graph mutation). Freeze inputs before running every extension's default-no-op async `prepare_sources` in topological order. Each receives its own non-forgeable owner context for writing typed batches into one private pass. It may await bounded I/O but cannot admit work, change the extension graph or activate resources. Abort startup on failure under normal rollback rules, before any init or shutdown callback. Core never interprets contributions or depends on a source domain.
+
+```rust
+pub struct SourceInputs { /* default-empty typed, immutable after bootstrap */ }
+impl SourceInputs {
+    /// Optional caller-only diagnostic for this input hook's failure. Core supplies
+    /// the owner and discards any raw error. Forget on success; never log or broadcast.
+    pub fn report_failure(&mut self, field: Option<&str>, reason: &'static str);
+    pub fn insert<T: Send + Sync + 'static>(&mut self, value: Arc<T>) -> CoreResult<()>;
+    pub fn get<T: Send + Sync + 'static>(&self) -> Option<Arc<T>>;
+}
+pub struct SourceContext<'a> { /* constructed only by Core */ }
+impl SourceContext<'_> {
+    pub fn scope(&self) -> &Scope;
+    pub fn owner(&self) -> &str;
+    pub fn inputs(&self) -> &SourceInputs;
+    pub fn push<T: Send + Sync + 'static>(&mut self, value: T);
+}
+pub struct PreparedSources { /* owner-tagged, typed staged writes */ }
+impl PreparedSources {
+    pub fn inputs(&self) -> &SourceInputs;
+    pub fn take<T: Send + Sync + 'static>(&self) -> Vec<(String, T)>;
+}
+pub struct SourcePass { /* ordered weak references */ }
+impl SourcePass {
+    pub async fn collect(&self, scope: &Scope, inputs: SourceInputs) -> CoreResult<PreparedSources>;
+}
+```
+
+The Engine publishes one root `SourcePass` for repeat preparation and one startup `PreparedSources` before regular init. Each collect uses isolated storage; take drains only the exact type, in insertion order. No component holds a strong reference to the Engine through this service. Only source coordinators repeat the pass, never individual writers. The hook does not replace init-time validator or restart registration. Startup retains shared typed inputs for init. Full reload coordinators supply fresh inputs directly to collect; the startup input hook does not re-run.
 
 Startup failure rollback (`CORE-API-02`): on any `init`, startup-validation, `post_init`, backend-check, or restore failure, all initialized extensions run `shutdown` in reverse order, the root work token is force-cancelled, and the `Engine` is terminal `ShutDown`; no `run` is started and no external work is ever admitted. The restart-required config registry is frozen only after a successful startup `HOOK_CONFIG_VALIDATE` pass and before `post_init`; a failed startup validation leaves it unfrozen, while a later `post_init` or restore failure occurs after the freeze and still drives the normal reverse shutdown. Core `Services`, hook handlers, `EventBus` subscriptions, and restart-path declarations registered before the failure may remain visible in the cancelled root `Scope`, and external effects performed by extensions cannot be rolled back.
 
@@ -342,6 +375,7 @@ This operation is an independent best-effort observer read, not a lossless drain
 
 ```rust
 // Spec: CORE-API-07
+pub type ConfigValue = serde_json::Value;
 pub type ConfigDocument = serde_json::Map<String, serde_json::Value>;
 
 /// A non-empty array of object-key segments identifying one configuration value path.
@@ -570,6 +604,10 @@ impl ConfigStore {
     /// `CoreError::ConfigObserverPanicked { observer_id, version }` for the committed version without
     /// exposing the panic payload. Later proposals and admissions fail with that latched error.
     pub async fn propose_reload(&self, scope: &Scope, desired: ConfigDocument) -> CoreResult<ConfigReloadOutcome>;
+    /// Same transaction; on every success return the exact active snapshot selected inside it,
+    /// even without an effective change. No extra observer, version change or event.
+    pub async fn propose_reload_with_snapshot(&self, scope: &Scope, desired: ConfigDocument)
+        -> CoreResult<(ConfigReloadOutcome, Arc<ConfigSnapshot>)>;
 }
 
 #[async_trait::async_trait]
@@ -583,7 +621,7 @@ pub trait ConfigReloader: Send + Sync {
 `ConfigStore` startup and reload semantics (`CORE-API-07`, `CORE-INV-05`, `CORE-INV-06`, `CORE-INV-07`, `CORE-INV-08`):
 
 - **Startup readiness**: `ConfigStore::new` and `Scope::new_root` create a startup-open store at version `1`. `replace_initial`, both restart-path declaration forms (`declare_restart_required` and `declare_restart_required_with_comparator`), and `register_observer` are accepted only while startup is open; `propose_reload` returns `CoreError::ConfigStoreNotReady` until `freeze_startup` succeeds. `freeze_startup` is idempotent and irreversible; after it, every startup-only method (including `register_observer`) returns `CoreError::ConfigStoreStartupClosed { operation }` naming the attempted operation. `Engine::init` freezes after every `init` and the successful startup `HOOK_CONFIG_VALIDATE` pass, immediately before `post_init`; failed startup validation leaves the store unfrozen and the engine terminal `ShutDown`. Standalone roots that do not run an `Engine` MUST call `freeze_startup` explicitly after installing and declaring their startup configuration (and registering observers) to enable reload. Reload-before-freeze and post-freeze startup-method failures are lifecycle errors: they apply nothing and publish no configuration event.
-- **Startup layering ownership**: `ConfigStore` installs only the final merged startup document via `replace_initial`. The startup precedence in `CTR-INV-04` (`Built-in Defaults < PresetDefaults (config_loader startup service) < TOML < preset-override initial config < Environment Variables < Runtime Session/Agent Overrides`) is applied by `rcode-config-loader` and preset entrypoints, not core. A preset registers the optional `PresetDefaults` service on root `Services` before `Engine::init`; only `rcode-config-loader` consumes it, reading it once during `init` and retaining its `ConfigDocument` for startup and reload merges, an absent or empty service means no preset-defaults layer, it is inert when the loader is absent, and core adds no `EngineBuilder` or `ConfigStore` API for it.
+- **Startup layering ownership**: `ConfigStore` installs only the final merged startup document via `replace_initial`. The startup precedence in `CTR-INV-04` (`Built-in Defaults < PresetDefaults (config_loader startup service) < TOML < preset-override initial config < Environment Variables < Extension Overrides < Runtime Session/Agent Overrides`) is applied by `rcode-config-loader` and preset entrypoints, not core. A preset registers the optional `PresetDefaults` service on root `Services` before `Engine::init`; only `rcode-config-loader` consumes it, reading it once during `init` and retaining its `ConfigDocument` for startup and reload merges, an absent or empty service means no preset-defaults layer, it is inert when the loader is absent, and core adds no `EngineBuilder` or `ConfigStore` API for it.
 - **Registry semantics**: restart-required paths are declared during startup (normally `Extension::init`) and are frozen thereafter; `post_init`, `run`, validators, and reload paths MUST NOT add or change them. `declare_restart_required` registers the built-in exact comparator (raw JSON deep equality, stable ID `core.exact`, absence distinct from `null`); `declare_restart_required_with_comparator` registers a stable non-empty `&'static str` comparator ID plus a `ConfigComparator` function pointer. Duplicate `(path, comparator ID)` registrations are idempotent and retain the first comparator even when a different function item is supplied; the same path with a different ID, an empty ID, an empty path, or an empty segment is rejected with `CoreError::Config` without changing the registry. Matching IDs contractually assert identical comparator semantics under the trusted-extension model. Comparators MAY encode schema/default normalization for their declared path (for example, treating an absent field as equivalent to its explicit schema default) provided they remain pure and path-local. Comparator implementations MUST be pure, deterministic, non-capturing `fn` pointers that inspect only the value at their declared path (including absence and that path's schema defaults) and MUST NOT mutate state, perform I/O, resolve filesystem paths or symlinks, block, or depend on environment/global state; they MUST return value-free errors and MUST NOT panic. Each comparison defines a path-local equivalence relation (reflexive, symmetric, transitive), so changes to unrelated paths cannot alter the result. Comparators are predicates only: they never rewrite, canonicalize, or normalize either document; an equivalent desired raw representation is applied unchanged. A path is an object-key segment array; absence and JSON `null` are distinct unless the comparator's schema semantics explicitly equate them. Nested declarations are independent markers and are not coalesced for classification or reporting. Each marker applies only to the value at its exact path; ancestor objects and sibling fields are not implicitly marked. Declarations identify schema locations, never runtime values or secrets.
 - **Desired vs. effective**: under the reload mutex, the effective candidate is the desired document with exactly those registered restart-required paths whose comparator reports the desired value non-equivalent to the active value (called *pending* for this transaction) raw-reverted to their active value: when the path exists in the active snapshot, the entire desired subtree at that path is replaced by a deep copy of the active value (creating or replacing intermediate objects as needed); when absent, the entire desired subtree is removed at that path, pruning ancestor objects that are absent in the active snapshot and empty after removal. Raw reversion is subtree-scoped, so no desired-only descendant under a reverted pending path survives—including descendants with their own registered markers—and a nested marker under a pending ancestor cannot reintroduce its desired value. Conversely, when a path's comparator reports equivalence, its raw desired value—even if the representation differs from active—remains in the effective candidate, including raw changes under a semantically equivalent ancestor; a pending nested path still raw-reverts only its own subtree while other changes under the equivalent ancestor remain. All other (unmarked and comparator-equivalent) differences remain in the effective candidate. The active snapshot never contains desired-only raw values for pending restart-required paths.
 - **Validation order and dual validation**: the full desired document is validated first: validators are invoked through `HOOK_CONFIG_VALIDATE` in ascending priority with `current` set to the active snapshot and `candidate` set to the full desired document. Only after that pass succeeds does `ConfigStore` evaluate every registered path's comparator with `(active document, desired document, path)`; any comparator `Err` rejects the entire transaction exactly like a validation failure. It then derives the effective candidate and, when the effective document raw-differs from the desired document, validates the effective document in a second pass with the same `current`; if effective and desired are raw-identical, exactly one pass runs. Each pass computes `changed_sections` by raw top-level comparison against `current`. Any comparison `Err`, validator `Err`, or `HookOutcome::ShortCircuit` rejects the entire transaction: active snapshot/version/pending set are unchanged, `TOPIC_CONFIG_RELOAD_FAILED` is published with a value-free reason, no `TOPIC_CONFIG_RESTART_REQUIRED` is published, and `Err(CoreError::ConfigReloadRejected { reason })` is returned. A comparator failure reason MAY name the path and comparator ID but MUST NOT contain configuration values, credentials, or other raw document content. Validators MUST be side-effect-free: read only immutable inputs (the payload and existing scope state/services), set `rejection_reason` at most (value-free when set), and MUST NOT mutate the store, declare paths, publish events, trigger reload/revert, retain candidate snapshots, or perform I/O.
