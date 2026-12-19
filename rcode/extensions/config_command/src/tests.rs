@@ -5,7 +5,9 @@ use rcode_config_contract::{
     OwnerDeclaration, PartialSection, PersistenceSensitivity, PresentationDeclaration,
     PresentationKey, SaveConfirmationKey, SaveWarning, SectionAbsent, SectionNull, UnknownFields,
 };
-use rcode_core::{CheckpointParticipation, ConfigDocument, ConfigResolutionContext};
+use rcode_core::{
+    CheckpointParticipation, ConfigDocument, ConfigPath, ConfigResolutionContext,
+};
 use rcode_protocol::{
     command_input_policy, parse_command, CommandCompletionContext, CommandConfirmation,
     CommandContext, CommandHistory, CommandInputPolicy, CommandInputSource, CommandInvocation,
@@ -365,6 +367,10 @@ fn confirmation_is_private_one_shot_and_bound_to_each_caller() {
         preview.output.presentation.as_ref().unwrap().target,
         PresentationTarget::Popup
     );
+    assert!(preview.output.content.contains("Staged paths:"));
+    assert!(preview.output.content.contains("frontend.theme"));
+    assert!(preview.output.content.contains("providers.token"));
+    assert!(preview.output.content.contains("Masked paths:"));
     assert!(caller.has_confirmation());
     assert!(!other_caller.has_confirmation());
 
@@ -376,20 +382,23 @@ fn confirmation_is_private_one_shot_and_bound_to_each_caller() {
     );
     assert_eq!(
         wrong_caller.output.content,
-        "No save confirmation is pending."
+        "No save confirmation is pending. Run /config save to create a preview first."
     );
     assert!(caller.has_confirmation());
 
     let confirmed = execute_line(&registry, &scope, &mut caller, "/config save confirm");
     assert_eq!(confirmed.operation_id, Some(operation_id));
     assert!(confirmed.output.is_error);
-    assert_eq!(confirmed.output.content, "Configuration save failed.");
+    assert!(confirmed.output.content.contains("active TOML file"));
     assert!(!confirmed.output.content.contains("MaskedEntry"));
     assert!(!caller.has_confirmation());
 
     let repeated = execute_line(&registry, &scope, &mut caller, "/config save confirm");
     assert_eq!(repeated.operation_id, None);
-    assert_eq!(repeated.output.content, "No save confirmation is pending.");
+    assert_eq!(
+        repeated.output.content,
+        "No save confirmation is pending. Run /config save to create a preview first."
+    );
     let state = state.lock().unwrap();
     assert_eq!(state.calls, 2);
     assert_eq!(state.save_sources, vec![source, source]);
@@ -412,7 +421,10 @@ fn a_new_config_action_supersedes_the_callers_pending_confirmation() {
     assert!(!caller.has_confirmation());
 
     let confirmed = execute_line(&registry, &scope, &mut caller, "/config save confirm");
-    assert_eq!(confirmed.output.content, "No save confirmation is pending.");
+    assert_eq!(
+        confirmed.output.content,
+        "No save confirmation is pending. Run /config save to create a preview first."
+    );
     assert_eq!(state.lock().unwrap().calls, 1);
 }
 
@@ -433,7 +445,9 @@ fn set_forwards_decoded_path_and_raw_toml_but_returns_fixed_private_feedback() {
 
     assert_eq!(result.operation_id, Some(operation_id));
     assert!(result.output.is_error);
-    assert_eq!(result.output.content, "Configuration value was rejected.");
+    assert!(result.output.content.contains("Configuration input was rejected."));
+    assert!(result.output.content.contains("Field: providers.\"a.b\""));
+    assert!(result.output.content.contains("valid TOML value"));
     assert!(!result.output.content.contains("TOPSECRET"));
     let presentation = result.output.presentation.as_ref().unwrap();
     assert_eq!(presentation.plain_text(), result.output.content);
@@ -469,7 +483,8 @@ fn unset_forwards_the_trusted_callers_source() {
 
     let result = execute_line(&registry, &scope, &mut caller, "/config unset providers.token");
 
-    assert_eq!(result.output.content, "Configuration value was rejected.");
+    assert!(result.output.content.contains("Field: providers.token"));
+    assert!(result.output.content.contains("retry /config unset"));
     assert_eq!(state.lock().unwrap().unset_source, Some(source));
 }
 
@@ -481,7 +496,7 @@ fn absent_editor_only_shows_attested_defaults_and_other_operations_are_fixed() {
     let result = block_on(presentation::show(&scope, None));
     assert_eq!(
         result.presentation.plain_text(),
-        "No safely presentable settings."
+        "Configuration loader is unavailable; only owner-attested defaults can be shown."
     );
     assert!(result.is_error);
 
@@ -489,7 +504,10 @@ fn absent_editor_only_shows_attested_defaults_and_other_operations_are_fixed() {
     let registry = config_command_registry();
     let status = execute_line(&registry, &scope, &mut caller, "/config status");
     assert!(status.output.is_error);
-    assert_eq!(status.output.content, "Configuration editor is unavailable.");
+    assert_eq!(
+        status.output.content,
+        "Configuration editor is unavailable; compose the configuration loader to use this operation."
+    );
 }
 
 fn complete_config_paths(
@@ -724,6 +742,13 @@ impl ConfigEditor for SaveEditor {
                         outcome: Ok(rcode_config_contract::SaveOutcome::ConfirmationRequired {
                             token,
                             warnings: vec![SaveWarning::MaskedEntry],
+                            paths: vec![
+                                ConfigPath::new(["frontend", "theme"]).unwrap(),
+                                ConfigPath::new(["providers", "token"]).unwrap(),
+                            ],
+                            masked_paths: vec![
+                                ConfigPath::new(["providers", "token"]).unwrap(),
+                            ],
                         }),
                     }
                 }

@@ -93,7 +93,7 @@ The sole shared hook is `CONFIG_CONTRACT_PRESENTATION`, keyed by `config_contrac
 | `PresentationRequest` | Public `view` and selected `metadata` |
 | `Disclosure<T>` | `Known(T)`, `Withheld` |
 | `SafeDisplayValue` | Owner-projected text via `from_owner_projection`; render via `as_str()` only |
-| `SourceFlags` | Public booleans `built_in_default`, `preset_default`, `file`, `preset_override`, `environment_override`, `temporary_overlay`, `session_override`, `agent_override` |
+| `SourceFlags` | Public booleans `built_in_default`, `preset_default`, `file`, `preset_override`, `environment_override`, `extension_override`, `temporary_overlay`, `session_override`, `agent_override` |
 | `PresentationRow` | Public `key`, `default: Disclosure<Option<SafeDisplayValue>>`, `effective: Disclosure<SafeDisplayValue>`, `apply: Disclosure<ApplyTiming>`, `pending: Disclosure<bool>`, `source: Disclosure<SourceFlags>` |
 
 Every presentation owner supplies concise, single-line, display-safe text explaining what its field controls. Graph verification rejects blank descriptions and control characters as `InvalidDeclaration`, without including the text in errors. A description is static metadata, independent of key identity and lookup order. It must not contain configured or default values, source details, user input, or secrets. Reading it never evaluates a fact or a presentation callback and never authorizes a row, even if a field is suggested for completion.
@@ -163,12 +163,12 @@ pub trait ConfigEditor: Send + Sync + 'static {
 | :--- | :--- |
 | `EditorError` | `InvalidPath`, `InvalidInput`, `ValidationRejected`, `SourceUnavailable`, `Conflict`, `InvalidConfirmation`, `SaveFailed`, `Cancelled`, `TerminalObserverPanic { observer_id: &'static str, effective_version: u64 }` |
 | `OverrideHint` | `None`, `Present`, `Unknown` |
-| `SaveStatus` | Public `unsaved_entries`, `saved_but_masked_entries` counts |
+| `SaveStatus` | Public `unsaved_entries`, `saved_but_masked_entries` counts and private-reply `unsaved_paths`, `saved_but_masked_paths` lists (`Vec<ConfigPath>`) |
 | `EditorStatus` | Public `effective_version`, `pending_paths`, `override_hint`, `save` |
-| `Inspection` | Public `rows: Vec<PresentationRow>` |
+| `Inspection` | Public `rows: Vec<PresentationRow>` and `unavailable: Option<InspectionUnavailable>`; `InspectionUnavailable::{Unregistered, Withheld}` distinguishes missing owner metadata from unavailable evidence without guessing values |
 | `SafePathCandidate` | Public `path: ConfigPath`, `key: PresentationKey`, `description: &'static str` |
 | `SaveWarning` | `PlaintextCredential`, `PlaintextSensitiveValue`, `UnknownSetting`, `MaskedEntry`, `TargetMetadataChanged`, `ReplacedValueFormattingLoss` |
-| `SaveOutcome` | `Saved { entry_count, saved_but_masked }`; `ConfirmationRequired { token, warnings }`; `NoEntries` |
+| `SaveOutcome` | `Saved { entry_count, saved_but_masked }`; `ConfirmationRequired { token, warnings, paths: Vec<ConfigPath>, masked_paths: Vec<ConfigPath> }`; `NoEntries` |
 | `EditOutcome` | Public `reload: ConfigReloadOutcome` |
 
 `SaveConfirmation` is opaque, private, non-`Clone`, and one-shot; `issue()` returns it with an opaque `SaveConfirmationKey` (`Clone + Eq + Hash`), and consuming it yields that key. Errors are value-free; only `TerminalObserverPanic` carries its stable observer ID and diagnostic effective version, which is never commit attribution.
@@ -179,7 +179,7 @@ The non-serializable `EditorReply` carries the owner-issued identity for admitte
 
 Before every operation, including save, Loader checks Core's terminal latch. A latched `ConfigObserverPanicked` maps to `TerminalObserverPanic` and permanently disables editor/save. Loader alone parses raw `String` paths; parse failures are `InvalidPath`. A rejected validation leaves accepted overlay bookkeeping unchanged. Only the exact `propose_reload` call's `Ok(ConfigReloadOutcome)` authorizes updating that bookkeeping, regardless of outcome status or version. A latched observer panic may predate the current proposal and cannot attribute it; Loader preserves prior bookkeeping, claims neither success nor rollback, latches terminal state, and stops all editor operations. No version, snapshot comparison, or event proves the current call's result.
 
-`inspect` selects the root Effective view and queries exact presentation metadata before dispatch; unknown/unsafe paths return no value, and no path selects only explicitly registered safe metadata. `status` exposes only Core's effective version and actual pending paths, a display-time value-free Loader source-participation hint, and aggregate unsaved/saved-but-masked counts; unknown provenance is `Unknown`, not `None`. `complete_path` returns only owner-declared safe static paths and keys with each exact key's verified description, never values.
+`inspect` selects the root Effective view and queries exact presentation metadata before dispatch; unknown/unsafe paths return no value, and no path selects only explicitly registered safe metadata. `status` exposes only Core's effective version and actual pending paths, a display-time value-free Loader source-participation hint, and unsaved/saved-but-masked counts and corresponding private path lists; unknown provenance is `Unknown`, not `None`. `complete_path` returns only owner-declared safe static paths and keys with each exact key's verified description, never values.
 
 `set` accepts a raw path and one TOML value expression as strings; nested values introducing executable `!command` expressions are rejected. It submits one candidate through Core. `unset` removes only the selected temporary overlay entry, revealing the current lower-priority source; it is not a TOML deletion. Raw editor submissions, including malformed input, must not be echoed, logged or published. The originating frontend may retain the live draft and provide process-local recall of the full submission. Value-bearing edits and malformed or ambiguous editor input must never enter persistent input history or checkpoints. Only valid forms without a raw value argument may opt into durable history. A path-bearing form additionally requires an exact match of the decoded path to verified safe metadata; apply this restriction at admission and at file and checkpoint import. This does not authorize persisting any editor result, configuration source or confirmation capability.
 
@@ -191,16 +191,52 @@ A warning-free first save may publish; otherwise it returns the plan's warnings 
 
 The invoking frontend owns a separate continuation for each CLI instance or daemon connection. Only the original caller may consume its exact one-shot capability. Disconnect drops that caller's capability; no token is sent over RPC. A save always covers the entire accepted process overlay, not a client-local subset.
 
-Saved-but-masked entries remain live and counted; only unmasked entries proven source-equivalent are removed. An editor result is not an activity/effect receipt: save results, versions, and reload status do not report runtime effects or substitute for a separate value-free operation-completion signal. Only authoritative owner events report runtime effects; CQC results do not become command-output receipts. Reload-notice `override_hint` is sampled when displayed: applicable preset-initial, environment, or temporary override yields `Present`, none yields `None`, and unknown provenance yields `Unknown`; it contains no source names or values.
+Saved-but-masked entries remain live and counted; only unmasked entries proven source-equivalent are removed. An editor result is not an activity/effect receipt: save results, versions, and reload status do not report runtime effects or substitute for a separate value-free operation-completion signal. Only authoritative owner events report runtime effects; CQC results do not become command-output receipts. Reload-notice `override_hint` is sampled when displayed: applicable preset-initial, environment, extension, or temporary override yields `Present`, none yields `None`, and unknown provenance yields `Unknown`; it contains no source names or values.
 Admitted Loader editor mutations publish their one owner-authored Protocol `operation.message` as specified by `CFG-API-09`; the CQC direct reply remains private and its existing DTO contents do not become a global presentation. `inspect`, `status`, completion, previews, and pre-admission feedback remain private/direct only. No owner may derive or broadcast operation feedback by replaying CQC rows, `EditorReply`, versions, or Core configuration events.
 
+
+### `CQC-API-04`: Owner-scoped extension overrides
+
+Available without the editor feature. All extensions and user extensions can write in the asynchronous `CORE-API-01` preparation pass and retain their own runtime handle even if initially empty. No provider callbacks, implicit reads or extension-name arguments on the consumer API. Core supplies the owner; one extension cannot clear another's contributions through its handle.
+
+```rust
+/// Explicit immutable, raw source read; never routes through presentation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ConfigLayer { PresetDefaults, Toml, PresetInitial, Environment }
+pub enum LowerSource { Layer(ConfigLayer), Mixed, Bootstrap }
+pub struct LowerConfig { /* immutable, shared, no value-leaking Debug */ }
+impl LowerConfig {
+    pub fn for_source(ctx: &SourceContext<'_>) -> Option<Arc<Self>>;
+    pub fn current(scope: &Scope) -> Option<Arc<Self>>;
+    pub fn layer(&self, layer: ConfigLayer, path: &ConfigPath) -> Option<&ConfigValue>;
+    pub fn merged(&self, path: &ConfigPath) -> Option<(&ConfigValue, LowerSource)>;
+}
+pub enum OverrideOp { Set(ConfigPath, ConfigValue), Remove(ConfigPath), Clear }
+pub struct ConfigOverrides { /* cloneable, owner-bound runtime writer */ }
+impl ConfigOverrides {
+    pub fn for_source(ctx: &SourceContext<'_>) -> CoreResult<Self>;
+    pub fn stage(ctx: &mut SourceContext<'_>, ops: Vec<OverrideOp>);
+    pub async fn apply_batch(&self, ops: Vec<OverrideOp>) -> CoreResult<ConfigReloadOutcome>;
+    pub async fn set(&self, path: ConfigPath, value: ConfigValue) -> CoreResult<ConfigReloadOutcome>;
+    pub async fn remove(&self, path: ConfigPath) -> CoreResult<ConfigReloadOutcome>;
+    pub async fn clear(&self) -> CoreResult<ConfigReloadOutcome>;
+}
+pub trait ConfigOverrideSink: Send + Sync {
+    fn apply(&self, owner: &str, ops: Vec<OverrideOp>) -> BoxFuture<'_, CoreResult<ConfigReloadOutcome>>;
+}
+pub fn install_override_sink(scope: &Scope, sink: Weak<dyn ConfigOverrideSink>) -> CoreResult<()>;
+```
+
+`stage` appends a typed `Vec<OverrideOp>` to the current context. Multiple batches in a pass share one subsequent validation/commit and preserve their order. Preparation code must use this method instead of awaiting a re-entrant runtime submission. Runtime single-operation helpers use the same batch API. A private, per-root link binds the optional Loader sink once and weakly; a missing, unready or expired Loader cannot execute a runtime write. No values in Debug, diagnostics or completion notices. Loader owns all evaluation, transaction and persistence policy (`CFG-API-10`).
+
+Explicit lower reads (`CQC-API-04`): `for_source` selects the same immutable raw view throughout the current preparation pass regardless of owner order. `current` selects that startup view during init and thereafter the latest accepted lower sources. No Loader means no view. Distinguish missing paths from present null. Single-layer lookup returns the original parsed, structured value, including hidden entries. Merged lookup uses Loader precedence and reports the winning layer, Mixed for multi-source objects, Bootstrap for selected path. Loader supplies the documents and provenance; CQC performs no selection, I/O, precedence calculation, or command evaluation. No Rust defaults, extension, temporary or session overrides. No output, debug, log, serialized receipt or event may disclose these private inputs.
 
 ## What It MUST NOT Do
 
 - **`CQC-EXC-01`**: Create a central schema/default catalog, infer types, discover owners, normalize documents, or dispatch resolvers/callbacks by arbitrary paths. Graphs are explicit typed wiring; owners retain field policies and business defaults.
 - **`CQC-EXC-02`**: Change Core, add a lifecycle phase/API, alter raw storage/comparators/pending/events/pinning, or turn the graph into a Core resolver/validator registry.
 - **`CQC-EXC-03`**: Let callbacks perform I/O, await, access ambient state, mutate shared configuration, read undeclared facts, use a different candidate/pin, or cache by version across evaluations.
-- **`CQC-EXC-04`**: Expose raw snapshots/values, secrets, command sources/results, unknown fields, or unproven branch/source evidence through presentation, editor responses, hooks, events, logs, or diagnostics.
+- **`CQC-EXC-04`**: Expose raw snapshots/values, secrets, command sources/results, unknown field values, or unproven branch/source evidence through presentation, editor responses, hooks, events, logs, or diagnostics. Private replies may name the canonical paths of the caller’s requested fields or process overlay entries, not their unverified values.
 - **`CQC-EXC-05`**: Own source precedence, file/environment access, TOML persistence, save-target selection, overlay transaction state, or command grammar; these belong to Loader and the shared command contracts.
 
 ## Dependencies & Configuration
@@ -226,8 +262,9 @@ Admitted Loader editor mutations publish their one owner-authored Protocol `oper
 - **`CQC-ACC-10`**: With Loader, exactly one optional root `dyn ConfigEditor` is registered and callers share its command projection; without Loader it is absent. Inspection/status expose only safe rows, effective version, actual pending paths, value-free override hint, and aggregate unsaved/saved-but-masked counts. Verify exact admission IDs on success and failure, no identity for reads, warnings or preflight failures, and connection-local one-shot confirmation.
 - **`CQC-ACC-11`**: Every editor operation preflights Core's terminal latch; only the exact call's `Ok(ConfigReloadOutcome)` authorizes bookkeeping. An unattributed `ConfigObserverPanicked` preserves prior bookkeeping, is not inferred from versions/events, latches terminal state, and disables editor/save.
 - **`CQC-ACC-12`**: Save atomically covers all accepted overlay entries and serializes only submitted raw literals—not command/environment/source-derived values. Sensitive/credential, unknown, and not-wholly-ordinary subtrees need exact-plan plaintext warning and confirmation. The one-shot token identifies a Loader-retained immutable plan and cannot replan; stale/reused tokens fail. Detected byte changes conflict, but the documented last-check-to-rename race remains.
-- **`CQC-ACC-13`**: At notice display time, applicable preset-initial, environment, or temporary overrides yield only `Present`; none yields `None`; uncorrelated/unknown provenance yields `Unknown`. No source value or name is returned.
+- **`CQC-ACC-13`**: At notice display time, applicable preset-initial, environment, extension, or temporary overrides yield only `Present`; none yields `None`; uncorrelated/unknown provenance yields `Unknown`. No source value or name is returned.
 - **`CQC-ACC-14`**: Editor outcomes and versions are not activity/effect receipts. Runtime effects are reported only through authoritative owner events; CQC creates no command-output receipt.
+- **`CQC-ACC-15`**: Verify root and owner isolation, ordered stage writes, acquisition with no initial writes, atomic runtime batches and unavailable sink rejection without the editor feature.
 
 ## Decisions
 

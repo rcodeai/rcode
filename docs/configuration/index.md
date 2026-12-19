@@ -5,7 +5,7 @@ description: How rcode finds, merges, and reloads configuration.
 
 # Configuration overview
 
-`rcode-chatbot` and `rcode-daemon` load the default `~/.rcode/shared/config.toml` or a higher-priority selected file, together with structured `RCODE__*` environment overrides through `rcode-config-loader`. `rcode-minimal` does not include the config loader, so it does not read a TOML file or these rcode configuration overrides.
+`rcode-chatbot` and `rcode-daemon` load the default `~/.rcode/shared/config.toml` or a higher-priority selected file, together with structured `RCODE__*` environment overrides and owner-scoped extension overrides through `rcode-config-loader`. `rcode-minimal` does not include the config loader, so it does not read a TOML file or these rcode configuration overrides.
 
 The `/config` command comes from the separate optional `rcode-config-command` extension, not from the Loader. The standard chatbot and daemon include both; without the command extension a custom composition has no `/config` command, while with the extension but without Loader only owner-attested built-in defaults can be shown. See the [preset comparison](/presets/) for composition details (`CCM-API-01`).
 
@@ -28,9 +28,11 @@ The default path is a startup fallback: when its file is missing, startup create
 
 From lowest to highest priority, the layers are:
 
-**Built-in defaults < `PresetDefaults` < TOML file < preset overrides < `RCODE__*` environment variables < per-session runtime overrides.**
+**Built-in defaults < `PresetDefaults` < TOML file < preset overrides < `RCODE__*` environment variables < extension and user-extension overrides < process-root temporary overlay < per-session runtime overrides.**
 
 For the same setting, a higher-priority layer wins. Nested tables merge by key, so overriding one nested value does not discard its sibling values. Arrays and scalar values are replaced as a whole. A per-session runtime override applies only to that session and only to settings that support it.
+
+Within the combined extension layer, identical leaves coalesce and arrays are atomic. Disagreeing contributions omit only the conflicting field, allowing lower layers to supply that field while nonconflicting siblings remain eligible; the Loader reports conflicts with one `config.extension.conflict` kind. See [extension override behavior](/configuration/config-loader#extension-provided-configuration) and the [operation-message report](/configuration/frontend#operation-message-notifications).
 
 The `rcode-chatbot` and `rcode-daemon` presets seed these values through `PresetDefaults`:
 

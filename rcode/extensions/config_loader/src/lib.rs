@@ -20,6 +20,11 @@ mod bindings;
 mod persistence;
 mod transaction;
 mod watch;
+mod command_cache;
+mod override_warning;
+mod overrides;
+mod runtime;
+mod lower;
 
 #[cfg(test)]
 mod tests;
@@ -32,6 +37,11 @@ use rcode_core::{
     HookOutcome, PathExpansion, PathResolver, QuiescePhase, Scope, HOOK_CONFIG_VALIDATE,
     TOPIC_CONFIG_RELOAD_FAILED,
 };
+use rcode_core::{PreparedSources, SourceInputs, SourcePass};
+use rcode_config_contract::{
+    install_override_sink, ConfigOverrideSink, LowerConfig, OverrideOp,
+};
+use overrides::Overrides;
 use rcode_config_contract::{BindingRegistry, OwnerRegistration, CONFIG_CONTRACT_PRESENTATION};
 use rcode_command_contract::reload_command_spec;
 use rcode_protocol::{
@@ -96,15 +106,44 @@ const CONFIG_PATH_RESOLVER: PathResolver = PathResolver::new(PathExpansion::Expa
 ///
 /// The raw value remains the only one written into snapshots and compared for restart
 /// equivalence; `resolved` never replaces raw documents (`CFG-API-05`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub(crate) struct SelectedPath {
     pub(crate) raw: PathBuf,
     pub(crate) resolved: PathBuf,
 }
 
+impl PartialEq for SelectedPath {
+    fn eq(&self, other: &Self) -> bool {
+        self.raw.as_os_str() == other.raw.as_os_str() && self.resolved == other.resolved
+    }
+}
+
+impl Eq for SelectedPath {}
 struct PathSelection {
     selected: Option<SelectedPath>,
     source: provenance::SourceLayer,
+    source_label: &'static str,
+}
+
+struct LowerSources {
+    preset_defaults: Option<Arc<ConfigDocument>>,
+    toml: Option<Arc<ConfigDocument>>,
+    preset_initial: Arc<ConfigDocument>,
+    environment: merge::EnvironmentSample,
+    environment_layer: lower::EnvironmentLayer,
+    env_prefix: String,
+    lower_config: Arc<LowerConfig>,
+}
+
+struct StartupSourceCapture {
+    context: Arc<ConfigResolutionContext>,
+    path_selection: PathSelection,
+    source_observation: Option<persistence::FileObservation>,
+    lower_sources: Arc<LowerSources>,
+}
+
+struct StartupSourceInputs {
+    captured: Mutex<Option<StartupSourceCapture>>,
 }
 
 /// `"config_loader"` namespace settings (`CFG-API-02`).
@@ -245,10 +284,19 @@ struct LoaderState {
     path: Option<PathBuf>,
     /// Raw and resolved selector identity for the active file, independent of pending selectors.
     active_selected_path: Option<SelectedPath>,
-    /// Preset initial document captured before the first merge; reapplied on every reload.
-    preset_overrides: ConfigDocument,
+    preset_overrides: Arc<ConfigDocument>,
     /// PresetDefaults document captured once; reapplied on every reload.
-    preset_defaults: ConfigDocument,
+    preset_defaults: Option<Arc<ConfigDocument>>,
+    /// Latest accepted parsed lower source bundle shared with runtime readers.
+    accepted_lower_sources: Option<Arc<LowerSources>>,
+    /// Accepted owner-bound extension override contributions.
+    extension_overrides: Overrides,
+    /// Accepted extension contribution generation used to invalidate editor save plans.
+    accepted_extension_generation: u64,
+    /// Private command results reusable only for accepted runtime override candidates.
+    command_resolution_cache: Arc<command_cache::CommandResolutionCache>,
+    /// Startup conflict warning is deferred until `run`, after frontend subscriptions exist.
+    startup_override_conflicts: Vec<String>,
     /// Effective loader settings after startup or a committed reload.
     settings: ConfigLoaderConfig,
     /// Native watcher handle, dropped by `run` completion or `shutdown`.
@@ -270,8 +318,6 @@ struct LoaderState {
     accepted_source_generation: u64,
     /// Last safely observed regular file accepted with the active source bundle.
     accepted_source_observation: Option<persistence::FileObservation>,
-    /// Structured environment inputs captured with the accepted source bundle.
-    accepted_environment: merge::EnvironmentSample,
     /// Selected raw/resolved path captured with the accepted source bundle.
     accepted_desired_path: Option<SelectedPath>,
     /// Source layer that selected the active path; retained with accepted source bookkeeping.
@@ -389,6 +435,172 @@ fn set_terminal_failure(
         **terminal_failure = failure;
     }
 }
+fn selector_error(startup: bool, source: &'static str) -> CoreError {
+    let phase = if startup { "startup" } else { "reload" };
+    CoreError::Config(format!(
+        "{phase} selector '{source}' for field '{NAMESPACE}.path' is invalid"
+    ))
+}
+
+fn startup_file_error(source: &'static str, reason: &'static str) -> CoreError {
+    CoreError::Config(format!(
+        "startup source selected by {source} for field '{NAMESPACE}.path': {reason}"
+    ))
+}
+
+fn safe_source_failure_reason(error: &CoreError) -> &'static str {
+    match error {
+        CoreError::Config(reason)
+            if reason.contains("invalid TOML") || reason.contains("TOML syntax error") =>
+        {
+            "selected TOML source has invalid syntax"
+        }
+        CoreError::Config(reason) if reason.contains("TOML root must be a table") => {
+            "selected TOML source root must be a table"
+        }
+        CoreError::Config(reason) if reason.contains("must not define") => {
+            "selected TOML source must not define config_loader.path"
+        }
+        CoreError::Config(reason)
+            if reason.contains("environment overrides may not modify")
+                && reason.contains("config_loader.env_prefix") =>
+        {
+            "environment overrides may not modify config_loader.env_prefix"
+        }
+        CoreError::Config(reason)
+            if reason.contains("environment overrides may not modify")
+                && reason.contains("config_loader.path") =>
+        {
+            "environment overrides may not modify config_loader.path"
+        }
+        CoreError::Config(reason) if reason.contains("config_loader.env_prefix") => {
+            "configuration field config_loader.env_prefix is invalid"
+        }
+        CoreError::Config(reason) if reason.contains("config_loader.path") => {
+            "configuration field config_loader.path is invalid"
+        }
+        CoreError::Config(reason) if reason.contains("config_loader.debounce_ms") => {
+            "configuration field config_loader.debounce_ms is invalid"
+        }
+        CoreError::Config(reason) if reason.contains("invalid 'config_loader' configuration") => {
+            "configuration section config_loader is invalid"
+        }
+        _ => "configuration source could not be parsed or merged",
+    }
+}
+
+fn extension_override_failure(
+    phase: &'static str,
+    source: &str,
+    error: &CoreError,
+) -> String {
+    let reason = match error {
+        CoreError::Config(reason) if reason.contains("cannot modify config_loader.path") => {
+            "extension overrides cannot modify field config_loader.path"
+        }
+        CoreError::Config(reason) if reason.contains("cannot modify config_loader.env_prefix") => {
+            "extension overrides cannot modify field config_loader.env_prefix"
+        }
+        CoreError::Config(reason) if reason.contains("cannot replace config_loader") => {
+            "extension overrides cannot replace the config_loader section"
+        }
+        CoreError::Config(reason) if reason.contains("invalid extension override path") => {
+            "an extension override field path is invalid"
+        }
+        CoreError::Config(reason) if reason.contains("invalid extension override") => {
+            "an extension override is invalid"
+        }
+        CoreError::LimitExceeded { resource, .. } if resource == "extension override paths" => {
+            "the extension override path limit was exceeded"
+        }
+        _ => "extension owner override preparation failed",
+    };
+    format!("{phase} extension owner '{source}' override source failed: {reason}")
+}
+
+fn startup_source_error(source: &'static str, error: &CoreError) -> CoreError {
+    CoreError::Config(format!(
+        "startup source selected by {source} for field '{NAMESPACE}.path': {}",
+        safe_source_failure_reason(error)
+    ))
+}
+
+fn startup_input_failure_report(error: &CoreError) -> (Option<&'static str>, &'static str) {
+    if let CoreError::Config(reason) = error {
+        if reason.contains("could not read the selected TOML file") {
+            return (
+                Some("config_loader.path"),
+                "the selected configuration file could not be read",
+            );
+        }
+        if reason.contains("startup selector") {
+            return (
+                Some("config_loader.path"),
+                "the startup configuration path selector is invalid",
+            );
+        }
+        if reason.contains("selected TOML source has invalid syntax") {
+            return (None, "selected TOML source has invalid syntax");
+        }
+        if reason.contains("selected TOML source root must be a table") {
+            return (None, "selected TOML source root must be a table");
+        }
+        if reason.contains("selected TOML source must not define config_loader.path") {
+            return (
+                Some("config_loader.path"),
+                "selected TOML file must not define config_loader.path",
+            );
+        }
+        if reason.contains("environment overrides may not modify config_loader.env_prefix") {
+            return (
+                Some("config_loader.env_prefix"),
+                "environment overrides may not modify config_loader.env_prefix",
+            );
+        }
+        if reason.contains("environment overrides may not modify config_loader.path") {
+            return (
+                Some("config_loader.path"),
+                "environment overrides may not modify config_loader.path",
+            );
+        }
+    }
+    let reason = safe_source_failure_reason(error);
+    let field = match reason {
+        "configuration field config_loader.path is invalid" => Some("config_loader.path"),
+        "configuration field config_loader.env_prefix is invalid" => {
+            Some("config_loader.env_prefix")
+        }
+        "configuration field config_loader.debounce_ms is invalid" => {
+            Some("config_loader.debounce_ms")
+        }
+        _ => None,
+    };
+    (field, reason)
+}
+
+fn startup_field_error(error: &CoreError) -> CoreError {
+    let reason = match error {
+        CoreError::Config(reason) if reason.contains("config_loader.path") => {
+            "startup field config_loader.path is invalid"
+        }
+        CoreError::Config(reason) if reason.contains("config_loader.env_prefix") => {
+            "startup field config_loader.env_prefix is invalid"
+        }
+        CoreError::Config(reason) if reason.contains("config_loader.debounce_ms") => {
+            "startup field config_loader.debounce_ms is invalid"
+        }
+        CoreError::Config(reason) if reason.contains("config_loader.watch_enabled") => {
+            "startup field config_loader.watch_enabled is invalid"
+        }
+        _ => "startup configuration section config_loader is invalid",
+    };
+    CoreError::Config(reason.to_string())
+}
+
+fn active_file_read_failure() -> String {
+    format!("active configuration file for field '{NAMESPACE}.path' could not be read")
+}
+
 
 fn safe_reload_failure(error: &CoreError) -> SafeReloadFailure {
     match error {
@@ -399,10 +611,38 @@ fn safe_reload_failure(error: &CoreError) -> SafeReloadFailure {
         _ => SafeReloadFailure::Other,
     }
 }
+fn apply_prepared_overrides(
+    overrides: &mut Overrides,
+    prepared: &PreparedSources,
+    phase: &'static str,
+) -> CoreResult<bool> {
+    let original = overrides.clone();
+    for (owner, ops) in prepared.take::<Vec<OverrideOp>>() {
+        overrides.apply(&owner, ops).map_err(|error| {
+            CoreError::Config(extension_override_failure(phase, &owner, &error))
+        })?;
+    }
+    Ok(*overrides != original)
+}
+
+async fn collect_extension_overrides(
+    scope: &Scope,
+    inputs: SourceInputs,
+    mut overrides: Overrides,
+) -> CoreResult<Overrides> {
+    let Some(source_pass) = scope.service::<SourcePass>() else {
+        return Ok(overrides);
+    };
+    let prepared = source_pass.collect(scope, inputs).await.map_err(|error| {
+        CoreError::Config(extension_override_failure("reload", "source pass", &error))
+    })?;
+    apply_prepared_overrides(&mut overrides, &prepared, "reload")?;
+    Ok(overrides)
+}
 
 async fn publish_operation_message(scope: &Scope, message: OperationMessage) {
-    if let Err(error) = message.publish(scope).await {
-        tracing::warn!(%error, "failed to publish operation.message");
+    if let Err(_error) = message.publish(scope).await {
+        tracing::warn!("failed to publish operation.message");
     }
 }
 
@@ -485,14 +725,25 @@ impl ReloadTrigger {
 }
 
 
+/// Distinguishes command resolution failures from candidate proposal rejections.
+enum CandidateProposalError {
+    CommandResolution(CoreError),
+    Proposal(CoreError),
+}
+
+impl CandidateProposalError {
+    fn into_core_error(self) -> CoreError {
+        match self {
+            Self::CommandResolution(error) | Self::Proposal(error) => error,
+        }
+    }
+}
 /// Shared loader core: owned by the extension for lifecycle and registered as
 /// `Arc<dyn ConfigReloader>` for frontends and user extensions (`CFG-API-03`, `CTR-API-02`).
 struct LoaderCore {
     environment: Arc<dyn Environment>,
     command_runner: Arc<dyn CommandRunner>,
     state: Arc<Mutex<LoaderState>>,
-    /// Distinguishes this Loader's task-local proposal receipts from every other store/lane.
-    provenance_receipt: Arc<()>,
     /// Wakes `DrainObservers` when the last admitted loader transaction finishes (`CFG-API-07`).
     reload_idle: Arc<Notify>,
     /// Broadcasts the durable external-ingress latch to the run loop so it promptly drops the
@@ -523,8 +774,13 @@ impl LoaderCore {
                 resolution_context: None,
                 path: None,
                 active_selected_path: None,
-                preset_overrides: ConfigDocument::new(),
-                preset_defaults: ConfigDocument::new(),
+                preset_overrides: Arc::new(ConfigDocument::new()),
+                preset_defaults: None,
+                accepted_lower_sources: None,
+                extension_overrides: Overrides::default(),
+                accepted_extension_generation: 0,
+                command_resolution_cache: Arc::new(Default::default()),
+                startup_override_conflicts: Vec::new(),
                 settings: ConfigLoaderConfig::default(),
                 watcher: None,
                 external_ingress_closed: false,
@@ -534,7 +790,6 @@ impl LoaderCore {
                 overlay_generation: 0,
                 accepted_source_generation: 0,
                 accepted_source_observation: None,
-                accepted_environment: merge::EnvironmentSample::default(),
                 accepted_desired_path: None,
                 accepted_path_source: provenance::SourceLayer::BuiltInDefault,
                 proof: None,
@@ -557,7 +812,6 @@ impl LoaderCore {
             #[cfg(test)]
             default_config_file: None,
             transaction: Arc::new(AsyncMutex::new(())),
-            provenance_receipt: Arc::new(()),
         }
     }
 
@@ -587,6 +841,9 @@ impl LoaderCore {
         lock(&self.state).resolution_context.clone().ok_or_else(|| {
             CoreError::Config(format!("'{NAMESPACE}' has not been initialized"))
         })
+    }
+    fn accepted_lower_sources(&self) -> Option<Arc<LowerSources>> {
+        lock(&self.state).accepted_lower_sources.clone()
     }
 
     /// Admits one watcher/SIGHUP/debounce reload transaction unless `StopIngress` has sealed
@@ -687,27 +944,96 @@ impl LoaderCore {
         lock(&self.state).external_ingress_closed
     }
 
-    /// Captures startup layers, selects the external file, installs the initial snapshot,
-    /// registers validation/restart metadata, and preserves the selected path consistently
-    /// across the snapshot, reader, and watcher (`CFG-API-01`, `CFG-API-02`, `CFG-API-06`).
-    async fn initialize(&self, scope: &Scope) -> CoreResult<()> {
-        let preset_overrides = scope.config().document().clone();
+    /// Selects and reads startup source inputs before any extension source writer runs.
+    /// The captured documents and file evidence are consumed later by `initialize`.
+    async fn capture_startup_source_inputs(
+        &self,
+        scope: &Scope,
+    ) -> CoreResult<StartupSourceCapture> {
+        let preset_initial = Arc::new(scope.config().document().clone());
         let preset_defaults = scope
             .service::<PresetDefaults>()
-            .map(|service| service.document().clone())
-            .unwrap_or_default();
+            .map(|service| Arc::new(service.document().clone()));
+        let empty_defaults = ConfigDocument::new();
         let context = Arc::new(ConfigResolutionContext::new(environment_home(
             self.environment.as_ref(),
         )));
         let path_selection = resolve_path_selectors(
             self.environment.as_ref(),
             &context,
-            &preset_overrides,
-            &preset_defaults,
+            &preset_initial,
+            preset_defaults
+                .as_deref()
+                .unwrap_or(&empty_defaults),
             self.default_file(),
             true,
         )
         .await?;
+        let source_label = path_selection.source_label;
+        let source_observation = match path_selection
+            .selected
+            .as_ref()
+            .map(|selected| selected.resolved.as_path())
+        {
+            Some(path) => Some(
+                observe_document_blocking(path.to_path_buf())
+                    .await
+                    .map_err(|_| {
+                        startup_file_error(source_label, "could not read the selected TOML file")
+                    })?,
+            ),
+            None => None,
+        };
+        let source_contents = source_observation
+            .as_ref()
+            .map(|observation| {
+                observation.contents().ok_or_else(|| {
+                    startup_file_error(source_label, "could not read the selected TOML file")
+                })
+            })
+            .transpose()?;
+        let lower_sources = self
+            .capture_lower_sources(
+                source_contents,
+                Arc::clone(&preset_initial),
+                preset_defaults,
+                None,
+                path_selection.selected.as_ref(),
+            )
+            .map_err(|error| startup_source_error(source_label, &error))?;
+        Ok(StartupSourceCapture {
+            context,
+            path_selection,
+            source_observation,
+            lower_sources,
+        })
+    }
+
+    /// Installs the exact source bundle captured before extension writers ran, then registers
+    /// validation/restart metadata (`CFG-API-01`, `CFG-API-02`, `CFG-API-06`).
+    async fn initialize(&self, scope: &Scope) -> CoreResult<()> {
+        let prepared = scope.service::<PreparedSources>().ok_or_else(|| {
+            CoreError::Config("'config_loader' startup source inputs are unavailable".to_string())
+        })?;
+        let startup_inputs = prepared
+            .inputs()
+            .get::<StartupSourceInputs>()
+            .ok_or_else(|| {
+                CoreError::Config("'config_loader' startup source inputs are unavailable".to_string())
+            })?;
+        let captured = lock(&startup_inputs.captured).take().ok_or_else(|| {
+            CoreError::Config("'config_loader' startup source inputs were already consumed".to_string())
+        })?;
+        let mut extension_overrides = Overrides::default();
+        let extension_writes =
+            apply_prepared_overrides(&mut extension_overrides, &prepared, "startup")?;
+        let StartupSourceCapture {
+            context,
+            path_selection,
+            source_observation,
+            lower_sources,
+        } = captured;
+        let source_label = path_selection.source_label;
         let selected_path = path_selection.selected;
         let selected_path_source = path_selection.source;
 
@@ -717,62 +1043,47 @@ impl LoaderCore {
             state.resolution_context = Some(Arc::clone(&context));
             state.path = selected_path.as_ref().map(|selected| selected.resolved.clone());
             state.active_selected_path = selected_path.clone();
-            state.preset_overrides = preset_overrides;
-            state.preset_defaults = preset_defaults;
+            state.preset_overrides = Arc::clone(&lower_sources.preset_initial);
+            state.preset_defaults = lower_sources.preset_defaults.clone();
             state.settings = ConfigLoaderConfig::default();
         }
 
-        let active_path = selected_path.as_ref().map(|selected| selected.resolved.as_path());
-        let desired_raw = selected_path.as_ref().map(|selected| selected.raw.as_path());
-        let source_observation = match active_path {
-            Some(path) => Some(
-                observe_document_blocking(path.to_path_buf())
-                    .await
-                    .map_err(|_| {
-                        CoreError::Config(
-                            "failed to read the active configuration file".to_string(),
-                        )
-                    })?,
-            ),
-            None => None,
-        };
-        let source_contents = source_observation
-            .as_ref()
-            .map(|observation| {
-                observation.contents().ok_or_else(|| {
-                    CoreError::Config(
-                        "failed to read the active configuration file".to_string(),
-                    )
-                })
-            })
-            .transpose()?;
         let sources = self
-            .build_sources(
-                active_path,
-                desired_raw,
-                &BTreeMap::new(),
-                source_contents,
-                None,
+            .build_candidate_from_lower_sources(
+                &lower_sources,
+                selected_path.as_ref(),
                 selected_path_source,
+                &BTreeMap::new(),
+                &extension_overrides,
             )
-            .await?;
-        let accepted_environment = sources.environment;
+            .map_err(|error| startup_source_error(source_label, &error))?;
         let candidate_provenance = sources.provenance;
+        let extension_conflicts = sources.extension_conflicts;
         let mut merged = sources.document;
-        resolve_command_values(&mut merged, self.command_runner.as_ref()).await?;
-        let effective_settings = merge::loader_config_from(&merged, &context)?;
-        {
-            lock(&self.state).settings = effective_settings;
-        }
+        let command_resolution_cache = command_cache::resolve_command_values(
+            &mut merged,
+            self.command_runner.as_ref(),
+            None,
+        )
+        .await?;
+        let effective_settings = merge::loader_config_from(&merged, &context)
+            .map_err(|error| startup_field_error(&error))?;
+        lock(&self.state).settings = effective_settings;
 
         scope.config_store().replace_initial(merged)?;
         let snapshot = scope.config_store().current();
         {
             let mut state = lock(&self.state);
+            state.extension_overrides = extension_overrides;
+            if extension_writes {
+                state.accepted_extension_generation = 1;
+            }
+            state.command_resolution_cache = Arc::new(command_resolution_cache);
+            state.startup_override_conflicts = extension_conflicts;
             state.accepted_source_observation = source_observation;
-            state.accepted_environment = accepted_environment;
             state.accepted_desired_path = selected_path;
             state.accepted_path_source = selected_path_source;
+            state.accepted_lower_sources = Some(Arc::clone(&lower_sources));
             state.accepted_source_generation = 1;
             state.participation = Some(provenance::SnapshotParticipation::from_provenance(
                 Arc::clone(&snapshot),
@@ -780,7 +1091,6 @@ impl LoaderCore {
             ));
             state.proof = Some(provenance::SnapshotProof::new(snapshot, candidate_provenance));
         }
-        self.register_receipt_observer(scope)?;
         let binding_registry =
             scope.get_or_init_service(|| Arc::new(BindingRegistry::new()));
         let binding_owner = bindings::register(&binding_registry, &context)?;
@@ -820,66 +1130,103 @@ impl LoaderCore {
         Ok(())
     }
 
-    /// Builds unresolved source and candidate documents, keeping raw command expressions intact.
     async fn build_sources(
         &self,
         active_path: Option<&Path>,
-        desired_path: Option<&Path>,
+        desired_path: Option<&SelectedPath>,
         overlay: &BTreeMap<Vec<String>, toml::Value>,
         source_contents: Option<&str>,
         environment_sample: Option<&merge::EnvironmentSample>,
         selected_path_source: provenance::SourceLayer,
     ) -> CoreResult<transaction::CandidateSources> {
-        let (preset_overrides, preset_defaults) = {
+        let extension_overrides = lock(&self.state).extension_overrides.clone();
+        self.build_sources_with_overrides(
+            active_path,
+            desired_path,
+            overlay,
+            source_contents,
+            environment_sample,
+            selected_path_source,
+            &extension_overrides,
+        )
+        .await
+    }
+
+    async fn build_sources_with_overrides(
+        &self,
+        active_path: Option<&Path>,
+        desired_path: Option<&SelectedPath>,
+        overlay: &BTreeMap<Vec<String>, toml::Value>,
+        source_contents: Option<&str>,
+        environment_sample: Option<&merge::EnvironmentSample>,
+        selected_path_source: provenance::SourceLayer,
+        extension_overrides: &Overrides,
+    ) -> CoreResult<transaction::CandidateSources> {
+        if active_path.is_some() && source_contents.is_none() {
+            return Err(CoreError::Config(
+                "failed to read the active configuration file".to_string(),
+            ));
+        }
+        let (preset_initial, preset_defaults) = {
             let state = lock(&self.state);
             (
-                state.preset_overrides.clone(),
+                Arc::clone(&state.preset_overrides),
                 state.preset_defaults.clone(),
             )
         };
+        let lower_sources = self.capture_lower_sources(
+            source_contents,
+            preset_initial,
+            preset_defaults,
+            environment_sample,
+            desired_path,
+        )?;
+        self.build_candidate_from_lower_sources(
+            &lower_sources,
+            desired_path,
+            selected_path_source,
+            overlay,
+            extension_overrides,
+        )
+    }
 
-        let source_bytes = match active_path {
-            Some(_) => Some(
-                source_contents
-                    .ok_or_else(|| {
+    fn capture_lower_sources(
+        &self,
+        source_contents: Option<&str>,
+        preset_initial: Arc<ConfigDocument>,
+        preset_defaults: Option<Arc<ConfigDocument>>,
+        environment_sample: Option<&merge::EnvironmentSample>,
+        selected_path: Option<&SelectedPath>,
+    ) -> CoreResult<Arc<LowerSources>> {
+        let toml = source_contents
+            .map(|contents| {
+                merge::parse_toml_document(contents)
+                    .map(Arc::new)
+                    .map_err(|_| {
                         CoreError::Config(
-                            "failed to read the active configuration file".to_string(),
+                            "invalid TOML in the active configuration file".to_string(),
                         )
-                    })?
-                    .to_owned(),
-            ),
-            None => None,
-        };
-
-        let mut source = ConfigDocument::new();
-        let mut provenance = provenance::CandidateProvenance::default();
-        provenance.merge_layer(&preset_defaults, provenance::SourceLayer::PresetDefault);
-        merge::merge_document(&mut source, preset_defaults);
-
-        if let Some(contents) = source_bytes.as_deref() {
-            let from_file = merge::parse_toml_document(contents).map_err(|_| {
-                CoreError::Config("invalid TOML in the active configuration file".to_string())
-            })?;
-            if merge::toml_defines_path(&from_file) {
-                return Err(CoreError::Config(format!(
-                    "the selected TOML file must not define '{NAMESPACE}.path'"
-                )));
-            }
-            provenance.merge_layer(&from_file, provenance::SourceLayer::File);
-            merge::merge_document(&mut source, from_file);
+                    })
+            })
+            .transpose()?;
+        if toml
+            .as_deref()
+            .is_some_and(merge::toml_defines_path)
+        {
+            return Err(CoreError::Config(format!(
+                "the selected TOML file must not define '{NAMESPACE}.path'"
+            )));
         }
 
-        provenance.merge_layer(
-            &preset_overrides,
-            provenance::SourceLayer::PresetOverride,
-        );
-        merge::merge_document(&mut source, preset_overrides.clone());
-
-        // Derive the prefix from file/preset layers before merging env. Environment variables
-        // cannot choose which environment variables are read (`CFG-API-02`).
-        let env_prefix = merge::env_prefix_from(&source)?;
-        let preset_for_mask = preset_overrides.clone();
-        let mut higher_sources = preset_overrides;
+        let mut pre_environment = ConfigDocument::new();
+        if let Some(defaults) = preset_defaults.as_deref() {
+            merge::merge_document(&mut pre_environment, (*defaults).clone());
+        }
+        if let Some(toml) = toml.as_deref() {
+            merge::merge_document(&mut pre_environment, (*toml).clone());
+        }
+        merge::merge_document(&mut pre_environment, (*preset_initial).clone());
+        let env_prefix = merge::env_prefix_from(&pre_environment)?;
         let environment = if env_prefix.is_empty() {
             tracing::warn!(
                 "'{}.env_prefix' is empty; environment overrides are disabled",
@@ -887,7 +1234,7 @@ impl LoaderCore {
             );
             merge::EnvironmentSample::default()
         } else {
-            let mut sample = environment_sample.cloned().unwrap_or_else(|| {
+            let sample = environment_sample.cloned().unwrap_or_else(|| {
                 let mut normal: Vec<(String, String)> = self
                     .environment
                     .prefixed(&env_prefix)
@@ -909,30 +1256,83 @@ impl LoaderCore {
                     NAMESPACE
                 )));
             }
-            if environment_sample.is_some() {
-                merge::apply_env_overrides(&mut source, sample.variables(), &env_prefix);
-            } else {
-                let assignments = merge::apply_env_overrides_with_assignments(
-                    &mut source,
-                    sample.variables(),
-                    &env_prefix,
-                );
-                sample = merge::EnvironmentSample::new(
-                    sample.variables().to_vec(),
-                    assignments,
-                );
-            }
-            merge::apply_env_overrides(
-                &mut higher_sources,
-                sample.variables(),
-                &env_prefix,
-            );
             sample
         };
-        provenance.apply_environment(environment.variables(), &env_prefix, &source);
+        let environment_layer = lower::EnvironmentLayer::from_sample(&environment, &env_prefix);
+        let environment = merge::EnvironmentSample::new(
+            environment.variables().to_vec(),
+            environment_layer.assignments().to_vec(),
+        );
+        let lower_config = lower::project(
+            preset_defaults.clone(),
+            toml.clone(),
+            Some(Arc::clone(&preset_initial)),
+            Some(&environment_layer),
+            selected_path,
+        );
+        Ok(Arc::new(LowerSources {
+            preset_defaults,
+            toml,
+            preset_initial,
+            environment,
+            environment_layer,
+            env_prefix,
+            lower_config,
+        }))
+    }
 
-        write_selected_path(&mut source, desired_path);
-        write_selected_path(&mut higher_sources, desired_path);
+    fn build_candidate_from_lower_sources(
+        &self,
+        lower_sources: &Arc<LowerSources>,
+        selected_path: Option<&SelectedPath>,
+        selected_path_source: provenance::SourceLayer,
+        overlay: &BTreeMap<Vec<String>, toml::Value>,
+        extension_overrides: &Overrides,
+    ) -> CoreResult<transaction::CandidateSources> {
+        let mut source = ConfigDocument::new();
+        let mut provenance = provenance::CandidateProvenance::default();
+        if let Some(defaults) = lower_sources.preset_defaults.as_deref() {
+            provenance.merge_layer(defaults, provenance::SourceLayer::PresetDefault);
+            merge::merge_document(&mut source, (*defaults).clone());
+        }
+        if let Some(toml) = lower_sources.toml.as_deref() {
+            provenance.merge_layer(toml, provenance::SourceLayer::File);
+            merge::merge_document(&mut source, (*toml).clone());
+        }
+        provenance.merge_layer(
+            &lower_sources.preset_initial,
+            provenance::SourceLayer::PresetOverride,
+        );
+        merge::merge_document(&mut source, (*lower_sources.preset_initial).clone());
+
+        let preset_for_mask = (*lower_sources.preset_initial).clone();
+        let mut higher_sources = preset_for_mask.clone();
+        lower_sources.environment_layer.apply_to(&mut source);
+        lower_sources
+            .environment_layer
+            .apply_to(&mut higher_sources);
+        provenance.apply_environment(
+            lower_sources.environment.variables(),
+            &lower_sources.env_prefix,
+            &source,
+        );
+        let (extension_document, extension_conflicts) =
+            extension_overrides.merge().map_err(|_| {
+                CoreError::Config("invalid extension override layer".to_string())
+            })?;
+        if !extension_document.is_empty() || !extension_conflicts.is_empty() {
+            provenance.mark_extension_override_present();
+        }
+        provenance.merge_layer(
+            &extension_document,
+            provenance::SourceLayer::ExtensionOverride,
+        );
+        merge::merge_document(&mut source, extension_document.clone());
+        merge::merge_document(&mut higher_sources, extension_document);
+
+        let desired_raw = selected_path.map(|selected| selected.raw.as_path());
+        write_selected_path(&mut source, desired_raw);
+        write_selected_path(&mut higher_sources, desired_raw);
         provenance.set_selected_path_source(&source, selected_path_source);
         let mut document = source;
         if !overlay.is_empty() {
@@ -950,10 +1350,13 @@ impl LoaderCore {
             document,
             higher_sources,
             preset_overrides: preset_for_mask,
-            environment,
+            environment: lower_sources.environment.clone(),
             provenance,
+            extension_conflicts,
+            lower_sources: Arc::clone(lower_sources),
         })
     }
+
 
 
     async fn desired_path(
@@ -963,15 +1366,16 @@ impl LoaderCore {
         let (preset_overrides, preset_defaults) = {
             let state = lock(&self.state);
             (
-                state.preset_overrides.clone(),
+                Arc::clone(&state.preset_overrides),
                 state.preset_defaults.clone(),
             )
         };
+        let empty_defaults = ConfigDocument::new();
         resolve_path_selectors(
             self.environment.as_ref(),
             context,
             &preset_overrides,
-            &preset_defaults,
+            preset_defaults.as_deref().unwrap_or(&empty_defaults),
             self.default_file(),
             false,
         )
@@ -983,14 +1387,19 @@ impl LoaderCore {
         scope: &Scope,
         context: &ConfigResolutionContext,
         source_observation: Option<persistence::FileObservation>,
-        environment: merge::EnvironmentSample,
+        lower_sources: Arc<LowerSources>,
         desired_path: Option<SelectedPath>,
         path_source: provenance::SourceLayer,
+        extension_overrides: Overrides,
+        command_resolution_cache: command_cache::CommandResolutionCache,
     ) {
         let settings = merge::loader_config_from(scope.config().document(), context).ok();
         let mut state = lock(&self.state);
         let changed = state.accepted_source_observation != source_observation
-            || state.accepted_environment != environment
+            || state
+                .accepted_lower_sources
+                .as_ref()
+                .map_or(true, |accepted| accepted.environment != lower_sources.environment)
             || state.accepted_desired_path != desired_path
             || state.accepted_path_source != path_source;
         if changed {
@@ -1001,12 +1410,55 @@ impl LoaderCore {
         }
         state.save_receipts.reconcile_source(source_observation.as_ref());
         state.accepted_source_observation = source_observation;
-        state.accepted_environment = environment;
         state.accepted_desired_path = desired_path;
         state.accepted_path_source = path_source;
+        state.accepted_lower_sources = Some(lower_sources);
+        let extension_changed = state.extension_overrides != extension_overrides;
+        state.extension_overrides = extension_overrides;
+        if extension_changed {
+            state.accepted_extension_generation =
+                state.accepted_extension_generation.wrapping_add(1);
+            state.pending_save = None;
+        }
+        state.command_resolution_cache = Arc::new(command_resolution_cache);
         if let Some(settings) = settings {
             state.settings = settings;
         }
+    }
+    async fn propose_resolved_candidate(
+        &self,
+        scope: &Scope,
+        candidate: ConfigDocument,
+        provenance: provenance::CandidateProvenance,
+        reusable: Option<&command_cache::CommandResolutionCache>,
+    ) -> CoreResult<(ConfigReloadOutcome, command_cache::CommandResolutionCache)> {
+        self.propose_candidate(scope, candidate, provenance, reusable)
+            .await
+            .map_err(CandidateProposalError::into_core_error)
+    }
+
+    async fn propose_candidate(
+        &self,
+        scope: &Scope,
+        mut candidate: ConfigDocument,
+        provenance: provenance::CandidateProvenance,
+        reusable: Option<&command_cache::CommandResolutionCache>,
+    ) -> Result<
+        (ConfigReloadOutcome, command_cache::CommandResolutionCache),
+        CandidateProposalError,
+    > {
+        let command_resolution_cache = command_cache::resolve_command_values(
+            &mut candidate,
+            self.command_runner.as_ref(),
+            reusable,
+        )
+        .await
+        .map_err(CandidateProposalError::CommandResolution)?;
+        let outcome = self
+            .propose_attested(scope, candidate, provenance)
+            .await
+            .map_err(CandidateProposalError::Proposal)?;
+        Ok((outcome, command_resolution_cache))
     }
 
     /// Resolves sources and commits them through Core while retaining their raw provenance.
@@ -1017,7 +1469,16 @@ impl LoaderCore {
         permit: ReloadPermit,
         mut terminal_failure: Option<&mut SafeReloadFailure>,
     ) -> CoreResult<Option<ConfigReloadOutcome>> {
+        if let Err(error) = runtime::preflight(scope) {
+            set_terminal_failure(&mut terminal_failure, safe_reload_failure(&error));
+            return Err(error);
+        }
         let transaction = Arc::clone(&self.transaction).lock_owned().await;
+        if let Err(error) = runtime::preflight(scope) {
+            set_terminal_failure(&mut terminal_failure, safe_reload_failure(&error));
+            drop(transaction);
+            return Err(error);
+        }
         let context = match self.resolution_context() {
             Ok(context) => context,
             Err(error) => {
@@ -1025,9 +1486,14 @@ impl LoaderCore {
                 return Err(error);
             }
         };
-        let (active_path, overlay) = {
+        let (active_path, overlay, accepted_overrides, active_command_cache) = {
             let state = lock(&self.state);
-            (state.path.clone(), state.overlay.clone())
+            (
+                state.path.clone(),
+                state.overlay.clone(),
+                state.extension_overrides.clone(),
+                Arc::clone(&state.command_resolution_cache),
+            )
         };
 
         let path_selection = match self.desired_path(&context).await {
@@ -1035,15 +1501,16 @@ impl LoaderCore {
             Err(error) => {
                 set_terminal_failure(&mut terminal_failure, SafeReloadFailure::Source);
                 let reason = error.to_string();
-                tracing::warn!(reason = %reason, "configuration selector resolution failed");
-                self.publish_failure(scope, &reason).await;
+                drop(transaction);
+                tracing::warn!("configuration selector resolution failed");
+                self.publish_failure(scope).await;
                 return Err(CoreError::ConfigReloadRejected { reason });
             }
         };
         let desired_path = path_selection.selected;
         let desired_path_source = path_selection.source;
 
-        let (source_observation, _permit, _transaction) = match active_path.as_deref() {
+        let (source_observation, _permit, transaction) = match active_path.as_deref() {
             Some(path) => match observe_document_owned(
                 path.to_path_buf(),
                 permit,
@@ -1057,17 +1524,17 @@ impl LoaderCore {
                 Ok((Err(_), permit, transaction)) => {
                     set_terminal_failure(&mut terminal_failure, SafeReloadFailure::Source);
                     let _permit = permit;
-                    let _transaction = transaction;
-                    let reason = "failed to read the active configuration file".to_string();
-                    tracing::warn!(reason = %reason, "configuration reload failed");
-                    self.publish_failure(scope, &reason).await;
+                    drop(transaction);
+                    let reason = active_file_read_failure();
+                    tracing::warn!("configuration reload failed while reading active source");
+                    self.publish_failure(scope).await;
                     return Err(CoreError::ConfigReloadRejected { reason });
                 }
                 Err(_) => {
                     set_terminal_failure(&mut terminal_failure, SafeReloadFailure::Source);
-                    let reason = "failed to read the active configuration file".to_string();
-                    tracing::warn!(reason = %reason, "configuration reload failed");
-                    self.publish_failure(scope, &reason).await;
+                    let reason = active_file_read_failure();
+                    tracing::warn!("configuration reload failed while reading active source");
+                    self.publish_failure(scope).await;
                     return Err(CoreError::ConfigReloadRejected { reason });
                 }
             },
@@ -1077,10 +1544,11 @@ impl LoaderCore {
             Some(observation) => match observation.contents() {
                 Some(contents) => Some(contents),
                 None => {
-                    let reason = "failed to read the active configuration file".to_string();
+                    let reason = active_file_read_failure();
                     set_terminal_failure(&mut terminal_failure, SafeReloadFailure::Source);
-                    tracing::warn!(reason = %reason, "configuration reload failed");
-                    self.publish_failure(scope, &reason).await;
+                    drop(transaction);
+                    tracing::warn!("configuration reload failed while reading active source");
+                    self.publish_failure(scope).await;
                     return Err(CoreError::ConfigReloadRejected { reason });
                 }
             },
@@ -1104,60 +1572,124 @@ impl LoaderCore {
             }
         }
 
-        let sources = match self
-            .build_sources(
-                active_path.as_deref(),
-                desired_path.as_ref().map(|selected| selected.raw.as_path()),
-                &overlay,
-                source_contents,
-                None,
-                desired_path_source,
+        let (preset_initial, preset_defaults) = {
+            let state = lock(&self.state);
+            (
+                Arc::clone(&state.preset_overrides),
+                state.preset_defaults.clone(),
             )
-            .await
-        {
+        };
+        let lower_sources = match self.capture_lower_sources(
+            source_contents,
+            preset_initial,
+            preset_defaults,
+            None,
+            desired_path.as_ref(),
+        ) {
             Ok(sources) => sources,
             Err(error) => {
                 set_terminal_failure(&mut terminal_failure, SafeReloadFailure::Source);
-                let reason = error.to_string();
-                tracing::warn!(reason = %reason, "configuration reload failed");
-                self.publish_failure(scope, &reason).await;
+                let reason = format!(
+                    "active configuration source: {}",
+                    safe_source_failure_reason(&error)
+                );
+                drop(transaction);
+                tracing::warn!("configuration reload failed while preparing lower source inputs");
+                self.publish_failure(scope).await;
                 return Err(CoreError::ConfigReloadRejected { reason });
             }
         };
-        let environment = sources.environment;
-        let candidate_provenance = sources.provenance;
-        let mut candidate = sources.document;
-        if let Err(error) = resolve_command_values(&mut candidate, self.command_runner.as_ref()).await
-        {
-            set_terminal_failure(&mut terminal_failure, SafeReloadFailure::Source);
-            let reason = error.to_string();
-            tracing::warn!(reason = %reason, "configuration reload failed");
-            self.publish_failure(scope, &reason).await;
-            return Err(CoreError::ConfigReloadRejected { reason });
-        }
-        match self.propose_attested(scope, candidate, candidate_provenance).await {
-            Ok(outcome) => {
-                self.record_accepted_source(
-                    scope,
-                    &context,
-                    source_observation,
-                    environment,
-                    desired_path,
-                    desired_path_source,
-                );
-                tracing::debug!(
-                    version = outcome.version,
-                    pending = outcome.pending_paths.len(),
-                    "configuration snapshot reloaded"
-                );
-                Ok(Some(outcome))
-            }
+        let mut inputs = SourceInputs::default();
+        inputs.insert(Arc::clone(&lower_sources.lower_config))?;
+        let next_overrides =
+            match collect_extension_overrides(scope, inputs, accepted_overrides).await {
+                Ok(overrides) => overrides,
+                Err(error) => {
+                    set_terminal_failure(&mut terminal_failure, SafeReloadFailure::Source);
+                    let reason = match error {
+                        CoreError::Config(reason) => reason,
+                        _ => "reload extension owner override source failed: preparation failed"
+                            .to_string(),
+                    };
+                    drop(transaction);
+                    tracing::warn!("configuration reload failed during extension source preparation");
+                    self.publish_failure(scope).await;
+                    return Err(CoreError::ConfigReloadRejected { reason });
+                }
+            };
+        let sources = match self.build_candidate_from_lower_sources(
+            &lower_sources,
+            desired_path.as_ref(),
+            desired_path_source,
+            &overlay,
+            &next_overrides,
+        ) {
+            Ok(sources) => sources,
             Err(error) => {
-                set_terminal_failure(&mut terminal_failure, safe_reload_failure(&error));
-                tracing::warn!(%error, "configuration reload rejected by validation");
-                Err(error)
+                set_terminal_failure(&mut terminal_failure, SafeReloadFailure::Source);
+                let reason = format!(
+                    "active configuration source: {}",
+                    safe_source_failure_reason(&error)
+                );
+                drop(transaction);
+                tracing::warn!("configuration reload failed while preparing source layers");
+                self.publish_failure(scope).await;
+                return Err(CoreError::ConfigReloadRejected { reason });
             }
+        };
+        let extension_conflicts = sources.extension_conflicts;
+        let candidate_provenance = sources.provenance;
+        let (outcome, command_resolution_cache) = match self
+            .propose_candidate(scope, sources.document, candidate_provenance, None)
+            .await
+        {
+            Ok(proposal) => proposal,
+            Err(CandidateProposalError::CommandResolution(_)) => {
+                set_terminal_failure(&mut terminal_failure, SafeReloadFailure::Source);
+                let reason = "configuration command resolution failed".to_string();
+                if !extension_conflicts.is_empty() {
+                    override_warning::publish(scope, extension_conflicts).await;
+                }
+                tracing::warn!("configuration reload failed during command resolution");
+                self.publish_failure(scope).await;
+                return Err(CoreError::ConfigReloadRejected { reason });
+            }
+            Err(CandidateProposalError::Proposal(error)) => {
+                set_terminal_failure(&mut terminal_failure, safe_reload_failure(&error));
+                drop(transaction);
+                if !extension_conflicts.is_empty() {
+                    override_warning::publish(scope, extension_conflicts).await;
+                }
+                tracing::warn!("configuration reload rejected by validation");
+                return Err(error);
+            }
+        };
+        let command_resolution_cache =
+            command_cache::CommandResolutionCache::preserve_pending(
+                active_command_cache.as_ref(),
+                command_resolution_cache,
+                &outcome.pending_paths,
+            );
+        self.record_accepted_source(
+            scope,
+            &context,
+            source_observation,
+            lower_sources,
+            desired_path,
+            desired_path_source,
+            next_overrides,
+            command_resolution_cache,
+        );
+        drop(transaction);
+        if !extension_conflicts.is_empty() {
+            override_warning::publish(scope, extension_conflicts).await;
         }
+        tracing::debug!(
+            version = outcome.version,
+            pending = outcome.pending_paths.len(),
+            "configuration snapshot reloaded"
+        );
+        Ok(Some(outcome))
     }
 
     async fn reload_now_with_failure(
@@ -1204,17 +1736,17 @@ impl LoaderCore {
         None
     }
 
-    async fn publish_failure(&self, scope: &Scope, reason: &str) {
+    async fn publish_failure(&self, scope: &Scope) {
         let event = ConfigReloadFailedEvent {
             active_version: scope.config().version(),
-            reason: reason.to_string(),
+            reason: "configuration reload failed".to_string(),
         };
-        if let Err(error) = scope
+        if let Err(_error) = scope
             .event_bus()
             .publish(&TOPIC_CONFIG_RELOAD_FAILED, scope, EVENT_SOURCE, None, event)
             .await
         {
-            tracing::warn!(%error, "failed to publish config.reload.failed");
+            tracing::warn!("failed to publish config.reload.failed");
         }
     }
 
@@ -1234,7 +1766,6 @@ impl LoaderCore {
             Some(started) => started,
             None => {
                 tracing::warn!(
-                    path = %target.display(),
                     "failed to start the configuration watcher; manual reloads remain available"
                 );
                 return None;
@@ -1283,6 +1814,14 @@ impl LoaderCore {
     /// and cancellation loop (`CFG-API-04`, `CFG-API-05`). Reload errors never terminate the
     /// watcher (`CFG-EXC-03`).
     async fn run_loop(&self, scope: Scope) -> CoreResult<()> {
+        let startup_conflicts = {
+            let mut state = lock(&self.state);
+            std::mem::take(&mut state.startup_override_conflicts)
+        };
+        if !startup_conflicts.is_empty() {
+            override_warning::publish(&scope, startup_conflicts).await;
+        }
+        let mut config_changes = scope.config_store().subscribe();
         let context = self.resolution_context()?;
         let (target, mut settings) = {
             let state = lock(&self.state);
@@ -1292,7 +1831,6 @@ impl LoaderCore {
             settings = current;
         }
 
-        let mut config_changes = scope.config_store().subscribe();
         let mut ingress = self.ingress.subscribe();
         let sealed = *ingress.borrow();
         let mut watch_enabled = settings.watch_enabled && !sealed;
@@ -1386,8 +1924,8 @@ impl LoaderCore {
                                 }
                             }
                         }
-                        Some(Err(error)) => {
-                            tracing::warn!(%error, "configuration file watcher error");
+                        Some(Err(_error)) => {
+                            tracing::warn!("configuration file watcher error");
                         }
                     }
                 }
@@ -1530,12 +2068,12 @@ impl OperationReloader for OperationReloadService {
                     content,
                 );
                 publish_operation_message(&scope, message).await;
-                if let Err(error) = scope
+                if let Err(_error) = scope
                     .event_bus()
                     .publish(&topics::ACTIVITY_COMPLETED, &scope, EVENT_SOURCE, None, event)
                     .await
                 {
-                    tracing::warn!(%error, "failed to publish configuration reload activity completion");
+                    tracing::warn!("failed to publish configuration reload activity completion");
                 }
             }
 
@@ -1676,10 +2214,36 @@ impl Extension for ConfigLoaderExtension {
         }
         Ok(())
     }
+    async fn prepare_source_inputs(
+        &self,
+        scope: &Scope,
+        inputs: &mut SourceInputs,
+    ) -> CoreResult<()> {
+        let captured = match self.core.capture_startup_source_inputs(scope).await {
+            Ok(captured) => captured,
+            Err(error) => {
+                let (field, reason) = startup_input_failure_report(&error);
+                inputs.report_failure(field, reason);
+                return Err(error);
+            }
+        };
+        let lower_config = Arc::clone(&captured.lower_sources.lower_config);
+        inputs.insert(lower_config)?;
+        inputs.insert(Arc::new(StartupSourceInputs {
+            captured: Mutex::new(Some(captured)),
+        }))?;
+        Ok(())
+    }
+
 
     // Spec: CFG-API-01, CFG-API-02, CFG-API-05, CFG-API-06
     async fn init(&self, scope: &Scope) -> CoreResult<()> {
         if let Err(error) = self.core.initialize(scope).await {
+            self.core.shutdown_cleanup();
+            return Err(error);
+        }
+        let sink: Arc<dyn ConfigOverrideSink> = self.core.clone();
+        if let Err(error) = install_override_sink(scope, Arc::downgrade(&sink)) {
             self.core.shutdown_cleanup();
             return Err(error);
         }
@@ -1749,28 +2313,42 @@ async fn resolve_path_selectors(
     default_file: Option<&Path>,
     create_default_if_missing: bool,
 ) -> CoreResult<PathSelection> {
-    if let Some(path) = selected_environment_path(environment, context, CONFIG_PATH_ENV)? {
+    if let Some(path) = selected_environment_path(environment, context, CONFIG_PATH_ENV)
+        .map_err(|_| selector_error(create_default_if_missing, CONFIG_PATH_ENV))?
+    {
         return Ok(PathSelection {
             selected: Some(path),
             source: provenance::SourceLayer::Environment,
+            source_label: "environment selector RCODE_CONFIG",
         });
     }
-    if let Some(path) = selected_environment_path(environment, context, BOOTSTRAP_PATH_ENV)? {
+    if let Some(path) = selected_environment_path(environment, context, BOOTSTRAP_PATH_ENV)
+        .map_err(|_| selector_error(create_default_if_missing, BOOTSTRAP_PATH_ENV))?
+    {
         return Ok(PathSelection {
             selected: Some(path),
             source: provenance::SourceLayer::Environment,
+            source_label: "bootstrap environment selector RCODE__CONFIG_LOADER__PATH",
         });
     }
-    if let Some(path) = non_empty_path(merge::configured_path_from(preset_overrides, context)?) {
+    if let Some(path) = non_empty_path(
+        merge::configured_path_from(preset_overrides, context)
+            .map_err(|_| selector_error(create_default_if_missing, "preset initial config"))?,
+    ) {
         return Ok(PathSelection {
             selected: Some(path),
             source: provenance::SourceLayer::PresetOverride,
+            source_label: "preset initial config",
         });
     }
-    if let Some(path) = non_empty_path(merge::configured_path_from(preset_defaults, context)?) {
+    if let Some(path) = non_empty_path(
+        merge::configured_path_from(preset_defaults, context)
+            .map_err(|_| selector_error(create_default_if_missing, "PresetDefaults"))?,
+    ) {
         return Ok(PathSelection {
             selected: Some(path),
             source: provenance::SourceLayer::PresetDefault,
+            source_label: "PresetDefaults",
         });
     }
 
@@ -1779,11 +2357,14 @@ async fn resolve_path_selectors(
         .or_else(|| context.home_dir().map(default_config_path));
     let Some(default_path) = default_path else {
         if create_default_if_missing {
-            tracing::warn!("default configuration file unavailable: HOME (Unix) or USERPROFILE (Windows) is not set; continuing without a configuration file");
+            tracing::warn!(
+                "default configuration file for field 'config_loader.path' unavailable: home directory is unset; continuing without one"
+            );
         }
         return Ok(PathSelection {
             selected: None,
             source: provenance::SourceLayer::BuiltInDefault,
+            source_label: "default configuration file",
         });
     };
 
@@ -1793,12 +2374,8 @@ async fn resolve_path_selectors(
         match tokio::fs::try_exists(&default_path).await {
             Ok(true) => Some(selected_default_path(default_path)),
             Ok(false) => None,
-            Err(error) => {
-                tracing::debug!(
-                    %error,
-                    path = %default_path.display(),
-                    "unable to probe the default configuration path"
-                );
+            Err(_) => {
+                tracing::debug!("default configuration file for field 'config_loader.path' could not be inspected; continuing without one");
                 None
             }
         }
@@ -1806,6 +2383,7 @@ async fn resolve_path_selectors(
     Ok(PathSelection {
         selected,
         source: provenance::SourceLayer::BuiltInDefault,
+        source_label: "default configuration file",
     })
 }
 
@@ -1830,15 +2408,12 @@ fn environment_home(environment: &dyn Environment) -> Option<PathBuf> {
 
 /// Creates a missing startup default without racing or overwriting another process (`CFG-ACC-10`).
 async fn ensure_default_config_file(path: &Path) -> Option<PathBuf> {
-    let logged_path = path.to_path_buf();
     let path = path.to_path_buf();
     tokio::task::spawn_blocking(move || ensure_default_config_file_sync(&path))
         .await
-        .unwrap_or_else(|error| {
+        .unwrap_or_else(|_| {
             tracing::warn!(
-                %error,
-                path = %logged_path.display(),
-                "failed to auto-create default configuration file; continuing without a configuration file"
+                "default configuration file creation for field 'config_loader.path' did not complete; continuing without one"
             );
             None
         })
@@ -1848,11 +2423,9 @@ fn ensure_default_config_file_sync(path: &Path) -> Option<PathBuf> {
     match path.try_exists() {
         Ok(true) => return Some(path.to_path_buf()),
         Ok(false) => {}
-        Err(error) => {
+        Err(_) => {
             tracing::warn!(
-                %error,
-                path = %path.display(),
-                "unable to probe default configuration path; continuing without a configuration file"
+                "default configuration file for field 'config_loader.path' could not be inspected; continuing without one"
             );
             return None;
         }
@@ -1862,11 +2435,9 @@ fn ensure_default_config_file_sync(path: &Path) -> Option<PathBuf> {
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
     {
-        if let Err(error) = std::fs::create_dir_all(parent) {
+        if let Err(_error) = std::fs::create_dir_all(parent) {
             tracing::warn!(
-                %error,
-                path = %path.display(),
-                "failed to auto-create default configuration file; continuing without a configuration file"
+                "default configuration directory for field 'config_loader.path' could not be created; continuing without one"
             );
             return None;
         }
@@ -1882,19 +2453,13 @@ fn ensure_default_config_file_sync(path: &Path) -> Option<PathBuf> {
                 Ok(()) => file.flush(),
                 Err(error) => Err(error),
             };
-            if let Err(error) = write_result {
+            if let Err(_error) = write_result {
                 tracing::warn!(
-                    %error,
-                    path = %path.display(),
-                    "failed to auto-create default configuration file; continuing without a configuration file"
+                    "default configuration file for field 'config_loader.path' could not be written; continuing without one"
                 );
                 drop(file);
-                if let Err(cleanup_error) = std::fs::remove_file(path) {
-                    tracing::warn!(
-                        %cleanup_error,
-                        path = %path.display(),
-                        "failed to remove incomplete default configuration file"
-                    );
+                if let Err(_cleanup_error) = std::fs::remove_file(path) {
+                    tracing::warn!("incomplete default configuration file for field 'config_loader.path' could not be removed");
                 }
                 return None;
             }
@@ -1903,11 +2468,9 @@ fn ensure_default_config_file_sync(path: &Path) -> Option<PathBuf> {
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
             Some(path.to_path_buf())
         }
-        Err(error) => {
+        Err(_) => {
             tracing::warn!(
-                %error,
-                path = %path.display(),
-                "failed to auto-create default configuration file; continuing without a configuration file"
+                "default configuration file for field 'config_loader.path' could not be created; continuing without one"
             );
             None
         }
@@ -1931,74 +2494,6 @@ fn non_empty_path(path: Option<SelectedPath>) -> Option<SelectedPath> {
     path.filter(|path| !path.raw.as_os_str().is_empty())
 }
 
-async fn resolve_command_values(
-    document: &mut ConfigDocument,
-    runner: &dyn CommandRunner,
-) -> CoreResult<()> {
-    let mut commands = Vec::new();
-    let mut path = String::new();
-    for (key, value) in document.iter_mut() {
-        path.clear();
-        path.push_str(key);
-        collect_command_values(value, &mut path, &mut commands);
-    }
-
-    for (value, path) in commands {
-        if let Some(command) = value.strip_prefix('!') {
-            if command.trim().is_empty() {
-                return Err(CoreError::Config(format!(
-                    "empty shell command at configuration path '{path}'"
-                )));
-            }
-            *value = runner.run(command).await.map_err(|_| {
-                CoreError::Config(format!(
-                    "shell command failed at configuration path '{path}'"
-                ))
-            })?;
-        }
-    }
-
-    Ok(())
-}
-
-fn collect_command_values<'a>(
-    value: &'a mut serde_json::Value,
-    path: &mut String,
-    commands: &mut Vec<(&'a mut String, String)>,
-) {
-    if matches!(path.as_str(), "config_loader.path" | "config_loader.env_prefix") {
-        return;
-    }
-
-    match value {
-        serde_json::Value::Object(object) => {
-            for (key, value) in object {
-                let path_length = path.len();
-                path.push('.');
-                path.push_str(key);
-                collect_command_values(value, path, commands);
-                path.truncate(path_length);
-            }
-        }
-        serde_json::Value::Array(array) => {
-            for (index, value) in array.iter_mut().enumerate() {
-                let path_length = path.len();
-                std::fmt::Write::write_fmt(path, format_args!("[{index}]"))
-                    .expect("writing an array index to a string cannot fail");
-                collect_command_values(value, path, commands);
-                path.truncate(path_length);
-            }
-        }
-        serde_json::Value::String(value) => {
-            if value.starts_with("\\!") {
-                value.remove(0);
-            } else if value.starts_with('!') {
-                commands.push((value, path.clone()));
-            }
-        }
-        _ => {}
-    }
-}
 
 /// Writes the selected desired path into the document; lower layers never win (`CFG-API-02`).
 fn write_selected_path(document: &mut ConfigDocument, path: Option<&Path>) {

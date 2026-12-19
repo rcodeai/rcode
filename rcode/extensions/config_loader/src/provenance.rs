@@ -5,13 +5,8 @@ use rcode_config_contract::{
 use rcode_core::{ConfigDocument, ConfigPath, ConfigSnapshot, CoreResult, Scope};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
-const PROVENANCE_OBSERVER_ID: &str = "config_loader.provenance";
-
-tokio::task_local! {
-    static PROPOSAL_RECEIPT: Arc<Mutex<ReceiptSlot>>;
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SourceLayer {
@@ -20,6 +15,7 @@ pub(super) enum SourceLayer {
     File,
     PresetOverride,
     Environment,
+    ExtensionOverride,
     TemporaryOverlay,
 }
 
@@ -32,6 +28,7 @@ impl SourceLayer {
             Self::File => flags.file = true,
             Self::PresetOverride => flags.preset_override = true,
             Self::Environment => flags.environment_override = true,
+            Self::ExtensionOverride => flags.extension_override = true,
             Self::TemporaryOverlay => flags.temporary_overlay = true,
         }
         flags
@@ -122,10 +119,12 @@ impl SourceNode {
 }
 
 /// Value-free source precedence and executable-taint evidence for one unresolved candidate.
+#[derive(Clone)]
 pub(super) struct CandidateProvenance {
     root: BTreeMap<String, SourceNode>,
     tainted: BTreeSet<Vec<String>>,
     withheld: BTreeSet<Vec<String>>,
+    extension_override_present: bool,
     complete: bool,
 }
 
@@ -135,6 +134,7 @@ impl Default for CandidateProvenance {
             root: BTreeMap::new(),
             tainted: BTreeSet::new(),
             withheld: BTreeSet::new(),
+            extension_override_present: false,
             complete: true,
         }
     }
@@ -144,6 +144,9 @@ impl CandidateProvenance {
     /// Deep-merges one object layer using `merge::merge_document` precedence (`CFG-API-02`).
     pub(super) fn merge_layer(&mut self, document: &ConfigDocument, layer: SourceLayer) {
         merge_object(&mut self.root, document, layer);
+    }
+    pub(super) fn mark_extension_override_present(&mut self) {
+        self.extension_override_present = true;
     }
 
     /// Labels environment assignments on the exact already-merged document shape.
@@ -218,12 +221,9 @@ impl CandidateProvenance {
     /// Marks the strings the existing resolver executes before substitution (`CFG-ACC-16`).
     pub(super) fn mark_commands(&mut self, document: &ConfigDocument) {
         let mut path = Vec::new();
-        let mut rendered = String::new();
         for (key, value) in document {
             path.push(key.clone());
-            rendered.push_str(key);
-            mark_command_values(value, &mut path, &mut rendered, &mut self.tainted);
-            rendered.clear();
+            mark_command_values(value, &mut path, &mut self.tainted);
             path.clear();
         }
     }
@@ -232,6 +232,47 @@ impl CandidateProvenance {
         self.withheld
             .extend(paths.iter().map(|path| path.segments().to_vec()));
     }
+    /// Carries the proven active source tree into restart-reverted paths when the receipt
+    /// identifies the same active snapshot. These paths remain withheld from presentation.
+    fn retain_pending_sources(&mut self, active: &Self, paths: &[ConfigPath]) {
+        if !self.complete || !active.complete {
+            return;
+        }
+        for path in paths {
+            let segments = path.segments();
+            self.tainted
+                .retain(|tainted| !paths_intersect(tainted, segments));
+            self.tainted.extend(
+                active
+                    .tainted
+                    .iter()
+                    .filter(|tainted| paths_intersect(tainted, segments))
+                    .cloned(),
+            );
+            match lookup(&active.root, segments) {
+                Lookup::Found(node) => set_path(&mut self.root, segments, node.clone()),
+                Lookup::Missing => remove_path(
+                    &mut self.root,
+                    &segments.iter().map(String::as_str).collect::<Vec<_>>(),
+                ),
+                Lookup::Blocked => {}
+            }
+        }
+    }
+    /// Removes unproven desired-source nodes from paths reverted by Core.
+    fn discard_pending_paths(&mut self, paths: &[ConfigPath]) {
+        for path in paths {
+            let segments = path.segments();
+            self.tainted
+                .retain(|tainted| !paths_intersect(tainted, segments));
+            remove_path(
+                &mut self.root,
+                &segments.iter().map(String::as_str).collect::<Vec<_>>(),
+            );
+        }
+    }
+
+
 
     pub(super) fn matches_document(&mut self, document: &ConfigDocument) {
         self.complete = self.root.len() == document.len()
@@ -311,7 +352,13 @@ impl CandidateProvenance {
             return None;
         }
         let flags = self.aggregate_hint_flags();
-        Some(flags.preset_override || flags.environment_override || flags.temporary_overlay)
+        Some(
+            self.extension_override_present
+                || flags.preset_override
+                || flags.environment_override
+                || flags.extension_override
+                || flags.temporary_overlay,
+        )
     }
 }
 
@@ -353,51 +400,15 @@ impl SnapshotParticipation {
     }
 }
 
-struct ReceiptSlot {
-    identity: Arc<()>,
-    snapshot: Option<Arc<ConfigSnapshot>>,
-}
-
-impl ReceiptSlot {
-    fn new(identity: Arc<()>) -> Self {
-        Self { identity, snapshot: None }
-    }
-}
-
-fn stage_receipt(
-    identity: &Arc<()>,
-    current: Arc<ConfigSnapshot>,
-    effective: &ConfigSnapshot,
-) {
-    if !std::ptr::eq(current.as_ref(), effective) {
-        return;
-    }
-    let _ = PROPOSAL_RECEIPT.try_with(|slot| {
-        let mut slot = super::lock(slot);
-        if Arc::ptr_eq(&slot.identity, identity) {
-            slot.snapshot = Some(current);
-        }
-    });
-}
 
 impl LoaderCore {
-    pub(super) fn register_receipt_observer(&self, scope: &Scope) -> CoreResult<()> {
-        let active = scope.config_store().subscribe();
-        let identity = Arc::clone(&self.provenance_receipt);
-        scope.config_store().register_observer(PROVENANCE_OBSERVER_ID, move |_current, effective| {
-            let current = {
-                let snapshot = active.borrow();
-                Arc::clone(&*snapshot)
-            };
-            stage_receipt(&identity, current, effective);
-        })
-    }
 
-    /// Uses only exact frozen snapshot identity and the complete requested closure (`CQC-API-02`).
+    /// Uses exact snapshot identity and rejects evidence intersecting Core's admitted pending set.
     pub(super) fn evidence_for(
         &self,
         selected: &Arc<ConfigSnapshot>,
         metadata: &PresentationMetadata,
+        pending_paths: &[ConfigPath],
     ) -> Option<Vec<FieldSourceEvidence>> {
         let state = super::lock(&self.state);
         if !state.scope.as_ref()?.config_store().is_startup_frozen() {
@@ -410,6 +421,12 @@ impl LoaderCore {
         let mut evidence = Vec::with_capacity(metadata.field_closure().len());
         for field in metadata.field_closure() {
             let path = field.path().segments().iter().map(|part| (*part).to_string()).collect::<Vec<_>>();
+            if pending_paths
+                .iter()
+                .any(|pending| paths_intersect(&path, pending.segments()))
+            {
+                return None;
+            }
             let source = proof.provenance.source_for_segments(&path)?;
             evidence.push(FieldSourceEvidence { path: *field.path(), source });
         }
@@ -461,65 +478,44 @@ impl LoaderCore {
             })
     }
 
-    /// Promotes only an inline observer receipt staged for this exact successful proposal.
+    /// Associates source evidence only with Core's exact successful proposal receipt.
     pub(super) async fn propose_attested(
         &self,
         scope: &Scope,
         candidate: ConfigDocument,
         mut provenance: CandidateProvenance,
     ) -> CoreResult<rcode_core::ConfigReloadOutcome> {
-        let slot = Arc::new(Mutex::new(ReceiptSlot::new(Arc::clone(
-            &self.provenance_receipt,
-        ))));
-        let result = PROPOSAL_RECEIPT
-            .scope(
-                Arc::clone(&slot),
-                scope.config_store().propose_reload(scope, candidate),
-            )
+        let store = scope.config_store();
+        let active_snapshot = store.current();
+        let result = store
+            .propose_reload_with_snapshot(scope, candidate)
             .await;
-        if let Ok(outcome) = &result {
-            let receipt = super::lock(&slot).snapshot.take();
-            if let Some(snapshot) = receipt {
-                provenance.withhold_pending_paths(&outcome.pending_paths);
-                let participation = SnapshotParticipation::from_provenance(
-                    Arc::clone(&snapshot),
-                    &provenance,
-                );
-                let mut state = super::lock(&self.state);
-                state.proof = Some(SnapshotProof::new(snapshot, provenance));
-                state.participation = Some(participation);
-            } else {
-                let current = scope.config_store().current();
-                let mut state = super::lock(&self.state);
-                let known_identity = state
-                    .participation
-                    .as_ref()
-                    .is_some_and(|participation| {
-                        Arc::ptr_eq(&participation.snapshot, &current)
-                    })
-                    || state
-                        .proof
-                        .as_ref()
-                        .is_some_and(|proof| Arc::ptr_eq(&proof.snapshot, &current));
-                if known_identity {
-                    provenance.withhold_pending_paths(&outcome.pending_paths);
-                    state.participation = Some(SnapshotParticipation::from_provenance(
-                        Arc::clone(&current),
-                        &provenance,
-                    ));
-                }
-                if state
+        if let Ok((outcome, snapshot)) = &result {
+            let participation =
+                SnapshotParticipation::from_provenance(Arc::clone(snapshot), &provenance);
+            let mut state = super::lock(&self.state);
+            if !outcome.pending_paths.is_empty() {
+                if let Some(active) = state
                     .proof
                     .as_ref()
-                    .is_some_and(|proof| !Arc::ptr_eq(&proof.snapshot, &current))
+                    .filter(|proof| Arc::ptr_eq(&proof.snapshot, &active_snapshot))
                 {
-                    state.proof = None;
+                    provenance.retain_pending_sources(
+                        &active.provenance,
+                        &outcome.pending_paths,
+                    );
+                } else {
+                    provenance.discard_pending_paths(&outcome.pending_paths);
                 }
+                provenance.withhold_pending_paths(&outcome.pending_paths);
             }
+            state.participation = Some(participation);
+            state.proof = Some(SnapshotProof::new(Arc::clone(snapshot), provenance));
         }
-        result
+        result.map(|(outcome, _)| outcome)
     }
 }
+
 
 fn merge_object(
     target: &mut BTreeMap<String, SourceNode>,
@@ -637,32 +633,27 @@ fn remove_path(root: &mut BTreeMap<String, SourceNode>, path: &[&str]) {
 fn mark_command_values(
     value: &Value,
     path: &mut Vec<String>,
-    rendered: &mut String,
     tainted: &mut BTreeSet<Vec<String>>,
 ) {
-    if matches!(rendered.as_str(), "config_loader.path" | "config_loader.env_prefix") {
+    if path.len() == 2
+        && path[0].as_str() == NAMESPACE
+        && matches!(path[1].as_str(), "path" | "env_prefix")
+    {
         return;
     }
     match value {
         Value::Object(object) => {
             for (key, value) in object {
-                let rendered_length = rendered.len();
-                rendered.push('.');
-                rendered.push_str(key);
                 path.push(key.clone());
-                mark_command_values(value, path, rendered, tainted);
+                mark_command_values(value, path, tainted);
                 path.pop();
-                rendered.truncate(rendered_length);
             }
         }
         Value::Array(array) => {
             for (index, value) in array.iter().enumerate() {
-                let rendered_length = rendered.len();
-                rendered.push_str(&format!("[{index}]"));
                 path.push(index.to_string());
-                mark_command_values(value, path, rendered, tainted);
+                mark_command_values(value, path, tainted);
                 path.pop();
-                rendered.truncate(rendered_length);
             }
         }
         Value::String(value) if value.starts_with('!') => {
@@ -682,6 +673,7 @@ fn combine_flags(target: &mut SourceFlags, source: SourceFlags) {
     target.file |= source.file;
     target.preset_override |= source.preset_override;
     target.environment_override |= source.environment_override;
+    target.extension_override |= source.extension_override;
     target.temporary_overlay |= source.temporary_overlay;
     target.session_override |= source.session_override;
     target.agent_override |= source.agent_override;
@@ -693,6 +685,7 @@ fn has_any_flag(flags: SourceFlags) -> bool {
         || flags.file
         || flags.preset_override
         || flags.environment_override
+        || flags.extension_override
         || flags.temporary_overlay
         || flags.session_override
         || flags.agent_override
@@ -701,12 +694,12 @@ fn has_any_flag(flags: SourceFlags) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        CandidateProvenance, ReceiptSlot, SnapshotParticipation, SourceLayer, SourceNode,
-        PROPOSAL_RECEIPT,
+        CandidateProvenance, LoaderCore, Lookup, SnapshotParticipation, SnapshotProof, SourceLayer,
+        SourceNode,
     };
-    use rcode_core::{ConfigDocument, ConfigStore};
+    use rcode_core::{ConfigDocument, ConfigPath, ConfigSnapshot, ConfigStore, Scope};
     use serde_json::{json, Value};
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
 
     fn document(value: Value) -> ConfigDocument {
         value.as_object().cloned().expect("test document is an object")
@@ -731,7 +724,7 @@ mod tests {
         crate::merge::merge_document(&mut merged, defaults.clone());
         crate::merge::merge_document(&mut merged, file.clone());
         crate::merge::merge_document(&mut merged, preset.clone());
-        crate::merge::apply_env_overrides(&mut merged, &variables, "RCODE__");
+        let _ = crate::merge::apply_env_overrides_with_assignments(&mut merged, &variables, "RCODE__");
 
         let mut provenance = CandidateProvenance::default();
         provenance.merge_layer(&defaults, SourceLayer::PresetDefault);
@@ -771,7 +764,7 @@ mod tests {
             "\"value\"".to_string(),
         )];
         let mut merged = base.clone();
-        crate::merge::apply_env_overrides(&mut merged, &variables, "RCODE__");
+        let _ = crate::merge::apply_env_overrides_with_assignments(&mut merged, &variables, "RCODE__");
 
         let mut provenance = CandidateProvenance::default();
         provenance.merge_layer(&base, SourceLayer::File);
@@ -794,7 +787,9 @@ mod tests {
                 "nested": {"command": "!run", "escaped": r"\!literal"},
                 "items": ["!first", {"command": "!second"}]
             },
-            "config_loader": {"path": "!not-executed", "env_prefix": "!also-not-executed"}
+            "config_loader": {"path": "!not-executed", "env_prefix": "!also-not-executed"},
+            "config_loader.path": "!literal-key-command",
+            "config_loader.env_prefix": "!literal-key-prefix"
         }));
         let mut provenance = CandidateProvenance::default();
         provenance.merge_layer(&raw, SourceLayer::File);
@@ -809,46 +804,227 @@ mod tests {
         assert!(source(&provenance, &["demo", "items", "0"]).is_none());
         assert!(source(&provenance, &["config_loader", "path"]).is_some());
         assert!(source(&provenance, &["config_loader", "env_prefix"]).is_some());
+        assert!(source(&provenance, &["config_loader.path"]).is_none());
+        assert!(source(&provenance, &["config_loader.env_prefix"]).is_none());
+    }
+
+    fn install_proof(
+        core: &LoaderCore,
+        scope: &Scope,
+        provenance: CandidateProvenance,
+    ) -> Arc<ConfigSnapshot> {
+        let snapshot = scope.config_store().current();
+        let participation =
+            SnapshotParticipation::from_provenance(Arc::clone(&snapshot), &provenance);
+        let mut state = super::super::lock(&core.state);
+        state.scope = Some(scope.clone());
+        state.proof = Some(SnapshotProof::new(Arc::clone(&snapshot), provenance));
+        state.participation = Some(participation);
+        snapshot
     }
 
     #[tokio::test]
-    async fn receipt_requires_matching_invocation_and_snapshot_identity() {
-        let store = ConfigStore::new(ConfigDocument::new());
-        let other_store = ConfigStore::new(ConfigDocument::new());
-        let current = store.current();
-        let same_version_and_document = other_store.current();
-        let identity = Arc::new(());
-        let wrong_identity = Arc::new(());
-        let slot = Arc::new(Mutex::new(ReceiptSlot::new(Arc::clone(&wrong_identity))));
+    async fn unchanged_receipt_replaces_proof_and_preserves_command_taint() {
+        let initial = document(json!({"demo": {"value": "same"}}));
+        let scope = Scope::new_root(initial.clone());
+        scope
+            .config_store()
+            .freeze_startup()
+            .expect("freeze test config store");
+        let mut active = CandidateProvenance::default();
+        active.merge_layer(&initial, SourceLayer::TemporaryOverlay);
+        active.matches_document(&initial);
+        let core = LoaderCore::new();
+        let initial_snapshot = install_proof(&core, &scope, active);
 
-        PROPOSAL_RECEIPT
-            .scope(Arc::clone(&slot), async {
-                super::stage_receipt(&identity, Arc::clone(&current), current.as_ref());
-            })
-            .await;
-        assert!(slot.lock().unwrap().snapshot.is_none());
+        let raw = document(json!({"demo": {"value": "!command"}}));
+        let resolved = document(json!({"demo": {"value": "same"}}));
+        let mut provenance = CandidateProvenance::default();
+        provenance.merge_layer(&raw, SourceLayer::File);
+        provenance.mark_commands(&raw);
+        provenance.matches_document(&resolved);
 
-        let slot = Arc::new(Mutex::new(ReceiptSlot::new(Arc::clone(&identity))));
-        PROPOSAL_RECEIPT
-            .scope(Arc::clone(&slot), async {
-                super::stage_receipt(
-                    &identity,
-                    Arc::clone(&current),
-                    same_version_and_document.as_ref(),
-                );
-            })
-            .await;
-        assert!(slot.lock().unwrap().snapshot.is_none());
-
-        let slot = Arc::new(Mutex::new(ReceiptSlot::new(Arc::clone(&identity))));
-        PROPOSAL_RECEIPT
-            .scope(Arc::clone(&slot), async {
-                super::stage_receipt(&identity, Arc::clone(&current), current.as_ref());
-            })
-            .await;
-        let receipt = slot.lock().unwrap().snapshot.take().expect("exact snapshot receipt");
-        assert!(Arc::ptr_eq(&receipt, &current));
+        let outcome = core
+            .propose_attested(&scope, resolved, provenance)
+            .await
+            .expect("unchanged proposal succeeds");
+        assert_eq!(outcome.status, rcode_core::ConfigReloadStatus::Unchanged);
+        let current = scope.config_store().current();
+        assert!(Arc::ptr_eq(&initial_snapshot, &current));
+        let state = super::super::lock(&core.state);
+        let proof = state.proof.as_ref().expect("receipt replaces proof");
+        assert!(Arc::ptr_eq(&proof.snapshot, &current));
+        let Lookup::Found(node) =
+            super::lookup(&proof.provenance.root, &["demo".into(), "value".into()])
+        else {
+            panic!("updated file source is retained");
+        };
+        let flags = node.aggregate_flags();
+        assert!(flags.file);
+        assert!(!flags.temporary_overlay);
+        assert!(source(&proof.provenance, &["demo", "value"]).is_none());
     }
+
+    #[tokio::test]
+    async fn pending_only_receipt_retains_active_source_but_withholds_pending_path() {
+        let initial = document(json!({"demo": {"restart": "active"}}));
+        let scope = Scope::new_root(initial.clone());
+        let restart_path =
+            ConfigPath::new(vec!["demo".to_owned(), "restart".to_owned()]).unwrap();
+        scope
+            .config_store()
+            .declare_restart_required(restart_path.clone())
+            .expect("declare restart path");
+        scope
+            .config_store()
+            .freeze_startup()
+            .expect("freeze test config store");
+        let mut active = CandidateProvenance::default();
+        active.merge_layer(&initial, SourceLayer::File);
+        active.matches_document(&initial);
+        let core = LoaderCore::new();
+        let initial_snapshot = install_proof(&core, &scope, active);
+
+        let desired = document(json!({"demo": {"restart": "pending"}}));
+        let mut provenance = CandidateProvenance::default();
+        provenance.merge_layer(&desired, SourceLayer::PresetOverride);
+        provenance.matches_document(&desired);
+        let outcome = core
+            .propose_attested(&scope, desired, provenance)
+            .await
+            .expect("pending-only proposal succeeds");
+        assert_eq!(outcome.status, rcode_core::ConfigReloadStatus::Partial);
+        assert_eq!(outcome.version, initial_snapshot.version);
+        let current = scope.config_store().current();
+        assert!(Arc::ptr_eq(&initial_snapshot, &current));
+
+        let state = super::super::lock(&core.state);
+        let proof = state.proof.as_ref().expect("receipt retains proof");
+        let segments = restart_path.segments();
+        let Lookup::Found(node) = super::lookup(&proof.provenance.root, segments) else {
+            panic!("active source remains in the proof");
+        };
+        let flags = node.aggregate_flags();
+        assert!(flags.file);
+        assert!(!flags.preset_override);
+        assert!(source(&proof.provenance, &["demo", "restart"]).is_none());
+        assert_eq!(
+            state
+                .participation
+                .as_ref()
+                .expect("participation remains separate from field proof")
+                .hint_for(&current),
+            rcode_config_contract::OverrideHint::Present
+        );
+    }
+
+    #[tokio::test]
+    async fn partial_receipt_updates_unpending_sources_and_withholds_restart_path() {
+        let initial = document(json!({"demo": {"restart": "active", "hot": "before"}}));
+        let scope = Scope::new_root(initial.clone());
+        let restart_path =
+            ConfigPath::new(vec!["demo".to_owned(), "restart".to_owned()]).unwrap();
+        scope
+            .config_store()
+            .declare_restart_required(restart_path.clone())
+            .expect("declare restart path");
+        scope
+            .config_store()
+            .freeze_startup()
+            .expect("freeze test config store");
+        let mut active = CandidateProvenance::default();
+        active.merge_layer(&initial, SourceLayer::File);
+        active.matches_document(&initial);
+        let core = LoaderCore::new();
+        install_proof(&core, &scope, active);
+
+        let lower = document(json!({"demo": {"restart": "pending", "hot": "before"}}));
+        let overlay = document(json!({"demo": {"hot": "after"}}));
+        let desired = document(json!({"demo": {"restart": "pending", "hot": "after"}}));
+        let mut provenance = CandidateProvenance::default();
+        provenance.merge_layer(&lower, SourceLayer::Environment);
+        provenance.merge_layer(&overlay, SourceLayer::TemporaryOverlay);
+        provenance.matches_document(&desired);
+        let outcome = core
+            .propose_attested(&scope, desired, provenance)
+            .await
+            .expect("partial proposal succeeds");
+        assert_eq!(outcome.status, rcode_core::ConfigReloadStatus::Partial);
+        assert_eq!(outcome.version, 2);
+        let current = scope.config_store().current();
+        assert_eq!(current.document()["demo"]["restart"], "active");
+        assert_eq!(current.document()["demo"]["hot"], "after");
+
+        let state = super::super::lock(&core.state);
+        let proof = state.proof.as_ref().expect("receipt updates proof");
+        assert!(Arc::ptr_eq(&proof.snapshot, &current));
+        assert!(source(&proof.provenance, &["demo", "restart"]).is_none());
+        let Lookup::Found(node) =
+            super::lookup(&proof.provenance.root, restart_path.segments())
+        else {
+            panic!("pending source comes from the proven active snapshot");
+        };
+        let restart = node.aggregate_flags();
+        assert!(restart.file);
+        assert!(!restart.environment_override);
+        let hot = source(&proof.provenance, &["demo", "hot"]).expect("hot source is proven");
+        assert!(hot.temporary_overlay);
+        assert!(!hot.environment_override);
+    }
+    #[tokio::test]
+    async fn partial_after_unattributed_commit_discards_unproven_pending_source() {
+        let initial = document(json!({"demo": {"restart": "active", "hot": "before"}}));
+        let scope = Scope::new_root(initial.clone());
+        let restart_path =
+            ConfigPath::new(vec!["demo".to_owned(), "restart".to_owned()]).unwrap();
+        scope
+            .config_store()
+            .declare_restart_required(restart_path.clone())
+            .expect("declare restart path");
+        scope
+            .config_store()
+            .freeze_startup()
+            .expect("freeze test config store");
+        let mut active = CandidateProvenance::default();
+        active.merge_layer(&initial, SourceLayer::File);
+        active.matches_document(&initial);
+        let core = LoaderCore::new();
+        let prior_snapshot = install_proof(&core, &scope, active);
+
+        let external = document(json!({"demo": {"restart": "active", "hot": "external"}}));
+        let external_outcome = scope
+            .config_store()
+            .propose_reload(&scope, external.clone())
+            .await
+            .expect("unattributed Core proposal succeeds");
+        assert_eq!(
+            external_outcome.status,
+            rcode_core::ConfigReloadStatus::Applied
+        );
+        let external_snapshot = scope.config_store().current();
+        assert!(!Arc::ptr_eq(&prior_snapshot, &external_snapshot));
+
+        let desired = document(json!({"demo": {"restart": "pending", "hot": "external"}}));
+        let mut provenance = CandidateProvenance::default();
+        provenance.merge_layer(&desired, SourceLayer::Environment);
+        provenance.matches_document(&desired);
+        let outcome = core
+            .propose_attested(&scope, desired, provenance)
+            .await
+            .expect("pending-only loader proposal succeeds");
+        assert_eq!(outcome.status, rcode_core::ConfigReloadStatus::Partial);
+
+        let current = scope.config_store().current();
+        assert!(Arc::ptr_eq(&external_snapshot, &current));
+        let state = super::super::lock(&core.state);
+        let proof = state.proof.as_ref().expect("receipt updates proof");
+        assert!(source(&proof.provenance, &["demo", "restart"]).is_none());
+        assert!(matches!(
+            super::lookup(&proof.provenance.root, restart_path.segments()),
+            Lookup::Missing
+        ));
+    }
+
 
     #[test]
     fn accepted_participation_requires_exact_snapshot_identity() {

@@ -2639,6 +2639,7 @@ pub mod operation_message_kinds {
     pub const SUBAGENT_MAX_ITERATIONS: &'static str = "subagent.max_iterations";
     pub const MODEL_CATALOG_REFRESH: &'static str = "model.catalog.refresh";
     pub const VAULT_KEY_FILE_FALLBACK: &'static str = "vault.key_file_fallback";
+    pub const CONFIG_EXTENSION_CONFLICT: &'static str = "config.extension.conflict";
 }
 
 /// Non-serializable typed terminal result, delivered only on the initiating operation's private route.
@@ -2808,6 +2809,7 @@ Message-worthy operations (`PROTO-API-12`, `CTR-EVT-03`) are admitted session cr
 | `SUBAGENT_MAX_ITERATIONS` | `subagent.max_iterations` | `agent_runtime` execution owner |
 | `MODEL_CATALOG_REFRESH` | `model.catalog.refresh` | Actual outer refresh-action owner; `llm_providers` for autonomous loads |
 | `VAULT_KEY_FILE_FALLBACK` | `vault.key_file_fallback` | Vault extension (`VEX-API-03`) |
+| `CONFIG_EXTENSION_CONFLICT` | `config.extension.conflict` | Loader (`CFG-API-10`); one background warning listing only admitted public conflict paths, never values |
 
 An autonomous catalog-load summary uses `kind = operation_message_kinds::MODEL_CATALOG_REFRESH`, `source_id = "internal"`, and no `operation_id`, once per provider load; an admitted explicit refresh uses the same kind, the caller's trusted source, and one aggregate summary for the action. A successful per-provider snapshot is committed and its `models.updated` attempt precedes that summary. Failed, cancelled, stale, or superseded discovery never emits `models.updated`; summary content MUST remain safe and must not echo untrusted provider/model text.
 

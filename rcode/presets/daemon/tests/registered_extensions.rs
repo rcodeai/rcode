@@ -108,6 +108,15 @@ async fn generated_registry_discovers_config_and_checkpoint_with_generic_command
         .candidates
         .iter()
         .any(|candidate| candidate.label == "checkpoint.retention"));
+    assert!(completion
+        .candidates
+        .iter()
+        .any(|candidate| candidate.label == "checkpoint.directory"));
+    assert!(!completion
+        .candidates
+        .iter()
+        .any(|candidate| candidate.label == "checkpoint.unverified"));
+
 
     assert_eq!(
         inputs.history(
@@ -131,13 +140,26 @@ async fn generated_registry_discovers_config_and_checkpoint_with_generic_command
         CommandHistory::Process
     );
 
-    for input in [
-        "/config show checkpoint.retention",
-        "/config show checkpoint.directory",
+    for (input, message, field) in [
+        (
+            "/config show checkpoint.retention",
+            "This setting is registered, but its configuration evidence is withheld. Try /config show without a path to inspect other safe settings.",
+            "checkpoint.retention",
+        ),
+        (
+            "/config show checkpoint.directory",
+            "This setting is registered, but its configuration evidence is withheld. Try /config show without a path to inspect other safe settings.",
+            "checkpoint.directory",
+        ),
+        (
+            "/config show checkpoint.unverified",
+            "No safe setting is registered for that path. Use /config show without a path to browse registered settings.",
+            "checkpoint.unverified",
+        ),
     ] {
         let prepared = commands
             .prepare(input)
-            .expect("prepare valid registered config path");
+            .expect("prepare a syntactically valid config path");
         let result = commands
             .execute_caller(
                 &root,
@@ -153,14 +175,18 @@ async fn generated_registry_discovers_config_and_checkpoint_with_generic_command
             "{input} must fail closed without Loader's exact source evidence: {content}"
         );
         assert!(
-            content.contains("No safe setting is registered for that path."),
-            "{input} should return the fixed no-safe-setting response: {content}"
+            content.contains(message),
+            "{input} should return the path-specific private response: {content}"
+        );
+        assert!(
+            content.contains(&format!("Field: {field}")),
+            "{input} should identify the exact requested field: {content}"
         );
         assert!(
             !content.contains("3")
                 && !content.contains(checkpoint_directory.to_string_lossy().as_ref())
                 && !content.contains(".rcode/local/checkpoints"),
-            "{input} disclosed a checkpoint default or root without Loader evidence: {content}"
+            "{input} disclosed a checkpoint value or root without Loader evidence: {content}"
         );
     }
 

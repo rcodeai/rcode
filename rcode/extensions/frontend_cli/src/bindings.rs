@@ -1627,6 +1627,7 @@ fn complete_source_flags(payload: &ConfigPresentationPayload) -> Disclosure<Sour
         combined.file |= source.file;
         combined.preset_override |= source.preset_override;
         combined.environment_override |= source.environment_override;
+        combined.extension_override |= source.extension_override;
         combined.temporary_overlay |= source.temporary_overlay;
         combined.session_override |= source.session_override;
         combined.agent_override |= source.agent_override;
@@ -2026,6 +2027,7 @@ mod tests {
         let snapshot = scope_with_frontend(json!({ "top_status_bar": ["configured"] })).config();
         let source = SourceFlags {
             file: true,
+            extension_override: true,
             ..SourceFlags::default()
         };
         let field_sources = metadata
@@ -2069,7 +2071,7 @@ mod tests {
         ));
         assert!(matches!(
             &row.source,
-            Disclosure::Known(flags) if flags.file
+            Disclosure::Known(flags) if flags.file && flags.extension_override
         ));
         assert!(matches!(&row.pending, Disclosure::Known(false)));
     }

@@ -670,6 +670,7 @@ fn merged_source_flags(payload: &ConfigPresentationPayload) -> Disclosure<Source
         merged.file |= source.file;
         merged.preset_override |= source.preset_override;
         merged.environment_override |= source.environment_override;
+        merged.extension_override |= source.extension_override;
         merged.temporary_overlay |= source.temporary_overlay;
         merged.session_override |= source.session_override;
         merged.agent_override |= source.agent_override;

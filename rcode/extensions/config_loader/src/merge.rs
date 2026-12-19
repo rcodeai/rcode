@@ -203,19 +203,6 @@ fn merge_value(target: &mut Value, overlay: Value) {
     }
 }
 
-/// Applies `RCODE__<NAMESPACE>__<KEY>...` environment overrides (`CFG-API-02`).
-///
-/// Segments are split on `__`, normalized to lowercase, and inserted as nested objects.
-/// Values are parsed as JSON when possible, otherwise kept as plain strings. Only variables
-/// carrying `prefix` are consumed, so unrelated plaintext secret variables are never copied
-/// into the configuration document (`CFG-EXC-04`, `CTR-INV-06`).
-pub(crate) fn apply_env_overrides(
-    document: &mut ConfigDocument,
-    variables: &[(String, String)],
-    prefix: &str,
-) {
-    apply_env_overrides_inner(document, variables, prefix, false);
-}
 
 /// Applies structured environment assignments and reports their exact normalized paths.
 ///
@@ -226,14 +213,13 @@ pub(crate) fn apply_env_overrides_with_assignments(
     variables: &[(String, String)],
     prefix: &str,
 ) -> Vec<Vec<String>> {
-    apply_env_overrides_inner(document, variables, prefix, true)
+    apply_env_overrides_inner(document, variables, prefix)
 }
 
 fn apply_env_overrides_inner(
     document: &mut ConfigDocument,
     variables: &[(String, String)],
     prefix: &str,
-    collect_assignments: bool,
 ) -> Vec<Vec<String>> {
     if prefix.is_empty() {
         return Vec::new();
@@ -256,18 +242,14 @@ fn apply_env_overrides_inner(
             .iter()
             .map(|segment| segment.to_ascii_lowercase())
             .collect::<Vec<_>>();
-        if collect_assignments {
-            assignments.push(path.clone());
-        }
+        assignments.push(path.clone());
         overrides.push((path, parse_environment_value(raw)));
     }
 
     // Deterministic application order independent of platform environment iteration order.
     overrides.sort_by(|left, right| left.0.cmp(&right.0));
-    if collect_assignments {
-        assignments.sort();
-        assignments.dedup();
-    }
+    assignments.sort();
+    assignments.dedup();
     for (path, value) in overrides {
         insert_nested_map(document, &path, value);
     }

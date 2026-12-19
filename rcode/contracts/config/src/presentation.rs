@@ -52,6 +52,7 @@ pub struct SourceFlags {
     pub file: bool,
     pub preset_override: bool,
     pub environment_override: bool,
+    pub extension_override: bool,
     pub temporary_overlay: bool,
     pub session_override: bool,
     pub agent_override: bool,
@@ -161,6 +162,7 @@ impl EvidenceSet {
             combined.file |= source.file;
             combined.preset_override |= source.preset_override;
             combined.environment_override |= source.environment_override;
+            combined.extension_override |= source.extension_override;
             combined.temporary_overlay |= source.temporary_overlay;
             combined.session_override |= source.session_override;
             combined.agent_override |= source.agent_override;
@@ -854,6 +856,11 @@ mod tests {
         row.source = Disclosure::Known(SourceFlags { file: true, ..SourceFlags::default() });
         assert!(source_payload.push(&owner, row).is_err());
         assert!(source_payload.rows.is_empty());
+        let (mut extension_payload, key, _, owner) = presentation_payload(true, false);
+        let mut row = presentation_row(key);
+        row.source = Disclosure::Known(SourceFlags { extension_override: true, ..SourceFlags::default() });
+        assert!(extension_payload.push(&owner, row).is_err());
+        assert!(extension_payload.rows.is_empty());
 
         let (mut pending_payload, key, _, owner) = presentation_payload(true, false);
         let mut row = presentation_row(key);

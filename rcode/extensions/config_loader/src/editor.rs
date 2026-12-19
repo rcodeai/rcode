@@ -10,7 +10,7 @@ use rcode_protocol::{
     OperationSource,
 };
 use std::future::Future;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, Weak};
 use tokio::sync::OwnedMutexGuard;
 
 struct EditorService {
@@ -90,6 +90,15 @@ fn unadmitted<T>(outcome: Result<T, EditorError>) -> EditorReply<T> {
     EditorReply {
         operation_id: None,
         outcome,
+    }
+}
+async fn publish_override_conflicts(
+    scope: &Scope,
+    conflicts: Arc<Mutex<Vec<String>>>,
+) {
+    let paths = std::mem::take(&mut *super::lock(conflicts.as_ref()));
+    if !paths.is_empty() {
+        super::override_warning::publish(scope, paths).await;
     }
 }
 
@@ -190,8 +199,8 @@ fn save_message(result: &Result<SaveOutcome, EditorError>, scope: &Scope) -> Str
     }
 }
 
-/// Runs an admitted inner operation under its single outer completion authority.
-async fn settle_action<T, F, C, M>(
+/// Runs an admitted operation under its single outer completion authority.
+async fn settle_action<T, F, C, M, A, AF>(
     scope: Scope,
     operation: OperationContext,
     activity_kind: &'static str,
@@ -201,12 +210,15 @@ async fn settle_action<T, F, C, M>(
     work: F,
     classify: C,
     summarize: M,
+    after_release: A,
 ) -> Result<T, EditorError>
 where
     T: Send + 'static,
     F: Future<Output = Result<T, EditorError>> + Send + 'static,
     C: FnOnce(&Result<T, EditorError>) -> ActivityStatus + Send + 'static,
     M: FnOnce(&Result<T, EditorError>, &Scope) -> String + Send + 'static,
+    A: FnOnce(Scope) -> AF + Send + 'static,
+    AF: Future<Output = ()> + Send + 'static,
 {
     let worker_scope = scope.clone();
     let guarded_work = async move {
@@ -222,6 +234,7 @@ where
     let status = classify(&result);
     let content = summarize(&result, &scope);
     drop(transaction);
+    after_release(scope.clone()).await;
     if let Some(completion) = operation.take_completion() {
         // CFG-API-04, CFG-API-09, PROTO-API-12: message kind is independent of activity kind.
         let (message, event) = completion.into_message_and_event(
@@ -251,7 +264,7 @@ where
     result
 }
 
-/// Detaches the owner task before awaiting admitted work, so dropping the caller cannot release
+/// Detaches the owner task before awaiting admitted work, so caller cancellation cannot release
 /// Loader's guards or completion authority.
 async fn detached_action<T, F, C, M>(
     scope: Scope,
@@ -270,6 +283,41 @@ where
     C: FnOnce(&Result<T, EditorError>) -> ActivityStatus + Send + 'static,
     M: FnOnce(&Result<T, EditorError>, &Scope) -> String + Send + 'static,
 {
+    detached_action_after_release(
+        scope,
+        operation,
+        activity_kind,
+        message_kind,
+        permit,
+        transaction,
+        work,
+        classify,
+        summarize,
+        |_| async {},
+    )
+    .await
+}
+
+async fn detached_action_after_release<T, F, C, M, A, AF>(
+    scope: Scope,
+    operation: OperationContext,
+    activity_kind: &'static str,
+    message_kind: &'static str,
+    permit: ReloadPermit,
+    transaction: OwnedMutexGuard<()>,
+    work: F,
+    classify: C,
+    summarize: M,
+    after_release: A,
+) -> EditorReply<T>
+where
+    T: Send + 'static,
+    F: Future<Output = Result<T, EditorError>> + Send + 'static,
+    C: FnOnce(&Result<T, EditorError>) -> ActivityStatus + Send + 'static,
+    M: FnOnce(&Result<T, EditorError>, &Scope) -> String + Send + 'static,
+    A: FnOnce(Scope) -> AF + Send + 'static,
+    AF: Future<Output = ()> + Send + 'static,
+{
     let operation_id = operation.operation_id().clone();
     let outcome = match tokio::spawn(async move {
         settle_action(
@@ -282,6 +330,7 @@ where
             work,
             classify,
             summarize,
+            after_release,
         )
         .await
     })
@@ -423,7 +472,9 @@ impl ConfigEditor for EditorService {
             };
             let worker_core = Arc::clone(&core);
             let worker_scope = scope.clone();
-            detached_action(
+            let conflicts = Arc::new(Mutex::new(Vec::new()));
+            let worker_conflicts = Arc::clone(&conflicts);
+            let reply = detached_action_after_release(
                 scope,
                 operation,
                 "config.edit",
@@ -433,13 +484,17 @@ impl ConfigEditor for EditorService {
                 async move {
                     preflight_terminal(&worker_scope)?;
                     worker_core
-                        .update_editor(&worker_scope, path, Some(value))
+                        .update_editor(&worker_scope, path, Some(value), worker_conflicts)
                         .await
                 },
                 edit_activity_status,
                 edit_message,
+                move |warning_scope| async move {
+                    publish_override_conflicts(&warning_scope, conflicts).await;
+                },
             )
-            .await
+            .await;
+            reply
         })
     }
 
@@ -467,7 +522,9 @@ impl ConfigEditor for EditorService {
             };
             let worker_core = Arc::clone(&core);
             let worker_scope = scope.clone();
-            detached_action(
+            let conflicts = Arc::new(Mutex::new(Vec::new()));
+            let worker_conflicts = Arc::clone(&conflicts);
+            let reply = detached_action_after_release(
                 scope,
                 operation,
                 "config.edit",
@@ -476,12 +533,16 @@ impl ConfigEditor for EditorService {
                 transaction,
                 async move {
                     preflight_terminal(&worker_scope)?;
-                    worker_core.update_editor(&worker_scope, path, None).await
+                    worker_core.update_editor(&worker_scope, path, None, worker_conflicts).await
                 },
                 edit_activity_status,
                 edit_message,
+                move |warning_scope| async move {
+                    publish_override_conflicts(&warning_scope, conflicts).await;
+                },
             )
-            .await
+            .await;
+            reply
         })
     }
 
@@ -820,6 +881,10 @@ mod tests {
                 ScopeFilter::Exact(scope.id()),
             )
             .expect("activity observer subscribes");
+        let mut messages = scope
+            .event_bus()
+            .subscribe_observer(&topics::OPERATION_MESSAGE, ScopeFilter::All)
+            .expect("operation message observer subscribes");
         let core = Arc::new(LoaderCore::new());
         let permit = core
             .admit_programmatic_reload()
@@ -863,6 +928,18 @@ mod tests {
             .expect("observer has an event queue");
         assert_eq!(activity.len(), 1);
         assert_eq!(activity[0].payload.status, ActivityStatus::Succeeded);
+        let published_messages = messages
+            .drain_observer_snapshot()
+            .expect("observer has an event queue");
+        assert_eq!(published_messages.len(), 1);
+        assert_eq!(published_messages[0].payload.kind, "config.set");
+        assert_eq!(
+            published_messages[0].payload.operation_id,
+            Some(activity[0].payload.operation_id.clone())
+        );
+        assert!(messages.drain_observer_snapshot().unwrap().is_empty());
+        assert!(events.drain_observer_snapshot().unwrap().is_empty());
+        assert!(core.transaction.try_lock().is_ok());
     }
 
     #[tokio::test]

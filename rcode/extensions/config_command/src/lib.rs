@@ -140,7 +140,11 @@ impl CallerCommand for ConfigCommand {
                     let operation_id = reply.operation_id;
                     match reply.outcome {
                         Ok(_) => presentation::change_submitted(),
-                        Err(error) => presentation::editor_error(&error),
+                        Err(error) => presentation::editor_error(
+                            &error,
+                            presentation::EditorAction::Set,
+                            Some(&path.value),
+                        ),
                     }
                     .with_operation_id(operation_id)
                 }
@@ -160,7 +164,11 @@ impl CallerCommand for ConfigCommand {
                     let operation_id = reply.operation_id;
                     match reply.outcome {
                         Ok(_) => presentation::change_submitted(),
-                        Err(error) => presentation::editor_error(&error),
+                        Err(error) => presentation::editor_error(
+                            &error,
+                            presentation::EditorAction::Unset,
+                            Some(&path.value),
+                        ),
                     }
                     .with_operation_id(operation_id)
                 }
@@ -200,7 +208,9 @@ async fn save(
                 Ok(SaveOutcome::ConfirmationRequired { .. }) => {
                     presentation::invalid_confirmation()
                 }
-                Err(error) => presentation::editor_error(&error),
+                Err(error) => {
+                    presentation::editor_error(&error, presentation::EditorAction::Save, None)
+                }
             }
             .with_operation_id(operation_id);
         }
@@ -222,11 +232,18 @@ async fn save(
             saved_but_masked,
         }) => presentation::saved(entry_count, saved_but_masked),
         Ok(SaveOutcome::NoEntries) => presentation::no_entries(),
-        Ok(SaveOutcome::ConfirmationRequired { token, warnings }) => {
+        Ok(SaveOutcome::ConfirmationRequired {
+            token,
+            warnings,
+            paths,
+            masked_paths,
+        }) => {
             caller.set_confirmation(PendingConfirmation { token });
-            presentation::save_confirmation(&warnings)
+            presentation::save_confirmation(&warnings, &paths, &masked_paths)
         }
-        Err(error) => presentation::editor_error(&error),
+        Err(error) => {
+            presentation::editor_error(&error, presentation::EditorAction::Save, None)
+        }
     }
     .with_operation_id(operation_id)
 }

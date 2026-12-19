@@ -1,19 +1,29 @@
 use crate::completion::display_path;
 use rcode_config_contract::{
     BindingRegistry, ConfigEditor, Disclosure, EditorError, EditorStatus, Inspection,
-    PresentationBatch, PresentationEvidence, PresentationInput, PresentationRequest,
-    PresentationRow, PresentationView, SaveWarning, SourceFlags,
+    InspectionUnavailable, PresentationBatch, PresentationEvidence, PresentationInput,
+    PresentationRequest, PresentationRow, PresentationView, SaveWarning, SourceFlags,
 };
-use rcode_core::Scope;
+use rcode_core::{ConfigPath, Scope};
 use rcode_protocol::Presentation;
 use std::fmt::{self, Write as _};
 use std::sync::Arc;
 
-const CONFIG_UNAVAILABLE: &str = "Configuration editor is unavailable.";
+const CONFIG_UNAVAILABLE: &str =
+    "Configuration editor is unavailable; compose the configuration loader to use this operation.";
+const LOADER_DEFAULTS_UNAVAILABLE: &str =
+    "Configuration loader is unavailable; only owner-attested defaults can be shown.";
 const NO_SAFE_SETTINGS: &str = "No safely presentable settings.";
-const NO_SAFE_SETTING: &str = "No safe setting is registered for that path.";
+const NO_REGISTERED_SETTINGS: &str = "No settings are registered for safe display.";
+const NO_SAFE_SETTING: &str =
+    "No safe setting is registered for that path. Use /config show without a path to browse registered settings.";
+const REGISTERED_BUT_WITHHELD: &str =
+    "This setting is registered, but its configuration evidence is withheld. Try /config show without a path to inspect other safe settings.";
+const REGISTERED_SETTINGS_WITHHELD: &str =
+    "Registered settings are withheld because their configuration evidence is unavailable.";
 const PRESENTATION_UNAVAILABLE: &str = "Configuration presentation is unavailable.";
-const INVALID_CONFIRMATION: &str = "Save confirmation is no longer valid.";
+const INVALID_CONFIRMATION: &str =
+    "Save confirmation is no longer valid. Run /config save again to review a fresh preview.";
 const CONFIG_USAGE: &str =
     "Usage: /config [show [path] | status | set <path> <value> | unset <path> | save [confirm]]";
 
@@ -26,6 +36,14 @@ enum Role {
     Notice,
     Warning,
     Error,
+}
+#[derive(Clone, Copy)]
+pub(super) enum EditorAction {
+    Show,
+    Status,
+    Set,
+    Unset,
+    Save,
 }
 
 pub(super) struct Rendered {
@@ -60,7 +78,11 @@ pub(super) fn unavailable() -> Rendered {
 }
 
 pub(super) fn no_pending_confirmation() -> Rendered {
-    Rendered::message("No save confirmation is pending.", Role::Notice, false)
+    Rendered::message(
+        "No save confirmation is pending. Run /config save to create a preview first.",
+        Role::Notice,
+        false,
+    )
 }
 
 pub(super) fn invalid_confirmation() -> Rendered {
@@ -72,7 +94,11 @@ pub(super) fn change_submitted() -> Rendered {
 }
 
 pub(super) fn no_entries() -> Rendered {
-    Rendered::message("No configuration entries to save.", Role::Notice, false)
+    Rendered::message(
+        "No configuration entries to save. Use /config set <path> <value> to stage a change.",
+        Role::Notice,
+        false,
+    )
 }
 
 pub(super) fn saved(entry_count: usize, saved_but_masked: usize) -> Rendered {
@@ -92,26 +118,105 @@ pub(super) fn saved(entry_count: usize, saved_but_masked: usize) -> Rendered {
     rendered
 }
 
-pub(super) fn editor_error(error: &EditorError) -> Rendered {
-    let message = match error {
-        EditorError::InvalidPath => "Invalid configuration path.",
-        EditorError::InvalidInput => "Configuration value was rejected.",
-        EditorError::ValidationRejected => "Configuration change was rejected.",
-        EditorError::SourceUnavailable => "Configuration source is unavailable.",
-        EditorError::Conflict => "Configuration source changed; save was not written.",
-        EditorError::InvalidConfirmation => INVALID_CONFIRMATION,
-        EditorError::SaveFailed => "Configuration save failed.",
-        EditorError::Cancelled => "Configuration operation cancelled.",
-        EditorError::TerminalObserverPanic { .. } => "Configuration operation failed.",
+pub(super) fn editor_error(
+    error: &EditorError,
+    action: EditorAction,
+    field: Option<&str>,
+) -> Rendered {
+    let message = match (error, action) {
+        (EditorError::InvalidPath, _) => "Configuration field path is invalid.",
+        (EditorError::InvalidInput, _) => "Configuration input was rejected.",
+        (EditorError::ValidationRejected, _) => "Configuration change was rejected.",
+        (EditorError::SourceUnavailable, EditorAction::Save) => {
+            "The active TOML file is unavailable."
+        }
+        (EditorError::SourceUnavailable, _) => "Configuration source is unavailable.",
+        (EditorError::Conflict, EditorAction::Save) => {
+            "The active TOML file changed; it was not overwritten."
+        }
+        (EditorError::Conflict, _) => "Configuration changed while the edit was being applied.",
+        (EditorError::InvalidConfirmation, _) => INVALID_CONFIRMATION,
+        (EditorError::SaveFailed, _) => "The active TOML file could not be saved.",
+        (EditorError::Cancelled, _) => "Configuration operation was cancelled.",
+        (EditorError::TerminalObserverPanic { .. }, _) => {
+            "Configuration editing is disabled after an internal observer failure."
+        }
     };
-    Rendered::message(message, Role::Error, true)
+    let mut rendered = Rendered::message(message, Role::Error, true);
+    if let Some(field) = field {
+        append_field(&mut rendered.presentation, field);
+    }
+    if let Some(source) = source_category(error, action) {
+        push_static(&mut rendered.presentation, "\n");
+        push_role(&mut rendered.presentation, "Source category:", Role::Label);
+        push_static(&mut rendered.presentation, " ");
+        push_role(&mut rendered.presentation, source, Role::Value);
+    }
+    push_static(&mut rendered.presentation, "\n");
+    push_role(&mut rendered.presentation, "Suggested action:", Role::Label);
+    push_static(&mut rendered.presentation, " ");
+    push_role(
+        &mut rendered.presentation,
+        suggested_action(error, action),
+        Role::Notice,
+    );
+    rendered
+}
+
+fn source_category(error: &EditorError, action: EditorAction) -> Option<&'static str> {
+    match (error, action) {
+        (EditorError::SourceUnavailable, EditorAction::Save)
+        | (EditorError::Conflict, EditorAction::Save)
+        | (EditorError::SaveFailed, EditorAction::Save) => Some("active TOML file"),
+        (EditorError::SourceUnavailable, _) => Some("configuration source"),
+        _ => None,
+    }
+}
+
+fn suggested_action(error: &EditorError, action: EditorAction) -> &'static str {
+    match (action, error) {
+        (_, EditorError::TerminalObserverPanic { .. }) => {
+            "Restart the application before making further configuration changes."
+        }
+        (_, EditorError::Cancelled) => "Repeat the command if you still want to continue.",
+        (EditorAction::Show, EditorError::InvalidPath) => {
+            "Use /config show without a path to browse safely registered settings."
+        }
+        (EditorAction::Show, _) => {
+            "Retry /config show; unavailable or unsafe settings remain withheld."
+        }
+        (EditorAction::Status, _) => {
+            "Retry /config status after the configuration source is available."
+        }
+        (EditorAction::Set, _) => {
+            "Use /config show to find a setting path, then retry /config set with a valid TOML value."
+        }
+        (EditorAction::Unset, _) => {
+            "Use /config show to verify the setting, then retry /config unset."
+        }
+        (EditorAction::Save, EditorError::SourceUnavailable) => {
+            "Select an existing TOML file, then run /config save again."
+        }
+        (EditorAction::Save, EditorError::Conflict) => {
+            "Run /config save again to review a fresh preview before confirming."
+        }
+        (EditorAction::Save, EditorError::SaveFailed) => {
+            "Check the active TOML file, then run /config save again."
+        }
+        (EditorAction::Save, EditorError::InvalidConfirmation) => {
+            "Run /config save again to create a fresh preview."
+        }
+        (EditorAction::Save, _) => {
+            "Review /config status, then run /config save for a fresh preview."
+        }
+    }
 }
 
 pub(super) async fn show(scope: &Scope, path: Option<&str>) -> Rendered {
     if let Some(editor) = scope.service::<dyn ConfigEditor>() {
         return match editor.inspect(path.map(str::to_owned)).await {
-            Ok(inspection) => render_inspection(&inspection, path.is_some()),
-            Err(error) => editor_error(&error),
+            Ok(inspection) => render_inspection(&inspection, path),
+            Err(error) => editor_error(&error, EditorAction::Show, path),
         };
     }
     show_owner_defaults(scope, path).await
@@ -123,11 +228,15 @@ pub(super) async fn status(scope: &Scope) -> Rendered {
     };
     match editor.status().await {
         Ok(status) => render_status(&status),
-        Err(error) => editor_error(&error),
+        Err(error) => editor_error(&error, EditorAction::Status, None),
     }
 }
 
-pub(super) fn save_confirmation(warnings: &[SaveWarning]) -> Rendered {
+pub(super) fn save_confirmation(
+    warnings: &[SaveWarning],
+    paths: &[ConfigPath],
+    masked_paths: &[ConfigPath],
+) -> Rendered {
     let mut rendered = Rendered::popup();
     push_role(
         &mut rendered.presentation,
@@ -154,6 +263,8 @@ pub(super) fn save_confirmation(warnings: &[SaveWarning]) -> Rendered {
             Role::Warning,
         );
     }
+    push_path_list(&mut rendered.presentation, "Staged paths:", paths);
+    push_path_list(&mut rendered.presentation, "Masked paths:", masked_paths);
     push_static(&mut rendered.presentation, "\n");
     push_role(
         &mut rendered.presentation,
@@ -163,8 +274,24 @@ pub(super) fn save_confirmation(warnings: &[SaveWarning]) -> Rendered {
     rendered
 }
 
-fn render_inspection(inspection: &Inspection, path_supplied: bool) -> Rendered {
-    render_rows(&inspection.rows, true, path_supplied)
+fn render_inspection(inspection: &Inspection, path: Option<&str>) -> Rendered {
+    if inspection.rows.is_empty() {
+        return match inspection.unavailable {
+            Some(InspectionUnavailable::Unregistered) => unregistered_output(path),
+            Some(InspectionUnavailable::Withheld) => withheld_output(path),
+            None => unavailable_inspection_output(path),
+        };
+    }
+    let mut rendered = render_rows(&inspection.rows, true, path.is_some());
+    if matches!(inspection.unavailable, Some(InspectionUnavailable::Withheld)) {
+        push_static(&mut rendered.presentation, "\n");
+        push_role(
+            &mut rendered.presentation,
+            "Some registered settings were withheld because their configuration evidence is unavailable.",
+            Role::Warning,
+        );
+    }
+    rendered
 }
 
 fn render_rows(
@@ -239,12 +366,74 @@ fn no_safe_output(path_supplied: bool) -> Rendered {
     }
 }
 
+fn unavailable_inspection_output(path: Option<&str>) -> Rendered {
+    let text = if path.is_some() {
+        "No safely presentable setting is available."
+    } else {
+        NO_SAFE_SETTINGS
+    };
+    let mut rendered = Rendered::message(text, Role::Error, true);
+    if let Some(path) = path {
+        append_field(&mut rendered.presentation, path);
+    }
+    rendered
+}
+
+fn unregistered_output(path: Option<&str>) -> Rendered {
+    let text = if path.is_some() {
+        NO_SAFE_SETTING
+    } else {
+        NO_REGISTERED_SETTINGS
+    };
+    let mut rendered = Rendered::message(text, Role::Error, true);
+    if let Some(path) = path {
+        append_field(&mut rendered.presentation, path);
+    }
+    rendered
+}
+
+fn withheld_output(path: Option<&str>) -> Rendered {
+    let text = if path.is_some() {
+        REGISTERED_BUT_WITHHELD
+    } else {
+        REGISTERED_SETTINGS_WITHHELD
+    };
+    let mut rendered = Rendered::message(text, Role::Error, true);
+    if let Some(path) = path {
+        append_field(&mut rendered.presentation, path);
+    }
+    rendered
+}
+
+fn loader_defaults_unavailable(path: Option<&str>) -> Rendered {
+    let mut rendered = Rendered::message(LOADER_DEFAULTS_UNAVAILABLE, Role::Error, true);
+    if let Some(path) = path {
+        append_field(&mut rendered.presentation, path);
+    }
+    rendered
+}
+
+fn presentation_unavailable(path: Option<&str>) -> Rendered {
+    let mut rendered = Rendered::message(PRESENTATION_UNAVAILABLE, Role::Error, true);
+    if let Some(path) = path {
+        append_field(&mut rendered.presentation, path);
+    }
+    rendered
+}
+
+fn append_field(presentation: &mut Presentation, field: &str) {
+    push_static(presentation, "\n");
+    push_role(presentation, "Field:", Role::Label);
+    push_static(presentation, " ");
+    push_role(presentation, field, Role::Path);
+}
+
 async fn show_owner_defaults(scope: &Scope, path: Option<&str>) -> Rendered {
     let Some(registry) = scope.service::<BindingRegistry>() else {
-        return no_safe_output(path.is_some());
+        return loader_defaults_unavailable(path);
     };
     let Ok(graph) = registry.verify() else {
-        return Rendered::message(PRESENTATION_UNAVAILABLE, Role::Error, true);
+        return presentation_unavailable(path);
     };
 
     let mut metadata: Vec<_> = graph.presentation_metadata_iter().cloned().collect();
@@ -254,7 +443,11 @@ async fn show_owner_defaults(scope: &Scope, path: Option<&str>) -> Rendered {
         });
     }
     if metadata.is_empty() {
-        return no_safe_output(path.is_some());
+        return if path.is_some() {
+            unregistered_output(path)
+        } else {
+            loader_defaults_unavailable(None)
+        };
     }
 
     let selected = scope.config_store().current();
@@ -272,12 +465,15 @@ async fn show_owner_defaults(scope: &Scope, path: Option<&str>) -> Rendered {
         .collect();
     let batch = match PresentationBatch::new(entries, graph.clone()) {
         Ok(batch) => batch,
-        Err(_) => return Rendered::message(PRESENTATION_UNAVAILABLE, Role::Error, true),
+        Err(_) => return presentation_unavailable(path),
     };
     let rows = match batch.dispatch(scope).await {
         Ok(rows) => rows,
-        Err(_) => return Rendered::message(PRESENTATION_UNAVAILABLE, Role::Error, true),
+        Err(_) => return presentation_unavailable(path),
     };
+    if rows.is_empty() {
+        return withheld_output(path);
+    }
     render_rows(&rows, false, path.is_some())
 }
 
@@ -289,10 +485,10 @@ fn render_status(status: &EditorStatus) -> Rendered {
         Role::Heading,
     );
     push_status_field(&mut rendered.presentation, "Effective version:", status.effective_version);
-    push_status_field(
+    push_status_paths(
         &mut rendered.presentation,
         "Pending restart paths:",
-        status.pending_paths.len(),
+        &status.pending_paths,
     );
     push_status_field(
         &mut rendered.presentation,
@@ -304,10 +500,20 @@ fn render_status(status: &EditorStatus) -> Rendered {
         "Unsaved entries:",
         status.save.unsaved_entries,
     );
+    push_status_paths(
+        &mut rendered.presentation,
+        "Unsaved paths:",
+        &status.save.unsaved_paths,
+    );
     push_status_field(
         &mut rendered.presentation,
         "Saved-but-masked entries:",
         status.save.saved_but_masked_entries,
+    );
+    push_status_paths(
+        &mut rendered.presentation,
+        "Saved-but-masked paths:",
+        &status.save.saved_but_masked_paths,
     );
     rendered
 }
@@ -329,6 +535,38 @@ fn push_status_field(
     push_display_role(presentation, value, Role::Value);
 }
 
+fn push_status_paths(presentation: &mut Presentation, label: &str, paths: &[ConfigPath]) {
+    push_static(presentation, "\n");
+    push_role(presentation, label, Role::Label);
+    if paths.is_empty() {
+        push_static(presentation, " ");
+        push_role(presentation, "none", Role::Value);
+        return;
+    }
+    push_static(presentation, " ");
+    push_display_role(presentation, paths.len(), Role::Value);
+    for path in paths {
+        push_static(presentation, "\n  - ");
+        let display = display_path(path.segments().iter().map(String::as_str));
+        push_role(presentation, &display, Role::Path);
+    }
+}
+
+fn push_path_list(presentation: &mut Presentation, label: &str, paths: &[ConfigPath]) {
+    push_static(presentation, "\n");
+    push_role(presentation, label, Role::Label);
+    if paths.is_empty() {
+        push_static(presentation, " ");
+        push_role(presentation, "none", Role::Value);
+        return;
+    }
+    for path in paths {
+        push_static(presentation, "\n  - ");
+        let display = display_path(path.segments().iter().map(String::as_str));
+        push_role(presentation, &display, Role::Path);
+    }
+}
+
 fn push_source_flags(presentation: &mut Presentation, source: SourceFlags) {
     let flags = [
         (source.built_in_default, "built-in default"),
@@ -336,6 +574,7 @@ fn push_source_flags(presentation: &mut Presentation, source: SourceFlags) {
         (source.file, "file"),
         (source.preset_override, "preset override"),
         (source.environment_override, "environment override"),
+        (source.extension_override, "extension override"),
         (source.temporary_overlay, "temporary overlay"),
         (source.session_override, "session override"),
         (source.agent_override, "agent override"),
@@ -453,30 +692,107 @@ mod tests {
     }
 
     #[test]
-    fn inspection_and_status_keep_the_previous_value_free_projection() {
-        let inspection = render_rows(&[row("default prompt")], true, false);
+    fn inspection_and_status_render_private_paths_without_values() {
+        let mut inspection_row = row("default prompt");
+        inspection_row.source = Disclosure::Known(SourceFlags {
+            built_in_default: true,
+            extension_override: true,
+            ..SourceFlags::default()
+        });
+        let inspection = render_rows(&[inspection_row], true, false);
         assert_eq!(
             inspection.presentation.plain_text(),
-            "Safe configuration settings:\nfrontend.\"theme.{red}\"\n  default: default prompt\n  effective: default prompt\n  apply: immediate\n  pending: no\n  source: built-in default"
+            "Safe configuration settings:\nfrontend.\"theme.{red}\"\n  default: default prompt\n  effective: default prompt\n  apply: immediate\n  pending: no\n  source: built-in default, extension override"
         );
         assert_eq!(inspection.presentation.target, rcode_protocol::PresentationTarget::Popup);
 
         let status = render_status(&EditorStatus {
             effective_version: 7,
-            pending_paths: vec![rcode_core::ConfigPath::new(["private", "setting"]).unwrap()],
+            pending_paths: vec![ConfigPath::new(["private", "restart"]).unwrap()],
             override_hint: OverrideHint::Present,
             save: rcode_config_contract::SaveStatus {
                 unsaved_entries: 2,
                 saved_but_masked_entries: 1,
+                unsaved_paths: vec![
+                    ConfigPath::new(["private", "draft"]).unwrap(),
+                    ConfigPath::new(["private", "other"]).unwrap(),
+                ],
+                saved_but_masked_paths: vec![ConfigPath::new(["private", "masked"]).unwrap()],
             },
         });
         let text = status.presentation.plain_text();
-        assert!(text.contains("Pending restart paths: 1"));
-        assert!(!text.contains("private"));
-        assert!(!text.contains("setting"));
+        assert!(text.contains("Pending restart paths: 1\n  - private.restart"));
+        assert!(text.contains("Unsaved entries: 2"));
+        assert!(text.contains("Unsaved paths: 2\n  - private.draft\n  - private.other"));
+        assert!(text.contains("Saved-but-masked entries: 1"));
+        assert!(text.contains("Saved-but-masked paths: 1\n  - private.masked"));
+        assert!(!text.contains("default prompt"));
         assert_eq!(
             status.presentation.target,
             rcode_protocol::PresentationTarget::Popup
         );
+    }
+
+    #[test]
+    fn save_preview_lists_all_staged_and_masked_paths() {
+        let staged = vec![
+            ConfigPath::new(["frontend", "theme"]).unwrap(),
+            ConfigPath::new(["providers", "token"]).unwrap(),
+        ];
+        let masked = vec![ConfigPath::new(["providers", "token"]).unwrap()];
+        let preview = save_confirmation(&[SaveWarning::MaskedEntry], &staged, &masked);
+        let text = preview.presentation.plain_text();
+        assert!(text.contains("Staged paths:\n  - frontend.theme\n  - providers.token"));
+        assert!(text.contains("Masked paths:\n  - providers.token"));
+        assert!(!text.contains("confirmation token"));
+        assert_eq!(
+            preview.presentation.target,
+            rcode_protocol::PresentationTarget::Popup
+        );
+    }
+
+    #[test]
+    fn inspection_reports_unregistered_and_withheld_paths_separately() {
+        let path = "missing\n\u{001b}[2J{setting}";
+        let unregistered = render_inspection(
+            &Inspection {
+                rows: Vec::new(),
+                unavailable: Some(InspectionUnavailable::Unregistered),
+            },
+            Some(path),
+        );
+        let withheld = render_inspection(
+            &Inspection {
+                rows: Vec::new(),
+                unavailable: Some(InspectionUnavailable::Withheld),
+            },
+            Some(path),
+        );
+        let unregistered_text = unregistered.presentation.plain_text();
+        let withheld_text = withheld.presentation.plain_text();
+        assert!(unregistered_text.contains("No safe setting is registered for that path."));
+        assert!(withheld_text.contains("registered, but its configuration evidence is withheld"));
+        assert!(unregistered_text.contains("Field: missing\\n\\u{1b}[2J{setting}"));
+        assert!(!unregistered_text.contains('\u{001b}'));
+        assert_ne!(unregistered_text, withheld_text);
+    }
+
+    #[test]
+    fn editor_errors_escape_fields_name_known_sources_and_suggest_actions() {
+        let invalid_path = editor_error(
+            &EditorError::InvalidPath,
+            EditorAction::Set,
+            Some("bad\n\u{001b}[2J{field}"),
+        );
+        let text = invalid_path.presentation.plain_text();
+        assert!(text.contains("Field: bad\\n\\u{1b}[2J{field}"));
+        assert!(text.contains("Suggested action: Use /config show"));
+        assert!(!text.contains('\u{001b}'));
+        assert!(invalid_path.presentation.template.contains("{{field}}"));
+
+        let conflict = editor_error(&EditorError::Conflict, EditorAction::Save, None);
+        let conflict_text = conflict.presentation.plain_text();
+        assert!(conflict_text.contains("Source category: active TOML file"));
+        assert!(conflict_text.contains("fresh preview"));
     }
 }

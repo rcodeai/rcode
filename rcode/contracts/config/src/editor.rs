@@ -41,11 +41,22 @@ pub enum OverrideHint {
     Unknown,
 }
 
-/// CQC-API-03: Aggregate save counts, without exposing submitted values.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// CQC-API-03: Aggregate save counts and private path details, without exposing submitted values.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SaveStatus {
     pub unsaved_entries: usize,
     pub saved_but_masked_entries: usize,
+    pub unsaved_paths: Vec<ConfigPath>,
+    pub saved_but_masked_paths: Vec<ConfigPath>,
+}
+
+/// CQC-API-03: Why an inspection returned no safely presentable row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InspectionUnavailable {
+    /// No owner registered the exact requested path.
+    Unregistered,
+    /// The path is registered, but its required presentation evidence is unavailable.
+    Withheld,
 }
 
 /// CQC-API-03: Safe, aggregate editor status for the effective configuration.
@@ -59,6 +70,7 @@ pub struct EditorStatus {
 /// CQC-API-03: Safe presentation rows selected for inspection.
 pub struct Inspection {
     pub rows: Vec<PresentationRow>,
+    pub unavailable: Option<InspectionUnavailable>,
 }
 
 /// CQC-API-03: One owner-declared safe static path, exact key, and verified description.
@@ -82,7 +94,12 @@ pub enum SaveWarning {
 /// CQC-API-03: Result of an all-entry save plan.
 pub enum SaveOutcome {
     Saved { entry_count: usize, saved_but_masked: usize },
-    ConfirmationRequired { token: SaveConfirmation, warnings: Vec<SaveWarning> },
+    ConfirmationRequired {
+        token: SaveConfirmation,
+        warnings: Vec<SaveWarning>,
+        paths: Vec<ConfigPath>,
+        masked_paths: Vec<ConfigPath>,
+    },
     NoEntries,
 }
 

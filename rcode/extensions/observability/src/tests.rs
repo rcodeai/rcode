@@ -1368,6 +1368,7 @@ async fn presentation_requires_exact_complete_source_and_pending_evidence() {
     let source = SourceFlags {
         file: true,
         environment_override: true,
+        extension_override: true,
         ..SourceFlags::default()
     };
     let source_evidence = || {

@@ -1,7 +1,7 @@
 use super::{LoaderCore, Scope};
 use rcode_config_contract::{
-    BindingRegistry, EditorError, EditorStatus, EvidenceSet, Inspection, OverrideHint,
-    PendingObservation, PresentationBatch, PresentationEvidence, PresentationInput,
+    BindingRegistry, EditorError, EditorStatus, EvidenceSet, Inspection, InspectionUnavailable,
+    OverrideHint, PendingObservation, PresentationBatch, PresentationEvidence, PresentationInput,
     PresentationRequest, PresentationView, SafePathCandidate, SaveStatus,
 };
 use rcode_core::{ConfigPath, CoreError};
@@ -54,27 +54,29 @@ impl LoaderCore {
         let selected = store.current();
         let (identity_matches, pending_paths) = store
             .admit(|active| {
-                let matches = std::ptr::eq(active, selected.as_ref());
-                let pending = matches.then(|| store.pending_restart_paths());
-                (matches, pending)
+                (
+                    std::ptr::eq(active, selected.as_ref()),
+                    store.pending_restart_paths(),
+                )
             })
             .map_err(map_read_error)?;
 
+        let selected_count = metadata.len();
         let mut entries = Vec::with_capacity(metadata.len());
         for metadata in metadata {
             let evidence = if identity_matches {
-                match (self.evidence_for(&selected, &metadata), pending_paths.as_ref()) {
-                    (Some(fields), Some(paths)) => PresentationEvidence::from_exact_view(
+                match self.evidence_for(&selected, &metadata, &pending_paths) {
+                    Some(fields) => PresentationEvidence::from_exact_view(
                         Arc::clone(&selected),
                         EvidenceSet::new(
                             fields,
                             Some(PendingObservation::from_core_admission(
                                 Arc::clone(&selected),
-                                paths.clone(),
+                                pending_paths.clone(),
                             )),
                         ),
                     ),
-                    _ => PresentationEvidence::unknown(),
+                    None => PresentationEvidence::unknown(),
                 }
             } else {
                 PresentationEvidence::unknown()
@@ -89,7 +91,14 @@ impl LoaderCore {
         }
         let batch = PresentationBatch::new(entries, graph).map_err(map_read_error)?;
         let rows = batch.dispatch(scope).await.map_err(map_read_error)?;
-        Ok(Inspection { rows })
+        let unavailable = match (selected_count, rows.len()) {
+            (0, _) => Some(InspectionUnavailable::Unregistered),
+            (selected, rendered) if rendered < selected => {
+                Some(InspectionUnavailable::Withheld)
+            }
+            _ => None,
+        };
+        Ok(Inspection { rows, unavailable })
     }
 
     pub(super) fn status_editor(&self, scope: &Scope) -> Result<EditorStatus, EditorError> {
@@ -171,9 +180,13 @@ fn map_read_error(error: CoreError) -> EditorError {
 mod tests {
     use super::*;
     use rcode_config_contract::CONFIG_CONTRACT_PRESENTATION;
-    use rcode_core::{ConfigDocument, HookOutcome};
+    use rcode_core::{ConfigDocument, ConfigPath, ConfigResolutionContext, HookOutcome};
+    use std::collections::{BTreeMap, BTreeSet};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
+    use crate::provenance::{
+        CandidateProvenance, SnapshotParticipation, SnapshotProof, SourceLayer,
+    };
 
     #[test]
     fn parses_equivalent_quoted_key_spellings() {
@@ -252,12 +265,15 @@ mod tests {
             .freeze_startup()
             .expect("freeze test config store");
 
-        assert!(core
+        let inspection = core
             .inspect_editor(&scope, None)
             .await
-            .expect("inspect without presentations")
-            .rows
-            .is_empty());
+            .expect("inspect without presentations");
+        assert!(inspection.rows.is_empty());
+        assert!(matches!(
+            inspection.unavailable,
+            Some(InspectionUnavailable::Unregistered)
+        ));
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert!(core
             .complete_editor_path(&scope, &[])
@@ -269,5 +285,157 @@ mod tests {
         assert_eq!(status.override_hint, OverrideHint::Unknown);
         assert_eq!(status.save.unsaved_entries, 0);
         assert_eq!(status.save.saved_but_masked_entries, 0);
+        assert!(status.save.unsaved_paths.is_empty());
+        assert!(status.save.saved_but_masked_paths.is_empty());
+    }
+
+    #[tokio::test]
+    async fn inspect_marks_registered_rows_with_missing_evidence_withheld() {
+        let core = LoaderCore::new();
+        let scope = Scope::new_root(ConfigDocument::new());
+        let registry = Arc::new(BindingRegistry::new());
+        super::super::bindings::register(
+            &registry,
+            &ConfigResolutionContext::new(None),
+        )
+        .expect("register presentations");
+        scope
+            .register_service::<BindingRegistry>(registry)
+            .expect("register binding registry");
+        scope
+            .hooks()
+            .register(&CONFIG_CONTRACT_PRESENTATION, 0, |_scope, _batch| {
+                Box::pin(async { Ok(HookOutcome::Continue) })
+            })
+            .expect("register presentation hook");
+        scope
+            .config_store()
+            .freeze_startup()
+            .expect("freeze test config store");
+
+        let inspection = core
+            .inspect_editor(&scope, None)
+            .await
+            .expect("inspect registered presentations");
+        assert!(inspection.rows.is_empty());
+        assert!(matches!(
+            inspection.unavailable,
+            Some(InspectionUnavailable::Withheld)
+        ));
+    }
+    #[tokio::test]
+    async fn admitted_pending_paths_withhold_matching_closure_on_same_snapshot() {
+        let core = LoaderCore::new();
+        let initial = serde_json::json!({"config_loader": {"path": "active.toml"}})
+            .as_object()
+            .expect("configuration is an object")
+            .clone();
+        let scope = Scope::new_root(initial.clone());
+        let registry = Arc::new(BindingRegistry::new());
+        super::super::bindings::register(
+            &registry,
+            &ConfigResolutionContext::new(None),
+        )
+        .expect("register config presentations");
+        scope
+            .register_service::<BindingRegistry>(Arc::clone(&registry))
+            .expect("register binding registry");
+        let pending_path =
+            ConfigPath::new(vec!["config_loader".to_owned(), "path".to_owned()]).unwrap();
+        scope
+            .config_store()
+            .declare_restart_required(pending_path.clone())
+            .expect("declare restart path");
+        scope
+            .config_store()
+            .freeze_startup()
+            .expect("freeze test config store");
+
+        let mut provenance = CandidateProvenance::default();
+        provenance.merge_layer(&initial, SourceLayer::File);
+        provenance.matches_document(&initial);
+        let selected = scope.config_store().current();
+        let participation =
+            SnapshotParticipation::from_provenance(Arc::clone(&selected), &provenance);
+        {
+            let mut state = super::super::lock(&core.state);
+            state.scope = Some(scope.clone());
+            state.proof = Some(SnapshotProof::new(Arc::clone(&selected), provenance));
+            state.participation = Some(participation);
+        }
+
+        let desired = serde_json::json!({"config_loader": {"path": "pending.toml"}})
+            .as_object()
+            .expect("configuration is an object")
+            .clone();
+        let outcome = scope
+            .config_store()
+            .propose_reload(&scope, desired)
+            .await
+            .expect("pending-only Core proposal succeeds");
+        assert_eq!(outcome.status, rcode_core::ConfigReloadStatus::Partial);
+        let selected_after = scope.config_store().current();
+        assert!(Arc::ptr_eq(&selected, &selected_after));
+        let (identity_matches, admitted_pending) = scope
+            .config_store()
+            .admit(|active| {
+                (
+                    std::ptr::eq(active, selected_after.as_ref()),
+                    scope.config_store().pending_restart_paths(),
+                )
+            })
+            .expect("admit active snapshot and pending paths");
+        assert!(identity_matches);
+        assert_eq!(admitted_pending, vec![pending_path.clone()]);
+
+        let metadata = registry
+            .presentation_for_path(&pending_path)
+            .expect("query exact presentation")
+            .into_iter()
+            .next()
+            .expect("registered path presentation");
+        assert!(core
+            .evidence_for(&selected_after, &metadata, &admitted_pending)
+            .is_none());
+    }
+
+
+    #[test]
+    fn status_lists_actual_unsaved_and_saved_but_masked_paths() {
+        let core = LoaderCore::new();
+        let scope = Scope::new_root(ConfigDocument::new());
+        let unsaved = vec!["demo".to_owned(), "draft".to_owned()];
+        let masked = vec!["demo".to_owned(), "masked".to_owned()];
+        let mut saved_overlay = BTreeMap::new();
+        saved_overlay.insert(
+            masked.clone(),
+            toml::Value::String("saved".to_owned()),
+        );
+        {
+            let mut state = super::super::lock(&core.state);
+            state
+                .overlay
+                .insert(unsaved.clone(), toml::Value::String("draft".to_owned()));
+            state
+                .overlay
+                .insert(masked.clone(), toml::Value::String("saved".to_owned()));
+            state.save_receipts.record_publication(
+                &saved_overlay,
+                &saved_overlay,
+                &BTreeSet::from([masked.clone()]),
+            );
+        }
+
+        let status = core.status_editor(&scope).expect("read overlay status");
+        assert_eq!(status.save.unsaved_entries, 1);
+        assert_eq!(status.save.saved_but_masked_entries, 1);
+        assert_eq!(
+            status.save.unsaved_paths,
+            vec![ConfigPath::new(unsaved).unwrap()]
+        );
+        assert_eq!(
+            status.save.saved_but_masked_paths,
+            vec![ConfigPath::new(masked).unwrap()]
+        );
     }
 }

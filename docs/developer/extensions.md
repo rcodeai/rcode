@@ -19,7 +19,7 @@ description: Official extension crates and the custom extension workflow.
 | `rcode-session-store` | [`rcode/extensions/session_store/`](https://github.com/rcodeai/rcode/tree/main/rcode/extensions/session_store/) | Session and history persistence: `memory` and append-only `jsonl` with a multi-process lease | — |
 | `rcode-llm-providers` | [`rcode/extensions/llm_providers/`](https://github.com/rcodeai/rcode/tree/main/rcode/extensions/llm_providers/) | Provider streaming and tool-calling adapters for OpenAI Responses, Anthropic Messages, OpenAI-compatible Chat Completions (including opt-in DeepSeek/Kimi Chat dialects), and DeepSeek Responses | `openai`, `anthropic`, `openai_compat`, `deepseek_responses` |
 | `rcode-tool-runtime` | [`rcode/extensions/tool_runtime/`](https://github.com/rcodeai/rcode/tree/main/rcode/extensions/tool_runtime/) | Tool registry, schema validation, workspace policy, and parallel batches | `read_file`, `write_file`, `execute_command`, `spawn_subagent` |
-| `rcode-config-loader` | [`rcode/extensions/config_loader/`](https://github.com/rcodeai/rcode/tree/main/rcode/extensions/config_loader/) | Layered defaults, TOML, and `RCODE__*` overrides; file watch, `SIGHUP`, and programmatic atomic reload | — |
+| `rcode-config-loader` | [`rcode/extensions/config_loader/`](https://github.com/rcodeai/rcode/tree/main/rcode/extensions/config_loader/) | Layered defaults, TOML, `RCODE__*`, and owner-scoped extension overrides; file watch, `SIGHUP`, and programmatic atomic reload | — |
 | `rcode-frontend-cli` | [`rcode/extensions/frontend_cli/`](https://github.com/rcodeai/rcode/tree/main/rcode/extensions/frontend_cli/) | Multi-session interactive CLI with streaming output, slash commands, turn cancellation, and opt-in `tui` | — |
 | `rcode-frontend-daemon` | [`rcode/extensions/frontend_daemon/`](https://github.com/rcodeai/rcode/tree/main/rcode/extensions/frontend_daemon/) | Headless JSON-RPC 2.0 / NDJSON server over loopback TCP, stdio, or Unix socket, plus scheduled triggers | — |
 | `rcode-observability` | [`rcode/extensions/observability/`](https://github.com/rcodeai/rcode/tree/main/rcode/extensions/observability/) | Read-only structured tracing, token usage, tool latency, subagent execution tree, and reload auditing | — |
@@ -49,6 +49,121 @@ The table lists 11 official first-party extension crates. The chatbot and daemon
 
 4. From `rcode/`, copy a standalone preset, such as `presets/minimal/` (see the [minimal template guide](/presets/minimal)) or `presets/chatbot/`, to `presets/my_preset/`. Add the extension crate under `[dependencies]` in `presets/my_preset/Cargo.toml`. `rcode-build` discovers and links it automatically.
 
+## Extension-provided configuration overrides
+
+With `rcode-config-loader` in the composition, an extension can contribute a configuration layer without adding a callback or resolver to the Loader. Core completes all `prepare_source_inputs` hooks before starting the asynchronous `prepare_sources` pass; Loader captures its raw lower source documents during that input phase. Each extension can therefore read the same immutable lower view from its first `prepare_sources` call and again on each full reload. Use `ConfigOverrides::for_source` to acquire an owner-bound runtime handle and `ConfigOverrides::stage` to add typed operations to the current preparation pass:
+
+```rust
+use rcode_config_contract::{ConfigOverrides, OverrideOp};
+use rcode_core::{ConfigPath, CoreResult, SourceContext};
+use serde_json::json;
+use std::sync::Mutex;
+
+struct ExampleExtension {
+    config_overrides: Mutex<Option<ConfigOverrides>>,
+}
+
+async fn prepare_sources(
+    &self,
+    ctx: &mut SourceContext<'_>,
+) -> CoreResult<()> {
+    let handle = ConfigOverrides::for_source(ctx)?;
+    ConfigOverrides::stage(
+        ctx,
+        vec![OverrideOp::Set(
+            ConfigPath::new(["example", "enabled"])?,
+            json!(true),
+        )],
+    );
+    *self.config_overrides.lock().expect("override handle lock") = Some(handle);
+    Ok(())
+}
+```
+
+Retain the handle in extension-owned state for runtime changes. `handle.apply_batch(...)` submits one ordered atomic batch; for one-operation writes use `handle.set(path, value).await?`, `handle.remove(path).await?`, or `handle.clear().await?`. Each operation affects only this extension's contribution, so removing a value reveals the next lower-priority source and `clear` cannot erase another extension's data. Extension contributions accept plain configuration data; executable `!command` expressions are rejected recursively, not run. Runtime writes do not invoke `prepare_sources`; empty runtime batches and invalid batches are rejected without partial changes.
+
+```rust
+async fn update_config(&self) -> CoreResult<()> {
+    let handle = self
+        .config_overrides
+        .lock()
+        .expect("override handle lock")
+        .as_ref()
+        .expect("source preparation runs before runtime admission")
+        .clone();
+
+    handle
+        .apply_batch(vec![
+            OverrideOp::Set(
+                ConfigPath::new(["example", "enabled"])?,
+                json!(false),
+            ),
+            OverrideOp::Remove(ConfigPath::new(["example", "legacy"])?),
+        ])
+        .await?;
+    Ok(())
+}
+```
+
+On full reload, the previous accepted contribution is the starting point for each owner. Staging no operations keeps that contribution; stage `Remove` or `Clear` to withdraw owned values. Contributions are not persisted to TOML or checkpoints. The Loader's temporary overlay is a separate, higher-priority layer; when an extension value would mask an overlay entry in the TOML save target, ordinary `/config save` warns and writes nothing, while a confirmed save retains the masked live overlay entry. See [configuration precedence](/configuration/#how-configuration-layers-combine) and the [Loader's save and override behavior](/configuration/config-loader#extension-provided-configuration).
+
+The public [CQC-API-04](https://github.com/rcodeai/rcode/blob/main/rcode/contracts/config/spec.md) owner-scoped override contract and [CORE-API-01/02](https://github.com/rcodeai/rcode/blob/main/rcode/core.spec.md) source-preparation contract define this API; Loader behavior is specified by [CFG-API-10](https://github.com/rcodeai/rcode/blob/main/rcode/extensions/config_loader/spec.md).
+
+### Reading raw lower configuration
+
+`LowerConfig::for_source(ctx)` returns `Option<Arc<LowerConfig>>`: `None` means no Loader is composed. Within a preparation pass, every call selects the same immutable raw view regardless of extension order. During `init`, and later at runtime, `LowerConfig::current(scope)` selects the startup view or the latest accepted lower sources. A held `Arc` does not refresh; call `current` again to read a later accepted view.
+
+The lower view consists only of `ConfigLayer::{PresetDefaults, Toml, PresetInitial, Environment}`, merged in that low-to-high order. Objects merge recursively; higher-priority scalars and arrays replace lower values. `layer(layer, path)` returns the original structured value from one source, including a value hidden by a higher source. `merged(path)` returns the merged raw value and provenance: `LowerSource::Layer(layer)` for one source, `Mixed` for an object assembled from multiple sources, or `Bootstrap` for the selected `config_loader.path`. `None` means the path is absent; `Some(&ConfigValue::Null)` means it is explicitly null.
+
+This is not the full runtime configuration: built-in extension defaults, extension/user-extension contributions, the process-root temporary overlay, and session/agent overrides are excluded. The Loader selects the TOML source before reading it, in order `RCODE_CONFIG`, `RCODE__CONFIG_LOADER__PATH`, preset-initial `config_loader.path`, `PresetDefaults.config_loader.path`, then the default home path. Empty values in the first two environment selectors fall through; an empty preset-supplied path is invalid rather than a fallback. A TOML file cannot select itself. See the [Loader guide](/configuration/config-loader#reading-raw-lower-configuration) for source details.
+
+Read raw values only inside trusted extension logic. The API does not execute or unescape `!command` strings, even when reading a value that will later be masked; it performs no defaulting, presentation, or secret-safe filtering. Raw values can contain credentials, command expressions, or unknown entries. Never format or emit them in logs, errors, command output, events, diagnostics, or serialized data. Plaintext secret environment variables are not imported into the configuration document; only matching `RCODE__*` variables are merged as configuration. Fixed path selectors are used only for bootstrap path selection.
+
+For example, inside `prepare_sources`, query one layer and the merged view without exposing either value:
+
+```rust
+use rcode_config_contract::{ConfigLayer, LowerConfig, LowerSource};
+use rcode_core::{ConfigPath, CoreResult, Scope, SourceContext};
+
+async fn inspect_sources(ctx: &mut SourceContext<'_>) -> CoreResult<()> {
+    let path = ConfigPath::new(["example", "endpoint"])?;
+    if let Some(view) = LowerConfig::for_source(ctx) {
+        match view.layer(ConfigLayer::Toml, &path) {
+            None => {} // Absent from this TOML file.
+            Some(value) if value.is_null() => {} // Explicit TOML null.
+            Some(_value) => {} // Inspect locally; do not emit the raw value.
+        }
+
+        if let Some((value, source)) = view.merged(&path) {
+            let source_kind = match source {
+                LowerSource::Layer(layer) => Some(layer),
+                LowerSource::Mixed | LowerSource::Bootstrap => None,
+            };
+            let _ = (value.is_null(), source_kind);
+        }
+    }
+    Ok(())
+}
+```
+
+At runtime, use `current` to query the latest accepted lower view:
+
+```rust
+fn inspect_current_sources(scope: &Scope) -> CoreResult<()> {
+    let path = ConfigPath::new(["example", "endpoint"])?;
+    if let Some(view) = LowerConfig::current(scope) {
+        if let Some((value, source)) = view.merged(&path) {
+            let _ = (value.is_null(), source);
+        }
+    }
+    Ok(())
+}
+```
+
+Each full reload refreshes lower sources once before `prepare_sources`. The view changes only when the source transaction is accepted, including an accepted unchanged or pending-only reload; source-read, preparation, command-resolution, or validation failures retain the previously accepted view. A preparation failure aborts startup or rejects the reload. Runtime `ConfigOverrides` writes do not rerun preparation or alter what `LowerConfig` reads; they update only that owner's higher-priority contribution. See [configuration precedence](/configuration/#how-configuration-layers-combine).
+
+`LowerConfig` is not a persistence API. Extension contributions are never saved to TOML or checkpoints. `/config save` writes the temporary overlay only, covering all accepted overlay entries as one all-or-nothing plan and targeting only the active selected TOML file; it does not create a missing file, use a pending desired path, or choose a fallback. If the file is unavailable or a safety/equivalence/publication check fails, save leaves the overlay and effective snapshot unchanged. An extension contribution that masks an overlay entry causes ordinary save to warn and write nothing; a confirmed save may persist the raw overlay value but leaves that masked live entry in place. Save does not resolve commands or emit reload events.
+
 ## Status bar providers
 
 In `init`, a custom extension can obtain the shared root `StatusBarRegistry` through `scope.get_or_init_service` and register a `StatusBarItemProvider` under a unique key. The synchronous `value` callback receives the current `Scope` and optional `SessionId`; it must not perform I/O. Publish `topics::STATUS_BAR_UPDATED` when a value changes: set `session_id` and `key` for a session/item update, or leave them `None` for a global/all-item refresh. See [shared frontend templates and daemon projections](/configuration/frontend#tui-providers-daemon-status-apis-and-prompt-distinction) and [daemon status RPC](/presets/daemon#methods).
@@ -73,7 +188,7 @@ Implement `SharedCommand::kind` as a pure classification of each complete parsed
 
 The shared parser accepts one command line and requires the entire input to match a declared alternative before invoking a handler. It rejects unknown commands, unmatched forms, surplus arguments, and unfinished quotes or escapes. Command recognition requires the source, after leading Unicode whitespace, to begin with an unquoted and unescaped literal `/` (`PROTO-API-08`). Unicode whitespace outside quotes separates tokens; adjacent unquoted, single-quoted, and double-quoted segments join one token. Single quotes are literal, an unquoted backslash escapes the next character, and inside double quotes only `\"` and `\\` are decoded (other backslashes are retained). Empty quoted segments form empty tokens. This is shell-like quoting only: there is no shell execution, variable or command expansion, operator processing, comment syntax, or wildcard matching.
 
-For ordinary shared commands, daemon `command.execute` returns raw `CommandOutput` for a `Query` and `OperationResult<CommandOutput>` for an `Action`; classification is by the parsed command's `kind`, never a command-name whitelist or output inspection. The caller-bound `/config` route returns raw output for reads and previews, with a daemon-issued `preview_id` on confirmable previews; the matching confirmation must echo it on the same connection. An admitted mutation returns an operation result with the Loader-issued identity. Neither reply enrolls the caller in event subscriptions or proves notification delivery. See the [daemon JSON-RPC reference](/presets/daemon#methods).
+For ordinary shared commands, daemon `command.execute` returns raw `CommandOutput` for a `Query` and `OperationResult<CommandOutput>` for an `Action`; classification is by the parsed command's `kind`, never a command-name whitelist or output inspection. The caller-bound `/config` route returns raw output for reads and previews. After a confirmable preview reply has fully flushed, the originating connection receives a private `command.confirmation_ready` notification carrying the original preview request ID; the client waits for it, then sends ordinary confirmation input on that connection. No confirmation token is sent over RPC and no subscription is needed. An admitted mutation returns an operation result with the Loader-issued identity. Neither reply enrolls the caller in event subscriptions or proves notification delivery. See the [daemon JSON-RPC reference](/presets/daemon#methods).
 
 Completion is generated from the same grammar and optional candidate sources; no command-specific completer is required. `CompletionCandidate::insert_text` is the encoded lexical insertion for its complete token replacement, and `replace_range` uses UTF-8 byte offsets. Completion does not run handlers or infer candidates from hidden state. TUI-local commands are not registered shared commands and do not appear in daemon `command.list`.
 

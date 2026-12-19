@@ -2192,9 +2192,9 @@ async fn builtin_commands_degrade_gracefully_without_services() {
     );
     assert!(output.contains("unknown session: nowhere"), "{output}");
     assert!(output.contains("warning: /session rm"), "{output}");
-    assert!(output.contains("config reload failed"), "{output}");
+    assert!(output.contains("configuration reload failed"), "{output}");
+    assert!(output.contains("extension 'protocol' error: unknown command"), "{output}");
     assert!(!output.contains("/config ["), "{output}");
-    assert!(!output.contains("Configuration editor"), "{output}");
     for fallback in ["/new", "/session", "/model", "/reload"] {
         assert!(output.contains(fallback), "{output}");
     }

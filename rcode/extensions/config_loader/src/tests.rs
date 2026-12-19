@@ -16,17 +16,17 @@ use rcode_core::{
     ConfigReloadStatus, ConfigReloadedEvent, ConfigReloader, ConfigResolutionContext,
     ConfigValidationPayload, CoreError, CoreResult, Engine, EngineBuilder, EventEnvelope,
     EventReceiver, Extension, HookOutcome, InMemoryCheckpointBackend, QuiescePhase, Scope,
-    ScopeFilter, HOOK_CONFIG_VALIDATE, TOPIC_CONFIG_RELOAD_FAILED, TOPIC_CONFIG_RELOADED,
-    TOPIC_CONFIG_RESTART_REQUIRED,
+    ScopeFilter, SourceContext, HOOK_CONFIG_VALIDATE, TOPIC_CONFIG_RELOAD_FAILED,
+    TOPIC_CONFIG_RELOADED, TOPIC_CONFIG_RESTART_REQUIRED,
 };
 use rcode_config_contract::{
-    ApplyTiming, BindingRegistry, Candidate, ConfigEditor, ConfigPresentationPayload,
-    DeclaredInputs, Disclosure, DisclosurePolicy, EditorError, FieldAbsent, FieldDeclaration,
-    FieldKey, FieldNull, FieldPath, FactDeclaration, FactKey, OwnerDeclaration,
-    OwnerRegistration, PartialSection, PersistenceSensitivity, PresentationBatch,
-    PresentationDeclaration, PresentationKey,
-    PresentationRow, SafeDisplayValue, SaveConfirmation, SaveOutcome, SaveWarning, SectionAbsent,
-    SectionNull, UnknownFields, CONFIG_CONTRACT_PRESENTATION,
+    ApplyTiming, BindingRegistry, Candidate, ConfigEditor, ConfigOverrides,
+    ConfigPresentationPayload, DeclaredInputs, Disclosure, DisclosurePolicy, EditorError,
+    FieldAbsent, FieldDeclaration, FieldKey, FieldNull, FieldPath, FactDeclaration, FactKey,
+    OwnerDeclaration, OwnerRegistration, OverrideOp, PartialSection, PersistenceSensitivity,
+    PresentationBatch, PresentationDeclaration, PresentationKey, PresentationRow,
+    SafeDisplayValue, SaveConfirmation, SaveOutcome, SaveWarning, SectionAbsent, SectionNull,
+    UnknownFields, CONFIG_CONTRACT_PRESENTATION,
 };
 use rcode_protocol::{
     ActivityStatus, CommandContext, CommandFeedback, CommandKind, CommandRegistry, CommandTerminal,
@@ -43,6 +43,47 @@ use std::time::Duration;
 use tempfile::TempDir;
 use tokio::sync::{mpsc, Notify};
 use tokio::task::JoinHandle;
+
+fn assert_save_status_paths(
+    save: &rcode_config_contract::SaveStatus,
+    unsaved: &[&[&str]],
+    saved_but_masked: &[&[&str]],
+) {
+    let paths = |paths: &[&[&str]]| {
+        paths
+            .iter()
+            .map(|path| ConfigPath::new(path.iter().copied()).expect("valid test config path"))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(save.unsaved_paths, paths(unsaved));
+    assert_eq!(save.saved_but_masked_paths, paths(saved_but_masked));
+}
+
+fn expect_save_confirmation(
+    outcome: SaveOutcome,
+    expected_warnings: &[SaveWarning],
+) -> SaveConfirmation {
+    let SaveOutcome::ConfirmationRequired {
+        token,
+        warnings,
+        paths,
+        masked_paths,
+    } = outcome
+    else {
+        panic!("save must request confirmation for its exact warnings");
+    };
+    assert!(!paths.is_empty());
+    assert!(masked_paths.iter().all(|path| paths.contains(path)));
+    assert_eq!(
+        warnings.contains(&SaveWarning::MaskedEntry),
+        !masked_paths.is_empty()
+    );
+    assert_eq!(warnings.len(), expected_warnings.len());
+    for expected in expected_warnings {
+        assert!(warnings.contains(expected), "missing warning {expected:?}");
+    }
+    token
+}
 
 const EDITOR_TEST_VALUE_FIELD: FieldKey = FieldKey::new("value");
 const EDITOR_TEST_VALUE_FACT: FactKey<Option<String>> = FactKey::new("editor_test.demo.value");
@@ -182,19 +223,6 @@ fn assert_edit_outcome(
     assert!(outcome.reload.pending_paths.is_empty());
 }
 
-fn expect_save_confirmation(
-    outcome: SaveOutcome,
-    expected_warnings: &[SaveWarning],
-) -> SaveConfirmation {
-    let SaveOutcome::ConfirmationRequired { token, warnings } = outcome else {
-        panic!("save must request confirmation for its exact warnings");
-    };
-    assert_eq!(warnings.len(), expected_warnings.len());
-    for expected in expected_warnings {
-        assert!(warnings.contains(expected), "missing warning {expected:?}");
-    }
-    token
-}
 
 fn assert_saved(outcome: SaveOutcome, entry_count: usize, saved_but_masked: usize) {
     match outcome {
@@ -214,27 +242,6 @@ fn assert_no_save_entries(outcome: SaveOutcome) {
 }
 
 
-async fn validate_startup_and_freeze(scope: &Scope) {
-    let snapshot = scope.config();
-    let mut payload = ConfigValidationPayload {
-        current: Arc::clone(&snapshot),
-        candidate: snapshot,
-        changed_sections: Vec::new(),
-        rejection_reason: None,
-    };
-    assert!(matches!(
-        scope
-            .hooks()
-            .trigger(&HOOK_CONFIG_VALIDATE, scope, &mut payload)
-            .await
-            .expect("startup config validation"),
-        HookOutcome::Continue
-    ));
-    scope
-        .config_store()
-        .freeze_startup()
-        .expect("freeze startup after validation");
-}
 
 
 async fn init_harness(
@@ -252,6 +259,62 @@ async fn init_harness_with_defaults(
     with_signals: bool,
 ) -> Harness {
     init_harness_full(environment, preset, Some(defaults), None, with_signals).await
+}
+
+fn engine_with_config_loader_extensions(
+    extension: Arc<ConfigLoaderExtension>,
+    initial: Value,
+    additional: Option<Arc<dyn Extension>>,
+) -> Engine {
+    let loader: Arc<dyn Extension> = extension;
+    let builder = EngineBuilder::new()
+        .with_root_checkpoint_participation(CheckpointParticipation::Stateless)
+        .with_initial_config(document(initial))
+        .register_arc(loader)
+        .expect("register config loader extension");
+    let builder = if let Some(additional) = additional {
+        builder
+            .register_arc(additional)
+            .expect("register additional test extension")
+    } else {
+        builder
+    };
+    let engine = builder.build().expect("build config loader test engine");
+    let backend_service: Arc<dyn CheckpointBackend> =
+        Arc::new(InMemoryCheckpointBackend::new());
+    engine
+        .root_scope()
+        .register_service::<dyn CheckpointBackend>(backend_service)
+        .expect("register in-memory checkpoint backend");
+    engine
+}
+
+struct PanicObserverExtension {
+    name: &'static str,
+    observer_id: &'static str,
+    panic_message: &'static str,
+}
+
+#[async_trait]
+impl Extension for PanicObserverExtension {
+    fn name(&self) -> &str {
+        self.name
+    }
+
+    fn after(&self) -> &[&str] {
+        &["config_loader"]
+    }
+
+    fn checkpoint_participation(&self) -> CheckpointParticipation {
+        CheckpointParticipation::Stateless
+    }
+
+    async fn init(&self, scope: &Scope) -> CoreResult<()> {
+        let panic_message = self.panic_message;
+        scope
+            .config_store()
+            .register_observer(self.observer_id, move |_, _| panic!("{}", panic_message))
+    }
 }
 
 async fn init_harness_full(
@@ -272,15 +335,99 @@ async fn init_harness_full(
     let extension = Arc::new(ConfigLoaderExtension {
         core: Arc::new(core),
     });
-    let scope = Scope::new_root(document(preset));
+    let engine = engine_with_config_loader_extensions(Arc::clone(&extension), preset, None);
+    let scope = engine.root_scope();
     if let Some(defaults) = defaults {
         scope
             .register_service::<PresetDefaults>(Arc::new(PresetDefaults::new(document(defaults))))
             .expect("register PresetDefaults");
     }
-    extension.init(&scope).await.expect("config loader init");
-    validate_startup_and_freeze(&scope).await;
+    engine.init().await.expect("config loader init");
     Harness { extension, scope, signal }
+}
+
+struct ConflictingOverrideSource {
+    name: &'static str,
+    value: &'static str,
+}
+
+#[async_trait]
+impl Extension for ConflictingOverrideSource {
+    fn name(&self) -> &str {
+        self.name
+    }
+
+    fn after(&self) -> &[&str] {
+        &["config_loader"]
+    }
+
+    fn checkpoint_participation(&self) -> CheckpointParticipation {
+        CheckpointParticipation::Stateless
+    }
+
+    async fn prepare_sources(&self, context: &mut SourceContext<'_>) -> CoreResult<()> {
+        ConfigOverrides::stage(
+            context,
+            vec![OverrideOp::Set(
+                ConfigPath::new(["demo", "conflict"]).expect("valid test override path"),
+                Value::String(self.value.to_string()),
+            )],
+        );
+        Ok(())
+    }
+}
+
+fn engine_with_conflicting_override_sources(
+    extension: Arc<ConfigLoaderExtension>,
+    initial: Value,
+) -> Engine {
+    let loader: Arc<dyn Extension> = extension;
+    let left: Arc<dyn Extension> = Arc::new(ConflictingOverrideSource {
+        name: "conflict_owner_left",
+        value: "left-private-value",
+    });
+    let right: Arc<dyn Extension> = Arc::new(ConflictingOverrideSource {
+        name: "conflict_owner_right",
+        value: "right-private-value",
+    });
+    let engine = EngineBuilder::new()
+        .with_root_checkpoint_participation(CheckpointParticipation::Stateless)
+        .with_initial_config(document(initial))
+        .register_arc(loader)
+        .expect("register config loader extension")
+        .register_arc(left)
+        .expect("register left conflict source")
+        .register_arc(right)
+        .expect("register right conflict source")
+        .build()
+        .expect("build conflicting override source engine");
+    let backend_service: Arc<dyn CheckpointBackend> =
+        Arc::new(InMemoryCheckpointBackend::new());
+    engine
+        .root_scope()
+        .register_service::<dyn CheckpointBackend>(backend_service)
+        .expect("register in-memory checkpoint backend");
+    engine
+}
+
+async fn init_harness_with_conflicting_override_sources(
+    environment: MapEnvironment,
+    preset: Value,
+) -> Harness {
+    let extension = Arc::new(ConfigLoaderExtension {
+        core: Arc::new(LoaderCore::for_test(Arc::new(environment), None)),
+    });
+    let engine = engine_with_conflicting_override_sources(Arc::clone(&extension), preset);
+    let scope = engine.root_scope();
+    engine
+        .init()
+        .await
+        .expect("initialize conflicting override source engine");
+    Harness {
+        extension,
+        scope,
+        signal: None,
+    }
 }
 
 struct EditorScenarioOwner;
@@ -597,13 +744,14 @@ async fn try_init_full(
     let extension = Arc::new(ConfigLoaderExtension {
         core: Arc::new(LoaderCore::for_test(Arc::new(environment), None)),
     });
-    let scope = Scope::new_root(document(preset));
+    let engine = engine_with_config_loader_extensions(Arc::clone(&extension), preset, None);
+    let scope = engine.root_scope();
     if let Some(defaults) = defaults {
         scope
             .register_service::<PresetDefaults>(Arc::new(PresetDefaults::new(document(defaults))))
             .expect("register PresetDefaults");
     }
-    extension.init(&scope).await
+    engine.init().await
 }
 
 async fn start_run(harness: &Harness) -> JoinHandle<CoreResult<()>> {
@@ -1155,7 +1303,7 @@ async fn reload_service_returns_versions_and_reports_invalid_reloads() {
     assert!(matches!(error, CoreError::ConfigReloadRejected { .. }));
     let event = recv_event(&mut failed).await;
     assert_eq!(event.payload.active_version, 2);
-    assert!(event.payload.reason.contains("invalid TOML"));
+    assert_eq!(event.payload.reason, "configuration reload failed");
     assert_eq!(harness.scope.config().version(), 2);
     assert_eq!(
         harness
@@ -1184,11 +1332,7 @@ async fn reload_service_returns_versions_and_reports_invalid_reloads() {
     assert!(matches!(error, CoreError::ConfigReloadRejected { .. }));
     let event = recv_event(&mut failed).await;
     assert_eq!(event.payload.active_version, 3);
-    assert!(
-        event.payload.reason.contains("failed to read"),
-        "read errors are reported through the failure event: {}",
-        event.payload.reason
-    );
+    assert_eq!(event.payload.reason, "configuration reload failed");
     assert_eq!(harness.scope.config().version(), 3);
 }
 
@@ -1466,22 +1610,26 @@ async fn operation_reload_reports_observer_panic_as_non_attestable_failure() {
     let config_path = directory.path().join("rcode.toml");
     write_file(&config_path, "[demo]\nvalue = \"before\"\n");
     let environment = MapEnvironment::new().with("RCODE_CONFIG", path_string(&config_path));
-    let core = LoaderCore::for_test(Arc::new(environment), None);
     let extension = Arc::new(ConfigLoaderExtension {
-        core: Arc::new(core),
+        core: Arc::new(LoaderCore::for_test(Arc::new(environment), None)),
     });
-    let scope = Scope::new_root(document(json!({
-        "config_loader": { "watch_enabled": false, "debounce_ms": 20 }
-    })));
-    extension.init(&scope).await.expect("initialize config loader");
-    scope
-        .config_store()
-        .register_observer("test.panic", |_, _| panic!("observer diagnostic"))
-        .expect("register panicking observer");
-    scope
-        .config_store()
-        .freeze_startup()
-        .expect("freeze startup after observer registration");
+    let observer: Arc<dyn Extension> = Arc::new(PanicObserverExtension {
+        name: "test_panic_observer",
+        observer_id: "test.panic",
+        panic_message: "observer diagnostic",
+    });
+    let engine = engine_with_config_loader_extensions(
+        Arc::clone(&extension),
+        json!({
+            "config_loader": { "watch_enabled": false, "debounce_ms": 20 }
+        }),
+        Some(observer),
+    );
+    let scope = engine.root_scope();
+    engine
+        .init()
+        .await
+        .expect("initialize config loader and panic observer");
     let harness = Harness {
         extension,
         scope,
@@ -1683,7 +1831,7 @@ async fn reload_rejects_environment_prefix_override_and_recovers() {
     }
     let event = recv_event(&mut failed).await;
     assert_eq!(event.payload.active_version, 1);
-    assert!(event.payload.reason.contains("config_loader.env_prefix"));
+    assert_eq!(event.payload.reason, "configuration reload failed");
     assert_eq!(harness.scope.config().version(), 1);
     assert_eq!(
         demo_value(&harness).as_deref(),
@@ -1772,7 +1920,7 @@ async fn watcher_reports_invalid_toml_and_recovers_on_next_edit() {
     write_file(&config_path, "[demo\nvalue = ");
     let event = recv_event(&mut failed).await;
     let active_version = event.payload.active_version;
-    assert!(event.payload.reason.contains("invalid TOML"));
+    assert_eq!(event.payload.reason, "configuration reload failed");
     assert_eq!(harness.scope.config().version(), active_version);
     let message = recv_event(&mut messages).await;
     assert_eq!(message.payload.operation_id, None);
@@ -1832,7 +1980,7 @@ async fn watcher_rolls_back_validation_rejection_and_recovers() {
     );
     let event = recv_event(&mut failed).await;
     let active_version = event.payload.active_version;
-    assert!(event.payload.reason.contains("test validator"));
+    assert_eq!(event.payload.reason, "configuration reload failed");
     assert_eq!(harness.scope.config().version(), active_version);
     assert_eq!(
         demo_value(&harness).as_deref(),
@@ -1975,7 +2123,7 @@ async fn validation_rejects_small_debounce() {
     assert!(matches!(error, CoreError::ConfigReloadRejected { .. }));
     let event = recv_event(&mut failed).await;
     assert_eq!(event.payload.active_version, 1);
-    assert!(event.payload.reason.contains("debounce_ms"));
+    assert_eq!(event.payload.reason, "configuration reload failed");
     assert_eq!(harness.scope.config().version(), 1);
 
     write_file(&config_path, "[config_loader]\ndebounce_ms = 20\n");
@@ -2023,11 +2171,7 @@ async fn validation_rejects_invalid_path_schema_during_reload() {
     assert!(matches!(error, CoreError::ConfigReloadRejected { .. }));
     let event = recv_event(&mut failed).await;
     assert_eq!(event.payload.active_version, active_version);
-    assert!(
-        event.payload.reason.contains("invalid 'config_loader' configuration"),
-        "unexpected rejection reason: {}",
-        event.payload.reason
-    );
+    assert_eq!(event.payload.reason, "configuration reload failed");
 
     assert_eq!(harness.scope.config().version(), active_version);
     assert_eq!(demo_value(&harness).as_deref(), Some("ok"));
@@ -2781,7 +2925,7 @@ async fn selected_toml_path_is_rejected_at_startup_and_reload() {
     assert!(matches!(error, CoreError::ConfigReloadRejected { .. }));
     let event = recv_event(&mut failed).await;
     assert_eq!(event.payload.active_version, active_version);
-    assert!(event.payload.reason.contains("config_loader.path"));
+    assert_eq!(event.payload.reason, "configuration reload failed");
     assert!(
         !event.payload.reason.contains("forbidden.toml"),
         "failure events must not echo path values"
@@ -4575,7 +4719,7 @@ fn environment_overrides_are_schema_agnostic_and_secret_safe() {
         ("OPENAI_API_KEY".to_string(), "sk-secret".to_string()),
         ("RCODE__INVALID".to_string(), "ignored".to_string()),
     ];
-    merge::apply_env_overrides(&mut document, &variables, "RCODE__");
+    let _ = merge::apply_env_overrides_with_assignments(&mut document, &variables, "RCODE__");
     let demo = document
         .get("demo")
         .and_then(Value::as_object)
@@ -4598,7 +4742,7 @@ fn environment_overrides_are_schema_agnostic_and_secret_safe() {
 
     // An empty prefix must never copy the whole environment into configuration.
     let mut untouched = ConfigDocument::new();
-    merge::apply_env_overrides(&mut untouched, &variables, "");
+    let _ = merge::apply_env_overrides_with_assignments(&mut untouched, &variables, "");
     assert!(untouched.is_empty());
 }
 
@@ -4642,14 +4786,14 @@ async fn init_harness_with_command_runner(
     let extension = Arc::new(ConfigLoaderExtension {
         core: Arc::new(core),
     });
-    let scope = Scope::new_root(document(preset));
+    let engine = engine_with_config_loader_extensions(Arc::clone(&extension), preset, None);
+    let scope = engine.root_scope();
     if let Some(defaults) = defaults {
         scope
             .register_service::<PresetDefaults>(Arc::new(PresetDefaults::new(document(defaults))))
             .expect("register PresetDefaults");
     }
-    extension.init(&scope).await.expect("config loader init");
-    validate_startup_and_freeze(&scope).await;
+    engine.init().await.expect("config loader init");
     Harness {
         extension,
         scope,
@@ -4669,8 +4813,9 @@ async fn try_init_with_command_runner(
             command_runner,
         )),
     });
-    let scope = Scope::new_root(document(preset));
-    extension.init(&scope).await
+    engine_with_config_loader_extensions(extension, preset, None)
+        .init()
+        .await
 }
 
 fn command_snapshot_string(scope: &Scope, path: &[&str]) -> Option<String> {
@@ -4905,16 +5050,17 @@ async fn command_resolution_rejects_empty_and_failed_commands_on_reload() {
             panic!("expected CoreError::ConfigReloadRejected");
         };
         let diagnostic = error.to_string();
-        assert!(diagnostic.contains("demo.value"));
+        assert_eq!(reason, "configuration command resolution failed");
+        assert!(!diagnostic.contains("demo.value"));
         assert!(!diagnostic.contains(TEST_RUNNER_SECRET_OUTPUT));
         assert!(!diagnostic.contains(forbidden));
 
         let event = recv_event(&mut failed).await;
         assert_eq!(event.payload.active_version, 1);
-        assert!(event.payload.reason.contains("demo.value"));
+        assert_eq!(event.payload.reason, "configuration reload failed");
+        assert!(!event.payload.reason.contains("demo.value"));
         assert!(!event.payload.reason.contains(TEST_RUNNER_SECRET_OUTPUT));
         assert!(!event.payload.reason.contains(forbidden));
-        assert_eq!(&event.payload.reason, reason);
         assert_eq!(harness.scope.config().version(), 1);
         assert_eq!(demo_value(&harness).as_deref(), Some("active"));
         assert_eq!(runner.calls(), if value == "!" { 0 } else { 1 });
@@ -4974,16 +5120,17 @@ async fn command_timeout_rejects_startup_and_reload_without_disclosure() {
         panic!("expected CoreError::ConfigReloadRejected");
     };
     let reload_diagnostic = reload_error.to_string();
-    assert!(reload_diagnostic.contains("demo.value"));
+    assert_eq!(reason, "configuration command resolution failed");
+    assert!(!reload_diagnostic.contains("demo.value"));
     assert!(!reload_diagnostic.contains(command));
     assert!(!reload_diagnostic.contains("private-command-output"));
 
     let event = recv_event(&mut failed).await;
     assert_eq!(event.payload.active_version, 1);
-    assert!(event.payload.reason.contains("demo.value"));
+    assert_eq!(event.payload.reason, "configuration reload failed");
+    assert!(!event.payload.reason.contains("demo.value"));
     assert!(!event.payload.reason.contains(command));
     assert!(!event.payload.reason.contains("private-command-output"));
-    assert_eq!(&event.payload.reason, reason);
     assert_eq!(harness.scope.config().version(), 1);
     assert_eq!(demo_value(&harness).as_deref(), Some("active"));
 }
@@ -5009,6 +5156,11 @@ async fn editor_overlay_survives_reload_and_rejected_command_stays_private() {
     );
     assert_eq!(demo_value(&harness).as_deref(), Some("initial"));
     assert_eq!(editor(&harness).status().await.unwrap().save.unsaved_entries, 0);
+    assert_save_status_paths(
+        &editor(&harness).status().await.unwrap().save,
+        &[],
+        &[],
+    );
     assert!(super::lock(&harness.extension.core.state).overlay.is_empty());
     assert_eq!(runner.calls(), 0, "new editor commands are rejected before resolution");
 
@@ -5039,6 +5191,11 @@ async fn editor_overlay_survives_reload_and_rejected_command_stays_private() {
     );
     assert_eq!(demo_value(&harness).as_deref(), Some("fresh source"));
     assert_eq!(editor(&harness).status().await.unwrap().save.unsaved_entries, 0);
+    assert_save_status_paths(
+        &editor(&harness).status().await.unwrap().save,
+        &[],
+        &[],
+    );
     assert_eq!(runner.calls(), 0);
 }
 #[tokio::test]
@@ -5115,11 +5272,17 @@ async fn editor_replies_correlate_admitted_mutations_but_not_previews() {
 
     let preview = service.save(None, OperationSource::Internal).await;
     assert!(preview.operation_id.is_none());
-    let SaveOutcome::ConfirmationRequired { token, warnings } =
-        preview.outcome.expect("unknown fields require confirmation")
+    let SaveOutcome::ConfirmationRequired {
+        token,
+        warnings,
+        paths,
+        masked_paths,
+    } = preview.outcome.expect("unknown fields require confirmation")
     else {
         panic!("save preview requires confirmation");
     };
+    assert_eq!(paths, vec![ConfigPath::new(["demo", "value"]).unwrap()]);
+    assert!(masked_paths.is_empty());
     assert!(warnings.contains(&SaveWarning::UnknownSetting));
     assert!(activity.drain_observer_snapshot().unwrap().is_empty());
 
@@ -5389,6 +5552,7 @@ async fn masked_save_requires_current_confirmation_and_keeps_live_overlay() {
     );
     let status = editor(&harness).status().await.expect("editor status");
     assert_eq!(status.save.unsaved_entries, 1);
+    assert_save_status_paths(&status.save, &[&["demo", "value"]], &[]);
     assert_eq!(status.override_hint, rcode_config_contract::OverrideHint::Present);
 
     let first_confirmation = expect_save_confirmation(
@@ -5451,6 +5615,7 @@ async fn masked_save_requires_current_confirmation_and_keeps_live_overlay() {
     let status = editor(&harness).status().await.expect("post-save status");
     assert_eq!(status.save.unsaved_entries, 0);
     assert_eq!(status.save.saved_but_masked_entries, 1);
+    assert_save_status_paths(&status.save, &[], &[&["demo", "value"]]);
     assert_eq!(
         super::lock(&harness.extension.core.state)
             .overlay
@@ -6104,6 +6269,11 @@ async fn canceled_save_publication_remains_admitted_through_observer_drain() {
         Some("saved")
     );
     assert_eq!(editor(&harness).status().await.unwrap().save.unsaved_entries, 0);
+    assert_save_status_paths(
+        &editor(&harness).status().await.unwrap().save,
+        &[],
+        &[],
+    );
     let state = super::lock(&harness.extension.core.state);
     assert!(state.overlay.is_empty());
     assert_eq!(
@@ -6117,6 +6287,141 @@ async fn canceled_save_publication_remains_admitted_through_observer_drain() {
         published.bytes.as_slice() == saved.as_bytes()
             && published.accepted_source_generation == state.accepted_source_generation
     }));
+}
+
+#[tokio::test]
+async fn canceled_editor_publishes_conflict_warning_and_action_once() {
+    let directory = TempDir::new().expect("unique temporary directory");
+    let config_path = directory.path().join("rcode.toml");
+    write_file(&config_path, "[demo]\nvalue = 'initial'\n");
+    let harness = init_harness_with_conflicting_override_sources(
+        MapEnvironment::new().with("RCODE_CONFIG", path_string(&config_path)),
+        json!({ "config_loader": { "watch_enabled": false } }),
+    )
+    .await;
+    let mut messages = harness
+        .scope
+        .event_bus()
+        .subscribe_observer(&topics::OPERATION_MESSAGE, ScopeFilter::All)
+        .expect("subscribe operation messages");
+    let mut activity = harness
+        .scope
+        .event_bus()
+        .subscribe_observer(
+            &topics::ACTIVITY_COMPLETED,
+            ScopeFilter::Exact(harness.scope.id()),
+        )
+        .expect("subscribe activity completions");
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let hook_entered = Arc::clone(&entered);
+    let hook_release = Arc::clone(&release);
+    harness
+        .scope
+        .hooks()
+        .register(&HOOK_CONFIG_VALIDATE, 5, move |_scope, _payload| {
+            let entered = Arc::clone(&hook_entered);
+            let release = Arc::clone(&hook_release);
+            Box::pin(async move {
+                entered.notify_one();
+                release.notified().await;
+                Ok(HookOutcome::Continue)
+            })
+        })
+        .expect("register blocking editor validator");
+
+    harness
+        .extension
+        .quiesce(&harness.scope, QuiescePhase::StopIngress)
+        .await
+        .expect("StopIngress seals only external ingress");
+    harness
+        .extension
+        .quiesce(&harness.scope, QuiescePhase::DrainProducers)
+        .await
+        .expect("DrainProducers leaves editor publication admitted");
+    let editor_service = editor(&harness);
+    let caller = tokio::spawn(async move {
+        editor_service
+            .set(
+                "demo.value".to_string(),
+                "'changed'".to_string(),
+                OperationSource::Internal,
+            )
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .expect("editor reaches blocked validation");
+    caller.abort();
+    assert!(
+        caller
+            .await
+            .err()
+            .expect("caller task was canceled")
+            .is_cancelled()
+    );
+
+    let extension = Arc::clone(&harness.extension);
+    let scope = harness.scope.clone();
+    let mut drain_task =
+        tokio::spawn(async move { extension.quiesce(&scope, QuiescePhase::DrainObservers).await });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !super::lock(&harness.extension.core.state).reload_gate_closed {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("DrainObservers seals editor admission");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut drain_task)
+            .await
+            .is_err(),
+        "DrainObservers waits for the canceled editor owner's publication"
+    );
+
+    release.notify_one();
+    drain_task
+        .await
+        .expect("drain task does not panic")
+        .expect("DrainObservers waits through conflict and action publication");
+    assert_eq!(demo_value(&harness).as_deref(), Some("changed"));
+
+    let messages = messages
+        .drain_observer_snapshot()
+        .expect("operation message observer");
+    assert_eq!(messages.len(), 2);
+    let warning = messages
+        .iter()
+        .find(|message| message.payload.kind == "config.extension.conflict")
+        .expect("one extension conflict warning");
+    assert_eq!(warning.payload.status, ActivityStatus::Partial);
+    assert_eq!(warning.payload.source, OperationSource::Internal);
+    assert!(warning.payload.operation_id.is_none());
+    assert!(warning.payload.content.contains("demo.conflict"));
+    assert_eq!(warning.payload.content.matches("demo.conflict").count(), 1);
+    assert!(!warning.payload.content.contains("left-private-value"));
+    assert!(!warning.payload.content.contains("right-private-value"));
+
+    let set_message = messages
+        .iter()
+        .find(|message| message.payload.kind == "config.set")
+        .expect("one set completion message");
+    assert_eq!(set_message.payload.source, OperationSource::Internal);
+    assert_eq!(set_message.payload.status, ActivityStatus::Succeeded);
+    assert!(set_message.payload.operation_id.is_some());
+    assert!(!set_message.payload.content.contains("changed"));
+
+    let completed = activity
+        .drain_observer_snapshot()
+        .expect("activity completion observer");
+    assert_eq!(completed.len(), 1);
+    assert_eq!(completed[0].payload.kind, "config.edit");
+    assert_eq!(completed[0].payload.status, ActivityStatus::Succeeded);
+    assert_eq!(
+        set_message.payload.operation_id,
+        Some(completed[0].payload.operation_id.clone())
+    );
 }
 
 #[tokio::test]
@@ -6262,6 +6567,7 @@ async fn environment_object_assignment_masks_missing_descendant_on_save() {
     let status = editor(&harness).status().await.expect("save status");
     assert_eq!(status.save.unsaved_entries, 0);
     assert_eq!(status.save.saved_but_masked_entries, 1);
+    assert_save_status_paths(&status.save, &[], &[&["demo", "group", "value"]]);
 }
 
 #[tokio::test]
@@ -6520,6 +6826,7 @@ async fn no_op_and_failed_editor_operations_leave_overlay_and_snapshot_unchanged
     let status = editor(&harness).status().await.expect("no-op editor status");
     assert_eq!(status.effective_version, 1);
     assert_eq!(status.save.unsaved_entries, 0);
+    assert_save_status_paths(&status.save, &[], &[]);
     assert!(super::lock(&harness.extension.core.state).overlay.is_empty());
 
     harness
@@ -6552,6 +6859,7 @@ async fn no_op_and_failed_editor_operations_leave_overlay_and_snapshot_unchanged
     let status = editor(&harness).status().await.expect("unchanged editor status");
     assert_eq!(status.effective_version, 1);
     assert_eq!(status.save.unsaved_entries, 0);
+    assert_save_status_paths(&status.save, &[], &[]);
     assert_eq!(demo_value(&harness).as_deref(), Some("initial"));
     assert!(super::lock(&harness.extension.core.state).overlay.is_empty());
     assert_no_save_entries(editor_save(&harness, None).await.expect("empty save"));
@@ -6616,6 +6924,7 @@ async fn editor_save_writes_mixed_masked_and_unmasked_entries_as_one_batch() {
     assert_eq!(status.effective_version, 3);
     assert_eq!(status.save.unsaved_entries, 0);
     assert_eq!(status.save.saved_but_masked_entries, 1);
+    assert_save_status_paths(&status.save, &[], &[&["demo", "masked"]]);
     let state = super::lock(&harness.extension.core.state);
     assert!(state
         .overlay
@@ -6826,6 +7135,7 @@ async fn editor_status_and_inspection_withhold_command_taint_and_unattested_exte
     assert!(status.pending_paths.is_empty());
     assert_eq!(status.save.unsaved_entries, 0);
     assert_eq!(status.save.saved_but_masked_entries, 0);
+    assert_save_status_paths(&status.save, &[], &[]);
     assert_eq!(status.override_hint, rcode_config_contract::OverrideHint::None);
 
     assert_edit_outcome(
@@ -6943,21 +7253,30 @@ async fn editor_latches_terminal_observer_failure_for_every_public_operation() {
     let config_path = directory.path().join("rcode.toml");
     let accepted_file = "[demo]\nvalue = 'accepted source'\n";
     write_file(&config_path, accepted_file);
-    let core = Arc::new(LoaderCore::for_test(Arc::new(
-        MapEnvironment::new().with("RCODE_CONFIG", path_string(&config_path)),
-    ), None));
+    let core = Arc::new(LoaderCore::for_test(
+        Arc::new(
+            MapEnvironment::new().with("RCODE_CONFIG", path_string(&config_path)),
+        ),
+        None,
+    ));
     let extension = Arc::new(ConfigLoaderExtension {
         core: Arc::clone(&core),
     });
-    let scope = Scope::new_root(document(json!({
-        "config_loader": { "watch_enabled": false }
-    })));
-    extension.init(&scope).await.expect("config loader initializes");
-    scope
-        .config_store()
-        .register_observer("direct-writer-panic", |_, _| panic!("observer panic"))
-        .expect("register direct writer observer");
-    validate_startup_and_freeze(&scope).await;
+    let observer: Arc<dyn Extension> = Arc::new(PanicObserverExtension {
+        name: "direct_writer_panic_observer",
+        observer_id: "direct-writer-panic",
+        panic_message: "observer panic",
+    });
+    let engine = engine_with_config_loader_extensions(
+        Arc::clone(&extension),
+        json!({ "config_loader": { "watch_enabled": false } }),
+        Some(observer),
+    );
+    let scope = engine.root_scope();
+    engine
+        .init()
+        .await
+        .expect("initialize config loader and direct writer observer");
 
     let mut direct_candidate = scope.config().document().clone();
     direct_candidate.insert("direct_writer".to_string(), json!(true));
@@ -7122,14 +7441,12 @@ async fn masked_save_receipts_survive_unrelated_unset_and_environment_only_reloa
         2,
         2,
     );
-    assert_eq!(
-        editor(&harness)
-            .status()
-            .await
-            .expect("published receipt status")
-            .save
-            .saved_but_masked_entries,
-        2
+    let status = editor(&harness).status().await.expect("published receipt status");
+    assert_eq!(status.save.saved_but_masked_entries, 2);
+    assert_save_status_paths(
+        &status.save,
+        &[],
+        &[&["demo", "masked"], &["demo", "other"]],
     );
 
     assert_edit_outcome(
@@ -7140,6 +7457,7 @@ async fn masked_save_receipts_survive_unrelated_unset_and_environment_only_reloa
     let after_unset = editor(&harness).status().await.expect("receipt after unrelated unset");
     assert_eq!(after_unset.save.unsaved_entries, 0);
     assert_eq!(after_unset.save.saved_but_masked_entries, 1);
+    assert_save_status_paths(&after_unset.save, &[], &[&["demo", "masked"]]);
 
     environment.set("RCODE__DEMO__OTHER", "fresh environment other");
     let reload = harness
@@ -7166,6 +7484,11 @@ async fn masked_save_receipts_survive_unrelated_unset_and_environment_only_reloa
         .expect("receipt after environment-only reload");
     assert_eq!(after_environment_reload.save.unsaved_entries, 0);
     assert_eq!(after_environment_reload.save.saved_but_masked_entries, 1);
+    assert_save_status_paths(
+        &after_environment_reload.save,
+        &[],
+        &[&["demo", "masked"]],
+    );
 }
 
 #[tokio::test]
@@ -7229,6 +7552,7 @@ async fn nested_empty_environment_table_assignment_masks_the_whole_overlay_entry
         .expect("nested masked save status");
     assert_eq!(status.save.unsaved_entries, 0);
     assert_eq!(status.save.saved_but_masked_entries, 1);
+    assert_save_status_paths(&status.save, &[], &[&["demo", "settings"]]);
 }
 
 #[tokio::test]
@@ -7265,6 +7589,7 @@ async fn display_override_hint_tracks_identical_overlay_and_clears_after_save() 
     assert_eq!(status.effective_version, 1);
     assert_eq!(status.override_hint, rcode_config_contract::OverrideHint::Present);
     assert_eq!(status.save.unsaved_entries, 1);
+    assert_save_status_paths(&status.save, &[&["demo", "value"]], &[]);
     let inspection = service
         .inspect(Some("demo.value".to_string()))
         .await
@@ -7292,4 +7617,5 @@ async fn display_override_hint_tracks_identical_overlay_and_clears_after_save() 
     assert_eq!(status.override_hint, rcode_config_contract::OverrideHint::None);
     assert_eq!(status.save.unsaved_entries, 0);
     assert_eq!(status.save.saved_but_masked_entries, 0);
+    assert_save_status_paths(&status.save, &[], &[]);
 }

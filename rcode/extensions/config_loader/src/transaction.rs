@@ -1,5 +1,5 @@
 use super::{
-    lock, merge, resolve_command_values, CoreError, CoreResult, ConfigDocument,
+    lock, merge, CoreError, CoreResult, ConfigDocument,
     ConfigResolutionContext, LoaderCore, Scope, NAMESPACE,
 };
 use rcode_config_contract::{
@@ -14,10 +14,12 @@ use std::sync::Arc;
 
 pub(super) struct CandidateSources {
     pub(super) document: ConfigDocument,
+    pub(super) extension_conflicts: Vec<String>,
     pub(super) higher_sources: ConfigDocument,
     pub(super) preset_overrides: ConfigDocument,
     pub(super) environment: merge::EnvironmentSample,
     pub(super) provenance: super::provenance::CandidateProvenance,
+    pub(super) lower_sources: Arc<super::LowerSources>,
 }
 
 pub(super) struct PendingSave {
@@ -41,10 +43,12 @@ struct SavePlan {
     expected_observation: super::persistence::FileObservation,
     replacement: String,
     overlay: BTreeMap<Vec<String>, toml::Value>,
+    replacement_lower_sources: Arc<super::LowerSources>,
     final_overlay: BTreeMap<Vec<String>, toml::Value>,
     overlay_generation: u64,
     next_overlay_generation: Option<u64>,
     accepted_source_generation: u64,
+    accepted_extension_generation: u64,
     active_selected_path: Option<super::SelectedPath>,
     accepted_environment: merge::EnvironmentSample,
     planned_environment: merge::EnvironmentSample,
@@ -358,17 +362,6 @@ fn reject_changed_regular_bytes(
     Ok(())
 }
 
-fn verify_save_target(
-    accepted_regular: &super::persistence::FileObservation,
-    expected: &super::persistence::FileObservation,
-    observed: &super::persistence::FileObservation,
-) -> Result<(), EditorError> {
-    reject_changed_regular_bytes(accepted_regular, observed)?;
-    if !observed.same_metadata(expected) {
-        return Err(EditorError::InvalidConfirmation);
-    }
-    Ok(())
-}
 
 fn save_error() -> EditorError {
     EditorError::SaveFailed
@@ -429,6 +422,24 @@ async fn observe_save_target(
     .map_err(|_| save_error())?
 }
 
+fn selected_path_binding_matches(
+    current: Option<&super::SelectedPath>,
+    expected: Option<&super::SelectedPath>,
+) -> bool {
+    match (current, expected) {
+        (None, None) => true,
+        (Some(current), Some(expected)) => {
+            current.raw.as_os_str() == expected.raw.as_os_str()
+                && current.resolved.as_path() == expected.resolved.as_path()
+        }
+        _ => false,
+    }
+}
+
+fn selected_path_snapshot_matches(expected: &super::SelectedPath, active_path: &str) -> bool {
+    Path::new(active_path) == expected.raw.as_path()
+}
+
 fn active_selected_path_matches(
     scope: &Scope,
     expected: Option<&super::SelectedPath>,
@@ -444,8 +455,8 @@ fn active_selected_path_matches(
         .and_then(Value::as_object)
         .and_then(|section| section.get("path"))
         .and_then(Value::as_str);
-    let expected_raw = super::path_string(&expected.raw);
-    active_path == Some(expected_raw.as_str()) && expected.resolved.as_path() == path
+    active_path.is_some_and(|active_path| selected_path_snapshot_matches(expected, active_path))
+        && expected.resolved.as_path() == path
 }
 
 fn active_target_matches(
@@ -458,7 +469,7 @@ fn active_target_matches(
     let state_matches = {
         let state = lock(state);
         state.path.as_deref() == Some(path)
-            && state.active_selected_path.as_ref() == expected
+            && selected_path_binding_matches(state.active_selected_path.as_ref(), expected)
             && state.accepted_source_generation == accepted_source_generation
     };
     state_matches && active_selected_path_matches(scope, expected, path)
@@ -466,13 +477,22 @@ fn active_target_matches(
 
 fn save_plan_state_is_current(state: &super::LoaderState, plan: &SavePlan) -> bool {
     state.path.as_ref() == Some(&plan.path)
-        && state.active_selected_path == plan.active_selected_path
+        && selected_path_binding_matches(
+            state.active_selected_path.as_ref(),
+            plan.active_selected_path.as_ref(),
+        )
         && state.accepted_source_observation.as_ref() == Some(&plan.accepted_regular)
         && state.accepted_source_generation == plan.accepted_source_generation
+        && state.accepted_extension_generation == plan.accepted_extension_generation
         && state.overlay_generation == plan.overlay_generation
         && state.overlay == plan.overlay
-        && state.accepted_environment == plan.accepted_environment
-        && state.accepted_desired_path == plan.accepted_desired_path
+        && state.accepted_lower_sources.as_ref().is_some_and(|sources| {
+            sources.environment == plan.accepted_environment
+        })
+        && selected_path_binding_matches(
+            state.accepted_desired_path.as_ref(),
+            plan.accepted_desired_path.as_ref(),
+        )
         && state.accepted_path_source == plan.accepted_path_source
 }
 
@@ -790,6 +810,22 @@ fn document_value_at_path<'a>(
     }
     Some(value)
 }
+fn overlay_config_path(path: &[String]) -> ConfigPath {
+    ConfigPath::new(path).expect("overlay paths are validated before they are stored")
+}
+
+fn save_plan_paths(
+    overlay: &BTreeMap<Vec<String>, toml::Value>,
+    entry_proofs: &BTreeMap<Vec<String>, EntrySaveProof>,
+) -> (Vec<ConfigPath>, Vec<ConfigPath>) {
+    let paths = overlay.keys().map(|path| overlay_config_path(path)).collect();
+    let masked_paths = overlay
+        .keys()
+        .filter(|path| entry_proofs.get(*path).is_some_and(|proof| proof.masked))
+        .map(|path| overlay_config_path(path))
+        .collect();
+    (paths, masked_paths)
+}
 
 impl PublishedSaveReceipts {
     pub(super) fn retain_overlay(&mut self, overlay: &BTreeMap<Vec<String>, toml::Value>) {
@@ -845,25 +881,26 @@ impl PublishedSaveReceipts {
         &self,
         overlay: &BTreeMap<Vec<String>, toml::Value>,
     ) -> SaveStatus {
-        let saved_entries = overlay
-            .iter()
-            .filter(|(path, value)| {
-                self.entries
-                    .get(*path)
-                    .is_some_and(|receipt| &receipt.value == *value)
-            })
-            .count();
-        let saved_but_masked_entries = overlay
-            .iter()
-            .filter(|(path, value)| {
-                self.entries.get(*path).is_some_and(|receipt| {
-                    &receipt.value == *value && receipt.masked
-                })
-            })
-            .count();
+        let mut unsaved_paths = Vec::new();
+        let mut saved_but_masked_paths = Vec::new();
+        for (path, value) in overlay {
+            if let Some(receipt) = self
+                .entries
+                .get(path)
+                .filter(|receipt| &receipt.value == value)
+            {
+                if receipt.masked {
+                    saved_but_masked_paths.push(overlay_config_path(path));
+                }
+            } else {
+                unsaved_paths.push(overlay_config_path(path));
+            }
+        }
         SaveStatus {
-            unsaved_entries: overlay.len().saturating_sub(saved_entries),
-            saved_but_masked_entries,
+            unsaved_entries: unsaved_paths.len(),
+            saved_but_masked_entries: saved_but_masked_paths.len(),
+            unsaved_paths,
+            saved_but_masked_paths,
         }
     }
 }
@@ -875,6 +912,7 @@ impl LoaderCore {
         scope: &Scope,
         path: ConfigPath,
         value: Option<toml::Value>,
+        conflicts: Arc<std::sync::Mutex<Vec<String>>>,
     ) -> Result<EditOutcome, EditorError> {
         let path = path.segments().to_vec();
         if !valid_overlay_path(&path) {
@@ -885,9 +923,11 @@ impl LoaderCore {
         let (
             active_path,
             accepted_source_observation,
-            accepted_environment,
             accepted_desired_path,
             accepted_path_source,
+            active_command_cache,
+            accepted_lower_sources,
+            extension_overrides,
             next_overlay,
             overlay_changed,
             next_generation,
@@ -912,9 +952,11 @@ impl LoaderCore {
             (
                 state.path.clone(),
                 state.accepted_source_observation.clone(),
-                state.accepted_environment.clone(),
                 state.accepted_desired_path.clone(),
                 state.accepted_path_source.clone(),
+                Arc::clone(&state.command_resolution_cache),
+                state.accepted_lower_sources.clone(),
+                state.extension_overrides.clone(),
                 next,
                 changed,
                 generation,
@@ -929,43 +971,39 @@ impl LoaderCore {
         {
             return Err(EditorError::SourceUnavailable);
         }
-        let accepted_source_contents = accepted_source_observation
-            .as_ref()
-            .and_then(super::persistence::FileObservation::contents);
-        let sources = match self
-            .build_sources(
-                active_path.as_deref(),
-                accepted_desired_path
-                    .as_ref()
-                    .map(|selected| selected.raw.as_path()),
-                &next_overlay,
-                accepted_source_contents,
-                Some(&accepted_environment),
+        let lower_sources = accepted_lower_sources.ok_or(EditorError::SourceUnavailable)?;
+        let mut sources = self
+            .build_candidate_from_lower_sources(
+                &lower_sources,
+                accepted_desired_path.as_ref(),
                 accepted_path_source,
+                &next_overlay,
+                &extension_overrides,
+            )
+            .map_err(|error| update_error(&error))?;
+        *lock(&conflicts) = std::mem::take(&mut sources.extension_conflicts);
+        let (outcome, candidate_cache) = self
+            .propose_resolved_candidate(
+                scope,
+                sources.document,
+                sources.provenance,
+                None,
             )
             .await
-        {
-            Ok(sources) => sources,
-            Err(error) => return Err(update_error(&error)),
-        };
-        let mut candidate = sources.document;
-        let proof = sources.provenance;
-        if let Err(error) =
-            resolve_command_values(&mut candidate, self.command_runner.as_ref()).await
-        {
-            return Err(update_error(&error));
-        }
-
-        let outcome = self
-            .propose_attested(scope, candidate, proof)
-            .await
             .map_err(|error| update_error(&error))?;
+        let command_cache =
+            super::command_cache::CommandResolutionCache::preserve_pending(
+                &active_command_cache,
+                candidate_cache,
+                &outcome.pending_paths,
+            );
         self.accept_overlay_transaction(
             scope,
             &context,
             next_overlay,
             overlay_changed,
             next_generation,
+            command_cache,
         );
         Ok(EditOutcome { reload: outcome })
     }
@@ -977,6 +1015,7 @@ impl LoaderCore {
         overlay: BTreeMap<Vec<String>, toml::Value>,
         overlay_changed: bool,
         next_generation: Option<u64>,
+        command_cache: super::command_cache::CommandResolutionCache,
     ) {
         let settings = super::merge::loader_config_from(scope.config().document(), context).ok();
         let mut state_guard = lock(&self.state);
@@ -994,6 +1033,7 @@ impl LoaderCore {
             if let Some(settings) = settings {
                 state.settings = settings;
             }
+            state.command_resolution_cache = Arc::new(command_cache);
         }
     }
 
@@ -1008,13 +1048,12 @@ impl LoaderCore {
         selected_path: Option<&super::SelectedPath>,
         overlay: &BTreeMap<Vec<String>, toml::Value>,
         source: &str,
-        accepted_environment: &merge::EnvironmentSample,
         accepted_path_source: &super::provenance::SourceLayer,
     ) -> Result<(CandidateSources, CandidateSources), EditorError> {
         let fresh = self
             .build_sources(
                 Some(path),
-                selected_path.map(|selected| selected.raw.as_path()),
+                selected_path,
                 overlay,
                 Some(source),
                 None,
@@ -1022,16 +1061,22 @@ impl LoaderCore {
             )
             .await
             .map_err(|_| save_error())?;
-        let accepted = self
-            .build_sources(
-                Some(path),
-                selected_path.map(|selected| selected.raw.as_path()),
-                overlay,
-                Some(source),
-                Some(accepted_environment),
-                accepted_path_source.clone(),
+        let (accepted_lower_sources, extension_overrides) = {
+            let state = lock(&self.state);
+            (
+                state.accepted_lower_sources.clone(),
+                state.extension_overrides.clone(),
             )
-            .await
+        };
+        let accepted_lower_sources = accepted_lower_sources.ok_or_else(save_error)?;
+        let accepted = self
+            .build_candidate_from_lower_sources(
+                &accepted_lower_sources,
+                selected_path,
+                accepted_path_source.clone(),
+                overlay,
+                &extension_overrides,
+            )
             .map_err(|_| save_error())?;
         Ok((fresh, accepted))
     }
@@ -1044,12 +1089,12 @@ impl LoaderCore {
         fresh_environment: &merge::EnvironmentSample,
         accepted_environment: &merge::EnvironmentSample,
         accepted_path_source: &super::provenance::SourceLayer,
-    ) -> Result<(ConfigDocument, ConfigDocument), EditorError> {
+    ) -> Result<(ConfigDocument, ConfigDocument, Arc<super::LowerSources>), EditorError> {
         let empty_overlay = BTreeMap::new();
         let fresh = self
             .build_sources(
                 Some(path),
-                selected_path.map(|selected| selected.raw.as_path()),
+                selected_path,
                 &empty_overlay,
                 Some(replacement),
                 Some(fresh_environment),
@@ -1060,7 +1105,7 @@ impl LoaderCore {
         let accepted = self
             .build_sources(
                 Some(path),
-                selected_path.map(|selected| selected.raw.as_path()),
+                selected_path,
                 &empty_overlay,
                 Some(replacement),
                 Some(accepted_environment),
@@ -1068,7 +1113,8 @@ impl LoaderCore {
             )
             .await
             .map_err(|_| save_error())?;
-        Ok((fresh.document, accepted.document))
+        let replacement_lower_sources = Arc::clone(&accepted.lower_sources);
+        Ok((fresh.document, accepted.document, replacement_lower_sources))
     }
 
     fn save_plan_is_current(&self, plan: &SavePlan) -> bool {
@@ -1089,8 +1135,9 @@ impl LoaderCore {
             overlay,
             overlay_generation,
             accepted_source_generation,
+            accepted_extension_generation,
             active_selected_path,
-            accepted_environment,
+            accepted_lower_sources,
             accepted_desired_path,
             accepted_path_source,
         ) = {
@@ -1101,8 +1148,9 @@ impl LoaderCore {
                 state.overlay.clone(),
                 state.overlay_generation,
                 state.accepted_source_generation,
+                state.accepted_extension_generation,
                 state.active_selected_path.clone(),
-                state.accepted_environment.clone(),
+                state.accepted_lower_sources.clone(),
                 state.accepted_desired_path.clone(),
                 state.accepted_path_source.clone(),
             )
@@ -1111,6 +1159,9 @@ impl LoaderCore {
             preflight_save_worker(scope)?;
             return Ok(SaveDisposition::Reply(SaveOutcome::NoEntries));
         }
+        let accepted_lower_sources =
+            accepted_lower_sources.ok_or(EditorError::SourceUnavailable)?;
+        let accepted_environment = accepted_lower_sources.environment.clone();
         let path = active_path.ok_or(EditorError::SourceUnavailable)?;
         let accepted_regular = accepted_regular.ok_or(EditorError::SourceUnavailable)?;
         let source = accepted_regular
@@ -1144,12 +1195,11 @@ impl LoaderCore {
                 accepted_desired_path.as_ref(),
                 &overlay,
                 source,
-                &accepted_environment,
                 &accepted_path_source,
             )
             .await?;
         let (replacement, formatting_loss) = plan_replacement(source, &overlay)?;
-        let (fresh_file_base, accepted_file_base) = self
+        let (fresh_file_base, accepted_file_base, replacement_lower_sources) = self
             .build_save_bases(
                 &path,
                 accepted_desired_path.as_ref(),
@@ -1196,11 +1246,13 @@ impl LoaderCore {
             accepted_regular,
             expected_observation,
             replacement,
+            replacement_lower_sources,
             overlay,
             final_overlay,
             overlay_generation,
             next_overlay_generation,
             accepted_source_generation,
+            accepted_extension_generation,
             active_selected_path,
             accepted_environment,
             planned_environment: fresh_sources.environment,
@@ -1229,6 +1281,7 @@ impl LoaderCore {
 
         let (token, key) = SaveConfirmation::issue();
         plan.confirmation_key = Some(key);
+        let (paths, masked_paths) = save_plan_paths(&plan.overlay, &plan.entry_proofs);
         let mut state = lock(&self.state);
         preflight_save_worker(scope)?;
         if !save_plan_state_is_current(&state, &plan)
@@ -1245,6 +1298,8 @@ impl LoaderCore {
             SaveOutcome::ConfirmationRequired {
                 token,
                 warnings,
+                paths,
+                masked_paths,
             },
         ))
     }
@@ -1300,7 +1355,6 @@ impl LoaderCore {
                 plan.accepted_desired_path.as_ref(),
                 &plan.overlay,
                 source,
-                &plan.accepted_environment,
                 &plan.accepted_path_source,
             )
             .await
@@ -1333,7 +1387,7 @@ impl LoaderCore {
         }
         verify_replacement_semantics(source, &plan.replacement, &plan.overlay)
             .map_err(|_| EditorError::InvalidConfirmation)?;
-        let (fresh_file_base, accepted_file_base) = match self
+        let (fresh_file_base, accepted_file_base, _) = match self
             .build_save_bases(
                 &plan.path,
                 plan.accepted_desired_path.as_ref(),
@@ -1365,18 +1419,15 @@ impl LoaderCore {
         if final_overlay != plan.final_overlay {
             return Err(EditorError::InvalidConfirmation);
         }
+        let extension_overrides = lock(&self.state).extension_overrides.clone();
         let final_sources = self
-            .build_sources(
-                Some(&plan.path),
-                plan.accepted_desired_path
-                    .as_ref()
-                    .map(|selected| selected.raw.as_path()),
-                &plan.final_overlay,
-                Some(&plan.replacement),
-                Some(&plan.planned_environment),
+            .build_candidate_from_lower_sources(
+                &plan.replacement_lower_sources,
+                plan.accepted_desired_path.as_ref(),
                 plan.accepted_path_source.clone(),
+                &plan.final_overlay,
+                &extension_overrides,
             )
-            .await
             .map_err(|_| EditorError::InvalidConfirmation)?;
         preflight_save_worker(scope)?;
         if !active_target_matches(
@@ -1397,6 +1448,7 @@ impl LoaderCore {
             .map(|(path, _)| path.clone())
             .collect();
         let own_published_bytes = plan.replacement.as_bytes().to_vec();
+        let published_lower_sources = Arc::clone(&plan.replacement_lower_sources);
         let state = Arc::clone(&self.state);
         let worker_state = Arc::clone(&state);
         let worker_scope = scope.clone();
@@ -1416,13 +1468,6 @@ impl LoaderCore {
             ) {
                 return Err(EditorError::InvalidConfirmation);
             }
-            let final_observation =
-                super::persistence::observe_document(&plan.path).map_err(persistence_error)?;
-            verify_save_target(
-                &plan.accepted_regular,
-                &plan.expected_observation,
-                &final_observation,
-            )?;
             #[cfg(test)]
             if let Some(gate) = publish_gate {
                 gate.wait();
@@ -1474,6 +1519,7 @@ impl LoaderCore {
                     state.accepted_source_generation.wrapping_add(1);
             }
             state.accepted_source_observation = Some(published);
+            state.accepted_lower_sources = Some(published_lower_sources);
             state.own_published_source = Some(super::OwnPublishedSource {
                 bytes: own_published_bytes,
                 accepted_source_generation: state.accepted_source_generation,
@@ -1506,12 +1552,35 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
     fn sources_with_assignments(assignments: Vec<Vec<String>>) -> CandidateSources {
+        let environment = merge::EnvironmentSample::new(Vec::new(), assignments);
+        let lower_config = std::sync::Arc::new(rcode_config_contract::LowerConfig::new(
+            None,
+            None,
+            None,
+            None,
+            std::sync::Arc::new(super::ConfigDocument::new()),
+            std::sync::Arc::new(BTreeMap::new()),
+        ));
+        let lower_sources = std::sync::Arc::new(super::super::LowerSources {
+            preset_defaults: None,
+            toml: None,
+            preset_initial: std::sync::Arc::new(super::ConfigDocument::new()),
+            environment: environment.clone(),
+            environment_layer: super::super::lower::EnvironmentLayer::from_sample(
+                &environment,
+                "RCODE__",
+            ),
+            env_prefix: "RCODE__".to_string(),
+            lower_config,
+        });
         CandidateSources {
             document: super::ConfigDocument::new(),
+            extension_conflicts: Vec::new(),
             higher_sources: super::ConfigDocument::new(),
             preset_overrides: super::ConfigDocument::new(),
-            environment: merge::EnvironmentSample::new(Vec::new(), assignments),
+            environment,
             provenance: super::super::provenance::CandidateProvenance::default(),
+            lower_sources,
         }
     }
 
@@ -1527,6 +1596,38 @@ mod tests {
             &["service".to_string()],
             &overlay,
         ));
+    }
+    #[test]
+    fn save_plan_confirmation_paths_preserve_exact_overlay_and_masked_subset() {
+        let plain = vec!["demo".to_string(), "plain".to_string()];
+        let masked = vec!["demo".to_string(), "secret".to_string()];
+        let overlay = BTreeMap::from([
+            (masked.clone(), toml::Value::String("private".to_string())),
+            (plain.clone(), toml::Value::Boolean(true)),
+        ]);
+        let proof = |masked| super::EntrySaveProof {
+            masked,
+            sensitivity: super::SensitivityProof {
+                paths: BTreeMap::new(),
+                unclassifiable_array: false,
+            },
+        };
+        let entry_proofs =
+            BTreeMap::from([(masked.clone(), proof(true)), (plain, proof(false))]);
+
+        let (paths, masked_paths) = super::save_plan_paths(&overlay, &entry_proofs);
+
+        assert_eq!(
+            paths,
+            vec![
+                super::ConfigPath::new(["demo", "plain"]).unwrap(),
+                super::ConfigPath::new(["demo", "secret"]).unwrap(),
+            ]
+        );
+        assert_eq!(
+            masked_paths,
+            vec![super::ConfigPath::new(["demo", "secret"]).unwrap()]
+        );
     }
 
     #[test]
@@ -1548,17 +1649,23 @@ mod tests {
             &saved_overlay,
             &BTreeSet::from([masked_path.clone()]),
         );
-        assert_eq!(receipts.status(&saved_overlay).unsaved_entries, 0);
-        assert_eq!(receipts.status(&saved_overlay).saved_but_masked_entries, 1);
+        let saved_status = receipts.status(&saved_overlay);
+        assert_eq!(saved_status.unsaved_entries, 0);
+        assert_eq!(saved_status.saved_but_masked_entries, 1);
+        assert!(saved_status.unsaved_paths.is_empty());
+        assert_eq!(
+            saved_status.saved_but_masked_paths,
+            vec![super::ConfigPath::new(masked_path.iter()).unwrap()]
+        );
 
         let mut after_unset = saved_overlay.clone();
         after_unset.remove(&masked_path);
         receipts.retain_overlay(&after_unset);
-        assert_eq!(receipts.status(&after_unset).unsaved_entries, 0);
-        assert_eq!(
-            receipts.status(&after_unset).saved_but_masked_entries,
-            0
-        );
+        let unset_status = receipts.status(&after_unset);
+        assert_eq!(unset_status.unsaved_entries, 0);
+        assert_eq!(unset_status.saved_but_masked_entries, 0);
+        assert!(unset_status.unsaved_paths.is_empty());
+        assert!(unset_status.saved_but_masked_paths.is_empty());
 
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("config.toml");
@@ -1575,7 +1682,12 @@ mod tests {
         std::fs::write(&path, "theme = \"light\"\nother = 2\n").unwrap();
         let observation = super::super::persistence::observe_document(&path).unwrap();
         receipts.reconcile_source(Some(&observation));
-        assert_eq!(receipts.status(&after_unset).unsaved_entries, 1);
+        let changed_status = receipts.status(&after_unset);
+        assert_eq!(changed_status.unsaved_entries, 1);
+        assert_eq!(
+            changed_status.unsaved_paths,
+            vec![super::ConfigPath::new(retained_path.iter()).unwrap()]
+        );
     }
 
     #[test]
@@ -1704,5 +1816,38 @@ mod tests {
                 .and_then(Value::as_i64),
             Some(2)
         );
+    }
+
+    #[test]
+    fn save_plan_selector_binding_requires_exact_raw_spelling() {
+        let original = super::super::SelectedPath {
+            raw: std::path::PathBuf::from("/x//next.toml"),
+            resolved: std::path::PathBuf::from("/x/next.toml"),
+        };
+        let equivalent = super::super::SelectedPath {
+            raw: std::path::PathBuf::from("/x/next.toml"),
+            resolved: std::path::PathBuf::from("/x/next.toml"),
+        };
+
+        assert_ne!(original.raw.as_os_str(), equivalent.raw.as_os_str());
+        assert_eq!(original.resolved, equivalent.resolved);
+        assert!(!super::selected_path_binding_matches(
+            Some(&original),
+            Some(&equivalent),
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn active_snapshot_accepts_lexically_equivalent_path_spelling() {
+        let selected = super::super::SelectedPath {
+            raw: std::path::PathBuf::from("/x/next.toml"),
+            resolved: std::path::PathBuf::from("/x/next.toml"),
+        };
+
+        assert!(super::selected_path_snapshot_matches(
+            &selected,
+            "/x//next.toml",
+        ));
     }
 }

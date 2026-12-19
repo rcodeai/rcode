@@ -1,0 +1,679 @@
+use std::collections::HashMap;
+
+use rcode_core::{ConfigDocument, ConfigPath, CoreError, CoreResult};
+use serde_json::Value;
+
+use super::CommandRunner;
+
+/// Process-local evidence for command results already accepted at their original paths.
+///
+/// The raw expression is retained only as a private cache key; values are never formatted or
+/// serialized for diagnostics. Callers replace an accepted cache only after its candidate is
+/// accepted by the config store.
+#[derive(Default)]
+pub(super) struct CommandResolutionCache {
+    entries: HashMap<CommandPath, CachedCommandEvidence>,
+}
+
+#[derive(Clone)]
+struct CachedCommand {
+    expression: String,
+    output: String,
+}
+enum CachedCommandEvidence {
+    Resolved(CachedCommand),
+    Pending {
+        effective: Option<CachedCommand>,
+        desired: Option<CachedCommand>,
+    },
+}
+
+impl CachedCommandEvidence {
+    fn matching(&self, expression: &str) -> Option<&CachedCommand> {
+        match self {
+            Self::Resolved(cached) if cached.expression == expression => Some(cached),
+            Self::Resolved(_) => None,
+            Self::Pending { effective, desired } => desired
+                .iter()
+                .chain(effective.iter())
+                .find(|cached| cached.expression == expression),
+        }
+    }
+
+    fn effective(&self) -> Option<&CachedCommand> {
+        match self {
+            Self::Resolved(cached) => Some(cached),
+            Self::Pending { effective, .. } => effective.as_ref(),
+        }
+    }
+
+    fn candidate(&self) -> Option<&CachedCommand> {
+        match self {
+            Self::Resolved(cached) => Some(cached),
+            Self::Pending { effective, desired } => desired.as_ref().or(effective.as_ref()),
+        }
+    }
+}
+
+impl CommandResolutionCache {
+    pub(super) fn preserve_pending(
+        active: &Self,
+        desired: Self,
+        pending_paths: &[ConfigPath],
+    ) -> Self {
+        if pending_paths.is_empty() {
+            return desired;
+        }
+
+        let mut entries = HashMap::with_capacity(desired.entries.len());
+        for (path, evidence) in desired.entries {
+            let Some(command) = evidence.candidate().cloned() else {
+                continue;
+            };
+            if overlaps_pending_path(&path, pending_paths) {
+                let effective = if is_under_pending_path(&path, pending_paths) {
+                    active
+                        .entries
+                        .get(&path)
+                        .and_then(CachedCommandEvidence::effective)
+                        .cloned()
+                } else {
+                    None
+                };
+                entries.insert(
+                    path,
+                    CachedCommandEvidence::Pending {
+                        effective,
+                        desired: Some(command),
+                    },
+                );
+            } else {
+                entries.insert(path, CachedCommandEvidence::Resolved(command));
+            }
+        }
+
+        for (path, evidence) in &active.entries {
+            if is_under_pending_path(path, pending_paths) && !entries.contains_key(path) {
+                if let Some(effective) = evidence.effective().cloned() {
+                    entries.insert(
+                        (*path).clone(),
+                        CachedCommandEvidence::Pending {
+                            effective: Some(effective),
+                            desired: None,
+                        },
+                    );
+                }
+            }
+        }
+
+        Self { entries }
+    }
+}
+
+fn is_under_pending_path(path: &CommandPath, pending_paths: &[ConfigPath]) -> bool {
+    pending_paths.iter().any(|pending| {
+        let segments = pending.segments();
+        segments.len() <= path.0.len()
+            && segments.iter().zip(&path.0).all(|(expected, actual)| {
+                matches!(actual, PathSegment::Object(key) if key == expected)
+            })
+    })
+}
+
+fn overlaps_pending_path(path: &CommandPath, pending_paths: &[ConfigPath]) -> bool {
+    is_under_pending_path(path, pending_paths)
+        || pending_paths.iter().any(|pending| {
+            let segments = pending.segments();
+            path.0.len() < segments.len()
+                && path.0.iter().zip(segments).all(|(actual, expected)| {
+                    matches!(actual, PathSegment::Object(key) if key == expected)
+                })
+        })
+}
+
+#[derive(Clone, Eq, Hash, PartialEq)]
+struct CommandPath(Vec<PathSegment>);
+
+#[derive(Clone, Eq, Hash, PartialEq)]
+enum PathSegment {
+    Object(String),
+    Array(usize),
+}
+
+enum PathSegmentRef<'a> {
+    Object(&'a str),
+    Array(usize),
+}
+
+impl CommandPath {
+    fn from_segments(segments: &[PathSegmentRef<'_>]) -> Self {
+        Self(
+            segments
+                .iter()
+                .map(|segment| match segment {
+                    PathSegmentRef::Object(key) => PathSegment::Object((*key).to_owned()),
+                    PathSegmentRef::Array(index) => PathSegment::Array(*index),
+                })
+                .collect(),
+        )
+    }
+}
+
+/// Resolves executable string leaves and returns evidence for the candidate's active results.
+///
+/// `reusable` is supplied only for loader-owned runtime source updates. Full reloads and editor
+/// mutations pass `None`, preserving their existing command execution behavior. The returned
+/// cache is a candidate result and must not replace accepted evidence until the candidate is
+/// accepted, including an accepted unchanged proposal.
+pub(super) async fn resolve_command_values(
+    document: &mut ConfigDocument,
+    runner: &dyn CommandRunner,
+    reusable: Option<&CommandResolutionCache>,
+) -> CoreResult<CommandResolutionCache> {
+    let mut commands = Vec::new();
+    let mut path = Vec::new();
+    let mut display_path = String::new();
+    for (key, value) in document.iter_mut() {
+        path.clear();
+        path.push(PathSegmentRef::Object(key));
+        display_path.clear();
+        display_path.push_str(key);
+        collect_command_values(value, &mut path, &mut display_path, &mut commands);
+    }
+
+    let mut resolved = CommandResolutionCache::default();
+    for (value, display_path, path) in commands {
+        let expression = value.as_str().to_owned();
+        let command = expression
+            .strip_prefix('!')
+            .expect("only executable command values are collected");
+        if command.trim().is_empty() {
+            return Err(CoreError::Config(format!(
+                "empty shell command at configuration path '{display_path}'"
+            )));
+        }
+
+        let output = match reusable
+            .and_then(|cache| cache.entries.get(&path))
+            .and_then(|cached| cached.matching(&expression))
+        {
+            Some(cached) => cached.output.clone(),
+            None => runner.run(command).await.map_err(|_| {
+                CoreError::Config(format!(
+                    "shell command failed at configuration path '{display_path}'"
+                ))
+            })?,
+        };
+
+        *value = output.clone();
+        resolved.entries.insert(
+            path,
+            CachedCommandEvidence::Resolved(CachedCommand { expression, output }),
+        );
+    }
+
+    Ok(resolved)
+}
+
+fn collect_command_values<'a>(
+    value: &'a mut Value,
+    path: &mut Vec<PathSegmentRef<'a>>,
+    display_path: &mut String,
+    commands: &mut Vec<(&'a mut String, String, CommandPath)>,
+) {
+    if is_selector_path(path) {
+        return;
+    }
+
+    match value {
+        Value::Object(object) => {
+            for (key, value) in object {
+                let path_length = path.len();
+                path.push(PathSegmentRef::Object(key));
+                let display_length = display_path.len();
+                display_path.push('.');
+                display_path.push_str(key);
+                collect_command_values(value, path, display_path, commands);
+                display_path.truncate(display_length);
+                path.truncate(path_length);
+            }
+        }
+        Value::Array(array) => {
+            for (index, value) in array.iter_mut().enumerate() {
+                let path_length = path.len();
+                path.push(PathSegmentRef::Array(index));
+                let display_length = display_path.len();
+                std::fmt::Write::write_fmt(display_path, format_args!("[{index}]"))
+                    .expect("writing an array index to a string cannot fail");
+                collect_command_values(value, path, display_path, commands);
+                display_path.truncate(display_length);
+                path.truncate(path_length);
+            }
+        }
+        Value::String(value) => {
+            if value.starts_with("\\!") {
+                value.remove(0);
+            } else if value.starts_with('!') {
+                commands.push((
+                    value,
+                    display_path.clone(),
+                    CommandPath::from_segments(path),
+                ));
+            }
+        }
+        _ => {}
+    }
+}
+
+fn is_selector_path(path: &[PathSegmentRef<'_>]) -> bool {
+    matches!(
+        path,
+        [PathSegmentRef::Object("config_loader"), PathSegmentRef::Object("path")]
+            | [PathSegmentRef::Object("config_loader"), PathSegmentRef::Object("env_prefix")]
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use async_trait::async_trait;
+    use serde_json::json;
+    use std::sync::Mutex;
+
+    struct RecordingRunner {
+        commands: Mutex<Vec<String>>,
+        output: String,
+    }
+
+    impl RecordingRunner {
+        fn new(output: &str) -> Self {
+            Self {
+                commands: Mutex::new(Vec::new()),
+                output: output.to_owned(),
+            }
+        }
+
+        fn calls(&self) -> Vec<String> {
+            self.commands.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
+    impl CommandRunner for RecordingRunner {
+        async fn run(&self, command: &str) -> CoreResult<String> {
+            self.commands.lock().unwrap().push(command.to_owned());
+            Ok(self.output.clone())
+        }
+    }
+
+    fn document(value: Value) -> ConfigDocument {
+        value.as_object().unwrap().clone()
+    }
+
+    #[tokio::test]
+    async fn reuses_exact_active_command_results_and_preserves_output_bytes() {
+        let output = "first\r\nsecond \u{00e9}\0";
+        let runner = RecordingRunner::new(output);
+        let mut first = document(json!({
+            "nested": {"command": "!read-value"},
+            "commands": ["!read-array"]
+        }));
+        let accepted = resolve_command_values(&mut first, &runner, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            first
+                .get("nested")
+                .unwrap()
+                .get("command")
+                .unwrap()
+                .as_str()
+                .unwrap()
+                .as_bytes(),
+            output.as_bytes()
+        );
+        assert_eq!(
+            first
+                .get("commands")
+                .unwrap()
+                .get(0)
+                .unwrap()
+                .as_str()
+                .unwrap()
+                .as_bytes(),
+            output.as_bytes()
+        );
+        let calls = runner.calls();
+        assert_eq!(calls.len(), 2);
+        assert!(calls.contains(&"read-value".to_owned()));
+        assert!(calls.contains(&"read-array".to_owned()));
+
+        let mut unchanged = document(json!({
+            "nested": {"command": "!read-value"},
+            "commands": ["!read-array"]
+        }));
+        let _next = resolve_command_values(&mut unchanged, &runner, Some(&accepted))
+            .await
+            .unwrap();
+        let mut full_reload = document(json!({
+            "nested": {"command": "!read-value"},
+            "commands": ["!read-array"]
+        }));
+        let _full_reload = resolve_command_values(&mut full_reload, &runner, None)
+            .await
+            .unwrap();
+        assert_eq!(runner.calls().len(), 4);
+        assert_eq!(
+            unchanged
+                .get("nested")
+                .unwrap()
+                .get("command")
+                .unwrap()
+                .as_str()
+                .unwrap()
+                .as_bytes(),
+            output.as_bytes()
+        );
+        assert_eq!(
+            unchanged
+                .get("commands")
+                .unwrap()
+                .get(0)
+                .unwrap()
+                .as_str()
+                .unwrap()
+                .as_bytes(),
+            output.as_bytes()
+        );
+    }
+
+    #[tokio::test]
+    async fn runs_changed_moved_and_newly_revealed_expressions() {
+        let runner = RecordingRunner::new("resolved");
+        let mut first = document(json!({
+            "items": ["!array-command"],
+            "left": "!same-command",
+            "nested": {"command": "!old-command"}
+        }));
+        let accepted = resolve_command_values(&mut first, &runner, None)
+            .await
+            .unwrap();
+        assert_eq!(runner.calls().len(), 3);
+
+        let mut next = document(json!({
+            "items": [],
+            "left": "!same-command",
+            "moved": "!same-command",
+            "nested": {"command": "!new-command"},
+            "revealed": "!array-command"
+        }));
+        let _next = resolve_command_values(&mut next, &runner, Some(&accepted))
+            .await
+            .unwrap();
+        let calls = runner.calls();
+        assert_eq!(calls.len(), 6);
+        assert_eq!(
+            calls.iter().filter(|call| call.as_str() == "same-command").count(),
+            2
+        );
+        assert_eq!(
+            calls.iter().filter(|call| call.as_str() == "old-command").count(),
+            1
+        );
+        assert_eq!(
+            calls.iter().filter(|call| call.as_str() == "new-command").count(),
+            1
+        );
+        assert_eq!(
+            calls.iter().filter(|call| call.as_str() == "array-command").count(),
+            2
+        );
+        assert_eq!(next.get("left").unwrap(), "resolved");
+        assert_eq!(next.get("moved").unwrap(), "resolved");
+        assert_eq!(
+            next.get("nested").unwrap().get("command").unwrap(),
+            "resolved"
+        );
+        assert_eq!(next.get("revealed").unwrap(), "resolved");
+    }
+
+    #[tokio::test]
+    async fn preserves_effective_and_desired_results_for_pending_commands() {
+        let effective_runner = RecordingRunner::new("effective-output");
+        let mut effective_document = document(json!({
+            "service": {"commands": ["!effective-command"]}
+        }));
+        let effective_cache = resolve_command_values(
+            &mut effective_document,
+            &effective_runner,
+            None,
+        )
+        .await
+        .unwrap();
+
+        let desired_runner = RecordingRunner::new("desired-output");
+        let mut desired_document = document(json!({
+            "service": {"commands": ["!desired-command"]}
+        }));
+        let desired_cache =
+            resolve_command_values(&mut desired_document, &desired_runner, None)
+                .await
+                .unwrap();
+
+        let pending_paths = [ConfigPath::new(["service"]).unwrap()];
+        let mut accepted_cache = CommandResolutionCache::preserve_pending(
+            &effective_cache,
+            desired_cache,
+            &pending_paths,
+        );
+        assert_eq!(effective_runner.calls(), vec!["effective-command"]);
+        assert_eq!(desired_runner.calls(), vec!["desired-command"]);
+
+        let unchanged_runner = RecordingRunner::new("unexpected-output");
+        let mut unchanged_document = document(json!({
+            "service": {"commands": ["!desired-command"]}
+        }));
+        let unchanged_cache = resolve_command_values(
+            &mut unchanged_document,
+            &unchanged_runner,
+            Some(&accepted_cache),
+        )
+        .await
+        .unwrap();
+        assert!(unchanged_runner.calls().is_empty());
+        assert_eq!(
+            unchanged_document
+                .get("service")
+                .unwrap()
+                .get("commands")
+                .unwrap()
+                .get(0)
+                .unwrap(),
+            "desired-output"
+        );
+        accepted_cache = CommandResolutionCache::preserve_pending(
+            &accepted_cache,
+            unchanged_cache,
+            &pending_paths,
+        );
+
+        let withdrawal_runner = RecordingRunner::new("unexpected-output");
+        let mut withdrawal_document = document(json!({
+            "service": {"commands": ["!effective-command"]}
+        }));
+        let withdrawal_cache = resolve_command_values(
+            &mut withdrawal_document,
+            &withdrawal_runner,
+            Some(&accepted_cache),
+        )
+        .await
+        .unwrap();
+        assert!(withdrawal_runner.calls().is_empty());
+        assert_eq!(
+            withdrawal_document
+                .get("service")
+                .unwrap()
+                .get("commands")
+                .unwrap()
+                .get(0)
+                .unwrap(),
+            "effective-output"
+        );
+        let _accepted = CommandResolutionCache::preserve_pending(
+            &accepted_cache,
+            withdrawal_cache,
+            &[],
+        );
+    }
+
+    #[tokio::test]
+    async fn retains_effective_command_when_pending_desired_has_no_expression() {
+        let effective_runner = RecordingRunner::new("effective-output");
+        let mut effective_document = document(json!({
+            "service": {"command": "!effective-command"}
+        }));
+        let effective_cache = resolve_command_values(
+            &mut effective_document,
+            &effective_runner,
+            None,
+        )
+        .await
+        .unwrap();
+
+        let desired_runner = RecordingRunner::new("unexpected-output");
+        let mut desired_document = document(json!({"service": {}}));
+        let desired_cache =
+            resolve_command_values(&mut desired_document, &desired_runner, None)
+                .await
+                .unwrap();
+        let pending_paths = [ConfigPath::new(["service"]).unwrap()];
+        let accepted_cache = CommandResolutionCache::preserve_pending(
+            &effective_cache,
+            desired_cache,
+            &pending_paths,
+        );
+
+        let withdrawal_runner = RecordingRunner::new("unexpected-output");
+        let mut withdrawal_document = document(json!({
+            "service": {"command": "!effective-command"}
+        }));
+        let _withdrawal_cache = resolve_command_values(
+            &mut withdrawal_document,
+            &withdrawal_runner,
+            Some(&accepted_cache),
+        )
+        .await
+        .unwrap();
+        assert!(desired_runner.calls().is_empty());
+        assert!(withdrawal_runner.calls().is_empty());
+        assert_eq!(
+            withdrawal_document
+                .get("service")
+                .unwrap()
+                .get("command")
+                .unwrap(),
+            "effective-output"
+        );
+    }
+
+    #[tokio::test]
+    async fn does_not_retain_command_discarded_by_ancestor_reversion() {
+        let active_runner = RecordingRunner::new("active-output");
+        let mut active_document = document(json!({
+            "service": {"restart": "active"}
+        }));
+        let active_cache =
+            resolve_command_values(&mut active_document, &active_runner, None)
+                .await
+                .unwrap();
+
+        let desired_runner = RecordingRunner::new("discarded-output");
+        let mut desired_document = document(json!({"service": "!read"}));
+        let desired_cache =
+            resolve_command_values(&mut desired_document, &desired_runner, None)
+                .await
+                .unwrap();
+        let nested_pending = [ConfigPath::new(["service", "restart"]).unwrap()];
+        let pending_cache = CommandResolutionCache::preserve_pending(
+            &active_cache,
+            desired_cache,
+            &nested_pending,
+        );
+
+        let next_runner = RecordingRunner::new("unexpected-output");
+        let mut next_document = document(json!({
+            "service": {"other": "new"}
+        }));
+        let next_cache =
+            resolve_command_values(&mut next_document, &next_runner, Some(&pending_cache))
+                .await
+                .unwrap();
+        let parent_pending = [ConfigPath::new(["service"]).unwrap()];
+        let pending_cache = CommandResolutionCache::preserve_pending(
+            &pending_cache,
+            next_cache,
+            &parent_pending,
+        );
+
+        let withdrawal_runner = RecordingRunner::new("fresh-output");
+        let mut withdrawal_document = document(json!({"service": "!read"}));
+        let _withdrawal_cache = resolve_command_values(
+            &mut withdrawal_document,
+            &withdrawal_runner,
+            Some(&pending_cache),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(desired_runner.calls(), vec!["read"]);
+        assert!(next_runner.calls().is_empty());
+        assert_eq!(withdrawal_runner.calls(), vec!["read"]);
+        assert_eq!(
+            withdrawal_document.get("service").unwrap(),
+            "fresh-output"
+        );
+    }
+
+
+
+    #[tokio::test]
+    async fn preserves_literal_escaping_and_selector_exclusions() {
+        let runner = RecordingRunner::new("!command-output");
+        let mut candidate = document(json!({
+            "config_loader": {
+                "path": "!not-a-command",
+                "env_prefix": "\\!also-literal"
+            },
+            "config_loader.path": "!execute-dotted-path",
+            "config_loader.env_prefix": "!execute-dotted-prefix",
+            "literal": "\\!literal",
+            "executable": "!execute"
+        }));
+        let cache = resolve_command_values(&mut candidate, &runner, None)
+            .await
+            .unwrap();
+
+        let calls = runner.calls();
+        assert_eq!(calls.len(), 3);
+        assert!(calls.contains(&"execute".to_owned()));
+        assert!(calls.contains(&"execute-dotted-path".to_owned()));
+        assert!(calls.contains(&"execute-dotted-prefix".to_owned()));
+        let config_loader = candidate.get("config_loader").unwrap();
+        assert_eq!(config_loader.get("path").unwrap(), "!not-a-command");
+        assert_eq!(
+            config_loader.get("env_prefix").unwrap(),
+            "\\!also-literal"
+        );
+        assert_eq!(
+            candidate.get("config_loader.path").unwrap(),
+            "!command-output"
+        );
+        assert_eq!(
+            candidate.get("config_loader.env_prefix").unwrap(),
+            "!command-output"
+        );
+        assert_eq!(candidate.get("literal").unwrap(), "!literal");
+        assert_eq!(candidate.get("executable").unwrap(), "!command-output");
+        assert_eq!(cache.entries.len(), 3);
+    }
+}

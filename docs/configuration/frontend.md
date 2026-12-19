@@ -136,6 +136,9 @@ A footer item containing recognized turn-metric placeholders is omitted when non
 | `subagent.max_iterations` |
 | `model.catalog.refresh` |
 | `vault.key_file_fallback` |
+| `config.extension.conflict` |
+
+For each evaluation with conflicting extension fields, the Loader publishes one best-effort global warning with this kind. It lists sorted public conflict paths only, never values or owner IDs. Startup publication is deferred until `run` so the CLI subscription is ready; later subscribers receive no replay (`CFG-API-10`, [PROTO-API-12](https://github.com/rcodeai/rcode/blob/main/rcode/contracts/protocol/spec.md)). TUI builds can filter this kind with `hidden_notifications`; Plain output is unaffected.
 
 In TUI builds, `[frontend.cli].hidden_notifications` filters these messages from the visible transcript and any open result overlay. Each entry is either an exact, case-sensitive kind ID or a single trailing `*` prefix; bare `*` matches every kind. Empty entries and embedded or repeated `*` are invalid. The setting defaults to `[]` and is hot-reloadable: changes reproject retained rows and messages under an open overlay without deleting or re-emitting them, or moving the manual reading position.
 
