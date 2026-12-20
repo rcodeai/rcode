@@ -1,0 +1,756 @@
+//! TUI-only status display formatting (`PROTO-API-09`, `CLI-API-07`).
+//!
+//! Raw values are projected by the protocol; this module applies the client-side display
+//! formats to individual placeholder occurrences without rescanning substituted text.
+
+use std::borrow::Cow;
+use std::fmt::Write as _;
+
+use jiff::tz::{Offset, TimeZone};
+use jiff::Timestamp;
+
+const DEFAULT_TIMESTAMP_PATTERN: &str = "yyyy-MM-dd HH:mm:ss";
+
+const COMPACT_UNITS: [(&str, u128); 6] = [
+    ("K", 1_000),
+    ("M", 1_000_000),
+    ("B", 1_000_000_000),
+    ("T", 1_000_000_000_000),
+    ("P", 1_000_000_000_000_000),
+    ("E", 1_000_000_000_000_000_000),
+];
+
+/// Formats milliseconds as seconds with three decimals and no unit suffix.
+pub(super) fn seconds(ms: u64) -> String {
+    format!("{}.{:03}", ms / 1_000, ms % 1_000)
+}
+
+/// Applies one placeholder occurrence's display format to its projected raw value.
+///
+/// `key` is the protocol base key; `expression` is the complete scanned placeholder body,
+/// including any `|format` or `|format|zone` suffix.
+pub(super) fn format_value<'a>(key: &str, expression: &str, raw: &'a str) -> Cow<'a, str> {
+    let is_builtin = rcode_protocol::status_value_demand(key).is_some()
+        || rcode_protocol::turn_status_value_needs_metrics(key);
+    if !is_builtin {
+        return Cow::Borrowed(raw);
+    }
+
+    let suffix = expression
+        .strip_prefix(key)
+        .and_then(|rest| rest.strip_prefix('|'));
+    let (format, zone) = match suffix {
+        None => (None, None),
+        Some(suffix) => {
+            let mut parts = suffix.split('|');
+            let format = parts.next().unwrap_or("");
+            let zone = parts.next();
+            if parts.next().is_some() || format.is_empty() {
+                return Cow::Borrowed(raw);
+            }
+            (Some(format), zone)
+        }
+    };
+    if format == Some("raw") {
+        return Cow::Borrowed(raw);
+    }
+
+    match value_kind(key) {
+        ValueKind::Count => {
+            if zone.is_some() {
+                return Cow::Borrowed(raw);
+            }
+            format_count(raw, format)
+        }
+        ValueKind::Duration => {
+            if zone.is_some() {
+                return Cow::Borrowed(raw);
+            }
+            format_duration(raw, format)
+        }
+        ValueKind::Timestamp => format_timestamp(raw, format, zone),
+        ValueKind::Text => Cow::Borrowed(raw),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ValueKind {
+    Count,
+    Duration,
+    Timestamp,
+    Text,
+}
+
+fn value_kind(key: &str) -> ValueKind {
+    if key.ends_with("_duration_ms") || key.ends_with("_duration_seconds") {
+        ValueKind::Duration
+    } else if key.ends_with("_at_ms") {
+        ValueKind::Timestamp
+    } else if key == "config_version"
+        || key == "live_session_count"
+        || key.ends_with("_tokens")
+        || key.ends_with("_successes")
+        || key.ends_with("_failures")
+        || key.ends_with("_responses")
+        || key.ends_with("_turns")
+    {
+        ValueKind::Count
+    } else {
+        ValueKind::Text
+    }
+}
+
+fn split_lower_bound(raw: &str) -> (bool, &str) {
+    match raw.strip_prefix('≥') {
+        Some(rest) => (true, rest),
+        None => (false, raw),
+    }
+}
+
+fn format_count<'a>(raw: &'a str, format: Option<&str>) -> Cow<'a, str> {
+    let (lower_bound, digits) = split_lower_bound(raw);
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Cow::Borrowed(raw);
+    }
+    match format.unwrap_or("raw") {
+        "raw" => Cow::Borrowed(raw),
+        "grouped" => Cow::Owned(group_digits(lower_bound, digits)),
+        "compact" => {
+            let Ok(value) = digits.parse::<u64>() else {
+                return Cow::Borrowed(raw);
+            };
+            if value < 1_000 {
+                return Cow::Borrowed(raw);
+            }
+            Cow::Owned(compact_count(lower_bound, value))
+        }
+        _ => Cow::Borrowed(raw),
+    }
+}
+
+fn group_digits(lower_bound: bool, digits: &str) -> String {
+    let mut grouped = String::with_capacity(digits.len() + digits.len() / 3 + 1);
+    if lower_bound {
+        grouped.push('≥');
+    }
+    for (index, character) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index) % 3 == 0 {
+            grouped.push(',');
+        }
+        grouped.push(character);
+    }
+    grouped
+}
+
+fn compact_count(lower_bound: bool, value: u64) -> String {
+    let value = u128::from(value);
+    let mut index = 0usize;
+    for (candidate, (_, unit)) in COMPACT_UNITS.iter().enumerate() {
+        if value >= *unit {
+            index = candidate;
+        }
+    }
+    let unit = COMPACT_UNITS[index].1;
+    let mut tenths = if lower_bound {
+        value * 10 / unit
+    } else {
+        (value * 10 + unit / 2) / unit
+    };
+    if !lower_bound && tenths >= 10_000 && index + 1 < COMPACT_UNITS.len() {
+        index += 1;
+        tenths = 10;
+    }
+    format!(
+        "{}{}.{}{}",
+        if lower_bound { "≥" } else { "" },
+        tenths / 10,
+        tenths % 10,
+        COMPACT_UNITS[index].0
+    )
+}
+
+fn format_duration<'a>(raw: &'a str, format: Option<&str>) -> Cow<'a, str> {
+    let (lower_bound, digits) = split_lower_bound(raw);
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Cow::Borrowed(raw);
+    }
+    let Ok(ms) = digits.parse::<u64>() else {
+        return Cow::Borrowed(raw);
+    };
+    let formatted = match format.unwrap_or("seconds") {
+        "raw" | "ms" => return Cow::Borrowed(raw),
+        "seconds" => seconds_with_bound(lower_bound, ms, 3),
+        "seconds.0" => seconds_with_bound(lower_bound, ms, 0),
+        "seconds.1" => seconds_with_bound(lower_bound, ms, 1),
+        "seconds.2" => seconds_with_bound(lower_bound, ms, 2),
+        "seconds.3" => seconds_with_bound(lower_bound, ms, 3),
+        "HH:mm:ss" => format_hms(lower_bound, ms, false),
+        "HH:mm:ss.SSS" => format_hms(lower_bound, ms, true),
+        _ => return Cow::Borrowed(raw),
+    };
+    Cow::Owned(formatted)
+}
+
+fn seconds_with_bound(lower_bound: bool, ms: u64, precision: u32) -> String {
+    let prefix = if lower_bound { "≥" } else { "" };
+    if precision == 3 {
+        return format!("{prefix}{}", seconds(ms));
+    }
+    let whole = ms / 1_000;
+    if precision == 0 {
+        return format!("{prefix}{whole}");
+    }
+    let divisor = 10u64.pow(3 - precision);
+    let fraction = (ms % 1_000) / divisor;
+    let width = precision as usize;
+    format!("{prefix}{whole}.{fraction:0width$}")
+}
+
+fn format_hms(lower_bound: bool, ms: u64, with_milliseconds: bool) -> String {
+    let prefix = if lower_bound { "≥" } else { "" };
+    let total_seconds = ms / 1_000;
+    let hours = total_seconds / 3_600;
+    let minutes = (total_seconds % 3_600) / 60;
+    let seconds = total_seconds % 60;
+    if with_milliseconds {
+        format!(
+            "{prefix}{hours:02}:{minutes:02}:{seconds:02}.{:03}",
+            ms % 1_000
+        )
+    } else {
+        format!("{prefix}{hours:02}:{minutes:02}:{seconds:02}")
+    }
+}
+
+#[derive(Clone, Copy)]
+enum TimestampToken<'a> {
+    Literal(&'a str),
+    Year,
+    Month,
+    Day,
+    Hour,
+    Minute,
+    Second,
+    Millisecond,
+}
+
+fn tokenize_timestamp_pattern(pattern: &str) -> Option<Vec<TimestampToken<'_>>> {
+    if pattern.is_empty() {
+        return None;
+    }
+    let mut tokens = Vec::new();
+    let mut literal_start = 0usize;
+    let mut index = 0usize;
+    let mut has_field = false;
+    while index < pattern.len() {
+        let remaining = &pattern[index..];
+        let (token, length) = if remaining.starts_with("yyyy") {
+            (Some(TimestampToken::Year), 4)
+        } else if remaining.starts_with("SSS") {
+            (Some(TimestampToken::Millisecond), 3)
+        } else if remaining.starts_with("MM") {
+            (Some(TimestampToken::Month), 2)
+        } else if remaining.starts_with("dd") {
+            (Some(TimestampToken::Day), 2)
+        } else if remaining.starts_with("HH") {
+            (Some(TimestampToken::Hour), 2)
+        } else if remaining.starts_with("mm") {
+            (Some(TimestampToken::Minute), 2)
+        } else if remaining.starts_with("ss") {
+            (Some(TimestampToken::Second), 2)
+        } else {
+            (None, 0)
+        };
+        if let Some(token) = token {
+            if literal_start < index {
+                tokens.push(TimestampToken::Literal(&pattern[literal_start..index]));
+            }
+            tokens.push(token);
+            has_field = true;
+            index += length;
+            literal_start = index;
+            continue;
+        }
+        let character = remaining.chars().next()?;
+        if character.is_ascii_alphabetic() && character != 'T' {
+            return None;
+        }
+        index += character.len_utf8();
+    }
+    if !has_field {
+        return None;
+    }
+    if literal_start < pattern.len() {
+        tokens.push(TimestampToken::Literal(&pattern[literal_start..]));
+    }
+    Some(tokens)
+}
+
+fn format_timestamp<'a>(raw: &'a str, pattern: Option<&str>, zone: Option<&str>) -> Cow<'a, str> {
+    let Ok(ms) = raw.parse::<u64>() else {
+        return Cow::Borrowed(raw);
+    };
+    let Ok(ms) = i64::try_from(ms) else {
+        return Cow::Borrowed(raw);
+    };
+    let pattern = pattern.unwrap_or(DEFAULT_TIMESTAMP_PATTERN);
+    let Some(tokens) = tokenize_timestamp_pattern(pattern) else {
+        return Cow::Borrowed(raw);
+    };
+    let Ok(timestamp) = Timestamp::from_millisecond(ms) else {
+        return Cow::Borrowed(raw);
+    };
+    let Some(zone) = resolve_zone(zone) else {
+        return Cow::Borrowed(raw);
+    };
+    let zoned = timestamp.to_zoned(zone);
+    let mut rendered = String::new();
+    for token in tokens {
+        match token {
+            TimestampToken::Literal(text) => rendered.push_str(text),
+            TimestampToken::Year => {
+                let year = i32::from(zoned.year());
+                if year < 0 {
+                    let _ = write!(rendered, "-{:04}", -year);
+                } else {
+                    let _ = write!(rendered, "{:04}", year);
+                }
+            }
+            TimestampToken::Month => {
+                let _ = write!(rendered, "{:02}", zoned.month());
+            }
+            TimestampToken::Day => {
+                let _ = write!(rendered, "{:02}", zoned.day());
+            }
+            TimestampToken::Hour => {
+                let _ = write!(rendered, "{:02}", zoned.hour());
+            }
+            TimestampToken::Minute => {
+                let _ = write!(rendered, "{:02}", zoned.minute());
+            }
+            TimestampToken::Second => {
+                let _ = write!(rendered, "{:02}", zoned.second());
+            }
+            TimestampToken::Millisecond => {
+                let _ = write!(rendered, "{:03}", zoned.millisecond());
+            }
+        }
+    }
+    Cow::Owned(rendered)
+}
+
+fn resolve_zone(zone: Option<&str>) -> Option<TimeZone> {
+    match zone {
+        None | Some("local") => TimeZone::try_system().ok(),
+        Some("UTC") => Some(TimeZone::UTC),
+        Some(zone) if zone.starts_with('+') || zone.starts_with('-') => parse_fixed_offset(zone),
+        Some(name) => TimeZone::get(name).ok(),
+    }
+}
+
+fn parse_fixed_offset(zone: &str) -> Option<TimeZone> {
+    let bytes = zone.as_bytes();
+    if bytes.len() != 6
+        || !matches!(bytes[0], b'+' | b'-')
+        || bytes[3] != b':'
+        || !bytes[1..3].iter().all(u8::is_ascii_digit)
+        || !bytes[4..6].iter().all(u8::is_ascii_digit)
+    {
+        return None;
+    }
+    let hours = i32::from(bytes[1] - b'0') * 10 + i32::from(bytes[2] - b'0');
+    let minutes = i32::from(bytes[4] - b'0') * 10 + i32::from(bytes[5] - b'0');
+    if hours > 23 || minutes > 59 {
+        return None;
+    }
+    let mut total_seconds = hours * 3_600 + minutes * 60;
+    if bytes[0] == b'-' {
+        total_seconds = -total_seconds;
+    }
+    let offset = Offset::from_seconds(total_seconds).ok()?;
+    Some(TimeZone::fixed(offset))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn format(key: &str, expression: &str, raw: &str) -> String {
+        format_value(key, expression, raw).into_owned()
+    }
+
+    #[test]
+    fn seconds_has_three_decimals_and_no_unit() {
+        assert_eq!(seconds(0), "0.000");
+        assert_eq!(seconds(42), "0.042");
+        assert_eq!(seconds(1_000), "1.000");
+        assert_eq!(seconds(1_234_567), "1234.567");
+        assert_eq!(seconds(u64::MAX), "18446744073709551.615");
+    }
+
+    #[test]
+    fn integer_counts_support_raw_grouped_and_compact_rounding() {
+        assert_eq!(format("input_tokens", "input_tokens", "1234"), "1234");
+        assert_eq!(
+            format("input_tokens", "input_tokens|grouped", "1234567"),
+            "1,234,567"
+        );
+        assert_eq!(
+            format("input_tokens", "input_tokens|grouped", "≥1234"),
+            "≥1,234"
+        );
+        assert_eq!(
+            format("input_tokens", "input_tokens|compact", "0"),
+            "0"
+        );
+        assert_eq!(
+            format("input_tokens", "input_tokens|compact", "999"),
+            "999"
+        );
+        assert_eq!(
+            format("input_tokens", "input_tokens|compact", "1000"),
+            "1.0K"
+        );
+        assert_eq!(
+            format("input_tokens", "input_tokens|compact", "1050"),
+            "1.1K"
+        );
+        assert_eq!(
+            format("input_tokens", "input_tokens|compact", "1249"),
+            "1.2K"
+        );
+        assert_eq!(
+            format("input_tokens", "input_tokens|compact", "1250"),
+            "1.3K"
+        );
+        assert_eq!(
+            format("input_tokens", "input_tokens|compact", "9950"),
+            "10.0K"
+        );
+        assert_eq!(
+            format("input_tokens", "input_tokens|compact", "999949"),
+            "999.9K"
+        );
+        assert_eq!(
+            format("input_tokens", "input_tokens|compact", "999950"),
+            "1.0M"
+        );
+        assert_eq!(
+            format("input_tokens", "input_tokens|compact", "999999999"),
+            "1.0B"
+        );
+        assert_eq!(
+            format("input_tokens", "input_tokens|compact", "1500000000000"),
+            "1.5T"
+        );
+        assert_eq!(
+            format(
+                "input_tokens",
+                "input_tokens|compact",
+                "2000000000000000"
+            ),
+            "2.0P"
+        );
+        assert_eq!(
+            format(
+                "input_tokens",
+                "input_tokens|compact",
+                "3000000000000000000"
+            ),
+            "3.0E"
+        );
+        assert_eq!(
+            format("input_tokens", "input_tokens|raw", "≥1234"),
+            "≥1234"
+        );
+    }
+
+    #[test]
+    fn compact_counts_preserve_lower_bounds_and_carry_suffixes() {
+        assert_eq!(
+            format("input_tokens", "input_tokens|compact", "≥999"),
+            "≥999"
+        );
+        assert_eq!(
+            format("input_tokens", "input_tokens|compact", "≥1250"),
+            "≥1.2K"
+        );
+        assert_eq!(
+            format("input_tokens", "input_tokens|compact", "≥1999"),
+            "≥1.9K"
+        );
+        assert_eq!(
+            format("input_tokens", "input_tokens|compact", "≥999999"),
+            "≥999.9K"
+        );
+        assert_eq!(
+            format(
+                "input_tokens",
+                "input_tokens|compact",
+                "≥18446744073709551615"
+            ),
+            "≥18.4E"
+        );
+        assert_eq!(
+            format(
+                "input_tokens",
+                "input_tokens|grouped",
+                "≥18446744073709551615"
+            ),
+            "≥18,446,744,073,709,551,615"
+        );
+    }
+
+    #[test]
+    fn durations_apply_seconds_precision_ms_and_total_hour_formats() {
+        assert_eq!(
+            format("turn_duration_seconds", "turn_duration_seconds", "42"),
+            "0.042"
+        );
+        assert_eq!(
+            format("turn_duration_ms", "turn_duration_ms", "42"),
+            "0.042"
+        );
+        assert_eq!(
+            format("turn_duration_ms", "turn_duration_ms|raw", "42"),
+            "42"
+        );
+        assert_eq!(
+            format("turn_duration_ms", "turn_duration_ms|ms", "42"),
+            "42"
+        );
+        assert_eq!(
+            format("turn_duration_ms", "turn_duration_ms|ms", "≥42"),
+            "≥42"
+        );
+        assert_eq!(
+            format("turn_duration_ms", "turn_duration_ms|seconds.0", "1234"),
+            "1"
+        );
+        assert_eq!(
+            format("turn_duration_ms", "turn_duration_ms|seconds.1", "1234"),
+            "1.2"
+        );
+        assert_eq!(
+            format("turn_duration_ms", "turn_duration_ms|seconds.2", "1234"),
+            "1.23"
+        );
+        assert_eq!(
+            format("turn_duration_ms", "turn_duration_ms|seconds.3", "1234"),
+            "1.234"
+        );
+        assert_eq!(
+            format(
+                "turn_duration_seconds",
+                "turn_duration_seconds",
+                "≥18446744073709551615"
+            ),
+            "≥18446744073709551.615"
+        );
+        assert_eq!(
+            format(
+                "turn_duration_ms",
+                "turn_duration_ms|seconds.0",
+                "≥18446744073709551615"
+            ),
+            "≥18446744073709551"
+        );
+        assert_eq!(
+            format(
+                "turn_duration_ms",
+                "turn_duration_ms|HH:mm:ss.SSS",
+                "3661001"
+            ),
+            "01:01:01.001"
+        );
+        assert_eq!(
+            format(
+                "turn_duration_ms",
+                "turn_duration_ms|HH:mm:ss.SSS",
+                "360000000"
+            ),
+            "100:00:00.000"
+        );
+        assert_eq!(
+            format("turn_duration_ms", "turn_duration_ms|HH:mm:ss", "3661999"),
+            "01:01:01"
+        );
+        assert_eq!(
+            format(
+                "turn_duration_ms",
+                "turn_duration_ms|HH:mm:ss",
+                "≥3600000"
+            ),
+            "≥01:00:00"
+        );
+        assert_eq!(
+            format("turn_duration_ms", "turn_duration_ms|seconds.4", "42"),
+            "42"
+        );
+        assert_eq!(
+            format("turn_duration_ms", "turn_duration_ms|HH:mm", "42"),
+            "42"
+        );
+    }
+
+    #[test]
+    fn timestamps_render_calendar_patterns_in_utc_and_offsets() {
+        assert_eq!(
+            format(
+                "last_root_turn_completed_at_ms",
+                "last_root_turn_completed_at_ms",
+                "0"
+            ),
+            format(
+                "last_root_turn_completed_at_ms",
+                "last_root_turn_completed_at_ms|yyyy-MM-dd HH:mm:ss|local",
+                "0"
+            )
+        );
+        assert_eq!(
+            format(
+                "last_root_turn_completed_at_ms",
+                "last_root_turn_completed_at_ms|yyyy-MM-dd HH:mm:ss|UTC",
+                "0"
+            ),
+            "1970-01-01 00:00:00"
+        );
+        assert_eq!(
+            format(
+                "last_root_turn_completed_at_ms",
+                "last_root_turn_completed_at_ms|yyyy/MM/dd HH:mm:ss.SSS|UTC",
+                "1709210096789"
+            ),
+            "2024/02/29 12:34:56.789"
+        );
+        assert_eq!(
+            format(
+                "turn_completed_at_ms",
+                "turn_completed_at_ms|yyyy年MM月dd日 HH:mm:ss|UTC",
+                "1709210096789"
+            ),
+            "2024年02月29日 12:34:56"
+        );
+        assert_eq!(
+            format(
+                "turn_completed_at_ms",
+                "turn_completed_at_ms|yyyy-MM-ddTHH:mm:ss|UTC",
+                "1700000000000"
+            ),
+            "2023-11-14T22:13:20"
+        );
+        assert_eq!(
+            format(
+                "turn_completed_at_ms",
+                "turn_completed_at_ms|yyyy-MM-dd HH:mm:ss.SSS|+05:30",
+                "1700000000000"
+            ),
+            "2023-11-15 03:43:20.000"
+        );
+        assert_eq!(
+            format(
+                "turn_completed_at_ms",
+                "turn_completed_at_ms|yyyy-MM-dd HH:mm:ss.SSS|-08:00",
+                "1700000000000"
+            ),
+            "2023-11-14 14:13:20.000"
+        );
+        assert_eq!(
+            format("turn_completed_at_ms", "turn_completed_at_ms|raw", "1700000000000"),
+            "1700000000000"
+        );
+    }
+
+    #[test]
+    fn timestamps_use_instant_offset_across_dst_and_reject_invalid_inputs() {
+        assert_eq!(
+            format(
+                "turn_completed_at_ms",
+                "turn_completed_at_ms|yyyy-MM-dd HH:mm:ss|America/New_York",
+                "1678604399000"
+            ),
+            "2023-03-12 01:59:59"
+        );
+        assert_eq!(
+            format(
+                "turn_completed_at_ms",
+                "turn_completed_at_ms|yyyy-MM-dd HH:mm:ss|America/New_York",
+                "1678604400000"
+            ),
+            "2023-03-12 03:00:00"
+        );
+        assert_eq!(
+            format(
+                "turn_completed_at_ms",
+                "turn_completed_at_ms|yyyy-MM-dd HH:mm:ss|America/New_York",
+                "1699162200000"
+            ),
+            "2023-11-05 01:30:00"
+        );
+        assert_eq!(
+            format(
+                "turn_completed_at_ms",
+                "turn_completed_at_ms|yyyy-MM-dd HH:mm:ss|America/New_York",
+                "1699165800000"
+            ),
+            "2023-11-05 01:30:00"
+        );
+        for expression in [
+            "turn_completed_at_ms|yyyy-MM-dd HH:mm:ss|Not/AZone",
+            "turn_completed_at_ms|yyyy-MM-dd HH:mm:ss|+24:00",
+            "turn_completed_at_ms|yyyy-MM-dd HH:mm:ss|+05:99",
+            "turn_completed_at_ms|yyyy-MM-dd HH:mm:ss|UTC",
+            "turn_completed_at_ms|bogus|UTC",
+            "turn_completed_at_ms|yyyyy|UTC",
+            "turn_completed_at_ms|yyyy-MM-dd|junk|UTC",
+            "turn_completed_at_ms",
+        ] {
+            let raw = if expression == "turn_completed_at_ms" {
+                "18446744073709551615"
+            } else if expression
+                == "turn_completed_at_ms|yyyy-MM-dd HH:mm:ss|UTC"
+            {
+                "253402300800000"
+            } else {
+                "1709210096789"
+            };
+            assert_eq!(
+                format("turn_completed_at_ms", expression, raw),
+                raw,
+                "invalid timestamp formatting falls back to raw for {expression}"
+            );
+        }
+    }
+
+    #[test]
+    fn non_builtin_and_unsupported_formats_fall_back_to_raw_text() {
+        assert_eq!(
+            format("custom_tokens", "custom_tokens|compact", "1234"),
+            "1234"
+        );
+        assert_eq!(
+            format("session", "session|compact", "1234"),
+            "1234"
+        );
+        assert_eq!(
+            format("input_tokens", "input_tokens|bogus", "1234"),
+            "1234"
+        );
+        assert_eq!(
+            format("input_tokens", "input_tokens|grouped|UTC", "1234"),
+            "1234"
+        );
+        assert_eq!(
+            format("turn_duration_ms", "turn_duration_ms|seconds|UTC", "42"),
+            "42"
+        );
+        assert_eq!(
+            format("turn_duration_ms", "turn_duration_ms|", "42"),
+            "42"
+        );
+        assert_eq!(
+            format("turn_duration_ms", "turn_duration_ms|bogus", "not-ms"),
+            "not-ms"
+        );
+    }
+}

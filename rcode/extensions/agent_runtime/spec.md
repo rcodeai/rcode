@@ -203,6 +203,7 @@ The turn's pinned `ConfigSnapshot` governs Agent configuration-derived settings,
 **Tool presentation (`AGT-API-03`, `AGT-API-04`, `AGT-API-05`, `PROTO-API-13`)**: Allocate independent invocation identities from execution provenance and ordered call positions. Carry the invoking tool identity into child execution, including nested and resumed children, and link the actual registered child at launch. Keep per-session live snapshots available without reliance on lossy event delivery. Persist only compact metadata with the canonical tool message under the existing lease, including known and unknown settlement. Agent Runtime alone seals managed calls after result validation or settlement. On interruption seal outstanding displays without inventing results. Exclude reserved display metadata from provider inputs. Provide ordered root list/detail reads combining live and persisted records without duplicate rows, fenced to the current session. Child content remains inspectable through the child projection. Verify cancellation, parallel and nested launches, recovery and legacy replay.
 
 Project child tools via `PROTO-API-13` for live and settled inspection. Retain typed child links; never copy a nested reference body into its parent view.
+Publish the launch-time typed reference update required by `PROTO-API-13` before child execution begins. Preserve the existing lossy event and session-scope boundaries.
 
 
 ### `AGT-API-05`: Hierarchical Subagent Collaboration (`SubagentSpawner`)

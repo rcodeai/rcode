@@ -14,7 +14,7 @@ Shared TUI status-bar and turn-footer templates are configured in `[frontend]`; 
 | `history_file` | Optional path; unset | File used for persistent CLI input history. If set, it must be non-empty; only inputs eligible for persistent history are written. A successful load after a path switch or recovery replaces the active recall and persistent histories instead of merging with prior entries, and files at different paths remain separate. |
 | `enable_syntax_highlighting` | Boolean; `true` | Enables fenced-code syntax highlighting in the TUI. It is relevant to builds compiled with `--features tui`; it has no visible effect in the plain line-oriented CLI. |
 | `show_subagent_tree` | Boolean; `true` | Shows subagent spawn and completion notices for the focused session. |
-| `show_tool_output` | Boolean; `true` | Shows tool presentation inline detail and live previews, including in replayed history. Set it to `false` to keep concise tool summaries while hiding inline bodies and previews; explicit `/tools` and `/subagent` inspection remains available. |
+| `show_tool_output` | Boolean; `true` | Shows tool presentation inline detail and live previews, including a running child reference's preview and replayed inline history. Set it to `false` to keep concise tool summaries while hiding inline bodies and previews; explicit `/tools` and `/subagent` inspection remains available. |
 | `enable_mouse_scroll` | Boolean; `false` | Enables mouse-wheel scrolling in the TUI when true: the wheel targets an open result overlay, or the transcript when no result is open. Hot-reloadable. |
 | `show_thinking` | Boolean; `false` | TUI-only display preference. When true, expands provider-supplied thinking text in the live and replayed transcript instead of one `thinking` hint per turn. Display-only and hot-reloadable; see [Thinking display](#thinking-display). |
 | `hidden_notifications` | Array of strings; `[]` | TUI-only exact, case-sensitive `operation.message.kind` IDs or a single trailing `*` prefix; bare `*` hides all kinds. Empty entries and embedded or repeated `*` are invalid. The supported IDs, including `vault.key_file_fallback`, `vault.key_migrated`, `config.extension.conflict`, and `config.extension.restart_rejected`, are listed in [operation-message notifications](/configuration/frontend#operation-message-notifications). Hot-reloadable; retained chat rows are reprojected rather than removed, and global messages never appear inside result overlays. Plain output is unchanged. |
@@ -150,12 +150,12 @@ Each invocation has a stable `execution_id`; updates replace its single TUI row 
 | `inline` | Shows the body directly. |
 | `collapsible` | Shows the summary with the full body accessible on demand. This is the generic default when a tool declares no presentation hints. A failed collapsible call keeps its failed status visible but does not show its body automatically; inspect the execution explicitly to read it. |
 | `stream` | Shows the summary plus a bounded rolling preview of live output (up to 4096 UTF-8 bytes), replaced by the final body when the call completes. |
-| `reference` | Links to typed child detail without repeating its body. Child references resolve only through the private child inspector (`/subagent`); a missing detail remains explicitly unavailable. |
+| `reference` | Links to typed child detail without repeating its body. Child references resolve only through the private child inspector (`/subagent`); a missing detail remains explicitly unavailable. In the TUI, a running reference may show a subdued, bounded, inert live preview of its linked child's current execution, limited to recent visible thinking, answer text, and tool names and respecting the current thinking and tool visibility settings. |
 
 Statuses are `running`, `succeeded`, `failed`, `cancelled`, and `outcome_unknown`. `outcome_unknown` is a display-only terminal state for interrupted work whose outcome was not observed; it does not fabricate a raw completion event or metric.
 
-`truncated` marks a bounded body, and `duration_ms` appears when known.
-In TUI headers, visible live `running` executions show a one-cell Braille spinner at 100 ms intervals; animation stops when no running marker is visible. Replay and terminal rows are static.
+`truncated` marks a bounded body. The TUI renders a known tool duration as seconds with three decimals and a ` s` suffix; elapsed time is subdued.
+In TUI headers, visible live `running` executions show a one-cell Braille spinner at 100 ms intervals. The animation timer advances only while at least one running marker is visible; replay and terminal rows are static.
 
 Status markers are `✓` (succeeded), `✗` (failed), `⊘` (cancelled), and `?` (`outcome_unknown`); non-success statuses retain explicit text.
 
@@ -171,11 +171,13 @@ A stored tool message without valid presentation metadata uses the same generic 
 
 Only the focused session's root execution text, thinking, and root tool presentations enter the main transcript. Child chunks, child tool rows, and child answer bodies are never appended to the parent; inspect a child separately with `/subagent`.
 
+A running child reference's live preview is transient presentation only. It uses the exact linked child's authoritative session and execution identity, never guesses, inherited history, arguments, or bridge text, and is retired when that execution completes or ownership is lost. It adds no parent messages, persistence, replay, model input, or event payloads; explicit inspection and navigation remain available.
+
 A child view renders its own tool presentations from typed child metadata and keeps nested `reference` links for explicit follow-up without bridge text.
 
 Plain prints at most one start and one terminal summary per execution; a failed `collapsible` body is not shown automatically and requires explicit inspection. Live and replayed transcripts use the same projection, ordering, and spacing, and replay restores stored presentation metadata even when a session was reopened.
 
-`show_tool_output = false` suppresses inline bodies and stream previews in both live and replayed transcripts while keeping concise tool summaries and explicit `/tools` and `/subagent` inspection available.
+`show_tool_output = false` suppresses inline bodies, stream previews, and live child previews in both live and replayed transcripts while keeping concise tool summaries and explicit `/tools` and `/subagent` inspection available.
 
 In the TUI, `/tools` opens a local scrollable result popup: in the list, `Tab`/`Shift+Tab` selects entries and `Enter` inspects the selected execution; in detail, `Space` toggles expansion, `Left` collapses, and `Right` expands.
 
@@ -191,7 +193,7 @@ Reference detail points to child inspection (`/subagent <child_agent_id>`) and n
 
 ## TUI layout
 
-TUI content—including bars, the editor, transcript, completion and result popups—is inset by one cell on each side. The inset is applied once, and the remaining width is used for wrapping, scrolling, and cursor placement; padding is reduced when necessary on narrow screens. Divider rules span the full surface width.
+TUI content—including bars, the editor, transcript, and private result popups—is inset by one cell on each side. The inset is applied once, and the remaining width is used for wrapping, scrolling, and cursor placement; padding is reduced when necessary on narrow screens. Divider rules and all prompt-attached menus floating above the input—including command and argument completions, hints, and history—span the full surface width without side margins.
 
 In live output, replay, and the subagent inspector, ordinary user messages render without a prompt on a full-width dark background that includes the side gutters and one extra empty row of that background above and below the message. Those rows belong to the message and are separate from inter-block spacing; Markdown foregrounds and modifiers are preserved. Command echoes retain their prompt and ordinary spacing. Plain output is unchanged.
 
@@ -236,7 +238,7 @@ Token styles use the existing foreground-only palette: keywords and storage are 
 
 Markdown and code rendering add no background color or reverse video. Explicit formatting such as `{bg:#202020}` remains available for the prompt and shared status bars.
 
-For the shared template grammar, built-in bar placeholders, safe TUI display projection, and provider behavior, see [shared frontend configuration](/configuration/frontend). The TUI passes the focused session ID to registered status-bar providers.
+For the shared template grammar, built-in bar placeholders, safe TUI display projection, and provider behavior, see [shared frontend configuration](/configuration/frontend). The TUI applies the shared [display formats](/configuration/frontend#display-formats) and local or named timezone choices per placeholder occurrence after raw projection. The TUI passes the focused session ID to registered status-bar providers.
 
 The TUI refreshes both bars after `status_bar.updated` and relevant session, turn, metadata, or configuration changes without appending transcript content. Turn status is available in either bar, with no duplicate badge in the input bar. A busy focused session still blocks normal turn submission until its active turn completes.
 
@@ -246,7 +248,7 @@ The TUI refreshes both bars after `status_bar.updated` and relevant session, tur
 
 Set it to `[]` to hide all per-turn footers. To restore the default, omit the field or set a non-empty custom template. The field remains hot-reloadable, and changes reproject retained live and replayed footers.
 
-Use the common template grammar documented in [shared frontend configuration](/configuration/frontend#template-syntax). The shared default uses `turn_uncached_input_tokens` for the input field, excluding cache-read tokens but retaining cache-write input.
+Use the common template grammar documented in [shared frontend configuration](/configuration/frontend#template-syntax), including the client-side [display formats](/configuration/frontend#display-formats). The TUI applies those formats and timezone choices per placeholder occurrence after the shared raw projection. The shared default uses `turn_uncached_input_tokens|compact` for the input field, excluding cache-read tokens but retaining cache-write input; its output and cache-read token fields also use `|compact`.
 
 The full input total remains available as the optional custom placeholder `turn_input_tokens`, and `turn_total_tokens` remains the optional checked input-plus-output total; neither is in the default. For example:
 

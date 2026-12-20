@@ -125,7 +125,7 @@ fn sequence_event<T: Send + Sync + 'static>(
 }
 
 
-/// Slot identifying one retained lifecycle or transcript event head.
+/// Slot identifying one retained lifecycle, subagent, or transcript event head.
 #[cfg(feature = "tui")]
 #[derive(Clone, Copy)]
 enum TranscriptSlot {
@@ -140,9 +140,10 @@ enum TranscriptSlot {
     ToolStarted,
     ToolUpdated,
     ToolCompleted,
+    SubagentSpawned,
 }
 
-/// Classifies ready lifecycle and transcript events for envelope-id ordering.
+/// Classifies ready lifecycle, subagent, and transcript events for envelope-id ordering.
 #[cfg(feature = "tui")]
 fn transcript_slot(event: &BusEvent) -> Option<TranscriptSlot> {
     match event {
@@ -154,6 +155,7 @@ fn transcript_slot(event: &BusEvent) -> Option<TranscriptSlot> {
         BusEvent::LlmThinking(_) => Some(TranscriptSlot::Thinking),
         BusEvent::TurnStarted(_) => Some(TranscriptSlot::TurnStarted),
         BusEvent::TurnCompleted(_) => Some(TranscriptSlot::TurnCompleted),
+        BusEvent::SubagentSpawned(_) => Some(TranscriptSlot::SubagentSpawned),
         _ => None,
     }
 }
@@ -178,6 +180,7 @@ struct TranscriptHeads {
     tool_started: Option<SequencedBusEvent>,
     tool_updated: Option<SequencedBusEvent>,
     tool_completed: Option<SequencedBusEvent>,
+    subagent_spawned: Option<SequencedBusEvent>,
 }
 
 #[cfg(feature = "tui")]
@@ -194,6 +197,7 @@ impl TranscriptHeads {
             && self.tool_started.is_none()
             && self.tool_updated.is_none()
             && self.tool_completed.is_none()
+            && self.subagent_spawned.is_none()
     }
 
     /// Stores one ready head; the blocking select only runs with no retained heads, so it is free.
@@ -210,6 +214,7 @@ impl TranscriptHeads {
             TranscriptSlot::ToolStarted => &mut self.tool_started,
             TranscriptSlot::ToolUpdated => &mut self.tool_updated,
             TranscriptSlot::ToolCompleted => &mut self.tool_completed,
+            TranscriptSlot::SubagentSpawned => &mut self.subagent_spawned,
         };
         debug_assert!(target.is_none(), "ready event head slot is acquired twice");
         *target = Some(event);
@@ -230,6 +235,7 @@ impl TranscriptHeads {
             TranscriptSlot::ToolStarted => self.tool_started.take(),
             TranscriptSlot::ToolUpdated => self.tool_updated.take(),
             TranscriptSlot::ToolCompleted => self.tool_completed.take(),
+            TranscriptSlot::SubagentSpawned => self.subagent_spawned.take(),
         }
     }
 
@@ -263,6 +269,7 @@ impl TranscriptHeads {
             (TranscriptSlot::ToolStarted, self.tool_started.as_ref()),
             (TranscriptSlot::ToolUpdated, self.tool_updated.as_ref()),
             (TranscriptSlot::ToolCompleted, self.tool_completed.as_ref()),
+            (TranscriptSlot::SubagentSpawned, self.subagent_spawned.as_ref()),
         ]
         .into_iter()
         .filter_map(|(slot, head)| head.map(|head| (head.id, slot)))
@@ -903,6 +910,13 @@ impl EventStreams {
             if let Some(envelope) = try_recv(&mut self.domain.tool_presentation_completed).await {
                 self.heads.tool_completed = Some(sequence_event(envelope, |payload, _, _| {
                     BusEvent::ToolPresentation(payload)
+                }));
+            }
+        }
+        if self.heads.subagent_spawned.is_none() {
+            if let Some(envelope) = try_recv(&mut self.domain.subagent_spawned).await {
+                self.heads.subagent_spawned = Some(sequence_event(envelope, |payload, _, _| {
+                    BusEvent::SubagentSpawned(payload)
                 }));
             }
         }
@@ -1547,6 +1561,7 @@ mod tests {
             BusEvent::ConfigReloaded => "config.reloaded".to_string(),
             BusEvent::ModelsUpdated(event) => format!("models.updated:{}", event.provider_id),
 
+            BusEvent::SubagentSpawned(event) => format!("spawn:{}", event.child_agent_id.0),
             BusEvent::SubagentCompleted(event) => format!("subagent:{}", event.child_agent_id.0),
             BusEvent::OperationMessage(message) => format!("operation:{}", message.content),
             _ => "unexpected".to_string(),
@@ -1713,6 +1728,71 @@ mod tests {
                 "chunk:X".to_string(),
                 "thinking:B".to_string(),
                 "completed".to_string(),
+            ]
+        );
+    }
+
+    /// A typed launch replacement and spawn keep their sequence ahead of dependent child preview
+    /// activity queued concurrently, without broadly prioritizing spawn over unrelated events.
+    #[tokio::test]
+    async fn spawn_precedes_queued_child_preview_activity_after_launch_replacement() {
+        let (scope, mut events) = streams();
+        let session_scope = scope.fork();
+        let root_agent_scope = session_scope.fork();
+        let root_turn_scope = root_agent_scope.fork();
+        let child_scope = root_turn_scope.fork();
+        let child_turn_scope = child_scope.fork();
+        let parent = AgentId::new("parent");
+        let child = agent();
+
+        let mut launch = tool_output();
+        launch.agent_id = parent.clone();
+        launch.content = Some("launch".to_string());
+        publish(
+            &root_turn_scope,
+            &topics::TOOL_PRESENTATION_UPDATED,
+            launch,
+        )
+        .await;
+        publish(
+            &child_scope,
+            &topics::AGENT_SUBAGENT_SPAWNED,
+            SubagentSpawnedEvent {
+                session_id: session(),
+                parent_agent_id: parent,
+                child_agent_id: child.clone(),
+                depth: 1,
+                context_mode: rcode_protocol::ContextMode::Isolated,
+                task_summary: "preview child".to_string(),
+                operation_id: None,
+            },
+        )
+        .await;
+        publish(&child_turn_scope, &topics::LLM_THINKING_CHUNK, thinking("A")).await;
+        publish(&child_turn_scope, &topics::LLM_RESPONSE_CHUNK, chunk("X")).await;
+        let mut child_tool = tool_output();
+        child_tool.agent_id = child;
+        child_tool.execution_id = "exec-child".to_string();
+        child_tool.call_id = "call-child".to_string();
+        child_tool.name = "read_file".to_string();
+        child_tool.title = "read_file".to_string();
+        child_tool.is_root = false;
+        child_tool.content = Some("child-tool".to_string());
+        publish(
+            &child_turn_scope,
+            &topics::TOOL_PRESENTATION_STARTED,
+            child_tool,
+        )
+        .await;
+
+        assert_eq!(
+            take(&mut events, 5).await,
+            vec![
+                "tool:launch".to_string(),
+                "spawn:agent-1".to_string(),
+                "thinking:A".to_string(),
+                "chunk:X".to_string(),
+                "tool:child-tool".to_string(),
             ]
         );
     }

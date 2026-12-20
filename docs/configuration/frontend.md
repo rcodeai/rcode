@@ -15,7 +15,7 @@ The component-specific settings are documented in [CLI frontend configuration](/
 | --- | --- | --- |
 | `top_status_bar` | Array of strings; `["{session}"]` | TUI top status-bar template items. |
 | `status_bar` | Array of strings; `["{turn_status}", "{background_busy}", "{model}", "config v{config_version}"]` | TUI bottom status-bar template items. |
-| `turn_footer` | Array of strings; `["in {turn_uncached_input_tokens}", "out {turn_output_tokens}", "cached {turn_cache_read_input_tokens}", "{turn_duration_seconds} s", "~{turn_estimated_output_tokens_per_second} tps"]` | Per-turn footer template items shared by TUI footers and daemon turn-status reads. |
+| `turn_footer` | Array of strings; `["in {turn_uncached_input_tokens|compact}", "out {turn_output_tokens|compact}", "cached {turn_cache_read_input_tokens|compact}", "{turn_duration_seconds} s", "~{turn_estimated_output_tokens_per_second} tps"]` | Per-turn footer template items shared by TUI footers and daemon turn-status reads. |
 
 The exact default arrays can also be written explicitly:
 
@@ -24,9 +24,9 @@ The exact default arrays can also be written explicitly:
 top_status_bar = ["{session}"]
 status_bar = ["{turn_status}", "{background_busy}", "{model}", "config v{config_version}"]
 turn_footer = [
-  "in {turn_uncached_input_tokens}",
-  "out {turn_output_tokens}",
-  "cached {turn_cache_read_input_tokens}",
+  "in {turn_uncached_input_tokens|compact}",
+  "out {turn_output_tokens|compact}",
+  "cached {turn_cache_read_input_tokens|compact}",
   "{turn_duration_seconds} s",
   "~{turn_estimated_output_tokens_per_second} tps",
 ]
@@ -38,7 +38,9 @@ The status bars and footer use a shared, single-pass brace scanner:
 
 - <span v-pre>`{{`</span> and <span v-pre>`}}`</span> each emit one literal brace. <span v-pre>`{{ready}}` renders as `{ready}`.</span>
 - A lone `}` is literal. A `{` pairs with the next `}`; if there is no closing brace, the `{` is literal. Empty `{}` is literal.
-- A nonempty `{name}` is a placeholder unless it is one of the recognized style tags below. The first following `}` closes the name; placeholders do not nest.
+- A nonempty braced expression is a placeholder unless it is one of the recognized style tags below. The first following `}` closes the expression; placeholders do not nest.
+- Status expressions use `{key}`, `{key|format}` or `{key|format|zone}`. For a declared built-in bar or turn key, the base key is the name before the first `|`; extension-provided keys match the exact expression, preserving names that contain `|`. All occurrences of one base key share a single raw projected value, regardless of their formats.
+- Only rendering clients apply display formats and timezone choices to placeholder occurrences, after raw projection; the daemon returns the template unchanged in this syntax with raw values by base key. Formats and zones never apply to template literals or provider-supplied markup.
 - Inserted values are inert and are not scanned again for placeholders or style tags.
 
 Recognized style tags are:
@@ -56,11 +58,35 @@ Recognized style tags are:
 
 A tag that looks like a style but is invalid (for example, `{#12}`) is treated as a placeholder. An unresolved placeholder disappears in a status bar or footer; in the prompt it remains literal.
 
-There is no percent or dollar interpolation or escape syntax: `%`, `$`, backslashes, and shell-looking characters are ordinary template text. There is no precision directive or configurable item-separator grammar: for example, `{value:.2}` is the placeholder named `value:.2`, not a request to format to two decimal places.
+There is no percent or dollar interpolation or escape syntax: `%`, `$`, backslashes, and shell-looking characters are ordinary template text. A colon does not introduce a precision directive: `{value:.2}` is the placeholder named `value:.2`, not a request to format to two decimal places; formats and zones use the pipe syntax above. There is no configurable item-separator grammar.
 
 TOML quoting and the configuration loader's separate leading-`!` command-string handling happen before template rendering; see [Command-based string values](/configuration/#command-based-string-values).
 
 Status-bar items that render to empty text are omitted; remaining items are joined by ` · `. Text around an unavailable placeholder remains, so `model: {model}` can render as `model: `.
+
+### Display formats
+
+Formats and zones are applied per placeholder occurrence by the rendering client after the shared raw projection (`PROTO-API-09`). Built-in bar and turn placeholders support the formats below; extension-provided keys are matched by their exact expression and their provider values are never formatted. Protocol and the daemon never resolve timezones or apply formats; unknown and unavailable values stay unavailable, and invalid or unsupported formats, dates, or zones fall back to the inert raw value. Keep units outside numbers in the template.
+
+- **Counts** default to raw decimal and support `raw`, `grouped` (comma groups of three), and `compact`. Compact leaves values below 1000 intact; otherwise it uses decimal `K`/`M`/`B`/`T`/`P`/`E` suffixes with one fractional digit, nearest rounding with ties up and carrying to the next suffix. A `≥` lower bound keeps its prefix and truncates rather than rounds up so it is never overstated. `raw` preserves the projected value.
+- **Durations** default to seconds with three decimals and support `raw`, `seconds`, `seconds.0` through `seconds.3`, `ms`, `HH:mm:ss.SSS`, and `HH:mm:ss` (total hours, not wrapped at 24). `raw` preserves the projected value.
+- **Timestamps** are raw Unix milliseconds and display by default as `yyyy-MM-dd HH:mm:ss` in the rendering client's local zone. They also support `raw`, or a pattern composed of `yyyy`, `MM`, `dd`, `HH`, `mm`, `ss`, `SSS`, and literal separators, optionally followed by a zone in the third field: `{key|pattern|zone}` where `zone` is `local`, `UTC`, a numeric `±HH:mm` offset, or an IANA zone name such as `Europe/Berlin`. Without a zone suffix, the pattern uses the local zone. The offset at the instant shown is used.
+
+Examples:
+
+```text
+{input_tokens}                  raw decimal
+{input_tokens|compact}          1.2K
+{input_tokens|grouped}          1,234
+{turn_duration_seconds} s       1.200 s (default seconds with three decimals)
+{turn_duration_ms|ms} ms        1200 ms
+{turn_duration_seconds|HH:mm:ss.SSS}
+{session_created_at_ms}         local yyyy-MM-dd HH:mm:ss
+{session_created_at_ms|yyyy-MM-dd HH:mm:ss|UTC}
+{session_created_at_ms|HH:mm:ss|+08:00}
+{session_created_at_ms|HH:mm:ss|Europe/Berlin}
+{session_created_at_ms|raw}
+```
 
 ## Command presentation templates
 
@@ -74,21 +100,22 @@ A complete nonempty expression such as `{session}` or `{unknown}` remains litera
 
 ## Built-in top and bottom bar placeholders
 
-Top and bottom bars resolve the built-in values below. The focused session means the TUI's focused session or the explicitly requested live session for a daemon bar read.
+Top and bottom bars resolve the built-in values below. The focused session means the TUI's focused session or the explicitly requested live session for a daemon bar read. Values are raw base-10 projections; rendering clients apply the display formats above per placeholder occurrence, and daemon bar reads return these raw values unchanged.
 
 | Placeholder | Value |
 | --- | --- |
 | `session` | Safe focused-session title. A blank title or title exposing a known full session ID is rejected; control characters become spaces. If the focused session has no safe title, the value is the literal `session`; it is empty without a focused session. |
 | `turn_status` | `turn running` when the focused session is busy or has an active turn; empty when it is known idle or there is no focus; unavailable when activity is unknown. |
 | `background_busy` | Empty at zero; otherwise `<n> background session(s) busy`, excluding the focused session. |
+| `busy` | `true` when the focused session is busy (queued or running), `false` when known idle; unavailable otherwise. |
 | `model` | Focused session's model specification, when available. |
 | `config_version` | Effective configuration version as a decimal string. |
 | `session_state` | `busy`, `idle`, or `unknown`; no focused session is `unknown`. |
-| `session_created_at_ms` | Focused session creation time in Unix milliseconds. |
+| `session_created_at_ms` | Focused session creation time in raw Unix milliseconds. |
 | `live_session_count` | Process-local live-session count, excluding stored-only sessions; calculated only when requested. |
 | `last_root_turn_status` | Last recorded root-turn status: `completed`, `short_circuited`, `cancelled`, `max_iterations_reached`, or `failed`. |
-| `last_root_turn_completed_at_ms` | Last root-turn completion time in Unix milliseconds. |
-| `last_root_turn_duration_ms` | Last root-turn duration in milliseconds. |
+| `last_root_turn_completed_at_ms` | Last root-turn completion time in raw Unix milliseconds. |
+| `last_root_turn_duration_ms` | Last root-turn duration in raw milliseconds. |
 | `recorded_root_turns` | Number of recorded root turns. |
 | `recorded_subagent_turns` | Number of recorded subagent turns. |
 | `provider_completed_responses` | Completed provider responses across root and subagent turns. |
@@ -106,7 +133,7 @@ Top and bottom bars resolve the built-in values below. The focused session means
 | `subagent_cache_read_input_tokens` | Cache-read input-token total for subagent turns only, read from `subagent_totals`. |
 | `subagent_cache_write_input_tokens` | Cache-write input-token total for subagent turns only, read from `subagent_totals`. |
 
-Summary-backed values require a focused session and an available summary. A missing summary, last record, child total, or unreported token dimension is unknown, not zero. Token totals with incomplete coverage or overflow render as `≥<known_sum>`; saturated counters render as `≥<value>`.
+Summary-backed values require a focused session and an available summary. A missing summary, last record, child total, or unreported token dimension is unknown, not zero. Token totals with incomplete coverage or overflow project as `≥<known_sum>`; saturated counters project as `≥<value>`.
 
 An exactly reported zero remains `0`. These are recorded totals or lower bounds, not billing totals. Summary data is requested only when a selected bar template uses a summary-backed placeholder.
 
@@ -118,22 +145,22 @@ The first interval starts at the execution's metrics origin; each later interval
 
 Interval totals are exclusive and include only that agent's accepted measurements and tool outcomes; whole-execution totals and `total_tokens` remain unchanged alongside the intervals. A batch footer uses only that batch's interval, and a final reply uses only its own final interval.
 
-Values are numeric strings without labels or units; put labels and units in the template. `≥` marks a truthful lower bound.
+Raw projected values are numeric strings without labels or units; put labels, units, formats, and zones in the template. `≥` marks a truthful lower bound. The daemon returns these raw projections untouched, keyed once per base placeholder key; the TUI applies display formats per placeholder occurrence. The shared default applies `|compact` to its three token-count placeholders, and its duration placeholder defaults to seconds with three decimals.
 
 | Placeholder | Value and availability |
 | --- | --- |
 | `turn_input_tokens` | Total input-token count for the selected interval; available to custom templates and intentionally absent from the shared default. |
-| `turn_uncached_input_tokens` | Input minus cache-read tokens, with cache-write input still included; the shared default input placeholder. Available only for responses reporting both operands with cache-read not exceeding input. |
+| `turn_uncached_input_tokens` | Input minus cache-read tokens, with cache-write input still included; the shared default input placeholder (formatted with `|compact`). Available only for responses reporting both operands with cache-read not exceeding input. |
 | `turn_output_tokens` | Output-token count for the selected interval. |
 | `turn_cache_read_input_tokens` | Cache-read input-token count for the selected interval. |
 | `turn_cache_write_input_tokens` | Cache-write input-token count for the selected interval. |
 | `turn_total_tokens` | Checked sum of the exact input and output token totals for the selected interval; available only when both are exact and their sum does not overflow. |
-| `turn_completed_at_ms` | Selected interval's completion timestamp in Unix milliseconds. |
-| `turn_duration_ms` | Selected interval's elapsed duration in milliseconds, from execution origin or the previous interval boundary; `≥` if saturated. |
-| `turn_duration_seconds` | The same interval duration converted to seconds, with up to three fractional digits and trailing zeros removed; `≥` if saturated. |
+| `turn_completed_at_ms` | Selected interval's completion timestamp in raw Unix milliseconds. |
+| `turn_duration_ms` | Selected interval's elapsed duration in raw milliseconds, from execution origin or the previous interval boundary; `≥` if saturated. The TUI renders durations as seconds with three decimals by default. |
+| `turn_duration_seconds` | Projects the same raw elapsed milliseconds as `turn_duration_ms`, not a pre-converted value; the rendering client converts to seconds with integer arithmetic using the shared duration formats. |
 | `turn_estimated_output_tokens_per_second` | Estimated request-throughput rate for the selected interval: paired normalized provider-reported output tokens divided by successful streamed request durations, rounded to one decimal place with ties upward. |
 
-The shared default intentionally uses `turn_uncached_input_tokens` for input; `turn_input_tokens`, `turn_cache_write_input_tokens`, `turn_total_tokens`, and `turn_completed_at_ms` remain recognized placeholders for custom templates. A token dimension with no reporting responses is unavailable.
+The shared default intentionally uses `turn_uncached_input_tokens` (with `|compact`) for input; `turn_input_tokens`, `turn_cache_write_input_tokens`, `turn_total_tokens`, and `turn_completed_at_ms` remain recognized placeholders for custom templates. A token dimension with no reporting responses is unavailable.
 
 Incomplete coverage, overflow, or saturation produces a lower bound; an exact reported zero remains `0`. `turn_total_tokens` is unavailable if either dimension is not exact or their sum overflows.
 
@@ -230,12 +257,12 @@ TUI built-in display values are a safe projection and are not always identical t
 
 The runtime `session` provider can return an untitled session's ID, and its `turn_status` provider can include a label; those provider values do not change the TUI display rules.
 
-The daemon's `status.top.get` and `status.bottom.get` methods select these shared templates and return only recognized, safe built-in keys selected by the template in a `values` map.
+The daemon's `status.top.get`, `status.bottom.get`, and `status.turn.get` methods return the selected shared template unchanged, including format and zone directives, and raw safe projected strings in a `values` map keyed once per base placeholder key. They never apply display formats or resolve timezones: timestamps remain Unix milliseconds and durations remain elapsed milliseconds, including for both `turn_duration_seconds` and `turn_duration_ms`.
 
-They do not return arbitrary `StatusBarRegistry` values or pre-rendered/style-applied text. Unknown, unsupported, or unavailable keys are omitted rather than guessed as zero.
+The daemon's bar methods return only recognized, safe built-in keys selected by the template; unknown, unsupported, or unavailable keys are omitted rather than guessed as zero. They do not return arbitrary `StatusBarRegistry` values or pre-rendered/style-applied text.
 
 The daemon's separate legacy `status.get` method queries registered status providers; it is not the safe typed projection used by the bar methods. See the [daemon JSON-RPC reference](/presets/daemon#methods).
 
 The CLI prompt is separate: configure it as `frontend.cli.prompt` in [CLI frontend configuration](/configuration/frontend-cli). In the TUI, the prompt shares style tags and literal-brace escapes, but it does **not** interpolate placeholders; an unknown `{name}` remains literal.
 
-The prompt starts bold, and the omitted default prompt `rcode> ` also receives an implicit rust foreground. An explicitly configured prompt does not receive that implicit color. Its formatted prefix appears in the input bar and on command echoes; ordinary user messages are rendered without a prompt, and styling never extends into the message body. TUI content is inset by one cell on each side while dividers span the full surface width; ordinary user messages use a promptless full-width dark block with one extra background row above and below. See [TUI layout](/configuration/frontend-cli#tui-layout).
+The prompt starts bold, and the omitted default prompt `rcode> ` also receives an implicit rust foreground. An explicitly configured prompt does not receive that implicit color. Its formatted prefix appears in the input bar and on command echoes; ordinary user messages are rendered without a prompt, and styling never extends into the message body. TUI content is inset by one cell on each side while dividers and prompt-attached menus span the full surface width; ordinary user messages use a promptless full-width dark block with one extra background row above and below. See [TUI layout](/configuration/frontend-cli#tui-layout).

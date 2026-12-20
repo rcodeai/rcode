@@ -13,9 +13,9 @@ pub const DEFAULT_BOTTOM_STATUS_TEMPLATE: &[&str] =
     &["{turn_status}", "{background_busy}", "{model}", "config v{config_version}"];
 /// Default template for the per-turn footer.
 pub const DEFAULT_TURN_FOOTER_TEMPLATE: &[&str] = &[
-    "in {turn_uncached_input_tokens}",
-    "out {turn_output_tokens}",
-    "cached {turn_cache_read_input_tokens}",
+    "in {turn_uncached_input_tokens|compact}",
+    "out {turn_output_tokens|compact}",
+    "cached {turn_cache_read_input_tokens|compact}",
     "{turn_duration_seconds} s",
     "~{turn_estimated_output_tokens_per_second} tps",
 ];
@@ -104,6 +104,19 @@ impl<'a> Iterator for StatusTemplateScanner<'a> {
 pub fn scan_status_template(template: &str) -> StatusTemplateScanner<'_> {
     StatusTemplateScanner {
         remaining: template,
+    }
+}
+
+/// Returns the base name for a declared bar or turn key expression with a pipe suffix.
+/// Unknown and extension expressions are returned exactly as supplied.
+pub fn status_placeholder_key(expression: &str) -> &str {
+    let Some((base, _)) = expression.split_once('|') else {
+        return expression;
+    };
+    if status_variable_index(base).is_some() || turn_status_key(base).is_some() {
+        base
+    } else {
+        expression
     }
 }
 
@@ -650,8 +663,9 @@ pub fn project_turn_status_value(view: &crate::TurnMetricsView, key: &str) -> Op
         .map(|value| value.into_owned())?,
         TurnStatusKey::TotalTokens => view.total_tokens?.to_string(),
         TurnStatusKey::CompletedAtMs => view.record.completed_at_ms.to_string(),
-        TurnStatusKey::DurationMs => lower_bound_counter(view.record.duration_ms).into_owned(),
-        TurnStatusKey::DurationSeconds => turn_duration_seconds_value(view.record.duration_ms),
+        TurnStatusKey::DurationMs | TurnStatusKey::DurationSeconds => {
+            lower_bound_counter(view.record.duration_ms).into_owned()
+        }
         TurnStatusKey::EstimatedOutputTokensPerSecond => {
             let request_output = totals.request_output?;
             if !exact_turn_metric_coverage(
@@ -682,24 +696,6 @@ fn exact_turn_metric_coverage(
         && reported_responses == completed_responses
         && !overflowed
 }
-fn turn_duration_seconds_value(duration_ms: u64) -> String {
-    let whole_seconds = duration_ms / 1_000;
-    let fractional_ms = duration_ms % 1_000;
-    let mut value = if fractional_ms == 0 {
-        whole_seconds.to_string()
-    } else {
-        let mut formatted = format!("{whole_seconds}.{fractional_ms:03}");
-        while formatted.ends_with('0') {
-            formatted.pop();
-        }
-        formatted
-    };
-    if duration_ms == u64::MAX {
-        value.insert_str(0, "≥");
-    }
-    value
-}
-
 
 /// Error returned when a present status template is not an array of strings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1402,9 +1398,9 @@ mod tests {
         assert_eq!(
             DEFAULT_TURN_FOOTER_TEMPLATE,
             &[
-                "in {turn_uncached_input_tokens}",
-                "out {turn_output_tokens}",
-                "cached {turn_cache_read_input_tokens}",
+                "in {turn_uncached_input_tokens|compact}",
+                "out {turn_output_tokens|compact}",
+                "cached {turn_cache_read_input_tokens|compact}",
                 "{turn_duration_seconds} s",
                 "~{turn_estimated_output_tokens_per_second} tps",
             ]
@@ -1484,7 +1480,7 @@ mod tests {
             ("turn_total_tokens", "0"),
             ("turn_completed_at_ms", "1234"),
             ("turn_duration_ms", "56"),
-            ("turn_duration_seconds", "0.056"),
+            ("turn_duration_seconds", "56"),
             ("turn_estimated_output_tokens_per_second", "160.7"),
         ] {
             assert_eq!(
@@ -1635,7 +1631,7 @@ mod tests {
         );
         assert_eq!(
             project_turn_status_value(&saturated, "turn_duration_seconds"),
-            Some("≥18446744073709551.615".to_string())
+            Some(format!("≥{}", u64::MAX))
         );
         assert_eq!(
             project_turn_status_value(&saturated, "turn_estimated_output_tokens_per_second"),
@@ -1644,22 +1640,56 @@ mod tests {
     }
 
     #[test]
-    fn turn_footer_duration_seconds_uses_trimmed_decimal_seconds() {
+    fn turn_footer_duration_projects_raw_milliseconds() {
         for (duration_ms, expected) in [
             (0, "0"),
-            (1, "0.001"),
-            (120, "0.12"),
-            (1_200, "1.2"),
-            (2_000, "2"),
-            (u64::MAX, "≥18446744073709551.615"),
+            (1, "1"),
+            (1_000, "1000"),
+            (1_200, "1200"),
+            (u64::MAX, "≥18446744073709551615"),
         ] {
             let view = turn_metrics_view(TurnMetricsTotals::default(), 0, duration_ms, None);
-            assert_eq!(
-                project_turn_status_value(&view, "turn_duration_seconds").as_deref(),
-                Some(expected),
-                "{duration_ms}"
-            );
+            for key in ["turn_duration_ms", "turn_duration_seconds"] {
+                assert_eq!(
+                    project_turn_status_value(&view, key).as_deref(),
+                    Some(expected),
+                    "{key} {duration_ms}"
+                );
+            }
         }
+    }
+
+    #[test]
+    fn status_placeholder_key_strips_only_declared_base_keys() {
+        assert_eq!(
+            status_placeholder_key("turn_uncached_input_tokens|compact"),
+            "turn_uncached_input_tokens"
+        );
+        assert_eq!(
+            status_placeholder_key("input_tokens|grouped"),
+            "input_tokens"
+        );
+        assert_eq!(
+            status_placeholder_key("session_created_at_ms|yyyy|UTC"),
+            "session_created_at_ms"
+        );
+        assert_eq!(status_placeholder_key("session"), "session");
+        assert_eq!(
+            status_placeholder_key("extension_item|compact"),
+            "extension_item|compact"
+        );
+        assert_eq!(
+            status_placeholder_key("unknown|session|UTC"),
+            "unknown|session|UTC"
+        );
+        assert_eq!(
+            status_placeholder_key("turn_input_tokens_extra|compact"),
+            "turn_input_tokens_extra|compact"
+        );
+        assert_eq!(
+            status_placeholder_key("turn_output_tokens_per_second|ms"),
+            "turn_output_tokens_per_second|ms"
+        );
     }
 
     #[test]

@@ -289,7 +289,7 @@ Private `/config show` renders tables and arrays of tables as unnumbered `<table
 
 ## Status bar providers
 
-In `init`, a custom extension can obtain the shared root `StatusBarRegistry` through `scope.get_or_init_service` and register a `StatusBarItemProvider` under a unique key. The synchronous `value` callback receives the current `Scope` and optional `SessionId`; it must not perform I/O.
+In `init`, a custom extension can obtain the shared root `StatusBarRegistry` through `scope.get_or_init_service` and register a `StatusBarItemProvider` under a unique key. The synchronous `value` callback receives the current `Scope` and optional `SessionId`; it must not perform I/O. Provider strings are returned as raw values; display formats and timezone choices apply only in a rendering client to built-in placeholders and never to provider-supplied markup.
 
 Publish `topics::STATUS_BAR_UPDATED` when a value changes: set `session_id` and `key` for a session/item update, or leave them `None` for a global/all-item refresh.
 

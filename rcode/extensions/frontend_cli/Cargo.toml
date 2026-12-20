@@ -11,7 +11,7 @@ entry = "create_extension"
 [features]
 # CLI-EXC-03: TUI crates stay opt-in and are never part of the default build.
 default = []
-tui = ["dep:ratatui", "dep:crossterm", "dep:comrak", "dep:syntect"]
+tui = ["dep:ratatui", "dep:crossterm", "dep:comrak", "dep:syntect", "dep:jiff"]
 
 [dependencies]
 rcode-command-contract = { path = "../../contracts/command" }
@@ -33,6 +33,8 @@ crossterm = { workspace = true, optional = true }
 # TUI Markdown/GFM rendering and fenced-code highlighting (`CLI-API-07`).
 comrak = { workspace = true, optional = true }
 syntect = { workspace = true, optional = true }
+# TUI date/time timezone formatting (`CLI-API-07`).
+jiff = { workspace = true, optional = true }
 
 # CTR-INV-07: component tests use only foundation crates, injectable terminal streams, and
 # unique per-test temporary directories.

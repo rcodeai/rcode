@@ -9,7 +9,7 @@ description: Configure daemon transports, request limits, and scheduled prompts.
 
 **If you include `[frontend.daemon]`, you must provide `transport` and all four limit fields below; only `schedules` is optional.** This is a whole-section rule, not a partial-table override.
 
-Shared status-bar and turn-footer templates are configured in `[frontend]`; see [shared frontend configuration](/configuration/frontend).
+Shared status-bar and turn-footer templates are configured in `[frontend]`; see [shared frontend configuration](/configuration/frontend). The daemon's shared-template status reads return those templates unchanged with raw unformatted projection values; display formats and timezone choices belong to the receiving client.
 
 | Setting | Type and default | Behavior and constraints | Reload |
 | --- | --- | --- | --- |

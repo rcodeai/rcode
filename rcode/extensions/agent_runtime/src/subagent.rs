@@ -1173,20 +1173,20 @@ impl RuntimeCore {
         );
 
         if let Some(presentation) = presentation.as_ref() {
+            let launch_snapshot = presentation.snapshot();
             presentation.add_child(child_agent_id.clone());
             if let Some(title) = title.as_deref() {
-                let current = presentation.snapshot();
-                if current.title != title {
+                if launch_snapshot.title != title {
                     presentation.configure(ToolPresentationHints {
-                        mode: current.mode,
+                        mode: launch_snapshot.mode,
                         title: Some(title.to_string()),
                         summary: None,
                     });
-                    let updated = presentation.snapshot();
-                    if updated.revision > current.revision {
-                        crate::tool_presentation::publish_updated(parent_scope, updated).await;
-                    }
                 }
+            }
+            let updated = presentation.snapshot();
+            if updated.revision > launch_snapshot.revision {
+                crate::tool_presentation::publish_updated(parent_scope, updated).await;
             }
         }
 

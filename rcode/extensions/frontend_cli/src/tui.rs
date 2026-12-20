@@ -10,8 +10,8 @@ use crate::config::{
 };
 use crate::keys::{KeyAction, ParsedKeybindings};
 use crate::surface::{
-    AnswerOrigin, AnswerOutputHandle, InputEvent, OutputKind, SessionNoticeOrigin,
-    SessionNoticeSource, Surface, UiView,
+    AnswerOrigin, AnswerOutputHandle, ChildPreviewFragment, InputEvent, OutputKind,
+    SessionNoticeOrigin, SessionNoticeSource, Surface, UiView,
 };
 use async_trait::async_trait;
 use crossterm::event::{
@@ -32,8 +32,8 @@ use rcode_protocol::{
     ActivityStatus, AgentId, CommandCompletionContext, CommandInputs, CompletionSession,
     CommandOutput, LlmThinkingChunkEvent, PresentationTarget, SessionId, SessionReplay,
     SubagentSummary, SubagentView, ThinkingDisplay, ToolPresentation, ToolPresentationDetail,
-    ToolPresentationMode, ToolPresentationStatus, TurnDisplayAnchor, TurnDisplayAnchorKind,
-    TurnId, TurnMetricsView, THINKING_DISPLAY_KEY,
+    ToolPresentationMode, ToolPresentationStatus, ToolReference, TurnDisplayAnchor,
+    TurnDisplayAnchorKind, TurnId, TurnMetricsView, THINKING_DISPLAY_KEY,
 };
 use std::borrow::Cow;
 use std::cell::OnceCell;
@@ -47,6 +47,7 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 
 mod markdown;
+mod status_format;
 mod transcript_reading;
 mod subagent_inspection;
 
@@ -303,14 +304,17 @@ fn parse_styled_text(
                 let mut encoded = [0; 4];
                 rendered.push(brace.encode_utf8(&mut encoded), style);
             }
-            rcode_protocol::StatusTemplateToken::Placeholder(key) => {
+            rcode_protocol::StatusTemplateToken::Placeholder(expression) => {
                 if let Some(substitutions) = substitutions {
-                    if let Some(value) = substitutions.get(key) {
-                        rendered.push(safe_status_value(value).as_ref(), style);
+                    let base = rcode_protocol::status_placeholder_key(expression);
+                    if let Some(value) = substitutions.get(base) {
+                        let formatted = status_format::format_value(base, expression, value);
+                        let safe = safe_status_value(formatted.as_ref());
+                        rendered.push(safe.as_ref(), style);
                     }
                 } else {
                     rendered.push("{", style);
-                    rendered.push(key, style);
+                    rendered.push(expression, style);
                     rendered.push("}", style);
                 }
             }
@@ -421,34 +425,43 @@ fn format_turn_footer(
         return None;
     }
     let base_style = Style::default().fg(Color::Indexed(103));
-    let mut substitutions = Vec::with_capacity(templates.len());
     let mut needs_metrics = Vec::with_capacity(templates.len());
+    let mut has_known = Vec::with_capacity(templates.len());
+    let mut raw_values: BTreeMap<String, Option<String>> = BTreeMap::new();
     let mut has_metric = false;
     for template in templates {
-        let mut item_substitutions = BTreeMap::new();
         let mut item_needs_metrics = false;
+        let mut item_has_known = false;
         for token in rcode_protocol::scan_status_template(template) {
-            if let rcode_protocol::StatusTemplateToken::Placeholder(key) = token {
+            if let rcode_protocol::StatusTemplateToken::Placeholder(expression) = token {
+                let key = rcode_protocol::status_placeholder_key(expression);
                 if rcode_protocol::turn_status_value_needs_metrics(key) {
                     item_needs_metrics = true;
-                    if let Some(value) = rcode_protocol::project_turn_status_value(metrics, key) {
+                    let value = raw_values
+                        .entry(key.to_string())
+                        .or_insert_with(|| rcode_protocol::project_turn_status_value(metrics, key));
+                    if value.is_some() {
+                        item_has_known = true;
                         has_metric = true;
-                        item_substitutions.insert(key.to_string(), value);
                     }
                 }
             }
         }
         needs_metrics.push(item_needs_metrics);
-        substitutions.push(item_substitutions);
+        has_known.push(item_has_known);
     }
     if !has_metric {
         return None;
     }
+    let substitutions = raw_values
+        .into_iter()
+        .filter_map(|(key, value)| value.map(|value| (key, value)))
+        .collect::<BTreeMap<_, _>>();
     let mut items = Vec::new();
-    for ((template, substitutions), needs_metrics) in
-        templates.iter().zip(substitutions).zip(needs_metrics)
+    for ((template, needs_metrics), has_known) in
+        templates.iter().zip(needs_metrics).zip(has_known)
     {
-        if needs_metrics && substitutions.is_empty() {
+        if needs_metrics && !has_known {
             continue;
         }
         let item = parse_styled_text(template, Some(&substitutions), base_style);
@@ -2504,6 +2517,133 @@ struct ToolExecutionState {
     footer: Option<StyledText>,
 }
 
+const CHILD_PREVIEW_PART_MAX_BYTES: usize = 512;
+const CHILD_PREVIEW_MAX_THINKING_LINES: usize = 2;
+const CHILD_PREVIEW_MAX_ANSWER_LINES: usize = 3;
+const CHILD_PREVIEW_MAX_LINES: usize = 6;
+const CHILD_PREVIEW_MAX_TOOL_NAMES: usize = 4;
+const CHILD_PREVIEW_TOOL_NAME_MAX_CHARS: usize = 48;
+const MAX_CHILD_PREVIEWS: usize = 64;
+const MAX_CHILD_PREVIEW_BYTES: usize = 32 * 1024;
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct ChildPreviewKey {
+    session_id: String,
+    execution_id: String,
+    child_agent_id: String,
+}
+
+#[derive(Default)]
+struct ChildPreviewTail {
+    text: String,
+}
+
+impl ChildPreviewTail {
+    fn append(&mut self, fragment: &str) {
+        if fragment.is_empty() {
+            return;
+        }
+        if fragment.len() >= CHILD_PREVIEW_PART_MAX_BYTES {
+            let mut start = fragment.len() - CHILD_PREVIEW_PART_MAX_BYTES;
+            while start < fragment.len() && !fragment.is_char_boundary(start) {
+                start += 1;
+            }
+            self.text.clear();
+            self.text.push_str(&fragment[start..]);
+            return;
+        }
+        self.text.push_str(fragment);
+        if self.text.len() > CHILD_PREVIEW_PART_MAX_BYTES {
+            let mut cut = self.text.len() - CHILD_PREVIEW_PART_MAX_BYTES;
+            while cut < self.text.len() && !self.text.is_char_boundary(cut) {
+                cut += 1;
+            }
+            self.text.drain(..cut);
+        }
+    }
+
+    fn tail_lines(&self, max_lines: usize) -> Vec<&str> {
+        let mut lines = self
+            .text
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .collect::<Vec<_>>();
+        if lines.len() > max_lines {
+            let skip = lines.len() - max_lines;
+            lines.drain(..skip);
+        }
+        lines
+    }
+}
+
+#[derive(Default)]
+struct ChildPreview {
+    thinking: ChildPreviewTail,
+    answer: ChildPreviewTail,
+    tools: VecDeque<String>,
+}
+
+impl ChildPreview {
+    fn append(&mut self, fragment: ChildPreviewFragment<'_>) {
+        match fragment {
+            ChildPreviewFragment::Thinking(text) => self.thinking.append(text),
+            ChildPreviewFragment::Answer(text) => self.answer.append(text),
+            ChildPreviewFragment::Tool(name) => self.push_tool(name),
+        }
+    }
+
+    fn push_tool(&mut self, name: &str) {
+        let Some(name) = crate::display::single_line_display_text(name) else {
+            return;
+        };
+        let name = crate::display::truncate_chars(&name, CHILD_PREVIEW_TOOL_NAME_MAX_CHARS);
+        if let Some(index) = self.tools.iter().position(|existing| existing == &name) {
+            self.tools.remove(index);
+        }
+        self.tools.push_back(name);
+        while self.tools.len() > CHILD_PREVIEW_MAX_TOOL_NAMES {
+            self.tools.pop_front();
+        }
+    }
+
+    fn byte_len(&self) -> usize {
+        self.thinking.text.len()
+            + self.answer.text.len()
+            + self.tools.iter().map(String::len).sum::<usize>()
+    }
+
+    fn render_lines(&self, show_thinking: bool) -> Vec<String> {
+        let mut lines = Vec::new();
+        if show_thinking {
+            for (index, line) in self
+                .thinking
+                .tail_lines(CHILD_PREVIEW_MAX_THINKING_LINES)
+                .into_iter()
+                .enumerate()
+            {
+                let prefix = if index == 0 { "  thinking: " } else { "  " };
+                lines.push(format!("{prefix}{line}"));
+            }
+        }
+        for line in self
+            .answer
+            .tail_lines(CHILD_PREVIEW_MAX_ANSWER_LINES)
+            .into_iter()
+        {
+            lines.push(format!("  {line}"));
+        }
+        if !self.tools.is_empty() {
+            let tools = self.tools.iter().cloned().collect::<Vec<_>>().join(" · ");
+            lines.push(format!("  tools: {tools}"));
+        }
+        if lines.len() > CHILD_PREVIEW_MAX_LINES {
+            let skip = lines.len() - CHILD_PREVIEW_MAX_LINES;
+            lines.drain(..skip);
+        }
+        lines
+    }
+}
+
 #[derive(Default)]
 struct TranscriptStreams {
     next_block: u64,
@@ -3213,6 +3353,10 @@ fn tool_status_marker(status: ToolPresentationStatus, frame: usize) -> &'static 
     }
 }
 
+fn tool_duration_seconds(duration_ms: u64) -> String {
+    format!("{} s", status_format::seconds(duration_ms))
+}
+
 fn tool_header_styled(presentation: &ToolPresentation, frame: usize) -> StyledText {
     let state_style = tool_state_style(presentation.status);
     let separator_style = Style::default().fg(Color::DarkGray);
@@ -3243,7 +3387,7 @@ fn tool_header_styled(presentation: &ToolPresentation, frame: usize) -> StyledTe
     }
     if let Some(duration_ms) = presentation.duration_ms {
         rendered.push(" · ", separator_style);
-        rendered.push(&format!("{duration_ms} ms"), subdued_style);
+        rendered.push(&tool_duration_seconds(duration_ms), subdued_style);
     }
     if presentation.truncated && presentation.mode != ToolPresentationMode::Reference {
         rendered.push(" · ", separator_style);
@@ -3275,14 +3419,17 @@ fn paint_live_tool_spinner(line: &mut Line<'static>, frame: &str) -> bool {
 fn tool_presentation_block_lines(
     presentation: &ToolPresentation,
     show_tool_output: bool,
+    show_reference_ids: bool,
 ) -> Vec<(String, LineKind)> {
     let failed = presentation.status == ToolPresentationStatus::Failed;
     let body_kind = if failed { LineKind::Error } else { LineKind::Text };
     let mut rendered = Vec::new();
     match presentation.mode {
         ToolPresentationMode::Reference => {
-            for child in crate::display::tool_reference_ids(presentation) {
-                rendered.push((format!("  child: {child}"), LineKind::Text));
+            if show_reference_ids {
+                for child in crate::display::tool_reference_ids(presentation) {
+                    rendered.push((format!("  child: {child}"), LineKind::Text));
+                }
             }
         }
         ToolPresentationMode::Inline => {
@@ -3323,9 +3470,45 @@ fn tool_presentation_block_lines(
     rendered
 }
 
+fn tool_single_child_reference(presentation: &ToolPresentation) -> Option<&AgentId> {
+    let mut references = presentation.references.iter();
+    match references.next() {
+        Some(ToolReference::Subagent { child_agent_id }) if references.next().is_none() => {
+            Some(child_agent_id)
+        }
+        _ => None,
+    }
+}
+
+fn child_preview_wrapped_lines(text: &str, width: usize) -> Vec<Line<'static>> {
+    let style = Style::default()
+        .fg(Color::DarkGray)
+        .add_modifier(Modifier::DIM);
+    let styled = styled_plain_text(text, style);
+    wrap_styled_ranges(&styled, width)
+        .into_iter()
+        .filter(|range| !styled.text[range.clone()].trim().is_empty())
+        .map(|range| {
+            let spans = styled
+                .spans
+                .iter()
+                .filter_map(|span| {
+                    let start = span.start.max(range.start);
+                    let end = span.end.min(range.end);
+                    (start < end).then(|| {
+                        Span::styled(styled.text[start..end].to_string(), span.style)
+                    })
+                })
+                .collect::<Vec<_>>();
+            Line::from(spans)
+        })
+        .collect()
+}
+
 fn make_tool_block_lines(
     presentation: &ToolPresentation,
     show_tool_output: bool,
+    show_reference_ids: bool,
     block: u64,
     display_order: (u64, u8),
 ) -> Vec<TuiLine> {
@@ -3344,9 +3527,10 @@ fn make_tool_block_lines(
         0,
         display_order,
     )];
-    for (index, (text, kind)) in tool_presentation_block_lines(presentation, show_tool_output)
-        .into_iter()
-        .enumerate()
+    for (index, (text, kind)) in
+        tool_presentation_block_lines(presentation, show_tool_output, show_reference_ids)
+            .into_iter()
+            .enumerate()
     {
         let styled = styled_plain_text(&text, kind.style());
         lines.push(make_formatted_tool_line(
@@ -3410,12 +3594,14 @@ fn append_new_tool_block(
     streams: &mut TranscriptStreams,
     presentation: &ToolPresentation,
     show_tool_output: bool,
+    show_reference_ids: bool,
 ) -> u64 {
     streams.next_block += 1;
     let block = streams.next_block;
     let block_lines = make_tool_block_lines(
         presentation,
         show_tool_output,
+        show_reference_ids,
         block,
         (block, 0),
     );
@@ -3430,6 +3616,7 @@ fn merge_tool_presentation_in(
     streams: &mut TranscriptStreams,
     presentation: &ToolPresentation,
     show_tool_output: bool,
+    show_reference_ids: bool,
     root_only: bool,
     live: bool,
     templates: &[String],
@@ -3467,6 +3654,7 @@ fn merge_tool_presentation_in(
         let replacement = make_tool_block_lines(
             presentation,
             show_tool_output,
+            show_reference_ids,
             block,
             display_order,
         );
@@ -3474,7 +3662,13 @@ fn merge_tool_presentation_in(
             streams.display_order.take();
             return true;
         }
-        let block = append_new_tool_block(lines, streams, presentation, show_tool_output);
+        let block = append_new_tool_block(
+            lines,
+            streams,
+            presentation,
+            show_tool_output,
+            show_reference_ids,
+        );
         if let Some(state) = streams.tool_executions.get_mut(&presentation.execution_id) {
             state.block = block;
         }
@@ -3484,7 +3678,13 @@ fn merge_tool_presentation_in(
     let footer = metrics
         .as_ref()
         .and_then(|metrics| format_turn_footer(metrics, templates));
-    let block = append_new_tool_block(lines, streams, presentation, show_tool_output);
+    let block = append_new_tool_block(
+        lines,
+        streams,
+        presentation,
+        show_tool_output,
+        show_reference_ids,
+    );
     streams.tool_executions.insert(
         presentation.execution_id.clone(),
         ToolExecutionState {
@@ -3502,6 +3702,7 @@ fn rerender_tool_blocks(
     lines: &mut Vec<TuiLine>,
     streams: &mut TranscriptStreams,
     show_tool_output: bool,
+    show_reference_ids: bool,
 ) {
     let blocks = streams
         .tool_executions
@@ -3513,6 +3714,7 @@ fn rerender_tool_blocks(
         let replacement = make_tool_block_lines(
             &presentation,
             show_tool_output,
+            show_reference_ids,
             block,
             display_order,
         );
@@ -3974,6 +4176,7 @@ fn append_dialog_message(
                     streams,
                     &presentation,
                     show_tool_output,
+                    false,
                     root_only_tools,
                     false,
                     templates,
@@ -4127,6 +4330,7 @@ fn merge_transcript_prefix(
             let replacement = make_tool_block_lines(
                 &prefix_state.presentation,
                 show_tool_output,
+                false,
                 block,
                 display_order,
             );
@@ -4449,7 +4653,10 @@ fn render_tool_overlay(overlay: &ToolOverlay) -> StyledText {
                     (
                         format!(
                             "{marker}{}",
-                            crate::display::tool_presentation_list_line(row)
+                            crate::display::tool_presentation_list_line_with_duration(
+                                row,
+                                tool_duration_seconds,
+                            )
                         ),
                         style,
                     )
@@ -4623,6 +4830,8 @@ struct TuiModel {
     subagent_inspection: Option<subagent_inspection::SubagentInspection>,
     subagent_summaries: Vec<SubagentSummary>,
     tool_summaries: Vec<ToolPresentation>,
+    child_previews: HashMap<ChildPreviewKey, ChildPreview>,
+    child_preview_order: VecDeque<ChildPreviewKey>,
     hidden_notifications: Vec<String>,
     notification_grouping: NotificationGrouping,
     filter_anchor: Option<transcript_reading::TranscriptAnchor>,
@@ -4695,6 +4904,8 @@ impl TuiModel {
             subagent_inspection: None,
             subagent_summaries: Vec::new(),
             tool_summaries: Vec::new(),
+            child_previews: HashMap::new(),
+            child_preview_order: VecDeque::new(),
             hidden_notifications: config.hidden_notifications.clone(),
             notification_grouping: config.notification_grouping,
             filter_anchor: None,
@@ -4809,17 +5020,19 @@ impl TuiModel {
 
     fn refresh_tool_output_blocks(&mut self) {
         let show_tool_output = self.show_tool_output;
-        rerender_tool_blocks(&mut self.lines, &mut self.streams, show_tool_output);
+        rerender_tool_blocks(&mut self.lines, &mut self.streams, show_tool_output, false);
         rerender_tool_blocks(
             &mut self.global_transcript.lines,
             &mut self.global_transcript.streams,
             show_tool_output,
+            false,
         );
         for transcript in self.session_transcripts.values_mut() {
             rerender_tool_blocks(
                 &mut transcript.lines,
                 &mut transcript.streams,
                 show_tool_output,
+                false,
             );
         }
         if let Some(inspection) = self.subagent_inspection.as_mut() {
@@ -4827,6 +5040,7 @@ impl TuiModel {
                 &mut inspection.transcript.lines,
                 &mut inspection.transcript.streams,
                 show_tool_output,
+                true,
             );
         }
         self.projection.invalidate();
@@ -5621,6 +5835,7 @@ impl TuiModel {
                 &mut self.streams,
                 presentation,
                 show_tool_output,
+                false,
                 true,
                 true,
                 &self.turn_footer,
@@ -5639,6 +5854,7 @@ impl TuiModel {
                 &mut transcript.streams,
                 presentation,
                 show_tool_output,
+                false,
                 true,
                 true,
                 &self.turn_footer,
@@ -5648,6 +5864,79 @@ impl TuiModel {
         }
     }
 
+    fn write_child_preview(
+        &mut self,
+        session_id: &SessionId,
+        execution_id: &str,
+        child_agent_id: &AgentId,
+        fragment: ChildPreviewFragment<'_>,
+    ) -> bool {
+        let empty = match fragment {
+            ChildPreviewFragment::Thinking(text)
+            | ChildPreviewFragment::Answer(text)
+            | ChildPreviewFragment::Tool(text) => text.is_empty(),
+        };
+        if empty || execution_id.is_empty() || child_agent_id.0.is_empty() {
+            return false;
+        }
+        let key = ChildPreviewKey {
+            session_id: session_id.0.clone(),
+            execution_id: execution_id.to_string(),
+            child_agent_id: child_agent_id.0.clone(),
+        };
+        self.child_previews
+            .entry(key.clone())
+            .or_default()
+            .append(fragment);
+        self.child_preview_order
+            .retain(|candidate| candidate != &key);
+        self.child_preview_order.push_back(key);
+        self.trim_child_preview_capacity();
+        self.projection.invalidate();
+        true
+    }
+
+    fn clear_child_preview(
+        &mut self,
+        session_id: &SessionId,
+        execution_id: &str,
+        child_agent_id: &AgentId,
+    ) -> bool {
+        let key = ChildPreviewKey {
+            session_id: session_id.0.clone(),
+            execution_id: execution_id.to_string(),
+            child_agent_id: child_agent_id.0.clone(),
+        };
+        let removed = self.child_previews.remove(&key).is_some();
+        if removed {
+            self.child_preview_order
+                .retain(|candidate| candidate != &key);
+            self.projection.invalidate();
+        }
+        removed
+    }
+
+    fn trim_child_preview_capacity(&mut self) {
+        while self.child_previews.len() > MAX_CHILD_PREVIEWS {
+            let Some(oldest) = self.child_preview_order.pop_front() else {
+                break;
+            };
+            self.child_previews.remove(&oldest);
+        }
+        while self.child_previews.len() > 1
+            && self
+                .child_previews
+                .values()
+                .map(ChildPreview::byte_len)
+                .sum::<usize>()
+                > MAX_CHILD_PREVIEW_BYTES
+        {
+            let Some(oldest) = self.child_preview_order.pop_front() else {
+                break;
+            };
+            self.child_previews.remove(&oldest);
+        }
+    }
 
     fn push_thinking_for_session(
         &mut self,
@@ -5847,6 +6136,17 @@ impl TuiModel {
             self.focus_session(None);
         }
         self.session_transcripts.remove(&session_id.0);
+        if self
+            .child_previews
+            .keys()
+            .any(|key| key.session_id == session_id.0)
+        {
+            self.child_previews
+                .retain(|key, _| key.session_id != session_id.0);
+            self.child_preview_order
+                .retain(|key| key.session_id != session_id.0);
+            self.projection.invalidate();
+        }
     }
 
     fn seed_session_history(
@@ -7282,6 +7582,38 @@ impl TuiModel {
                     .map(|footer| (state.block, footer))
             })
             .collect::<HashMap<u64, &StyledText>>();
+        let child_previews_by_block = if self.show_tool_output {
+            self.focused_session_id
+                .as_deref()
+                .map(|session| {
+                    self.streams
+                        .tool_executions
+                        .iter()
+                        .filter_map(|(execution_id, state)| {
+                            let presentation = &state.presentation;
+                            if !presentation.is_root
+                                || presentation.session_id.0.as_str() != session
+                                || presentation.mode != ToolPresentationMode::Reference
+                                || presentation.status != ToolPresentationStatus::Running
+                            {
+                                return None;
+                            }
+                            let child = tool_single_child_reference(presentation)?;
+                            let key = ChildPreviewKey {
+                                session_id: session.to_string(),
+                                execution_id: execution_id.clone(),
+                                child_agent_id: child.0.clone(),
+                            };
+                            let preview = self.child_previews.get(&key)?;
+                            let lines = preview.render_lines(self.show_thinking);
+                            (!lines.is_empty()).then_some((state.block, lines))
+                        })
+                        .collect::<HashMap<u64, Vec<String>>>()
+                })
+                .unwrap_or_default()
+        } else {
+            HashMap::new()
+        };
         let ordered = self.streams.display_order.get_or_init(|| {
             if self.lines.windows(2).all(|pair| pair[0].display_order <= pair[1].display_order) {
                 Vec::new()
@@ -7518,6 +7850,23 @@ impl TuiModel {
                         || Line::from(vec![Span::styled(text, transcript_line_style(line))]),
                     );
                     *emitted += 1;
+                }
+            }
+            if line.source_line == 0 {
+                if let Some(preview_lines) = child_previews_by_block.get(&block) {
+                    for text in preview_lines {
+                        for row in child_preview_wrapped_lines(text, width) {
+                            push_projected_transcript_row(
+                                &mut visual_lines,
+                                &mut active_user,
+                                &mut last_is_layout,
+                                block,
+                                0,
+                                false,
+                                || row,
+                            );
+                        }
+                    }
                 }
             }
             if line.answer && answer_visible {
@@ -8083,17 +8432,16 @@ impl TuiModel {
         let Some(popup) = self.completion_popup() else {
             return;
         };
-        let content = transcript_reading::horizontal_content_area(transcript_area);
         let available = transcript_area.height;
-        if available == 0 || content.width == 0 {
+        if available == 0 || transcript_area.width == 0 {
             return;
         }
 
-        let bordered = available >= 3;
+        let bordered = available >= 3 && transcript_area.width >= 3;
         let inner_width = if bordered {
-            usize::from(content.width.saturating_sub(2))
+            usize::from(transcript_area.width.saturating_sub(2))
         } else {
-            usize::from(content.width)
+            usize::from(transcript_area.width)
         };
         let wrap_width = inner_width.max(1);
         let hint_base_style = if popup.candidates.is_empty() {
@@ -8185,11 +8533,11 @@ impl TuiModel {
         };
         let height = (desired_height.min(usize::from(available)) as u16).max(1);
         let popup_area = ratatui::layout::Rect::new(
-            content.x,
+            transcript_area.x,
             transcript_area
                 .y
                 .saturating_add(transcript_area.height.saturating_sub(height)),
-            content.width,
+            transcript_area.width,
             height,
         );
         frame.render_widget(Clear, popup_area);
@@ -8666,6 +9014,43 @@ impl<B: Backend + Send> Surface for TuiSurface<B> {
         if changed
             && self.model.transcript_overlay_clear()
             && self.model.route_is_focused(session_id)
+        {
+            self.draw()?;
+        }
+        Ok(())
+    }
+
+    async fn write_child_preview(
+        &mut self,
+        session_id: &SessionId,
+        execution_id: &str,
+        child_agent_id: &AgentId,
+        fragment: ChildPreviewFragment<'_>,
+    ) -> CoreResult<()> {
+        let changed = self
+            .model
+            .write_child_preview(session_id, execution_id, child_agent_id, fragment);
+        if changed
+            && self.model.transcript_overlay_clear()
+            && self.model.focused_session_id.as_deref() == Some(session_id.0.as_str())
+        {
+            self.draw()?;
+        }
+        Ok(())
+    }
+
+    async fn clear_child_preview(
+        &mut self,
+        session_id: &SessionId,
+        execution_id: &str,
+        child_agent_id: &AgentId,
+    ) -> CoreResult<()> {
+        let changed = self
+            .model
+            .clear_child_preview(session_id, execution_id, child_agent_id);
+        if changed
+            && self.model.transcript_overlay_clear()
+            && self.model.focused_session_id.as_deref() == Some(session_id.0.as_str())
         {
             self.draw()?;
         }
@@ -11270,7 +11655,7 @@ mod tests {
             &default_templates,
         )
         .expect("default items include available metrics");
-        assert_eq!(default_footer.text, "out 7 · 1 s · ~14.0 tps");
+        assert_eq!(default_footer.text, "out 7 · 1.000 s · ~14.0 tps");
         let buffer = render_buffer_at(&mut visible_model, 20, 12);
         let rows = (0..buffer.area.height)
             .map(|row| content_row_text(&buffer, row))
@@ -11286,6 +11671,52 @@ mod tests {
         assert_eq!(footer_row, answer_row + 2);
         assert_eq!(rows[footer_row + 1], "tokens");
         assert_eq!(rows[footer_row + 2], "");
+    }
+
+    #[test]
+    fn turn_footer_applies_protocol_display_formats_per_occurrence() {
+        let session_id = SessionId::new("footer-format-session");
+        let agent_id = AgentId::new("footer-format-agent");
+        let turn_id = TurnId::new("footer-format-turn");
+        let anchor = root_anchor(
+            &session_id,
+            &agent_id,
+            &turn_id,
+            "footer-format-record",
+            TurnDisplayAnchorKind::FinalReply,
+        );
+        let mut metrics = footer_metrics(&anchor, 1500);
+        metrics.record.duration_ms = 42;
+        metrics.record.completed_at_ms = 1_700_000_000_000;
+        metrics.record.totals.uncached_input_tokens = rcode_protocol::TurnMetricCount {
+            known_sum: 12_345,
+            reported_responses: 1,
+            overflowed: false,
+        };
+        metrics.record.totals.cache_read_input_tokens = rcode_protocol::TurnMetricCount {
+            known_sum: 7_654,
+            reported_responses: 1,
+            overflowed: false,
+        };
+        let templates = vec![
+            "{turn_uncached_input_tokens|grouped}".to_string(),
+            "out {turn_output_tokens|compact}".to_string(),
+            "{turn_output_tokens|raw}".to_string(),
+            "cached {turn_cache_read_input_tokens|compact}".to_string(),
+            "{turn_duration_seconds} s".to_string(),
+            "{turn_duration_ms} s".to_string(),
+            "{turn_duration_ms|ms} ms".to_string(),
+            "{turn_duration_ms|raw} ms".to_string(),
+            "{turn_completed_at_ms|yyyy/MM/dd HH:mm:ss.SSS|UTC}".to_string(),
+            "{turn_duration_ms|bogus}".to_string(),
+            "{turn_total_tokens}".to_string(),
+        ];
+        let footer = format_turn_footer(&metrics, &templates)
+            .expect("known metrics render with client-side formats");
+        assert_eq!(
+            footer.text,
+            "12,345 · out 1.5K · 1500 · cached 7.7K · 0.042 s · 0.042 s · 42 ms · 42 ms · 2023/11/14 22:13:20.000 · 42"
+        );
     }
 
     #[test]
@@ -11330,7 +11761,7 @@ mod tests {
 
         assert_eq!(
             transcript_text(&model, 18),
-            vec!["answer", "", "out 7 · 1 s", ""]
+            vec!["answer", "", "out 7 · 1.000 s", ""]
         );
         let styles = transcript_styles(&model);
         let footer_styles = styles
@@ -11365,7 +11796,7 @@ mod tests {
             "explicit reset clears the base footer color: {spans:?}"
         );
         let unmeasured_buffer = render_buffer_at(&mut model, 18, 12);
-        for (row, expected) in ["answer", "", "out 7 · 1 s", ""].into_iter().enumerate() {
+        for (row, expected) in ["answer", "", "out 7 · 1.000 s", ""].into_iter().enumerate() {
             assert_eq!(
                 content_row_text(&unmeasured_buffer, row as u16),
                 expected
@@ -11379,14 +11810,14 @@ mod tests {
         );
         assert_eq!(
             transcript_text(&model, 18),
-            vec!["answer", "", "out 7 · 1 s ·", "~14.0 tps", ""]
+            vec!["answer", "", "out 7 · 1.000 s ·", "~14.0 tps", ""]
         );
         let measured_buffer = render_buffer_at(&mut model, 18, 12);
         for (row, expected) in [
             "answer",
             "",
-            "out 7 · 1 s ·",
-            "~14.0 tps",
+            "out 7 · 1.000 s",
+            "· ~14.0 tps",
             "",
         ]
         .into_iter()
@@ -11756,7 +12187,7 @@ mod tests {
         let rows = transcript_text(&model, 80);
         assert_eq!(
             rows.iter()
-                .filter(|line| line.as_str() == "✗ resume_subagent · failed · 52 ms")
+                .filter(|line| line.as_str() == "✗ resume_subagent · failed · 0.052 s")
                 .count(),
             1
         );
@@ -13196,6 +13627,280 @@ mod tests {
     }
 
     #[test]
+    fn running_reference_shows_muted_live_child_preview_and_respects_visibility() {
+        let mut config = CliConfig::default();
+        config.show_tool_output = true;
+        config.show_thinking = true;
+        let session = SessionId::new("preview-tui");
+        let child = AgentId::new("child-preview-123");
+        let mut model = TuiModel::new(&config);
+        model.focus_session(Some(&session));
+        let mut presentation = tool_presentation_snapshot(
+            &session,
+            "exec-preview",
+            "call-preview",
+            0,
+            ToolPresentationMode::Reference,
+            ToolPresentationStatus::Running,
+            None,
+        );
+        presentation.name = "launch_subagent".to_string();
+        presentation.title = "Launch".to_string();
+        presentation.references = vec![ToolReference::Subagent {
+            child_agent_id: child.clone(),
+        }];
+        assert!(model.write_tool_presentation(Some(&session), &presentation, true));
+        assert!(model.write_child_preview(
+            &session,
+            "exec-preview",
+            &child,
+            ChildPreviewFragment::Thinking("plan alpha\nplan beta\nplan gamma"),
+        ));
+        assert!(model.write_child_preview(
+            &session,
+            "exec-preview",
+            &child,
+            ChildPreviewFragment::Answer("draft one\ndraft two\ndraft three\ndraft four"),
+        ));
+        for tool in ["read_file", "search", "read_file"] {
+            assert!(model.write_child_preview(
+                &session,
+                "exec-preview",
+                &child,
+                ChildPreviewFragment::Tool(tool),
+            ));
+        }
+
+        let output = transcript_text(&model, 80).join("\n");
+        assert!(!output.contains("child-preview-123"));
+        assert!(!output.contains("child: "));
+        assert!(output.contains("thinking: plan beta"));
+        assert!(output.contains("plan gamma"));
+        assert!(!output.contains("plan alpha"));
+        assert!(output.contains("draft two"));
+        assert!(!output.contains("draft one"));
+        assert!(output.contains("draft four"));
+        assert!(output.contains("tools: search · read_file"));
+        assert!(model.lines.iter().all(|line| {
+            !line.text.contains("draft four")
+                && !line.text.contains("plan gamma")
+                && !line.text.contains("tools: search")
+        }));
+        let visual = model.transcript_visual_lines(80);
+        let preview_spans = visual
+            .iter()
+            .flat_map(|line| &line.spans)
+            .filter(|span| {
+                span.content.contains("draft four")
+                    || span.content.contains("plan gamma")
+                    || span.content.contains("tools:")
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(preview_spans.len(), 3);
+        for span in preview_spans {
+            assert_eq!(span.style.fg, Some(Color::DarkGray));
+            assert!(span.style.add_modifier.contains(Modifier::DIM));
+        }
+
+        model.show_thinking = false;
+        model.projection.invalidate();
+        let hidden_thinking = transcript_text(&model, 80).join("\n");
+        assert!(!hidden_thinking.contains("thinking:"));
+        assert!(!hidden_thinking.contains("plan gamma"));
+        assert!(hidden_thinking.contains("draft four"));
+        assert!(hidden_thinking.contains("tools: search"));
+
+        model.show_thinking = true;
+        model.projection.invalidate();
+        config.show_tool_output = false;
+        model.set_config(&config, &SharedFrontendTemplates::default(), false);
+        let hidden_output = transcript_text(&model, 80).join("\n");
+        assert!(hidden_output.contains("Launch"));
+        assert!(!hidden_output.contains("draft four"));
+        assert!(!hidden_output.contains("plan gamma"));
+        assert!(!hidden_output.contains("tools:"));
+
+        config.show_tool_output = true;
+        model.set_config(&config, &SharedFrontendTemplates::default(), false);
+        assert!(transcript_text(&model, 80)
+            .join("\n")
+            .contains("draft four"));
+        assert!(model.clear_child_preview(&session, "exec-preview", &child));
+        let cleared = transcript_text(&model, 80).join("\n");
+        assert!(!cleared.contains("draft four"));
+        assert!(!cleared.contains("plan gamma"));
+        assert!(cleared.contains("Launch"));
+    }
+
+    #[test]
+    fn reference_preview_truncates_bounds_and_retires_on_settlement_or_forget() {
+        let mut config = CliConfig::default();
+        config.show_tool_output = true;
+        config.show_thinking = true;
+        let session = SessionId::new("preview-bounds");
+        let child = AgentId::new("child-bounds");
+        let mut model = TuiModel::new(&config);
+        model.focus_session(Some(&session));
+        let mut presentation = tool_presentation_snapshot(
+            &session,
+            "exec-bounds",
+            "call-bounds",
+            0,
+            ToolPresentationMode::Reference,
+            ToolPresentationStatus::Running,
+            None,
+        );
+        presentation.references = vec![ToolReference::Subagent {
+            child_agent_id: child.clone(),
+        }];
+        assert!(model.write_tool_presentation(Some(&session), &presentation, true));
+        let long = format!("oldest-marker {}recent tail", "x".repeat(600));
+        assert!(model.write_child_preview(
+            &session,
+            "exec-bounds",
+            &child,
+            ChildPreviewFragment::Answer(&long),
+        ));
+        let truncated = transcript_text(&model, 80).join("\n");
+        assert!(truncated.contains("recent tail"));
+        assert!(!truncated.contains("oldest-marker"));
+        assert!(model.write_child_preview(
+            &session,
+            "exec-bounds",
+            &child,
+            ChildPreviewFragment::Answer(
+                "\nrecent line two\nrecent line three\nrecent line four",
+            ),
+        ));
+        let tailed = transcript_text(&model, 80);
+        assert!(tailed.join("\n").contains("recent line four"));
+        assert!(!tailed.join("\n").contains("recent tail"));
+        assert!(tailed.len() <= 5, "preview rows stay bounded: {tailed:?}");
+
+        let mut bounded = TuiModel::new(&config);
+        for index in 0..(MAX_CHILD_PREVIEWS + 4) {
+            let other_session = SessionId::new(format!("other-preview-{index}"));
+            let other_child = AgentId::new(format!("other-child-{index}"));
+            let thinking = "t".repeat(400);
+            let answer = "a".repeat(400);
+            assert!(bounded.write_child_preview(
+                &other_session,
+                "exec",
+                &other_child,
+                ChildPreviewFragment::Thinking(&thinking),
+            ));
+            assert!(bounded.write_child_preview(
+                &other_session,
+                "exec",
+                &other_child,
+                ChildPreviewFragment::Answer(&answer),
+            ));
+        }
+        assert!(bounded.child_previews.len() <= MAX_CHILD_PREVIEWS);
+        let total_bytes = bounded
+            .child_previews
+            .values()
+            .map(ChildPreview::byte_len)
+            .sum::<usize>();
+        assert!(total_bytes <= MAX_CHILD_PREVIEW_BYTES, "{total_bytes}");
+
+        let mut settled = presentation.clone();
+        settled.revision = 1;
+        settled.status = ToolPresentationStatus::Succeeded;
+        settled.duration_ms = Some(12);
+        assert!(model.write_tool_presentation(Some(&session), &settled, true));
+        let settled_text = transcript_text(&model, 80).join("\n");
+        assert!(settled_text.contains("0.012 s"));
+        assert!(!settled_text.contains("recent line four"));
+        assert!(model.clear_child_preview(&session, "exec-bounds", &child));
+
+        let parked = SessionId::new("preview-parked");
+        let parked_child = AgentId::new("parked-child");
+        assert!(model.write_child_preview(
+            &parked,
+            "exec-parked",
+            &parked_child,
+            ChildPreviewFragment::Answer("parked text"),
+        ));
+        assert!(model
+            .child_previews
+            .keys()
+            .any(|key| key.session_id == parked.0));
+        model.forget_session(&parked);
+        assert!(!model
+            .child_previews
+            .keys()
+            .any(|key| key.session_id == parked.0));
+    }
+
+    #[test]
+    fn child_preview_updates_preserve_reading_anchor() {
+        let mut config = CliConfig::default();
+        config.show_tool_output = true;
+        let session = SessionId::new("preview-anchor");
+        let child = AgentId::new("child-anchor");
+        let mut model = TuiModel::new(&config);
+        model.focus_session(Some(&session));
+        let mut running = tool_presentation_snapshot(
+            &session,
+            "exec-anchor",
+            "call-anchor",
+            0,
+            ToolPresentationMode::Reference,
+            ToolPresentationStatus::Running,
+            None,
+        );
+        running.references = vec![ToolReference::Subagent {
+            child_agent_id: child.clone(),
+        }];
+        assert!(model.write_tool_presentation(Some(&session), &running, true));
+        assert!(model.write_child_preview(
+            &session,
+            "exec-anchor",
+            &child,
+            ChildPreviewFragment::Answer("first"),
+        ));
+        let after = tool_presentation_snapshot(
+            &session,
+            "exec-after",
+            "call-after",
+            1,
+            ToolPresentationMode::Collapsible,
+            ToolPresentationStatus::Succeeded,
+            None,
+        );
+        assert!(model.write_tool_presentation(Some(&session), &after, true));
+        let after_block = model
+            .streams
+            .tool_executions
+            .get("exec-after")
+            .expect("second tool block")
+            .block;
+        let (_, _, rows, _, _) = model.transcript_visual_projection(80, None, None, None);
+        let target = rows
+            .iter()
+            .filter_map(|row| row.anchor)
+            .find(|anchor| anchor.block == after_block)
+            .expect("reading anchor on later tool row");
+
+        assert!(model.write_child_preview(
+            &session,
+            "exec-anchor",
+            &child,
+            ChildPreviewFragment::Answer("\nsecond\nthird\nfourth"),
+        ));
+        let (_, _, window, matched, _) =
+            model.transcript_visual_projection(80, None, Some(target), None);
+        assert!(matched.is_some());
+        assert!(window.iter().any(|row| row.anchor == Some(target)));
+        assert!(model.clear_child_preview(&session, "exec-anchor", &child));
+        let (_, _, window, matched, _) =
+            model.transcript_visual_projection(80, None, Some(target), None);
+        assert!(matched.is_some());
+        assert!(window.iter().any(|row| row.anchor == Some(target)));
+    }
+
+    #[test]
     fn failed_collapsible_tool_presentation_hides_body_preview() {
         let mut config = CliConfig::default();
         config.show_tool_output = true;
@@ -13331,7 +14036,7 @@ mod tests {
             let text = content_row_text(&buffer, row);
             assert!(
                 text.starts_with(&format!(
-                    "{marker} Read file · read_file · {status} · read a file · 12 ms"
+                    "{marker} Read file · read_file · {status} · read a file · 0.012 s"
                 )),
                 "{name} header: {text:?}"
             );
@@ -13355,7 +14060,7 @@ mod tests {
             assert_eq!(summary_cell.fg, Color::Reset);
             assert!(!summary_cell.modifier.contains(Modifier::BOLD));
             assert!(!summary_cell.modifier.contains(Modifier::DIM));
-            let duration_cell = buffer.cell((1 + cell_col("12 ms"), row)).expect("duration cell");
+            let duration_cell = buffer.cell((1 + cell_col("0.012 s"), row)).expect("duration cell");
             assert_eq!(duration_cell.fg, Color::DarkGray);
             assert!(duration_cell.modifier.contains(Modifier::DIM));
         }
@@ -13483,7 +14188,7 @@ mod tests {
             .find(|row| row.contains("Read file"))
             .expect("running tool header is visible")
             .clone();
-        assert!(initial_header.starts_with("⠋ Read file · read_file · running · read a file · 5 ms"));
+        assert!(initial_header.starts_with("⠋ Read file · read_file · running · read a file · 0.005 s"));
         let suffix: String = initial_header.chars().skip(1).collect();
         let cached_text = surface
             .model
@@ -13533,7 +14238,7 @@ mod tests {
         let terminal_rows = surface_rows(&surface);
         assert!(terminal_rows
             .iter()
-            .any(|row| row.starts_with("✓ Read file · read_file · succeeded · read a file · 5 ms")));
+            .any(|row| row.starts_with("✓ Read file · read_file · succeeded · read a file · 0.005 s")));
         surface.tick_tool_animation().expect("inactive tick is a no-op");
         assert_eq!(surface_rows(&surface), terminal_rows);
     }
@@ -15235,6 +15940,49 @@ mod tests {
     }
 
     #[test]
+    fn status_templates_apply_protocol_display_formats_per_occurrence() {
+        let config = CliConfig::default();
+        let mut shared = SharedFrontendTemplates::default();
+        shared.top_status_bar.clear();
+        shared.status_bar = vec![
+            "{input_tokens|grouped}".to_string(),
+            "{input_tokens|compact}".to_string(),
+            "{output_tokens|compact}".to_string(),
+            "{last_root_turn_duration_ms} s".to_string(),
+            "{last_root_turn_completed_at_ms|yyyy-MM-dd HH:mm:ss.SSS|UTC}".to_string(),
+            "{session|compact}".to_string(),
+            "{model|compact}".to_string(),
+            "{unknown|compact}".to_string(),
+            "{live_session_count|compact}".to_string(),
+        ];
+        let status_items = BTreeMap::from([
+            ("input_tokens".to_string(), "1234".to_string()),
+            ("output_tokens".to_string(), "≥1999".to_string()),
+            ("last_root_turn_duration_ms".to_string(), "42".to_string()),
+            (
+                "last_root_turn_completed_at_ms".to_string(),
+                "1709210096789".to_string(),
+            ),
+            ("session".to_string(), "1234".to_string()),
+            ("model".to_string(), "{bold} literal".to_string()),
+            ("live_session_count".to_string(), "0".to_string()),
+        ]);
+        let mut model = TuiModel::new_with_templates(&config, &shared);
+        apply_test_view_with_shared_status(
+            &mut model,
+            &config,
+            &shared,
+            &[],
+            &[],
+            false,
+            &status_items,
+        );
+        let buffer = render_buffer_at(&mut model, 120, 8);
+        let expected = "1,234 · 1.2K · ≥1.9K · 0.042 s · 2024-02-29 12:34:56.789 · 1234 · {bold} literal · 0";
+        assert_eq!(buffer_row_text(&buffer, 6).trim(), expected);
+    }
+
+    #[test]
     fn compact_layout_preserves_bottom_before_top_and_divider() {
         let config = CliConfig::default();
         let mut shared = SharedFrontendTemplates::default();
@@ -15746,12 +16494,49 @@ mod tests {
         let mut model = TuiModel::new(&config);
         type_input(&mut model, "/help");
         let hint = model.completion_popup().expect("help hint popup").hint;
-        let wrapped_hint = wrap_str_words(&hint, 14);
+        let wrapped_hint = wrap_str_words(&hint, 16);
         assert!(wrapped_hint.len() > 1);
 
         let buffer = render_buffer_at(&mut model, 18, 16);
         for line in wrapped_hint {
             assert!((0..buffer.area.height).any(|y| buffer_row_text(&buffer, y).contains(line)));
+        }
+    }
+
+    #[test]
+    fn prompt_menu_keeps_content_visible_without_borders_at_width_one_or_two() {
+        let config = CliConfig::default();
+        for width in [1u16, 2] {
+            let mut shared = SharedFrontendTemplates::default();
+            shared.top_status_bar.clear();
+            shared.status_bar.clear();
+            let mut model = TuiModel::new_with_templates(&config, &shared);
+            type_input(&mut model, "/help");
+            let hint = model.completion_popup().expect("help hint popup").hint;
+            let wrapped = wrap_str_words(&hint, usize::from(width));
+            let buffer = render_buffer_at(&mut model, width, 16);
+            let popup_rows = (0..9u16)
+                .map(|y| buffer_row_text(&buffer, y))
+                .collect::<Vec<_>>();
+            let expected = wrapped
+                .iter()
+                .copied()
+                .filter(|line| !line.trim().is_empty())
+                .take(8)
+                .collect::<Vec<_>>();
+            assert!(!expected.is_empty());
+            for line in expected {
+                assert!(
+                    popup_rows.iter().any(|row| row.contains(line)),
+                    "hint content {line:?} stays visible at width {width}: {popup_rows:?}"
+                );
+            }
+            assert!(
+                popup_rows
+                    .iter()
+                    .all(|row| !row.chars().any(|ch| matches!(ch, '│' | '┌' | '┐' | '└' | '┘'))),
+                "side borders are omitted at width {width}: {popup_rows:?}"
+            );
         }
     }
 
@@ -15773,7 +16558,7 @@ mod tests {
             let candidate = popup.candidates.first().expect("session candidate");
             format!("> {} — {}", candidate.label, candidate.description)
         };
-        let wrapped_candidate = wrap_str_words(&candidate_text, 14);
+        let wrapped_candidate = wrap_str_words(&candidate_text, 16);
         assert!(wrapped_candidate.len() > 1);
 
         let buffer = render_buffer_at(&mut model, 18, 24);
@@ -15794,7 +16579,7 @@ mod tests {
         let buffer = render_buffer_at(&mut model, 40, 4);
         assert_eq!(buffer_row_text(&buffer, 2).trim(), "BOTTOM");
         assert!(buffer_row_text(&buffer, 3).contains("rcode> /help"));
-        let hint_lines = wrap_str_words(&hint, 38);
+        let hint_lines = wrap_str_words(&hint, 40);
         assert!(hint_lines
             .iter()
             .any(|line| (0..2).any(|row| buffer_row_text(&buffer, row).contains(line))));
@@ -16445,7 +17230,7 @@ mod tests {
             .completion_popup()
             .expect("command hint remains available")
             .hint;
-        let hint_line = wrap_str_words(&popup_hint, 76)
+        let hint_line = wrap_str_words(&popup_hint, 78)
             .into_iter()
             .next()
             .expect("command hint wraps");
@@ -17766,11 +18551,9 @@ mod tests {
         let last_x = buffer.area.width - 1;
         for y in selected_rows {
             let row = buffer_row_text(&buffer, y);
-            assert_eq!(buffer.cell((0, y)).unwrap().symbol(), " ", "{row:?}");
-            assert_eq!(buffer.cell((1, y)).unwrap().symbol(), "│", "{row:?}");
-            assert_eq!(buffer.cell((last_x - 1, y)).unwrap().symbol(), "│", "{row:?}");
-            assert_eq!(buffer.cell((last_x, y)).unwrap().symbol(), " ", "{row:?}");
-            for x in 2..last_x - 1 {
+            assert_eq!(buffer.cell((0, y)).unwrap().symbol(), "│", "{row:?}");
+            assert_eq!(buffer.cell((last_x, y)).unwrap().symbol(), "│", "{row:?}");
+            for x in 1..last_x {
                 let cell = buffer
                     .cell((x, y))
                     .expect("completion popup inner cell is in the buffer");

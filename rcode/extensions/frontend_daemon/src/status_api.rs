@@ -5,7 +5,8 @@
 use rcode_core::{CoreError, CoreResult, ConfigSnapshot, Scope, ScopeId};
 use rcode_protocol::{
     project_status_value, project_turn_status_value, safe_status_title, scan_status_template,
-    status_template_from_raw, status_value_demand, turn_status_value_needs_metrics,
+    status_placeholder_key, status_template_from_raw, status_value_demand,
+    turn_status_value_needs_metrics,
     LiveSessionStatus, SessionController, SessionId, SessionMeta, StatusDisplayInput,
     StatusTemplateError, StatusTemplateToken, StatusValueDemand, TurnMetricsSummary,
     DEFAULT_BOTTOM_STATUS_TEMPLATE, DEFAULT_TOP_STATUS_TEMPLATE, DEFAULT_TURN_FOOTER_TEMPLATE,
@@ -255,7 +256,7 @@ fn selected_placeholders(template: &[String]) -> BTreeSet<&str> {
     for item in template {
         for token in scan_status_template(item) {
             if let StatusTemplateToken::Placeholder(key) = token {
-                selected.insert(key);
+                selected.insert(status_placeholder_key(key));
             }
         }
     }
@@ -282,7 +283,8 @@ fn template_mentions_background_busy(template: &str) -> bool {
         let StatusTemplateToken::Placeholder(key) = token else {
             return false;
         };
-        status_value_demand(key).is_some_and(|demand| demand.background_busy_count)
+        status_value_demand(status_placeholder_key(key))
+            .is_some_and(|demand| demand.background_busy_count)
     })
 }
 

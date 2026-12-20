@@ -2931,7 +2931,7 @@ async fn cli_api_06_subagent_completion_keeps_colliding_labels_selectable() {
 async fn cli_api_10_tool_list_overlay_navigates_and_selects_detail() {
     let config = CliConfig::default();
     let (mut surface, _) = test_surface(&config, 100, 22);
-    let rows = vec![
+    let mut rows = vec![
         tool_presentation(
             "execution-first",
             "Read input",
@@ -2951,10 +2951,13 @@ async fn cli_api_10_tool_list_overlay_navigates_and_selects_detail() {
             None,
         ),
     ];
+    rows[1].duration_ms = Some(1_234);
     surface.model.show_tool_list(&rows);
     let first = rendered(&draw_rows(&mut surface));
     assert!(first.contains("> execution-first"));
     assert!(first.contains("execution-second"));
+    assert!(first.contains("1.234 s"));
+    assert!(!first.contains("1234 ms"));
 
     assert_eq!(
         process_inputs_again(&mut surface, vec![key(KeyCode::Tab, KeyModifiers::NONE)]).await,
@@ -2992,7 +2995,7 @@ async fn cli_api_10_tool_list_overlay_navigates_and_selects_detail() {
 async fn cli_api_10_reference_detail_hides_body_and_follows_selected_child() {
     let config = CliConfig::default();
     let (mut surface, _) = test_surface(&config, 110, 24);
-    let presentation = tool_presentation(
+    let mut presentation = tool_presentation(
         "execution-reference",
         "Launch child",
         ToolPresentationMode::Reference,
@@ -3008,6 +3011,7 @@ async fn cli_api_10_reference_detail_hides_body_and_follows_selected_child() {
         ],
         Some("PRIVATE-REFERENCE-BRIDGE"),
     );
+    presentation.duration_ms = Some(1_234);
     surface
         .show_tool_detail(&rcode_protocol::ToolPresentationDetail {
             presentation,
@@ -3016,6 +3020,8 @@ async fn cli_api_10_reference_detail_hides_body_and_follows_selected_child() {
         .await
         .expect("opens reference detail");
     let expanded = rendered(&draw_rows(&mut surface));
+    assert!(expanded.contains("1.234 s"));
+    assert!(!expanded.contains("1234 ms"));
     assert!(expanded.contains("child child-one"));
     assert!(expanded.contains("child child-two"));
     assert!(!expanded.contains("PRIVATE-REFERENCE-BRIDGE"));
@@ -3119,7 +3125,7 @@ async fn cli_api_07_subagent_inspection_projects_transcript_and_preserves_parent
     config.show_thinking = true;
     config.show_tool_output = true;
     let (mut surface, _) = test_surface(&config, 100, 26);
-    surface.model.turn_footer = vec!["{turn_duration_ms} ms".to_string()];
+    surface.model.turn_footer = vec!["{turn_duration_ms|raw} ms".to_string()];
     surface.model.input = "unchanged parent draft".to_string();
     surface.model.cursor = surface.model.input.chars().count();
     surface
@@ -3712,7 +3718,7 @@ async fn subagent_inspector_live_tool_interval_renders_once() {
     assert_eq!(
         rows,
         vec![
-            "✓ Tool live · tool-live · succeeded · 5 ms",
+            "✓ Tool live · tool-live · succeeded · 0.005 s",
             "out 13",
         ]
     );
@@ -4822,20 +4828,12 @@ async fn private_overlays_and_completion_popups_inset_content_but_not_dividers()
         .iter()
         .position(|row| row.contains('│'))
         .expect("bordered completion popup is visible") as u16;
-    assert_eq!(buffer.cell((0, border_y)).unwrap().symbol(), " ");
-    assert_eq!(buffer.cell((1, border_y)).unwrap().symbol(), "│");
+    assert_eq!(buffer.cell((0, border_y)).unwrap().symbol(), "│");
     assert_eq!(
-        buffer.cell((buffer.area.width - 2, border_y))
+        buffer.cell((buffer.area.width - 1, border_y))
             .unwrap()
             .symbol(),
         "│"
-    );
-    assert_eq!(
-        buffer
-            .cell((buffer.area.width - 1, border_y))
-            .unwrap()
-            .symbol(),
-        " "
     );
 }
 

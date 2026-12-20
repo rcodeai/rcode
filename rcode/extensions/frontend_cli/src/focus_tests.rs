@@ -3241,6 +3241,42 @@ async fn status_hydration_ignores_styles_escapes_and_unknown_placeholders() {
 }
 
 #[tokio::test]
+async fn status_hydration_strips_placeholder_format_suffixes_for_demand() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let a = meta("session-format-demand", None);
+    let mut harness = Harness::start(
+        directory.path(),
+        vec![a.clone()],
+        vec![a.clone()],
+        None,
+        None,
+        None,
+        None,
+    )
+    .await;
+    let active_list_calls = harness.active_list_calls();
+    harness.set_metrics(&a.session_id.0, metric_summary(5, 2));
+    harness
+        .set_templates(
+            vec!["{recorded_root_turns|grouped}".to_string()],
+            vec!["{live_session_count|compact}".to_string()],
+        )
+        .await;
+    harness.wait_for_metric_reads(1).await;
+    harness
+        .next_view(|view| {
+            view.top_status_bar == vec!["{recorded_root_turns|grouped}"]
+                && view.bottom_status_bar == vec!["{live_session_count|compact}"]
+                && view.status.get("recorded_root_turns").map(String::as_str) == Some("5")
+                && view.status.get("live_session_count").map(String::as_str) == Some("1")
+        })
+        .await;
+    assert_eq!(harness.metric_reads(), vec![a.session_id.clone()]);
+    assert_eq!(harness.active_list_calls(), active_list_calls + 1);
+    harness.finish().await;
+}
+
+#[tokio::test]
 async fn status_hydration_cancels_stale_a_to_b_to_a_results() {
     let directory = tempfile::tempdir().expect("temporary directory");
     let a = meta("session-hydrate-a", None);

@@ -166,8 +166,8 @@ Read methods return their listed result shape directly. Business actions return 
 | `turn.retry` | Strict `{ session_id: string }`; no other fields. | `OperationResult<TurnCompletedEvent>` with the same terminal result and operation semantics as `turn.submit`, using a fresh turn ID and no new input. Only an idle live session whose latest request is a proven interrupted request is eligible; other requests are rejected without dispatch, and no session is created or attached. |
 | `turn.cancel` | Required `session_id` (string); optional `turn_id` (string). | `OperationResult<{ accepted: boolean }>`; `accepted` reports cancellation request admission, not terminal completion. |
 | `turn.metrics.list` | Required `session_id`; optional `after_record_id` (string) and `limit` (integer, default `32`). | Append-ordered `TurnMetricsPage`; `limit` must be in `1..=64`. |
-| `status.turn.get` | Strict `{ session_id: string, record_id: string, interval_index?: integer }`; `interval_index` is zero-based and omitted selects the latest interval. | `{ template: string[], values: map<string, string> }` for the latest or selected interval of the exact execution; legacy whole-execution projection applies only when `interval_index` is omitted. |
-| `status.top.get`, `status.bottom.get` | Required `session_id` (string). | `{ template: string[], values: map<string, string> }` for the selected bar. |
+| `status.turn.get` | Strict `{ session_id: string, record_id: string, interval_index?: integer }`; `interval_index` is zero-based and omitted selects the latest interval. | `{ template: string[], values: map<string, string> }` for the latest or selected interval of the exact execution; the template is unchanged, values are raw per base key (both duration keys in milliseconds), and legacy whole-execution projection applies only when `interval_index` is omitted. |
+| `status.top.get`, `status.bottom.get` | Required `session_id` (string). | `{ template: string[], values: map<string, string> }` for the selected bar; the template is unchanged and values are raw per base key. |
 | `status.top.watch`, `status.bottom.watch` | Required `session_id` (string). | `{ "watching": true }` after installing a connection-local watch; no snapshot is included. |
 | `status.top.unwatch`, `status.bottom.unwatch` | Required `session_id` (string). | `{ "watching": false }` after removing that bar/session watch. |
 | `config.reload` | None; use `{}` or omit `params`. | Direct reload RPC, unchanged: `OperationResult<{ status: "Applied" \| "Partial" \| "Unchanged", version, pending_paths }>` with the complete sorted pending restart-required paths. The shared `/config reload` command uses the same operation-aware reload facade; `/reload` is not an alias or command. |
@@ -450,7 +450,7 @@ Titles have control characters replaced, and a title exposing the full session I
 
 Each `status.<bar>.get` and `status.<bar>.watch` requires an explicit `session_id` for a live session; neither attaches it.
 
-`get` selects the current effective `frontend.top_status_bar` or `frontend.status_bar` template and returns only recognized safe values selected by that template. Unsupported or unavailable values are omitted rather than guessed as zero.
+`get` returns the current effective `frontend.top_status_bar` or `frontend.status_bar` template unchanged, including format and zone directives, and returns only recognized safe projection values selected by that template in `values`. Values are resolved once per base placeholder key (`PROTO-API-09`); directives are not applied and are not part of a key. The daemon returns raw unformatted strings—Unix milliseconds for timestamps and elapsed milliseconds for durations—and all display formats and timezone choices belong to the receiving client. Unsupported or unavailable values are omitted rather than guessed as zero.
 
 Data is requested on demand: `background_busy` is included only when selected, summary-backed values trigger a summary read only when selected (and that read may wait for the session journal lease), and `live_session_count` queries active sessions only when selected. Literal, escaped, and unknown tokens do not trigger summary reads.
 
@@ -493,6 +493,8 @@ Historical `totals.stream_output` retains its existing shape and data, but new o
 
 It uses the current effective `frontend.turn_footer` or the shared Protocol default when absent; an explicit empty template disables values, but the requested record must still resolve.
 
+It returns that template unchanged, including any format and zone directives, and raw unformatted projection strings in `values` keyed once per base placeholder key. Both `turn_duration_seconds` and `turn_duration_ms` project raw elapsed milliseconds, and `turn_completed_at_ms` remains raw Unix milliseconds. The daemon applies no display formats or timezones; the rendering client applies them per placeholder occurrence.
+
 It reads one exact same-session interval, preferring a matching active frozen snapshot without lease reacquisition and otherwise the committed journal row, fenced by the same live scope before and after the controller read; it never attaches, reads history, borrows an in-flight lease, or watches.
 
 For legacy records without intervals, an omitted `interval_index` projects the whole execution, while an explicit index is unavailable.
@@ -503,11 +505,11 @@ These conditions return a fixed value-free error:
 - a stale-scope, invalid-template, or read-failed record; or
 - a response over 128 KiB.
 
-Only selected known values are returned as raw numeric strings; `≥` marks a measured lower bound. Labels and units belong in the template.
+Only selected known values are returned as raw unformatted projection strings; `≥` marks a measured lower bound. Labels, units, display formats, and timezones belong in the template and the receiving client.
 
-The shared default uses `turn_uncached_input_tokens` for input; `turn_input_tokens` remains an optional custom placeholder for the full input total. See [per-turn footer placeholders](/configuration/frontend#per-turn-footer-placeholders) for value availability, missing-data, legacy, duration, and rate rules.
+The shared default applies `|compact` to `turn_uncached_input_tokens` and the other token-count placeholders; `turn_input_tokens` remains an optional custom placeholder for the full input total. See [per-turn footer placeholders](/configuration/frontend#per-turn-footer-placeholders) for value availability, missing-data, legacy, duration, and rate rules.
 
-`status.turn.get` returns values as raw numeric text (for example, `3.1`, without `~`); the shared default template renders `~3.1 tps`.
+`status.turn.get` returns raw projected values (for example, `3.1`, without `~`, for `turn_estimated_output_tokens_per_second`, and raw milliseconds for both duration keys); the shared default template contains `~{turn_estimated_output_tokens_per_second} tps` and `{turn_duration_seconds} s` for the rendering client.
 
 `{turn_output_tokens_per_second}` is obsolete, is not an alias, and is omitted from `values`; custom templates must use `{turn_estimated_output_tokens_per_second}`.
 
@@ -779,14 +781,16 @@ The default page size is 32. When `next_cursor` is present, send its exact value
 
 **Get a turn footer**
 
-The default `turn_footer` supplies labels and units; pass optional zero-based `interval_index` to select an earlier batch or final interval, or omit it for the latest interval (legacy rows allow only omission).
+The default `turn_footer` template is returned unchanged; it supplies labels, units, and `|compact` directives on its token counts. Pass optional zero-based `interval_index` to select an earlier batch or final interval, or omit it for the latest interval (legacy rows allow only omission).
 
-`values` contains numeric strings only, with `≥` for lower bounds. For brevity the metrics example omits the additive `intervals` array; when present, an omitted `interval_index` selects its latest interval:
+`values` contains raw unformatted projection strings only, with `≥` for lower bounds; `turn_duration_seconds` and `turn_duration_ms` both carry raw elapsed milliseconds, and the daemon leaves format and timezone directives to the client. For brevity the metrics example omits the additive `intervals` array; when present, an omitted `interval_index` selects its latest interval:
 
 ```json
 {"jsonrpc":"2.0","id":13,"method":"status.turn.get","params":{"session_id":"sess-1","record_id":"record-1"}}
-{"jsonrpc":"2.0","id":13,"result":{"template":["in {turn_uncached_input_tokens}","out {turn_output_tokens}","cached {turn_cache_read_input_tokens}","{turn_duration_seconds} s","~{turn_estimated_output_tokens_per_second} tps"],"values":{"turn_uncached_input_tokens":"5","turn_output_tokens":"2","turn_cache_read_input_tokens":"0","turn_duration_seconds":"1","turn_estimated_output_tokens_per_second":"3.1"}}}
+{"jsonrpc":"2.0","id":13,"result":{"template":["in {turn_uncached_input_tokens|compact}","out {turn_output_tokens|compact}","cached {turn_cache_read_input_tokens|compact}","{turn_duration_seconds} s","~{turn_estimated_output_tokens_per_second} tps"],"values":{"turn_uncached_input_tokens":"5","turn_output_tokens":"2","turn_cache_read_input_tokens":"0","turn_duration_seconds":"1000","turn_estimated_output_tokens_per_second":"3.1"}}}
 ```
+
+A rendering client applies the shared formats to these raw values, for example displaying the `1000` milliseconds above as `1.000 s`.
 
 ### Explicit event subscriptions
 

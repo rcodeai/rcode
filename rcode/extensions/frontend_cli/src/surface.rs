@@ -99,6 +99,15 @@ pub(crate) enum PrivateNoticeKind {
     HistoryFailure,
 }
 
+/// One admitted child-execution fragment for the TUI-only reference preview (`CLI-API-10`).
+#[cfg(feature = "tui")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ChildPreviewFragment<'a> {
+    Thinking(&'a str),
+    Answer(&'a str),
+    Tool(&'a str),
+}
+
 
 /// User intent produced by the active surface (`CLI-ACC-01`).
 #[cfg_attr(not(feature = "tui"), allow(dead_code))]
@@ -335,6 +344,33 @@ pub(crate) trait Surface: Send {
         {
             self.write_session(session_id, kind, &text, false).await?;
         }
+        Ok(())
+    }
+
+    /// Appends one admitted child-execution fragment to the TUI-only reference preview
+    /// (`CLI-API-10`).
+    ///
+    /// Plain surfaces keep the default no-op; child text never enters generic output.
+    #[cfg(feature = "tui")]
+    async fn write_child_preview(
+        &mut self,
+        _session_id: &SessionId,
+        _execution_id: &str,
+        _child_agent_id: &AgentId,
+        _fragment: ChildPreviewFragment<'_>,
+    ) -> CoreResult<()> {
+        Ok(())
+    }
+
+    /// Retires one TUI-only reference preview by its exact execution and child identity
+    /// (`CLI-API-10`).
+    #[cfg(feature = "tui")]
+    async fn clear_child_preview(
+        &mut self,
+        _session_id: &SessionId,
+        _execution_id: &str,
+        _child_agent_id: &AgentId,
+    ) -> CoreResult<()> {
         Ok(())
     }
 

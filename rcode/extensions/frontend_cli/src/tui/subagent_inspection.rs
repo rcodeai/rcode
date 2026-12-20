@@ -523,6 +523,7 @@ fn append_inspected_tool_presentation(
         &mut transcript.streams,
         presentation,
         transcript.show_tool_output,
+        true,
         false,
         live,
         &transcript.turn_footer,

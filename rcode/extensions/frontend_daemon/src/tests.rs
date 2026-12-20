@@ -9015,9 +9015,9 @@ async fn turn_metrics_list_is_available_over_injected_stdio() {
     assert_eq!(
         footer["result"]["template"],
         json!([
-            "in {turn_uncached_input_tokens}",
-            "out {turn_output_tokens}",
-            "cached {turn_cache_read_input_tokens}",
+            "in {turn_uncached_input_tokens|compact}",
+            "out {turn_output_tokens|compact}",
+            "cached {turn_cache_read_input_tokens|compact}",
             "{turn_duration_seconds} s",
             "~{turn_estimated_output_tokens_per_second} tps"
         ])
@@ -9028,7 +9028,7 @@ async fn turn_metrics_list_is_available_over_injected_stdio() {
             "turn_uncached_input_tokens": "8",
             "turn_output_tokens": "7",
             "turn_cache_read_input_tokens": "≥3",
-            "turn_duration_seconds": "0.12",
+            "turn_duration_seconds": "120",
             "turn_estimated_output_tokens_per_second": "12.3"
         })
     );
@@ -9110,7 +9110,7 @@ async fn turn_metrics_list_is_available_over_unix_socket() {
             "turn_uncached_input_tokens": "8",
             "turn_output_tokens": "7",
             "turn_cache_read_input_tokens": "≥3",
-            "turn_duration_seconds": "0.12",
+            "turn_duration_seconds": "120",
             "turn_estimated_output_tokens_per_second": "12.3"
         })
     );
@@ -9972,6 +9972,132 @@ async fn status_template_edges_use_shared_demand_without_extra_reads() {
 }
 
 #[tokio::test]
+async fn status_format_expressions_resolve_by_base_key_and_keep_raw_values() {
+    let config = api_test_config();
+    let frontend = json!({
+        "top_status_bar": [
+            "{session}",
+            "{session|grouped}",
+            "{busy|raw}",
+            "{live_session_count|compact}",
+            "{live_session_count|grouped}",
+            "{provider_secret|custom}"
+        ],
+        "status_bar": [
+            "{background_busy|compact}",
+            "{background_busy|grouped}",
+            "{recorded_root_turns|grouped}",
+            "{recorded_root_turns|compact}"
+        ],
+        "turn_footer": [
+            "{turn_duration_seconds|seconds}",
+            "{turn_duration_ms|ms}",
+            "{turn_duration_seconds|raw|UTC}",
+            "{turn_output_tokens|compact}",
+            "{turn_output_tokens|grouped}",
+            "{turn_input_tokens|raw}",
+            "{turn_unknown|custom}",
+            "{turn_duration_seconds}"
+        ]
+    });
+    let scope = Scope::new_root(api_test_document(&config, frontend.clone()));
+    let session_id = SessionId::new("format-base-key-session");
+    let session_scope = scope.fork();
+    let mut meta = session_meta(session_id.0.as_str());
+    meta.title = Some("Formatted title".to_string());
+    let controller = Arc::new(ApiTestController::new(scope.id(), Vec::new()));
+    let mut summary = rcode_protocol::TurnMetricsSummary {
+        root_turns: 1234,
+        ..rcode_protocol::TurnMetricsSummary::default()
+    };
+    summary.totals.completed_responses = 2;
+    summary.totals.input_tokens = TurnMetricCount {
+        known_sum: 12,
+        reported_responses: 2,
+        overflowed: false,
+    };
+    controller.add_live(
+        meta.clone(),
+        api_live_status(&meta, session_scope.id(), false, false, Some(3)),
+        Some(summary),
+    );
+    let mut record = api_turn_metrics_record(
+        "format-record",
+        None,
+        "agent-root",
+        "turn-root",
+        true,
+    );
+    record.duration_ms = 1234;
+    controller.set_turn_metrics_records(session_id.0.as_str(), Some(vec![record]));
+    scope
+        .register_service::<dyn SessionController>(controller.clone())
+        .expect("register session controller");
+
+    let top = crate::status_api::read(&scope, crate::status_api::Bar::Top, &session_id)
+        .await
+        .expect("read top status with format expressions");
+    assert_eq!(top["template"], frontend["top_status_bar"]);
+    assert_eq!(
+        top["values"],
+        json!({
+            "session": "Formatted title",
+            "busy": "false",
+            "live_session_count": "1"
+        })
+    );
+    assert!(!crate::status_api::mentions_background_busy(
+        &scope,
+        crate::status_api::Bar::Top
+    ));
+
+    let bottom = crate::status_api::read(&scope, crate::status_api::Bar::Bottom, &session_id)
+        .await
+        .expect("read bottom status with format expressions");
+    assert_eq!(bottom["template"], frontend["status_bar"]);
+    assert_eq!(
+        bottom["values"],
+        json!({
+            "background_busy": "3 background session(s) busy",
+            "recorded_root_turns": "1234"
+        })
+    );
+    assert!(crate::status_api::mentions_background_busy(
+        &scope,
+        crate::status_api::Bar::Bottom
+    ));
+
+    let turn = crate::status_api::turn_status_get(
+        &scope,
+        &session_id,
+        "format-record".to_string(),
+        None,
+    )
+    .await
+    .expect("read turn footer with format expressions");
+    assert_eq!(turn["template"], frontend["turn_footer"]);
+    assert_eq!(
+        turn["values"],
+        json!({
+            "turn_duration_seconds": "1234",
+            "turn_duration_ms": "1234",
+            "turn_output_tokens": "7",
+            "turn_input_tokens": "12"
+        })
+    );
+
+    let calls = controller.calls();
+    assert_eq!(calls.summary_calls, vec![session_id.0.clone()]);
+    assert_eq!(calls.active_list_calls, 1);
+    assert!(calls
+        .live_status_calls
+        .iter()
+        .any(|(id, include_background_busy)| {
+            id == &session_id.0 && *include_background_busy
+        }));
+}
+
+#[tokio::test]
 async fn optional_status_failures_omit_unknown_fields_only() {
     let config = api_test_config();
     let frontend_cli = json!({
@@ -10532,7 +10658,7 @@ async fn status_turn_get_ignores_idless_and_validates_strict_params_before_reads
             "turn_uncached_input_tokens": "8",
             "turn_output_tokens": "7",
             "turn_cache_read_input_tokens": "≥3",
-            "turn_duration_seconds": "0.12"
+            "turn_duration_seconds": "120"
         })
     );
     assert!(valid["result"]["values"]
@@ -11297,9 +11423,9 @@ async fn status_turn_get_default_footer_uses_interval_uncached_and_omits_missing
     assert_eq!(
         selected_response["result"]["template"],
         json!([
-            "in {turn_uncached_input_tokens}",
-            "out {turn_output_tokens}",
-            "cached {turn_cache_read_input_tokens}",
+            "in {turn_uncached_input_tokens|compact}",
+            "out {turn_output_tokens|compact}",
+            "cached {turn_cache_read_input_tokens|compact}",
             "{turn_duration_seconds} s",
             "~{turn_estimated_output_tokens_per_second} tps"
         ])
@@ -11310,7 +11436,7 @@ async fn status_turn_get_default_footer_uses_interval_uncached_and_omits_missing
             "turn_uncached_input_tokens": "17",
             "turn_output_tokens": "6",
             "turn_cache_read_input_tokens": "3",
-            "turn_duration_seconds": "0.08",
+            "turn_duration_seconds": "80",
             "turn_estimated_output_tokens_per_second": "200.0"
         })
     );
@@ -11338,7 +11464,7 @@ async fn status_turn_get_default_footer_uses_interval_uncached_and_omits_missing
         json!({
             "turn_output_tokens": "6",
             "turn_cache_read_input_tokens": "3",
-            "turn_duration_seconds": "0.08"
+            "turn_duration_seconds": "80"
         })
     );
     assert!(missing_response["result"]["values"]

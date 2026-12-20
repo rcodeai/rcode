@@ -237,7 +237,18 @@ fn plain_tool_presentation_for(
     Some((kind, line))
 }
 
+fn plain_tool_duration(duration_ms: u64) -> String {
+    format!("{duration_ms} ms")
+}
+
 pub(crate) fn tool_presentation_list_line(presentation: &ToolPresentation) -> String {
+    tool_presentation_list_line_with_duration(presentation, plain_tool_duration)
+}
+
+pub(crate) fn tool_presentation_list_line_with_duration(
+    presentation: &ToolPresentation,
+    format_duration: impl Fn(u64) -> String,
+) -> String {
     let mut parts = vec![
         single_line_display_text(&presentation.execution_id)
             .unwrap_or_else(|| presentation.execution_id.clone()),
@@ -249,7 +260,7 @@ pub(crate) fn tool_presentation_list_line(presentation: &ToolPresentation) -> St
         parts.push(summary);
     }
     if let Some(duration_ms) = presentation.duration_ms {
-        parts.push(format!("{duration_ms} ms"));
+        parts.push(format_duration(duration_ms));
     }
     let references = tool_reference_ids(presentation);
     if !references.is_empty() {
@@ -620,12 +631,15 @@ pub(crate) fn plain_subagent_view(
 
 #[cfg(test)]
 mod tests {
-    use super::{plain_subagent_summary, plain_subagent_view, plain_tool_presentation};
+    use super::{
+        plain_subagent_summary, plain_subagent_view, plain_tool_detail, plain_tool_list,
+        plain_tool_presentation,
+    };
     use crate::surface::OutputKind;
     use rcode_protocol::{
         AgentId, ContextMode, Role, SessionId, SubagentActivity, SubagentMessage,
-        SubagentSummary, SubagentView, ToolPresentation, ToolPresentationMode,
-        ToolPresentationStatus, ToolReference, TurnId,
+        SubagentSummary, SubagentView, ToolPresentation, ToolPresentationDetail,
+        ToolPresentationMode, ToolPresentationStatus, ToolReference, TurnId,
     };
 
     fn test_presentation(
@@ -744,6 +758,28 @@ mod tests {
         let summary_line = plain_subagent_summary(&summary);
         assert!(summary_line.contains("writer role · running · retryable"));
         assert!(!summary_line.contains("failed"));
+    }
+
+    #[test]
+    fn plain_tool_list_and_detail_keep_milliseconds() {
+        let presentation = test_presentation(
+            "exec-plain",
+            ToolPresentationMode::Inline,
+            ToolPresentationStatus::Succeeded,
+            1,
+            "body",
+            true,
+        );
+        let list = plain_tool_list(std::slice::from_ref(&presentation));
+        assert!(list.contains(" · 4 ms"), "{list}");
+        assert!(!list.contains("0.004 s"), "{list}");
+
+        let detail = plain_tool_detail(&ToolPresentationDetail {
+            presentation,
+            next_offset: None,
+        });
+        assert!(detail.contains("duration: 4 ms"), "{detail}");
+        assert!(!detail.contains("0.004 s"), "{detail}");
     }
 
     #[test]

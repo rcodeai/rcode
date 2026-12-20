@@ -1506,3 +1506,120 @@ async fn presented_resume_uses_registered_title_and_publishes_running_update() {
     })
     .await;
 }
+
+async fn presented_child_launch_publishes_reference_update(child_name: Option<&str>) {
+    within(async {
+        let config = AgentRuntimeConfig {
+            default_provider: "fake".to_string(),
+            stream_responses: false,
+            ..AgentRuntimeConfig::default()
+        };
+        let child_entered = Gate::new();
+        let release_child = Gate::new();
+        let child_id = Arc::new(Mutex::new(None::<AgentId>));
+        let provider = FakeProvider::new(
+            "fake",
+            parent_title_responder(
+                child_entered.clone(),
+                release_child.clone(),
+                Arc::clone(&child_id),
+            ),
+        );
+        let store = MemoryStore::new();
+        let mut spec = subagent_spec("reference child task", ContextMode::Isolated);
+        spec.name = child_name.map(str::to_string);
+        let executor = Arc::new(PresentedSpawnExecutor {
+            request: PresentedRequest::Spawn(spec),
+            parent_scope_id: Mutex::new(None),
+            configured_snapshot: Mutex::new(None),
+        });
+        let harness = Harness::start(&config, {
+            let provider = Arc::clone(&provider);
+            let store = Arc::clone(&store);
+            let executor = Arc::clone(&executor);
+            move |root, providers, _tools| {
+                providers.declare_provider(as_provider(provider));
+                root.register_service::<dyn SessionStore>(as_store(store))
+                    .unwrap();
+                let executor: Arc<dyn ToolExecutor> = executor;
+                root.register_service::<dyn ToolExecutor>(executor).unwrap();
+            }
+        })
+        .await;
+        let session = harness.create_session().await;
+        let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+        let mut updates = harness.observe(&topics::TOOL_PRESENTATION_UPDATED);
+        harness
+            .submit(&session.session_id, "launch-reference", "start")
+            .await;
+        child_entered.wait().await;
+        let actual_child_id = child_id
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("child context captured");
+        let update = tokio::time::timeout(Duration::from_secs(3), updates.recv())
+            .await
+            .expect("launch reference update must be published while running")
+            .expect("presentation update channel");
+        let parent_scope_id = executor
+            .parent_scope_id
+            .lock()
+            .unwrap()
+            .expect("parent launch scope id");
+        let configured = executor
+            .configured_snapshot
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("configured presentation");
+        assert_eq!(configured.title, "spawn_subagent");
+        assert_eq!(update.scope_id, parent_scope_id);
+        let snapshot = &*update.payload;
+        assert_eq!(snapshot.execution_id, configured.execution_id);
+        assert_eq!(snapshot.call_id, "launch-1");
+        assert_eq!(snapshot.status, ToolPresentationStatus::Running);
+        assert_eq!(snapshot.mode, ToolPresentationMode::Reference);
+        assert_eq!(snapshot.title, "spawn_subagent");
+        assert_eq!(snapshot.summary, "running");
+        assert_eq!(
+            snapshot.references,
+            vec![ToolReference::Subagent {
+                child_agent_id: actual_child_id.clone()
+            }]
+        );
+        assert!(snapshot.revision > configured.revision);
+        assert!(
+            updates.recv().now_or_never().is_none(),
+            "launch reference update must not be duplicated"
+        );
+        let page = harness
+            .controller
+            .list_tool_presentations(&session.session_id, None, 50)
+            .await
+            .expect("live tool presentations")
+            .expect("tool presentations are supported");
+        assert_eq!(page.items.len(), 1);
+        let live = &page.items[0];
+        assert_eq!(live.execution_id, snapshot.execution_id);
+        assert_eq!(live.references, snapshot.references);
+        assert_eq!(live.revision, snapshot.revision);
+
+        release_child.open();
+        let done =
+            Harness::next_completion(&mut completed, &TurnId::new("launch-reference")).await;
+        assert_eq!(done.status, TurnCompletionStatus::Completed);
+        harness.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn presented_anonymous_child_publishes_reference_update_at_launch() {
+    presented_child_launch_publishes_reference_update(None).await;
+}
+
+#[tokio::test]
+async fn presented_child_with_unchanged_title_publishes_reference_update_at_launch() {
+    presented_child_launch_publishes_reference_update(Some("spawn_subagent")).await;
+}
