@@ -5261,16 +5261,27 @@ async fn local_quit_alias_does_not_route_to_a_shadowed_caller() {
     .await
     .expect("shadowed caller arguments use local command parsing");
     let state = lock(&ui.state);
-    assert!(!state
-        .history
-        .entries()
-        .iter()
-        .any(|entry| entry.as_ref().contains("confidential")));
-    assert!(!state
-        .history
-        .persistent_entries()
-        .iter()
-        .any(|entry| entry.as_ref().contains("confidential")));
+    let malformed = "/q set private confidential";
+    assert_eq!(
+        state
+            .history
+            .entries()
+            .iter()
+            .map(|entry| entry.as_ref())
+            .collect::<Vec<_>>(),
+        vec![malformed],
+        "recognized malformed /q follows the effective local Persistent policy in recall"
+    );
+    assert_eq!(
+        state
+            .history
+            .persistent_entries()
+            .iter()
+            .map(|entry| entry.as_ref())
+            .collect::<Vec<_>>(),
+        vec![malformed],
+        "recognized malformed /q follows the effective local Persistent policy in durable history"
+    );
     drop(state);
     assert!(!log
         .lock()

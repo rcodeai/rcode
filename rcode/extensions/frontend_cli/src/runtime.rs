@@ -9563,7 +9563,8 @@ mod transcript_isolation_tests {
     async fn admitted_failed_completion_cleans_up_stream_and_routes_error() {
         let scope = Scope::new_root(ConfigDocument::new());
         let session_scope = scope.fork();
-        let turn_scope = session_scope.fork();
+        let agent_scope = session_scope.fork();
+        let turn_scope = agent_scope.fork();
         let state = Arc::new(Mutex::new(CliState::default()));
         let session_id = SessionId::new("failed-session");
         let agent_id = AgentId::new("agent-1");
@@ -9582,20 +9583,29 @@ mod transcript_isolation_tests {
             Arc::new(ConfigResolutionContext::new(None)),
         );
 
-        assert!(
-            ui.handle_event_in_scope(
-                10,
-                BusEvent::SessionCreated(Arc::new(SessionCreatedEvent {
-                    meta: session_meta("failed-session"),
-                    scope_id: session_scope.id(),
-                    operation_id: None,
-                })),
-                session_scope.id(),
-                session_scope.lineage(),
-            )
-            .await
-            .expect("the session generation is accepted")
+        ui.handle_event_in_scope(
+            10,
+            BusEvent::SessionCreated(Arc::new(SessionCreatedEvent {
+                meta: session_meta("failed-session"),
+                scope_id: session_scope.id(),
+                operation_id: None,
+            })),
+            session_scope.id(),
+            session_scope.lineage(),
+        )
+        .await
+        .expect("the session generation is accepted");
+        assert_eq!(
+            ui.live_session_scopes
+                .get(&session_id)
+                .map(|live| (live.scope_id, live.generation_fence)),
+            Some((session_scope.id(), 10))
         );
+        assert_eq!(ui.session_event_floor.get(&session_id), Some(&10));
+        assert!(lock(&state)
+            .sessions
+            .iter()
+            .any(|meta| meta.session_id == session_id));
         {
             let mut state = lock(&state);
             state.busy.insert(session_id.clone());
@@ -10001,15 +10011,23 @@ mod transcript_isolation_tests {
     #[tokio::test]
     async fn reused_session_id_discards_pre_creation_events() {
         let scope = Scope::new_root(ConfigDocument::new());
+        let old_session_scope = scope.fork();
+        let old_agent_scope = old_session_scope.fork();
+        let old_turn_scope = old_agent_scope.fork();
+        let new_session_scope = scope.fork();
+        let new_agent_scope = new_session_scope.fork();
+        let new_turn_scope = new_agent_scope.fork();
         let state = Arc::new(Mutex::new(CliState::default()));
         let id = SessionId::new("reused-session");
+        let old_turn_id = TurnId::new("old-generation-turn");
+        let new_turn_id = TurnId::new("new-generation-turn");
         {
             let mut state = lock(&state);
-            state.upsert_session_with_focus(session_meta("reused-session"), false);
+            let mut old_meta = session_meta("reused-session");
+            old_meta.title = Some("old generation".to_string());
+            state.upsert_session_with_focus(old_meta, false);
             state.busy.insert(id.clone());
-            state
-                .active_turns
-                .insert(id.clone(), TurnId::new("old-generation-turn"));
+            state.active_turns.insert(id.clone(), old_turn_id.clone());
         }
         let log = Arc::new(Mutex::new(SurfaceLog::default()));
         let events = EventStreams::subscribe(&scope).expect("event subscriptions");
@@ -10029,74 +10047,179 @@ mod transcript_isolation_tests {
                 operation_id: None,
             }))
         };
-        let stale_created = || BusEvent::SessionCreated(Arc::new(SessionCreatedEvent {
-            meta: session_meta("reused-session"),
-            scope_id: scope.id(),
-            operation_id: None,
-        }));
-        let chunk = |delta: &str| BusEvent::LlmChunk(Arc::new(LlmResponseChunkEvent {
-            session_id: id.clone(),
-            agent_id: AgentId::new("agent-0"),
-            turn_id: TurnId::new("turn-reused"),
-            llm_call_id: None,
-            delta: delta.to_string(),
-        }));
+        let created = |title: &str, scope_id: ScopeId| {
+            let mut meta = session_meta("reused-session");
+            meta.title = Some(title.to_string());
+            BusEvent::SessionCreated(Arc::new(SessionCreatedEvent {
+                meta,
+                scope_id,
+                operation_id: None,
+            }))
+        };
+        let chunk = |agent: &str, turn_id: &TurnId, delta: &str| {
+            BusEvent::LlmChunk(Arc::new(LlmResponseChunkEvent {
+                session_id: id.clone(),
+                agent_id: AgentId::new(agent),
+                turn_id: turn_id.clone(),
+                llm_call_id: None,
+                delta: delta.to_string(),
+            }))
+        };
         assert!(!ui
-            .handle_sequenced_event(10, deletion())
+            .handle_event_in_scope(10, deletion(), scope.id(), scope.lineage())
             .await
             .expect("deletion is accepted"));
-        assert!(!ui
-            .handle_sequenced_event(9, stale_created())
-            .await
-            .expect("old creation is ignored"));
-        assert!(!ui
-            .handle_sequenced_event(11, chunk("old output"))
-            .await
-            .expect("deleted output is ignored"));
-        assert!(ui
-            .handle_sequenced_event(20, stale_created())
-            .await
-            .expect("new generation is created"));
+        assert_eq!(ui.deleted_sessions.get(&id), Some(&10));
+        assert_eq!(ui.session_event_floor.get(&id), Some(&10));
+        assert!(ui.live_session_scopes.get(&id).is_none());
         {
             let state = lock(&state);
+            assert!(state.sessions.is_empty());
             assert!(!state.busy.contains(&id));
             assert!(!state.active_turns.contains_key(&id));
         }
         assert!(!ui.open_streams.contains(&Some(id.clone())));
+
         assert!(!ui
-            .handle_sequenced_event(
+            .handle_event_in_scope(
+                9,
+                created("stale generation", old_session_scope.id()),
+                old_session_scope.id(),
+                old_session_scope.lineage(),
+            )
+            .await
+            .expect("old creation is ignored"));
+        assert_eq!(ui.deleted_sessions.get(&id), Some(&10));
+        assert!(ui.live_session_scopes.get(&id).is_none());
+        assert!(!ui
+            .handle_event_in_scope(
+                11,
+                chunk("agent-old", &old_turn_id, "old output"),
+                old_turn_scope.id(),
+                old_turn_scope.lineage(),
+            )
+            .await
+            .expect("deleted output is ignored"));
+        assert!(!ui.open_streams.contains(&Some(id.clone())));
+
+        ui.handle_event_in_scope(
+            20,
+            created("current generation", new_session_scope.id()),
+            new_session_scope.id(),
+            new_session_scope.lineage(),
+        )
+        .await
+        .expect("new generation is created");
+        assert_eq!(
+            ui.live_session_scopes
+                .get(&id)
+                .map(|live| (live.scope_id, live.generation_fence)),
+            Some((new_session_scope.id(), 20))
+        );
+        assert_eq!(ui.session_event_floor.get(&id), Some(&20));
+        assert!(!ui.deleted_sessions.contains_key(&id));
+        {
+            let state = lock(&state);
+            assert_eq!(
+                state.sessions.iter().map(|meta| &meta.session_id).collect::<Vec<_>>(),
+                vec![&id]
+            );
+            assert_eq!(
+                state.sessions[0].title.as_deref(),
+                Some("current generation")
+            );
+            assert!(!state.busy.contains(&id));
+            assert!(!state.active_turns.contains_key(&id));
+        }
+        assert!(!ui.open_streams.contains(&Some(id.clone())));
+        {
+            let mut state = lock(&state);
+            state.busy.insert(id.clone());
+            state.active_turns.insert(id.clone(), new_turn_id.clone());
+        }
+
+        assert!(!ui
+            .handle_event_in_scope(
                 19,
                 BusEvent::SessionClosed(Arc::new(SessionClosedEvent {
                     session_id: id.clone(),
                     reason: "old incarnation closed".to_string(),
                     operation_id: None,
                 })),
+                old_session_scope.id(),
+                old_session_scope.lineage(),
             )
             .await
             .expect("old close is ignored"));
+        assert_eq!(
+            ui.live_session_scopes.get(&id).map(|live| live.scope_id),
+            Some(new_session_scope.id())
+        );
+        {
+            let state = lock(&state);
+            assert!(state.busy.contains(&id));
+            assert_eq!(state.active_turns.get(&id), Some(&new_turn_id));
+            assert_eq!(
+                state.sessions[0].title.as_deref(),
+                Some("current generation")
+            );
+        }
         assert!(!ui
-            .handle_sequenced_event(9, stale_created())
+            .handle_event_in_scope(
+                9,
+                created("stale generation", old_session_scope.id()),
+                old_session_scope.id(),
+                old_session_scope.lineage(),
+            )
             .await
             .expect("late old creation is ignored"));
+        assert_eq!(
+            ui.live_session_scopes.get(&id).map(|live| live.scope_id),
+            Some(new_session_scope.id())
+        );
+        assert_eq!(ui.session_event_floor.get(&id), Some(&20));
+        assert_eq!(
+            lock(&state).sessions[0].title.as_deref(),
+            Some("current generation")
+        );
         assert!(!ui
-            .handle_sequenced_event(18, chunk("late old output"))
+            .handle_event_in_scope(
+                18,
+                chunk("agent-old", &old_turn_id, "late old output"),
+                old_turn_scope.id(),
+                old_turn_scope.lineage(),
+            )
             .await
             .expect("old generation output is ignored"));
-        assert!(ui
-            .handle_sequenced_event(21, chunk("new generation output"))
-            .await
-            .expect("new generation output renders"));
+        assert!(!ui.open_streams.contains(&Some(id.clone())));
+
+        ui.handle_event_in_scope(
+            21,
+            chunk("agent-new", &new_turn_id, "new generation output"),
+            new_turn_scope.id(),
+            new_turn_scope.lineage(),
+        )
+        .await
+        .expect("new generation output renders");
+        assert!(ui.open_streams.contains(&Some(id.clone())));
 
         let state = lock(&state);
         assert_eq!(
             state.sessions.iter().map(|meta| &meta.session_id).collect::<Vec<_>>(),
             vec![&id]
         );
+        assert!(state.busy.contains(&id));
+        assert_eq!(state.active_turns.get(&id), Some(&new_turn_id));
+        drop(state);
         let log = lock(&log);
-        assert!(log
-            .writes
-            .iter()
-            .any(|(_, _, content, _)| content == "new generation output"));
+        assert!(log.writes.iter().any(
+            |(destination, kind, content, stream_chunk)| {
+                destination.as_ref() == Some(&id)
+                    && *kind == OutputKind::Content
+                    && content == "new generation output"
+                    && *stream_chunk
+            }
+        ));
         assert!(!log
             .writes
             .iter()
@@ -10375,6 +10498,10 @@ mod transcript_isolation_tests {
     #[tokio::test]
     async fn background_events_stay_scoped_and_focus_paths_seed_history() {
         let scope = Scope::new_root(ConfigDocument::new());
+        let first_scope = scope.fork();
+        let background_scope = scope.fork();
+        let background_agent_scope = background_scope.fork();
+        let background_turn_scope = background_agent_scope.fork();
         let state = Arc::new(Mutex::new(CliState::default()));
         let first = SessionId::new("s-1");
         let background = SessionId::new("s-2");
@@ -10407,12 +10534,48 @@ mod transcript_isolation_tests {
         let events = EventStreams::subscribe(&scope).expect("event subscriptions");
         let scope_id = scope.id();
         let mut ui = Ui::new(
-            scope,
+            scope.clone(),
             Arc::clone(&state),
             Arc::new(DrainControl::new()),
             Box::new(IsolatingSurface { log: Arc::clone(&log) }),
             events,
             Arc::new(ConfigResolutionContext::new(None)),
+        );
+        ui.handle_event_in_scope(
+            10,
+            BusEvent::SessionCreated(Arc::new(SessionCreatedEvent {
+                meta: session_meta("s-1"),
+                scope_id: first_scope.id(),
+                operation_id: None,
+            })),
+            first_scope.id(),
+            first_scope.lineage(),
+        )
+        .await
+        .expect("first session is bound");
+        assert_eq!(
+            ui.live_session_scopes
+                .get(&first)
+                .map(|live| (live.scope_id, live.generation_fence)),
+            Some((first_scope.id(), 10))
+        );
+        ui.handle_event_in_scope(
+            20,
+            BusEvent::SessionCreated(Arc::new(SessionCreatedEvent {
+                meta: session_meta("s-2"),
+                scope_id: background_scope.id(),
+                operation_id: None,
+            })),
+            background_scope.id(),
+            background_scope.lineage(),
+        )
+        .await
+        .expect("background session is bound");
+        assert_eq!(
+            ui.live_session_scopes
+                .get(&background)
+                .map(|live| (live.scope_id, live.generation_fence)),
+            Some((background_scope.id(), 20))
         );
         let wrote = ui
             .handle_event(BusEvent::StatusBarUpdated {
@@ -10427,14 +10590,20 @@ mod transcript_isolation_tests {
         assert!(!wrote);
         assert!(log.lock().expect("surface log lock").writes.is_empty());
 
+        let background_turn_id = TurnId::new("turn-1");
         let wrote = ui
-            .handle_event(BusEvent::LlmChunk(Arc::new(LlmResponseChunkEvent {
-                session_id: background.clone(),
-                agent_id: AgentId::new("agent-0"),
-                turn_id: TurnId::new("turn-1"),
-                llm_call_id: None,
-                delta: "background chunk".to_string(),
-            })))
+            .handle_event_in_scope(
+                21,
+                BusEvent::LlmChunk(Arc::new(LlmResponseChunkEvent {
+                    session_id: background.clone(),
+                    agent_id: AgentId::new("agent-0"),
+                    turn_id: background_turn_id.clone(),
+                    llm_call_id: None,
+                    delta: "background chunk".to_string(),
+                })),
+                background_turn_scope.id(),
+                background_turn_scope.lineage(),
+            )
             .await
             .expect("background chunk handles");
         assert!(!wrote);
@@ -10442,17 +10611,22 @@ mod transcript_isolation_tests {
         assert!(!ui.focused_stream_open());
 
         let wrote = ui
-            .handle_event(BusEvent::TurnCompleted(Arc::new(TurnCompletedEvent {
-                session_id: background.clone(),
-                agent_id: AgentId::new("agent-0"),
-                turn_id: TurnId::new("turn-1"),
-                status: TurnCompletionStatus::Completed,
-                final_content: Some("background chunk".to_string()),
-                error: None,
-                total_usage: TokenUsage::default(),
-                turn_metrics: None,
-                operation_id: None,
-            })))
+            .handle_event_in_scope(
+                22,
+                BusEvent::TurnCompleted(Arc::new(TurnCompletedEvent {
+                    session_id: background.clone(),
+                    agent_id: AgentId::new("agent-0"),
+                    turn_id: background_turn_id.clone(),
+                    status: TurnCompletionStatus::Completed,
+                    final_content: Some("background chunk".to_string()),
+                    error: None,
+                    total_usage: TokenUsage::default(),
+                    turn_metrics: None,
+                    operation_id: None,
+                })),
+                background_turn_scope.id(),
+                background_turn_scope.lineage(),
+            )
             .await
             .expect("background completion handles");
         assert!(!wrote);
@@ -10725,7 +10899,8 @@ mod transcript_isolation_tests {
             session.is_none() && text.contains("child-1")
         }));
         assert!(log.writes.iter().any(|(session, _, text, _)| {
-            session.is_none() && text.contains("child-1 · not running")
+            session.is_none()
+                && text.contains("Review requested files · worker · not running · child-1")
         }));
         assert!(log.writes.iter().any(|(session, _, text, _)| {
             session.is_none() && text.contains("inherited parent instruction")
@@ -11723,22 +11898,44 @@ mod thinking_tests {
         let log = Arc::new(Mutex::new(ThinkingLog::default()));
         let mut ui = ui(&scope, Arc::clone(&state), Arc::clone(&log), true);
         ui.apply_config().expect("initial config applies");
+        let session_scope = scope.fork();
+        let session_agent_scope = session_scope.fork();
+        let session_turn_scope = session_agent_scope.fork();
+        let background_scope = scope.fork();
+        let background_agent_scope = background_scope.fork();
+        let background_turn_scope = background_agent_scope.fork();
+        ui.live_session_scopes.insert(
+            session.clone(),
+            LiveSessionScope::new(session_scope.id(), 0),
+        );
+        ui.live_session_scopes.insert(
+            background.clone(),
+            LiveSessionScope::new(background_scope.id(), 0),
+        );
         let mut output = scope
             .event_bus()
             .subscribe(&topics::FRONTEND_OUTPUT_DISPLAY, ScopeFilter::All)
             .expect("output subscription");
 
-        for (session_id, delta) in [
-            (session.clone(), "reasoning"),
-            (background.clone(), "background reasoning"),
-        ] {
+        for (event_id, (session_id, delta, turn_scope)) in [
+            (session.clone(), "reasoning", &session_turn_scope),
+            (background.clone(), "background reasoning", &background_turn_scope),
+        ]
+        .into_iter()
+        .enumerate()
+        {
             let wrote = ui
-                .handle_event(BusEvent::LlmThinking(Arc::new(LlmThinkingChunkEvent {
-                    session_id: session_id.clone(),
-                    agent_id: AgentId::new("agent-0"),
-                    turn_id: TurnId::new("turn-1"),
-                    delta: delta.to_string(),
-                })))
+                .handle_event_in_scope(
+                    event_id as u64 + 1,
+                    BusEvent::LlmThinking(Arc::new(LlmThinkingChunkEvent {
+                        session_id: session_id.clone(),
+                        agent_id: AgentId::new("agent-0"),
+                        turn_id: TurnId::new("turn-1"),
+                        delta: delta.to_string(),
+                    })),
+                    turn_scope.id(),
+                    turn_scope.lineage(),
+                )
                 .await
                 .expect("thinking handles");
             assert!(!wrote);
@@ -11770,17 +11967,22 @@ mod thinking_tests {
         );
 
         let wrote = ui
-            .handle_event(BusEvent::TurnCompleted(Arc::new(TurnCompletedEvent {
-                session_id: session.clone(),
-                agent_id: AgentId::new("agent-0"),
-                turn_id: TurnId::new("turn-1"),
-                status: TurnCompletionStatus::Completed,
-                final_content: Some("answer".to_string()),
-                error: None,
-                total_usage: TokenUsage::default(),
-                turn_metrics: None,
-                operation_id: None,
-            })))
+            .handle_event_in_scope(
+                3,
+                BusEvent::TurnCompleted(Arc::new(TurnCompletedEvent {
+                    session_id: session.clone(),
+                    agent_id: AgentId::new("agent-0"),
+                    turn_id: TurnId::new("turn-1"),
+                    status: TurnCompletionStatus::Completed,
+                    final_content: Some("answer".to_string()),
+                    error: None,
+                    total_usage: TokenUsage::default(),
+                    turn_metrics: None,
+                    operation_id: None,
+                })),
+                session_turn_scope.id(),
+                session_turn_scope.lineage(),
+            )
             .await
             .expect("turn completion handles");
         assert!(wrote);
@@ -11953,6 +12155,13 @@ mod thinking_tests {
         let log = Arc::new(Mutex::new(ThinkingLog::default()));
         let mut ui = ui(&scope, Arc::clone(&state), Arc::clone(&log), true);
         ui.apply_config().expect("initial config applies");
+        let session_scope = scope.fork();
+        let agent_scope = session_scope.fork();
+        let turn_scope = agent_scope.fork();
+        ui.live_session_scopes.insert(
+            session.clone(),
+            LiveSessionScope::new(session_scope.id(), 0),
+        );
 
         let tool_call = ToolCallRequest {
             id: "call-1".to_string(),
@@ -11960,45 +12169,65 @@ mod thinking_tests {
             arguments: serde_json::Map::new(),
         };
         assert!(
-            ui.handle_event(completed_response(
-                &session,
-                "agent-0",
-                "turn-1",
-                "I'll check",
-                FinishReason::ToolCalls,
-                vec![tool_call],
+            ui.handle_event_in_scope(
                 1,
-            ))
+                completed_response(
+                    &session,
+                    "agent-0",
+                    "turn-1",
+                    "I'll check",
+                    FinishReason::ToolCalls,
+                    vec![tool_call],
+                    1,
+                ),
+                turn_scope.id(),
+                turn_scope.lineage(),
+            )
             .await
             .expect("first call handles")
         );
         assert!(
-            !ui.handle_event(BusEvent::LlmThinking(Arc::new(LlmThinkingChunkEvent {
-                session_id: session.clone(),
-                agent_id: AgentId::new("agent-0"),
-                turn_id: TurnId::new("turn-1"),
-                delta: "reasoning".to_string(),
-            })))
+            !ui.handle_event_in_scope(
+                2,
+                BusEvent::LlmThinking(Arc::new(LlmThinkingChunkEvent {
+                    session_id: session.clone(),
+                    agent_id: AgentId::new("agent-0"),
+                    turn_id: TurnId::new("turn-1"),
+                    delta: "reasoning".to_string(),
+                })),
+                turn_scope.id(),
+                turn_scope.lineage(),
+            )
             .await
             .expect("thinking handles")
         );
         assert!(
-            ui.handle_event(completed_response(
-                &session,
-                "agent-0",
-                "turn-1",
-                "Here's the result",
-                FinishReason::Stop,
-                Vec::new(),
-                2,
-            ))
+            ui.handle_event_in_scope(
+                3,
+                completed_response(
+                    &session,
+                    "agent-0",
+                    "turn-1",
+                    "Here's the result",
+                    FinishReason::Stop,
+                    Vec::new(),
+                    2,
+                ),
+                turn_scope.id(),
+                turn_scope.lineage(),
+            )
             .await
             .expect("second call handles")
         );
         assert!(
-            ui.handle_event(completion(&session, "agent-0", "turn-1", "Here's the result"))
-                .await
-                .expect("turn completion handles")
+            ui.handle_event_in_scope(
+                4,
+                completion(&session, "agent-0", "turn-1", "Here's the result"),
+                turn_scope.id(),
+                turn_scope.lineage(),
+            )
+            .await
+            .expect("turn completion handles")
         );
 
         let log = log.lock().expect("thinking log lock");
@@ -12026,29 +12255,46 @@ mod thinking_tests {
         let log = Arc::new(Mutex::new(ThinkingLog::default()));
         let mut ui = ui(&scope, Arc::clone(&state), Arc::clone(&log), true);
         ui.apply_config().expect("initial config applies");
+        let session_scope = scope.fork();
+        let agent_scope = session_scope.fork();
+        let turn_scope = agent_scope.fork();
+        ui.live_session_scopes.insert(
+            session.clone(),
+            LiveSessionScope::new(session_scope.id(), 0),
+        );
 
         assert!(
-            ui.handle_event(BusEvent::LlmChunk(Arc::new(LlmResponseChunkEvent {
-                session_id: session.clone(),
-                agent_id: AgentId::new("agent-0"),
-                turn_id: TurnId::new("turn-1"),
-                llm_call_id: None,
-                delta: "streamed".to_string(),
-            })))
+            ui.handle_event_in_scope(
+                1,
+                BusEvent::LlmChunk(Arc::new(LlmResponseChunkEvent {
+                    session_id: session.clone(),
+                    agent_id: AgentId::new("agent-0"),
+                    turn_id: TurnId::new("turn-1"),
+                    llm_call_id: None,
+                    delta: "streamed".to_string(),
+                })),
+                turn_scope.id(),
+                turn_scope.lineage(),
+            )
             .await
             .expect("chunk handles")
         );
         // A different call identity in the same session must not inherit the stream marker.
         assert!(
-            ui.handle_event(completed_response(
-                &session,
-                "agent-1",
-                "turn-2",
-                "other",
-                FinishReason::Stop,
-                Vec::new(),
+            ui.handle_event_in_scope(
                 2,
-            ))
+                completed_response(
+                    &session,
+                    "agent-1",
+                    "turn-2",
+                    "other",
+                    FinishReason::Stop,
+                    Vec::new(),
+                    2,
+                ),
+                turn_scope.id(),
+                turn_scope.lineage(),
+            )
             .await
             .expect("other call handles")
         );
@@ -12056,22 +12302,32 @@ mod thinking_tests {
         // already closed this session's shared answer stream, so this completion writes
         // nothing and reports no transcript output.
         assert!(
-            !ui.handle_event(completed_response(
-                &session,
-                "agent-0",
-                "turn-1",
-                "streamed",
-                FinishReason::Stop,
-                Vec::new(),
+            !ui.handle_event_in_scope(
                 3,
-            ))
+                completed_response(
+                    &session,
+                    "agent-0",
+                    "turn-1",
+                    "streamed",
+                    FinishReason::Stop,
+                    Vec::new(),
+                    3,
+                ),
+                turn_scope.id(),
+                turn_scope.lineage(),
+            )
             .await
             .expect("streamed completion handles")
         );
         assert!(
-            ui.handle_event(completion(&session, "agent-0", "turn-1", "streamed"))
-                .await
-                .expect("turn completion handles")
+            ui.handle_event_in_scope(
+                4,
+                completion(&session, "agent-0", "turn-1", "streamed"),
+                turn_scope.id(),
+                turn_scope.lineage(),
+            )
+            .await
+            .expect("turn completion handles")
         );
 
         let log = log.lock().expect("thinking log lock");
@@ -13104,7 +13360,13 @@ mod thinking_tests {
         );
         let agent = AgentId::new("agent-0");
         let turn = TurnId::new("turn-1");
-        let turn_scope = scope.fork();
+        let session_scope = scope.fork();
+        let agent_scope = session_scope.fork();
+        let turn_scope = agent_scope.fork();
+        ui.live_session_scopes.insert(
+            session.clone(),
+            LiveSessionScope::new(session_scope.id(), 0),
+        );
         ui.handle_event_in_scope(
             1,
             answer_chunk(&session, &agent, &turn, Some(201), "A streamed"),
@@ -13801,11 +14063,24 @@ mod thinking_tests {
                 .map(|(_, content, _)| content.as_str())
                 .expect("delegated help output");
             assert!(help.contains("/help"), "{help}");
-            assert_eq!(
-                help.matches("/thinking").count(),
-                if tui { 2 } else { 0 },
-                "local /thinking appears exactly in its full TUI usage only on the TUI surface: {help}"
-            );
+            if tui {
+                assert!(
+                    help.contains(
+                        "  /thinking — expand or collapse provider thinking\n    /thinking\n    /thinking {on|off}"
+                    ),
+                    "{help}"
+                );
+                assert_eq!(
+                    help.matches("/thinking").count(),
+                    3,
+                    "local /thinking heading and both grammar forms appear only on the TUI surface: {help}"
+                );
+            } else {
+                assert!(
+                    !help.contains("/thinking"),
+                    "local /thinking must not appear on the plain surface: {help}"
+                );
+            }
         }
     }
 }

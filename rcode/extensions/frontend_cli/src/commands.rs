@@ -148,6 +148,11 @@ pub(crate) fn history_policy(input: &str, view: &CommandView) -> CommandHistory 
     eligibility
 }
 
+/// Resolves declared command history policy without admitting or executing input.
+///
+/// Recognized commands, including malformed invocations, follow their declared
+/// effective policy; unknown and ambiguous slash inputs stay excluded (`PROTO-API-08`,
+/// `CLI-API-04`).
 pub(crate) fn history_policy_for_specs(
     input: &str,
     specs: &[CommandSpec],
@@ -166,12 +171,7 @@ pub(crate) fn history_policy_for_specs(
     {
         return CommandHistory::None;
     }
-    let eligibility = command_input_policy(input, specs).history;
-    if eligibility == CommandHistory::Process || parse_command(input, specs).is_ok() {
-        eligibility
-    } else {
-        CommandHistory::None
-    }
+    command_input_policy(input, specs).history
 }
 
 pub(crate) fn history_eligibility(
@@ -895,6 +895,69 @@ mod tests {
         assert_eq!(
             rcode_protocol::command_input_policy("ordinary prompt", &specs),
             CommandInputPolicy::default()
+        );
+    }
+
+    #[test]
+    fn recognized_malformed_commands_follow_declared_history_policy() {
+        let specs = fallback_specs();
+        assert_eq!(
+            history_policy_for_specs("ordinary prompt", &specs),
+            CommandHistory::Persistent
+        );
+        assert_eq!(
+            history_policy_for_specs("/unknown command", &specs),
+            CommandHistory::None
+        );
+        assert_eq!(
+            history_policy_for_specs("/subagent child extra", &specs),
+            CommandHistory::Persistent
+        );
+        assert!(
+            parse("/subagent child extra", &specs).is_err(),
+            "history policy never makes malformed input executable"
+        );
+
+        let config = rcode_command_contract::config_command_spec();
+        assert_eq!(
+            history_policy_for_specs("/config set service.token \"secret\"", &[config.clone()]),
+            CommandHistory::Process
+        );
+        assert_eq!(
+            history_policy_for_specs("/config set", &[config.clone()]),
+            CommandHistory::Process
+        );
+        assert_eq!(
+            history_policy_for_specs("/config show", &[config.clone()]),
+            CommandHistory::Persistent
+        );
+        assert_eq!(
+            history_policy_for_specs("/config show extra extra", &[config]),
+            CommandHistory::Process
+        );
+
+        let mut private = command_spec("/private", &[], "private input", vec![Vec::new()]);
+        private.input_policy = CommandInputPolicy {
+            history: CommandHistory::Process,
+            echo: false,
+        };
+        assert_eq!(
+            history_policy_for_specs("/private extra", &[private.clone()]),
+            CommandHistory::Process
+        );
+        assert_eq!(
+            history_policy_for_specs("/private\"unfinished", &[private]),
+            CommandHistory::None
+        );
+
+        let mut omitted = command_spec("/omit", &[], "omitted input", vec![Vec::new()]);
+        omitted.input_policy = CommandInputPolicy {
+            history: CommandHistory::None,
+            echo: true,
+        };
+        assert_eq!(
+            history_policy_for_specs("/omit extra", &[omitted]),
+            CommandHistory::None
         );
     }
 
