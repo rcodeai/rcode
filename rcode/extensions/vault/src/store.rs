@@ -1,9 +1,10 @@
+use crate::config::VaultSettings;
 use rcode_vault_contract::{VaultError, VaultKey, VaultValue};
-use std::path::Path;
 
 mod crypto;
 mod engine;
 mod format;
+mod migration;
 #[cfg(test)]
 mod tests;
 
@@ -21,11 +22,11 @@ pub(crate) enum Output {
 }
 
 pub(crate) fn execute(
-    home: &Path,
+    settings: &VaultSettings,
     system: &dyn crate::system::SystemStore,
     key: &VaultKey,
     op: Operation,
-    file_warning: &dyn Fn(),
+    notice: &dyn Fn(crate::warning::Notice),
 ) -> Result<Output, VaultError> {
-    engine::execute(home, system, key, op, file_warning)
+    engine::execute(settings, system, key, op, notice)
 }

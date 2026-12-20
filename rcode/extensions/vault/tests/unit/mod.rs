@@ -2,11 +2,14 @@ use async_trait::async_trait;
 use crate::system::SystemStore;
 use crate::VaultExtension;
 use rcode_core::{
-    CheckpointBackend, CheckpointParticipation, CoreError, CoreResult, EngineBuilder, Extension,
-    InMemoryCheckpointBackend, QuiescePhase, Scope, ScopeFilter,
+    CheckpointBackend, CheckpointParticipation, ConfigDocument, ConfigPath, ConfigReloadStatus,
+    CoreError, CoreResult, EngineBuilder, Extension, InMemoryCheckpointBackend, QuiescePhase,
+    Scope, ScopeFilter,
 };
 use rcode_protocol::{operation_message_kinds, topics, ActivityStatus};
 use rcode_vault_contract::{Vault, VaultError};
+use serde_json::json;
+use std::collections::HashMap;
 use std::future::{poll_fn, Future};
 use std::sync::{Arc, Condvar, Mutex};
 use std::task::Poll;
@@ -190,7 +193,7 @@ async fn early_fallback_diagnostic_waits_until_run_boundary() {
         )
         .expect("subscribe before run boundary");
     let state = crate::warning::State::new();
-    crate::warning::record_file_fallback(&state);
+    crate::warning::record(&state, crate::warning::Notice::FileFallback);
 
     let log = Arc::new(Mutex::new(Vec::new()));
     let writer_log = Arc::clone(&log);
@@ -212,6 +215,362 @@ async fn early_fallback_diagnostic_waits_until_run_boundary() {
     );
 }
 
+
+/// VEX-API-01..03, CQC-API-01: startup configuration resolves validated paths and
+/// registers all three restart-only fields.
+#[tokio::test]
+async fn startup_config_resolves_validated_paths_and_registers_restart_fields() {
+    let home = tempfile::tempdir().expect("temporary home");
+    let store_path = home.path().join("custom-vault.db");
+    let key_path = home.path().join("custom-vault.key");
+    let mut initial = ConfigDocument::new();
+    initial.insert(
+        "vault".to_string(),
+        json!({
+            "system_storage": false,
+            "store_path": store_path.to_string_lossy().to_string(),
+            "key_path": key_path.to_string_lossy().to_string(),
+        }),
+    );
+    let engine = EngineBuilder::new()
+        .register(VaultExtension::with_system(
+            Some(home.path().to_path_buf()),
+            Arc::new(AbsentSystem),
+        ))
+        .expect("register vault")
+        .with_root_checkpoint_participation(CheckpointParticipation::Stateless)
+        .build()
+        .expect("build engine");
+    let backend: Arc<dyn CheckpointBackend> = Arc::new(InMemoryCheckpointBackend::new());
+    let root = engine.root_scope();
+    root.register_service(backend)
+        .expect("register test checkpoint backend");
+    root.config_store()
+        .replace_initial(initial)
+        .expect("install startup configuration");
+    engine.init().await.expect("valid startup vault configuration");
+
+    assert_eq!(
+        root.config_store().restart_required_paths(),
+        vec![
+            ConfigPath::new(["vault", "key_path"]).expect("key path"),
+            ConfigPath::new(["vault", "store_path"]).expect("store path"),
+            ConfigPath::new(["vault", "system_storage"]).expect("system storage path"),
+        ]
+    );
+    let vault = root.require_service::<dyn Vault>().expect("vault service");
+    let key = rcode_vault_contract::VaultKey::new("test", "startup").expect("valid key");
+    assert!(vault.get(&key).await.expect("first operation").is_none());
+    assert!(store_path.exists(), "configured database path is used");
+    assert!(key_path.exists(), "configured key path is used");
+
+    engine.shutdown().await.expect("shutdown engine");
+}
+
+/// VEX-API-03: explicit file custody is silent and never probes the system store.
+#[tokio::test]
+async fn explicit_file_configuration_is_silent_and_skips_system_probe() {
+    let home = tempfile::tempdir().expect("temporary home");
+    let mut config = ConfigDocument::new();
+    config.insert("vault".to_string(), json!({ "system_storage": false }));
+    let extension = Arc::new(VaultExtension::with_system(
+        Some(home.path().to_path_buf()),
+        Arc::new(NoProbeSystem),
+    ));
+    let scope = Scope::new_root(config);
+    extension.init(&scope).await.expect("register vault");
+    scope
+        .config_store()
+        .freeze_startup()
+        .expect("freeze startup");
+    let mut messages = scope
+        .event_bus()
+        .subscribe_observer(&topics::OPERATION_MESSAGE, ScopeFilter::Exact(scope.id()))
+        .expect("subscribe before run boundary");
+    let run_extension = Arc::clone(&extension);
+    let run_scope = scope.clone();
+    let run = tokio::spawn(async move { run_extension.run(run_scope).await });
+    tokio::task::yield_now().await;
+
+    let vault = scope.service::<dyn Vault>().expect("registered vault");
+    let key = rcode_vault_contract::VaultKey::new("test", "explicit_file").expect("valid key");
+    assert!(vault.get(&key).await.expect("explicit file operation").is_none());
+    extension
+        .quiesce(&scope, QuiescePhase::DrainObservers)
+        .await
+        .expect("drain vault");
+    assert!(messages
+        .drain_observer_snapshot()
+        .expect("broadcast observer snapshot")
+        .is_empty());
+    extension.shutdown(&scope).await.expect("shutdown vault");
+    assert!(home.path().join(".rcode/local/vault.key").exists());
+    scope.cancel();
+    run.await.expect("run task joined").expect("run succeeds");
+}
+
+/// VEX-API-01, VEX-API-03, VEX-ACC-06: tri-state restart comparisons keep omitted,
+/// false, and true distinct, and a later reload cannot change the active vault.
+#[tokio::test]
+async fn restart_only_vault_settings_keep_validated_startup_values_after_reload() {
+    let home = tempfile::tempdir().expect("temporary home");
+    let mut initial = ConfigDocument::new();
+    initial.insert("vault".to_string(), json!({ "system_storage": false }));
+    let engine = EngineBuilder::new()
+        .register(VaultExtension::with_system(
+            Some(home.path().to_path_buf()),
+            Arc::new(AbsentSystem),
+        ))
+        .expect("register vault")
+        .with_root_checkpoint_participation(CheckpointParticipation::Stateless)
+        .build()
+        .expect("build engine");
+    let backend: Arc<dyn CheckpointBackend> = Arc::new(InMemoryCheckpointBackend::new());
+    let root = engine.root_scope();
+    root.register_service(backend)
+        .expect("register test checkpoint backend");
+    root.config_store()
+        .replace_initial(initial)
+        .expect("install startup configuration");
+    engine.init().await.expect("initialize engine");
+
+    let vault = root.require_service::<dyn Vault>().expect("vault service");
+    let key = rcode_vault_contract::VaultKey::new("test", "restart").expect("valid key");
+    assert!(vault.get(&key).await.expect("first use").is_none());
+    let default_store = home.path().join(".rcode/local/vault.db");
+    assert!(default_store.exists());
+
+    // Omission is distinct from explicit false; the desired change is pending restart.
+    let outcome = root
+        .config_store()
+        .propose_reload(&root, ConfigDocument::new())
+        .await
+        .expect("reload omitting system_storage");
+    assert_eq!(outcome.status, ConfigReloadStatus::Partial);
+    assert_eq!(
+        outcome.pending_paths,
+        vec![ConfigPath::new(["vault", "system_storage"]).expect("path")]
+    );
+
+    let other_store = home.path().join("other-vault.db");
+    let other_key = home.path().join("other-vault.key");
+    let mut changed = ConfigDocument::new();
+    changed.insert(
+        "vault".to_string(),
+        json!({
+            "system_storage": true,
+            "store_path": other_store.to_string_lossy().to_string(),
+            "key_path": other_key.to_string_lossy().to_string(),
+        }),
+    );
+    let outcome = root
+        .config_store()
+        .propose_reload(&root, changed)
+        .await
+        .expect("reload changing vault settings");
+    assert_eq!(outcome.status, ConfigReloadStatus::Partial);
+    assert_eq!(
+        outcome.pending_paths,
+        vec![
+            ConfigPath::new(["vault", "key_path"]).expect("key path"),
+            ConfigPath::new(["vault", "store_path"]).expect("store path"),
+            ConfigPath::new(["vault", "system_storage"]).expect("system storage path"),
+        ]
+    );
+    let expected_active = json!({ "system_storage": false });
+    let current = root.config_store().current();
+    assert_eq!(current.raw_section("vault"), Some(&expected_active));
+    assert!(vault.get(&key).await.expect("old settings remain active").is_none());
+    assert!(default_store.exists());
+    assert!(!other_store.exists());
+    assert!(!other_key.exists());
+
+    engine.shutdown().await.expect("shutdown engine");
+}
+
+/// VEX-API-01, VEX-ACC-01: missing injected home fails lazily on first use; explicit
+/// absolute paths work without an injected home.
+#[tokio::test]
+async fn missing_home_fails_lazily_and_absolute_paths_work_without_home() {
+    let key = rcode_vault_contract::VaultKey::new("test", "no_home").expect("valid key");
+    let extension = VaultExtension::with_system(None, Arc::new(AbsentSystem));
+    let scope = Scope::new_root(ConfigDocument::new());
+    extension.init(&scope).await.expect("initialize without home");
+    scope
+        .config_store()
+        .freeze_startup()
+        .expect("freeze startup");
+    let vault = scope.service::<dyn Vault>().expect("registered vault");
+    assert_eq!(vault.get(&key).await.err(), Some(VaultError::Unavailable));
+    extension
+        .shutdown(&scope)
+        .await
+        .expect("shutdown without home");
+
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let store_path = directory.path().join("vault.db");
+    let key_path = directory.path().join("vault.key");
+    let mut config = ConfigDocument::new();
+    config.insert(
+        "vault".to_string(),
+        json!({
+            "system_storage": false,
+            "store_path": store_path.to_string_lossy().to_string(),
+            "key_path": key_path.to_string_lossy().to_string(),
+        }),
+    );
+    let extension = VaultExtension::with_system(None, Arc::new(NoProbeSystem));
+    let scope = Scope::new_root(config);
+    extension
+        .init(&scope)
+        .await
+        .expect("initialize absolute paths without home");
+    scope
+        .config_store()
+        .freeze_startup()
+        .expect("freeze startup");
+    let vault = scope.service::<dyn Vault>().expect("registered vault");
+    assert!(vault
+        .get(&key)
+        .await
+        .expect("absolute paths do not require home")
+        .is_none());
+    assert!(store_path.exists());
+    assert!(key_path.exists());
+    extension.shutdown(&scope).await.expect("shutdown absolute vault");
+}
+
+/// VEX-API-03, VEX-API-05, PROTO-API-12: both explicit migration directions emit one
+/// directional `vault.key_migrated` warning using a mocked credential store.
+#[tokio::test]
+async fn explicit_migrations_publish_directional_warnings_with_mocked_system_store() {
+    let home = tempfile::tempdir().expect("temporary home");
+    let path = home.path().to_path_buf();
+    let key = rcode_vault_contract::VaultKey::new("test", "migration").expect("valid key");
+    let file_key = home.path().join(".rcode/local/vault.key");
+
+    // Stage 1: automatic mode with a mocked unavailable credential store creates file custody.
+    let file_system = Arc::new(MemorySystem::new(false));
+    let first = VaultExtension::with_system(Some(path.clone()), file_system);
+    let first_scope = Scope::new_root(ConfigDocument::new());
+    first.init(&first_scope).await.expect("initialize file vault");
+    first_scope
+        .config_store()
+        .freeze_startup()
+        .expect("freeze file startup");
+    let first_vault = first_scope.service::<dyn Vault>().expect("registered vault");
+    first_vault
+        .put(&key, rcode_vault_contract::VaultValue::new(b"migrated".to_vec()).expect("value"))
+        .await
+        .expect("seed file-custody vault");
+    first.shutdown(&first_scope).await.expect("shutdown file vault");
+    assert!(file_key.exists());
+
+    // Stage 2: explicit true migrates file custody to system custody and publishes once.
+    let system_system = Arc::new(MemorySystem::new(true));
+    let second = Arc::new(VaultExtension::with_system(
+        Some(path.clone()),
+        system_system.clone(),
+    ));
+    let mut config = ConfigDocument::new();
+    config.insert("vault".to_string(), json!({ "system_storage": true }));
+    let scope = Scope::new_root(config);
+    second.init(&scope).await.expect("initialize migrating vault");
+    scope
+        .config_store()
+        .freeze_startup()
+        .expect("freeze migrating startup");
+    let mut messages = scope
+        .event_bus()
+        .subscribe_observer(&topics::OPERATION_MESSAGE, ScopeFilter::Exact(scope.id()))
+        .expect("subscribe before run boundary");
+    let run_extension = Arc::clone(&second);
+    let run_scope = scope.clone();
+    let run = tokio::spawn(async move { run_extension.run(run_scope).await });
+    tokio::task::yield_now().await;
+
+    let vault = scope.service::<dyn Vault>().expect("registered vault");
+    let loaded = vault
+        .get(&key)
+        .await
+        .expect("read after file-to-system migration")
+        .expect("seeded value");
+    assert_eq!(loaded.expose(), b"migrated");
+    assert_eq!(system_system.key_count(), 1);
+    assert!(!file_key.exists(), "old matching key file was deleted");
+    second
+        .quiesce(&scope, QuiescePhase::DrainObservers)
+        .await
+        .expect("drain migrating vault");
+    let events = messages
+        .drain_observer_snapshot()
+        .expect("broadcast observer snapshot");
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].payload.kind, operation_message_kinds::VAULT_KEY_MIGRATED);
+    assert_eq!(events[0].payload.operation_id, None);
+    assert_eq!(events[0].payload.source.kind(), "internal");
+    assert_eq!(events[0].payload.status, ActivityStatus::Partial);
+    assert!(events[0]
+        .payload
+        .content
+        .contains("from a private key file to system storage"));
+    assert!(events[0].payload.content.contains("Old backups"));
+    second.shutdown(&scope).await.expect("shutdown migrated vault");
+    scope.cancel();
+    run.await.expect("run task joined").expect("run succeeds");
+
+    // Stage 3: explicit false migrates system custody back to file custody and publishes once.
+    let third = Arc::new(VaultExtension::with_system(
+        Some(path.clone()),
+        system_system.clone(),
+    ));
+    let mut config = ConfigDocument::new();
+    config.insert("vault".to_string(), json!({ "system_storage": false }));
+    let scope = Scope::new_root(config);
+    third.init(&scope).await.expect("initialize reverse migration");
+    scope
+        .config_store()
+        .freeze_startup()
+        .expect("freeze reverse migration startup");
+    let mut messages = scope
+        .event_bus()
+        .subscribe_observer(&topics::OPERATION_MESSAGE, ScopeFilter::Exact(scope.id()))
+        .expect("subscribe before run boundary");
+    let run_extension = Arc::clone(&third);
+    let run_scope = scope.clone();
+    let run = tokio::spawn(async move { run_extension.run(run_scope).await });
+    tokio::task::yield_now().await;
+
+    let vault = scope.service::<dyn Vault>().expect("registered vault");
+    let loaded = vault
+        .get(&key)
+        .await
+        .expect("read after system-to-file migration")
+        .expect("seeded value");
+    assert_eq!(loaded.expose(), b"migrated");
+    assert_eq!(system_system.key_count(), 0);
+    assert!(file_key.exists());
+    third
+        .quiesce(&scope, QuiescePhase::DrainObservers)
+        .await
+        .expect("drain reverse migration");
+    let events = messages
+        .drain_observer_snapshot()
+        .expect("broadcast observer snapshot");
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].payload.kind, operation_message_kinds::VAULT_KEY_MIGRATED);
+    assert!(events[0]
+        .payload
+        .content
+        .contains("from system storage (the OS keyring) to a private key file"));
+    assert!(events[0]
+        .payload
+        .content
+        .contains("Copying both vault files defeats at-rest protection"));
+    third.shutdown(&scope).await.expect("shutdown reverse vault");
+    scope.cancel();
+    run.await.expect("run task joined").expect("run succeeds");
+}
 
 struct PostInitConsumer;
 
@@ -252,6 +611,91 @@ impl SystemStore for AbsentSystem {
         Err(VaultError::Unavailable)
     }
 }
+struct NoProbeSystem;
+
+impl SystemStore for NoProbeSystem {
+    fn available(&self) -> Result<bool, VaultError> {
+        panic!("explicit file custody must not probe the system credential store");
+    }
+
+    fn create(&self, _id: &[u8; 32], _key: &[u8; 32]) -> Result<(), VaultError> {
+        Err(VaultError::Unavailable)
+    }
+
+    fn load(&self, _id: &[u8; 32]) -> Result<Zeroizing<[u8; 32]>, VaultError> {
+        Err(VaultError::Unavailable)
+    }
+}
+
+struct MemorySystem {
+    available: bool,
+    keys: Mutex<HashMap<[u8; 32], [u8; 32]>>,
+}
+
+impl MemorySystem {
+    fn new(available: bool) -> Self {
+        Self {
+            available,
+            keys: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn key_count(&self) -> usize {
+        self.keys.lock().expect("memory key map").len()
+    }
+}
+
+impl SystemStore for MemorySystem {
+    fn available(&self) -> Result<bool, VaultError> {
+        Ok(self.available)
+    }
+
+    fn create(&self, id: &[u8; 32], key: &[u8; 32]) -> Result<(), VaultError> {
+        let mut keys = self.keys.lock().expect("memory key map");
+        if keys.contains_key(id) {
+            return Err(VaultError::UnsafeStorage);
+        }
+        keys.insert(*id, *key);
+        Ok(())
+    }
+
+    fn load(&self, id: &[u8; 32]) -> Result<Zeroizing<[u8; 32]>, VaultError> {
+        self.keys
+            .lock()
+            .expect("memory key map")
+            .get(id)
+            .copied()
+            .map(Zeroizing::new)
+            .ok_or(VaultError::Corrupt)
+    }
+
+    fn load_optional(&self, id: &[u8; 32]) -> Result<Option<Zeroizing<[u8; 32]>>, VaultError> {
+        Ok(self
+            .keys
+            .lock()
+            .expect("memory key map")
+            .get(id)
+            .copied()
+            .map(Zeroizing::new))
+    }
+
+    fn delete_if_matches(
+        &self,
+        id: &[u8; 32],
+        expected: &[u8; 32],
+    ) -> Result<(), VaultError> {
+        let mut keys = self.keys.lock().expect("memory key map");
+        match keys.get(id) {
+            Some(existing) if existing == expected => {
+                keys.remove(id);
+                Ok(())
+            }
+            Some(_) => Err(VaultError::Corrupt),
+            None => Ok(()),
+        }
+    }
+}
+
 struct BlockingSystem {
     entered: Arc<Semaphore>,
     release: Arc<(Mutex<bool>, Condvar)>,

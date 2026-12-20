@@ -9,7 +9,7 @@ description: How rcode finds, merges, and reloads configuration.
 
 The `/config` command comes from the separate optional `rcode-config-command` extension, not from the Loader. The standard chatbot and daemon include both; without the command extension a custom composition has no `/config` command, while with the extension but without Loader only owner-attested built-in defaults can be shown. See the [preset comparison](/presets/) for composition details (`CCM-API-01`).
 
-This page explains where configuration comes from and how changes take effect. Each configuration section has its own page in the [section directory](#configuration-sections).
+This page explains where configuration comes from and how changes take effect. Each configuration section is documented below on its own page or linked section (`vault` is documented in the chatbot and daemon preset guides).
 
 ## Config file discovery
 
@@ -78,6 +78,7 @@ These sections support partial TOML tables: include only the values you want to 
 - `[config_loader]`
 - `[frontend]` for shared status-bar and turn-footer templates
 - `[frontend.cli]`
+- `[vault]`
 - `[observability]`
 
 `[tool_runtime]` uses built-in defaults when omitted and requires all 8 fields when present. `[frontend.daemon]` uses built-in defaults when omitted; if present, it requires `transport` and all four limit fields, while `schedules` is optional. See the individual pages for copyable complete examples.
@@ -99,8 +100,13 @@ These settings require a process restart to take effect:
 | `session_store.backend` | Changing the persistence implementation cannot replace the active store safely. |
 | `session_store.data_dir` | Existing sessions and the active store keep using the current storage location. |
 | `frontend.daemon.transport` | The daemon's listening or input/output transport is already configured. |
+| `vault.system_storage` | The active vault captures its custody mode at startup and cannot switch at runtime. |
+| `vault.store_path` | Existing storage keeps using the selected database location. |
+| `vault.key_path` | File custody keeps using the selected private key location. |
 | `observability.format` | The logging output format is initialized for the process. |
 | `observability.log_file` | The active log destination is already open/configured. |
+
+`[vault]` settings are captured at startup without storage I/O; the vault opens lazily on its first operation after startup validation, so no database is created and no credential prompt occurs while nothing uses it. An explicit `system_storage` mismatch with stored custody is resolved only at that first use after restart, by migrating the vault automatically. See the [chatbot vault section](/presets/chatbot#local-encrypted-vault-and-macos-keychain) and [daemon vault section](/presets/daemon#vault-and-macos-keychain) for paths, defaults, tri-state custody, warnings, and migration behavior.
 
 Other settings documented on the configuration pages are hot-reloadable. Some have creation-time or in-flight semantics: for example, an active agent turn keeps its existing settings, `mailbox_capacity` applies to newly created agent contexts, and daemon rate-limit changes also update existing connections.
 
@@ -115,6 +121,7 @@ The pages below document the shared frontend templates and each configuration co
 | `session_store` | [Session store](/configuration/session-store) | In-memory or JSONL conversation persistence and retention. |
 | `tool_runtime` | [Tool runtime](/configuration/tool-runtime) | Workspace boundaries, built-in tools, and executable allowlists. |
 | `checkpoint` | [Checkpoint](/configuration/checkpoint) | Graceful checkpoint storage and restore behavior. |
+| `vault` | [Chatbot vault](/presets/chatbot#local-encrypted-vault-and-macos-keychain) and [Daemon vault](/presets/daemon#vault-and-macos-keychain) | Encrypted local storage paths, tri-state custody selection, and migration behavior. |
 | `config_loader` | [Config loader](/configuration/config-loader) | Config file watching, reload timing, and environment prefix. |
 | `frontend` | [Frontend](/configuration/frontend) | Shared status-bar and per-turn footer templates. |
 | `frontend.cli` | [CLI frontend](/configuration/frontend-cli) | Interactive terminal behavior. |

@@ -1,12 +1,13 @@
-//! Discoverable encrypted local key-value vault (`VEX-API-01..04`).
+//! Discoverable encrypted local key-value vault (`VEX-API-01..05`).
 //!
 //! The extension registers a lazy `Vault` capability during `init`; database and
-//! custody access are admitted only by consumer operations and run on owned blocking
-//! workers. The extension is stateless for checkpointing because its durable state
-//! belongs to the vault store, not to checkpoint payloads.
+//! custody access are admitted only by consumer operations after validation and run
+//! on owned blocking workers. The extension is stateless for checkpointing because
+//! durable state belongs to the vault store, not to checkpoint payloads.
 
 #![deny(unsafe_code)]
 
+pub(crate) mod config;
 mod custody;
 // The Windows file adapter isolates generated security calls without a suitable safe wrapper.
 #[cfg(windows)]
@@ -25,53 +26,84 @@ mod warning;
 mod worker;
 
 use async_trait::async_trait;
+use rcode_config_contract::{
+    BindingRegistry, ConfigPresentationPayload, OwnerRegistration, CONFIG_CONTRACT_PRESENTATION,
+};
 use rcode_core::{
-    CheckpointParticipation, ConfigStore, CoreError, CoreResult, Extension, QuiescePhase, Scope,
+    CheckpointParticipation, ConfigPath, ConfigResolutionContext, ConfigStore, CoreError,
+    CoreResult, Extension, HookOutcome, QuiescePhase, Scope, HOOK_CONFIG_VALIDATE,
 };
 use rcode_vault_contract::{Vault, VaultError, VaultFuture, VaultKey, VaultValue};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 const EXTENSION_NAME: &str = "vault";
 
 pub struct VaultExtension {
     inner: Arc<Inner>,
-    #[cfg(target_os = "macos")]
     home: Option<PathBuf>,
 }
 
 struct Inner {
     workers: worker::Pool,
     warning: Arc<warning::State>,
+    config: Mutex<Option<ConfigState>>,
+    settings: Mutex<Option<Arc<config::VaultSettings>>>,
+}
+
+#[derive(Clone)]
+struct ConfigState {
+    registry: BindingRegistry,
+    owner: OwnerRegistration,
+}
+
+impl Inner {
+    /// Resolves and caches the validated frozen startup settings on first use
+    /// (`VEX-API-01`). A later configuration reload cannot change the active vault.
+    fn settings(&self, config_store: &ConfigStore) -> Result<Arc<config::VaultSettings>, VaultError> {
+        let mut cached = self
+            .settings
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(settings) = cached.as_ref() {
+            return Ok(Arc::clone(settings));
+        }
+        let state = self
+            .config
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+            .ok_or(VaultError::Unavailable)?;
+        let graph = state.registry.verify().map_err(|_| VaultError::Unavailable)?;
+        let settings = Arc::new(config::bindings::runtime_settings(
+            &state.owner,
+            &graph,
+            config_store.current(),
+        )?);
+        *cached = Some(Arc::clone(&settings));
+        Ok(settings)
+    }
 }
 
 impl VaultExtension {
     /// Creates a vault using the supplied immutable home directory.
     ///
     /// `None` leaves the home unresolved; the first vault operation then fails explicitly
-    /// without consulting the process environment or current directory (`VEX-API-01`).
+    /// without consulting the process environment or current directory (`VEX-API-01`),
+    /// unless `[vault]` explicitly selects absolute paths for both files.
     pub fn new(home: Option<PathBuf>) -> Self {
         Self::with_system(home, Arc::new(system::Platform))
     }
 
     fn with_system(home: Option<PathBuf>, system: Arc<dyn system::SystemStore>) -> Self {
         let warning = Arc::new(warning::State::new());
-        let worker_home = {
-            #[cfg(target_os = "macos")]
-            {
-                home.clone()
-            }
-            #[cfg(not(target_os = "macos"))]
-            {
-                home
-            }
-        };
         Self {
             inner: Arc::new(Inner {
-                workers: worker::Pool::new(worker_home, system, Arc::clone(&warning)),
+                workers: worker::Pool::new(system, Arc::clone(&warning)),
                 warning,
+                config: Mutex::new(None),
+                settings: Mutex::new(None),
             }),
-            #[cfg(target_os = "macos")]
             home,
         }
     }
@@ -102,7 +134,7 @@ impl Extension for VaultExtension {
     }
 
     fn after(&self) -> &[&str] {
-        &[]
+        &["config_loader"]
     }
 
     fn checkpoint_participation(&self) -> CheckpointParticipation {
@@ -114,7 +146,65 @@ impl Extension for VaultExtension {
             inner: Arc::clone(&self.inner),
             config_store: scope.config_store().clone(),
         });
-        scope.register_service(vault)
+        scope.register_service(vault)?;
+
+        let context = ConfigResolutionContext::new(self.home.clone());
+        let registry = scope.get_or_init_service(|| Arc::new(BindingRegistry::new()));
+        let owner = config::bindings::register(&registry, &context)?;
+        *self
+            .inner
+            .config
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+            Some(ConfigState {
+                registry: (*registry).clone(),
+                owner: owner.clone(),
+            });
+
+        let validation_registry = Arc::clone(&registry);
+        let validation_owner = owner.clone();
+        scope
+            .hooks()
+            .register(&HOOK_CONFIG_VALIDATE, 0, move |_scope, payload| {
+                let registry = Arc::clone(&validation_registry);
+                let owner = validation_owner.clone();
+                Box::pin(async move {
+                    Ok::<HookOutcome, CoreError>(config::bindings::validate_candidate(
+                        &registry, &owner, payload,
+                    ))
+                })
+            })?;
+
+        let presentation_owner = owner.clone();
+        scope
+            .hooks()
+            .register(&CONFIG_CONTRACT_PRESENTATION, 0, move |_scope, batch| {
+                let owner = presentation_owner.clone();
+                Box::pin(async move {
+                    batch.for_owner(&owner, |payload: &mut ConfigPresentationPayload| {
+                        config::bindings::present(&owner, payload)
+                    })?;
+                    Ok::<HookOutcome, CoreError>(HookOutcome::Continue)
+                })
+            })?;
+
+        let config_store = scope.config_store();
+        config_store.declare_restart_required_with_comparator(
+            ConfigPath::new([config::CONFIG_NAMESPACE, config::SYSTEM_STORAGE_FIELD])?,
+            config::SYSTEM_STORAGE_COMPARATOR_ID,
+            config::compare_system_storage,
+        )?;
+        config_store.declare_restart_required_with_comparator(
+            ConfigPath::new([config::CONFIG_NAMESPACE, config::STORE_PATH_FIELD])?,
+            config::STORE_PATH_COMPARATOR_ID,
+            config::compare_store_path,
+        )?;
+        config_store.declare_restart_required_with_comparator(
+            ConfigPath::new([config::CONFIG_NAMESPACE, config::KEY_PATH_FIELD])?,
+            config::KEY_PATH_COMPARATOR_ID,
+            config::compare_key_path,
+        )?;
+        Ok(())
     }
 
     async fn quiesce(&self, scope: &Scope, phase: QuiescePhase) -> CoreResult<()> {
@@ -151,7 +241,8 @@ impl VaultFacade {
         if !self.config_store.is_startup_frozen() {
             return Err(VaultError::Unavailable);
         }
-        self.inner.workers.execute(key.clone(), operation).await
+        let settings = self.inner.settings(&self.config_store)?;
+        self.inner.workers.execute(settings, key.clone(), operation).await
     }
 }
 

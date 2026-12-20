@@ -1,18 +1,19 @@
+use crate::config::VaultSettings;
 use crate::custody::Mode;
 use crate::files::Directory;
 use crate::store::crypto::{self, Keys};
-use crate::store::format::{
-    decode_header, Header, HeaderState, HEADER_KEY, HEADER_TABLE, RECORDS_TABLE,
-};
+use crate::store::format::{decode_header, Header, HEADER_KEY, HEADER_TABLE, RECORDS_TABLE};
+use crate::store::migration;
 use crate::store::{Operation, Output};
 use crate::system::SystemStore;
+use crate::warning::Notice;
 use rcode_vault_contract::{VaultError, VaultKey};
 use redb::{
     Builder, CommitError, Database, DatabaseError, Durability, ReadableDatabase, ReadableTable,
     StorageError, TableError, TransactionError, WriteTransaction,
 };
 use std::fs::File;
-use std::path::Path;
+use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -26,14 +27,14 @@ struct OpenStore<'a> {
 }
 
 pub(super) fn execute(
-    home: &Path,
+    settings: &VaultSettings,
     system: &dyn SystemStore,
     key: &VaultKey,
     operation: Operation,
-    file_warning: &dyn Fn(),
+    notice: &dyn Fn(Notice),
 ) -> Result<Output, VaultError> {
-    let directory = Directory::open(home)?;
-    let preflight_mode = preflight_mode(&directory, system)?;
+    let directory = Directory::open_paths(&settings.store_path, &settings.key_path)?;
+    let preflight_mode = preflight_mode(&directory, system, settings.system_storage)?;
     let deadline = Instant::now() + OPEN_WAIT;
     let (file, fresh) = database_file(&directory, deadline)?;
     let database = open_database(&directory, file, fresh, deadline)?;
@@ -42,8 +43,9 @@ pub(super) fn execute(
         &database,
         fresh,
         preflight_mode,
+        settings,
         system,
-        file_warning,
+        notice,
     )?;
 
     match operation {
@@ -55,6 +57,7 @@ pub(super) fn execute(
 fn preflight_mode(
     directory: &Directory,
     system: &dyn SystemStore,
+    system_storage: Option<bool>,
 ) -> Result<Option<Mode>, VaultError> {
     if !directory.database_absent()? {
         return Ok(None);
@@ -65,16 +68,24 @@ fn preflight_mode(
         }
         return Ok(None);
     }
-    let mode = match Mode::select(system) {
-        Ok(mode) => mode,
+    let mode = match system_storage {
+        Some(true) => match system.available() {
+            Ok(true) => Ok(Mode::System),
+            Ok(false) => Err(VaultError::Unavailable),
+            Err(error) => Err(error),
+        },
+        Some(false) => Ok(Mode::File),
+        None => Mode::select(system),
+    };
+    match mode {
+        Ok(mode) => Ok(Some(mode)),
         Err(error) => {
             if !directory.database_absent()? {
                 return Ok(None);
             }
-            return Err(error);
+            Err(error)
         }
-    };
-    Ok(Some(mode))
+    }
 }
 
 fn open_store<'a>(
@@ -82,28 +93,51 @@ fn open_store<'a>(
     database: &'a Database,
     fresh: bool,
     preflight_mode: Option<Mode>,
+    settings: &VaultSettings,
     system: &dyn SystemStore,
-    file_warning: &dyn Fn(),
+    notice: &dyn Fn(Notice),
 ) -> Result<OpenStore<'a>, VaultError> {
     match read_header(database)? {
         None if fresh => {
             let mode = preflight_mode.ok_or(VaultError::UnsafeStorage)?;
-            initialize(directory, database, mode, system, file_warning)
+            let (header, keys) = initialize(
+                directory,
+                database,
+                mode,
+                settings.system_storage,
+                system,
+                notice,
+            )?;
+            settings.activated.store(true, Ordering::Release);
+            Ok(OpenStore {
+                database,
+                header,
+                keys,
+            })
         }
         None => Err(VaultError::Corrupt),
-        Some(header) => load_existing(directory, database, header, system, file_warning),
+        Some(header) => {
+            let (header, keys) =
+                migration::open_existing(directory, database, header, settings, system, notice)?;
+            Ok(OpenStore {
+                database,
+                header,
+                keys,
+            })
+        }
     }
 }
 
-fn initialize<'a>(
+fn initialize(
     directory: &Directory,
-    database: &'a Database,
+    database: &Database,
     mode: Mode,
+    system_storage: Option<bool>,
     system: &dyn SystemStore,
-    file_warning: &dyn Fn(),
-) -> Result<OpenStore<'a>, VaultError> {
-    if mode == Mode::File {
-        file_warning();
+    notice: &dyn Fn(Notice),
+) -> Result<(Header, Keys), VaultError> {
+    if mode == Mode::File && system_storage.is_none() {
+        notice(Notice::FileFallback);
     }
 
     let mut random = [0; 96];
@@ -125,7 +159,10 @@ fn initialize<'a>(
     directory.sync()?;
 
     let master = mode.master(directory, system, &pending.locator, true)?;
-    // This also publishes a fallback key's directory entry before the ready marker.
+    // Publish the key file and all new directory entries before the ready marker.
+    if mode == Mode::File {
+        directory.sync_key()?;
+    }
     directory.sync()?;
     let keys = crypto::derive_keys(&master, &pending.salt)?;
     let unsigned_ready = pending.ready([0; 32]);
@@ -146,38 +183,7 @@ fn initialize<'a>(
     crypto::verify_header(&keys, &ready)?;
     verify_records_table(database)?;
 
-    Ok(OpenStore {
-        database,
-        header: ready,
-        keys,
-    })
-}
-
-
-fn load_existing<'a>(
-    directory: &Directory,
-    database: &'a Database,
-    header: Header,
-    system: &dyn SystemStore,
-    file_warning: &dyn Fn(),
-) -> Result<OpenStore<'a>, VaultError> {
-    if header.mode == Mode::File {
-        file_warning();
-    }
-    if header.state() != HeaderState::Ready {
-        return Err(VaultError::Corrupt);
-    }
-
-    let master = header.mode.master(directory, system, &header.locator, false)?;
-    let keys = crypto::derive_keys(&master, &header.salt)?;
-    crypto::verify_header(&keys, &header)?;
-    verify_records_table(database)?;
-
-    Ok(OpenStore {
-        database,
-        header,
-        keys,
-    })
+    Ok((ready, keys))
 }
 
 fn take_32(bytes: &[u8; 96], offset: usize) -> [u8; 32] {
@@ -248,8 +254,10 @@ fn open_database(
     }
 }
 
-fn read_header(database: &Database) -> Result<Option<Header>, VaultError> {
-    let transaction = database.begin_read().map_err(map_transaction_error)?;
+pub(super) fn read_header(database: &Database) -> Result<Option<Header>, VaultError> {
+    let transaction = database
+        .begin_read()
+        .map_err(map_transaction_error)?;
     let table = match transaction.open_table(HEADER_TABLE) {
         Ok(table) => table,
         Err(TableError::TableDoesNotExist(_)) => return Ok(None),
@@ -262,7 +270,7 @@ fn read_header(database: &Database) -> Result<Option<Header>, VaultError> {
     }
 }
 
-fn initialize_write(transaction: &mut WriteTransaction) -> Result<(), VaultError> {
+pub(super) fn initialize_write(transaction: &mut WriteTransaction) -> Result<(), VaultError> {
     transaction
         .set_durability(Durability::Immediate)
         .map_err(|_| VaultError::Io)?;
@@ -275,7 +283,7 @@ fn commit_provisioning(database: &Database, pending: &Header) -> Result<(), Vaul
     let transaction = database.begin_write().map_err(map_transaction_error)?;
     let mut transaction = transaction;
     initialize_write(&mut transaction)?;
-    let encoded = pending.encode_provisioning();
+    let encoded = pending.encode_provisioning()?;
     {
         let mut metadata = transaction
             .open_table(HEADER_TABLE)
@@ -307,7 +315,7 @@ fn commit_ready(
     let transaction = database.begin_write().map_err(map_transaction_error)?;
     let mut transaction = transaction;
     initialize_write(&mut transaction)?;
-    let expected = pending.encode_provisioning();
+    let expected = pending.encode_provisioning()?;
     let encoded = ready.encode_ready()?;
     {
         let mut metadata = transaction
@@ -329,8 +337,10 @@ fn commit_ready(
     transaction.commit().map_err(map_commit_error)
 }
 
-fn verify_records_table(database: &Database) -> Result<(), VaultError> {
-    let transaction = database.begin_read().map_err(map_transaction_error)?;
+pub(super) fn verify_records_table(database: &Database) -> Result<(), VaultError> {
+    let transaction = database
+        .begin_read()
+        .map_err(map_transaction_error)?;
     transaction
         .open_table(RECORDS_TABLE)
         .map(|_| ())
@@ -434,6 +444,7 @@ fn mutate(
         Operation::Get => Err(VaultError::Corrupt),
     }
 }
+
 fn commit_mutation(
     store: &OpenStore,
     index: &[u8; 32],
@@ -476,8 +487,7 @@ fn reconcile_record(
     }
 }
 
-
-fn map_database_error(error: DatabaseError) -> VaultError {
+pub(super) fn map_database_error(error: DatabaseError) -> VaultError {
     match error {
         DatabaseError::DatabaseAlreadyOpen | DatabaseError::TransactionInProgress => {
             VaultError::Busy
@@ -489,7 +499,7 @@ fn map_database_error(error: DatabaseError) -> VaultError {
     }
 }
 
-fn map_transaction_error(error: TransactionError) -> VaultError {
+pub(super) fn map_transaction_error(error: TransactionError) -> VaultError {
     match error {
         TransactionError::Storage(error) => map_storage_error(error),
         TransactionError::ReadTransactionStillInUse(_) => VaultError::Corrupt,
@@ -497,7 +507,7 @@ fn map_transaction_error(error: TransactionError) -> VaultError {
     }
 }
 
-fn map_table_error(error: TableError) -> VaultError {
+pub(super) fn map_table_error(error: TableError) -> VaultError {
     match error {
         TableError::Storage(error) => map_storage_error(error),
         TableError::TableDoesNotExist(_) => VaultError::Corrupt,
@@ -505,7 +515,7 @@ fn map_table_error(error: TableError) -> VaultError {
     }
 }
 
-fn map_storage_error(error: StorageError) -> VaultError {
+pub(super) fn map_storage_error(error: StorageError) -> VaultError {
     match error {
         StorageError::Corrupted(_) => VaultError::Corrupt,
         _ => VaultError::Io,

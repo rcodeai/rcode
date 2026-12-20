@@ -23,7 +23,7 @@ description: Official extension crates and the custom extension workflow.
 | `rcode-frontend-cli` | [`rcode/extensions/frontend_cli/`](https://github.com/rcodeai/rcode/tree/main/rcode/extensions/frontend_cli/) | Multi-session interactive CLI with streaming output, slash commands, turn cancellation, and opt-in `tui` | — |
 | `rcode-frontend-daemon` | [`rcode/extensions/frontend_daemon/`](https://github.com/rcodeai/rcode/tree/main/rcode/extensions/frontend_daemon/) | Headless JSON-RPC 2.0 / NDJSON server over loopback TCP, stdio, or Unix socket, plus scheduled triggers | — |
 | `rcode-observability` | [`rcode/extensions/observability/`](https://github.com/rcodeai/rcode/tree/main/rcode/extensions/observability/) | Read-only structured tracing, token usage, tool latency, subagent execution tree, and reload auditing | — |
-| `rcode-vault` | [`rcode/extensions/vault/`](https://github.com/rcodeai/rcode/tree/main/rcode/extensions/vault/) | Encrypted local credential vault with platform credential-store integration and private file fallback | — |
+| `rcode-vault` | [`rcode/extensions/vault/`](https://github.com/rcodeai/rcode/tree/main/rcode/extensions/vault/) | Encrypted local key-value vault with OS credential-store custody, automatic private key-file fallback, explicit file custody, and explicit custody migration | — |
 
 The named tools, commands, and adapters column lists built-ins and provider adapters from the project overview; `—` means none are named there.
 

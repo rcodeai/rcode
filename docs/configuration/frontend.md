@@ -138,9 +138,12 @@ A footer item containing recognized turn-metric placeholders is omitted when non
 | `subagent.max_iterations` |
 | `model.catalog.refresh` |
 | `vault.key_file_fallback` |
+| `vault.key_migrated` |
 | `config.extension.conflict` |
 
 For each evaluation with conflicting extension fields, the Loader publishes one best-effort global warning with this kind. It lists sorted public conflict paths only, never values or owner IDs. Startup publication is deferred until `run` so the CLI subscription is ready; later subscribers receive no replay (`CFG-API-10`, [PROTO-API-12](https://github.com/rcodeai/rcode/blob/main/rcode/contracts/protocol/spec.md)). TUI builds can filter this kind with `hidden_notifications`; Plain output is unaffected.
+
+The Vault extension emits `vault.key_file_fallback` only in automatic custody, on first use of its private key file per vault per process, including reopen; the warning states that copying both `vault.db` and `vault.key` defeats at-rest protection. Explicit file custody is silent. After each completed explicit custody migration, the Vault emits `vault.key_migrated` with the same startup queue, internal background source, `partial` status, and no operation ID, stating the migration direction and backup implications, including the two-file risk when migrating to file. Neither warning exposes paths, credentials, or backend errors, and neither waits for a receiver, retries, or replays to late subscribers. TUI builds can filter both kinds with `hidden_notifications`; Plain output is unaffected.
 
 In TUI builds, `[frontend.cli].hidden_notifications` filters these messages from the chat transcript only. Global operation messages appear only in chat and never inside a result overlay or child-view overlay. Each entry is either an exact, case-sensitive kind ID or a single trailing `*` prefix; bare `*` matches every kind. Empty entries and embedded or repeated `*` are invalid. The setting defaults to `[]` and is hot-reloadable: changes reproject retained chat rows without deleting or re-emitting them, or moving the manual reading position, while overlay content and layout remain unaffected.
 

@@ -31,9 +31,21 @@ Restoring a checkpoint never automatically retries interrupted turns or resumes 
 
 ## Local encrypted vault
 
-The preset replaces the discovered zero-argument `rcode-vault` factory with `VaultExtension::new(home)` before engine initialization, using the process home (`HOME` on Unix, `USERPROFILE` on Windows). Startup registers the typed service without opening storage; the first vault operation uses one `redb` database at `~/.rcode/local/vault.db`. Existing provider `api_key` configuration is not imported or migrated.
+The preset replaces the discovered zero-argument `rcode-vault` factory with `VaultExtension::new(home)` before engine initialization, using the process home (`HOME` on Unix, `USERPROFILE` on Windows). Startup registers the typed service and captures the optional `[vault]` configuration without opening storage, creating keys, or prompting the credential store. Storage is created or opened only on the first vault operation; no consumer means no database bootstrap, and provider reload does not reinitialize the vault. Existing provider `api_key` configuration is not imported or migrated.
 
-Master-key custody prefers the noninteractive OS credential service. A private `~/.rcode/local/vault.key` is permitted only when the OS credential backend is confirmed unavailable; locked, denied, cancelled, timed-out, or failed access does not trigger fallback. File custody emits a best-effort `operation.message` with kind `vault.key_file_fallback` and a value-free diagnostic warning. Copying both `vault.db` and `vault.key` defeats the file-custody protection.
+`[vault]` is optional; unknown fields and invalid types are rejected, and all fields require restart. Paths accept only absolute paths or injected-home `~/` paths, are validated lexically before use, and must not be identical.
+
+| Field | Type | Omitted |
+| --- | --- | --- |
+| `system_storage` | Boolean | Automatic; `true` requires system custody, `false` selects file custody without a system probe |
+| `store_path` | File path | `~/.rcode/local/vault.db` |
+| `key_path` | File path | `~/.rcode/local/vault.key` |
+
+A path change selects a location; it never moves, searches for, or deletes files. Existing databases and records remain readable.
+
+In automatic custody (omitted `system_storage`), first initialization prefers the noninteractive OS credential service and permits the private key file only when the OS credential backend is confirmed unavailable; locked, denied, cancelled, timed-out, or failed access does not trigger fallback. Automatic custody pins existing custody even when system availability later changes. On the first use of file custody per vault per process, including reopen, automatic mode emits the best-effort `vault.key_file_fallback` operation message and a value-free diagnostic warning. Explicit file custody (`false`) is silent, emitting no fallback diagnostic or notification. Copying both `vault.db` and `vault.key` defeats the file-custody protection.
+
+Only an explicit `system_storage` value that conflicts with existing custody at first use starts a custody migration; a process already activated in an explicit mode rejects a conflicting change instead of repeatedly migrating. Migration generates a fresh master key, salt, and destination locator, re-encrypts every record in one durable database commit, verifies destination custody, and then deletes only the matching old OS credential or verified private key file, including directory synchronization. Old data stays authoritative until the commit; an uncertain commit deletes neither key, and interrupted migration is recovered and reconciled before normal access without losing committed data, silently reversing direction, or deleting unrelated or replacement key material. After each completed migration the vault emits a best-effort `operation.message` with kind `vault.key_migrated` (same startup queue, internal source, `partial` status, no operation ID, and value-free diagnostic) stating the migration direction and backup implications, including that older backups are not deleted, an earlier database backup may remain readable with a backup or copy of the previous key, and a file-custody backup containing both `vault.db` and `vault.key` defeats protection. It never reports success while cleanup is unresolved.
 
 The encrypted database protects a database copy that is separated from its key. It does not hide record counts, approximate sizes, or update patterns, and does not provide rollback detection, whole-record deletion detection, or secure deletion. It does not protect against a compromised process or local account.
 
@@ -55,6 +67,8 @@ subagent.cancelled
 subagent.max_iterations
 model.catalog.refresh
 vault.key_file_fallback
+vault.key_migrated
+config.extension.conflict
 ```
 
 From the repository root, build a local composition variant or the direct stock preset:

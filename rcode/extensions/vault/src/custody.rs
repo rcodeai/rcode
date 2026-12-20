@@ -59,17 +59,17 @@ impl Mode {
     }
 }
 
-fn generate_master() -> Result<Zeroizing<[u8; 32]>, VaultError> {
+pub(crate) fn generate_master() -> Result<Zeroizing<[u8; 32]>, VaultError> {
     let mut key = Zeroizing::new([0_u8; 32]);
     getrandom::fill(&mut *key).map_err(|_| VaultError::Unavailable)?;
     Ok(key)
 }
 
-fn verify_master(
-    expected: &Zeroizing<[u8; 32]>,
-    actual: &Zeroizing<[u8; 32]>,
+pub(crate) fn verify_master(
+    expected: &[u8; 32],
+    actual: &[u8; 32],
 ) -> Result<(), VaultError> {
-    if &expected[..] == &actual[..] {
+    if expected == actual {
         Ok(())
     } else {
         Err(VaultError::Corrupt)

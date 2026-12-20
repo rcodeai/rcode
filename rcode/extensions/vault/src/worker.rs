@@ -1,10 +1,10 @@
 //! Bounded asynchronous admission around synchronous vault storage (`VEX-API-01`, `EXT-INV-07`).
 
+use crate::config::VaultSettings;
 use crate::store::{self, Operation, Output};
 use crate::system::SystemStore;
 use crate::{warning, worker_error};
 use rcode_vault_contract::{VaultError, VaultKey};
-use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
@@ -13,7 +13,6 @@ const MAX_WORKERS: usize = 4;
 const MAX_ADMITTED: usize = 8;
 
 pub(crate) struct Pool {
-    home: Option<Arc<PathBuf>>,
     system: Arc<dyn SystemStore>,
     warning: Arc<warning::State>,
     capacity: Arc<Semaphore>,
@@ -34,6 +33,7 @@ struct Supervisor {
 }
 
 struct Request {
+    settings: Arc<VaultSettings>,
     key: VaultKey,
     operation: Operation,
     response: oneshot::Sender<Result<Output, VaultError>>,
@@ -41,13 +41,8 @@ struct Request {
 }
 
 impl Pool {
-    pub(crate) fn new(
-        home: Option<PathBuf>,
-        system: Arc<dyn SystemStore>,
-        warning: Arc<warning::State>,
-    ) -> Self {
+    pub(crate) fn new(system: Arc<dyn SystemStore>, warning: Arc<warning::State>) -> Self {
         Self {
-            home: home.map(Arc::new),
             system,
             warning,
             capacity: Arc::new(Semaphore::new(MAX_ADMITTED)),
@@ -63,13 +58,11 @@ impl Pool {
 
     pub(crate) async fn execute(
         &self,
+        settings: Arc<VaultSettings>,
         key: VaultKey,
         operation: Operation,
     ) -> Result<Output, VaultError> {
         let mutating = !matches!(&operation, Operation::Get);
-        if self.home.is_none() {
-            return Err(VaultError::Unavailable);
-        }
         let permit = Arc::clone(&self.capacity)
             .try_acquire_owned()
             .map_err(|_| VaultError::Busy)?;
@@ -81,6 +74,7 @@ impl Pool {
             }
             self.start_supervisor(&mut state)?;
             let request = Request {
+                settings,
                 key,
                 operation,
                 response,
@@ -150,16 +144,9 @@ impl Pool {
         let runtime = tokio::runtime::Handle::try_current().map_err(|_| VaultError::Unavailable)?;
         let (request_sender, request_receiver) = mpsc::channel(MAX_ADMITTED);
         let (drain_sender, drain_receiver) = oneshot::channel();
-        let home = self.home.clone();
         let system = Arc::clone(&self.system);
         let warning = Arc::clone(&self.warning);
-        let join = runtime.spawn(supervise(
-            request_receiver,
-            drain_receiver,
-            home,
-            system,
-            warning,
-        ));
+        let join = runtime.spawn(supervise(request_receiver, drain_receiver, system, warning));
         state.requests = Some(request_sender);
         state.drain = Some(drain_sender);
         state.supervisor = Some(Arc::new(Supervisor {
@@ -173,7 +160,6 @@ impl Pool {
 async fn supervise(
     mut requests: mpsc::Receiver<Request>,
     mut drain: oneshot::Receiver<()>,
-    home: Option<Arc<PathBuf>>,
     system: Arc<dyn SystemStore>,
     warning: Arc<warning::State>,
 ) {
@@ -187,7 +173,6 @@ async fn supervise(
                     Ok(request) => {
                         workers.spawn(run_request(
                             request,
-                            home.clone(),
                             Arc::clone(&system),
                             Arc::clone(&warning),
                         ));
@@ -221,7 +206,6 @@ async fn supervise(
                     Some(request) => {
                         workers.spawn(run_request(
                             request,
-                            home.clone(),
                             Arc::clone(&system),
                             Arc::clone(&warning),
                         ));
@@ -235,31 +219,31 @@ async fn supervise(
 
 async fn run_request(
     request: Request,
-    home: Option<Arc<PathBuf>>,
     system: Arc<dyn SystemStore>,
     warning: Arc<warning::State>,
 ) {
     let Request {
+        settings,
         key,
         operation,
         response,
         _permit,
     } = request;
     let mutating = !matches!(&operation, Operation::Get);
-    let result = match home {
-        Some(home) => {
-            let outcome = tokio::task::spawn_blocking(move || {
-                let file_warning = || warning::record_file_fallback(&warning);
-                store::execute(home.as_path(), system.as_ref(), &key, operation, &file_warning)
-            })
-            .await;
-            match outcome {
-                Ok(result) => result,
-                Err(_) if mutating => Err(VaultError::OutcomeUnknown),
-                Err(_) => Err(VaultError::Io),
-            }
-        }
-        None => Err(VaultError::Unavailable),
+    let outcome = tokio::task::spawn_blocking(move || {
+        store::execute(
+            settings.as_ref(),
+            system.as_ref(),
+            &key,
+            operation,
+            &|notice| warning::record(&warning, notice),
+        )
+    })
+    .await;
+    let result = match outcome {
+        Ok(result) => result,
+        Err(_) if mutating => Err(VaultError::OutcomeUnknown),
+        Err(_) => Err(VaultError::Io),
     };
     let _ = response.send(result);
 }
@@ -269,4 +253,3 @@ fn report_worker_result(result: Result<(), tokio::task::JoinError>) {
         tracing::error!(target: "rcode_vault", "vault worker task failed");
     }
 }
-

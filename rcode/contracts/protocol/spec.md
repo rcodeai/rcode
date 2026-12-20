@@ -1248,11 +1248,13 @@ Message-worthy operations (`PROTO-API-12`, `CTR-EVT-03`) are admitted session cr
 | `SUBAGENT_MAX_ITERATIONS` | `subagent.max_iterations` | `agent_runtime` execution owner |
 | `MODEL_CATALOG_REFRESH` | `model.catalog.refresh` | Actual outer refresh-action owner; `llm_providers` for autonomous loads |
 | `VAULT_KEY_FILE_FALLBACK` | `vault.key_file_fallback` | Vault extension (`VEX-API-03`) |
+| `VAULT_KEY_MIGRATED` | `vault.key_migrated` | Vault extension (`VEX-API-03`, `VEX-API-05`) |
 | `CONFIG_EXTENSION_CONFLICT` | `config.extension.conflict` | Loader (`CFG-API-10`); one background warning listing only admitted public conflict paths, never values |
 
 An autonomous catalog-load summary uses `kind = operation_message_kinds::MODEL_CATALOG_REFRESH`, `source_id = "internal"`, and no `operation_id`, once per provider load; an admitted explicit refresh uses the same kind, the caller's trusted source, and one aggregate summary for the action. A successful per-provider snapshot is committed and its `models.updated` attempt precedes that summary. Failed, cancelled, stale, or superseded discovery never emits `models.updated`; summary content MUST remain safe and must not echo untrusted provider/model text.
 
-First use of local key-file custody is a best-effort global background warning (`VAULT_KEY_FILE_FALLBACK`, `source_id = "internal"`, no `operation_id`, `ActivityStatus::Partial`). Explicitly warn that obtaining both files defeats protection. Do not expose paths, credentials or backend errors. No user operation is implied.
+First use of automatic local key-file fallback is a best-effort global background warning (`VAULT_KEY_FILE_FALLBACK`, `source_id = "internal"`, no `operation_id`, `ActivityStatus::Partial`). Explicitly warn that obtaining both files defeats protection. Do not expose paths, credentials or backend errors. No user operation is implied.
+Explicit file custody is silent. A completed explicit custody migration emits a separate `VAULT_KEY_MIGRATED` warning with the same routing and status, stating direction and backup implications without paths or secrets.
 
 For all `operation.message` producers, a safe target is a generic target description unless its public label is known to be owner-generated or explicitly designated public by Protocol. A registered child name is a public display label for child diagnostics, including when supplied by a spawn tool. Render it as safe inert text; this exception does not authorize any other argument. Neither successful lookup nor sanitizing, truncating or recognizing the shape of a caller-assigned ID establishes that provenance. This restriction applies to summaries, not the structured identifiers of private results or lifecycle events.
 

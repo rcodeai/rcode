@@ -27,9 +27,32 @@ The default configuration file is `~/.rcode/shared/config.toml` (`$HOME/.rcode/s
 
 ## Vault and macOS Keychain
 
+`rcode-daemon` composes `rcode-vault` and replaces its zero-argument factory before engine initialization with `VaultExtension::new(home)`, using the process home (`HOME` on Unix, `USERPROFILE` on Windows). Startup registers the typed `Vault` service and captures the optional `[vault]` configuration without opening files, creating keys, or prompting the credential store. Storage is created or opened only on the first vault operation; if no consumer uses the vault, no database is created. Provider reload does not reinitialize the vault. Existing provider `api_key` configuration is not imported or migrated.
+
+All `[vault]` fields are optional, unknown fields and invalid types are rejected, and every field requires a process restart; a reload cannot change the active vault. Paths accept only absolute paths or `~/` paths resolved against the injected home; they are validated lexically before use, and `store_path` and `key_path` must differ. A path change selects a location; it never moves, searches for, or deletes files.
+
+| Field | Type | Omitted | Meaning |
+| --- | --- | --- | --- |
+| `system_storage` | Boolean | Automatic | `true` requires system credential-store custody; `false` selects private file custody without probing the OS service; omitted selects automatic custody. |
+| `store_path` | File path | `~/.rcode/local/vault.db` | Single `redb` database file, directly inside the `local` directory. |
+| `key_path` | File path | `~/.rcode/local/vault.key` | Private master-key file used only in file custody. |
+
+```toml
+[vault]
+system_storage = true
+store_path = "~/.rcode/local/vault.db"
+key_path = "~/.rcode/local/vault.key"
+```
+
+In automatic custody (omit `system_storage`), first initialization prefers the noninteractive OS credential service and uses the private key file only when the OS credential backend is confirmed unavailable; locked, denied, cancelled, timed-out, or failed access does not trigger fallback. Automatic custody pins the selected custody mode: later changes in system availability do not migrate it. On the first use of file custody per vault per process, including reopen, automatic mode emits the best-effort `vault.key_file_fallback` global notification warning that copying both files defeats protection. It never exposes paths, credentials, or backend errors.
+
+Explicit file custody (`system_storage = false`) is silent: it emits no `vault.key_file_fallback` notification or fallback diagnostic. Explicit system custody (`system_storage = true`) requires the OS credential service and fails closed when it is unavailable instead of falling back to a file.
+
+Only an explicit `system_storage` value that conflicts with existing custody at first use starts a custody migration (`true` for a file-custody vault, or `false` for a system-custody vault). A process already activated in an explicit mode rejects a conflicting change instead of migrating again; restart to apply a changed setting. Migration generates a fresh master key, salt, and destination locator, re-encrypts every record in one durable database commit, verifies destination custody, and then automatically deletes only the matching old OS credential or verified private key file, including directory synchronization. Old data remains authoritative until that commit; an uncertain commit deletes neither key, and interrupted migration is recovered and reconciled before normal access without losing committed data, silently reversing direction, or deleting unrelated or replacement key material. After each completed migration, the vault emits the best-effort `vault.key_migrated` global notification with the same routing and status; it never reports success while cleanup is unresolved. The warning states the migration direction and backup impact: migration does not delete older backups, an earlier database backup can remain readable with a backup or copy of the previous key, and after migrating to file custody a backup containing both `vault.db` and `vault.key` defeats at-rest protection.
+
 On macOS, the daemon enables GUI Keychain authorization independently of terminal attachment. Keychain Access may ask to authorize the executable accessing a vault item. Review the named executable's identity and code signature, and authorize only that specific trusted executable; do not widen access to all applications or trust executables automatically. The daemon can display this prompt without an interactive terminal, so a pending authorization can block access in a headless deployment.
 
-Denied or cancelled access, a locked keychain, or another access failure remains fail-closed: it does not widen the Keychain ACL or trigger file custody. A private key file is permitted only when the OS credential backend is confirmed unavailable; denial is not evidence of unavailability. If file custody is used, the daemon emits the best-effort `vault.key_file_fallback` global notification; copying both `vault.db` and `vault.key` defeats protection.
+Denied or cancelled access, a locked keychain, or another access failure remains fail-closed: it does not widen the Keychain ACL or trigger file custody. A private key file is permitted only when the OS credential backend is confirmed unavailable in automatic mode or when explicitly selected with `system_storage = false`; denial is not evidence of unavailability. Copying both `vault.db` and `vault.key` defeats protection.
 
 ## Transports
 
@@ -330,7 +353,7 @@ Request this topic explicitly with `global: true`. This example selects only `op
 
 Each subscribed client receives the same event, including the originating `source_id`; it compares that value locally with its own acknowledgement value if it wants to label its UI. The server does not personalize the event, send an `is_self` field, or use source identity for authorization. Subscription still requires an explicit selector. Delivery is best-effort and has no replay (`CTR-EVT-02/03`, `PROTO-API-03/12`, `DMN-API-03`).
 
-If the vault confirms that the OS credential service is unavailable and uses its private key file, it attempts a best-effort global `operation.message` with kind `vault.key_file_fallback`, status `partial`, source `internal`, no operation ID, and a safe warning that copying both vault files defeats protection. Subscribe explicitly before it occurs; the daemon does not replay it to late subscribers.
+Only in automatic custody, if the vault confirms that the OS credential service is unavailable and uses its private key file, it attempts a best-effort global `operation.message` with kind `vault.key_file_fallback`, status `partial`, source `internal`, no operation ID, and a safe warning that copying both vault files defeats protection. Explicit file custody is silent. After each completed explicit custody migration, the vault attempts the same best-effort global `operation.message` with kind `vault.key_migrated`, status `partial`, source `internal`, no operation ID, and a safe warning stating migration direction and backup implications without paths or secrets. Both notifications are queued until the vault's `run` boundary when produced early. Subscribe explicitly before they occur; the daemon does not replay them to late subscribers.
 
 **Submit a turn**
 

@@ -1,0 +1,506 @@
+//! `[vault]` configuration schema, lexical validation, restart comparators, and
+//! validated startup settings (`VEX-API-01..03`, `VEX-API-05`, `CQC-API-01`).
+//!
+//! Path validation is purely lexical and never probes the filesystem. Injected-home
+//! expansion is deferred: a candidate that references `~` is accepted during validation
+//! even when no home is injected, and the missing-home failure surfaces on first use
+//! (`VEX-ACC-01`).
+
+use rcode_core::{
+    ConfigDocument, ConfigPath, ConfigResolutionContext, ConfigValueErrorKind, CoreError,
+    CoreResult, PathExpansion, PathResolver,
+};
+use serde_json::Value;
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+
+pub(crate) mod bindings;
+
+/// Configuration namespace owned by this extension.
+pub(crate) const CONFIG_NAMESPACE: &str = "vault";
+pub(crate) const SYSTEM_STORAGE_FIELD: &str = "system_storage";
+pub(crate) const STORE_PATH_FIELD: &str = "store_path";
+pub(crate) const KEY_PATH_FIELD: &str = "key_path";
+
+/// Default database file template; resolved through the injected home.
+pub(crate) const DEFAULT_STORE_PATH: &str = "~/.rcode/local/vault.db";
+/// Default fallback key-file template; resolved through the injected home.
+pub(crate) const DEFAULT_KEY_PATH: &str = "~/.rcode/local/vault.key";
+
+/// Stable comparator IDs for the three restart-only fields (`CORE-API-07`).
+pub(crate) const SYSTEM_STORAGE_COMPARATOR_ID: &str = "vault.system_storage";
+pub(crate) const STORE_PATH_COMPARATOR_ID: &str = "vault.store_path";
+pub(crate) const KEY_PATH_COMPARATOR_ID: &str = "vault.key_path";
+
+const CONFIG_INVALID: &str = "invalid 'vault' configuration";
+const PATHS_IDENTICAL: &str = "vault store_path and key_path must differ";
+pub(crate) const STORE_PATH_LABEL: &str = "vault.store_path";
+pub(crate) const KEY_PATH_LABEL: &str = "vault.key_path";
+const PATH_RESOLVER: PathResolver = PathResolver::new(PathExpansion::ExpandHome);
+
+/// Validated settings used by one vault service instance.
+///
+/// The service shares one `Arc<VaultSettings>`; `activated` is set by the store engine
+/// under database ownership on first explicit custody activation (`VEX-API-05`).
+pub(crate) struct VaultSettings {
+    pub(crate) store_path: PathBuf,
+    pub(crate) key_path: PathBuf,
+    pub(crate) system_storage: Option<bool>,
+    pub(crate) activated: AtomicBool,
+}
+
+/// One validated raw vault path plus its injected-home resolution when available.
+///
+/// A `None` resolution means the raw spelling requires an injected home that is absent;
+/// it is not a validation failure and fails explicitly on first use instead.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct VaultPath {
+    raw: String,
+    resolved: Option<PathBuf>,
+}
+
+impl VaultPath {
+    /// Validates a raw configured path lexically and resolves `~` via `ExpandHome`.
+    pub(crate) fn parse(
+        raw: &str,
+        context: &ConfigResolutionContext,
+        label: &'static str,
+    ) -> CoreResult<Self> {
+        validate_raw_path(raw)?;
+        let value = Value::String(raw.to_string());
+        let resolved = match PATH_RESOLVER.resolve(&value, label, context) {
+            Ok(path) => {
+                if !path.is_absolute() || path.file_name().is_none() {
+                    return Err(invalid());
+                }
+                Some(path)
+            }
+            Err(error) if error.kind() == ConfigValueErrorKind::MissingHome => None,
+            Err(error) => return Err(CoreError::from(error)),
+        };
+        Ok(Self {
+            raw: raw.to_string(),
+            resolved,
+        })
+    }
+
+    pub(crate) fn resolved(&self) -> Option<&Path> {
+        self.resolved.as_deref()
+    }
+
+    /// Owner-safe display text for presentation; prefers the resolved path.
+    pub(crate) fn display(&self) -> String {
+        match &self.resolved {
+            Some(path) => path.to_string_lossy().into_owned(),
+            None => self.raw.clone(),
+        }
+    }
+
+    /// Whether two settings select the same lexical target without probing the filesystem.
+    pub(crate) fn same_target(&self, other: &Self) -> bool {
+        if self.raw == other.raw {
+            return true;
+        }
+        match (&self.resolved, &other.resolved) {
+            (Some(left), Some(right)) => normalize_lexically(left) == normalize_lexically(right),
+            (None, None) => {
+                normalize_lexically(Path::new(&self.raw))
+                    == normalize_lexically(Path::new(&other.raw))
+            }
+            _ => false,
+        }
+    }
+}
+
+fn invalid() -> CoreError {
+    CoreError::Config(CONFIG_INVALID.to_string())
+}
+
+/// Validates the raw `[vault]` section shape, field types, and unknown fields.
+pub(crate) fn validate_section(document: &ConfigDocument) -> CoreResult<()> {
+    let Some(section) = document.get(CONFIG_NAMESPACE) else {
+        return Ok(());
+    };
+    let Some(object) = section.as_object() else {
+        return Err(invalid());
+    };
+    for (name, value) in object {
+        let valid = match name.as_str() {
+            SYSTEM_STORAGE_FIELD => value.is_boolean(),
+            STORE_PATH_FIELD | KEY_PATH_FIELD => value.is_string(),
+            _ => false,
+        };
+        if !valid {
+            return Err(invalid());
+        }
+    }
+    Ok(())
+}
+
+/// Validates two resolved/lexical path settings do not select the same target.
+pub(crate) fn validate_distinct_targets(store: &VaultPath, key: &VaultPath) -> CoreResult<()> {
+    if store.same_target(key) {
+        return Err(CoreError::Config(PATHS_IDENTICAL.to_string()));
+    }
+    Ok(())
+}
+
+fn validate_raw_path(raw: &str) -> CoreResult<()> {
+    if raw.is_empty() || raw.contains('\0') {
+        return Err(invalid());
+    }
+    if raw == "~" || raw.ends_with('/') || (cfg!(windows) && raw.ends_with('\\')) {
+        return Err(invalid());
+    }
+    if let Some(rest) = raw.strip_prefix('~') {
+        let absolute_after_tilde =
+            rest.starts_with('/') || (cfg!(windows) && rest.starts_with('\\'));
+        if !absolute_after_tilde {
+            return Err(invalid());
+        }
+    } else if !Path::new(raw).is_absolute() {
+        return Err(invalid());
+    }
+    let path = Path::new(raw);
+    if path
+        .components()
+        .any(|component| component == Component::ParentDir)
+        || path.file_name().is_none()
+    {
+        return Err(invalid());
+    }
+    // Validate the raw spelling before `Path` component normalization, which otherwise
+    // collapses repeated separators and interior `.` segments.
+    validate_raw_segments(raw)?;
+    Ok(())
+}
+
+fn validate_raw_segments(raw: &str) -> CoreResult<()> {
+    #[cfg(not(windows))]
+    {
+        let mut segments = raw.split('/');
+        let first = segments.next().unwrap_or_default();
+        if !first.is_empty() && first != "~" {
+            return Err(invalid());
+        }
+        let mut count = 0usize;
+        for segment in segments {
+            count += 1;
+            if segment.is_empty() || segment == "." || segment == ".." {
+                return Err(invalid());
+            }
+        }
+        if count == 0 {
+            return Err(invalid());
+        }
+    }
+    #[cfg(windows)]
+    {
+        let segments: Vec<&str> = raw
+            .split(|c| c == '/' || c == std::path::MAIN_SEPARATOR)
+            .collect();
+        let start = if segments.len() >= 2
+            && segments[0].is_empty()
+            && segments[1].is_empty()
+        {
+            2
+        } else {
+            0
+        };
+        if segments.len() <= start {
+            return Err(invalid());
+        }
+        for segment in segments.iter().skip(start) {
+            if segment.is_empty() || *segment == "." || *segment == ".." {
+                return Err(invalid());
+            }
+        }
+        if start == 0 && segments[0].is_empty() {
+            return Err(invalid());
+        }
+    }
+    Ok(())
+}
+
+/// Pure restart comparator for `["vault", "system_storage"]`.
+///
+/// Absence is distinct from both explicit Boolean values; the comparison is raw and
+/// performs no I/O (`CQC-API-01`, `VEX-API-03`).
+pub(crate) fn compare_system_storage(
+    active: &ConfigDocument,
+    desired: &ConfigDocument,
+    path: &ConfigPath,
+) -> CoreResult<bool> {
+    Ok(raw_system_storage(active, path)? == raw_system_storage(desired, path)?)
+}
+
+fn raw_system_storage(document: &ConfigDocument, path: &ConfigPath) -> CoreResult<Option<bool>> {
+    match value_at(document, path.segments()) {
+        None => Ok(None),
+        Some(Value::Bool(value)) => Ok(Some(*value)),
+        Some(_) => Err(invalid()),
+    }
+}
+
+/// Pure restart comparator for `["vault", "store_path"]`.
+///
+/// Omitted and explicit default-template spellings are equivalent; comparisons use
+/// lexical normalization only (no home expansion or filesystem access).
+pub(crate) fn compare_store_path(
+    active: &ConfigDocument,
+    desired: &ConfigDocument,
+    path: &ConfigPath,
+) -> CoreResult<bool> {
+    compare_path_setting(active, desired, path, DEFAULT_STORE_PATH)
+}
+
+/// Pure restart comparator for `["vault", "key_path"]`.
+pub(crate) fn compare_key_path(
+    active: &ConfigDocument,
+    desired: &ConfigDocument,
+    path: &ConfigPath,
+) -> CoreResult<bool> {
+    compare_path_setting(active, desired, path, DEFAULT_KEY_PATH)
+}
+
+fn compare_path_setting(
+    active: &ConfigDocument,
+    desired: &ConfigDocument,
+    path: &ConfigPath,
+    default: &str,
+) -> CoreResult<bool> {
+    let active = raw_path(active, path, default)?;
+    let desired = raw_path(desired, path, default)?;
+    Ok(active == desired)
+}
+
+fn raw_path(document: &ConfigDocument, path: &ConfigPath, default: &str) -> CoreResult<PathBuf> {
+    match value_at(document, path.segments()) {
+        None => Ok(normalize_lexically(Path::new(default))),
+        Some(Value::String(raw)) => Ok(normalize_lexically(Path::new(raw))),
+        Some(_) => Err(invalid()),
+    }
+}
+
+fn value_at<'a>(
+    document: &'a ConfigDocument,
+    segments: &[String],
+) -> Option<&'a Value> {
+    let (first, rest) = segments.split_first()?;
+    let mut value = document.get(first.as_str())?;
+    for segment in rest {
+        value = value.get(segment.as_str())?;
+    }
+    Some(value)
+}
+
+fn normalize_lexically(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        if component == Component::CurDir {
+            continue;
+        }
+        normalized.push(component.as_os_str());
+    }
+    normalized
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rcode_core::ConfigStore;
+    use serde_json::json;
+
+    fn document(section: Value) -> ConfigDocument {
+        let mut document = ConfigDocument::new();
+        document.insert(CONFIG_NAMESPACE.to_string(), section);
+        document
+    }
+
+    fn path(segments: &[&str]) -> ConfigPath {
+        ConfigPath::new(segments.iter().copied()).unwrap()
+    }
+
+    fn absolute_fixture(name: &str) -> PathBuf {
+        #[cfg(windows)]
+        {
+            PathBuf::from(r"C:\rcode\vault").join(name)
+        }
+        #[cfg(not(windows))]
+        {
+            PathBuf::from("/srv/rcode/vault").join(name)
+        }
+    }
+
+    #[test]
+    fn system_storage_comparator_preserves_omitted_distinct_from_both_booleans() {
+        let path = path(&[CONFIG_NAMESPACE, SYSTEM_STORAGE_FIELD]);
+        let absent = ConfigDocument::new();
+        let omitted = document(json!({}));
+        let explicit_false = document(json!({ "system_storage": false }));
+        let explicit_true = document(json!({ "system_storage": true }));
+
+        assert!(compare_system_storage(&absent, &omitted, &path).unwrap());
+        assert!(!compare_system_storage(&absent, &explicit_false, &path).unwrap());
+        assert!(!compare_system_storage(&absent, &explicit_true, &path).unwrap());
+        assert!(!compare_system_storage(&omitted, &explicit_false, &path).unwrap());
+        assert!(!compare_system_storage(&explicit_false, &explicit_true, &path).unwrap());
+        assert!(compare_system_storage(&explicit_false, &explicit_false, &path).unwrap());
+        assert!(compare_system_storage(&explicit_true, &explicit_true, &path).unwrap());
+    }
+
+    #[test]
+    fn path_comparators_are_lexical_and_never_expand_home_or_probe_filesystem() {
+        let store_path = path(&[CONFIG_NAMESPACE, STORE_PATH_FIELD]);
+        let key_path = path(&[CONFIG_NAMESPACE, KEY_PATH_FIELD]);
+        let absent = ConfigDocument::new();
+        let default_store = document(json!({ "store_path": DEFAULT_STORE_PATH }));
+        let explicit_store = document(json!({ "store_path": "~/.rcode/local/vault.db" }));
+        let other_store = document(json!({ "store_path": "/nonexistent/never/created/vault.db" }));
+        let redundant_store = document(json!({ "store_path": "~//.rcode/./local///vault.db" }));
+
+        assert!(compare_store_path(&absent, &default_store, &store_path).unwrap());
+        assert!(compare_store_path(&default_store, &explicit_store, &store_path).unwrap());
+        assert!(compare_store_path(&absent, &redundant_store, &store_path).unwrap());
+        assert!(!compare_store_path(&absent, &other_store, &store_path).unwrap());
+
+        let default_key = document(json!({ "key_path": DEFAULT_KEY_PATH }));
+        let other_key = document(json!({ "key_path": "/nonexistent/never/created/vault.key" }));
+        assert!(compare_key_path(&absent, &default_key, &key_path).unwrap());
+        assert!(!compare_key_path(&absent, &other_key, &key_path).unwrap());
+
+        let malformed = document(json!({ "store_path": 7 }));
+        assert!(matches!(
+            compare_store_path(&malformed, &absent, &store_path),
+            Err(CoreError::Config(_))
+        ));
+    }
+
+    #[test]
+    fn section_validation_rejects_unknown_fields_null_and_invalid_types() {
+        assert!(validate_section(&ConfigDocument::new()).is_ok());
+        assert!(validate_section(&document(json!({}))).is_ok());
+        assert!(validate_section(&document(json!({
+            "system_storage": false,
+            "store_path": "/tmp/vault.db",
+            "key_path": "/tmp/vault.key"
+        })))
+        .is_ok());
+
+        for invalid in [
+            json!(null),
+            json!([]),
+            json!({ "extra": true }),
+            json!({ "system_storage": null }),
+            json!({ "system_storage": "true" }),
+            json!({ "system_storage": 1 }),
+            json!({ "store_path": null }),
+            json!({ "store_path": 1 }),
+            json!({ "key_path": false }),
+        ] {
+            assert!(
+                validate_section(&document(invalid.clone())).is_err(),
+                "invalid section was unexpectedly accepted: {invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn path_parsing_accepts_absolute_and_injected_home_paths_and_defers_missing_home() {
+        let home = PathBuf::from(absolute_fixture("home"));
+        let context = ConfigResolutionContext::new(Some(home.clone()));
+        let absolute_raw = absolute_fixture("custom.db");
+        let absolute_path = VaultPath::parse(
+            absolute_raw.to_str().expect("UTF-8 absolute fixture"),
+            &context,
+            "vault.store_path",
+        )
+        .expect("absolute path");
+        assert_eq!(absolute_path.resolved(), Some(absolute_raw.as_path()));
+
+        let tilde = VaultPath::parse("~/nested/vault.key", &context, "vault.key_path")
+            .expect("tilde path");
+        assert_eq!(tilde.resolved(), Some(home.join("nested/vault.key").as_path()));
+
+        let missing_home = ConfigResolutionContext::new(None);
+        let deferred = VaultPath::parse("~/nested/vault.key", &missing_home, "vault.key_path")
+            .expect("missing home is deferred, not a validation failure");
+        assert_eq!(deferred.resolved(), None);
+        assert_eq!(deferred.display(), "~/nested/vault.key");
+
+        for invalid in [
+            "",
+            "relative/vault.db",
+            "~user/vault.db",
+            "~",
+            "~/",
+            "/srv/../escape.db",
+            "~/../escape.db",
+            "~/.rcode/local/",
+            "/srv//vault.db",
+            "/srv/./vault.db",
+            "~//vault.db",
+            "~/./vault.db",
+        ] {
+            assert!(
+                VaultPath::parse(invalid, &context, "vault.store_path").is_err(),
+                "invalid path was unexpectedly accepted: {invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn distinct_targets_reject_identical_lexical_and_resolved_paths() {
+        let home = tempfile::tempdir().expect("temporary home");
+        let context = ConfigResolutionContext::new(Some(home.path().to_path_buf()));
+        let same_absolute_raw = home.path().join("vault.db");
+        let other_absolute_raw = home.path().join("other.db");
+        let same_absolute = VaultPath::parse(
+            same_absolute_raw.to_str().expect("UTF-8 path"),
+            &context,
+            STORE_PATH_LABEL,
+        )
+        .unwrap();
+        let same_absolute_lexical = same_absolute.clone();
+        let other_absolute = VaultPath::parse(
+            other_absolute_raw.to_str().expect("UTF-8 path"),
+            &context,
+            KEY_PATH_LABEL,
+        )
+        .unwrap();
+        let tilde = VaultPath::parse("~/vault.db", &context, STORE_PATH_LABEL).unwrap();
+        let resolved_home = VaultPath::parse(
+            same_absolute_raw.to_str().expect("UTF-8 path"),
+            &context,
+            KEY_PATH_LABEL,
+        )
+        .unwrap();
+
+        assert!(validate_distinct_targets(&same_absolute, &same_absolute_lexical).is_err());
+        assert!(validate_distinct_targets(&tilde, &resolved_home).is_err());
+        assert!(validate_distinct_targets(&same_absolute, &other_absolute).is_ok());
+
+        let missing_home = ConfigResolutionContext::new(None);
+        let left = VaultPath::parse("~/vault.db", &missing_home, STORE_PATH_LABEL).unwrap();
+        let right = VaultPath::parse("~/vault.db", &missing_home, KEY_PATH_LABEL).unwrap();
+        assert!(validate_distinct_targets(&left, &right).is_err());
+        let different = VaultPath::parse("~/vault.key", &missing_home, KEY_PATH_LABEL).unwrap();
+        assert!(validate_distinct_targets(&left, &different).is_ok());
+    }
+
+    #[test]
+    fn current_effective_snapshot_resolves_defaults_without_filesystem_access() {
+        let home = tempfile::tempdir().unwrap();
+        let context = ConfigResolutionContext::new(Some(home.path().to_path_buf()));
+        let snapshot = ConfigStore::new(ConfigDocument::new()).current();
+        assert_eq!(snapshot.version(), 1);
+        let default_store =
+            VaultPath::parse(DEFAULT_STORE_PATH, &context, STORE_PATH_LABEL).unwrap();
+        assert_eq!(
+            default_store.resolved(),
+            Some(home.path().join(".rcode/local/vault.db").as_path())
+        );
+        assert!(!home.path().join(".rcode").exists());
+    }
+}

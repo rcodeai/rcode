@@ -1,12 +1,22 @@
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{Read, Write};
-use std::path::{Component, Path};
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use rcode_vault_contract::VaultError;
 use rustix::fs::{
-    fchmod, fstat, fsync, mkdirat, open, openat, statat, AtFlags, FileType, Mode, OFlags, Stat,
+    fchmod, flock, fstat, fsync, mkdirat, open, openat, statat, unlinkat, AtFlags, FileType,
+    FlockOperation, Mode, OFlags, Stat,
 };
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios"
+))]
+use rustix::fs::{renameat_with, RenameFlags};
 use rustix::io::Errno;
 use zeroize::Zeroizing;
 
@@ -17,50 +27,179 @@ const FILE_MODE: Mode = Mode::from_bits_retain(0o600);
 const DIRECTORY_MODE: Mode = Mode::from_bits_retain(0o700);
 const KEY_SIZE: i64 = 32;
 
+struct Target {
+    parent: File,
+    name: OsString,
+}
+
+#[derive(Clone, Copy)]
+struct DatabaseIdentity {
+    dev: u64,
+    ino: u64,
+    mode: u32,
+    uid: u32,
+    gid: u32,
+    nlink: u64,
+}
+
+impl DatabaseIdentity {
+    fn from_stat(stat: &Stat) -> Self {
+        Self {
+            dev: stat.st_dev as u64,
+            ino: stat.st_ino as u64,
+            mode: stat.st_mode as u32,
+            uid: stat.st_uid as u32,
+            gid: stat.st_gid as u32,
+            nlink: stat.st_nlink as u64,
+        }
+    }
+
+    fn matches(&self, stat: &Stat) -> bool {
+        self.dev == stat.st_dev as u64
+            && self.ino == stat.st_ino as u64
+            && self.mode == stat.st_mode as u32
+            && self.uid == stat.st_uid as u32
+            && self.gid == stat.st_gid as u32
+            && self.nlink == stat.st_nlink as u64
+    }
+}
+
+struct DirectoryLock<'a> {
+    _process: std::sync::MutexGuard<'static, ()>,
+    directory: &'a File,
+}
+
+static KEY_OPERATION_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+impl<'a> DirectoryLock<'a> {
+    fn acquire(directory: &'a File) -> Result<Self, VaultError> {
+        let process = KEY_OPERATION_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        flock(directory, FlockOperation::LockExclusive).map_err(map_errno)?;
+        Ok(Self {
+            _process: process,
+            directory,
+        })
+    }
+}
+
+impl Drop for DirectoryLock<'_> {
+    fn drop(&mut self) {
+        let _ = flock(self.directory, FlockOperation::Unlock);
+    }
+}
+
 pub(crate) struct Directory {
-    local: File,
+    database: Target,
+    key: Target,
+    database_path: PathBuf,
+    key_path: PathBuf,
+    database_identity: Mutex<Option<DatabaseIdentity>>,
 }
 
 impl Directory {
-    pub(crate) fn open(home: &Path) -> Result<Self, VaultError> {
-        let home = open_directory_path(home)?;
-        verify_directory(&fstat(&home).map_err(map_errno)?, effective_uid())?;
+    pub(crate) fn open_paths(
+        store_path: &Path,
+        key_path: &Path,
+    ) -> Result<Self, VaultError> {
+        let (store_parent_names, store_name) = split_target_path(store_path)?;
+        let (key_parent_names, key_name) = split_target_path(key_path)?;
+        if store_path == key_path
+            || store_path.starts_with(key_path)
+            || key_path.starts_with(store_path)
+        {
+            return Err(VaultError::UnsafeStorage);
+        }
 
-        let rcode = open_child_directory(&home, ".rcode")?;
-        let local = open_child_directory(&rcode, "local")?;
-        Ok(Self { local })
+        let uid = effective_uid();
+        let database_parent = open_target_parent(&store_parent_names, uid, true)?;
+        let key_parent = open_target_parent(&key_parent_names, uid, true)?;
+        let database = Target {
+            parent: database_parent,
+            name: store_name,
+        };
+        let key = Target {
+            parent: key_parent,
+            name: key_name,
+        };
+        let database_stat = fstat(&database.parent).map_err(map_errno)?;
+        let key_stat = fstat(&key.parent).map_err(map_errno)?;
+        if same_directory_identity(&database_stat, &key_stat) && database.name == key.name {
+            return Err(VaultError::UnsafeStorage);
+        }
+        Ok(Self {
+            database,
+            key,
+            database_path: store_path.to_path_buf(),
+            key_path: key_path.to_path_buf(),
+            database_identity: Mutex::new(None),
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open(home: &Path) -> Result<Self, VaultError> {
+        Self::open_paths(
+            &home.join(".rcode").join("local").join("vault.db"),
+            &home.join(".rcode").join("local").join("vault.key"),
+        )
+    }
+
+    fn revalidate_parent(
+        &self,
+        target: &Target,
+        path: &Path,
+        uid: u32,
+    ) -> Result<File, VaultError> {
+        let (parent_names, leaf) = split_target_path(path)?;
+        if leaf.as_os_str() != target.name.as_os_str() {
+            return Err(VaultError::UnsafeStorage);
+        }
+        let configured_parent = open_target_parent(&parent_names, uid, false)?;
+        let configured_stat = fstat(&configured_parent).map_err(map_errno)?;
+        let held_stat = fstat(&target.parent).map_err(map_errno)?;
+        verify_private_directory(&target.parent, uid)?;
+        if !same_directory_identity(&configured_stat, &held_stat) {
+            return Err(VaultError::UnsafeStorage);
+        }
+        Ok(configured_parent)
     }
 
     pub(crate) fn ensure_key_absent(&self) -> Result<(), VaultError> {
-        const NAME: &str = "vault.key";
-
-        verify_private_directory(&self.local, effective_uid())?;
-        match statat(&self.local, NAME, AtFlags::SYMLINK_NOFOLLOW) {
+        let parent = self.revalidate_parent(&self.key, &self.key_path, effective_uid())?;
+        match statat(&parent, &self.key.name, AtFlags::SYMLINK_NOFOLLOW) {
             Err(error) if error == Errno::NOENT => Ok(()),
             Ok(_) => Err(VaultError::UnsafeStorage),
             Err(error) => Err(map_errno(error)),
         }
     }
+
     pub(crate) fn database_absent(&self) -> Result<bool, VaultError> {
-        verify_private_directory(&self.local, effective_uid())?;
-        match statat(&self.local, "vault.db", AtFlags::SYMLINK_NOFOLLOW) {
+        let parent = self.revalidate_parent(
+            &self.database,
+            &self.database_path,
+            effective_uid(),
+        )?;
+        match statat(&parent, &self.database.name, AtFlags::SYMLINK_NOFOLLOW) {
             Err(error) if error == Errno::NOENT => Ok(true),
             Ok(_) => Ok(false),
             Err(error) => Err(map_errno(error)),
         }
     }
 
-
     pub(crate) fn database(&self) -> Result<(File, bool), VaultError> {
-        const NAME: &str = "vault.db";
-        verify_private_directory(&self.local, effective_uid())?;
+        let uid = effective_uid();
+        let configured_parent = self.revalidate_parent(&self.database, &self.database_path, uid)?;
+        let parent = &configured_parent;
+        let name = &self.database.name;
 
-        match statat(&self.local, NAME, AtFlags::SYMLINK_NOFOLLOW) {
-            Ok(_) => open_existing_database(&self.local),
+
+        let (file, fresh) = match statat(parent, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(_) => open_existing_database(parent, name),
             Err(error) if error == Errno::NOENT => {
                 match openat(
-                    &self.local,
-                    NAME,
+                    parent,
+                    name,
                     OFlags::RDWR
                         | OFlags::CREATE
                         | OFlags::EXCL
@@ -74,142 +213,428 @@ impl Directory {
                         verify_new_file(&initial)?;
                         fchmod(&file, FILE_MODE).map_err(map_errno)?;
                         let created = fstat(&file).map_err(map_errno)?;
-                        verify_private_file(&created, effective_uid())?;
-                        verify_named_database(&self.local, NAME, &file)?;
-                        fsync(&self.local).map_err(map_errno)?;
-                        verify_named_database(&self.local, NAME, &file)?;
+                        verify_private_file(&created, uid)?;
+                        verify_named_database(parent, name, &file)?;
+                        fsync(parent).map_err(map_errno)?;
+                        verify_named_database(parent, name, &file)?;
                         Ok((file, true))
                     }
-                    Err(error) if error == Errno::EXIST => open_existing_database(&self.local),
+                    Err(error) if error == Errno::EXIST => open_existing_database(parent, name),
                     Err(error) => Err(map_errno(error)),
                 }
             }
             Err(error) => Err(map_errno(error)),
+        }?;
+        let opened = fstat(&file).map_err(map_errno)?;
+        verify_private_file(&opened, uid)?;
+        *self.database_identity.lock().map_err(|_| VaultError::Io)? =
+            Some(DatabaseIdentity::from_stat(&opened));
+        Ok((file, fresh))
+    }
+
+    pub(crate) fn verify_database_identity(&self) -> Result<(), VaultError> {
+        let uid = effective_uid();
+        let expected = {
+            let stored = self
+                .database_identity
+                .lock()
+                .map_err(|_| VaultError::Io)?;
+            (*stored).ok_or(VaultError::UnsafeStorage)?
+        };
+
+        let configured_parent =
+            self.revalidate_parent(&self.database, &self.database_path, uid)?;
+        let (_revalidated, current) = match open_database_file(
+            &configured_parent,
+            &self.database.name,
+        ) {
+            Ok(opened) => opened,
+            Err(VaultError::Unavailable) => return Err(VaultError::UnsafeStorage),
+            Err(error) => return Err(error),
+        };
+        if !expected.matches(&current) {
+            return Err(VaultError::UnsafeStorage);
         }
+
+        let held_named = match statat(
+            &self.database.parent,
+            &self.database.name,
+            AtFlags::SYMLINK_NOFOLLOW,
+        ) {
+            Ok(stat) => stat,
+            Err(error) if error == Errno::NOENT => return Err(VaultError::UnsafeStorage),
+            Err(error) => return Err(map_errno(error)),
+        };
+        verify_private_file(&held_named, uid)?;
+        if !expected.matches(&held_named) {
+            return Err(VaultError::UnsafeStorage);
+        }
+        Ok(())
     }
 
     pub(crate) fn sync(&self) -> Result<(), VaultError> {
-        verify_private_directory(&self.local, effective_uid())?;
-        fsync(&self.local).map_err(map_errno)
+        let parent = self.revalidate_parent(
+            &self.database,
+            &self.database_path,
+            effective_uid(),
+        )?;
+        fsync(&parent).map_err(map_errno)
+    }
+
+    pub(crate) fn sync_key(&self) -> Result<(), VaultError> {
+        let parent = self.revalidate_parent(&self.key, &self.key_path, effective_uid())?;
+        fsync(&parent).map_err(map_errno)
     }
 
     pub(crate) fn create_key(&self, key: &[u8; 32]) -> Result<(), VaultError> {
-        const NAME: &str = "vault.key";
+        let uid = effective_uid();
+        let name = &self.key.name;
+        let _lock = DirectoryLock::acquire(&self.key.parent)?;
+        let staged_parent = self.revalidate_parent(&self.key, &self.key_path, uid)?;
 
-        verify_private_directory(&self.local, effective_uid())?;
+        let (mut file, temp_name) = create_temporary_key_file(&staged_parent)?;
+        let mut published = false;
+        let result = (|| -> Result<(), VaultError> {
+            let initial = fstat(&file).map_err(map_errno)?;
+            verify_new_file(&initial)?;
+            fchmod(&file, FILE_MODE).map_err(map_errno)?;
+            file.write_all(key).map_err(map_io_error)?;
+            file.sync_all().map_err(map_io_error)?;
 
-        let fd = openat(
-            &self.local,
-            NAME,
+            let created = fstat(&file).map_err(map_errno)?;
+            verify_private_file(&created, uid)?;
+            if created.st_size != KEY_SIZE {
+                return Err(VaultError::Corrupt);
+            }
+            verify_named_file(
+                &staged_parent,
+                OsStr::new(temp_name.as_str()),
+                &file,
+                &created,
+            )?;
+
+            let publication_parent = self.revalidate_parent(&self.key, &self.key_path, uid)?;
+            publish_no_replace(
+                &publication_parent,
+                OsStr::new(temp_name.as_str()),
+                name,
+            )?;
+            published = true;
+
+            let published_stat = fstat(&file).map_err(map_errno)?;
+            verify_private_file(&published_stat, uid)?;
+            if published_stat.st_size != KEY_SIZE {
+                return Err(VaultError::Corrupt);
+            }
+            verify_named_file(&publication_parent, name, &file, &published_stat)?;
+            fsync(&publication_parent).map_err(map_errno)?;
+            verify_named_file(&publication_parent, name, &file, &published_stat)?;
+            Ok(())
+        })();
+        if result.is_err() && !published {
+            let _ = unlinkat(&staged_parent, temp_name.as_str(), AtFlags::empty());
+            let _ = fsync(&staged_parent);
+        }
+        result
+    }
+
+    pub(crate) fn read_key(&self) -> Result<Zeroizing<[u8; 32]>, VaultError> {
+        let parent = self.revalidate_parent(&self.key, &self.key_path, effective_uid())?;
+        read_key_file(&parent, &self.key.name).map_err(|error| {
+            if error == VaultError::Unavailable {
+                VaultError::Corrupt
+            } else {
+                error
+            }
+        })
+    }
+
+    pub(crate) fn read_key_optional(
+        &self,
+    ) -> Result<Option<Zeroizing<[u8; 32]>>, VaultError> {
+        let uid = effective_uid();
+        let name = &self.key.name;
+        let parent = self.revalidate_parent(&self.key, &self.key_path, uid)?;
+        match statat(&parent, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Err(error) if error == Errno::NOENT => {
+                self.revalidate_parent(&self.key, &self.key_path, uid)?;
+                return Ok(None);
+            }
+            Ok(_) => {}
+            Err(error) => return Err(map_errno(error)),
+        }
+        match read_key_file(&parent, name) {
+            Ok(key) => Ok(Some(key)),
+            Err(VaultError::Unavailable) => match statat(&parent, name, AtFlags::SYMLINK_NOFOLLOW) {
+                Err(error) if error == Errno::NOENT => {
+                    self.revalidate_parent(&self.key, &self.key_path, uid)?;
+                    Ok(None)
+                }
+                _ => Err(VaultError::Corrupt),
+            },
+            Err(error) => Err(error),
+        }
+    }
+
+    pub(crate) fn delete_key_if_matches(&self, expected: &[u8; 32]) -> Result<(), VaultError> {
+        let uid = effective_uid();
+        let name = &self.key.name;
+        let _lock = DirectoryLock::acquire(&self.key.parent)?;
+        let parent = self.revalidate_parent(&self.key, &self.key_path, uid)?;
+
+        match statat(&parent, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Err(error) if error == Errno::NOENT => {
+                let parent = self.revalidate_parent(&self.key, &self.key_path, uid)?;
+                fsync(&parent).map_err(map_errno)?;
+                return Ok(());
+            }
+            Ok(_) => {}
+            Err(error) => return Err(map_errno(error)),
+        }
+
+        let (mut file, before) =
+            match open_private_file(&parent, name, OFlags::RDONLY | OFlags::NONBLOCK) {
+                Ok(opened) => opened,
+                Err(VaultError::Unavailable) => {
+                    match statat(&parent, name, AtFlags::SYMLINK_NOFOLLOW) {
+                        Err(error) if error == Errno::NOENT => {
+                            let parent = self.revalidate_parent(&self.key, &self.key_path, uid)?;
+                            fsync(&parent).map_err(map_errno)?;
+                            return Ok(());
+                        }
+                        _ => return Err(VaultError::Unavailable),
+                    }
+                }
+                Err(error) => return Err(error),
+            };
+        if before.st_size != KEY_SIZE {
+            return Err(VaultError::Corrupt);
+        }
+
+        let mut current = Zeroizing::new([0u8; 32]);
+        file.read_exact(&mut *current).map_err(map_key_read_error)?;
+        let mut trailing = Zeroizing::new([0u8; 1]);
+        if file.read(&mut *trailing).map_err(map_io_error)? != 0 {
+            return Err(VaultError::Corrupt);
+        }
+        if *current != *expected {
+            return Err(VaultError::UnsafeStorage);
+        }
+
+        let deletion_parent = self.revalidate_parent(&self.key, &self.key_path, uid)?;
+        verify_named_file(&deletion_parent, name, &file, &before)?;
+        match unlinkat(&deletion_parent, name, AtFlags::empty()) {
+            Ok(()) => {}
+            Err(error) if error == Errno::NOENT => {
+                let parent = self.revalidate_parent(&self.key, &self.key_path, uid)?;
+                fsync(&parent).map_err(map_errno)?;
+                return Ok(());
+            }
+            Err(error) => return Err(map_errno(error)),
+        }
+        drop(file);
+        fsync(&deletion_parent).map_err(map_errno)?;
+        Ok(())
+    }
+}
+
+fn split_target_path(path: &Path) -> Result<(Vec<OsString>, OsString), VaultError> {
+    let bytes = path.as_os_str().as_bytes();
+    if bytes.first() != Some(&b'/') {
+        return Err(VaultError::UnsafeStorage);
+    }
+    let mut names = Vec::new();
+    for segment in bytes[1..].split(|byte| *byte == b'/') {
+        if segment.is_empty()
+            || segment == b"."
+            || segment == b".."
+            || segment.contains(&0)
+        {
+            return Err(VaultError::UnsafeStorage);
+        }
+        names.push(OsStr::from_bytes(segment).to_os_string());
+    }
+    let leaf = names.pop().ok_or(VaultError::UnsafeStorage)?;
+    Ok((names, leaf))
+}
+
+fn open_target_parent(
+    names: &[OsString],
+    uid: u32,
+    create_missing: bool,
+) -> Result<File, VaultError> {
+    let mut directory = open_root_directory(uid)?;
+    let mut at_root = true;
+    for name in names {
+        directory = if create_missing {
+            open_or_create_child_directory(&directory, name, at_root, uid)?
+        } else {
+            match statat(&directory, name, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(named) => {
+                    open_existing_child_directory(&directory, name, &named, at_root, uid)?
+                }
+                Err(error) if error == Errno::NOENT => return Err(VaultError::UnsafeStorage),
+                Err(error) => return Err(map_errno(error)),
+            }
+        };
+        at_root = false;
+    }
+    verify_private_directory(&directory, uid)?;
+    Ok(directory)
+}
+
+fn open_root_directory(uid: u32) -> Result<File, VaultError> {
+    let directory = File::from(open("/", directory_flags(), Mode::empty()).map_err(map_errno)?);
+    verify_trusted_ancestor(&fstat(&directory).map_err(map_errno)?, uid)?;
+    verify_ancestor_directory_acl(&directory)?;
+    Ok(directory)
+}
+
+fn open_or_create_child_directory(
+    parent: &File,
+    name: &OsStr,
+    parent_is_root: bool,
+    uid: u32,
+) -> Result<File, VaultError> {
+    match statat(parent, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(named) => open_existing_child_directory(parent, name, &named, parent_is_root, uid),
+        Err(error) if error == Errno::NOENT => match mkdirat(parent, name, DIRECTORY_MODE) {
+            Ok(()) => create_child_directory(parent, name, uid),
+            Err(error) if error == Errno::EXIST => {
+                let named = statat(parent, name, AtFlags::SYMLINK_NOFOLLOW).map_err(map_errno)?;
+                open_existing_child_directory(parent, name, &named, parent_is_root, uid)
+            }
+            Err(error) => Err(map_errno(error)),
+        },
+        Err(error) => Err(map_errno(error)),
+    }
+}
+
+fn open_existing_child_directory(
+    parent: &File,
+    name: &OsStr,
+    named: &Stat,
+    parent_is_root: bool,
+    uid: u32,
+) -> Result<File, VaultError> {
+    if FileType::from_raw_mode(named.st_mode).is_symlink() {
+        #[cfg(target_os = "macos")]
+        {
+            if !parent_is_root {
+                return Err(VaultError::UnsafeStorage);
+            }
+            let directory = open_macos_system_alias(parent, name, named, uid)?;
+            let stat = fstat(&directory).map_err(map_errno)?;
+            verify_trusted_ancestor(&stat, uid)?;
+            verify_ancestor_directory_acl(&directory)?;
+            return Ok(directory);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = parent_is_root;
+            return Err(VaultError::UnsafeStorage);
+        }
+    }
+
+    let directory = open_trusted_child(parent, name, uid)?;
+    let stat = fstat(&directory).map_err(map_errno)?;
+    if stat.st_uid as u32 == uid {
+        verify_directory(&stat, uid)?;
+    }
+    Ok(directory)
+}
+
+fn create_child_directory(parent: &File, name: &OsStr, uid: u32) -> Result<File, VaultError> {
+    let fd = openat(parent, name, directory_flags(), Mode::empty()).map_err(map_errno)?;
+    let directory = File::from(fd);
+    let before = fstat(&directory).map_err(map_errno)?;
+    verify_private_directory(&directory, uid)?;
+    verify_named_directory(parent, name, &directory, &before)?;
+    fchmod(&directory, DIRECTORY_MODE).map_err(map_errno)?;
+    let secured = fstat(&directory).map_err(map_errno)?;
+    verify_private_directory(&directory, uid)?;
+    verify_named_directory(parent, name, &directory, &secured)?;
+    fsync(&directory).map_err(map_errno)?;
+    fsync(parent).map_err(map_errno)?;
+    verify_named_directory(parent, name, &directory, &secured)?;
+    Ok(directory)
+}
+
+fn create_temporary_key_file(parent: &File) -> Result<(File, String), VaultError> {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    for _ in 0..16 {
+        let mut random = [0u8; 16];
+        getrandom::fill(&mut random).map_err(|_| VaultError::Io)?;
+        let mut name = String::with_capacity(23 + 32);
+        name.push_str(".rcode-vault-key-tmp-");
+        for byte in random {
+            name.push(HEX[(byte >> 4) as usize] as char);
+            name.push(HEX[(byte & 0x0f) as usize] as char);
+        }
+        match openat(
+            parent,
+            name.as_str(),
             OFlags::WRONLY
                 | OFlags::CREATE
                 | OFlags::EXCL
                 | OFlags::NOFOLLOW
                 | OFlags::CLOEXEC,
             FILE_MODE,
-        )
-        .map_err(|error| {
-            if error == Errno::EXIST {
-                VaultError::UnsafeStorage
-            } else {
-                map_errno(error)
-            }
-        })?;
-        let mut file = File::from(fd);
-        let initial = fstat(&file).map_err(map_errno)?;
-        verify_new_file(&initial)?;
-        fchmod(&file, FILE_MODE).map_err(map_errno)?;
-        file.write_all(key).map_err(map_io_error)?;
-        file.sync_all().map_err(map_io_error)?;
-
-        let created = fstat(&file).map_err(map_errno)?;
-        verify_private_file(&created, effective_uid())?;
-        if created.st_size != KEY_SIZE {
-            return Err(VaultError::Corrupt);
+        ) {
+            Ok(fd) => return Ok((File::from(fd), name)),
+            Err(error) if error == Errno::EXIST => continue,
+            Err(error) => return Err(map_errno(error)),
         }
-        verify_named_file(&self.local, NAME, &file, &created)?;
-        fsync(&self.local).map_err(map_errno)?;
-        verify_named_file(&self.local, NAME, &file, &created)
     }
-
-    pub(crate) fn read_key(&self) -> Result<Zeroizing<[u8; 32]>, VaultError> {
-        const NAME: &str = "vault.key";
-
-        verify_private_directory(&self.local, effective_uid())?;
-
-        let (mut file, before) = open_private_file(
-            &self.local,
-            NAME,
-            OFlags::RDONLY | OFlags::NONBLOCK,
-        )
-        .map_err(|error| {
-            if error == VaultError::Unavailable {
-                VaultError::Corrupt
-            } else {
-                error
-            }
-        })?;
-        if before.st_size != KEY_SIZE {
-            return Err(VaultError::Corrupt);
-        }
-
-        let mut key = Zeroizing::new([0; 32]);
-        file.read_exact(&mut *key).map_err(map_key_read_error)?;
-        let mut trailing = Zeroizing::new([0; 1]);
-        if file.read(&mut *trailing).map_err(map_io_error)? != 0 {
-            return Err(VaultError::Corrupt);
-        }
-
-        verify_named_file(&self.local, NAME, &file, &before)?;
-        Ok(key)
-    }
+    Err(VaultError::Busy)
 }
 
-fn open_directory_path(path: &Path) -> Result<File, VaultError> {
-    if !path.is_absolute() {
-        return Err(VaultError::UnsafeStorage);
-    }
-
-    let mut directory =
-        File::from(open("/", directory_flags(), Mode::empty()).map_err(map_errno)?);
-    let uid = effective_uid();
-    verify_trusted_ancestor(&fstat(&directory).map_err(map_errno)?, uid)?;
-    verify_ancestor_directory_acl(&directory)?;
-    #[cfg(target_os = "macos")]
-    let mut at_root = true;
-
-    for component in path.components() {
-        match component {
-            Component::RootDir => {}
-            Component::Normal(name) => {
-                let named = statat(&directory, name, AtFlags::SYMLINK_NOFOLLOW)
-                    .map_err(map_errno)?;
-                if FileType::from_raw_mode(named.st_mode).is_symlink() {
-                    #[cfg(target_os = "macos")]
-                    {
-                        if !at_root {
-                            return Err(VaultError::UnsafeStorage);
-                        }
-                        directory = open_macos_system_alias(&directory, name, &named, uid)?;
-                    }
-                    #[cfg(not(target_os = "macos"))]
-                    {
-                        return Err(VaultError::UnsafeStorage);
-                    }
-                } else {
-                    directory = open_trusted_child(&directory, name, uid)?;
-                }
-                #[cfg(target_os = "macos")]
-                {
-                    at_root = false;
-                }
-            }
-            _ => return Err(VaultError::UnsafeStorage),
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios"
+))]
+fn publish_no_replace(parent: &File, from: &OsStr, to: &OsStr) -> Result<(), VaultError> {
+    renameat_with(parent, from, parent, to, RenameFlags::NOREPLACE).map_err(|error| {
+        if error == Errno::EXIST {
+            VaultError::UnsafeStorage
+        } else {
+            map_errno(error)
         }
+    })
+}
+
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios"
+)))]
+fn publish_no_replace(_parent: &File, _from: &OsStr, _to: &OsStr) -> Result<(), VaultError> {
+    Err(VaultError::Unavailable)
+}
+
+fn read_key_file(
+    directory: &File,
+    name: &OsStr,
+) -> Result<Zeroizing<[u8; 32]>, VaultError> {
+    let (mut file, before) = open_private_file(directory, name, OFlags::RDONLY | OFlags::NONBLOCK)?;
+    if before.st_size != KEY_SIZE {
+        return Err(VaultError::Corrupt);
     }
 
-    Ok(directory)
+    let mut key = Zeroizing::new([0; 32]);
+    file.read_exact(&mut *key).map_err(map_key_read_error)?;
+    let mut trailing = Zeroizing::new([0; 1]);
+    if file.read(&mut *trailing).map_err(map_io_error)? != 0 {
+        return Err(VaultError::Corrupt);
+    }
+
+    verify_named_file(directory, name, &file, &before)?;
+    Ok(key)
 }
+
 fn open_trusted_child(parent: &File, name: &OsStr, uid: u32) -> Result<File, VaultError> {
     let named_before = statat(parent, name, AtFlags::SYMLINK_NOFOLLOW).map_err(map_errno)?;
     verify_trusted_ancestor(&named_before, uid)?;
@@ -280,46 +705,18 @@ fn same_symlink_identity(left: &Stat, right: &Stat) -> bool {
 }
 
 
-fn open_child_directory(parent: &File, name: &str) -> Result<File, VaultError> {
-    let created = match statat(parent, name, AtFlags::SYMLINK_NOFOLLOW) {
-        Ok(_) => false,
-        Err(error) if error == Errno::NOENT => match mkdirat(parent, name, DIRECTORY_MODE) {
-            Ok(()) => true,
-            Err(error) if error == Errno::EXIST => false,
-            Err(error) => return Err(map_errno(error)),
-        },
-        Err(error) => return Err(map_errno(error)),
-    };
-
-    let fd = openat(parent, name, directory_flags(), Mode::empty()).map_err(map_errno)?;
-    let directory = File::from(fd);
-    let before = fstat(&directory).map_err(map_errno)?;
-    verify_private_directory(&directory, effective_uid())?;
-    verify_named_directory(parent, name, &directory, &before)?;
-
-    if created {
-        fchmod(&directory, DIRECTORY_MODE).map_err(map_errno)?;
-        let secured = fstat(&directory).map_err(map_errno)?;
-        verify_private_directory(&directory, effective_uid())?;
-        verify_named_directory(parent, name, &directory, &secured)?;
-        fsync(&directory).map_err(map_errno)?;
-    }
-
-    fsync(parent).map_err(map_errno)?;
-    Ok(directory)
-}
-
-fn open_existing_database(directory: &File) -> Result<(File, bool), VaultError> {
-    const NAME: &str = "vault.db";
-
-    let (file, stat) = open_database_file(directory, NAME)?;
+fn open_existing_database(
+    directory: &File,
+    name: &OsStr,
+) -> Result<(File, bool), VaultError> {
+    let (file, stat) = open_database_file(directory, name)?;
     if stat.st_size <= 0 {
         return Err(VaultError::Corrupt);
     }
     Ok((file, false))
 }
 
-fn open_database_file(directory: &File, name: &str) -> Result<(File, Stat), VaultError> {
+fn open_database_file(directory: &File, name: &OsStr) -> Result<(File, Stat), VaultError> {
     let named_before = statat(directory, name, AtFlags::SYMLINK_NOFOLLOW).map_err(map_errno)?;
     verify_private_file(&named_before, effective_uid())?;
 
@@ -343,7 +740,7 @@ fn open_database_file(directory: &File, name: &str) -> Result<(File, Stat), Vaul
 
 fn open_private_file(
     directory: &File,
-    name: &str,
+    name: &OsStr,
     access: OFlags,
 ) -> Result<(File, Stat), VaultError> {
     let named_before = statat(directory, name, AtFlags::SYMLINK_NOFOLLOW).map_err(map_errno)?;
@@ -368,7 +765,7 @@ fn open_private_file(
 
 fn verify_named_database(
     directory: &File,
-    name: &str,
+    name: &OsStr,
     file: &File,
 ) -> Result<Stat, VaultError> {
     verify_private_directory(directory, effective_uid())?;
@@ -414,7 +811,7 @@ fn verify_private_file(stat: &Stat, uid: u32) -> Result<(), VaultError> {
 
 fn verify_named_file(
     directory: &File,
-    name: &str,
+    name: &OsStr,
     file: &File,
     expected: &Stat,
 ) -> Result<(), VaultError> {
@@ -459,7 +856,7 @@ fn verify_trusted_ancestor(stat: &Stat, uid: u32) -> Result<(), VaultError> {
 
 fn verify_named_directory(
     parent: &File,
-    name: &str,
+    name: &OsStr,
     directory: &File,
     expected: &Stat,
 ) -> Result<(), VaultError> {
@@ -1004,5 +1401,269 @@ mod tests {
 
         let file = fs::File::open(&path).expect("open ACL test file");
         assert!(super::verify_private_file_acl(&file).is_err());
+    }
+
+    #[test]
+    fn independent_native_paths_create_private_parents_and_work() {
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let base = temp.path();
+        let store_dir = base.join("store");
+        let store_nested = store_dir.join("nested");
+        let key_dir = base.join("keys");
+        let key_nested = key_dir.join("deeper");
+        let store_path = store_nested.join("store.db");
+        let key_path = key_nested.join("secret.key");
+
+        let directory =
+            Directory::open_paths(&store_path, &key_path).expect("open independent targets");
+        assert_eq!(
+            fs::metadata(&store_dir).unwrap().permissions().mode() & 0o7777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(&store_nested).unwrap().permissions().mode() & 0o7777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(&key_dir).unwrap().permissions().mode() & 0o7777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(&key_nested).unwrap().permissions().mode() & 0o7777,
+            0o700
+        );
+
+        assert!(directory.database_absent().unwrap());
+        assert!(directory.ensure_key_absent().is_ok());
+        let (database, fresh) = directory.database().expect("create database");
+        assert!(fresh);
+        drop(database);
+        assert_eq!(
+            fs::metadata(&store_path).unwrap().permissions().mode() & 0o7777,
+            0o600
+        );
+        assert!(!directory.database_absent().unwrap());
+        directory.sync().expect("sync database parent");
+
+        let key = [0x7c; 32];
+        directory.create_key(&key).expect("create key");
+        assert_eq!(
+            fs::metadata(&key_path).unwrap().permissions().mode() & 0o7777,
+            0o600
+        );
+        assert_eq!(*directory.read_key().expect("read key"), key);
+        assert_eq!(*directory.read_key_optional().unwrap().unwrap(), key);
+        directory.sync_key().expect("sync key parent");
+    }
+
+    #[test]
+    fn same_leaf_names_in_independent_private_parents_are_allowed() {
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let base = temp.path();
+        let store_path = base.join("store/vault.key");
+        let key_path = base.join("keys/vault.key");
+        let directory =
+            Directory::open_paths(&store_path, &key_path).expect("separate parents are distinct");
+        let (_database, fresh) = directory.database().expect("create database");
+        assert!(fresh);
+        directory.create_key(&[0x5d; 32]).expect("create key");
+        assert_eq!(
+            fs::read(store_path).expect("read database marker"),
+            Vec::<u8>::new()
+        );
+        assert_eq!(
+            *directory.read_key().expect("read key"),
+            [0x5d; 32]
+        );
+    }
+
+    #[test]
+    fn open_paths_rejects_aliases_and_unsafe_paths() {
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let base = temp.path();
+        let valid_store = base.join("dir/store.db");
+        let valid_key = base.join("dir/key.key");
+
+        assert!(Directory::open_paths(&valid_store, &valid_store).is_err());
+
+        let relative_key = Path::new("keys/vault.key");
+        assert!(Directory::open_paths(&valid_store, relative_key).is_err());
+        assert!(!base.join("dir").exists());
+
+        let mut raw = base.as_os_str().to_os_string();
+        raw.push("/dir/./store.db");
+        assert!(Directory::open_paths(&PathBuf::from(raw), &valid_key).is_err());
+
+        let mut raw = base.as_os_str().to_os_string();
+        raw.push("/dir/../store.db");
+        assert!(Directory::open_paths(&PathBuf::from(raw), &valid_key).is_err());
+
+        let mut raw = base.as_os_str().to_os_string();
+        raw.push("/dir/");
+        assert!(Directory::open_paths(&PathBuf::from(raw), &valid_key).is_err());
+
+        let ancestor_store = base.join("ancestor");
+        let descendant_key = base.join("ancestor/vault.key");
+        assert!(Directory::open_paths(&ancestor_store, &descendant_key).is_err());
+        assert!(!base.join("ancestor").exists());
+
+        assert!(Directory::open_paths(Path::new("/vault.db"), &valid_key).is_err());
+        assert!(!base.join("dir").exists());
+    }
+
+    #[test]
+    fn custom_parents_must_be_private_and_unaliased() {
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let base = temp.path();
+        let writable = base.join("writable");
+        fs::create_dir(&writable).expect("create writable parent");
+        set_mode(&writable, 0o777);
+        let key_parent = base.join("keys");
+        assert!(Directory::open_paths(&writable.join("store.db"), &key_parent.join("key.key"))
+            .is_err());
+        assert!(!key_parent.exists());
+
+        let real = base.join("real");
+        fs::create_dir(&real).expect("create real parent");
+        set_mode(&real, 0o700);
+        let link = base.join("linked");
+        symlink(&real, &link).expect("create parent symlink");
+        assert!(Directory::open_paths(&link.join("store.db"), &key_parent.join("key.key"))
+            .is_err());
+        assert!(!real.join("store.db").exists());
+        assert!(!key_parent.exists());
+    }
+
+    #[test]
+    fn key_optional_read_and_verified_cleanup_preserve_replacement_material() {
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let base = temp.path();
+        let store_path = base.join("store/vault.db");
+        let key_path = base.join("keys/vault.key");
+        let directory =
+            Directory::open_paths(&store_path, &key_path).expect("open independent targets");
+
+        assert!(directory.read_key_optional().unwrap().is_none());
+        directory
+            .delete_key_if_matches(&[0x11; 32])
+            .expect("absent old key is idempotent");
+
+        let first = [0x11; 32];
+        directory.create_key(&first).expect("create key");
+        assert_eq!(
+            *directory.read_key_optional().unwrap().expect("key present"),
+            first
+        );
+        let entries: Vec<_> = fs::read_dir(base.join("keys"))
+            .expect("list key parent")
+            .map(|entry| entry.expect("entry").file_name())
+            .collect();
+        assert_eq!(entries, vec![std::ffi::OsString::from("vault.key")]);
+
+        let mismatch = [0x22; 32];
+        assert!(directory.delete_key_if_matches(&mismatch).is_err());
+        assert_eq!(*directory.read_key().expect("key remains"), first);
+
+        directory
+            .delete_key_if_matches(&first)
+            .expect("delete matching key");
+        assert!(directory.read_key_optional().unwrap().is_none());
+        directory
+            .delete_key_if_matches(&first)
+            .expect("repeated cleanup is idempotent");
+
+        let replacement = [0x33; 32];
+        directory.create_key(&first).expect("recreate key");
+        fs::write(&key_path, replacement).expect("replace key material");
+        assert!(directory.delete_key_if_matches(&first).is_err());
+        assert_eq!(fs::read(&key_path).expect("read replacement"), replacement.to_vec());
+        assert!(directory.create_key(&replacement).is_err());
+        assert_eq!(fs::read(&key_path).expect("read replacement"), replacement.to_vec());
+        let entries: Vec<_> = fs::read_dir(base.join("keys"))
+            .expect("list key parent")
+            .map(|entry| entry.expect("entry").file_name())
+            .collect();
+        assert_eq!(entries, vec![std::ffi::OsString::from("vault.key")]);
+    }
+
+    #[test]
+    fn verify_database_identity_rejects_replacement_and_parent_substitution() {
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let base = temp.path();
+        let store_dir = base.join("store");
+        let store_path = store_dir.join("vault.db");
+        let key_path = base.join("keys/vault.key");
+        let directory =
+            Directory::open_paths(&store_path, &key_path).expect("open independent targets");
+        assert!(
+            directory.verify_database_identity().is_err(),
+            "identity must fail before the database is opened"
+        );
+
+        let (mut database, fresh) = directory.database().expect("create database");
+        assert!(fresh);
+        database.write_all(b"initialized").expect("write marker");
+        database.sync_all().expect("sync marker");
+        directory.sync().expect("sync database parent");
+        assert!(directory.verify_database_identity().is_ok());
+
+        set_mode(&store_path, 0o644);
+        assert!(directory.verify_database_identity().is_err());
+        set_mode(&store_path, 0o600);
+        assert!(directory.verify_database_identity().is_ok());
+
+        fs::remove_file(&store_path).expect("unlink database");
+        assert!(directory.verify_database_identity().is_err());
+        fs::write(&store_path, b"replacement database").expect("create replacement database");
+        set_mode(&store_path, 0o600);
+        assert!(directory.verify_database_identity().is_err());
+
+        let (_replacement, fresh) = directory.database().expect("open replacement database");
+        assert!(!fresh);
+        directory.sync().expect("sync replacement parent");
+        assert!(directory.verify_database_identity().is_ok());
+
+        let moved_dir = base.join("store-old");
+        fs::rename(&store_dir, &moved_dir).expect("move database parent directory");
+        fs::create_dir(&store_dir).expect("create substituted parent directory");
+        set_mode(&store_dir, 0o700);
+        fs::rename(moved_dir.join("vault.db"), &store_path).expect("move database into substitute");
+        assert!(directory.verify_database_identity().is_err());
+    }
+
+    #[test]
+    fn detached_key_parent_is_rejected_for_read_publication_delete_and_sync() {
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let base = temp.path();
+        let store_path = base.join("store/vault.db");
+        let key_dir = base.join("keys");
+        let key_path = key_dir.join("vault.key");
+        let directory =
+            Directory::open_paths(&store_path, &key_path).expect("open independent targets");
+
+        let first = [0x41; 32];
+        directory.create_key(&first).expect("create key");
+        assert_eq!(*directory.read_key().expect("read key"), first);
+        assert!(directory.sync_key().is_ok());
+        assert!(directory.ensure_key_absent().is_err());
+
+        let moved_dir = base.join("keys-old");
+        fs::rename(&key_dir, &moved_dir).expect("move key parent directory");
+        fs::create_dir(&key_dir).expect("create substituted key parent");
+        set_mode(&key_dir, 0o700);
+        let moved_key = moved_dir.join("vault.key");
+
+        assert!(directory.read_key_optional().is_err());
+        assert!(directory.read_key().is_err());
+        assert!(directory.create_key(&[0x52; 32]).is_err());
+        assert_eq!(fs::read(&moved_key).expect("old key remains"), first.to_vec());
+        assert!(directory.delete_key_if_matches(&first).is_err());
+        assert_eq!(fs::read(&moved_key).expect("old key remains"), first.to_vec());
+        assert!(directory.sync_key().is_err());
+        assert!(directory.ensure_key_absent().is_err());
+
+        fs::remove_file(&moved_key).expect("remove old held key");
+        assert!(directory.read_key_optional().is_err());
+        assert!(directory.delete_key_if_matches(&first).is_err());
     }
 }

@@ -56,9 +56,32 @@ The chatbot preset already supplies the JSONL session-store defaults (`backend =
 
 ## Local encrypted vault and macOS Keychain
 
+`rcode-chatbot` composes `rcode-vault` and replaces its zero-argument factory before engine initialization with `VaultExtension::new(home)`, using the process home (`HOME` on Unix, `USERPROFILE` on Windows). Startup registers the typed `Vault` service and captures the optional `[vault]` configuration without opening files, creating keys, or prompting the credential store. Storage is created or opened only on the first vault operation; if no consumer uses the vault, no database is created. Provider reload does not reinitialize the vault. Existing provider `api_key` configuration is not imported or migrated.
+
+All `[vault]` fields are optional, unknown fields and invalid types are rejected, and every field requires a process restart; a reload cannot change the active vault. Paths accept only absolute paths or `~/` paths resolved against the injected home; they are validated lexically before use, and `store_path` and `key_path` must differ. A path change selects a location; it never moves, searches for, or deletes files.
+
+| Field | Type | Omitted | Meaning |
+| --- | --- | --- | --- |
+| `system_storage` | Boolean | Automatic | `true` requires system credential-store custody; `false` selects private file custody without probing the OS service; omitted selects automatic custody. |
+| `store_path` | File path | `~/.rcode/local/vault.db` | Single `redb` database file, directly inside the `local` directory. |
+| `key_path` | File path | `~/.rcode/local/vault.key` | Private master-key file used only in file custody. |
+
+```toml
+[vault]
+system_storage = true
+store_path = "~/.rcode/local/vault.db"
+key_path = "~/.rcode/local/vault.key"
+```
+
+In automatic custody (omit `system_storage`), first initialization prefers the noninteractive OS credential service and uses the private key file only when the OS credential backend is confirmed unavailable; locked, denied, cancelled, timed-out, or failed access does not trigger fallback. Automatic custody pins the selected custody mode: later changes in system availability do not migrate it. On the first use of file custody per vault per process, including reopen, automatic mode emits the best-effort `vault.key_file_fallback` warning through operation messages. It never exposes paths, credentials, or backend errors; copying both `vault.db` and `vault.key` defeats protection.
+
+Explicit file custody (`system_storage = false`) is silent: it emits no `vault.key_file_fallback` warning or fallback diagnostic. Explicit system custody (`system_storage = true`) requires the OS credential service and fails closed when it is unavailable instead of falling back to a file.
+
+Only an explicit `system_storage` value that conflicts with existing custody at first use starts a custody migration (`true` for a file-custody vault, or `false` for a system-custody vault). A process already activated in an explicit mode rejects a conflicting change instead of migrating again; restart to apply a changed setting. Migration generates a fresh master key, salt, and destination locator, re-encrypts every record in one durable database commit, verifies destination custody, and then automatically deletes only the matching old OS credential or verified private key file, including directory synchronization. Old data remains authoritative until that commit; an uncertain commit deletes neither key, and interrupted migration is recovered and reconciled before normal access without losing committed data, silently reversing direction, or deleting unrelated or replacement key material. After each completed migration, the vault emits the best-effort `vault.key_migrated` warning with the same routing and status; it never reports success while cleanup is unresolved. The warning states the migration direction and backup impact: migration does not delete older backups, an earlier database backup can remain readable with a backup or copy of the previous key, and after migrating to file custody a backup containing both `vault.db` and `vault.key` defeats at-rest protection.
+
 `rcode-chatbot` enables interactive Keychain access only on macOS when both stdin and stdout are attached to terminals. This is independent from the daemon preset, which may allow a GUI authorization prompt without a terminal check. If Keychain Access asks to authorize the executable accessing a vault item, review the named executable's identity and code signature, and authorize only that specific trusted executable; do not widen access to all applications or trust executables automatically.
 
-Redirected or piped input/output does not enable prompts; if Keychain access requires interaction, the chatbot fails closed. An enabled prompt may wait for authorization. Denied or cancelled access, a locked keychain, or another access failure does not widen the Keychain ACL or trigger file custody. File custody is permitted only when the OS credential backend is confirmed unavailable. In that case, the vault emits `vault.key_file_fallback`; copying both `vault.db` and `vault.key` defeats protection.
+Redirected or piped input/output does not enable prompts; if Keychain access requires interaction, the chatbot fails closed. An enabled prompt may wait for authorization. Denied or cancelled access, a locked keychain, or another access failure does not widen the Keychain ACL or trigger file custody. File custody is permitted only when the OS credential backend is confirmed unavailable in automatic mode or when explicitly selected with `system_storage = false`; copying both `vault.db` and `vault.key` defeats protection.
 
 ## Slash commands
 
@@ -135,7 +158,7 @@ For covered actions, Plain and TUI render each safe `operation.message` as a glo
 
 The labels are client-side presentation; every subscriber receives the same event. The CLI compares `source_id` locally only to label its own source, never to authorize, filter, or deduplicate messages. Keep each message as a separate notice. Global operation messages appear only in the chat transcript, never inside a result overlay or child inspector; TUI `hidden_notifications` hides their chat rows only and does not affect Plain output or delivery. Summaries omit private input, configuration values, and raw errors (`CTR-EVT-02/03`, `PROTO-API-03/12`, `CLI-API-03`).
 
-When the vault confirms that the OS credential service is unavailable and uses its private key file, it attempts a best-effort global notice with kind `vault.key_file_fallback`, status `partial`, internal source, and no operation ID. The notice warns that copying both `vault.db` and `vault.key` defeats protection. TUI `hidden_notifications` can hide its display, but does not suppress Plain output or delivery.
+Only in automatic custody, when the vault confirms that the OS credential service is unavailable and uses its private key file, it attempts a best-effort global notice with kind `vault.key_file_fallback`, status `partial`, internal source, and no operation ID. The notice warns that copying both `vault.db` and `vault.key` defeats protection. Explicit file custody is silent. After each completed explicit custody migration, the vault attempts the same best-effort global notice with kind `vault.key_migrated`, status `partial`, internal source, and no operation ID, stating the migration direction and backup implications without paths or secrets. Both notices are queued until the vault's `run` boundary when published early; TUI `hidden_notifications` can hide their display, but does not suppress Plain output or delivery.
 
 An operation notice and `activity.completed` describe an outcome, not state. For example, `/new` does not establish session state or focus: the CLI updates those only after accepting the matching authoritative `session.created` event. A direct operation result is independent and is not printed as a second action notice. Queries, previews, and pre-admission feedback remain private/direct (`CTR-EVT-03`, `PROTO-API-08/12`).
 

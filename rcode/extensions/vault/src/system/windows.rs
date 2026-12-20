@@ -55,13 +55,82 @@ impl super::SystemStore for super::Platform {
     fn load(&self, id: &[u8; 32]) -> Result<Zeroizing<[u8; 32]>, VaultError> {
         let store = store()?;
         let entry = entry(&store, id)?;
-        let secret = read_secret(&entry).map_err(map_error)?;
-        if secret.len() != 32 {
-            return Err(VaultError::Corrupt);
+        read_optional(&entry)?.ok_or(VaultError::Unavailable)
+    }
+
+    fn load_optional(
+        &self,
+        id: &[u8; 32],
+    ) -> Result<Option<Zeroizing<[u8; 32]>>, VaultError> {
+        let store = store()?;
+        let entry = entry(&store, id)?;
+        read_optional(&entry)
+    }
+
+    fn delete_if_matches(
+        &self,
+        id: &[u8; 32],
+        expected: &[u8; 32],
+    ) -> Result<(), VaultError> {
+        let store = store()?;
+        let entry = entry(&store, id)?;
+        match read_secret(&entry) {
+            Ok(secret) => {
+                if secret.len() != 32 {
+                    return Err(VaultError::Corrupt);
+                }
+                if secret.as_slice() != &expected[..] {
+                    return Err(VaultError::UnsafeStorage);
+                }
+            }
+            Err(KeyringError::NoEntry) => return Ok(()),
+            Err(error) => return Err(map_error(error)),
         }
-        let mut key = Zeroizing::new([0u8; 32]);
-        key.copy_from_slice(&secret);
-        Ok(key)
+
+        match entry.delete_credential() {
+            Ok(()) => verify_deleted(&entry, expected),
+            Err(delete_error) => match read_secret(&entry) {
+                Err(KeyringError::NoEntry) => Ok(()),
+                Ok(secret) if secret.len() == 32 && secret.as_slice() == &expected[..] => {
+                    match delete_error {
+                        KeyringError::NoStorageAccess(_) => Err(VaultError::Denied),
+                        KeyringError::NotSupportedByStore(_) => Err(VaultError::Unavailable),
+                        KeyringError::TooLong(_, _) | KeyringError::Invalid(_, _) => {
+                            Err(VaultError::InvalidInput)
+                        }
+                        _ => Err(VaultError::OutcomeUnknown),
+                    }
+                }
+                Ok(_) => Err(VaultError::UnsafeStorage),
+                Err(_) => Err(VaultError::OutcomeUnknown),
+            },
+        }
+    }
+}
+
+fn read_optional(entry: &Entry) -> Result<Option<Zeroizing<[u8; 32]>>, VaultError> {
+    match read_secret(entry) {
+        Ok(secret) => {
+            if secret.len() != 32 {
+                return Err(VaultError::Corrupt);
+            }
+            let mut key = Zeroizing::new([0_u8; 32]);
+            key.copy_from_slice(&secret);
+            Ok(Some(key))
+        }
+        Err(KeyringError::NoEntry) => Ok(None),
+        Err(error) => Err(map_error(error)),
+    }
+}
+
+fn verify_deleted(entry: &Entry, expected: &[u8; 32]) -> Result<(), VaultError> {
+    match read_secret(entry) {
+        Err(KeyringError::NoEntry) => Ok(()),
+        Ok(secret) if secret.len() == 32 && secret.as_slice() == &expected[..] => {
+            Err(VaultError::OutcomeUnknown)
+        }
+        Ok(_) => Err(VaultError::UnsafeStorage),
+        Err(_) => Err(VaultError::OutcomeUnknown),
     }
 }
 

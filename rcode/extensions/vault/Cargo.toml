@@ -10,6 +10,7 @@ entry = "create_extension"
 
 [dependencies]
 rcode-core = { path = "../../core" }
+rcode-config-contract = { path = "../../contracts/config" }
 rcode-protocol = { path = "../../contracts/protocol" }
 rcode-vault-contract = { path = "../../contracts/vault" }
 async-trait = { workspace = true }
@@ -18,6 +19,8 @@ getrandom = { workspace = true }
 hkdf = { workspace = true }
 hmac = { workspace = true }
 redb = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
 sha2 = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt", "sync"] }
 tracing = { workspace = true }

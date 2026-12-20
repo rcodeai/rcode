@@ -94,6 +94,7 @@ fn operation_message_kind_ids_are_stable() {
             operation_message_kinds::SUBAGENT_MAX_ITERATIONS,
             operation_message_kinds::MODEL_CATALOG_REFRESH,
             operation_message_kinds::VAULT_KEY_FILE_FALLBACK,
+            operation_message_kinds::VAULT_KEY_MIGRATED,
         ],
         [
             "session.create",
@@ -110,6 +111,7 @@ fn operation_message_kind_ids_are_stable() {
             "subagent.max_iterations",
             "model.catalog.refresh",
             "vault.key_file_fallback",
+            "vault.key_migrated",
         ]
     );
 }
