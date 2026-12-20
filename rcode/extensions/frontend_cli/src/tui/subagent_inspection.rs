@@ -337,7 +337,6 @@ impl SubagentInspection {
     }
 
     pub(super) fn render_transcript(&mut self, frame: &mut Frame, area: ratatui::layout::Rect) {
-        self.transcript.viewport_width = usize::from(area.width);
         self.transcript.render_transcript(frame, area);
     }
 
@@ -504,7 +503,6 @@ fn append_inspected_message(
         &mut transcript.lines,
         &mut transcript.stream_open,
         &mut transcript.streams,
-        &transcript.prompt_text,
         dialog,
         anchor,
         transcript.highlight,

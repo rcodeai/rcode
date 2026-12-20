@@ -172,7 +172,7 @@ fn visible_cell_width(symbol: &str, remaining: u16) -> u16 {
 
 // TestBackend may retain symbols in wide-glyph continuation cells; terminals do not render them.
 
-fn buffer_rows(buffer: &Buffer) -> Vec<String> {
+fn raw_buffer_rows(buffer: &Buffer) -> Vec<String> {
     (0..buffer.area.height)
         .map(|y| {
             let mut row = String::new();
@@ -186,7 +186,17 @@ fn buffer_rows(buffer: &Buffer) -> Vec<String> {
                     x += 1;
                 }
             }
-            row.trim_end_matches(' ').to_string()
+            row
+        })
+        .collect()
+}
+
+fn buffer_rows(buffer: &Buffer) -> Vec<String> {
+    raw_buffer_rows(buffer)
+        .into_iter()
+        .map(|row| {
+            let content = row.strip_prefix(' ').unwrap_or(&row);
+            content.trim_end_matches(' ').to_string()
         })
         .collect()
 }
@@ -2106,7 +2116,8 @@ async fn global_notifications_group_across_severities_at_content_boundaries() {
     let buffer = surface.terminal.backend().buffer();
     let red_x = screen[red]
         .find("R-GLOBAL")
-        .expect("red notification text is rendered") as u16;
+        .expect("red notification text is rendered") as u16
+        + 1;
     let red_cell = buffer
         .cell((red_x, red as u16))
         .expect("red notification start is in the TestBackend buffer");
@@ -2114,7 +2125,8 @@ async fn global_notifications_group_across_severities_at_content_boundaries() {
     assert_eq!(red_cell.fg, Color::Indexed(210));
     let yellow_x = screen[yellow_one]
         .find("Y-GLOBAL-1")
-        .expect("yellow notification text is rendered") as u16;
+        .expect("yellow notification text is rendered") as u16
+        + 1;
     let yellow_cell = buffer
         .cell((yellow_x, yellow_one as u16))
         .expect("yellow notification start is in the TestBackend buffer");
@@ -4556,7 +4568,7 @@ async fn quoted_popup_renders_nested_bars_wraps_and_preserves_body_styles_and_li
         .iter()
         .position(|row| row.starts_with("│ │ "))
         .expect("nested quote row in buffer") as u16;
-    let bar = buffer.cell((0, nested_row)).expect("quote bar cell");
+    let bar = buffer.cell((1, nested_row)).expect("quote bar cell");
     assert_eq!(bar.symbol(), "│");
     assert!(bar.modifier.contains(Modifier::DIM));
     assert_eq!(bar.bg, Color::Reset);
@@ -4613,7 +4625,7 @@ async fn quoted_popup_repeats_nested_bars_on_every_wrapped_row_at_narrow_widths(
                 "quote row overflows at width {width}: {row:?}"
             );
             let bar = buffer
-                .cell((0, *y as u16))
+                .cell((1, *y as u16))
                 .expect("quote bar cell is in the buffer");
             assert!(bar.symbol().starts_with('│'));
             assert!(bar.modifier.contains(Modifier::DIM));
@@ -4682,4 +4694,240 @@ async fn unmarked_popups_keep_leading_quote_markers_literal() {
     assert!(rows.iter().any(|row| row.trim() == "> > literal quote"));
     assert!(rows.iter().any(|row| row.trim() == "> still literal"));
     assert!(!rows.iter().any(|row| row.contains('│')));
+}
+
+#[tokio::test]
+async fn content_is_inset_once_while_dividers_and_user_gutters_fill_full_width() {
+    const SEPARATOR: Color = Color::Rgb(0x12, 0xAB, 0x34);
+    let mut config = CliConfig::default();
+    config.divider_color = "#12AB34".to_string();
+    let (mut surface, _) = test_surface(&config, 30, 14);
+    apply_tui_test_view(&mut surface, &config, false);
+    surface
+        .write(OutputKind::Content, "BODY-INSET", false)
+        .await
+        .expect("writes transcript content");
+    surface
+        .echo_submitted("USER-INSET")
+        .expect("echoes an ordinary user message");
+
+    let rows = draw_rows(&mut surface);
+    let buffer = surface.terminal.backend().buffer();
+    let width = buffer.area.width;
+    let last_x = width - 1;
+    let last_y = buffer.area.height - 1;
+
+    // The top status bar and input prompt reserve one cell on each side.
+    assert_eq!(buffer.cell((0, 0)).unwrap().symbol(), " ");
+    assert_eq!(buffer.cell((last_x, 0)).unwrap().symbol(), " ");
+    assert_eq!(buffer.cell((0, last_y)).unwrap().symbol(), " ");
+    assert_eq!(buffer.cell((1, last_y)).unwrap().symbol(), "r");
+    assert_eq!(buffer.cell((last_x, last_y)).unwrap().symbol(), " ");
+
+    // Separator rules stay full width beneath the top bar and above the status bar.
+    let separators = colored_separator_rows(buffer, SEPARATOR);
+    assert_eq!(separators, vec![1, usize::from(buffer.area.height - 3)]);
+    for row in separators {
+        for x in 0..width {
+            assert_eq!(
+                buffer.cell((x, row as u16)).unwrap().symbol(),
+                "─",
+                "divider row {row} x {x}"
+            );
+        }
+    }
+
+    // Ordinary transcript and status content are inset once, not at their margins.
+    let body_y = rows
+        .iter()
+        .position(|row| row.contains("BODY-INSET"))
+        .expect("transcript content is visible") as u16;
+    assert_eq!(buffer.cell((0, body_y)).unwrap().symbol(), " ");
+    assert_eq!(buffer.cell((1, body_y)).unwrap().symbol(), "B");
+    assert_eq!(buffer.cell((last_x, body_y)).unwrap().symbol(), " ");
+    assert_eq!(buffer.cell((0, last_y - 1)).unwrap().symbol(), " ");
+    assert_eq!(buffer.cell((last_x, last_y - 1)).unwrap().symbol(), " ");
+
+    // The ordinary user block is promptless and paints its full row including gutters,
+    // plus one background-only row above and below the message.
+    let user_y = rows
+        .iter()
+        .position(|row| row.contains("USER-INSET"))
+        .expect("ordinary user message is visible") as u16;
+    assert!(!rows[usize::from(user_y)].contains("rcode>"));
+    assert!(rows[usize::from(user_y) - 1].is_empty());
+    assert!(rows[usize::from(user_y) + 1].is_empty());
+    for y in user_y - 1..=user_y + 1 {
+        for x in 0..width {
+            assert_eq!(
+                buffer.cell((x, y)).unwrap().bg,
+                USER_MESSAGE_BG,
+                "user block row {y} x {x}"
+            );
+        }
+    }
+    assert_eq!(buffer.cell((0, user_y)).unwrap().symbol(), " ");
+    assert_eq!(buffer.cell((1, user_y)).unwrap().symbol(), "U");
+    assert_eq!(buffer.cell((last_x, user_y)).unwrap().symbol(), " ");
+}
+
+#[tokio::test]
+async fn private_overlays_and_completion_popups_inset_content_but_not_dividers() {
+    const SEPARATOR: Color = Color::Rgb(0x12, 0xAB, 0x34);
+    let mut config = CliConfig::default();
+    config.divider_color = "#12AB34".to_string();
+
+    let (mut surface, _) = test_surface(&config, 30, 16);
+    let output = popup_output("OVERLAY-INSET-BODY");
+    surface
+        .write_presentation(None, &output)
+        .await
+        .expect("writes private overlay");
+    let rows = draw_rows(&mut surface);
+    let buffer = surface.terminal.backend().buffer();
+    let width = buffer.area.width;
+    let separators = colored_separator_rows(buffer, SEPARATOR);
+    assert!(!separators.is_empty());
+    for row in &separators {
+        for x in 0..width {
+            assert_eq!(
+                buffer.cell((x, *row as u16)).unwrap().symbol(),
+                "─",
+                "overlay divider row {row} x {x}"
+            );
+        }
+    }
+    let body_y = rows
+        .iter()
+        .position(|row| row.contains("OVERLAY-INSET-BODY"))
+        .expect("overlay body is visible") as u16;
+    assert_eq!(buffer.cell((0, body_y)).unwrap().symbol(), " ");
+    assert_eq!(buffer.cell((1, body_y)).unwrap().symbol(), "O");
+    assert_eq!(buffer.cell((width - 1, body_y)).unwrap().symbol(), " ");
+    let hint_y = rows
+        .iter()
+        .position(|row| row.contains("Any other"))
+        .expect("overlay hint is visible") as u16;
+    assert_eq!(buffer.cell((0, hint_y)).unwrap().symbol(), " ");
+    assert_eq!(buffer.cell((width - 1, hint_y)).unwrap().symbol(), " ");
+
+    let (mut completion, _) = test_surface(&config, 30, 16);
+    apply_tui_test_view(&mut completion, &config, false);
+    completion.model.input = "/help".to_string();
+    completion.model.cursor = 5;
+    completion.model.note_input_change();
+    let rows = draw_rows(&mut completion);
+    let buffer = completion.terminal.backend().buffer();
+    let border_y = rows
+        .iter()
+        .position(|row| row.contains('│'))
+        .expect("bordered completion popup is visible") as u16;
+    assert_eq!(buffer.cell((0, border_y)).unwrap().symbol(), " ");
+    assert_eq!(buffer.cell((1, border_y)).unwrap().symbol(), "│");
+    assert_eq!(
+        buffer.cell((buffer.area.width - 2, border_y))
+            .unwrap()
+            .symbol(),
+        "│"
+    );
+    assert_eq!(
+        buffer
+            .cell((buffer.area.width - 1, border_y))
+            .unwrap()
+            .symbol(),
+        " "
+    );
+}
+
+#[tokio::test]
+async fn subagent_inspector_uses_promptless_dark_user_blocks_for_main_agent_messages() {
+    let config = CliConfig::default();
+    let (mut surface, _) = test_surface(&config, 40, 30);
+    let summary = subagent_summary("child-user-block", true);
+    let view = rcode_protocol::SubagentView {
+        summary,
+        messages: vec![
+            subagent_message(
+                rcode_protocol::Role::User,
+                "INHERITED-MAIN-QUESTION",
+            ),
+            subagent_message(rcode_protocol::Role::Assistant, "child answer"),
+        ],
+        live: vec![rcode_protocol::SubagentActivity::Message(
+            subagent_message(rcode_protocol::Role::User, "LIVE-MAIN-QUESTION"),
+        )],
+        metrics: Vec::new(),
+        truncated: false,
+    };
+    surface.set_subagents(std::slice::from_ref(&view.summary));
+    surface.begin_subagent(&view.summary.child_agent_id);
+    surface.show_subagent(&view);
+
+    let rows = draw_rows(&mut surface);
+    let buffer = surface.terminal.backend().buffer();
+    for needle in ["INHERITED-MAIN-QUESTION", "LIVE-MAIN-QUESTION"] {
+        let row = rows
+            .iter()
+            .position(|row| row.contains(needle))
+            .unwrap_or_else(|| panic!("missing inspector message {needle}: {rows:#?}"))
+            as u16;
+        assert!(
+            !rows[usize::from(row)].contains("rcode>"),
+            "inspector user block is promptless: {}",
+            rows[usize::from(row)]
+        );
+        assert!(
+            rows[usize::from(row) - 1].is_empty(),
+            "missing background-only row above {needle}: {rows:#?}"
+        );
+        assert!(
+            rows[usize::from(row) + 1].is_empty(),
+            "missing background-only row below {needle}: {rows:#?}"
+        );
+        for y in row - 1..=row + 1 {
+            for x in 0..buffer.area.width {
+                assert_eq!(
+                    buffer.cell((x, y)).unwrap().bg,
+                    USER_MESSAGE_BG,
+                    "{needle} row {y} x {x}"
+                );
+            }
+        }
+        let first = needle.chars().next().unwrap().to_string();
+        assert_eq!(buffer.cell((0, row)).unwrap().symbol(), " ");
+        assert_eq!(buffer.cell((1, row)).unwrap().symbol(), first.as_str());
+    }
+    let input_y = usize::from(buffer.area.height - 1);
+    assert!(rows[input_y].contains("rcode>"), "input bar keeps its prompt");
+}
+
+#[tokio::test]
+async fn narrow_surfaces_reduce_padding_and_keep_content_usable() {
+    for width in [1u16, 2, 3] {
+        let config = CliConfig::default();
+        let (mut surface, _) = test_surface(&config, width, 8);
+        surface
+            .write(OutputKind::Content, "XY", false)
+            .await
+            .expect("writes content at a narrow width");
+        let rows = draw_rows(&mut surface);
+        let buffer = surface.terminal.backend().buffer();
+        let text_y = rows
+            .iter()
+            .position(|row| row.contains('X') || row.contains('Y'))
+            .unwrap_or_else(|| panic!("no content survives at width {width}: {rows:#?}")) as u16;
+        if width < 3 {
+            assert_eq!(
+                buffer.cell((0, text_y)).unwrap().symbol(),
+                "X",
+                "padding is shed at width {width}"
+            );
+        } else {
+            assert_eq!(buffer.cell((0, text_y)).unwrap().symbol(), " ");
+            assert!(
+                matches!(buffer.cell((1, text_y)).unwrap().symbol(), "X" | "Y"),
+                "one-cell inset is preserved at width {width}"
+            );
+        }
+    }
 }

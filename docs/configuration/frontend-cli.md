@@ -10,7 +10,7 @@ Shared TUI status-bar and turn-footer templates are configured in `[frontend]`; 
 
 | Setting | Type and default | Behavior |
 | --- | --- | --- |
-| `prompt` | String; `"rcode> "` | Text displayed at the input prompt; for submissions whose input policy enables echo, its formatted prefix also appears on submitted echoes and replayed user messages. |
+| `prompt` | String; `"rcode> "` | Text displayed at the input prompt and on command echoes; ordinary user messages are displayed without a prompt. |
 | `history_file` | Optional path; unset | File used for persistent CLI input history. If set, it must be non-empty; only inputs eligible for persistent history are written. A successful load after a path switch or recovery replaces the active recall and persistent histories instead of merging with prior entries, and files at different paths remain separate. |
 | `enable_syntax_highlighting` | Boolean; `true` | Enables fenced-code syntax highlighting in the TUI. It is relevant to builds compiled with `--features tui`; it has no visible effect in the plain line-oriented CLI. |
 | `show_subagent_tree` | Boolean; `true` | Shows subagent spawn and completion notices for the focused session. |
@@ -189,13 +189,19 @@ Both are CLI-local reads available while the session is busy, do not attach a se
 
 Reference detail points to child inspection (`/subagent <child_agent_id>`) and never exposes the bridge body. Tool presentation titles, summaries, references, and bodies are inert user-visible data, never interpreted or executed as markup or terminal commands.
 
+## TUI layout
+
+TUI content—including bars, the editor, transcript, completion and result popups—is inset by one cell on each side. The inset is applied once, and the remaining width is used for wrapping, scrolling, and cursor placement; padding is reduced when necessary on narrow screens. Divider rules span the full surface width.
+
+In live output, replay, and the subagent inspector, ordinary user messages render without a prompt on a full-width dark background that includes the side gutters and one extra empty row of that background above and below the message. Those rows belong to the message and are separate from inter-block spacing; Markdown foregrounds and modifiers are preserved. Command echoes retain their prompt and ordinary spacing. Plain output is unchanged.
+
 ## TUI prompt formatting
 
 In TUI builds, the prompt supports the shared style tags and literal-brace escapes described in [shared frontend configuration](/configuration/frontend#template-syntax); it does not interpolate placeholders, so an unknown `{name}` remains literal.
 
 The prompt starts bold. When `prompt` is omitted, the default `"rcode> "` also receives an implicit `{rust}` foreground; an explicitly configured prompt does not.
 
-For submissions whose input policy enables echo, its formatted prefix appears in the input bar, submitted-input echoes, and replayed user messages, but styling applies only to the prompt prefix, never to the message text; continuation lines align with the prefix's visible width.
+The formatted prefix appears in the input bar and on command echoes, but styling applies only to the prompt prefix, never to the message text; continuation lines align with the prefix's visible width.
 
 Rendered output keeps the same spacing live and in replay: a submitted-input echo and each completed turn end with one generated trailing blank, while notice and error output follows [TUI notification grouping](#tui-notification-grouping). Adjacent generated spacing requests coalesce to one blank.
 

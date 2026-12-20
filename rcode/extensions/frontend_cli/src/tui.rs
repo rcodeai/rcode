@@ -162,6 +162,18 @@ fn apply_status_template_style(style_tag: rcode_protocol::StatusTemplateStyle, s
 }
 
 const COMPLETION_SELECTION_BACKGROUND: Color = Color::Rgb(0x33, 0x33, 0x4A);
+const USER_MESSAGE_BG: Color = Color::Rgb(0x2A, 0x2A, 0x2A);
+
+fn user_message_padding_row() -> Line<'static> {
+    let mut line = Line::raw("");
+    line.style.bg = Some(USER_MESSAGE_BG);
+    line
+}
+
+fn style_user_message_row<'a>(mut line: Line<'a>) -> Line<'a> {
+    line.style.bg = Some(USER_MESSAGE_BG);
+    line
+}
 
 fn command_syntax_style(role: rcode_protocol::CommandSyntaxRole) -> Style {
     match role {
@@ -1201,6 +1213,7 @@ struct TuiLine {
     display_order: (u64, u8),
     prefix_len: usize,
     answer: bool,
+    user: bool,
     rows: Option<Vec<markdown::Item>>,
     carry: markdown::Carry,
     hidden: bool,
@@ -1230,6 +1243,7 @@ impl TuiLine {
             display_order,
             prefix_len: 0,
             answer,
+            user: false,
             rows: None,
             carry: markdown::Carry::default(),
             hidden: false,
@@ -1251,6 +1265,7 @@ impl TuiLine {
             display_order: (after_block, 2),
             prefix_len: 0,
             answer: false,
+            user: false,
             rows: None,
             carry: markdown::Carry::default(),
             hidden: false,
@@ -1666,6 +1681,60 @@ impl VisualBuffer {
         )
     }
 }
+fn open_user_visual_block(
+    visual_lines: &mut VisualBuffer,
+    active_user: &mut Option<(u64, usize)>,
+    block: u64,
+    source_line: usize,
+    last_is_layout: &mut bool,
+) {
+    if active_user.is_none() {
+        visual_lines.push_source(block, source_line, user_message_padding_row);
+        *last_is_layout = false;
+    }
+    *active_user = Some((block, source_line));
+}
+
+fn close_user_visual_block(
+    visual_lines: &mut VisualBuffer,
+    active_user: &mut Option<(u64, usize)>,
+    last_is_layout: &mut bool,
+) {
+    if let Some((block, source_line)) = active_user.take() {
+        visual_lines.push_source(block, source_line, user_message_padding_row);
+        *last_is_layout = false;
+    }
+}
+
+fn push_projected_transcript_row<'a>(
+    visual_lines: &mut VisualBuffer,
+    active_user: &mut Option<(u64, usize)>,
+    last_is_layout: &mut bool,
+    block: u64,
+    source_line: usize,
+    user: bool,
+    build: impl FnOnce() -> Line<'a>,
+) {
+    if user {
+        open_user_visual_block(
+            visual_lines,
+            active_user,
+            block,
+            source_line,
+            last_is_layout,
+        );
+    }
+    visual_lines.push_source(block, source_line, move || {
+        let row = build();
+        if user {
+            style_user_message_row(row)
+        } else {
+            row
+        }
+    });
+    *last_is_layout = false;
+}
+
 fn visual_scroll_max(total: usize, height: usize) -> usize {
     total.saturating_sub(height)
 }
@@ -3595,17 +3664,26 @@ fn append_formatted_message(
 fn push_user_transcript(
     lines: &mut Vec<TuiLine>,
     streams: &mut TranscriptStreams,
-    prompt: &Arc<StyledText>,
+    prompt: Option<&Arc<StyledText>>,
     content: &str,
     highlight: bool,
 ) {
     let cursor = streams.new_cursor(LineKind::Text, None);
-    let continuation_prefix = " ".repeat(prompt.display_width());
+    let user_message = prompt.is_none();
+    let continuation_prefix = " ".repeat(prompt.map_or(0, |prompt| prompt.display_width()));
     let mut dirty = HashSet::new();
     for (index, text) in content.split('\n').enumerate() {
-        let prefix = if index == 0 { prompt.text.as_str() } else { continuation_prefix.as_str() };
+        let prefix = match prompt {
+            Some(prompt) if index == 0 => prompt.text.as_str(),
+            Some(_) => continuation_prefix.as_str(),
+            None => "",
+        };
         let mut line = TuiLine::source(
-            format!("{prefix}{text}"),
+            if prefix.is_empty() {
+                text.to_string()
+            } else {
+                format!("{prefix}{text}")
+            },
             LineKind::Text,
             None,
             cursor.block,
@@ -3614,7 +3692,8 @@ fn push_user_transcript(
             false,
         );
         line.prefix_len = prefix.len();
-        line.prompt = (index == 0).then(|| Arc::clone(prompt));
+        line.prompt = prompt.filter(|_| index == 0).map(Arc::clone);
+        line.user = user_message;
         lines.push(line);
         if lines.len() > MAX_TRANSCRIPT_LINES + TRIM_BATCH_LINES {
             let trimmed = trim_transcript_lines(lines, streams, None);
@@ -3818,7 +3897,6 @@ fn append_dialog_message(
     lines: &mut Vec<TuiLine>,
     stream_open: &mut bool,
     streams: &mut TranscriptStreams,
-    prompt: &Arc<StyledText>,
     message: &rcode_protocol::DialogMessage,
     final_anchor: Option<TurnDisplayAnchor>,
     highlight: bool,
@@ -3830,7 +3908,7 @@ fn append_dialog_message(
     match message.role {
         rcode_protocol::Role::User => {
             finish_transcript_block(lines, streams, highlight);
-            push_user_transcript(lines, streams, prompt, &message.content, highlight);
+            push_user_transcript(lines, streams, None, &message.content, highlight);
             finish_transcript_block(lines, streams, highlight);
         }
         rcode_protocol::Role::Assistant => {
@@ -4127,7 +4205,6 @@ fn seed_transcript_history(
     stream_open: &mut bool,
     streams: &mut TranscriptStreams,
     history_seeded: &mut bool,
-    prompt: &Arc<StyledText>,
     session_id: &SessionId,
     messages: &[rcode_protocol::DialogMessage],
     root_retries: &[rcode_protocol::SessionReplayRootRetry],
@@ -4140,7 +4217,6 @@ fn seed_transcript_history(
         stream_open,
         streams,
         history_seeded,
-        prompt,
         session_id,
         messages,
         root_retries,
@@ -4156,7 +4232,6 @@ fn seed_transcript_history_with_child_agent(
     stream_open: &mut bool,
     streams: &mut TranscriptStreams,
     history_seeded: &mut bool,
-    prompt: &Arc<StyledText>,
     session_id: &SessionId,
     messages: &[rcode_protocol::DialogMessage],
     root_retries: &[rcode_protocol::SessionReplayRootRetry],
@@ -4194,7 +4269,6 @@ fn seed_transcript_history_with_child_agent(
                 lines,
                 stream_open,
                 streams,
-                prompt,
                 message,
                 final_anchor,
                 highlight,
@@ -4215,7 +4289,6 @@ fn seed_transcript_history_with_child_agent(
             &mut prefix_stream_open,
             &mut prefix_streams,
             &mut prefix_seeded,
-            prompt,
             session_id,
             messages,
             root_retries,
@@ -5781,7 +5854,6 @@ impl TuiModel {
         session_id: &SessionId,
         messages: &[rcode_protocol::DialogMessage],
     ) -> bool {
-        let prompt = Arc::clone(&self.prompt_text);
         let show_tool_output = self.show_tool_output;
         if self.focused_session_id.as_deref() == Some(session_id.0.as_str()) {
             let previous_len = self.lines.len();
@@ -5791,7 +5863,6 @@ impl TuiModel {
                 &mut self.stream_open,
                 &mut self.streams,
                 &mut self.current_history_seeded,
-                &prompt,
                 session_id,
                 messages,
                 &[],
@@ -5813,7 +5884,6 @@ impl TuiModel {
                 &mut transcript.stream_open,
                 &mut transcript.streams,
                 &mut transcript.history_seeded,
-                &prompt,
                 session_id,
                 messages,
                 &[],
@@ -5830,7 +5900,6 @@ impl TuiModel {
         session_id: &SessionId,
         replay: SessionReplay,
     ) -> Vec<String> {
-        let prompt = Arc::clone(&self.prompt_text);
         let show_tool_output = self.show_tool_output;
         let root_messages = &replay.root_messages;
         if self.focused_session_id.as_deref() == Some(session_id.0.as_str()) {
@@ -5841,7 +5910,6 @@ impl TuiModel {
                 &mut self.stream_open,
                 &mut self.streams,
                 &mut self.current_history_seeded,
-                &prompt,
                 session_id,
                 root_messages,
                 &replay.root_retries,
@@ -5866,7 +5934,6 @@ impl TuiModel {
                 &mut transcript.stream_open,
                 &mut transcript.streams,
                 &mut transcript.history_seeded,
-                &prompt,
                 session_id,
                 root_messages,
                 &replay.root_retries,
@@ -6773,10 +6840,11 @@ impl TuiModel {
         if trimmed.is_empty() {
             return;
         }
+        let is_command = rcode_protocol::classify_command_name(trimmed).is_some();
         push_user_transcript(
             &mut self.lines,
             &mut self.streams,
-            &self.prompt_text,
+            is_command.then_some(&self.prompt_text),
             trimmed,
             self.highlight,
         );
@@ -7096,13 +7164,14 @@ impl TuiModel {
         }
         let area = frame.area();
         self.tool_spinner_visible = false;
-        self.viewport_width = usize::from(area.width);
+        let content_width = usize::from(transcript_reading::horizontal_content_area(area).width);
+        self.viewport_width = content_width;
         if area.width == 0 || area.height == 0 {
             self.tool_spinner_frame = 0;
             return;
         }
 
-        let input_rows = self.layout_input(usize::from(area.width));
+        let input_rows = self.layout_input(content_width);
         let desired_input_height = input_rows.len().clamp(1, MAX_INPUT_LINES) as u16;
         let input_height = if area.height >= 5 {
             desired_input_height
@@ -7199,6 +7268,7 @@ impl TuiModel {
         let mut last_is_layout = false;
         let mut active_notification_group = None;
         let mut active_notification_block = None;
+        let mut active_user: Option<(u64, usize)> = None;
         let mut pending_tool_footer: Option<(u64, usize)> = None;
         let mut has_visible_content = false;
         let tool_footers = self
@@ -7223,6 +7293,9 @@ impl TuiModel {
         });
         for index in 0..self.lines.len() {
             let line = &self.lines[ordered.get(index).copied().unwrap_or(index)];
+            if active_user.is_some_and(|(active_block, _)| line.block != Some(active_block)) {
+                close_user_visual_block(&mut visual_lines, &mut active_user, &mut last_is_layout);
+            }
             if let Some((tool_block, source_line)) = pending_tool_footer {
                 if line.block != Some(tool_block) {
                     if let Some(footer) = tool_footers.get(&tool_block) {
@@ -7272,6 +7345,7 @@ impl TuiModel {
             if line.hidden {
                 continue;
             }
+            let user = line.user;
             let category = notification_category(line);
             if let Some(category) = category {
                 if active_notification_block != Some(block) {
@@ -7318,11 +7392,16 @@ impl TuiModel {
                                         answer_visible = true;
                                     }
                                 }
-                                visual_lines.push_source(block, line.source_line, || {
-                                    Line::from(spans)
-                                });
+                                push_projected_transcript_row(
+                                    &mut visual_lines,
+                                    &mut active_user,
+                                    &mut last_is_layout,
+                                    block,
+                                    line.source_line,
+                                    user,
+                                    || Line::from(spans),
+                                );
                                 *emitted += 1;
-                                last_is_layout = false;
                             }
                         }
                         markdown::Item::Table(table) => {
@@ -7340,11 +7419,16 @@ impl TuiModel {
                                     if !text.trim().is_empty() {
                                         visible_text = true;
                                     }
-                                    visual_lines.push_source(block, line.source_line, || {
-                                        styled_text_line(prompt, text)
-                                    });
+                                    push_projected_transcript_row(
+                                        &mut visual_lines,
+                                        &mut active_user,
+                                        &mut last_is_layout,
+                                        block,
+                                        line.source_line,
+                                        user,
+                                        || styled_text_line(prompt, text),
+                                    );
                                     *emitted += 1;
-                                    last_is_layout = false;
                                 }
                             }
                             for row_index in 0..table.row_count() {
@@ -7357,28 +7441,37 @@ impl TuiModel {
                                             }
                                         }
                                         let first_visual = *emitted == 0;
-                                        visual_lines.push_source(block, line.source_line, || {
-                                            let spans =
-                                                owned_row_spans(&row, text, self.highlight);
-                                            if let Some(prompt) = prompt.filter(|_| prefix_fits) {
-                                                let mut prefixed = Vec::with_capacity(
-                                                    spans.len() + prompt.spans.len() + 1,
-                                                );
-                                                if first_visual {
-                                                    prefixed.extend(prompt.spans());
+                                        push_projected_transcript_row(
+                                            &mut visual_lines,
+                                            &mut active_user,
+                                            &mut last_is_layout,
+                                            block,
+                                            line.source_line,
+                                            user,
+                                            || {
+                                                let spans =
+                                                    owned_row_spans(&row, text, self.highlight);
+                                                if let Some(prompt) =
+                                                    prompt.filter(|_| prefix_fits)
+                                                {
+                                                    let mut prefixed = Vec::with_capacity(
+                                                        spans.len() + prompt.spans.len() + 1,
+                                                    );
+                                                    if first_visual {
+                                                        prefixed.extend(prompt.spans());
+                                                    } else {
+                                                        prefixed.push(Span::raw(
+                                                            " ".repeat(prefix_width),
+                                                        ));
+                                                    }
+                                                    prefixed.extend(spans);
+                                                    Line::from(prefixed)
                                                 } else {
-                                                    prefixed.push(Span::raw(
-                                                        " ".repeat(prefix_width),
-                                                    ));
+                                                    Line::from(spans)
                                                 }
-                                                prefixed.extend(spans);
-                                                Line::from(prefixed)
-                                            } else {
-                                                Line::from(spans)
-                                            }
-                                        });
+                                            },
+                                        );
                                         *emitted += 1;
-                                        last_is_layout = false;
                                     }
                                 }
                             }
@@ -7395,11 +7488,16 @@ impl TuiModel {
                     let offset = text.as_ptr() as usize - line.text.as_ptr() as usize;
                     let range = formatted_range.start + offset
                         ..formatted_range.start + offset + text.len();
-                    visual_lines.push_source(block, line.source_line, || {
-                        styled_text_range_line(formatted, &range)
-                    });
+                    push_projected_transcript_row(
+                        &mut visual_lines,
+                        &mut active_user,
+                        &mut last_is_layout,
+                        block,
+                        line.source_line,
+                        user,
+                        || styled_text_range_line(formatted, &range),
+                    );
                     *emitted += 1;
-                    last_is_layout = false;
                 }
             } else {
                 let wrapped = wrap_str_words(line.text.as_str(), width);
@@ -7410,11 +7508,16 @@ impl TuiModel {
                             answer_visible = true;
                         }
                     }
-                    visual_lines.push_source(block, line.source_line, || {
-                        Line::from(vec![Span::styled(text, transcript_line_style(line))])
-                    });
+                    push_projected_transcript_row(
+                        &mut visual_lines,
+                        &mut active_user,
+                        &mut last_is_layout,
+                        block,
+                        line.source_line,
+                        user,
+                        || Line::from(vec![Span::styled(text, transcript_line_style(line))]),
+                    );
                     *emitted += 1;
-                    last_is_layout = false;
                 }
             }
             if line.answer && answer_visible {
@@ -7434,6 +7537,7 @@ impl TuiModel {
                 pending_tool_footer = Some((block, line.source_line));
             }
         }
+        close_user_visual_block(&mut visual_lines, &mut active_user, &mut last_is_layout);
         if let Some((tool_block, source_line)) = pending_tool_footer {
             if let Some(footer) = tool_footers.get(&tool_block) {
                 emit_footer(
@@ -7510,7 +7614,8 @@ impl TuiModel {
             }
             return;
         }
-        let width = usize::from(area.width);
+        let content = transcript_reading::horizontal_content_area(area);
+        let width = usize::from(content.width);
         let height = usize::from(area.height);
         let hint = self.private_feedback_hint(width, height);
         let footer_height = hint.as_ref().map_or(0, |(_, rows)| rows.len());
@@ -7535,9 +7640,9 @@ impl TuiModel {
                     .map(|range| private_feedback_line(header, range))
                     .collect::<Vec<_>>();
                 let header_area = ratatui::layout::Rect::new(
-                    area.x,
+                    content.x,
                     area.y,
-                    area.width,
+                    content.width,
                     layout.header_height as u16,
                 );
                 frame.render_widget(Paragraph::new(lines), header_area);
@@ -7571,9 +7676,9 @@ impl TuiModel {
             );
         }
         let body_area = ratatui::layout::Rect::new(
-            area.x,
+            content.x,
             body_y,
-            area.width,
+            content.width,
             layout.body_height as u16,
         );
         {
@@ -7608,9 +7713,9 @@ impl TuiModel {
                 .y
                 .saturating_add((height - layout.footer_height) as u16);
             let hint_area = ratatui::layout::Rect::new(
-                area.x,
+                content.x,
                 footer_y,
-                area.width,
+                content.width,
                 layout.footer_height as u16,
             );
             let hint_style = Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD);
@@ -7629,7 +7734,8 @@ impl TuiModel {
             }
             return;
         }
-        let width = usize::from(area.width);
+        let content = transcript_reading::horizontal_content_area(area);
+        let width = usize::from(content.width);
         let height = usize::from(area.height);
         let hint = self.private_feedback_hint(width, height);
         let footer_height = hint.as_ref().map_or(0, |(_, rows)| rows.len());
@@ -7662,9 +7768,9 @@ impl TuiModel {
         frame.render_widget(Clear, area);
         if layout.header_height > 0 {
             let header_area = ratatui::layout::Rect::new(
-                area.x,
+                content.x,
                 area.y,
-                area.width,
+                content.width,
                 layout.header_height as u16,
             );
             frame.render_widget(
@@ -7711,9 +7817,9 @@ impl TuiModel {
         }
         if notice_height > 0 {
             let notice_area = ratatui::layout::Rect::new(
-                area.x,
+                content.x,
                 body_y.saturating_add(transcript_height as u16),
-                area.width,
+                content.width,
                 notice_height as u16,
             );
             let feedback = self
@@ -7753,9 +7859,9 @@ impl TuiModel {
                 .y
                 .saturating_add((height - layout.footer_height) as u16);
             let hint_area = ratatui::layout::Rect::new(
-                area.x,
+                content.x,
                 footer_y,
-                area.width,
+                content.width,
                 layout.footer_height as u16,
             );
             let hint_style = Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD);
@@ -7790,6 +7896,7 @@ impl TuiModel {
         if area.width == 0 || area.height == 0 {
             return;
         }
+        let content = transcript_reading::horizontal_content_area(area);
         let base_style = Style::default().fg(Color::DarkGray);
         let span_count = items
             .iter()
@@ -7803,7 +7910,7 @@ impl TuiModel {
             }
             spans.extend(item.spans());
         }
-        frame.render_widget(Paragraph::new(Line::from(spans)), area);
+        frame.render_widget(Paragraph::new(Line::from(spans)), content);
     }
 
     fn input_prefix_width(&self) -> usize {
@@ -7959,7 +8066,10 @@ impl TuiModel {
             }
             lines.push(Line::from(spans));
         }
-        frame.render_widget(Paragraph::new(lines), area);
+        frame.render_widget(
+            Paragraph::new(lines),
+            transcript_reading::horizontal_content_area(area),
+        );
     }
 
     fn render_popup(
@@ -7973,16 +8083,17 @@ impl TuiModel {
         let Some(popup) = self.completion_popup() else {
             return;
         };
+        let content = transcript_reading::horizontal_content_area(transcript_area);
         let available = transcript_area.height;
-        if available == 0 || transcript_area.width == 0 {
+        if available == 0 || content.width == 0 {
             return;
         }
 
         let bordered = available >= 3;
         let inner_width = if bordered {
-            usize::from(transcript_area.width.saturating_sub(2))
+            usize::from(content.width.saturating_sub(2))
         } else {
-            usize::from(transcript_area.width)
+            usize::from(content.width)
         };
         let wrap_width = inner_width.max(1);
         let hint_base_style = if popup.candidates.is_empty() {
@@ -8074,11 +8185,11 @@ impl TuiModel {
         };
         let height = (desired_height.min(usize::from(available)) as u16).max(1);
         let popup_area = ratatui::layout::Rect::new(
-            transcript_area.x,
+            content.x,
             transcript_area
                 .y
                 .saturating_add(transcript_area.height.saturating_sub(height)),
-            transcript_area.width,
+            content.width,
             height,
         );
         frame.render_widget(Clear, popup_area);
@@ -9299,7 +9410,7 @@ mod tests {
     fn surface_rows(surface: &TuiSurface<TestBackend>) -> Vec<String> {
         let buffer = surface.terminal.backend().buffer();
         (0..buffer.area.height)
-            .map(|row| buffer_row_text(buffer, row).trim_end().to_string())
+            .map(|row| content_row_text(buffer, row))
             .collect()
     }
     fn assert_visible_tail_after(rows: &[String], text: &str) {
@@ -9321,7 +9432,7 @@ mod tests {
     fn assert_test_backend_tail(surface: &TuiSurface<TestBackend>, text: &str) {
         let buffer = surface.terminal.backend().buffer();
         let rows = (0..buffer.area.height)
-            .map(|row| buffer_row_text(buffer, row).trim_end().to_string())
+            .map(|row| content_row_text(buffer, row))
             .collect::<Vec<_>>();
         assert_visible_tail_after(&rows, text);
     }
@@ -9581,7 +9692,7 @@ mod tests {
     ) -> Vec<String> {
         let buffer = render_transcript_buffer(model, width, height);
         (0..buffer.area.height)
-            .map(|row| buffer_row_text(&buffer, row).trim_end().to_string())
+            .map(|row| content_row_text(&buffer, row))
             .collect()
     }
 
@@ -9636,6 +9747,11 @@ mod tests {
             }
         }
         text
+    }
+
+    fn content_row_text(buffer: &Buffer, y: u16) -> String {
+        let row = buffer_row_text(buffer, y);
+        row.strip_prefix(' ').unwrap_or(&row).trim_end().to_string()
     }
 
     fn buffer_row_has_color(buffer: &Buffer, y: u16, color: Color) -> bool {
@@ -9822,19 +9938,19 @@ mod tests {
                 .any(|span| span.style.add_modifier.contains(Modifier::BOLD)));
         }
         let buffer = render_buffer_at(&mut surface.model, 20, 13);
-        assert_eq!(buffer_row_text(&buffer, 0).trim_end(), "A1");
-        assert_eq!(buffer_row_text(&buffer, 1).trim_end(), "");
-        assert_eq!(buffer_row_text(&buffer, 2).trim_end(), "output: 123 tokens");
-        assert_eq!(buffer_row_text(&buffer, 3).trim_end(), "");
-        assert_eq!(buffer_row_text(&buffer, 4).trim_end(), "B2");
-        assert_eq!(buffer_row_text(&buffer, 5).trim_end(), "");
-        assert_eq!(buffer_row_text(&buffer, 6).trim_end(), "output: 456 tokens");
-        assert_eq!(buffer_row_text(&buffer, 7).trim_end(), "");
-        assert_eq!(buffer_row_text(&buffer, 8).trim_end(), "C");
-        assert_eq!(buffer_row_text(&buffer, 9).trim_end(), "");
+        assert_eq!(content_row_text(&buffer, 0), "A1");
+        assert_eq!(content_row_text(&buffer, 1), "");
+        assert_eq!(content_row_text(&buffer, 2), "output: 123 tokens");
+        assert_eq!(content_row_text(&buffer, 3), "");
+        assert_eq!(content_row_text(&buffer, 4), "B2");
+        assert_eq!(content_row_text(&buffer, 5), "");
+        assert_eq!(content_row_text(&buffer, 6), "output: 456 tokens");
+        assert_eq!(content_row_text(&buffer, 7), "");
+        assert_eq!(content_row_text(&buffer, 8), "C");
+        assert_eq!(content_row_text(&buffer, 9), "");
         for row in [2, 6] {
             assert!(buffer
-                .cell((0, row))
+                .cell((1, row))
                 .is_some_and(|cell| cell.modifier.contains(Modifier::BOLD)));
         }
     }
@@ -9958,7 +10074,7 @@ mod tests {
         );
         let buffer = render_buffer_at(&mut model, 32, 24);
         let rows = (0..buffer.area.height)
-            .map(|row| buffer_row_text(&buffer, row).trim_end().to_string())
+            .map(|row| content_row_text(&buffer, row))
             .collect::<Vec<_>>();
         let row = |text: &str| {
             rows.iter()
@@ -10135,7 +10251,7 @@ mod tests {
 
         let buffer = surface.terminal.backend().buffer();
         let rows = (0..buffer.area.height)
-            .map(|row| buffer_row_text(buffer, row).trim_end().to_string())
+            .map(|row| content_row_text(buffer, row))
             .collect::<Vec<_>>();
         let row = |text: &str| {
             rows.iter()
@@ -10651,15 +10767,15 @@ mod tests {
             vec!["A", "", "界 output:", "123456789", "tokens", ""]
         );
         let buffer = render_buffer_at(&mut model, 15, 9);
-        assert_eq!(buffer_row_text(&buffer, 0).trim_end(), "A");
-        assert_eq!(buffer_row_text(&buffer, 1).trim_end(), "");
-        assert_eq!(buffer_row_text(&buffer, 2).trim_end(), "界  output:");
-        assert_eq!(buffer_row_text(&buffer, 3).trim_end(), "123456789");
-        assert_eq!(buffer_row_text(&buffer, 4).trim_end(), "tokens");
-        assert_eq!(buffer_row_text(&buffer, 5).trim_end(), "");
+        assert_eq!(content_row_text(&buffer, 0), "A");
+        assert_eq!(content_row_text(&buffer, 1), "");
+        assert_eq!(content_row_text(&buffer, 2), "界  output:");
+        assert_eq!(content_row_text(&buffer, 3), "123456789");
+        assert_eq!(content_row_text(&buffer, 4), "tokens");
+        assert_eq!(content_row_text(&buffer, 5), "");
         for row in [2, 3, 4] {
             assert!(buffer
-                .cell((0, row))
+                .cell((1, row))
                 .is_some_and(|cell| cell.modifier.contains(Modifier::BOLD)));
         }
         let disabled = reloaded.clone();
@@ -11053,7 +11169,7 @@ mod tests {
 
         let buffer = render_buffer_at(&mut model, 32, 40);
         let rows = (0..buffer.area.height)
-            .map(|row| buffer_row_text(&buffer, row).trim_end().to_string())
+            .map(|row| content_row_text(&buffer, row))
             .collect::<Vec<_>>();
         assert!(rows.iter().any(|line| line == "duplicate final one"));
         assert!(rows.iter().any(|line| line == "mismatched root final"));
@@ -11155,9 +11271,9 @@ mod tests {
         )
         .expect("default items include available metrics");
         assert_eq!(default_footer.text, "out 7 · 1 s · ~14.0 tps");
-        let buffer = render_buffer_at(&mut visible_model, 18, 12);
+        let buffer = render_buffer_at(&mut visible_model, 20, 12);
         let rows = (0..buffer.area.height)
-            .map(|row| buffer_row_text(&buffer, row).trim_end().to_string())
+            .map(|row| content_row_text(&buffer, row))
             .collect::<Vec<_>>();
         let answer_row = rows
             .iter()
@@ -11251,7 +11367,7 @@ mod tests {
         let unmeasured_buffer = render_buffer_at(&mut model, 18, 12);
         for (row, expected) in ["answer", "", "out 7 · 1 s", ""].into_iter().enumerate() {
             assert_eq!(
-                buffer_row_text(&unmeasured_buffer, row as u16).trim_end(),
+                content_row_text(&unmeasured_buffer, row as u16),
                 expected
             );
         }
@@ -11277,7 +11393,7 @@ mod tests {
         .enumerate()
         {
             assert_eq!(
-                buffer_row_text(&measured_buffer, row as u16).trim_end(),
+                content_row_text(&measured_buffer, row as u16),
                 expected
             );
         }
@@ -12269,10 +12385,10 @@ mod tests {
 
         let source_line_count = model.lines.len();
         let buffer = render_buffer_at(&mut model, 8, 8);
-        assert_eq!(buffer_row_text(&buffer, 0).trim_end(), "alpha");
-        assert_eq!(buffer_row_text(&buffer, 1).trim_end(), "beta");
-        assert_eq!(buffer_row_text(&buffer, 2).trim_end(), "gamma");
-        assert_eq!(buffer_row_text(&buffer, 3).trim_end(), "");
+        assert_eq!(content_row_text(&buffer, 0), "alpha");
+        assert_eq!(content_row_text(&buffer, 1), "beta");
+        assert_eq!(content_row_text(&buffer, 2), "gamma");
+        assert_eq!(content_row_text(&buffer, 3), "");
 
         model.finish_answer_stream(&origin, Some(&session_id));
         assert_eq!(model.lines.len(), source_line_count);
@@ -12661,12 +12777,12 @@ mod tests {
         model.show_thinking = true;
         assert_eq!(transcript_text(&model, 80), vec!["reason", "", "answer", ""]);
         let buffer = render_buffer_at(&mut model, 8, 8);
-        assert_eq!(buffer_row_text(&buffer, 0).trim_end(), "reason");
-        assert_eq!(buffer_row_text(&buffer, 1).trim_end(), "");
-        assert_eq!(buffer_row_text(&buffer, 2).trim_end(), "answer");
-        assert_eq!(buffer_row_text(&buffer, 3).trim_end(), "");
+        assert_eq!(content_row_text(&buffer, 0), "reason");
+        assert_eq!(content_row_text(&buffer, 1), "");
+        assert_eq!(content_row_text(&buffer, 2), "answer");
+        assert_eq!(content_row_text(&buffer, 3), "");
         assert!(buffer
-            .cell((0, 0))
+            .cell((1, 0))
             .is_some_and(|cell| cell.modifier.contains(Modifier::BOLD)));
 
         model.finish_turn_stream_for_session(Some(&session), &turn);
@@ -13208,11 +13324,11 @@ mod tests {
         for (name, _, marker, color, status) in cases {
             let row = (0..buffer.area.height)
                 .find(|&row| {
-                    let text = buffer_row_text(&buffer, row);
+                    let text = content_row_text(&buffer, row);
                     text.starts_with(marker) && text.contains("Read file")
                 })
                 .unwrap_or_else(|| panic!("missing tool header for {name}"));
-            let text = buffer_row_text(&buffer, row);
+            let text = content_row_text(&buffer, row);
             assert!(
                 text.starts_with(&format!(
                     "{marker} Read file · read_file · {status} · read a file · 12 ms"
@@ -13224,22 +13340,22 @@ mod tests {
                     .chars()
                     .count() as u16
             };
-            let marker_cell = buffer.cell((0, row)).expect("marker cell");
+            let marker_cell = buffer.cell((1, row)).expect("marker cell");
             assert_eq!(marker_cell.symbol(), marker);
             assert_eq!(marker_cell.fg, color);
-            let title_cell = buffer.cell((2, row)).expect("title cell");
+            let title_cell = buffer.cell((3, row)).expect("title cell");
             assert_eq!(title_cell.fg, color);
             assert!(title_cell.modifier.contains(Modifier::BOLD));
-            let status_cell = buffer.cell((cell_col(status), row)).expect("status cell");
+            let status_cell = buffer.cell((1 + cell_col(status), row)).expect("status cell");
             assert_eq!(status_cell.fg, color);
             assert!(status_cell.modifier.contains(Modifier::BOLD));
             let summary_cell = buffer
-                .cell((cell_col("read a file"), row))
+                .cell((1 + cell_col("read a file"), row))
                 .expect("summary cell");
             assert_eq!(summary_cell.fg, Color::Reset);
             assert!(!summary_cell.modifier.contains(Modifier::BOLD));
             assert!(!summary_cell.modifier.contains(Modifier::DIM));
-            let duration_cell = buffer.cell((cell_col("12 ms"), row)).expect("duration cell");
+            let duration_cell = buffer.cell((1 + cell_col("12 ms"), row)).expect("duration cell");
             assert_eq!(duration_cell.fg, Color::DarkGray);
             assert!(duration_cell.modifier.contains(Modifier::DIM));
         }
@@ -13299,7 +13415,7 @@ mod tests {
             let row = (0..buffer.area.height)
                 .find(|&row| buffer_row_text(&buffer, row).contains(needle))
                 .unwrap_or_else(|| panic!("missing rendered row containing {needle}"));
-            (row, buffer_row_text(&buffer, row))
+            (row, content_row_text(&buffer, row))
         };
         let (named_row, named_text) = row_text("named child summary");
         assert!(
@@ -13312,14 +13428,14 @@ mod tests {
                 .chars()
                 .count() as u16
         };
-        let marker_cell = buffer.cell((0, named_row)).expect("marker cell");
+        let marker_cell = buffer.cell((1, named_row)).expect("marker cell");
         assert_eq!(marker_cell.symbol(), "⠋");
         assert_eq!(marker_cell.fg, Color::Cyan);
-        let title_cell = buffer.cell((2, named_row)).expect("title cell");
+        let title_cell = buffer.cell((3, named_row)).expect("title cell");
         assert_eq!(title_cell.fg, Color::Cyan);
         assert!(title_cell.modifier.contains(Modifier::BOLD));
         let name_cell = buffer
-            .cell((cell_col(&named_text, "spawn_subagent"), named_row))
+            .cell((1 + cell_col(&named_text, "spawn_subagent"), named_row))
             .expect("tool name cell");
         assert_eq!(name_cell.fg, Color::Cyan);
         assert!(name_cell.modifier.contains(Modifier::BOLD));
@@ -13575,12 +13691,13 @@ mod tests {
         let cursor = live.cursor;
         let buffer = render_buffer(&mut live);
         let input_row = buffer.area.height - 2;
+        let content_x = 1u16;
         let prompt_width = live.prompt_text.display_width() as u16;
-        assert_eq!(buffer.cell((prompt_width, input_row)).unwrap().symbol(), "*");
-        assert_eq!(buffer.cell((prompt_width + 1, input_row)).unwrap().symbol(), "*");
-        assert_eq!(buffer.cell((prompt_width + 2, input_row)).unwrap().symbol(), "界");
-        assert_eq!(buffer.cell((prompt_width + 4, input_row)).unwrap().symbol(), "*");
-        assert_eq!(buffer.cell((prompt_width + 5, input_row)).unwrap().symbol(), "*");
+        assert_eq!(buffer.cell((content_x + prompt_width, input_row)).unwrap().symbol(), "*");
+        assert_eq!(buffer.cell((content_x + prompt_width + 1, input_row)).unwrap().symbol(), "*");
+        assert_eq!(buffer.cell((content_x + prompt_width + 2, input_row)).unwrap().symbol(), "界");
+        assert_eq!(buffer.cell((content_x + prompt_width + 4, input_row)).unwrap().symbol(), "*");
+        assert_eq!(buffer.cell((content_x + prompt_width + 5, input_row)).unwrap().symbol(), "*");
         assert_eq!(live.input, raw);
         assert_eq!(live.cursor, cursor);
         assert_eq!(
@@ -13596,7 +13713,11 @@ mod tests {
         );
         assert!(live.lines.is_empty(), "keypress handling does not echo before policy");
         live.echo_submitted(raw);
-        assert_eq!(transcript_text(&live, 80), vec!["rcode> 界", "       _原文_", ""]);
+        assert_eq!(
+            transcript_text(&live, 80),
+            vec!["", "界", "_原文_", "", ""],
+            "ordinary user block is promptless and padded"
+        );
 
         let message = rcode_protocol::DialogMessage::user(raw, 1);
         let mut replay = TuiModel::new(&config);
@@ -13737,7 +13858,7 @@ mod tests {
     }
 
     #[test]
-    fn prompted_quotes_do_not_repeat_prompt_and_literal_bars_stay_inert() {
+    fn user_quotes_render_promptless_dark_blocks_and_literal_bars_stay_inert() {
         let config = CliConfig::default();
         let session = SessionId::new("quote-prompt");
         let source = "> 引用 **重点** 内容需要换行展示 prompt quote";
@@ -13763,13 +13884,24 @@ mod tests {
         for width in [32usize, 6] {
             let live_rows = transcript_text(&live, width);
             let replay_rows = transcript_text(&replay, width);
-            assert_eq!(live_rows, replay_rows, "prompted quote agrees at width {width}");
+            assert_eq!(live_rows, replay_rows, "user quote agrees at width {width}");
             assert_eq!(styles_at(&live, width), styles_at(&replay, width));
-            let joined = live_rows.join("\n");
+            let backgrounds_at = |model: &TuiModel| {
+                model
+                    .transcript_visual_lines(width)
+                    .into_iter()
+                    .map(|line| line.style.bg)
+                    .collect::<Vec<_>>()
+            };
             assert_eq!(
-                joined.matches("rcode>").count(),
-                1,
-                "prompt appears once at width {width}: {joined:?}"
+                backgrounds_at(&live),
+                backgrounds_at(&replay),
+                "replayed user block keeps the same dark rows at width {width}"
+            );
+            let joined = live_rows.join("\n");
+            assert!(
+                !joined.contains("rcode>"),
+                "ordinary user block is promptless at width {width}: {joined:?}"
             );
             assert!(
                 live_rows.iter().any(|row| row.contains('│')),
@@ -13782,21 +13914,43 @@ mod tests {
                 .collect::<String>();
             assert!(compact.contains("引用重点内容需要换行展示promptquote"), "{compact:?}");
             let lines = live.transcript_visual_lines(width);
-            let prompt_rows = lines
+            let line_text = |line: &Line<'_>| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
+            };
+            assert!(lines
                 .iter()
-                .filter(|line| line.spans.iter().any(|span| span.content.contains("rcode")))
-                .count();
-            assert_eq!(prompt_rows, 1, "prompt text is not repeated at width {width}");
-            let prompt_span = lines
+                .all(|line| line.spans.iter().all(|span| !span.content.contains("rcode"))));
+            let dark_rows: Vec<_> = lines
                 .iter()
-                .flat_map(|line| &line.spans)
-                .find(|span| span.content.contains("rcode"))
-                .expect("prompt span");
-            assert_eq!(prompt_span.style.fg, Some(Color::Rgb(206, 65, 43)));
-            assert!(prompt_span.style.add_modifier.contains(Modifier::BOLD));
-            for line in lines.iter().skip(1).filter(|line| {
+                .filter(|line| line.style.bg == Some(USER_MESSAGE_BG))
+                .collect();
+            assert!(
+                dark_rows.len() >= 3,
+                "user block keeps top and bottom padding rows at width {width}"
+            );
+            assert!(
+                line_text(dark_rows.first().unwrap()).is_empty(),
+                "user block opens with a background-only padding row at width {width}"
+            );
+            assert!(
+                line_text(dark_rows.last().unwrap()).is_empty(),
+                "user block closes with a background-only padding row at width {width}"
+            );
+            assert!(
+                lines.last().is_some_and(|line| line.style.bg.is_none() && line_text(line).is_empty()),
+                "inter-block spacing stays separate from the user padding at width {width}"
+            );
+            for line in lines.iter().filter(|line| {
                 line.spans.iter().any(|span| span.content.contains('│'))
             }) {
+                assert_eq!(
+                    line.style.bg,
+                    Some(USER_MESSAGE_BG),
+                    "wrapped quote row keeps the dark user background at width {width}"
+                );
                 for span in &line.spans {
                     if span.content.contains('│') {
                         assert!(span.style.add_modifier.contains(Modifier::DIM));
@@ -13983,13 +14137,13 @@ mod tests {
     }
 
     #[test]
-    fn prompted_tables_remain_visible_at_narrow_widths() {
+    fn user_tables_remain_visible_with_dark_full_width_blocks_at_narrow_widths() {
         let mut config = CliConfig::default();
         config.prompt = "{bg:#010203}{bold}P> {reset}".to_string();
         let session = SessionId::new("prompt-table-history");
         let table = "| Name |\n| --- |\n| 界 |\n| X |";
         let messages = [rcode_protocol::DialogMessage::user(table, 1)];
-        for width in [3u16, 4, 5] {
+        for width in [4u16, 5, 6] {
             let mut live = TuiModel::new(&config);
             live.echo_submitted(table);
             let mut replay = TuiModel::new(&config);
@@ -14007,17 +14161,47 @@ mod tests {
                 for expected in ["Name", "界", "X"] {
                     assert!(compact.contains(expected), "missing {expected:?} at width {width}: {compact:?}");
                 }
-                let prompt_row = (1..buffer.area.height - 3)
-                    .find(|&y| buffer.cell((0, y)).is_some_and(|cell| cell.symbol() == "P"))
-                    .expect("transcript prompt is visible");
-                assert_eq!(buffer.cell((0, prompt_row)).unwrap().bg, Color::Rgb(1, 2, 3));
+                assert!(!body.contains("P>"), "user table is promptless at width {width}");
+                let dark_rows: Vec<u16> = (1..buffer.area.height - 3)
+                    .filter(|&y| {
+                        let mut x = 0u16;
+                        while x < width {
+                            let Some(cell) = buffer.cell((x, y)) else {
+                                return false;
+                            };
+                            if cell.bg != USER_MESSAGE_BG {
+                                return false;
+                            }
+                            x = x.saturating_add(
+                                str_display_width(cell.symbol()).max(1) as u16,
+                            );
+                        }
+                        true
+                    })
+                    .collect();
+                assert!(
+                    dark_rows.len() >= 3,
+                    "dark user block includes padding rows at width {width}: {dark_rows:?}"
+                );
+                assert!(
+                    dark_rows.windows(2).all(|pair| pair[1] == pair[0] + 1),
+                    "dark user rows are contiguous at width {width}: {dark_rows:?}"
+                );
+                assert!(
+                    buffer_row_text(&buffer, dark_rows[0]).trim().is_empty(),
+                    "top padding row at width {width}"
+                );
+                assert!(
+                    buffer_row_text(&buffer, *dark_rows.last().unwrap()).trim().is_empty(),
+                    "bottom padding row at width {width}"
+                );
             }
             render_transcript_rows(&mut live, width, 2);
             assert!(live.scroll_transcript(ScrollMotion::First));
             let first = render_transcript_rows(&mut live, width, 2);
             let mut visited = first.concat();
             let mut previous = first;
-            for _ in 0..rows.len() {
+            for _ in 0..64 {
                 if !live.scroll_transcript(ScrollMotion::PageDown) {
                     break;
                 }
@@ -14822,7 +15006,7 @@ mod tests {
         assert_eq!(default_model.prompt_text.text, "rcode> ");
         assert_eq!(default_model.prompt_text.display_width(), 7);
         assert_eq!(
-            default_buffer.cell((0, default_prompt_row)).unwrap().fg,
+            default_buffer.cell((1, default_prompt_row)).unwrap().fg,
             Color::Rgb(206, 65, 43)
         );
 
@@ -14840,7 +15024,7 @@ mod tests {
         let explicit_prompt_row = (0..explicit_buffer.area.height)
             .find(|&y| buffer_row_text(&explicit_buffer, y).contains("rcode> "))
             .expect("explicit default prompt is rendered");
-        let explicit_prompt_style = explicit_buffer.cell((0, explicit_prompt_row)).unwrap();
+        let explicit_prompt_style = explicit_buffer.cell((1, explicit_prompt_row)).unwrap();
         assert_ne!(explicit_prompt_style.fg, Color::Rgb(206, 65, 43));
         assert!(explicit_prompt_style.modifier.contains(Modifier::BOLD));
 
@@ -14852,7 +15036,7 @@ mod tests {
             .find(|&y| buffer_row_text(&custom_buffer, y).contains("custom> "))
             .expect("programmatic custom prompt is rendered");
         assert_ne!(
-            custom_buffer.cell((0, custom_prompt_row)).unwrap().fg,
+            custom_buffer.cell((1, custom_prompt_row)).unwrap().fg,
             Color::Rgb(206, 65, 43)
         );
     }
@@ -14882,35 +15066,35 @@ mod tests {
         assert_eq!(model.prompt_text.text, visible_prompt);
         assert_eq!(model.prompt_text.display_width(), visible_prompt.len());
         assert!(buffer
-            .cell((1, prompt_row))
+            .cell((2, prompt_row))
             .unwrap()
             .modifier
             .contains(Modifier::BOLD));
         assert!(buffer
-            .cell((2, prompt_row))
+            .cell((3, prompt_row))
             .unwrap()
             .modifier
             .contains(Modifier::ITALIC));
         assert!(buffer
-            .cell((3, prompt_row))
+            .cell((4, prompt_row))
             .unwrap()
             .modifier
             .contains(Modifier::DIM));
         assert!(buffer
-            .cell((4, prompt_row))
+            .cell((5, prompt_row))
             .unwrap()
             .modifier
             .contains(Modifier::UNDERLINED));
         assert_eq!(
-            buffer.cell((5, prompt_row)).unwrap().fg,
+            buffer.cell((6, prompt_row)).unwrap().fg,
             Color::Rgb(18, 171, 205)
         );
         assert_eq!(
-            buffer.cell((6, prompt_row)).unwrap().bg,
+            buffer.cell((7, prompt_row)).unwrap().bg,
             Color::Rgb(1, 2, 3)
         );
         assert_eq!(
-            buffer.cell((7, prompt_row)).unwrap().fg,
+            buffer.cell((8, prompt_row)).unwrap().fg,
             Color::Rgb(206, 65, 43)
         );
     }
@@ -15018,7 +15202,7 @@ mod tests {
         let expected = "config v42 · {rust}{bold} literal · {literal} · styled · first  second  end";
         for row in [0, 6] {
             let status = buffer_row_text(&buffer, row);
-            assert_eq!(status.trim_end(), expected);
+            assert_eq!(status.trim(), expected);
             let provider_start = status.find("{rust}").expect("provider value is literal") as u16;
             let provider_cell = buffer.cell((provider_start, row)).unwrap();
             assert_eq!(provider_cell.fg, Color::DarkGray);
@@ -15046,8 +15230,8 @@ mod tests {
             &updated_items,
         );
         let updated_buffer = render_buffer_at(&mut model, 80, 8);
-        assert_eq!(buffer_row_text(&updated_buffer, 0).trim_end(), "top: updated");
-        assert_eq!(buffer_row_text(&updated_buffer, 6).trim_end(), "updated");
+        assert_eq!(buffer_row_text(&updated_buffer, 0).trim(), "top: updated");
+        assert_eq!(buffer_row_text(&updated_buffer, 6).trim(), "updated");
     }
 
     #[test]
@@ -15059,16 +15243,16 @@ mod tests {
 
         let mut normal_model = TuiModel::new_with_templates(&config, &shared);
         let normal = render_buffer_at(&mut normal_model, 40, 8);
-        assert_eq!(buffer_row_text(&normal, 0).trim_end(), "TOP");
+        assert_eq!(buffer_row_text(&normal, 0).trim(), "TOP");
         assert!(buffer_row_text(&normal, 1).contains('─'));
         assert!(buffer_row_text(&normal, 5).contains('─'));
-        assert_eq!(buffer_row_text(&normal, 6).trim_end(), "BOTTOM");
+        assert_eq!(buffer_row_text(&normal, 6).trim(), "BOTTOM");
 
         for (height, status_row) in [(4, 2), (3, 1), (2, 0)] {
             let mut model = TuiModel::new_with_templates(&config, &shared);
             let buffer = render_buffer_at(&mut model, 40, height);
             assert_eq!(
-                buffer_row_text(&buffer, status_row).trim_end(),
+                buffer_row_text(&buffer, status_row).trim(),
                 "BOTTOM",
                 "bottom status remains visible at height {height}"
             );
@@ -15096,7 +15280,7 @@ mod tests {
         hidden_shared.top_status_bar.clear();
         let mut hidden_top_model = TuiModel::new_with_templates(&config, &hidden_shared);
         let hidden_top = render_buffer_at(&mut hidden_top_model, 40, 8);
-        assert_eq!(buffer_row_text(&hidden_top, 6).trim_end(), "BOTTOM");
+        assert_eq!(buffer_row_text(&hidden_top, 6).trim(), "BOTTOM");
         assert!(!buffer_row_text(&hidden_top, 1).contains('─'));
         assert!(buffer_row_text(&hidden_top, 5).contains('─'));
     }
@@ -15115,8 +15299,8 @@ mod tests {
         assert_eq!(
             model.lines.iter().map(|line| line.text.as_str()).collect::<Vec<_>>(),
             vec![
-                "rcode> first",
-                "       second",
+                "first",
+                "second",
                 "",
                 "notice",
                 "",
@@ -15124,63 +15308,128 @@ mod tests {
                 "",
             ]
         );
+        assert!(model.lines[0].user && model.lines[1].user);
+        assert!(model.lines[0].prompt.is_none() && model.lines[1].prompt.is_none());
         assert!(!model.stream_open);
 
-        let buffer = render_buffer_at(&mut model, 40, 12);
-        assert_eq!(buffer.cell((0, 2)).unwrap().fg, Color::Rgb(206, 65, 43));
-        assert!(buffer
-            .cell((0, 2))
-            .unwrap()
-            .modifier
-            .contains(Modifier::BOLD));
-        assert_eq!(buffer.cell((7, 2)).unwrap().symbol(), "f");
-        assert_ne!(buffer.cell((7, 2)).unwrap().fg, Color::Rgb(206, 65, 43));
-        assert!(!buffer
-            .cell((7, 2))
-            .unwrap()
-            .modifier
-            .contains(Modifier::BOLD));
-        assert!(!buffer
-            .cell((7, 3))
-            .unwrap()
-            .modifier
-            .contains(Modifier::BOLD));
-        assert!(buffer_row_text(&buffer, 4).trim().is_empty());
-        assert!(buffer_row_text(&buffer, 6).trim().is_empty());
-        assert!(buffer_row_text(&buffer, 8).trim().is_empty());
-        assert!(buffer_row_text(&buffer, 9).contains('─'));
+        let buffer = render_buffer_at(&mut model, 40, 16);
+        for y in 2..=5 {
+            for x in 0..40 {
+                assert_eq!(
+                    buffer.cell((x, y)).unwrap().bg,
+                    USER_MESSAGE_BG,
+                    "user block row {y} x {x}"
+                );
+            }
+        }
+        assert!(buffer_row_text(&buffer, 2).trim().is_empty());
+        assert!(buffer_row_text(&buffer, 5).trim().is_empty());
+        assert_eq!(content_row_text(&buffer, 3), "first");
+        assert_eq!(content_row_text(&buffer, 4), "second");
+        for y in [2u16, 3, 4, 5] {
+            assert!(!buffer_row_text(&buffer, y).contains("rcode>"));
+        }
+        for y in [6u16, 8, 10] {
+            assert!(buffer_row_text(&buffer, y).trim().is_empty());
+            for x in 0..40 {
+                assert_ne!(
+                    buffer.cell((x, y)).unwrap().bg,
+                    USER_MESSAGE_BG,
+                    "inter-block row {y} x {x}"
+                );
+            }
+        }
+        assert_eq!(content_row_text(&buffer, 7), "notice");
+        assert_eq!(content_row_text(&buffer, 9), "completed response");
+        assert!(buffer_row_text(&buffer, 13).contains('─'));
+        assert!(buffer_row_text(&buffer, 15).contains("rcode> "));
+        assert_eq!(buffer.cell((1, 15)).unwrap().fg, Color::Rgb(206, 65, 43));
 
         model.set_prompt("next> ", true);
-        let retained = render_buffer_at(&mut model, 40, 12);
-        assert_eq!(retained.cell((0, 2)).unwrap().fg, Color::Rgb(206, 65, 43));
-        assert!(buffer_row_text(&retained, 2).contains("rcode> first"));
+        let retained = render_buffer_at(&mut model, 40, 16);
+        assert_eq!(content_row_text(&retained, 3), "first");
+        assert_eq!(retained.cell((0, 3)).unwrap().bg, USER_MESSAGE_BG);
+        assert!(buffer_row_text(&retained, 15).contains("next> "));
+        assert!(!buffer_row_text(&retained, 3).contains("next> "));
 
-        let mut wrapped_config = CliConfig::default();
-        wrapped_config.prompt = "{bold}AB界CD界> {reset}".to_string();
-        let mut wrapped = TuiModel::new(&wrapped_config);
-        wrapped.echo_submitted("message");
-        let wrapped_buffer = render_buffer_at(&mut wrapped, 5, 20);
-        let first_prompt_row = (0..wrapped_buffer.area.height)
-            .find(|&y| buffer_row_text(&wrapped_buffer, y).contains("AB界"))
-            .expect("first wrapped prompt row is visible");
-        let later_prompt_row = (0..wrapped_buffer.area.height)
-            .find(|&y| buffer_row_text(&wrapped_buffer, y).contains("D界"))
-            .expect("prompt style survives a later wrap row");
-        assert!(later_prompt_row > first_prompt_row);
-        assert!(wrapped_buffer
-            .cell((0, later_prompt_row))
+        let mut wrapped = TuiModel::new(&config);
+        wrapped.echo_submitted("alpha beta gamma delta");
+        let wrapped_buffer = render_buffer_at(&mut wrapped, 12, 16);
+        let dark_rows: Vec<u16> = (0..wrapped_buffer.area.height)
+            .filter(|&y| wrapped_buffer.cell((0, y)).unwrap().bg == USER_MESSAGE_BG)
+            .collect();
+        assert!(
+            dark_rows.len() >= 4,
+            "wrapped block keeps top and bottom padding: {dark_rows:?}"
+        );
+        for &y in &dark_rows {
+            for x in 0..12 {
+                assert_eq!(wrapped_buffer.cell((x, y)).unwrap().bg, USER_MESSAGE_BG);
+            }
+            assert!(!buffer_row_text(&wrapped_buffer, y).contains("rcode>"));
+        }
+        assert!(buffer_row_text(&wrapped_buffer, dark_rows[0]).trim().is_empty());
+        let content_rows: Vec<u16> = dark_rows
+            .iter()
+            .copied()
+            .filter(|&y| !content_row_text(&wrapped_buffer, y).is_empty())
+            .collect();
+        assert!(content_rows.len() >= 2, "user message wraps at narrow width");
+        assert_eq!(wrapped_buffer.cell((0, content_rows[0])).unwrap().symbol(), " ");
+        assert_eq!(wrapped_buffer.cell((1, content_rows[0])).unwrap().symbol(), "a");
+        assert!(buffer_row_text(&wrapped_buffer, *dark_rows.last().unwrap()).trim().is_empty());
+    }
+
+    #[test]
+    fn command_echo_retains_prompt_while_plain_output_stays_unchanged() {
+        let config = CliConfig::default();
+        let mut command = TuiModel::new(&config);
+        command.echo_submitted("/help");
+        assert_eq!(command.lines[0].text, "rcode> /help");
+        assert!(!command.lines[0].user);
+        assert!(command.lines[0].prompt.is_some());
+
+        let command_buffer = render_buffer_at(&mut command, 32, 12);
+        let command_row = (0..command_buffer.area.height)
+            .find(|&y| buffer_row_text(&command_buffer, y).contains("/help"))
+            .expect("command echo is visible");
+        assert!(buffer_row_text(&command_buffer, command_row).contains("rcode> /help"));
+        assert_eq!(command_buffer.cell((1, command_row)).unwrap().symbol(), "r");
+        assert_eq!(
+            command_buffer.cell((1, command_row)).unwrap().fg,
+            Color::Rgb(206, 65, 43)
+        );
+        assert!(command_buffer
+            .cell((1, command_row))
             .unwrap()
             .modifier
             .contains(Modifier::BOLD));
-        let message_row = (0..wrapped_buffer.area.height)
-            .find(|&y| buffer_row_text(&wrapped_buffer, y).contains("messa"))
-            .expect("wrapped message row is visible");
-        assert_eq!(wrapped_buffer.cell((0, message_row)).unwrap().symbol(), "m");
-        assert!(!wrapped_buffer
-            .cell((0, message_row))
-            .unwrap()
-            .modifier
-            .contains(Modifier::BOLD));
+        for y in 2..command_buffer.area.height - 3 {
+            for x in 0..32 {
+                assert_ne!(
+                    command_buffer.cell((x, y)).unwrap().bg,
+                    USER_MESSAGE_BG,
+                    "command echo has no user block background at y={y} x={x}"
+                );
+            }
+        }
+
+        let mut plain = TuiModel::new(&config);
+        plain.push(OutputKind::Content, "plain text", false);
+        let plain_buffer = render_buffer_at(&mut plain, 32, 12);
+        let plain_row = (0..plain_buffer.area.height)
+            .find(|&y| buffer_row_text(&plain_buffer, y).contains("plain text"))
+            .expect("plain transcript row is visible");
+        assert_eq!(content_row_text(&plain_buffer, plain_row), "plain text");
+        for y in 2..plain_buffer.area.height - 3 {
+            for x in 0..32 {
+                assert_ne!(
+                    plain_buffer.cell((x, y)).unwrap().bg,
+                    USER_MESSAGE_BG,
+                    "plain output keeps default background at y={y} x={x}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -15256,19 +15505,20 @@ mod tests {
             assert!(projected.iter().any(|projected| projected == row));
         }
         assert!(projected.len() > 3);
-        render_transcript_rows(&mut model, width as u16, 3);
+        let rendered_width = width as u16 + 2;
+        render_transcript_rows(&mut model, rendered_width, 3);
 
         assert!(model.scroll_transcript(ScrollMotion::First));
-        let first = render_transcript_rows(&mut model, width as u16, 3);
+        let first = render_transcript_rows(&mut model, rendered_width, 3);
         assert!(model.scroll_transcript(ScrollMotion::LineDown));
-        let next = render_transcript_rows(&mut model, width as u16, 3);
+        let next = render_transcript_rows(&mut model, rendered_width, 3);
         assert_eq!(&next[..2], &first[1..]);
         assert!(model.scroll_transcript(ScrollMotion::LineUp));
-        assert_eq!(render_transcript_rows(&mut model, width as u16, 3), first);
+        assert_eq!(render_transcript_rows(&mut model, rendered_width, 3), first);
         assert!(!model.scroll_transcript(ScrollMotion::LineUp));
 
         assert!(model.scroll_transcript(ScrollMotion::Last));
-        let last = render_transcript_rows(&mut model, width as u16, 3);
+        let last = render_transcript_rows(&mut model, rendered_width, 3);
         assert!(last.iter().any(|row| row.contains("last")));
         assert!(!model.scroll_transcript(ScrollMotion::LineDown));
     }
@@ -15289,7 +15539,7 @@ mod tests {
             &model.reading,
             TranscriptReading::FollowTail
         ));
-        let initial_view = render_transcript_rows(&mut model, 20, 4);
+        let initial_view = render_transcript_rows(&mut model, 22, 4);
         assert!(initial_view.iter().any(|row| row.contains("entry-11")));
 
         model.push_for_session(
@@ -15302,12 +15552,12 @@ mod tests {
             &model.reading,
             TranscriptReading::FollowTail
         ));
-        assert!(render_transcript_rows(&mut model, 20, 4)
+        assert!(render_transcript_rows(&mut model, 22, 4)
             .iter()
             .any(|row| row.contains("following-live-tail")));
 
         assert!(model.scroll_transcript(ScrollMotion::First));
-        let parked_view = render_transcript_rows(&mut model, 20, 4);
+        let parked_view = render_transcript_rows(&mut model, 22, 4);
         assert!(parked_view[0].contains("entry-00"));
         let anchor = manual_transcript_anchor(&model);
 
@@ -15325,14 +15575,14 @@ mod tests {
             .iter()
             .all(|row| !row.contains("hidden private thought")));
         assert_eq!(
-            render_transcript_rows(&mut model, 20, 4),
+            render_transcript_rows(&mut model, 22, 4),
             parked_view,
             "new output does not move the manually parked viewport"
         );
 
         model.finish_stream_for_session(Some(&session_id));
         assert_eq!(manual_transcript_anchor(&model), anchor);
-        assert_eq!(render_transcript_rows(&mut model, 20, 4), parked_view);
+        assert_eq!(render_transcript_rows(&mut model, 22, 4), parked_view);
         let resized = render_transcript_rows(&mut model, 12, 3);
         assert_eq!(manual_transcript_anchor(&model), anchor);
         assert!(resized[0].contains("entry-00"));
@@ -15443,12 +15693,12 @@ mod tests {
         assert_eq!(rows.last().unwrap().char_end, model.cursor);
         assert_eq!(rows.last().unwrap().indent_width, model.input_prefix_width());
 
-        let buffer = render_buffer_at(&mut model, 12, 16);
+        let buffer = render_buffer_at(&mut model, 14, 16);
         assert_eq!(model.viewport_width, 12);
         assert!(buffer_row_text(&buffer, 9).contains("config v"));
         assert!(buffer_row_text(&buffer, 10).starts_with("       "));
         assert!(buffer
-            .cell((7, 15))
+            .cell((8, 15))
             .is_some_and(|cell| cell.modifier.contains(Modifier::REVERSED)));
     }
 
@@ -15460,7 +15710,7 @@ mod tests {
         apply_test_view(&mut model, &config, &[], &history);
         model.input = "abcdefghijklmnop".to_string();
         model.cursor = 7;
-        render_buffer_at(&mut model, 12, 16);
+        render_buffer_at(&mut model, 14, 16);
 
         assert_eq!(
             model.handle_key(&KeyEvent::new(KeyCode::Up, KeyModifiers::NONE)),
@@ -15483,7 +15733,7 @@ mod tests {
         let mut unicode_model = TuiModel::new(&config);
         unicode_model.input = "a界bcdef".to_string();
         unicode_model.cursor = 6;
-        render_buffer_at(&mut unicode_model, 12, 12);
+        render_buffer_at(&mut unicode_model, 14, 12);
         assert!(unicode_model.move_cursor_vertically(false));
         assert_eq!(unicode_model.cursor, 1, "vertical motion preserves display width");
         assert!(unicode_model.move_cursor_vertically(true));
@@ -15496,7 +15746,7 @@ mod tests {
         let mut model = TuiModel::new(&config);
         type_input(&mut model, "/help");
         let hint = model.completion_popup().expect("help hint popup").hint;
-        let wrapped_hint = wrap_str_words(&hint, 16);
+        let wrapped_hint = wrap_str_words(&hint, 14);
         assert!(wrapped_hint.len() > 1);
 
         let buffer = render_buffer_at(&mut model, 18, 16);
@@ -15523,7 +15773,7 @@ mod tests {
             let candidate = popup.candidates.first().expect("session candidate");
             format!("> {} — {}", candidate.label, candidate.description)
         };
-        let wrapped_candidate = wrap_str_words(&candidate_text, 16);
+        let wrapped_candidate = wrap_str_words(&candidate_text, 14);
         assert!(wrapped_candidate.len() > 1);
 
         let buffer = render_buffer_at(&mut model, 18, 24);
@@ -15542,15 +15792,15 @@ mod tests {
         let hint = model.completion_popup().expect("command completion hint").hint;
 
         let buffer = render_buffer_at(&mut model, 40, 4);
-        assert_eq!(buffer_row_text(&buffer, 2).trim_end(), "BOTTOM");
+        assert_eq!(buffer_row_text(&buffer, 2).trim(), "BOTTOM");
         assert!(buffer_row_text(&buffer, 3).contains("rcode> /help"));
-        let hint_lines = wrap_str_words(&hint, 40);
+        let hint_lines = wrap_str_words(&hint, 38);
         assert!(hint_lines
             .iter()
             .any(|line| (0..2).any(|row| buffer_row_text(&buffer, row).contains(line))));
 
         let no_transcript = render_buffer_at(&mut model, 40, 2);
-        assert_eq!(buffer_row_text(&no_transcript, 0).trim_end(), "BOTTOM");
+        assert_eq!(buffer_row_text(&no_transcript, 0).trim(), "BOTTOM");
         assert!(buffer_row_text(&no_transcript, 1).contains("rcode> /help"));
     }
 
@@ -15578,7 +15828,7 @@ mod tests {
         surface.draw().expect("initial test draw");
         let old_visual_lines =
             wrap_str_words(&surface.model.lines[0].text, surface.model.viewport_width).len();
-        assert_eq!(surface.model.viewport_width, 20);
+        assert_eq!(surface.model.viewport_width, 18);
 
         surface
             .terminal
@@ -15594,13 +15844,13 @@ mod tests {
             .expect("resize input redraws")
             .is_none());
 
-        assert_eq!(surface.model.viewport_width, 8);
+        assert_eq!(surface.model.viewport_width, 6);
         assert_eq!(surface.model.viewport_height, 1);
         assert!(wrap_str_words(&surface.model.lines[0].text, surface.model.viewport_width).len()
             > old_visual_lines);
         let buffer = surface.terminal.backend().buffer();
         assert_eq!((buffer.area.width, buffer.area.height), (8, 6));
-        assert!(buffer_row_text(buffer, 2).contains("23456789"));
+        assert!(buffer_row_text(buffer, 2).contains("6789"));
     }
 
     #[test]
@@ -16070,9 +16320,13 @@ mod tests {
             .expect("prior output remains visible");
         let submission = transcript
             .iter()
-            .position(|line| line == "rcode> allowed prompt")
-            .expect("approved submission is echoed");
+            .position(|line| line == "allowed prompt")
+            .expect("approved submission is echoed without a prompt");
         assert!(notice < submission, "submission follows earlier transcript output");
+        assert!(
+            transcript.iter().all(|line| !line.contains("rcode>")),
+            "ordinary user submission does not echo the prompt"
+        );
         let buffer = surface.terminal.backend().buffer();
         assert!(
             (0..buffer.area.height)
@@ -16187,16 +16441,26 @@ mod tests {
         let prompt_row_before = (0..before.area.height)
             .find(|&y| buffer_row_text(&before, y).contains("rcode> /help"))
             .expect("single-line prompt is visible");
+        let popup_hint = model
+            .completion_popup()
+            .expect("command hint remains available")
+            .hint;
+        let hint_line = wrap_str_words(&popup_hint, 76)
+            .into_iter()
+            .next()
+            .expect("command hint wraps");
+        let popup_row = (0..prompt_row_before)
+            .find(|&y| buffer_row_text(&before, y).contains(hint_line))
+            .expect("completion hint renders above the prompt");
+        assert!(popup_row < prompt_row_before);
+
         let shift_enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT);
         assert_eq!(model.action(&shift_enter), Some(KeyAction::Newline));
         assert_eq!(model.handle_key(&shift_enter), ModelKeyOutcome::Consumed);
         assert_eq!(model.input, "/help\n");
         assert!(model.lines.is_empty(), "newline does not submit the input");
+        assert!(model.completion_popup().is_none(), "multiline input clears the command hint");
 
-        let popup_hint = model
-            .completion_popup()
-            .expect("command hint remains available")
-            .hint;
         let after = render_buffer_at(&mut model, 80, 16);
         let prompt_row_after = (0..after.area.height)
             .find(|&y| buffer_row_text(&after, y).contains("rcode> /help"))
@@ -16204,15 +16468,11 @@ mod tests {
         assert_eq!(prompt_row_before, prompt_row_after + 1);
         assert_eq!(prompt_row_after + 1, after.area.height - 1);
 
-        let cursor_x = model.prompt_text.display_width() as u16;
+        let cursor_x = 1 + model.prompt_text.display_width() as u16;
         assert!(after
             .cell((cursor_x, prompt_row_after + 1))
             .is_some_and(|cell| cell.modifier.contains(Modifier::REVERSED)));
 
-        let popup_row = (0..prompt_row_after)
-            .find(|&y| buffer_row_text(&after, y).contains(&popup_hint))
-            .expect("completion hint renders above the multiline prompt");
-        assert!(popup_row < prompt_row_after);
     }
 
     #[test]
@@ -16226,14 +16486,14 @@ mod tests {
         assert!(buffer_row_text(&buffer, 10).contains("       c"));
         assert!(buffer_row_text(&buffer, 15).contains("       h"));
         assert!(buffer
-            .cell((8, 15))
+            .cell((9, 15))
             .is_some_and(|cell| cell.modifier.contains(Modifier::REVERSED)));
 
         let tiny = render_buffer_at(&mut model, 10, 4);
         assert_eq!((tiny.area.width, tiny.area.height), (10, 4));
-        assert!(buffer_row_text(&tiny, 3).contains("       h"));
+        assert!(content_row_text(&tiny, 3).contains('h'));
         assert!(tiny
-            .cell((8, 3))
+            .cell((2, 3))
             .is_some_and(|cell| cell.modifier.contains(Modifier::REVERSED)));
     }
 
@@ -16329,12 +16589,10 @@ mod tests {
         model.echo_submitted("first\nsecond");
         assert_eq!(model.lines.len(), 3);
         assert!(model.lines[2].text.is_empty(), "echo ends with one blank line");
-        assert_eq!(model.lines[0].text, format!("{}first", model.prompt));
-        let continuation_prefix = " ".repeat(model.prompt_text.display_width());
-        assert_eq!(
-            model.lines[1].text,
-            format!("{continuation_prefix}second")
-        );
+        assert_eq!(model.lines[0].text, "first");
+        assert_eq!(model.lines[1].text, "second");
+        assert!(model.lines[0].user && model.lines[1].user);
+        assert!(model.lines[0].prompt.is_none() && model.lines[1].prompt.is_none());
         assert!(model
             .lines
             .iter()
@@ -16396,9 +16654,9 @@ mod tests {
         let buffer = render_buffer_at(&mut model, 80, 16);
         let input_row = 15;
         let status_row = 14;
-        assert!(buffer_row_text(&buffer, input_row).starts_with("rcode> "));
+        assert!(buffer_row_text(&buffer, input_row).trim_start().starts_with("rcode> "));
         assert_eq!(
-            buffer.cell((0, input_row)).unwrap().fg,
+            buffer.cell((1, input_row)).unwrap().fg,
             Color::Rgb(206, 65, 43)
         );
         assert!(buffer_row_text(&buffer, status_row).contains("running"));
@@ -16418,7 +16676,7 @@ mod tests {
         assert_eq!(model.input, "blocked", "busy guard keeps the draft unsubmitted");
         let guarded = render_buffer_at(&mut model, 80, 16);
         assert_eq!(
-            buffer_row_text(&guarded, input_row).trim_end(),
+            buffer_row_text(&guarded, input_row).trim(),
             "rcode> blocked"
         );
     }
@@ -16592,7 +16850,7 @@ mod tests {
         let code_row = (0..buffer.area.height)
             .find(|&y| buffer_row_text(&buffer, y).trim() == "code")
             .expect("code row is rendered");
-        let code_cell = buffer.cell((0, code_row)).expect("code cell exists");
+        let code_cell = buffer.cell((1, code_row)).expect("code cell exists");
         assert_ne!(code_cell.fg, Color::Reset);
         assert_eq!(code_cell.bg, Color::Reset);
         assert!(!code_cell.modifier.contains(Modifier::REVERSED));
@@ -16855,18 +17113,18 @@ mod tests {
         assert_eq!(
             model.lines.iter().map(|line| line.text.as_str()).collect::<Vec<_>>(),
             vec![
-                "界> user one",
-                "    user two",
+                "user one",
+                "user two",
                 "",
                 "assistant reply",
-                "[tool call] lookup",
-                "",
-                "[tool] tool output",
+                "✓ tool · succeeded",
                 "",
                 "[system] system notice",
                 "",
             ]
         );
+        assert!(model.lines[0].user && model.lines[1].user);
+        assert!(model.lines.iter().all(|line| !line.text.contains("界>")));
         assert_eq!(
             model.lines.iter().map(|line| line.kind).collect::<Vec<_>>(),
             vec![
@@ -16874,9 +17132,7 @@ mod tests {
                 LineKind::Text,
                 LineKind::Text,
                 LineKind::Text,
-                LineKind::Notice,
                 LineKind::Text,
-                LineKind::Notice,
                 LineKind::Text,
                 LineKind::Notice,
                 LineKind::Text,
@@ -16895,50 +17151,88 @@ mod tests {
             .iter()
             .any(|row| row.contains("[system] system notice")));
 
-        let buffer = render_buffer_at(&mut model, 40, 16);
+        let buffer = render_buffer_at(&mut model, 40, 24);
         let user_row = (0..buffer.area.height)
             .find(|&y| buffer_row_text(&buffer, y).contains("user one"))
-            .expect("replayed user prompt is visible");
-        assert_eq!(buffer.cell((0, user_row)).unwrap().symbol(), "界");
-        assert!(buffer
-            .cell((0, user_row))
-            .unwrap()
-            .modifier
-            .contains(Modifier::BOLD));
-        assert_eq!(buffer.cell((4, user_row)).unwrap().symbol(), "u");
+            .expect("replayed user message is visible");
+        let user_two_row = (0..buffer.area.height)
+            .find(|&y| buffer_row_text(&buffer, y).contains("user two"))
+            .expect("second replayed user line is visible");
+        assert_eq!(user_two_row, user_row + 1);
+        for y in user_row - 1..=user_two_row + 1 {
+            assert!(
+                if y == user_row || y == user_two_row {
+                    true
+                } else {
+                    buffer_row_text(&buffer, y).trim().is_empty()
+                },
+                "user padding rows are blank at y={y}"
+            );
+            for x in 0..40 {
+                assert_eq!(
+                    buffer.cell((x, y)).unwrap().bg,
+                    USER_MESSAGE_BG,
+                    "replayed user row {y} x {x}"
+                );
+            }
+        }
+        assert_eq!(buffer.cell((0, user_row)).unwrap().symbol(), " ");
+        assert_eq!(buffer.cell((1, user_row)).unwrap().symbol(), "u");
         assert!(!buffer
-            .cell((4, user_row))
+            .cell((1, user_row))
             .unwrap()
             .modifier
             .contains(Modifier::BOLD));
+        assert!(!buffer_row_text(&buffer, user_row).contains("界>"));
         let tool_row = (0..buffer.area.height)
-            .find(|&y| buffer_row_text(&buffer, y).contains("[tool] tool output"))
-            .expect("replayed tool notice is visible");
-        assert_eq!(buffer.cell((0, tool_row)).unwrap().fg, Color::Yellow);
+            .find(|&y| buffer_row_text(&buffer, y).contains("✓ tool · succeeded"))
+            .expect("replayed tool presentation is visible");
+        let tool_marker = buffer.cell((1, tool_row)).unwrap();
+        assert_eq!(tool_marker.symbol(), "✓");
+        assert_eq!(tool_marker.fg, Color::Green);
 
         let narrow = render_buffer_at(&mut model, 8, 40);
         let narrow_user_row = (0..narrow.area.height)
-            .find(|&y| {
-                narrow
-                    .cell((0, y))
-                    .is_some_and(|cell| cell.symbol() == "界")
-            })
-            .expect("narrow replayed prompt fits");
-        assert!(buffer_row_text(&narrow, narrow_user_row).contains("user"));
-        assert!(narrow
-            .cell((0, narrow_user_row))
-            .unwrap()
-            .modifier
-            .contains(Modifier::BOLD));
-        assert_eq!(narrow.cell((4, narrow_user_row)).unwrap().symbol(), "u");
+            .find(|&y| buffer_row_text(&narrow, y).contains("user"))
+            .expect("narrow replayed user message fits");
+        assert_eq!(narrow.cell((1, narrow_user_row)).unwrap().symbol(), "u");
         assert!(!narrow
-            .cell((4, narrow_user_row))
+            .cell((1, narrow_user_row))
             .unwrap()
             .modifier
             .contains(Modifier::BOLD));
+        assert!(!buffer_row_text(&narrow, narrow_user_row).contains("界>"));
+        for x in 0..8 {
+            assert_eq!(
+                narrow.cell((x, narrow_user_row)).unwrap().bg,
+                USER_MESSAGE_BG,
+                "narrow user row x {x}"
+            );
+        }
 
+        let line_identity = |model: &TuiModel| {
+            model
+                .lines
+                .iter()
+                .map(|line| {
+                    (
+                        line.text.clone(),
+                        line.kind,
+                        line.block,
+                        line.source_line,
+                        line.display_order,
+                        line.turn.as_deref().map(|turn| turn.0.clone()),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let seeded_lines = line_identity(&model);
         model.seed_session_history(&session_id, &messages);
-        assert_eq!(model.lines.len(), 10, "seeding the same history twice is idempotent");
+        assert_eq!(
+            line_identity(&model),
+            seeded_lines,
+            "seeding the same history twice is idempotent"
+        );
     }
 
     #[test]
@@ -17115,16 +17409,137 @@ mod tests {
             2
         );
 
+        let line_identity = |model: &TuiModel| {
+            model
+                .lines
+                .iter()
+                .map(|line| {
+                    (
+                        line.text.clone(),
+                        line.kind,
+                        line.block,
+                        line.source_line,
+                        line.display_order,
+                        line.turn.as_deref().map(|turn| turn.0.clone()),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let line_shape = |lines: &[TuiLine]| {
+            lines
+                .iter()
+                .map(|line| {
+                    (
+                        line.text.clone(),
+                        line.kind,
+                        line.source_line,
+                        line.answer,
+                        line.user,
+                        line.turn.as_deref().map(|turn| turn.0.clone()),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let seeded_lines = line_identity(&model);
         let line_count = model.lines.len();
         model.seed_session_history(&session_id, &messages);
-        assert_eq!(model.lines.len(), line_count, "replayed thinking is idempotent");
+        assert_eq!(
+            line_identity(&model),
+            seeded_lines,
+            "replayed thinking is idempotent"
+        );
 
-        // A session with live thinking is not re-seeded, so completion cannot duplicate it.
         let mut live = TuiModel::new(&config);
         live.focus_session(Some(&session_id));
         live.push_thinking_for_session(&session_id, &TurnId::new("turn-1"), "first idea");
-        live.seed_session_history(&session_id, &messages);
-        assert_eq!(live.lines.len(), 1, "live transcript is not re-seeded");
+        assert_eq!(live.lines.len(), 1, "live thinking starts as one line");
+        let live_block = live.lines[0].block.expect("live thinking line has a block");
+        let live_source_line = live.lines[0].source_line;
+        let live_display_order = live.lines[0].display_order;
+        assert!(
+            live.seed_session_history(&session_id, &messages),
+            "seeding history merges the replay prefix into a live transcript"
+        );
+        assert_eq!(
+            live.lines.len(),
+            line_count + 1,
+            "history merges as a prefix before the existing live thinking"
+        );
+        assert_eq!(
+            line_shape(&live.lines[..line_count]),
+            line_shape(&model.lines),
+            "merged history prefix matches replay content, order and turn identity"
+        );
+        let live_line = live.lines.last().expect("live thinking tail");
+        assert_eq!(live_line.text, "first idea");
+        assert_eq!(live_line.kind, LineKind::Thinking);
+        assert_eq!(live_line.block, Some(live_block));
+        assert_eq!(live_line.source_line, live_source_line);
+        assert_eq!(
+            live_line.turn.as_deref().map(|turn| turn.0.as_str()),
+            Some("turn-1")
+        );
+        assert!(live_line.display_order.0 > live_display_order.0);
+        assert!(
+            live.lines[..line_count]
+                .iter()
+                .filter_map(|line| line.block)
+                .all(|block| block > live_block),
+            "historical blocks are offset after the live block identity"
+        );
+        assert_eq!(
+            live.streams
+                .thinking
+                .get(&TurnId::new("turn-1"))
+                .map(|cursor| cursor.block),
+            Some(live_block),
+            "live thinking stream keeps its block identity"
+        );
+        let thinking = live
+            .lines
+            .iter()
+            .filter(|line| line.kind == LineKind::Thinking)
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            thinking,
+            vec!["first idea", "second idea", "third idea", "fourth idea", "first idea"],
+            "replayed thinking keeps its turn order before the preserved live tail"
+        );
+        let tail_index = live.lines.len() - 1;
+        let line_index = |text: &str| {
+            live.lines
+                .iter()
+                .position(|line| line.text == text)
+                .unwrap_or_else(|| panic!("missing live transcript line {text:?}"))
+        };
+        let mut previous = 0;
+        for text in [
+            "question",
+            "answer one",
+            "✓ tool · succeeded",
+            "answer two",
+            "malformed answer",
+            "empty answer",
+            "plain answer",
+        ] {
+            let index = line_index(text);
+            assert!(
+                index < tail_index && index >= previous,
+                "{text:?} stays in replayed order before the live tail"
+            );
+            previous = index + 1;
+        }
+        let live_lines = line_identity(&live);
+        assert!(
+            !live.seed_session_history(&session_id, &messages),
+            "re-seeding a merged live transcript is a no-op"
+        );
+        assert_eq!(
+            line_identity(&live),
+            live_lines,
+            "re-seeding a merged live transcript preserves its lines"
+        );
     }
 
     #[test]
@@ -17348,10 +17763,14 @@ mod tests {
             .find(|&y| buffer_row_text(&buffer, y).contains("> on"))
             .expect("selected pointer row is visible");
         assert!(selected_rows.iter().any(|&y| y > pointer_row));
+        let last_x = buffer.area.width - 1;
         for y in selected_rows {
             let row = buffer_row_text(&buffer, y);
-            assert!(row.starts_with('│') && row.ends_with('│'), "{row:?}");
-            for x in 1..buffer.area.width - 1 {
+            assert_eq!(buffer.cell((0, y)).unwrap().symbol(), " ", "{row:?}");
+            assert_eq!(buffer.cell((1, y)).unwrap().symbol(), "│", "{row:?}");
+            assert_eq!(buffer.cell((last_x - 1, y)).unwrap().symbol(), "│", "{row:?}");
+            assert_eq!(buffer.cell((last_x, y)).unwrap().symbol(), " ", "{row:?}");
+            for x in 2..last_x - 1 {
                 let cell = buffer
                     .cell((x, y))
                     .expect("completion popup inner cell is in the buffer");

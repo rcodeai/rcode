@@ -2,6 +2,17 @@ use super::*;
 
 const TRANSCRIPT_CACHE_MARGIN: usize = 1_024;
 
+/// CLI-API-07: reserve one content cell on each side, shedding it on narrow surfaces.
+pub(super) fn horizontal_content_area(area: ratatui::layout::Rect) -> ratatui::layout::Rect {
+    let inset: u16 = if area.width >= 3 { 1 } else { 0 };
+    ratatui::layout::Rect::new(
+        area.x.saturating_add(inset),
+        area.y,
+        area.width.saturating_sub(inset.saturating_mul(2)),
+        area.height,
+    )
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) struct TranscriptAnchor {
     pub(super) block: u64,
@@ -369,8 +380,10 @@ impl TuiModel {
     }
 
     pub(super) fn render_transcript(&mut self, frame: &mut Frame, area: ratatui::layout::Rect) {
-        let width = usize::from(area.width);
+        let content = horizontal_content_area(area);
+        let width = usize::from(content.width);
         let height = usize::from(area.height);
+        self.viewport_width = width;
         let previous_width = self.transcript_viewport_width;
         let viewport_changed = previous_width > 0
             && self.viewport_height > 0
@@ -464,6 +477,23 @@ impl TuiModel {
         if !spinner_visible {
             self.tool_spinner_frame = 0;
         }
-        frame.render_widget(Paragraph::new(visible), area);
+        frame.render_widget(Paragraph::new(visible), content);
+        let buffer = frame.buffer_mut();
+        for (offset, row) in self.projection.rows[local_start..local_end]
+            .iter()
+            .enumerate()
+        {
+            if let Some(background) = row.line.style.bg {
+                buffer.set_style(
+                    ratatui::layout::Rect::new(
+                        area.x,
+                        content.y.saturating_add(offset as u16),
+                        area.width,
+                        1,
+                    ),
+                    Style::default().bg(background),
+                );
+            }
+        }
     }
 }
