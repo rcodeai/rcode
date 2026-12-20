@@ -6,7 +6,8 @@ use async_trait::async_trait;
 use rcode_core::{CoreError, CoreResult, Scope};
 use rcode_protocol::{
     classify_command_name, command_input_policy, complete_input, complete_input_with_catalog,
-    complete_input_with_catalog_and_raw_syntax, complete_input_with_raw_syntax,
+    complete_input_with_catalog_and_raw_syntax,
+    complete_input_with_syntax_spans, complete_input_with_raw_syntax,
     complete_input_with_segments, completion_id_label, model_catalog_completion_candidates,
     parse_command, scan_status_template, session_directory_label, short_session_id, CallerCommand,
     CallerCommandResult, CommandArgCardinality, CommandArgKind, CommandArgSpec, CommandArgument,
@@ -15,11 +16,12 @@ use rcode_protocol::{
     CommandGrammar, CommandHistory, CommandInputPolicy, CommandInputSource,
     CommandInvocation, CommandKind, CommandOptionArity, CommandOptionOccurrence, CommandOptionSpec,
     CommandOutput, CommandRawSyntaxSource, CommandRawSyntaxSpec, CommandRegistry, CommandSpec,
-    CommandTerminal, CompletionCandidate, CompletionResult, CompletionSession,
-    ModelCatalogSnapshot, ModelCatalogStatus, OperationContext, OperationId, OperationIdIssuer,
-    OperationSource, Presentation, PresentationTarget, ProviderModelCatalog, ProviderModelInfo,
-    RawSyntax, RawSyntaxEntry, SegmentBoundary, SegmentedCandidate, SegmentedSource, SessionId,
-    SharedCommand, StatusTemplateToken, ThinkingLevel,
+    CommandSyntaxRole, CommandTerminal, CompletionCandidate, CompletionResult, CompletionSession,
+    ModelCatalogCompletionCandidates, ModelCatalogSnapshot, ModelCatalogStatus, OperationContext,
+    OperationId, OperationIdIssuer, OperationSource, Presentation, PresentationTarget,
+    ProviderModelCatalog, ProviderModelInfo, RawSyntax, RawSyntaxEntry, SegmentBoundary,
+    SegmentedCandidate, SegmentedSource, SessionId, SharedCommand, StatusTemplateToken,
+    ThinkingLevel,
 };
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -68,24 +70,21 @@ where
 fn command_spec(
     name: &str,
     aliases: &[&str],
-    usage: &str,
     summary: &str,
     arguments: Vec<CommandArgSpec>,
 ) -> CommandSpec {
-    command_spec_with_alternatives(name, aliases, usage, summary, vec![arguments])
+    command_spec_with_alternatives(name, aliases, summary, vec![arguments])
 }
 
 fn command_spec_with_alternatives(
     name: &str,
     aliases: &[&str],
-    usage: &str,
     summary: &str,
     alternatives: Vec<Vec<CommandArgSpec>>,
 ) -> CommandSpec {
     CommandSpec {
         name: name.to_string(),
         aliases: aliases.iter().map(|alias| (*alias).to_string()).collect(),
-        usage: usage.to_string(),
         summary: summary.to_string(),
         grammar: CommandGrammar {
             alternatives: alternatives
@@ -132,6 +131,7 @@ fn arg_with_source(
 ) -> CommandArgSpec {
     CommandArgSpec {
         name: name.to_string(),
+        syntax_label: None,
         kind,
         cardinality,
         candidate_source,
@@ -336,17 +336,11 @@ impl CallerCommand for RecordingCallerCommand {
 }
 
 fn caller_spec(name: &str, aliases: &[&str]) -> CommandSpec {
-    command_spec(
-        name,
-        aliases,
-        "/private <text>",
-        "run a private command",
-        vec![arg(
-            "text",
-            CommandArgKind::Token,
-            CommandArgCardinality::Required,
-        )],
-    )
+    command_spec(name, aliases, "run a private command", vec![arg(
+        "text",
+        CommandArgKind::Token,
+        CommandArgCardinality::Required,
+    )])
 }
 
 fn assert_protocol_error(error: CoreError, sensitive_values: &[&str]) {
@@ -510,7 +504,9 @@ fn caller_registry_snapshots_include_names_and_bind_help_to_snapshot_commands() 
     let scope = Scope::new_root(Map::new());
     let help = execute_query(&snapshot, &scope, &CommandContext::default(), "/help")
         .expect("snapshot help must execute");
-    assert!(help.content.contains("/private <text> — run a private command"));
+    assert!(help
+        .content
+        .contains("  /private <text> (aliases: /p) — run a private command"));
     assert!(!help.content.lines().any(|line| {
         line.split_whitespace().next() == Some("/p")
     }));
@@ -655,25 +651,21 @@ fn registry_pre_registers_only_help_and_help_uses_live_specs() {
         let output = execute_query(&registry, &scope, &CommandContext::default(), "/help")
             .expect("pre-registered help command must execute");
         assert!(!output.is_error);
-        assert!(output.content.contains("/help — show this help"));
+        assert!(output.content.contains("  /help — show this help"));
 
-        let custom = Arc::new(RecordingCommand::new(command_spec(
-            "/custom",
-            &["/c"],
-            "/custom <text>",
-            "run a custom command",
-            vec![arg(
-                "text",
-                CommandArgKind::Token,
-                CommandArgCardinality::Required,
-            )],
-        )));
+        let custom = Arc::new(RecordingCommand::new(command_spec("/custom", &["/c"], "run a custom command", vec![arg(
+            "text",
+            CommandArgKind::Token,
+            CommandArgCardinality::Required,
+        )])));
         registry
             .register(custom)
             .expect("a valid custom command must register");
         let output = execute_query(&registry, &scope, &CommandContext::default(), "/help")
             .expect("help must re-read the registry after registration");
-        assert!(output.content.contains("/custom <text> — run a custom command"));
+        assert!(output
+            .content
+            .contains("  /custom <text> (aliases: /c) — run a custom command"));
         assert!(registry.get("/new").is_none());
     }
 }
@@ -681,17 +673,11 @@ fn registry_pre_registers_only_help_and_help_uses_live_specs() {
 #[test]
 fn registry_registers_grammar_commands_and_dispatches_canonical_invocations() {
     let registry = CommandRegistry::new();
-    let command = Arc::new(RecordingCommand::new(command_spec(
-        "/echo",
-        &["/e"],
-        "/echo <text>",
-        "echo text",
-        vec![arg(
-            "text",
-            CommandArgKind::Token,
-            CommandArgCardinality::Required,
-        )],
-    )));
+    let command = Arc::new(RecordingCommand::new(command_spec("/echo", &["/e"], "echo text", vec![arg(
+        "text",
+        CommandArgKind::Token,
+        CommandArgCardinality::Required,
+    )])));
     registry
         .register(Arc::clone(&command) as Arc<dyn SharedCommand>)
         .expect("valid command must register");
@@ -743,22 +729,16 @@ fn registry_registers_grammar_commands_and_dispatches_canonical_invocations() {
 fn command_preparation_classifies_queries_and_actions_before_prepared_execution() {
     let registry = CommandRegistry::new();
     let command = Arc::new(ClassifyingCommand {
-        spec: command_spec(
-            "/manage",
-            &[],
-            "/manage <mode>",
-            "manage one target",
-            vec![arg(
-                "mode",
-                choice(&[
-                    ("inspect", "Inspect without changes"),
-                    ("preview", "Preview the changes"),
-                    ("confirm", "Confirm the changes"),
-                    ("apply", "Apply the changes"),
-                ]),
-                CommandArgCardinality::Required,
-            )],
-        ),
+        spec: command_spec("/manage", &[], "manage one target", vec![arg(
+            "mode",
+            choice(&[
+                ("inspect", "Inspect without changes"),
+                ("preview", "Preview the changes"),
+                ("confirm", "Confirm the changes"),
+                ("apply", "Apply the changes"),
+            ]),
+            CommandArgCardinality::Required,
+        )]),
         operations: Mutex::new(Vec::new()),
     });
     registry
@@ -856,26 +836,14 @@ fn registry_rejects_invalid_names_descriptors_and_colliding_aliases() {
     let registry = CommandRegistry::new();
 
     for name in ["", "echo"] {
-        let command = Arc::new(RecordingCommand::new(command_spec(
-            name,
-            &[],
-            name,
-            "invalid name",
-            Vec::new(),
-        )));
+        let command = Arc::new(RecordingCommand::new(command_spec(name, &[], "invalid name", Vec::new())));
         assert_protocol_error(
             registry.register(command).expect_err("invalid name must fail"),
             &[],
         );
     }
 
-    let invalid_alias = Arc::new(RecordingCommand::new(command_spec(
-        "/valid",
-        &["invalid"],
-        "/valid",
-        "invalid alias",
-        Vec::new(),
-    )));
+    let invalid_alias = Arc::new(RecordingCommand::new(command_spec("/valid", &["invalid"], "invalid alias", Vec::new())));
     assert_protocol_error(
         registry
             .register(invalid_alias)
@@ -883,13 +851,7 @@ fn registry_rejects_invalid_names_descriptors_and_colliding_aliases() {
         &[],
     );
 
-    let malformed = Arc::new(RecordingCommand::new(command_spec_with_alternatives(
-        "/malformed",
-        &[],
-        "/malformed",
-        "empty grammar",
-        Vec::new(),
-    )));
+    let malformed = Arc::new(RecordingCommand::new(command_spec_with_alternatives("/malformed", &[], "empty grammar", Vec::new())));
     assert_protocol_error(
         registry
             .register(malformed)
@@ -898,13 +860,7 @@ fn registry_rejects_invalid_names_descriptors_and_colliding_aliases() {
     );
 
     registry
-        .register(Arc::new(RecordingCommand::new(command_spec(
-            "/run",
-            &["/r"],
-            "/run",
-            "run",
-            Vec::new(),
-        ))))
+        .register(Arc::new(RecordingCommand::new(command_spec("/run", &["/r"], "run", Vec::new()))))
         .expect("initial command must register");
 
     for (name, aliases) in [
@@ -914,13 +870,7 @@ fn registry_rejects_invalid_names_descriptors_and_colliding_aliases() {
         ("/same", &["/same"][..]),
         ("/repeated", &["/repeat", "/repeat"][..]),
     ] {
-        let command = Arc::new(RecordingCommand::new(command_spec(
-            name,
-            aliases,
-            name,
-            "collision",
-            Vec::new(),
-        )));
+        let command = Arc::new(RecordingCommand::new(command_spec(name, aliases, "collision", Vec::new())));
         assert_protocol_error(
             registry
                 .register(command)
@@ -935,13 +885,7 @@ fn registry_specs_are_sorted_by_canonical_name() {
     let registry = CommandRegistry::new();
     for name in ["/zeta", "/alpha", "/middle"] {
         registry
-            .register(Arc::new(RecordingCommand::new(command_spec(
-                name,
-                &[],
-                name,
-                "test command",
-                Vec::new(),
-            ))))
+            .register(Arc::new(RecordingCommand::new(command_spec(name, &[], "test command", Vec::new()))))
             .expect("unique command must register");
     }
 
@@ -956,24 +900,18 @@ fn registry_specs_are_sorted_by_canonical_name() {
 #[test]
 fn strict_parse_rejects_invalid_input_before_dispatch_and_completion_tolerates_prefixes() {
     let registry = CommandRegistry::new();
-    let spec = command_spec(
-        "/submit",
-        &[],
-        "/submit <state> <payload>",
-        "submit a payload",
-        vec![
-            arg(
-                "state",
-                choice(&[("ready", "Ready to submit"), ("review", "Ready for review")]),
-                CommandArgCardinality::Required,
-            ),
-            arg(
-                "payload",
-                CommandArgKind::Token,
-                CommandArgCardinality::Required,
-            ),
-        ],
-    );
+    let spec = command_spec("/submit", &[], "submit a payload", vec![
+        arg(
+            "state",
+            choice(&[("ready", "Ready to submit"), ("review", "Ready for review")]),
+            CommandArgCardinality::Required,
+        ),
+        arg(
+            "payload",
+            CommandArgKind::Token,
+            CommandArgCardinality::Required,
+        ),
+    ]);
     let command = Arc::new(RecordingCommand::new(spec.clone()));
     registry
         .register(Arc::clone(&command) as Arc<dyn SharedCommand>)
@@ -991,7 +929,7 @@ fn strict_parse_rejects_invalid_input_before_dispatch_and_completion_tolerates_p
     let ready = completion
         .candidates
         .iter()
-        .find(|candidate| candidate.label == "ready")
+        .find(|candidate| candidate.label == "ready <payload>")
         .expect("the ready choice remains available");
     assert_eq!(ready.description, "Ready to submit");
     assert!(registry.parse(tolerant_input).is_err());
@@ -1038,7 +976,7 @@ fn slash_recognition_requires_a_raw_initial_marker() {
     let registry = CommandRegistry::new();
     let scope = Scope::new_root(Map::new());
     let context = CommandCompletionContext::default();
-    let help = command_spec("/help", &[], "/help", "show help", Vec::new());
+    let help = command_spec("/help", &[], "show help", Vec::new());
 
     for input in [
         "\"/help\"",
@@ -1107,17 +1045,11 @@ fn slash_recognition_requires_a_raw_initial_marker() {
     assert_eq!(completion.candidates[0].insert_text, "/help");
     assert_eq!(completion.replace_range, Some((3, prefix.len())));
 
-    let echo_spec = command_spec(
-        "/echo",
-        &[],
-        "/echo <value>",
-        "echo one value",
-        vec![arg(
-            "value",
-            CommandArgKind::Token,
-            CommandArgCardinality::Required,
-        )],
-    );
+    let echo_spec = command_spec("/echo", &[], "echo one value", vec![arg(
+        "value",
+        CommandArgKind::Token,
+        CommandArgCardinality::Required,
+    )]);
     let echo = Arc::new(RecordingCommand::new(echo_spec));
     registry
         .register(Arc::clone(&echo) as Arc<dyn SharedCommand>)
@@ -1195,17 +1127,11 @@ fn command_name_classification_decodes_tokens_and_bounds_ambiguous_prefixes() {
 
 #[test]
 fn strict_parse_decodes_tokens_and_preserves_free_and_raw_remainder_spans() {
-    let decoded = command_spec(
-        "/decode",
-        &[],
-        "/decode <text>",
-        "decode one token",
-        vec![arg(
-            "text",
-            CommandArgKind::Token,
-            CommandArgCardinality::Required,
-        )],
-    );
+    let decoded = command_spec("/decode", &[], "decode one token", vec![arg(
+        "text",
+        CommandArgKind::Token,
+        CommandArgCardinality::Required,
+    )]);
     let input = "/decode pre\" fix\"";
     let invocation = parse_command(input, &[decoded]).expect("quoted token must parse");
     let start = input.find("pre").expect("input contains token");
@@ -1218,24 +1144,18 @@ fn strict_parse_decodes_tokens_and_preserves_free_and_raw_remainder_spans() {
         }
     );
 
-    let free_text = command_spec(
-        "/message",
-        &[],
-        "/message <channel> <body>",
-        "send a message",
-        vec![
-            arg(
-                "channel",
-                CommandArgKind::Token,
-                CommandArgCardinality::Required,
-            ),
-            arg(
-                "body",
-                CommandArgKind::FreeTextRemainder,
-                CommandArgCardinality::Required,
-            ),
-        ],
-    );
+    let free_text = command_spec("/message", &[], "send a message", vec![
+        arg(
+            "channel",
+            CommandArgKind::Token,
+            CommandArgCardinality::Required,
+        ),
+        arg(
+            "body",
+            CommandArgKind::FreeTextRemainder,
+            CommandArgCardinality::Required,
+        ),
+    ]);
     let input = "/message say  hello  \"two words\"";
     let invocation = parse_command(input, &[free_text]).expect("free-text remainder must parse");
     let channel_start = input.find("say").expect("input contains channel");
@@ -1253,17 +1173,11 @@ fn strict_parse_decodes_tokens_and_preserves_free_and_raw_remainder_spans() {
         }
     );
 
-    let raw = command_spec(
-        "/raw",
-        &[],
-        "/raw <syntax>",
-        "accept embedded syntax",
-        vec![arg(
-            "syntax",
-            CommandArgKind::RawRemainder,
-            CommandArgCardinality::Required,
-        )],
-    );
+    let raw = command_spec("/raw", &[], "accept embedded syntax", vec![arg(
+        "syntax",
+        CommandArgKind::RawRemainder,
+        CommandArgCardinality::Required,
+    )]);
     let input = "/raw {\"x\": 1} && tail # syntax";
     let invocation = parse_command(input, &[raw]).expect("raw remainder must remain opaque");
     let raw_start = input.find('{').expect("input contains raw syntax");
@@ -1279,17 +1193,11 @@ fn strict_parse_decodes_tokens_and_preserves_free_and_raw_remainder_spans() {
 
 #[test]
 fn required_raw_remainder_requires_nonblank_payload_and_preserves_empty_syntax() {
-    let required = command_spec(
-        "/raw-required",
-        &[],
-        "/raw-required <syntax>",
-        "accept raw syntax",
-        vec![arg(
-            "syntax",
-            CommandArgKind::RawRemainder,
-            CommandArgCardinality::Required,
-        )],
-    );
+    let required = command_spec("/raw-required", &[], "accept raw syntax", vec![arg(
+        "syntax",
+        CommandArgKind::RawRemainder,
+        CommandArgCardinality::Required,
+    )]);
     let input = "/raw-required ";
     assert_protocol_error(
         parse_command(input, &[required.clone()])
@@ -1311,17 +1219,11 @@ fn required_raw_remainder_requires_nonblank_payload_and_preserves_empty_syntax()
         }
     );
 
-    let optional = command_spec(
-        "/raw-optional",
-        &[],
-        "/raw-optional [syntax]",
-        "optionally accept raw syntax",
-        vec![arg(
-            "syntax",
-            CommandArgKind::RawRemainder,
-            CommandArgCardinality::Optional,
-        )],
-    );
+    let optional = command_spec("/raw-optional", &[], "optionally accept raw syntax", vec![arg(
+        "syntax",
+        CommandArgKind::RawRemainder,
+        CommandArgCardinality::Optional,
+    )]);
     let invocation = parse_command("/raw-optional   ", &[optional])
         .expect("whitespace-only optional remainder must be absent");
     assert!(invocation.arguments.is_empty());
@@ -1329,41 +1231,35 @@ fn required_raw_remainder_requires_nonblank_payload_and_preserves_empty_syntax()
 
 #[test]
 fn strict_parse_matches_ordered_alternatives_literals_choices_and_variadic_arguments() {
-    let dispatch = command_spec_with_alternatives(
-        "/dispatch",
-        &[],
-        "/dispatch <operation> ...",
-        "dispatch a request",
+    let dispatch = command_spec_with_alternatives("/dispatch", &[], "dispatch a request", vec![
         vec![
-            vec![
-                arg(
-                    "operation",
-                    literal("apply", "Apply the operation"),
-                    CommandArgCardinality::Required,
-                ),
-                arg(
-                    "target",
-                    CommandArgKind::Token,
-                    CommandArgCardinality::Required,
-                ),
-                arg(
-                    "format",
-                    choice(&[("brief", "Use brief output"), ("full", "Use full output")]),
-                    CommandArgCardinality::Optional,
-                ),
-                arg(
-                    "items",
-                    CommandArgKind::Token,
-                    CommandArgCardinality::OneOrMore,
-                ),
-            ],
-            vec![arg(
-                "fallback",
+            arg(
+                "operation",
+                literal("apply", "Apply the operation"),
+                CommandArgCardinality::Required,
+            ),
+            arg(
+                "target",
                 CommandArgKind::Token,
                 CommandArgCardinality::Required,
-            )],
+            ),
+            arg(
+                "format",
+                choice(&[("brief", "Use brief output"), ("full", "Use full output")]),
+                CommandArgCardinality::Optional,
+            ),
+            arg(
+                "items",
+                CommandArgKind::Token,
+                CommandArgCardinality::OneOrMore,
+            ),
         ],
-    );
+        vec![arg(
+            "fallback",
+            CommandArgKind::Token,
+            CommandArgCardinality::Required,
+        )],
+    ]);
 
     let invocation = parse_command(
         "/dispatch apply target brief first second",
@@ -1414,17 +1310,11 @@ fn strict_parse_matches_ordered_alternatives_literals_choices_and_variadic_argum
 
 #[test]
 fn named_options_parse_around_free_text_and_record_source_positions() {
-    let mut spec = command_spec(
-        "/new",
-        &[],
-        "/new [--dir <path>] [title]",
-        "create a session",
-        vec![arg(
-            "title",
-            CommandArgKind::FreeTextRemainder,
-            CommandArgCardinality::Required,
-        )],
-    );
+    let mut spec = command_spec("/new", &[], "create a session", vec![arg(
+        "title",
+        CommandArgKind::FreeTextRemainder,
+        CommandArgCardinality::Required,
+    )]);
     spec.grammar.alternatives[0].options = vec![
         value_option(
             "directory",
@@ -1477,17 +1367,11 @@ fn named_options_parse_around_free_text_and_record_source_positions() {
 
 #[test]
 fn named_options_reject_invalid_forms_and_preserve_opaque_raw_tails() {
-    let mut spec = command_spec(
-        "/new",
-        &[],
-        "/new [--dir <path>] [title]",
-        "create a session",
-        vec![arg(
-            "title",
-            CommandArgKind::FreeTextRemainder,
-            CommandArgCardinality::Required,
-        )],
-    );
+    let mut spec = command_spec("/new", &[], "create a session", vec![arg(
+        "title",
+        CommandArgKind::FreeTextRemainder,
+        CommandArgCardinality::Required,
+    )]);
     spec.grammar.alternatives[0].options = vec![
         value_option(
             "directory",
@@ -1524,17 +1408,11 @@ fn named_options_reject_invalid_forms_and_preserve_opaque_raw_tails() {
     assert!(terminated.options.is_empty());
     assert_eq!(terminated.arguments[0].value, "title --dir path");
 
-    let plain = command_spec(
-        "/plain",
-        &[],
-        "/plain <value>",
-        "accept a positional value",
-        vec![arg(
-            "value",
-            CommandArgKind::Token,
-            CommandArgCardinality::Required,
-        )],
-    );
+    let plain = command_spec("/plain", &[], "accept a positional value", vec![arg(
+        "value",
+        CommandArgKind::Token,
+        CommandArgCardinality::Required,
+    )]);
     let parsed = parse_command("/plain --", &[plain])
         .expect("the terminator has meaning only for declared options");
     assert!(parsed.options.is_empty());
@@ -1552,17 +1430,11 @@ fn named_options_reject_invalid_forms_and_preserve_opaque_raw_tails() {
         vec!["directory", "directory"]
     );
 
-    let mut numbers = command_spec(
-        "/numbers",
-        &[],
-        "/numbers <values...>",
-        "inspect numeric tokens",
-        vec![arg(
-            "values",
-            CommandArgKind::Token,
-            CommandArgCardinality::OneOrMore,
-        )],
-    );
+    let mut numbers = command_spec("/numbers", &[], "inspect numeric tokens", vec![arg(
+        "values",
+        CommandArgKind::Token,
+        CommandArgCardinality::OneOrMore,
+    )]);
     numbers.grammar.alternatives[0].options = vec![value_option(
         "count",
         "count",
@@ -1588,25 +1460,19 @@ fn named_options_reject_invalid_forms_and_preserve_opaque_raw_tails() {
         vec!["-5", "--count", "-2"]
     );
 
-    let mut raw = command_spec(
-        "/raw-options",
-        &[],
-        "/raw-options <head> <second> <syntax>",
-        "accept an opaque syntax tail",
-        vec![
-            arg("head", CommandArgKind::Token, CommandArgCardinality::Required),
-            arg(
-                "second",
-                CommandArgKind::Token,
-                CommandArgCardinality::Required,
-            ),
-            arg(
-                "syntax",
-                CommandArgKind::RawRemainder,
-                CommandArgCardinality::Required,
-            ),
-        ],
-    );
+    let mut raw = command_spec("/raw-options", &[], "accept an opaque syntax tail", vec![
+        arg("head", CommandArgKind::Token, CommandArgCardinality::Required),
+        arg(
+            "second",
+            CommandArgKind::Token,
+            CommandArgCardinality::Required,
+        ),
+        arg(
+            "syntax",
+            CommandArgKind::RawRemainder,
+            CommandArgCardinality::Required,
+        ),
+    ]);
     raw.grammar.alternatives[0].options =
         vec![flag_option("verbose", "verbose", Some('v'), false)];
     let input = r#"/raw-options one --verbose two "unfinished"#;
@@ -1625,24 +1491,18 @@ fn named_options_reject_invalid_forms_and_preserve_opaque_raw_tails() {
 
 #[test]
 fn option_scanning_backtracks_before_raw_tails_and_quotes_dash_positionals() {
-    let mut optional = command_spec(
-        "/demo",
-        &[],
-        "/demo [label] <body>",
-        "demo optional labels and raw bodies",
-        vec![
-            arg(
-                "label",
-                CommandArgKind::Token,
-                CommandArgCardinality::Optional,
-            ),
-            arg(
-                "body",
-                CommandArgKind::RawRemainder,
-                CommandArgCardinality::Required,
-            ),
-        ],
-    );
+    let mut optional = command_spec("/demo", &[], "demo optional labels and raw bodies", vec![
+        arg(
+            "label",
+            CommandArgKind::Token,
+            CommandArgCardinality::Optional,
+        ),
+        arg(
+            "body",
+            CommandArgKind::RawRemainder,
+            CommandArgCardinality::Required,
+        ),
+    ]);
     optional.grammar.alternatives[0].options =
         vec![flag_option("known", "known", Some('k'), false)];
     let input = "/demo --foreign alpha body";
@@ -1660,24 +1520,18 @@ fn option_scanning_backtracks_before_raw_tails_and_quotes_dash_positionals() {
     );
     assert!(parsed.options.is_empty());
 
-    let mut required = command_spec(
-        "/demo",
-        &[],
-        "/demo <label> <body>",
-        "demo required labels and raw bodies",
-        vec![
-            arg(
-                "label",
-                CommandArgKind::Token,
-                CommandArgCardinality::Required,
-            ),
-            arg(
-                "body",
-                CommandArgKind::RawRemainder,
-                CommandArgCardinality::Required,
-            ),
-        ],
-    );
+    let mut required = command_spec("/demo", &[], "demo required labels and raw bodies", vec![
+        arg(
+            "label",
+            CommandArgKind::Token,
+            CommandArgCardinality::Required,
+        ),
+        arg(
+            "body",
+            CommandArgKind::RawRemainder,
+            CommandArgCardinality::Required,
+        ),
+    ]);
     required.grammar.alternatives[0].options =
         vec![flag_option("known", "known", Some('k'), false)];
     assert!(
@@ -1685,20 +1539,14 @@ fn option_scanning_backtracks_before_raw_tails_and_quotes_dash_positionals() {
         "unknown options consumed as required positionals remain invalid"
     );
 
-    let mut positional = command_spec(
-        "/draft",
-        &[],
-        "/draft <label>",
-        "complete a positional label",
-        vec![arg_with_source(
-            "label",
-            CommandArgKind::Token,
-            CommandArgCardinality::Required,
-            Some(CommandCandidateSource::Context {
-                key: "drafts".to_string(),
-            }),
-        )],
-    );
+    let mut positional = command_spec("/draft", &[], "complete a positional label", vec![arg_with_source(
+        "label",
+        CommandArgKind::Token,
+        CommandArgCardinality::Required,
+        Some(CommandCandidateSource::Context {
+            key: "drafts".to_string(),
+        }),
+    )]);
     positional.grammar.alternatives[0].options =
         vec![flag_option("known", "known", Some('k'), false)];
     let context = CommandCompletionContext {
@@ -1731,13 +1579,7 @@ fn option_scanning_backtracks_before_raw_tails_and_quotes_dash_positionals() {
 #[test]
 fn registry_rejects_malformed_named_option_descriptors() {
     let registry = CommandRegistry::new();
-    let mut duplicate_short = command_spec(
-        "/bad-options",
-        &[],
-        "/bad-options",
-        "invalid options",
-        Vec::new(),
-    );
+    let mut duplicate_short = command_spec("/bad-options", &[], "invalid options", Vec::new());
     duplicate_short.grammar.alternatives[0].options = vec![
         flag_option("first", "first", Some('x'), false),
         flag_option("second", "second", Some('x'), false),
@@ -1749,13 +1591,7 @@ fn registry_rejects_malformed_named_option_descriptors() {
         "duplicate short spellings must be rejected"
     );
 
-    let mut numeric_short = command_spec(
-        "/bad-short",
-        &[],
-        "/bad-short",
-        "invalid short option",
-        Vec::new(),
-    );
+    let mut numeric_short = command_spec("/bad-short", &[], "invalid short option", Vec::new());
     numeric_short.grammar.alternatives[0].options =
         vec![flag_option("number", "number", Some('5'), false)];
     assert!(
@@ -1765,13 +1601,7 @@ fn registry_rejects_malformed_named_option_descriptors() {
         "digit short spellings conflict with negative numeric tokens"
     );
 
-    let mut invalid_long = command_spec(
-        "/bad-long",
-        &[],
-        "/bad-long",
-        "invalid long option",
-        Vec::new(),
-    );
+    let mut invalid_long = command_spec("/bad-long", &[], "invalid long option", Vec::new());
     invalid_long.grammar.alternatives[0].options =
         vec![flag_option("target", "bad=value", None, false)];
     assert!(
@@ -1781,17 +1611,11 @@ fn registry_rejects_malformed_named_option_descriptors() {
         "long spellings with attached values must be rejected"
     );
 
-    let mut colliding_name = command_spec(
-        "/bad-name",
-        &[],
-        "/bad-name <target>",
-        "colliding option name",
-        vec![arg(
-            "target",
-            CommandArgKind::Token,
-            CommandArgCardinality::Required,
-        )],
-    );
+    let mut colliding_name = command_spec("/bad-name", &[], "colliding option name", vec![arg(
+        "target",
+        CommandArgKind::Token,
+        CommandArgCardinality::Required,
+    )]);
     colliding_name.grammar.alternatives[0].options =
         vec![flag_option("target", "target", None, false)];
     assert!(
@@ -1801,13 +1625,7 @@ fn registry_rejects_malformed_named_option_descriptors() {
         "option names must not shadow positional argument names"
     );
 
-    let mut remainder_value = command_spec(
-        "/bad-value",
-        &[],
-        "/bad-value",
-        "invalid option value",
-        Vec::new(),
-    );
+    let mut remainder_value = command_spec("/bad-value", &[], "invalid option value", Vec::new());
     remainder_value.grammar.alternatives[0].options = vec![value_option(
         "payload",
         "payload",
@@ -1826,13 +1644,7 @@ fn registry_rejects_malformed_named_option_descriptors() {
 
 #[test]
 fn named_option_completion_suggests_names_and_values_with_utf8_safe_ranges() {
-    let mut choose = command_spec(
-        "/choose",
-        &[],
-        "/choose [--dir <path>]",
-        "choose a directory",
-        Vec::new(),
-    );
+    let mut choose = command_spec("/choose", &[], "choose a directory", Vec::new());
     choose.grammar.alternatives[0].options = vec![
         value_option(
             "directory",
@@ -1972,20 +1784,14 @@ fn named_option_completion_suggests_names_and_values_with_utf8_safe_ranges() {
 
 #[test]
 fn option_completion_does_not_probe_inside_raw_remainders() {
-    let mut raw = command_spec(
-        "/raw-options",
-        &[],
-        "/raw-options <head> <syntax>",
-        "accept opaque syntax",
-        vec![
-            arg("head", CommandArgKind::Token, CommandArgCardinality::Required),
-            arg(
-                "syntax",
-                CommandArgKind::RawRemainder,
-                CommandArgCardinality::Required,
-            ),
-        ],
-    );
+    let mut raw = command_spec("/raw-options", &[], "accept opaque syntax", vec![
+        arg("head", CommandArgKind::Token, CommandArgCardinality::Required),
+        arg(
+            "syntax",
+            CommandArgKind::RawRemainder,
+            CommandArgCardinality::Required,
+        ),
+    ]);
     raw.grammar.alternatives[0].options =
         vec![flag_option("verbose", "verbose", Some('v'), false)];
     let input = "/raw-options head --";
@@ -2006,18 +1812,12 @@ fn option_completion_does_not_probe_inside_raw_remainders() {
 
 #[test]
 fn command_completion_matches_canonical_names_aliases_and_known_command_hints() {
-    let switch = command_spec(
-        "/switch",
-        &["/sw", "/swoop"],
-        "/switch <id>",
-        "focus another session",
-        vec![arg_with_source(
-            "id",
-            CommandArgKind::SessionId,
-            CommandArgCardinality::Required,
-            Some(CommandCandidateSource::Sessions),
-        )],
-    );
+    let switch = command_spec("/switch", &["/sw", "/swoop"], "focus another session", vec![arg_with_source(
+        "id",
+        CommandArgKind::SessionId,
+        CommandArgCardinality::Required,
+        Some(CommandCandidateSource::Sessions),
+    )]);
     let commands = [switch];
     let context = CommandCompletionContext::default();
 
@@ -2055,32 +1855,27 @@ fn command_completion_matches_canonical_names_aliases_and_known_command_hints() 
         .expect("alias prefix must complete");
     assert_eq!(result.candidates.len(), 1);
     assert_eq!(result.candidates[0].insert_text, "/swoop");
+    assert_eq!(result.candidates[0].label, "/swoop <id>");
     assert_eq!(result.replace_range, Some((0, 6)));
     assert!(complete_input("ordinary", 8, &commands, &context).is_none());
 
-    let help = command_spec("/help", &["/?"], "/help, /?", "show this help", Vec::new());
+    let help = command_spec("/help", &["/?"], "show this help", Vec::new());
     let result = complete_input("/help", 5, &[help.clone()], &context)
         .expect("exact command must show a hint");
     assert!(result.candidates.is_empty());
-    assert_eq!(result.hint, "/help, /? — show this help");
+    assert_eq!(result.hint, "/help — show this help");
     assert_eq!(result.replace_range, None);
 
     let result = complete_input("/?", 2, &[help], &context)
         .expect("exact alias for non-argument command must show a hint");
     assert!(result.candidates.is_empty());
-    assert_eq!(result.hint, "/help, /? — show this help");
+    assert_eq!(result.hint, "/? — show this help");
 
-    let write = command_spec(
-        "/write",
-        &[],
-        "/write <text>",
-        "write free text",
-        vec![arg(
-            "text",
-            CommandArgKind::FreeTextRemainder,
-            CommandArgCardinality::Required,
-        )],
-    );
+    let write = command_spec("/write", &[], "write free text", vec![arg(
+        "text",
+        CommandArgKind::FreeTextRemainder,
+        CommandArgCardinality::Required,
+    )]);
     let result = complete_input("/write anything", 15, &[write], &context)
         .expect("known non-candidate argument command must show a hint");
     assert!(result.candidates.is_empty());
@@ -2089,20 +1884,343 @@ fn command_completion_matches_canonical_names_aliases_and_known_command_hints() 
     assert!(complete_input("/unknown ", 9, &[], &context).is_none());
 }
 
+fn session_completion_fixture() -> CommandSpec {
+    let mut session_id = arg_with_source(
+        "session_id",
+        CommandArgKind::SessionId,
+        CommandArgCardinality::Required,
+        Some(CommandCandidateSource::Sessions),
+    );
+    session_id.syntax_label = Some("session".to_string());
+    command_spec_with_alternatives(
+        "/session",
+        &["/sx"],
+        "switch, list, or delete sessions",
+        vec![
+            vec![
+                arg(
+                    "action",
+                    literal("sw", "switch to a session"),
+                    CommandArgCardinality::Required,
+                ),
+                session_id.clone(),
+            ],
+            vec![arg(
+                "action",
+                literal("ls", "list sessions"),
+                CommandArgCardinality::Required,
+            )],
+            vec![
+                arg(
+                    "action",
+                    literal("ls", "list sessions"),
+                    CommandArgCardinality::Required,
+                ),
+                arg(
+                    "scope",
+                    choice(&[
+                        ("current", "list current sessions"),
+                        ("all", "list all sessions"),
+                    ]),
+                    CommandArgCardinality::Required,
+                ),
+            ],
+            vec![
+                arg(
+                    "action",
+                    literal("rm", "delete a session with confirmation"),
+                    CommandArgCardinality::Required,
+                ),
+                session_id.clone(),
+                arg(
+                    "confirm",
+                    literal("confirm", "confirm deletion"),
+                    CommandArgCardinality::Required,
+                ),
+            ],
+            vec![
+                arg(
+                    "action",
+                    literal("rm", "delete a session with confirmation"),
+                    CommandArgCardinality::Required,
+                ),
+                arg(
+                    "confirm",
+                    literal("confirm", "confirm deletion"),
+                    CommandArgCardinality::Required,
+                ),
+            ],
+            vec![arg(
+                "action",
+                literal("rm", "delete a session with confirmation"),
+                CommandArgCardinality::Required,
+            )],
+        ],
+    )
+}
+
+fn assert_valid_syntax_spans(syntax: &rcode_protocol::CommandSyntax) {
+    let mut cursor = 0;
+    for span in &syntax.spans {
+        assert!(span.range.start >= cursor);
+        assert!(span.range.end > span.range.start);
+        assert!(syntax.text.is_char_boundary(span.range.start));
+        assert!(syntax.text.is_char_boundary(span.range.end));
+        cursor = span.range.end;
+    }
+}
+
 #[test]
-fn session_candidates_use_the_explicit_completion_context() {
-    let switch = command_spec(
-        "/switch",
+fn completion_uses_compact_labels_matched_aliases_branch_suffixes_and_syntax_ranges() {
+    let spec = session_completion_fixture();
+    assert_eq!(
+        spec.usage(),
+        "/session sw <session>\n/session ls\n/session ls {current|all}\n/session rm <session> confirm\n/session rm confirm\n/session rm"
+    );
+    assert_eq!(spec.compact_usage(), "/session {sw|ls|rm}");
+    let context = CommandCompletionContext {
+        sessions: vec![session(
+            "session-alpha",
+            Some("Alpha workspace"),
+            true,
+            false,
+        )],
+        ..CommandCompletionContext::default()
+    };
+
+    let compact = complete_input("/se", 3, std::slice::from_ref(&spec), &context)
+        .expect("canonical prefix must show the compact command form");
+    assert_eq!(compact.candidates.len(), 1);
+    assert_eq!(compact.candidates[0].insert_text, "/session");
+    assert_eq!(compact.candidates[0].label, "/session {sw|ls|rm}");
+    assert_eq!(compact.candidates[0].description, "switch, list, or delete sessions");
+    assert!(compact.candidates[0].trailing_space);
+
+    let alias = complete_input("/sx", 3, std::slice::from_ref(&spec), &context)
+        .expect("exact alias must use its visible spelling");
+    assert_eq!(alias.candidates.len(), 1);
+    assert_eq!(alias.candidates[0].insert_text, "/sx");
+    assert_eq!(alias.candidates[0].label, "/sx {sw|ls|rm}");
+    assert_eq!(alias.candidates[0].description, "switch, list, or delete sessions");
+
+    let branch_input = "/session ";
+    let branches = complete_input(branch_input, branch_input.len(), std::slice::from_ref(&spec), &context)
+        .expect("first grammar branches must complete");
+    assert_eq!(
+        branches
+            .candidates
+            .iter()
+            .map(|candidate| (candidate.insert_text.as_str(), candidate.label.as_str()))
+            .collect::<Vec<_>>(),
+        vec![
+            ("sw", "sw <session>"),
+            ("ls", "ls [{current|all}]"),
+            ("rm", "rm [{<session> confirm|confirm}]"),
+        ]
+    );
+    assert_eq!(branches.candidates[0].description, "switch to a session");
+    assert_eq!(
+        branches.hint,
+        "/session {sw|ls|rm} — switch, list, or delete sessions"
+    );
+
+    let rm_input = "/session rm ";
+    let rm = complete_input(rm_input, rm_input.len(), std::slice::from_ref(&spec), &context)
+        .expect("rm branch must offer session targets and confirm");
+    assert_eq!(
+        rm.hint,
+        "/session rm [{<session> confirm|confirm}] — switch, list, or delete sessions"
+    );
+    let confirm = rm
+        .candidates
+        .iter()
+        .find(|candidate| candidate.insert_text == "confirm")
+        .expect("confirm literal remains available");
+    assert_eq!(confirm.insert_text, "confirm");
+    assert_eq!(confirm.label, "confirm");
+    assert_eq!(confirm.description, "confirm deletion");
+    assert!(rm
+        .candidates
+        .iter()
+        .any(|candidate| candidate.insert_text == "session-alpha"));
+
+    let alias_rm_input = "/sx rm ";
+    let alias_rm = complete_input(
+        alias_rm_input,
+        alias_rm_input.len(),
+        std::slice::from_ref(&spec),
+        &context,
+    )
+    .expect("alias retains the contextual branch hint");
+    assert_eq!(
+        alias_rm.hint,
+        "/sx rm [{<session> confirm|confirm}] — switch, list, or delete sessions"
+    );
+
+    let rm_id_input = "/session rm session-alpha ";
+    let rm_id = complete_input(rm_id_input, rm_id_input.len(), std::slice::from_ref(&spec), &context)
+        .expect("after an explicit target only confirm remains");
+    assert_eq!(
+        rm_id.hint,
+        "/session rm <session> confirm — switch, list, or delete sessions"
+    );
+    assert!(!rm_id.hint.contains("session-alpha"));
+    assert_eq!(rm_id.candidates.len(), 1);
+    assert_eq!(rm_id.candidates[0].insert_text, "confirm");
+    assert_eq!(rm_id.candidates[0].label, "confirm");
+
+    let catalog = ModelCatalogCompletionCandidates::default();
+    let (syntax_result, syntax) = complete_input_with_syntax_spans(
+        rm_input,
+        rm_input.len(),
+        std::slice::from_ref(&spec),
+        &context,
         &[],
-        "/switch <id>",
-        "focus another session",
-        vec![arg_with_source(
-            "id",
-            CommandArgKind::SessionId,
-            CommandArgCardinality::Required,
-            Some(CommandCandidateSource::Sessions),
+        &[],
+        &catalog,
+    )
+    .expect("syntax-aware completion must match plain completion");
+    assert_eq!(syntax_result, rm);
+    assert_eq!(syntax.candidate_labels.len(), rm.candidates.len());
+    assert_eq!(syntax.hint.text, rm.hint);
+    assert_valid_syntax_spans(&syntax.hint);
+    let usage_end = rm.hint.find(" — ").expect("hint has a summary separator");
+    assert!(syntax
+        .hint
+        .spans
+        .iter()
+        .all(|span| span.range.end <= usage_end));
+    assert_eq!(
+        syntax.hint.spans.last().expect("hint has syntax spans").range.end,
+        usage_end
+    );
+    assert_eq!(
+        syntax.hint.spans.first().expect("hint begins with command").role,
+        CommandSyntaxRole::Command
+    );
+    assert!(syntax
+        .hint
+        .spans
+        .iter()
+        .any(|span| span.role == CommandSyntaxRole::Fixed));
+    assert!(syntax
+        .hint
+        .spans
+        .iter()
+        .any(|span| span.role == CommandSyntaxRole::Parameter));
+    let confirm_index = rm
+        .candidates
+        .iter()
+        .position(|candidate| candidate.insert_text == "confirm")
+        .expect("confirm candidate exists");
+    let confirm_syntax = syntax.candidate_labels[confirm_index]
+        .as_ref()
+        .expect("fixed literal labels carry syntax");
+    assert_eq!(confirm_syntax.text, "confirm");
+    assert_eq!(
+        confirm_syntax.spans,
+        vec![rcode_protocol::CommandSyntaxSpan {
+            range: 0.."confirm".len(),
+            role: CommandSyntaxRole::Fixed,
+        }]
+    );
+    let dynamic_index = rm
+        .candidates
+        .iter()
+        .position(|candidate| candidate.insert_text == "session-alpha")
+        .expect("session candidate exists");
+    assert!(syntax.candidate_labels[dynamic_index].is_none());
+
+    let (_, branch_syntax) = complete_input_with_syntax_spans(
+        branch_input,
+        branch_input.len(),
+        std::slice::from_ref(&spec),
+        &context,
+        &[],
+        &[],
+        &catalog,
+    )
+    .expect("branch syntax is exposed");
+    let rm_branch_index = branches
+        .candidates
+        .iter()
+        .position(|candidate| candidate.insert_text == "rm")
+        .expect("rm branch candidate exists");
+    let rm_branch_syntax = branch_syntax.candidate_labels[rm_branch_index]
+        .as_ref()
+        .expect("branch labels carry generated syntax");
+    assert_eq!(rm_branch_syntax.text, "rm [{<session> confirm|confirm}]");
+    assert_valid_syntax_spans(rm_branch_syntax);
+
+    let mut new = command_spec(
+        "/new",
+        &[],
+        "create a session",
+        vec![arg(
+            "title",
+            CommandArgKind::FreeTextRemainder,
+            CommandArgCardinality::Optional,
         )],
     );
+    new.grammar.alternatives[0].options = vec![
+        value_option(
+            "directory",
+            "dir",
+            Some('d'),
+            CommandArgKind::Token,
+            None,
+            false,
+        ),
+        flag_option("verbose", "verbose", Some('v'), false),
+    ];
+    let option_input = "/new --";
+    let option_result = complete_input(
+        option_input,
+        option_input.len(),
+        std::slice::from_ref(&new),
+        &context,
+    )
+    .expect("option names complete");
+    let (_, option_syntax) = complete_input_with_syntax_spans(
+        option_input,
+        option_input.len(),
+        std::slice::from_ref(&new),
+        &context,
+        &[],
+        &[],
+        &catalog,
+    )
+    .expect("option syntax is exposed");
+    assert_eq!(
+        option_result
+            .candidates
+            .iter()
+            .map(|candidate| candidate.label.as_str())
+            .collect::<Vec<_>>(),
+        vec!["--dir", "--verbose"]
+    );
+    for (candidate, label_syntax) in option_result
+        .candidates
+        .iter()
+        .zip(&option_syntax.candidate_labels)
+    {
+        assert_eq!(candidate.insert_text, candidate.label);
+        let label_syntax = label_syntax.as_ref().expect("option labels carry syntax");
+        assert_eq!(label_syntax.text, candidate.label);
+        assert_eq!(label_syntax.spans.len(), 1);
+        assert_eq!(label_syntax.spans[0].role, CommandSyntaxRole::Option);
+        assert_eq!(label_syntax.spans[0].range, 0..candidate.label.len());
+    }
+}
+
+#[test]
+fn session_candidates_use_the_explicit_completion_context() {
+    let switch = command_spec("/switch", &[], "focus another session", vec![arg_with_source(
+        "id",
+        CommandArgKind::SessionId,
+        CommandArgCardinality::Required,
+        Some(CommandCandidateSource::Sessions),
+    )]);
     let context = CommandCompletionContext {
         sessions: vec![
             session("session-alpha", Some("Alpha workspace"), true, true),
@@ -2138,18 +2256,12 @@ fn session_completion_uses_safe_short_labels_without_changing_inserted_ids() {
         sessions: vec![listed],
         ..CommandCompletionContext::default()
     };
-    let switch = command_spec(
-        "/switch",
-        &[],
-        "/switch <id>",
-        "focus another session",
-        vec![arg_with_source(
-            "id",
-            CommandArgKind::SessionId,
-            CommandArgCardinality::Required,
-            Some(CommandCandidateSource::Sessions),
-        )],
-    );
+    let switch = command_spec("/switch", &[], "focus another session", vec![arg_with_source(
+        "id",
+        CommandArgKind::SessionId,
+        CommandArgCardinality::Required,
+        Some(CommandCandidateSource::Sessions),
+    )]);
     let input = "/switch session-";
     let result = complete_input(input, input.len(), &[switch], &context)
         .expect("session id prefix must complete");
@@ -2201,32 +2313,26 @@ fn session_display_helpers_escape_controls_and_middle_truncate() {
 
 #[test]
 fn drop_completion_distinguishes_focus_literal_from_session_targets() {
-    let drop = command_spec_with_alternatives(
-        "/drop",
-        &[],
-        "/drop [<target> confirm | confirm]",
-        "drop a target or focus confirmation",
+    let drop = command_spec_with_alternatives("/drop", &[], "drop a target or focus confirmation", vec![
         vec![
-            vec![
-                arg_with_source(
-                    "target",
-                    CommandArgKind::SessionId,
-                    CommandArgCardinality::Required,
-                    Some(CommandCandidateSource::Sessions),
-                ),
-                arg(
-                    "confirmation",
-                    literal("confirm", "Confirm the explicit target"),
-                    CommandArgCardinality::Required,
-                ),
-            ],
-            vec![arg(
-                "intent",
-                literal("confirm", "Confirm the focused session"),
+            arg_with_source(
+                "target",
+                CommandArgKind::SessionId,
                 CommandArgCardinality::Required,
-            )],
+                Some(CommandCandidateSource::Sessions),
+            ),
+            arg(
+                "confirmation",
+                literal("confirm", "Confirm the explicit target"),
+                CommandArgCardinality::Required,
+            ),
         ],
-    );
+        vec![arg(
+            "intent",
+            literal("confirm", "Confirm the focused session"),
+            CommandArgCardinality::Required,
+        )],
+    ]);
     let context = CommandCompletionContext {
         sessions: vec![
             session("confirm", Some("session source marker"), false, false),
@@ -2302,34 +2408,28 @@ fn drop_completion_distinguishes_focus_literal_from_session_targets() {
 
 #[test]
 fn mid_token_completion_does_not_offer_rejected_reserved_reset_before_fallback() {
-    let command = command_spec_with_alternatives(
-        "/operation",
-        &[],
-        "/operation reset or /operation <primary> [<fallback>]",
-        "run an operation",
+    let command = command_spec_with_alternatives("/operation", &[], "run an operation", vec![
+        vec![arg(
+            "operation",
+                literal("reset", "Restore defaults"),
+            CommandArgCardinality::Required,
+        )],
         vec![
-            vec![arg(
-                "operation",
-                    literal("reset", "Restore defaults"),
+            arg_with_source(
+                "primary",
+                CommandArgKind::Token,
                 CommandArgCardinality::Required,
-            )],
-            vec![
-                arg_with_source(
-                    "primary",
-                    CommandArgKind::Token,
-                    CommandArgCardinality::Required,
-                    Some(CommandCandidateSource::Context {
-                        key: "primary-targets".to_string(),
-                    }),
-                ),
-                arg(
-                    "fallback",
-                    CommandArgKind::Token,
-                    CommandArgCardinality::ZeroOrMore,
-                ),
-            ],
+                Some(CommandCandidateSource::Context {
+                    key: "primary-targets".to_string(),
+                }),
+            ),
+            arg(
+                "fallback",
+                CommandArgKind::Token,
+                CommandArgCardinality::ZeroOrMore,
+            ),
         ],
-    );
+    ]);
     let context = CommandCompletionContext {
         contextual_candidates: BTreeMap::from([(
             "primary-targets".to_string(),
@@ -2434,34 +2534,28 @@ fn mid_token_completion_does_not_offer_rejected_reserved_reset_before_fallback()
 #[test]
 fn contextual_token_candidate_cannot_claim_a_reserved_choice_value() {
     let reserved_value = r#"café "quoted" target"#;
-    let command = command_spec_with_alternatives(
-        "/match",
-        &[],
-        "/match <choice> <payload> | /match <fallback>",
-        "match a value",
+    let command = command_spec_with_alternatives("/match", &[], "match a value", vec![
         vec![
-            vec![
-                arg(
-                    "choice",
-                    choice(&[(reserved_value, "Reserved literal choice")]),
-                    CommandArgCardinality::Required,
-                ),
-                arg(
-                    "payload",
-                    CommandArgKind::Token,
-                    CommandArgCardinality::Required,
-                ),
-            ],
-            vec![arg_with_source(
-                "fallback",
+            arg(
+                "choice",
+                choice(&[(reserved_value, "Reserved literal choice")]),
+                CommandArgCardinality::Required,
+            ),
+            arg(
+                "payload",
                 CommandArgKind::Token,
                 CommandArgCardinality::Required,
-                Some(CommandCandidateSource::Context {
-                    key: "fallback-values".to_string(),
-                }),
-            )],
+            ),
         ],
-    );
+        vec![arg_with_source(
+            "fallback",
+            CommandArgKind::Token,
+            CommandArgCardinality::Required,
+            Some(CommandCandidateSource::Context {
+                key: "fallback-values".to_string(),
+            }),
+        )],
+    ]);
     let context = CommandCompletionContext {
         contextual_candidates: BTreeMap::from([(
             "fallback-values".to_string(),
@@ -2508,36 +2602,30 @@ fn contextual_token_candidate_cannot_claim_a_reserved_choice_value() {
 
 #[test]
 fn optional_literal_after_omission_blocks_generic_fallback() {
-    let command = command_spec_with_alternatives(
-        "/op",
-        &[],
-        "/op [local] reset <payload> | /op <fallback>",
-        "run an operation",
+    let command = command_spec_with_alternatives("/op", &[], "run an operation", vec![
         vec![
-            vec![
-                arg(
-                    "scope",
-                    literal("local", "Limit the operation to this session"),
-                    CommandArgCardinality::Optional,
-                ),
-                arg(
-                    "operation",
-                    literal("reset", "Restore defaults"),
-                    CommandArgCardinality::Required,
-                ),
-                arg(
-                    "payload",
-                    CommandArgKind::Token,
-                    CommandArgCardinality::Required,
-                ),
-            ],
-            vec![arg(
-                "fallback",
+            arg(
+                "scope",
+                literal("local", "Limit the operation to this session"),
+                CommandArgCardinality::Optional,
+            ),
+            arg(
+                "operation",
+                literal("reset", "Restore defaults"),
+                CommandArgCardinality::Required,
+            ),
+            arg(
+                "payload",
                 CommandArgKind::Token,
                 CommandArgCardinality::Required,
-            )],
+            ),
         ],
-    );
+        vec![arg(
+            "fallback",
+            CommandArgKind::Token,
+            CommandArgCardinality::Required,
+        )],
+    ]);
 
     assert_protocol_error(
         parse_command("/op reset", &[command.clone()])
@@ -2570,17 +2658,11 @@ fn optional_literal_after_omission_blocks_generic_fallback() {
 
 #[test]
 fn unmatched_command_name_prefix_has_no_replacement_range() {
-    let command = command_spec(
-        "/known",
-        &[],
-        "/known <value>",
-        "a known command",
-        vec![arg(
-            "value",
-            CommandArgKind::Token,
-            CommandArgCardinality::Required,
-        )],
-    );
+    let command = command_spec("/known", &[], "a known command", vec![arg(
+        "value",
+        CommandArgKind::Token,
+        CommandArgCardinality::Required,
+    )]);
     let input = "/unmatched";
     let result = complete_input(
         input,
@@ -2595,27 +2677,21 @@ fn unmatched_command_name_prefix_has_no_replacement_range() {
 
 #[test]
 fn contextual_candidates_replace_full_quoted_tokens_and_strictly_reparse() {
-    let choose = command_spec(
-        "/choose",
-        &[],
-        "/choose <target> <tail>",
-        "choose a target",
-        vec![
-            arg_with_source(
-                "target",
-                CommandArgKind::Token,
-                CommandArgCardinality::Required,
-                Some(CommandCandidateSource::Context {
-                    key: "targets".to_string(),
-                }),
-            ),
-            arg(
-                "tail",
-                CommandArgKind::Token,
-                CommandArgCardinality::Required,
-            ),
-        ],
-    );
+    let choose = command_spec("/choose", &[], "choose a target", vec![
+        arg_with_source(
+            "target",
+            CommandArgKind::Token,
+            CommandArgCardinality::Required,
+            Some(CommandCandidateSource::Context {
+                key: "targets".to_string(),
+            }),
+        ),
+        arg(
+            "tail",
+            CommandArgKind::Token,
+            CommandArgCardinality::Required,
+        ),
+    ]);
     let context = CommandCompletionContext {
         contextual_candidates: BTreeMap::from([(
             "targets".to_string(),
@@ -2683,30 +2759,24 @@ fn contextual_candidates_replace_full_quoted_tokens_and_strictly_reparse() {
 
 #[test]
 fn segmented_context_completion_advances_boundaries_and_keeps_flat_sources() {
-    let choose = command_spec(
-        "/choose",
-        &[],
-        "/choose <target> <payload>",
-        "choose a target",
-        vec![
-            arg_with_source(
-                "target",
-                CommandArgKind::Token,
-                CommandArgCardinality::Required,
-                Some(CommandCandidateSource::Context {
-                    key: "targets".to_string(),
-                }),
-            ),
-            arg_with_source(
-                "payload",
-                CommandArgKind::Token,
-                CommandArgCardinality::Required,
-                Some(CommandCandidateSource::Context {
-                    key: "profiles".to_string(),
-                }),
-            ),
-        ],
-    );
+    let choose = command_spec("/choose", &[], "choose a target", vec![
+        arg_with_source(
+            "target",
+            CommandArgKind::Token,
+            CommandArgCardinality::Required,
+            Some(CommandCandidateSource::Context {
+                key: "targets".to_string(),
+            }),
+        ),
+        arg_with_source(
+            "payload",
+            CommandArgKind::Token,
+            CommandArgCardinality::Required,
+            Some(CommandCandidateSource::Context {
+                key: "profiles".to_string(),
+            }),
+        ),
+    ]);
     let context = CommandCompletionContext {
         contextual_candidates: BTreeMap::from([
             (
@@ -2943,20 +3013,14 @@ fn segmented_context_completion_advances_boundaries_and_keeps_flat_sources() {
 
 #[test]
 fn segmented_completion_rejects_malformed_utf8_boundaries() {
-    let choose = command_spec(
-        "/choose",
-        &[],
-        "/choose <target>",
-        "choose a target",
-        vec![arg_with_source(
-            "target",
-            CommandArgKind::Token,
-            CommandArgCardinality::Required,
-            Some(CommandCandidateSource::Context {
-                key: "targets".to_string(),
-            }),
-        )],
-    );
+    let choose = command_spec("/choose", &[], "choose a target", vec![arg_with_source(
+        "target",
+        CommandArgKind::Token,
+        CommandArgCardinality::Required,
+        Some(CommandCandidateSource::Context {
+            key: "targets".to_string(),
+        }),
+    )]);
     let candidates = vec![
         SegmentedCandidate {
             value: "élan.星".to_string(),
@@ -3092,20 +3156,14 @@ fn model_catalog_projection_drives_staged_and_provider_completion() {
         ]
     );
 
-    let provider_spec = command_spec(
-        "/provider",
-        &[],
-        "/provider <provider>",
-        "select a provider",
-        vec![arg_with_source(
-            "provider",
-            CommandArgKind::Token,
-            CommandArgCardinality::Required,
-            Some(CommandCandidateSource::Context {
-                key: "model.providers".to_string(),
-            }),
-        )],
-    );
+    let provider_spec = command_spec("/provider", &[], "select a provider", vec![arg_with_source(
+        "provider",
+        CommandArgKind::Token,
+        CommandArgCardinality::Required,
+        Some(CommandCandidateSource::Context {
+            key: "model.providers".to_string(),
+        }),
+    )]);
     let context = CommandCompletionContext {
         contextual_candidates: BTreeMap::from([(
             "model.providers".to_string(),
@@ -3128,20 +3186,14 @@ fn model_catalog_projection_drives_staged_and_provider_completion() {
         .iter()
         .any(|candidate| candidate.insert_text == "north"));
 
-    let target_spec = command_spec(
-        "/target",
-        &[],
-        "/target <model>",
-        "select a model",
-        vec![arg_with_source(
-            "model",
-            CommandArgKind::Token,
-            CommandArgCardinality::Required,
-            Some(CommandCandidateSource::Context {
-                key: "model.specs".to_string(),
-            }),
-        )],
-    );
+    let target_spec = command_spec("/target", &[], "select a model", vec![arg_with_source(
+        "model",
+        CommandArgKind::Token,
+        CommandArgCardinality::Required,
+        Some(CommandCandidateSource::Context {
+            key: "model.specs".to_string(),
+        }),
+    )]);
     let input = "/target north/";
     let model_stage = complete_input_with_catalog(
         input,
@@ -3321,20 +3373,14 @@ fn custom_thinking_levels_are_safely_replaced_in_staged_and_csv_completion() {
     let catalog = model_catalog_completion_candidates(&snapshot);
     let context = CommandCompletionContext::default();
 
-    let target_spec = command_spec(
-        "/target",
-        &[],
-        "/target <model>",
-        "select a model",
-        vec![arg_with_source(
-            "model",
-            CommandArgKind::Token,
-            CommandArgCardinality::Required,
-            Some(CommandCandidateSource::Context {
-                key: "model.specs".to_string(),
-            }),
-        )],
-    );
+    let target_spec = command_spec("/target", &[], "select a model", vec![arg_with_source(
+        "model",
+        CommandArgKind::Token,
+        CommandArgCardinality::Required,
+        Some(CommandCandidateSource::Context {
+            key: "model.specs".to_string(),
+        }),
+    )]);
     let input = "/target north/";
     let staged = complete_input_with_catalog(
         input,
@@ -3395,20 +3441,14 @@ fn custom_thinking_levels_are_safely_replaced_in_staged_and_csv_completion() {
         Some(ThinkingLevel::Custom(custom.to_string()))
     );
 
-    let fallback_spec = command_spec(
-        "/fallbacks",
-        &[],
-        "/fallbacks <specs>",
-        "select fallback models",
-        vec![arg_with_source(
-            "specs",
-            CommandArgKind::Token,
-            CommandArgCardinality::Required,
-            Some(CommandCandidateSource::Context {
-                key: "model.specs.csv".to_string(),
-            }),
-        )],
-    );
+    let fallback_spec = command_spec("/fallbacks", &[], "select fallback models", vec![arg_with_source(
+        "specs",
+        CommandArgKind::Token,
+        CommandArgCardinality::Required,
+        Some(CommandCandidateSource::Context {
+            key: "model.specs.csv".to_string(),
+        }),
+    )]);
     let input = "/fallbacks north/old:default,north/llm-星:";
     let levels = complete_input_with_catalog(
         input,
@@ -3452,20 +3492,14 @@ fn custom_thinking_levels_are_safely_replaced_in_staged_and_csv_completion() {
 #[test]
 fn csv_completion_preserves_quoted_escaped_suffix_and_utf8_items() {
     let catalog = model_catalog_completion_candidates(&completion_catalog());
-    let fallback_spec = command_spec_with_alternatives(
-        "/fallbacks",
-        &[],
-        "/fallbacks <specs>",
-        "select fallback models",
-        vec![vec![arg_with_source(
-            "specs",
-            CommandArgKind::Token,
-            CommandArgCardinality::Required,
-            Some(CommandCandidateSource::Context {
-                key: "model.specs.csv".to_string(),
-            }),
-        )]],
-    );
+    let fallback_spec = command_spec_with_alternatives("/fallbacks", &[], "select fallback models", vec![vec![arg_with_source(
+        "specs",
+        CommandArgKind::Token,
+        CommandArgCardinality::Required,
+        Some(CommandCandidateSource::Context {
+            key: "model.specs.csv".to_string(),
+        }),
+    )]]);
     let context = CommandCompletionContext::default();
 
     let input = "/fallbacks \"north/old:default,north/llm-星:high,north/plain:auto\"";
@@ -3612,27 +3646,21 @@ fn csv_completion_preserves_quoted_escaped_suffix_and_utf8_items() {
 #[test]
 fn csv_clear_literal_and_segmented_sources_keep_grammar_slots_distinct() {
     let catalog = model_catalog_completion_candidates(&completion_catalog());
-    let command = command_spec_with_alternatives(
-        "/fallbacks",
-        &[],
-        "/fallbacks <clear|specs>",
-        "select fallback models",
-        vec![
-            vec![arg(
-                "clear",
-                    literal("clear", "Clear fallback model overrides"),
-                CommandArgCardinality::Required,
-            )],
-            vec![arg_with_source(
-                "specs",
-                CommandArgKind::Token,
-                CommandArgCardinality::Required,
-                Some(CommandCandidateSource::Context {
-                    key: "model.specs.csv".to_string(),
-                }),
-            )],
-        ],
-    );
+    let command = command_spec_with_alternatives("/fallbacks", &[], "select fallback models", vec![
+        vec![arg(
+            "clear",
+                literal("clear", "Clear fallback model overrides"),
+            CommandArgCardinality::Required,
+        )],
+        vec![arg_with_source(
+            "specs",
+            CommandArgKind::Token,
+            CommandArgCardinality::Required,
+            Some(CommandCandidateSource::Context {
+                key: "model.specs.csv".to_string(),
+            }),
+        )],
+    ]);
     let input = "/fallbacks cl";
     let result = complete_input_with_catalog(
         input,
@@ -3704,20 +3732,14 @@ fn csv_clear_literal_and_segmented_sources_keep_grammar_slots_distinct() {
 #[test]
 fn csv_completion_preserves_item_whitespace_inside_quoted_tokens() {
     let catalog = model_catalog_completion_candidates(&completion_catalog());
-    let fallback_spec = command_spec(
-        "/fallbacks",
-        &[],
-        "/fallbacks <specs>",
-        "select fallback models",
-        vec![arg_with_source(
-            "specs",
-            CommandArgKind::Token,
-            CommandArgCardinality::Required,
-            Some(CommandCandidateSource::Context {
-                key: "model.specs.csv".to_string(),
-            }),
-        )],
-    );
+    let fallback_spec = command_spec("/fallbacks", &[], "select fallback models", vec![arg_with_source(
+        "specs",
+        CommandArgKind::Token,
+        CommandArgCardinality::Required,
+        Some(CommandCandidateSource::Context {
+            key: "model.specs.csv".to_string(),
+        }),
+    )]);
     let input =
         "/fallbacks \"north/old:default,  north/llm-星:high  ,north/plain:auto\"";
     let prefix = "north/llm-星:";
@@ -3758,20 +3780,14 @@ fn csv_completion_preserves_item_whitespace_inside_quoted_tokens() {
 
 #[test]
 fn list_completion_rejects_separator_candidates_only_for_list_sources() {
-    let command = command_spec(
-        "/choose",
-        &[],
-        "/choose <target>",
-        "choose a target",
-        vec![arg_with_source(
-            "target",
-            CommandArgKind::Token,
-            CommandArgCardinality::Required,
-            Some(CommandCandidateSource::Context {
-                key: "targets".to_string(),
-            }),
-        )],
-    );
+    let command = command_spec("/choose", &[], "choose a target", vec![arg_with_source(
+        "target",
+        CommandArgKind::Token,
+        CommandArgCardinality::Required,
+        Some(CommandCandidateSource::Context {
+            key: "targets".to_string(),
+        }),
+    )]);
     let candidates = vec![SegmentedCandidate {
         value: "alpha,beta".to_string(),
         boundaries: Vec::new(),
@@ -3812,30 +3828,24 @@ fn list_completion_rejects_separator_candidates_only_for_list_sources() {
 #[test]
 fn catalog_multi_source_wrapper_keeps_config_path_completion_unchanged() {
     let catalog = model_catalog_completion_candidates(&completion_catalog());
-    let config = command_spec_with_alternatives(
-        "/config",
-        &[],
-        "/config show [path]",
-        "inspect configuration",
+    let config = command_spec_with_alternatives("/config", &[], "inspect configuration", vec![
+        vec![],
         vec![
-            vec![],
-            vec![
-                arg(
-                    "action",
-                    literal("show", "Show configuration values"),
-                    CommandArgCardinality::Required,
-                ),
-                arg_with_source(
-                    "path",
-                    CommandArgKind::Token,
-                    CommandArgCardinality::Optional,
-                    Some(CommandCandidateSource::Context {
-                        key: "config_paths".to_string(),
-                    }),
-                ),
-            ],
+            arg(
+                "action",
+                literal("show", "Show configuration values"),
+                CommandArgCardinality::Required,
+            ),
+            arg_with_source(
+                "path",
+                CommandArgKind::Token,
+                CommandArgCardinality::Optional,
+                Some(CommandCandidateSource::Context {
+                    key: "config_paths".to_string(),
+                }),
+            ),
         ],
-    );
+    ]);
     let config_paths = [SegmentedCandidate {
         value: "models.default_provider".to_string(),
         boundaries: vec![SegmentBoundary {
@@ -3871,69 +3881,33 @@ fn catalog_multi_source_wrapper_keeps_config_path_completion_unchanged() {
 
 #[test]
 fn registry_requires_safe_static_metadata_on_both_routes() {
-    let blank_summary = command_spec(
-        "/blank-summary",
-        &[],
-        "/blank-summary",
-        " \t",
-        Vec::new(),
-    );
+    let blank_summary = command_spec("/blank-summary", &[], " \t", Vec::new());
     assert_registration_rejects_both_routes(blank_summary);
 
-    let control_summary = command_spec(
-        "/control-summary",
-        &[],
-        "/control-summary",
-        "safe\nsummary",
-        Vec::new(),
-    );
+    let control_summary = command_spec("/control-summary", &[], "safe\nsummary", Vec::new());
     assert_registration_rejects_both_routes(control_summary);
 
-    let blank_literal = command_spec(
-        "/blank-literal",
-        &[],
-        "/blank-literal <action>",
-        "run an operation",
-        vec![arg(
-            "action",
-            literal("run", " \t"),
-            CommandArgCardinality::Required,
-        )],
-    );
+    let blank_literal = command_spec("/blank-literal", &[], "run an operation", vec![arg(
+        "action",
+        literal("run", " \t"),
+        CommandArgCardinality::Required,
+    )]);
     assert_registration_rejects_both_routes(blank_literal);
 
-    let control_choice = command_spec(
-        "/control-choice",
-        &[],
-        "/control-choice <action>",
-        "run an operation",
-        vec![arg(
-            "action",
-            choice(&[("run", "Run safely"), ("stop", "Stop\nsafely")]),
-            CommandArgCardinality::Required,
-        )],
-    );
+    let control_choice = command_spec("/control-choice", &[], "run an operation", vec![arg(
+        "action",
+        choice(&[("run", "Run safely"), ("stop", "Stop\nsafely")]),
+        CommandArgCardinality::Required,
+    )]);
     assert_registration_rejects_both_routes(control_choice);
 
-    let mut control_option = command_spec(
-        "/control-option",
-        &[],
-        "/control-option",
-        "configure an option",
-        Vec::new(),
-    );
+    let mut control_option = command_spec("/control-option", &[], "configure an option", Vec::new());
     control_option.grammar.alternatives[0].options =
         vec![flag_option("verbose", "verbose", Some('v'), false)];
     control_option.grammar.alternatives[0].options[0].description = "Enable\nverbose".to_string();
     assert_registration_rejects_both_routes(control_option);
 
-    let mut blank_option_value = command_spec(
-        "/blank-option-value",
-        &[],
-        "/blank-option-value",
-        "configure an option value",
-        Vec::new(),
-    );
+    let mut blank_option_value = command_spec("/blank-option-value", &[], "configure an option value", Vec::new());
     blank_option_value.grammar.alternatives[0].options = vec![value_option(
         "mode",
         "mode",
@@ -3947,26 +3921,14 @@ fn registry_requires_safe_static_metadata_on_both_routes() {
 
 #[test]
 fn registry_rejects_duplicate_choice_values_on_both_routes() {
-    let duplicate_positional = command_spec(
-        "/duplicate-choice",
-        &[],
-        "/duplicate-choice <mode>",
-        "select a mode",
-        vec![arg(
-            "mode",
-            choice(&[("same", "First meaning"), ("same", "Second meaning")]),
-            CommandArgCardinality::Required,
-        )],
-    );
+    let duplicate_positional = command_spec("/duplicate-choice", &[], "select a mode", vec![arg(
+        "mode",
+        choice(&[("same", "First meaning"), ("same", "Second meaning")]),
+        CommandArgCardinality::Required,
+    )]);
     assert_registration_rejects_both_routes(duplicate_positional);
 
-    let mut duplicate_option_value = command_spec(
-        "/duplicate-option-choice",
-        &[],
-        "/duplicate-option-choice",
-        "select a mode",
-        Vec::new(),
-    );
+    let mut duplicate_option_value = command_spec("/duplicate-option-choice", &[], "select a mode", Vec::new());
     duplicate_option_value.grammar.alternatives[0].options = vec![value_option(
         "mode",
         "mode",
@@ -3994,13 +3956,7 @@ fn command_metadata_json_requires_descriptions_and_rejects_blank_values() {
     }))
     .is_err());
 
-    let mut missing_summary = serde_json::to_value(command_spec(
-        "/missing-summary",
-        &[],
-        "/missing-summary",
-        "summary",
-        Vec::new(),
-    ))
+    let mut missing_summary = serde_json::to_value(command_spec("/missing-summary", &[], "summary", Vec::new()))
     .expect("command spec must serialize");
     missing_summary
         .as_object_mut()
@@ -4014,26 +3970,14 @@ fn command_metadata_json_requires_descriptions_and_rejects_blank_values() {
         "description": " \t"
     }))
     .expect("blank metadata remains representable on the wire");
-    let spec = command_spec(
-        "/json-blank-literal",
-        &[],
-        "/json-blank-literal <action>",
-        "run an operation",
-        vec![arg(
-            "action",
-            blank_literal,
-            CommandArgCardinality::Required,
-        )],
-    );
+    let spec = command_spec("/json-blank-literal", &[], "run an operation", vec![arg(
+        "action",
+        blank_literal,
+        CommandArgCardinality::Required,
+    )]);
     assert_registration_rejects_both_routes(spec);
 
-    let mut blank_summary = serde_json::to_value(command_spec(
-        "/json-blank-summary",
-        &[],
-        "/json-blank-summary",
-        "summary",
-        Vec::new(),
-    ))
+    let mut blank_summary = serde_json::to_value(command_spec("/json-blank-summary", &[], "summary", Vec::new()))
     .expect("command spec must serialize");
     blank_summary["summary"] = json!(" \t");
     let spec = serde_json::from_value(blank_summary)
@@ -4050,17 +3994,11 @@ fn command_metadata_json_requires_descriptions_and_rejects_blank_values() {
 
 #[test]
 fn completion_preserves_literal_and_choice_descriptions() {
-    let literal_spec = command_spec(
-        "/literal",
-        &[],
-        "/literal apply",
-        "apply an operation",
-        vec![arg(
-            "operation",
-            literal("apply", "Apply the operation"),
-            CommandArgCardinality::Required,
-        )],
-    );
+    let literal_spec = command_spec("/literal", &[], "apply an operation", vec![arg(
+        "operation",
+        literal("apply", "Apply the operation"),
+        CommandArgCardinality::Required,
+    )]);
     let input = "/literal a";
     let literal_result = complete_input(
         input,
@@ -4076,17 +4014,11 @@ fn completion_preserves_literal_and_choice_descriptions() {
         "Apply the operation"
     );
 
-    let choice_spec = command_spec(
-        "/choice",
-        &[],
-        "/choice <format>",
-        "select an output format",
-        vec![arg(
-            "format",
-            choice(&[("brief", "Use brief output"), ("full", "Use full output")]),
-            CommandArgCardinality::Required,
-        )],
-    );
+    let choice_spec = command_spec("/choice", &[], "select an output format", vec![arg(
+        "format",
+        choice(&[("brief", "Use brief output"), ("full", "Use full output")]),
+        CommandArgCardinality::Required,
+    )]);
     let input = "/choice ";
     let choice_result = complete_input(
         input,
@@ -4107,27 +4039,21 @@ fn completion_preserves_literal_and_choice_descriptions() {
 
 #[test]
 fn completion_ignores_undescribed_dynamic_collisions_before_deduplication() {
-    let spec = command_spec_with_alternatives(
-        "/choose",
-        &[],
-        "/choose <target>",
-        "choose a target",
-        vec![
-            vec![arg_with_source(
-                "target",
-                CommandArgKind::Token,
-                CommandArgCardinality::Required,
-                Some(CommandCandidateSource::Context {
-                    key: "targets".to_string(),
-                }),
-            )],
-            vec![arg(
-                "target",
-                literal("clear", "Clear fallback model overrides"),
-                CommandArgCardinality::Required,
-            )],
-        ],
-    );
+    let spec = command_spec_with_alternatives("/choose", &[], "choose a target", vec![
+        vec![arg_with_source(
+            "target",
+            CommandArgKind::Token,
+            CommandArgCardinality::Required,
+            Some(CommandCandidateSource::Context {
+                key: "targets".to_string(),
+            }),
+        )],
+        vec![arg(
+            "target",
+            literal("clear", "Clear fallback model overrides"),
+            CommandArgCardinality::Required,
+        )],
+    ]);
     let context = serde_json::from_value::<CommandCompletionContext>(json!({
         "contextual_candidates": {
             "targets": [
@@ -4150,24 +4076,18 @@ fn completion_ignores_undescribed_dynamic_collisions_before_deduplication() {
 
 #[test]
 fn command_input_policy_uses_matching_alternatives_and_conservative_fallbacks() {
-    let mut operate = command_spec_with_alternatives(
-        "/operate",
-        &["/o"],
-        "/operate <operation>",
-        "operate",
-        vec![
-            vec![arg(
-                "operation",
-                literal("inspect", "Inspect without changes"),
-                CommandArgCardinality::Required,
-            )],
-            vec![arg(
-                "operation",
-                literal("change", "Change persistent state"),
-                CommandArgCardinality::Required,
-            )],
-        ],
-    );
+    let mut operate = command_spec_with_alternatives("/operate", &["/o"], "operate", vec![
+        vec![arg(
+            "operation",
+            literal("inspect", "Inspect without changes"),
+            CommandArgCardinality::Required,
+        )],
+        vec![arg(
+            "operation",
+            literal("change", "Change persistent state"),
+            CommandArgCardinality::Required,
+        )],
+    ]);
     operate.input_policy = CommandInputPolicy {
         history: CommandHistory::Process,
         echo: true,
@@ -4242,17 +4162,11 @@ fn command_input_policy_uses_matching_alternatives_and_conservative_fallbacks() 
         CommandInputPolicy::default()
     );
 
-    let mut alpha = command_spec(
-        "/alpha",
-        &["/al"],
-        "/alpha <value>",
-        "alpha",
-        vec![arg(
-            "value",
-            CommandArgKind::Token,
-            CommandArgCardinality::Required,
-        )],
-    );
+    let mut alpha = command_spec("/alpha", &["/al"], "alpha", vec![arg(
+        "value",
+        CommandArgKind::Token,
+        CommandArgCardinality::Required,
+    )]);
     alpha.input_policy = CommandInputPolicy {
         history: CommandHistory::Process,
         echo: true,
@@ -4261,33 +4175,21 @@ fn command_input_policy_uses_matching_alternatives_and_conservative_fallbacks() 
         history: CommandHistory::Persistent,
         echo: true,
     });
-    let mut beta = command_spec(
-        "/beta",
-        &["/alpine"],
-        "/beta <operation>",
-        "beta",
-        vec![arg(
-            "operation",
-            literal("run", "Run the operation"),
-            CommandArgCardinality::Required,
-        )],
-    );
+    let mut beta = command_spec("/beta", &["/alpine"], "beta", vec![arg(
+        "operation",
+        literal("run", "Run the operation"),
+        CommandArgCardinality::Required,
+    )]);
     beta.input_policy = CommandInputPolicy::default();
     beta.grammar.alternatives[0].input_policy = Some(CommandInputPolicy {
         history: CommandHistory::Process,
         echo: false,
     });
-    let mut alpine = command_spec(
-        "/alpine",
-        &[],
-        "/alpine <operation>",
-        "alpine",
-        vec![arg(
-            "operation",
-            literal("run", "Run the operation"),
-            CommandArgCardinality::Required,
-        )],
-    );
+    let mut alpine = command_spec("/alpine", &[], "alpine", vec![arg(
+        "operation",
+        literal("run", "Run the operation"),
+        CommandArgCardinality::Required,
+    )]);
     alpine.grammar.alternatives[0].input_policy = Some(CommandInputPolicy {
         history: CommandHistory::None,
         echo: true,
@@ -4322,7 +4224,7 @@ fn command_input_policy_dtos_default_and_omit_default_wire_metadata() {
         json!("process")
     );
 
-    let spec = command_spec("/policy", &[], "/policy", "policy", Vec::new());
+    let spec = command_spec("/policy", &[], "policy", Vec::new());
     let encoded = serde_json::to_value(&spec).expect("default spec must serialize");
     assert!(encoded.get("input_policy").is_none());
     assert!(encoded["grammar"]["alternatives"][0]
@@ -4359,6 +4261,15 @@ fn command_input_policy_dtos_default_and_omit_default_wire_metadata() {
 
 #[test]
 fn command_dtos_roundtrip_and_serialize_the_grammar_descriptor_shape() {
+    let mut target = arg_with_source(
+        "target",
+        CommandArgKind::Token,
+        CommandArgCardinality::Optional,
+        Some(CommandCandidateSource::Context {
+            key: "targets".to_string(),
+        }),
+    );
+    target.syntax_label = Some("target-spec".to_string());
     let grammar = CommandGrammar {
         alternatives: vec![rcode_protocol::CommandAlternative {
             arguments: vec![
@@ -4367,14 +4278,7 @@ fn command_dtos_roundtrip_and_serialize_the_grammar_descriptor_shape() {
                     literal("apply", "Apply the operation"),
                     CommandArgCardinality::Required,
                 ),
-                arg_with_source(
-                    "target",
-                    CommandArgKind::Token,
-                    CommandArgCardinality::Optional,
-                    Some(CommandCandidateSource::Context {
-                        key: "targets".to_string(),
-                    }),
-                ),
+                target,
                 arg(
                     "items",
                     CommandArgKind::Token,
@@ -4388,16 +4292,17 @@ fn command_dtos_roundtrip_and_serialize_the_grammar_descriptor_shape() {
     let spec = CommandSpec {
         name: "/dispatch".to_string(),
         aliases: vec!["/d".to_string()],
-        usage: "/dispatch apply [target] [items...]".to_string(),
         summary: "dispatch a request".to_string(),
         grammar: grammar.clone(),
         input_policy: CommandInputPolicy::default(),
     };
+    assert_eq!(spec.usage(), "/dispatch apply [<target-spec>] [<items>...]");
     assert_roundtrip(grammar);
     assert_roundtrip(spec.clone());
     let encoded_spec = serde_json::to_value(&spec).expect("spec must serialize");
     assert_eq!(encoded_spec["summary"], json!("dispatch a request"));
     assert_eq!(encoded_spec["aliases"], json!(["/d"]));
+    assert!(encoded_spec.get("usage").is_none());
     assert!(encoded_spec["grammar"]["alternatives"][0]
         .get("options")
         .is_none());
@@ -4417,6 +4322,7 @@ fn command_dtos_roundtrip_and_serialize_the_grammar_descriptor_shape() {
         encoded_spec["grammar"]["alternatives"][0]["arguments"][1],
         json!({
             "name": "target",
+            "syntax_label": "target-spec",
             "kind": {"kind": "token"},
             "cardinality": "optional",
             "candidate_source": {"kind": "context", "key": "targets"}
@@ -4475,23 +4381,25 @@ fn command_dtos_roundtrip_and_serialize_the_grammar_descriptor_shape() {
         preceding_positional_count: 2,
     });
 
-    let no_aliases = command_spec("/help", &[], "/help", "show this help", Vec::new());
+    let no_aliases = command_spec("/help", &[], "show this help", Vec::new());
     assert!(serde_json::to_value(no_aliases)
         .expect("spec must serialize")
         .get("aliases")
         .is_none());
-    assert!(serde_json::to_value(CommandArgSpec {
+    let plain_arg = serde_json::to_value(CommandArgSpec {
         name: "plain".to_string(),
+        syntax_label: None,
         kind: CommandArgKind::Token,
         cardinality: CommandArgCardinality::Required,
         candidate_source: None,
         raw_syntax: None,
     })
-    .expect("argument spec must serialize")
-    .get("candidate_source")
-    .is_none());
+    .expect("argument spec must serialize");
+    assert!(plain_arg.get("candidate_source").is_none());
+    assert!(plain_arg.get("syntax_label").is_none());
     let raw_syntax_value = serde_json::to_value(CommandArgSpec {
         name: "value".to_string(),
+        syntax_label: Some("raw TOML".to_string()),
         kind: CommandArgKind::RawRemainder,
         cardinality: CommandArgCardinality::Required,
         candidate_source: None,
@@ -4746,20 +4654,14 @@ fn input_source(value: &str) -> CommandInputSource {
 }
 
 fn input_source_spec(name: &str, aliases: &[&str], history: CommandHistory) -> CommandSpec {
-    let mut spec = command_spec(
-        name,
-        aliases,
-        "/command <target>",
-        "complete a target",
-        vec![arg_with_source(
-            "target",
-            CommandArgKind::Token,
-            CommandArgCardinality::Required,
-            Some(CommandCandidateSource::Context {
-                key: "targets".to_string(),
-            }),
-        )],
-    );
+    let mut spec = command_spec(name, aliases, "complete a target", vec![arg_with_source(
+        "target",
+        CommandArgKind::Token,
+        CommandArgCardinality::Required,
+        Some(CommandCandidateSource::Context {
+            key: "targets".to_string(),
+        }),
+    )]);
     spec.input_policy.history = history;
     spec
 }
@@ -5088,16 +4990,10 @@ fn raw_syntax_spec() -> CommandSpec {
         source_key: "config_values".to_string(),
         key_argument: "path".to_string(),
     });
-    command_spec(
-        "/raw",
-        &[],
-        "/raw <path> <value>",
-        "complete static embedded syntax",
-        vec![
-            arg("path", CommandArgKind::Token, CommandArgCardinality::Required),
-            value,
-        ],
-    )
+    command_spec("/raw", &[], "complete static embedded syntax", vec![
+        arg("path", CommandArgKind::Token, CommandArgCardinality::Required),
+        value,
+    ])
 }
 
 fn raw_syntax_source() -> CommandRawSyntaxSource {
@@ -5464,16 +5360,10 @@ fn raw_syntax_descriptor_validation_rejects_malformed_opt_in() {
     });
     assert_protocol_error(
         registry
-            .register(Arc::new(RecordingCommand::new(command_spec(
-                "/bad-token",
-                &[],
-                "/bad-token <path> <value>",
-                "invalid raw syntax",
-                vec![
-                    arg("path", CommandArgKind::Token, CommandArgCardinality::Required),
-                    token_value,
-                ],
-            ))))
+            .register(Arc::new(RecordingCommand::new(command_spec("/bad-token", &[], "invalid raw syntax", vec![
+                arg("path", CommandArgKind::Token, CommandArgCardinality::Required),
+                token_value,
+            ]))))
             .expect_err("raw syntax on a token argument must be rejected"),
         &[],
     );
@@ -5495,16 +5385,10 @@ fn raw_syntax_descriptor_validation_rejects_malformed_opt_in() {
         });
         assert_protocol_error(
             registry
-                .register(Arc::new(RecordingCommand::new(command_spec(
-                    name,
-                    &[],
-                    "/bad <path> <value>",
-                    "invalid raw syntax",
-                    vec![
-                        arg("path", CommandArgKind::Token, CommandArgCardinality::Required),
-                        value,
-                    ],
-                ))))
+                .register(Arc::new(RecordingCommand::new(command_spec(name, &[], "invalid raw syntax", vec![
+                    arg("path", CommandArgKind::Token, CommandArgCardinality::Required),
+                    value,
+                ]))))
                 .expect_err("malformed raw syntax metadata must be rejected"),
             &[],
         );
@@ -5521,16 +5405,10 @@ fn raw_syntax_descriptor_validation_rejects_malformed_opt_in() {
     });
     assert_protocol_error(
         registry
-            .register(Arc::new(RecordingCommand::new(command_spec(
-                "/bad-free",
-                &[],
-                "/bad-free <path> <value>",
-                "invalid raw syntax",
-                vec![
-                    arg("path", CommandArgKind::Token, CommandArgCardinality::Required),
-                    free_text,
-                ],
-            ))))
+            .register(Arc::new(RecordingCommand::new(command_spec("/bad-free", &[], "invalid raw syntax", vec![
+                arg("path", CommandArgKind::Token, CommandArgCardinality::Required),
+                free_text,
+            ]))))
             .expect_err("raw syntax on free text must be rejected"),
         &[],
     );
@@ -5708,17 +5586,11 @@ impl CallerCommand for TerminalCallerCommand {
 fn caller_terminal_reload_requires_matching_root_source_and_rejects_extra_context() {
     let registry = CommandRegistry::new();
     let command = Arc::new(TerminalCallerCommand {
-        spec: command_spec(
-            "/term",
-            &[],
-            "/term <action>",
-            "exercise caller terminals",
-            vec![arg(
-                "action",
-                CommandArgKind::Token,
-                CommandArgCardinality::Required,
-            )],
-        ),
+        spec: command_spec("/term", &[], "exercise caller terminals", vec![arg(
+            "action",
+            CommandArgKind::Token,
+            CommandArgCardinality::Required,
+        )]),
         operations: Mutex::new(Vec::new()),
         confirmations: Mutex::new(0),
     });

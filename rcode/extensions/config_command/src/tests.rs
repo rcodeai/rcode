@@ -393,7 +393,7 @@ fn segmented_completion_preserves_leaf_and_navigation_descriptions() {
 
     let actions = complete_config_paths("/config s", &sources).unwrap();
     assert_eq!(
-        completion_candidate(&actions, "show").description,
+        completion_candidate(&actions, "show [<path>]").description,
         "show safe configuration settings"
     );
     assert_eq!(
@@ -401,17 +401,17 @@ fn segmented_completion_preserves_leaf_and_navigation_descriptions() {
         "show configuration status"
     );
     assert_eq!(
-        completion_candidate(&actions, "save").description,
+        completion_candidate(&actions, "save [confirm]").description,
         "save accepted changes to the active configuration file"
     );
     let set = complete_config_paths("/config se", &sources).unwrap();
     assert_eq!(
-        completion_candidate(&set, "set").description,
+        completion_candidate(&set, "set <path> <raw TOML>").description,
         "set a temporary configuration override"
     );
     let unset = complete_config_paths("/config u", &sources).unwrap();
     assert_eq!(
-        completion_candidate(&unset, "unset").description,
+        completion_candidate(&unset, "unset <path>").description,
         "remove a temporary configuration override"
     );
     let confirm = complete_config_paths("/config save c", &sources).unwrap();

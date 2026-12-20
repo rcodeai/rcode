@@ -4459,7 +4459,6 @@ async fn tui_late_shared_alias_policy_gates_echo_and_preserves_history_bytes() {
         .expect("local exit grammar exists");
     presentation_spec.name = "/presentation".to_string();
     presentation_spec.aliases.clear();
-    presentation_spec.usage = "/presentation".to_string();
     registry
         .register(Arc::new(PresentedCommand {
             spec: presentation_spec,
@@ -4663,13 +4662,13 @@ impl GenericHistoryInputCaller {
             spec: CommandSpec {
                 name: name.to_string(),
                 aliases: Vec::new(),
-                usage: format!("{name} set <field> <value>"),
                 summary: "store a value".to_string(),
                 grammar: rcode_protocol::CommandGrammar {
                     alternatives: vec![rcode_protocol::CommandAlternative {
                         arguments: vec![
                             rcode_protocol::CommandArgSpec {
                                 name: "action".to_string(),
+                                syntax_label: None,
                                 kind: rcode_protocol::CommandArgKind::Literal {
                                     value: "set".to_string(),
                                     description: "store a value".to_string(),
@@ -4680,6 +4679,7 @@ impl GenericHistoryInputCaller {
                             },
                             rcode_protocol::CommandArgSpec {
                                 name: "field".to_string(),
+                                syntax_label: None,
                                 kind: rcode_protocol::CommandArgKind::Token,
                                 cardinality: rcode_protocol::CommandArgCardinality::Required,
                                 candidate_source: Some(
@@ -4691,6 +4691,7 @@ impl GenericHistoryInputCaller {
                             },
                             rcode_protocol::CommandArgSpec {
                                 name: "value".to_string(),
+                                syntax_label: None,
                                 kind: rcode_protocol::CommandArgKind::RawRemainder,
                                 cardinality: rcode_protocol::CommandArgCardinality::Required,
                                 candidate_source: None,
@@ -4811,7 +4812,6 @@ fn generic_confirmation_spec() -> CommandSpec {
     CommandSpec {
         name: "/approve".to_string(),
         aliases: Vec::new(),
-        usage: "/approve [confirm]".to_string(),
         summary: "preview or confirm a generic operation".to_string(),
         grammar: rcode_protocol::CommandGrammar {
             alternatives: vec![
@@ -4823,6 +4823,7 @@ fn generic_confirmation_spec() -> CommandSpec {
                 rcode_protocol::CommandAlternative {
                     arguments: vec![rcode_protocol::CommandArgSpec {
                         name: "confirm".to_string(),
+                        syntax_label: None,
                         kind: rcode_protocol::CommandArgKind::Choice {
                             values: vec![rcode_protocol::CommandChoice {
                                 value: "confirm".to_string(),
@@ -4945,7 +4946,6 @@ async fn caller_confirmation_is_bound_to_command_origin_and_displayed_generation
         .expect("generic caller command registers");
     let mut other_spec = generic_confirmation_spec();
     other_spec.name = "/other-approve".to_string();
-    other_spec.usage = "/other-approve [confirm]".to_string();
     registry
         .register_caller(Arc::new(GenericConfirmationCommand {
             spec: other_spec,

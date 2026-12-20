@@ -1375,6 +1375,7 @@ impl CallerFixtureCommand {
             .map(|action| CommandAlternative {
                 arguments: vec![CommandArgSpec {
                     name: "action".to_string(),
+                    syntax_label: None,
                     kind: CommandArgKind::Literal {
                         value: action.to_string(),
                         description: format!("Run the {action} caller fixture action"),
@@ -1390,6 +1391,7 @@ impl CallerFixtureCommand {
         alternatives.push(CommandAlternative {
             arguments: vec![CommandArgSpec {
                 name: "action".to_string(),
+                syntax_label: None,
                 kind: CommandArgKind::Token,
                 cardinality: CommandArgCardinality::Required,
                 candidate_source: Some(CommandCandidateSource::Context {
@@ -1404,7 +1406,6 @@ impl CallerFixtureCommand {
             spec: CommandSpec {
                 name: name.to_string(),
                 aliases: vec![alias.to_string()],
-                usage: format!("{name} <action>"),
                 summary: "private caller-bound fixture".to_string(),
                 grammar: CommandGrammar { alternatives },
                 input_policy: Default::default(),
@@ -1582,6 +1583,7 @@ impl CallerReloadFixtureCommand {
             .map(|action| CommandAlternative {
                 arguments: vec![CommandArgSpec {
                     name: "action".to_string(),
+                    syntax_label: None,
                     kind: CommandArgKind::Literal {
                         value: action.to_string(),
                         description: format!("Run the {action} caller reload fixture action"),
@@ -1599,7 +1601,6 @@ impl CallerReloadFixtureCommand {
             spec: CommandSpec {
                 name: "/probe-reload".to_string(),
                 aliases: Vec::new(),
-                usage: "/probe-reload <action>".to_string(),
                 summary: "private caller reload fixture".to_string(),
                 grammar: CommandGrammar { alternatives },
                 input_policy: Default::default(),
@@ -1703,13 +1704,13 @@ impl RpcRawSyntaxCommand {
             spec: CommandSpec {
                 name: "/probe-raw".to_string(),
                 aliases: Vec::new(),
-                usage: "/probe-raw <path> <value>".to_string(),
                 summary: "raw syntax completion fixture".to_string(),
                 grammar: CommandGrammar {
                     alternatives: vec![CommandAlternative {
                         arguments: vec![
                             CommandArgSpec {
                                 name: "path".to_string(),
+                                syntax_label: None,
                                 kind: CommandArgKind::Token,
                                 cardinality: CommandArgCardinality::Required,
                                 candidate_source: Some(CommandCandidateSource::Context {
@@ -1719,6 +1720,7 @@ impl RpcRawSyntaxCommand {
                             },
                             CommandArgSpec {
                                 name: "value".to_string(),
+                                syntax_label: Some("raw value".to_string()),
                                 kind: CommandArgKind::RawRemainder,
                                 cardinality: CommandArgCardinality::Required,
                                 candidate_source: None,
@@ -2708,6 +2710,16 @@ fn assert_operation_envelope(response: &Value) -> &str {
     operation_id
 }
 
+fn assert_no_ansi(value: &Value, context: &str) {
+    let encoded = value.to_string();
+    assert!(
+        !encoded.contains('\u{1b}')
+            && !encoded.contains("\\u001b")
+            && !encoded.contains("\\u001B"),
+        "{context} must not contain ANSI escape bytes: {encoded}"
+    );
+}
+
 fn assert_fixed_error(response: &Value, code: i64, message: &str) {
     assert_eq!(response["error"]["code"], json!(code));
     assert_eq!(response["error"]["message"], json!(message));
@@ -3224,7 +3236,6 @@ async fn command_rpc_classifies_queries_and_actions_from_parsed_arguments() {
             spec: CommandSpec {
                 name: "/drop".to_string(),
                 aliases: Vec::new(),
-                usage: "/drop [<target> confirm | confirm]".to_string(),
                 summary: "drop a target or focus confirmation".to_string(),
                 grammar: CommandGrammar {
                     alternatives: vec![
@@ -3232,6 +3243,7 @@ async fn command_rpc_classifies_queries_and_actions_from_parsed_arguments() {
                             arguments: vec![
                                 CommandArgSpec {
                                     name: "target".to_string(),
+                                    syntax_label: None,
                                     kind: CommandArgKind::SessionId,
                                     cardinality: CommandArgCardinality::Required,
                                     candidate_source: Some(CommandCandidateSource::Sessions),
@@ -3239,6 +3251,7 @@ async fn command_rpc_classifies_queries_and_actions_from_parsed_arguments() {
                                 },
                                 CommandArgSpec {
                                     name: "confirmation".to_string(),
+                                    syntax_label: None,
                                     kind: CommandArgKind::Literal {
                                         value: "confirm".to_string(),
                                         description: "Confirm a drop action".to_string(),
@@ -3254,6 +3267,7 @@ async fn command_rpc_classifies_queries_and_actions_from_parsed_arguments() {
                         CommandAlternative {
                             arguments: vec![CommandArgSpec {
                                 name: "intent".to_string(),
+                                syntax_label: None,
                                 kind: CommandArgKind::Literal {
                                     value: "confirm".to_string(),
                                     description: "Confirm a drop action".to_string(),
@@ -3300,10 +3314,14 @@ async fn command_rpc_classifies_queries_and_actions_from_parsed_arguments() {
         .expect("command alternatives")
         .iter()
         .all(|alternative| alternative.get("input_policy").is_none()));
-    assert_eq!(
-        drop_spec["usage"],
-        json!("/drop [<target> confirm | confirm]")
-    );
+    assert!(drop_spec.get("usage").is_none());
+    for spec in specs {
+        assert!(
+            spec.get("usage").is_none(),
+            "command descriptors must not serialize usage: {spec}"
+        );
+        assert_no_ansi(spec, "command descriptor");
+    }
     assert_eq!(
         drop_spec["grammar"]["alternatives"][0]["arguments"][0],
         json!({
@@ -3312,6 +3330,12 @@ async fn command_rpc_classifies_queries_and_actions_from_parsed_arguments() {
             "cardinality": "required",
             "candidate_source": { "kind": "sessions" },
         })
+    );
+    assert!(
+        drop_spec["grammar"]["alternatives"][0]["arguments"][0]
+            .get("syntax_label")
+            .is_none(),
+        "absent syntax_label must be omitted from the wire"
     );
     assert_eq!(
         drop_spec["grammar"]["alternatives"][0]["arguments"][1]["kind"],
@@ -3354,9 +3378,33 @@ async fn command_rpc_classifies_queries_and_actions_from_parsed_arguments() {
         .find(|candidate| candidate["insert_text"] == json!("confirm"))
         .expect("literal completion candidate");
     assert_eq!(confirmation["description"], json!("Confirm a drop action"));
+    assert_no_ansi(&completion, "drop completion");
     assert!(candidates
         .iter()
         .any(|candidate| candidate["insert_text"] == json!(session_id)));
+
+    let root_completion_id = client
+        .send_request("command.complete", json!({ "input": "/" }))
+        .await;
+    let (root_completion, root_completion_notifications) = client
+        .read_until_response(root_completion_id)
+        .await;
+    assert!(root_completion_notifications.is_empty());
+    let drop_candidate = root_completion["result"]["candidates"]
+        .as_array()
+        .expect("root completion candidates")
+        .iter()
+        .find(|candidate| candidate["insert_text"] == json!("/drop"))
+        .expect("/drop command completion candidate");
+    assert_eq!(
+        drop_candidate["label"],
+        json!("/drop {<target>|confirm}")
+    );
+    assert_eq!(
+        drop_candidate["description"],
+        json!("drop a target or focus confirmation")
+    );
+    assert_no_ansi(&root_completion, "root command completion");
 
     let query_id = client
         .send_request(
@@ -3444,15 +3492,21 @@ async fn command_rpc_classifies_queries_and_actions_from_parsed_arguments() {
         .await;
     let (help, _) = client.read_until_response(help_id).await;
     assert!(help["result"].get("operation_id").is_none());
-    assert!(help["result"]["content"]
+    let help_content = help["result"]["content"]
         .as_str()
-        .expect("help content")
-        .contains("/drop [<target> confirm | confirm]"));
-
-    assert!(!help["result"]["content"]
-        .as_str()
-        .expect("help content")
-        .contains("/config"));
+        .expect("help content");
+    assert!(help_content.contains(
+        "  /drop — drop a target or focus confirmation\n    /drop <target> confirm\n    /drop confirm"
+    ));
+    assert_eq!(
+        help_content
+            .matches("drop a target or focus confirmation")
+            .count(),
+        1
+    );
+    assert!(!help_content.contains("[<target> confirm | confirm]"));
+    assert!(!help_content.contains('\u{1b}'));
+    assert!(!help_content.contains("/config"));
 
     scope.request_shutdown();
     finish_run(serve_task)
@@ -3479,12 +3533,12 @@ async fn idless_ordinary_action_command_runs_once_without_response() {
             spec: CommandSpec {
                 name: "/action".to_string(),
                 aliases: Vec::new(),
-                usage: "/action <target>".to_string(),
                 summary: "notification action fixture".to_string(),
                 grammar: CommandGrammar {
                     alternatives: vec![CommandAlternative {
                         arguments: vec![CommandArgSpec {
                             name: "target".to_string(),
+                            syntax_label: None,
                             kind: CommandArgKind::SessionId,
                             cardinality: CommandArgCardinality::Required,
                             candidate_source: Some(CommandCandidateSource::Sessions),
@@ -3581,12 +3635,12 @@ async fn accepted_streams_share_command_discovery_completion_help_and_execution(
             spec: CommandSpec {
                 name: "/probe".to_string(),
                 aliases: Vec::new(),
-                usage: "/probe confirm".to_string(),
                 summary: "accepted-stream query fixture".to_string(),
                 grammar: CommandGrammar {
                     alternatives: vec![CommandAlternative {
                         arguments: vec![CommandArgSpec {
                             name: "intent".to_string(),
+                            syntax_label: None,
                             kind: CommandArgKind::Literal {
                                 value: "confirm".to_string(),
                                 description: "Confirm this probe".to_string(),
@@ -3648,9 +3702,16 @@ async fn accepted_streams_share_command_discovery_completion_help_and_execution(
     let candidates = first_complete["result"]["candidates"]
         .as_array()
         .expect("command completion candidates");
-    assert!(candidates
+    let probe_candidate = candidates
         .iter()
-        .any(|candidate| candidate["insert_text"] == json!("/probe")));
+        .find(|candidate| candidate["insert_text"] == json!("/probe"))
+        .expect("probe command completion candidate");
+    assert_eq!(probe_candidate["label"], json!("/probe confirm"));
+    assert_eq!(
+        probe_candidate["description"],
+        json!("accepted-stream query fixture")
+    );
+    assert_no_ansi(&first_complete, "command completion");
     assert!(!candidates
         .iter()
         .any(|candidate| candidate["insert_text"] == json!("/config")));
@@ -3810,13 +3871,20 @@ async fn caller_commands_are_private_and_keep_confirmation_per_connection() {
     let help_content = help["result"]["content"]
         .as_str()
         .expect("trusted help content");
-    assert!(help_content.contains("/review <action>"));
-    assert!(help_content.contains("/other <action>"));
-    assert!(help_content.contains("private caller-bound fixture"));
-    assert!(!help_content
-        .lines()
-        .any(|line| line.trim_start().starts_with("/rev ")));
-    assert!(!help_content.contains("/alt"));
+    assert!(help_content.contains(
+        "  /review (aliases: /rev) — private caller-bound fixture\n    /review popup\n    /review message\n    /review mutate\n    /review preview\n    /review preview-empty\n    /review confirm\n    /review <action>"
+    ));
+    assert!(help_content.contains(
+        "  /other (aliases: /alt) — private caller-bound fixture\n    /other popup\n    /other message\n    /other mutate\n    /other preview\n    /other preview-empty\n    /other confirm\n    /other <action>"
+    ));
+    assert_eq!(
+        help_content.matches("private caller-bound fixture").count(),
+        2
+    );
+    assert!(!help_content.lines().any(|line| {
+        let trimmed = line.trim_start();
+        trimmed.starts_with("/rev ") || trimmed.starts_with("/alt ")
+    }));
     assert!(!help_content.contains("/config"));
 
     let other_list_id = other.send_request("command.list", json!({})).await;
@@ -4440,8 +4508,12 @@ async fn command_complete_passes_raw_syntax_cursor_offsets_through() {
         .iter()
         .find(|spec| spec["name"] == json!("/probe-raw"))
         .expect("raw syntax descriptor");
+    assert!(raw_spec.get("usage").is_none());
+    assert_no_ansi(&list, "raw command list");
     let arguments = &raw_spec["grammar"]["alternatives"][0]["arguments"];
     assert!(arguments[0].get("raw_syntax").is_none());
+    assert!(arguments[0].get("syntax_label").is_none());
+    assert_eq!(arguments[1]["syntax_label"], json!("raw value"));
     assert_eq!(
         arguments[1]["raw_syntax"],
         json!({ "source_key": "test.values", "key_argument": "path" })
@@ -4481,6 +4553,27 @@ async fn command_complete_passes_raw_syntax_cursor_offsets_through() {
         raw["result"]["replace_range"],
         json!([input.len() - 1, input.len()])
     );
+
+    let command_id = client
+        .send_request("command.complete", json!({ "input": "/" }))
+        .await;
+    let (command, command_notifications) = client.read_until_response(command_id).await;
+    assert!(command_notifications.is_empty());
+    let command_candidate = command["result"]["candidates"]
+        .as_array()
+        .expect("command completion candidates")
+        .iter()
+        .find(|candidate| candidate["insert_text"] == json!("/probe-raw"))
+        .expect("raw syntax command candidate");
+    assert_eq!(
+        command_candidate["label"],
+        json!("/probe-raw <path> <raw value>")
+    );
+    assert_eq!(
+        command_candidate["description"],
+        json!("raw syntax completion fixture")
+    );
+    assert_no_ansi(&command, "raw command completion");
 
     scope.request_shutdown();
     finish_run(serve_task)
@@ -12651,12 +12744,12 @@ impl RpcModelCompletionCommand {
             spec: CommandSpec {
                 name: "/model".to_string(),
                 aliases: Vec::new(),
-                usage: "/model <provider/model:level>".to_string(),
                 summary: "model completion fixture".to_string(),
                 grammar: CommandGrammar {
                     alternatives: vec![CommandAlternative {
                         arguments: vec![CommandArgSpec {
                             name: "model".to_string(),
+                            syntax_label: None,
                             kind: CommandArgKind::Token,
                             cardinality: CommandArgCardinality::Required,
                             candidate_source: Some(CommandCandidateSource::Context {

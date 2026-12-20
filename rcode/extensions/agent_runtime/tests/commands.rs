@@ -211,7 +211,9 @@ async fn model_command_inspects_and_updates_session_metadata() {
         assert!(inspected
             .content
             .contains("inherits global agent_runtime defaults"));
-        assert!(inspected.content.contains("usage: /model"));
+        assert!(inspected
+            .content
+            .contains(&rcode_command_contract::model_command_spec().usage()));
         let malformed_model = common::execute_command(&registry, &harness.root, &context, "/model reset extra")
             .await;
         assert!(malformed_model.is_err());

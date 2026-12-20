@@ -1,13 +1,33 @@
 use super::lexer::{encode_word, next_word, raw_initial_slash_start, Word, WordMode};
 use super::parser::{self, validate_spec};
 use super::{
+    compact_branch_label_syntax, compact_hint_syntax, compact_usage_syntax,
     CommandArgCardinality, CommandArgKind, CommandAlternative, CommandCandidateSource,
     CommandCompletionContext, CommandOptionArity, CommandRawSyntaxSource, CommandSpec,
-    CompletionCandidate, CompletionResult, ModelCatalogCompletionCandidates, RawSyntax,
-    SegmentedCandidate, SegmentedSource,
+    CommandSyntax, CommandSyntaxRole, CommandSyntaxSpan, CompletionCandidate, CompletionResult,
+    ModelCatalogCompletionCandidates, RawSyntax, SegmentedCandidate, SegmentedSource,
 };
 use std::borrow::Cow;
 use std::ops::Range;
+
+/// Local-only semantic syntax metadata accompanying a plain completion result.
+///
+/// Not serialized; semantic styles never appear on the wire.
+///
+/// Spec: PROTO-API-08
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompletionSyntax {
+    /// Parallel to `CompletionResult::candidates`; `Some` only for generated command/grammar
+    /// syntax labels, with spans covering that label's bytes.
+    pub candidate_labels: Vec<Option<CommandSyntax>>,
+    /// The completion hint text with spans covering only generated syntax bytes.
+    pub hint: CommandSyntax,
+}
+
+struct CompletionOutcome {
+    result: CompletionResult,
+    syntax: Option<CompletionSyntax>,
+}
 
 struct ActiveToken<'a> {
     prefix: Cow<'a, str>,
@@ -43,7 +63,8 @@ pub fn complete_input(
     commands: &[CommandSpec],
     context: &CommandCompletionContext,
 ) -> Option<CompletionResult> {
-    complete_input_inner(input, cursor, commands, context, &[], &[])
+    complete_input_inner(input, cursor, commands, context, &[], &[], false)
+        .map(|outcome| outcome.result)
 }
 
 /// Returns grammar-aware completion using segmented leaves for one context source.
@@ -63,7 +84,8 @@ pub fn complete_input_with_segments(
         candidates,
         list_separator,
     }];
-    complete_input_inner(input, cursor, commands, context, &sources, &[])
+    complete_input_inner(input, cursor, commands, context, &sources, &[], false)
+        .map(|outcome| outcome.result)
 }
 
 /// Returns completion using descriptor-selected segmented sources and keyed raw syntax hints.
@@ -77,7 +99,8 @@ pub fn complete_input_with_raw_syntax(
     sources: &[SegmentedSource<'_>],
     raw_syntax: &[&CommandRawSyntaxSource],
 ) -> Option<CompletionResult> {
-    complete_input_inner(input, cursor, commands, context, sources, raw_syntax)
+    complete_input_inner(input, cursor, commands, context, sources, raw_syntax, false)
+        .map(|outcome| outcome.result)
 }
 
 /// Returns completion using any number of descriptor-selected segmented sources.
@@ -128,6 +151,58 @@ pub fn complete_input_with_catalog_and_raw_syntax(
     raw_syntax: &[&CommandRawSyntaxSource],
     catalog: &ModelCatalogCompletionCandidates,
 ) -> Option<CompletionResult> {
+    complete_input_with_catalog_and_raw_syntax_inner(
+        input,
+        cursor,
+        commands,
+        context,
+        config_sources,
+        raw_syntax,
+        catalog,
+        false,
+    )
+    .map(|outcome| outcome.result)
+}
+
+/// Local-only completion variant exposing semantic syntax ranges alongside the plain result.
+///
+/// The returned result is identical to [`complete_input_with_catalog_and_raw_syntax`].
+/// Spec: PROTO-API-08
+pub fn complete_input_with_syntax_spans(
+    input: &str,
+    cursor: usize,
+    commands: &[CommandSpec],
+    context: &CommandCompletionContext,
+    config_sources: &[SegmentedSource<'_>],
+    raw_syntax: &[&CommandRawSyntaxSource],
+    catalog: &ModelCatalogCompletionCandidates,
+) -> Option<(CompletionResult, CompletionSyntax)> {
+    let outcome = complete_input_with_catalog_and_raw_syntax_inner(
+        input,
+        cursor,
+        commands,
+        context,
+        config_sources,
+        raw_syntax,
+        catalog,
+        true,
+    )?;
+    let syntax = outcome
+        .syntax
+        .expect("syntax metadata is built when requested");
+    Some((outcome.result, syntax))
+}
+
+fn complete_input_with_catalog_and_raw_syntax_inner(
+    input: &str,
+    cursor: usize,
+    commands: &[CommandSpec],
+    context: &CommandCompletionContext,
+    config_sources: &[SegmentedSource<'_>],
+    raw_syntax: &[&CommandRawSyntaxSource],
+    catalog: &ModelCatalogCompletionCandidates,
+    include_syntax: bool,
+) -> Option<CompletionOutcome> {
     let catalog_sources = [
         SegmentedSource {
             key: "model.specs",
@@ -148,13 +223,22 @@ pub fn complete_input_with_catalog_and_raw_syntax(
             context,
             &catalog_sources,
             raw_syntax,
+            include_syntax,
         );
     }
 
     let mut sources = Vec::with_capacity(config_sources.len() + catalog_sources.len());
     sources.extend_from_slice(config_sources);
     sources.extend_from_slice(&catalog_sources);
-    complete_input_inner(input, cursor, commands, context, &sources, raw_syntax)
+    complete_input_inner(
+        input,
+        cursor,
+        commands,
+        context,
+        &sources,
+        raw_syntax,
+        include_syntax,
+    )
 }
 
 fn complete_input_inner(
@@ -164,7 +248,8 @@ fn complete_input_inner(
     context: &CommandCompletionContext,
     sources: &[SegmentedSource<'_>],
     raw_syntax: &[&CommandRawSyntaxSource],
-) -> Option<CompletionResult> {
+    include_syntax: bool,
+) -> Option<CompletionOutcome> {
     let cursor = clamp_cursor(input, cursor);
     if input.chars().any(is_line_terminator) {
         return None;
@@ -184,13 +269,14 @@ fn complete_input_inner(
         .next()
         .is_some_and(char::is_whitespace);
     if !command_has_separator {
-        return Some(complete_command(
+        return complete_command(
             input,
             cursor,
             command_word.span.start,
             command_prefix,
             commands,
-        ));
+            include_syntax,
+        );
     }
 
     let spec = commands.iter().find(|spec| {
@@ -248,10 +334,13 @@ fn complete_input_inner(
 
     let mut candidates: Vec<CompletionCandidate> = Vec::new();
     let mut intermediate_candidates = Vec::new();
+    let mut candidate_syntax: Option<Vec<Option<CommandSyntax>>> =
+        include_syntax.then(Vec::new);
     let mut replacement_range: Option<Range<usize>> = None;
     let mut slot_range: Option<Range<usize>> = None;
     let mut slot_range_is_list = false;
     let mut has_viable_match = false;
+    let mut hint_words: Option<Vec<String>> = None;
     let mut probe = String::with_capacity(input.len());
     for (alternative_index, alternative) in spec.grammar.alternatives.iter().enumerate() {
         let option_scan =
@@ -342,6 +431,14 @@ fn complete_input_inner(
             active.as_ref(),
         );
         has_viable_match |= !states.is_empty();
+        if !states.is_empty() && hint_words.is_none() {
+            hint_words = Some(
+                positional_words
+                    .iter()
+                    .map(|word| word.decoded.as_ref().to_string())
+                    .collect(),
+            );
+        }
 
         if let Some(pending) = option_value_slot {
             let option = &alternative.options[pending.option_index];
@@ -353,6 +450,7 @@ fn complete_input_inner(
                 has_viable_match = true;
                 let argument = super::CommandArgSpec {
                     name: option.name.clone(),
+                    syntax_label: None,
                     kind: kind.clone(),
                     cardinality: CommandArgCardinality::Required,
                     candidate_source: candidate_source.clone(),
@@ -382,6 +480,7 @@ fn complete_input_inner(
                     &mut slot_range_is_list,
                     &mut candidates,
                     &mut intermediate_candidates,
+                    &mut candidate_syntax,
                     &mut replacement_range,
                 ) {
                     continue;
@@ -453,14 +552,23 @@ fn complete_input_inner(
                     {
                         continue;
                     }
-                    candidates.push(CompletionCandidate {
-                        insert_text,
-                        label: logical.label.into_owned(),
-                        description: logical.description.into_owned(),
-                        trailing_space,
-                        cursor_offset: None,
-                    });
-                    intermediate_candidates.push(logical.intermediate);
+                    let label = logical.label.into_owned();
+                    let label_syntax = (include_syntax && logical.static_candidate)
+                        .then(|| fixed_token_syntax(&label));
+                    push_completed_candidate(
+                        &mut candidates,
+                        &mut intermediate_candidates,
+                        &mut candidate_syntax,
+                        CompletionCandidate {
+                            insert_text,
+                            label,
+                            description: logical.description.into_owned(),
+                            trailing_space,
+                            cursor_offset: None,
+                        },
+                        logical.intermediate,
+                        label_syntax,
+                    );
                 }
             }
         }
@@ -477,6 +585,7 @@ fn complete_input_inner(
                 &mut slot_range_is_list,
                 &mut candidates,
                 &mut intermediate_candidates,
+                &mut candidate_syntax,
                 &mut replacement_range,
             ) {
                 continue;
@@ -527,14 +636,26 @@ fn complete_input_inner(
                     {
                         continue;
                     }
-                    candidates.push(CompletionCandidate {
-                        label: insert_text.clone(),
-                        insert_text,
-                        description: option.description.clone(),
-                        trailing_space,
-                        cursor_offset: None,
-                    });
-                    intermediate_candidates.push(false);
+                    let (label, label_syntax) = if include_syntax {
+                        let syntax = option_label_syntax(&insert_text);
+                        (syntax.text.clone(), Some(syntax))
+                    } else {
+                        (insert_text.clone(), None)
+                    };
+                    push_completed_candidate(
+                        &mut candidates,
+                        &mut intermediate_candidates,
+                        &mut candidate_syntax,
+                        CompletionCandidate {
+                            label,
+                            insert_text,
+                            description: option.description.clone(),
+                            trailing_space,
+                            cursor_offset: None,
+                        },
+                        false,
+                        label_syntax,
+                    );
                 }
             }
         }
@@ -590,6 +711,7 @@ fn complete_input_inner(
                                     &mut slot_range_is_list,
                                     &mut candidates,
                                     &mut intermediate_candidates,
+                                    &mut candidate_syntax,
                                     &mut replacement_range,
                                 ) {
                                     if replacement_range.is_none() {
@@ -603,8 +725,14 @@ fn complete_input_inner(
                                         }) {
                                             continue;
                                         }
-                                        candidates.push(suggestion);
-                                        intermediate_candidates.push(false);
+                                        push_completed_candidate(
+                                            &mut candidates,
+                                            &mut intermediate_candidates,
+                                            &mut candidate_syntax,
+                                            suggestion,
+                                            false,
+                                            None,
+                                        );
                                     }
                                 }
                             }
@@ -647,6 +775,7 @@ fn complete_input_inner(
                 &mut slot_range_is_list,
                 &mut candidates,
                 &mut intermediate_candidates,
+                &mut candidate_syntax,
                 &mut replacement_range,
             ) {
                 continue;
@@ -719,25 +848,68 @@ fn complete_input_inner(
                 {
                     continue;
                 }
-                candidates.push(CompletionCandidate {
-                    insert_text,
-                    label: logical.label.into_owned(),
-                    description: logical.description.into_owned(),
-                    trailing_space,
-                    cursor_offset: None,
-                });
-                intermediate_candidates.push(logical.intermediate);
+                let (label, label_syntax) = if logical.static_candidate {
+                    let positional_prefix: Vec<&str> = positional_words
+                        .iter()
+                        .take(word_index)
+                        .map(|word| word.decoded.as_ref())
+                        .collect();
+                    let syntax =
+                        compact_branch_label_syntax(spec, &positional_prefix, logical.value.as_ref())
+                            .unwrap_or_else(|| fixed_token_syntax(logical.value.as_ref()));
+                    if include_syntax {
+                        (syntax.text.clone(), Some(syntax))
+                    } else {
+                        (syntax.text, None)
+                    }
+                } else {
+                    (logical.label.into_owned(), None)
+                };
+                push_completed_candidate(
+                    &mut candidates,
+                    &mut intermediate_candidates,
+                    &mut candidate_syntax,
+                    CompletionCandidate {
+                        insert_text,
+                        label,
+                        description: logical.description.into_owned(),
+                        trailing_space,
+                        cursor_offset: None,
+                    },
+                    logical.intermediate,
+                    label_syntax,
+                );
             }
         }
     }
     if !has_viable_match {
         return None;
     }
-    Some(CompletionResult {
+    let matched_words: Vec<&str> = hint_words
+        .as_deref()
+        .unwrap_or(&[])
+        .iter()
+        .map(String::as_str)
+        .collect();
+    let hint_syntax = compact_hint_syntax(spec, command_prefix, &matched_words);
+    let hint = format!("{} — {}", hint_syntax.text, spec.summary);
+    let result = CompletionResult {
         candidates,
-        hint: command_hint(spec),
+        hint,
         replace_range: replacement_range.map(|range| (range.start, range.end)),
-    })
+    };
+    let syntax = include_syntax.then(|| {
+        let candidate_labels = candidate_syntax.expect("candidate syntax buffer was allocated");
+        debug_assert_eq!(candidate_labels.len(), result.candidates.len());
+        CompletionSyntax {
+            candidate_labels,
+            hint: CommandSyntax {
+                text: result.hint.clone(),
+                spans: hint_syntax.spans,
+            },
+        }
+    });
+    Some(CompletionOutcome { result, syntax })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1676,9 +1848,13 @@ fn complete_command(
     token_start: usize,
     prefix: &str,
     commands: &[CommandSpec],
-) -> CompletionResult {
+    include_syntax: bool,
+) -> Option<CompletionOutcome> {
     let replace_range = full_token_range(input, cursor, token_start);
     let mut candidates = Vec::new();
+    let mut intermediate_candidates = Vec::new();
+    let mut candidate_syntax: Option<Vec<Option<CommandSyntax>>> =
+        include_syntax.then(Vec::new);
     let mut exact_spec = None;
     let mut probe = String::with_capacity(input.len());
 
@@ -1710,35 +1886,71 @@ fn complete_command(
             continue;
         }
         if is_exact {
-            exact_spec = Some(spec);
+            exact_spec = Some((spec, matched_name));
         }
-        candidates.push(CompletionCandidate {
-            insert_text,
-            label: spec.usage.clone(),
-            description: spec.summary.clone(),
-            trailing_space,
-            cursor_offset: None,
-        });
+        let (label, label_syntax) = if include_syntax {
+            let syntax = compact_usage_syntax(spec, matched_name);
+            (syntax.text.clone(), Some(syntax))
+        } else {
+            (compact_usage_syntax(spec, matched_name).text, None)
+        };
+        push_completed_candidate(
+            &mut candidates,
+            &mut intermediate_candidates,
+            &mut candidate_syntax,
+            CompletionCandidate {
+                insert_text,
+                label,
+                description: spec.summary.clone(),
+                trailing_space,
+                cursor_offset: None,
+            },
+            false,
+            label_syntax,
+        );
     }
 
     if candidates.len() == 1
-        && exact_spec.is_some_and(|spec| !grammar_accepts_arguments(spec))
+        && exact_spec.is_some_and(|(spec, _)| !grammar_accepts_arguments(spec))
     {
-        let spec = exact_spec.expect("exact command spec was checked");
-        return CompletionResult {
-            candidates: Vec::new(),
-            hint: command_hint(spec),
-            replace_range: None,
-        };
+        let (spec, spelling) = exact_spec.expect("exact command spec was checked");
+        let hint_syntax = compact_hint_syntax(spec, spelling, &[]);
+        let hint = format!("{} — {}", hint_syntax.text, spec.summary);
+        let syntax = include_syntax.then(|| CompletionSyntax {
+            candidate_labels: Vec::new(),
+            hint: CommandSyntax {
+                text: hint.clone(),
+                spans: hint_syntax.spans,
+            },
+        });
+        return Some(CompletionOutcome {
+            result: CompletionResult {
+                candidates: Vec::new(),
+                hint,
+                replace_range: None,
+            },
+            syntax,
+        });
     }
 
     let replacement_range = (!candidates.is_empty())
         .then_some((replace_range.start, replace_range.end));
-    CompletionResult {
-        candidates,
-        hint: "Command completion".to_string(),
-        replace_range: replacement_range,
-    }
+    let hint = "Command completion".to_string();
+    let syntax = include_syntax.then(|| CompletionSyntax {
+        candidate_labels: candidate_syntax.expect("candidate syntax buffer was allocated"),
+        hint: CommandSyntax {
+            text: hint.clone(),
+            spans: Vec::new(),
+        },
+    });
+    Some(CompletionOutcome {
+        result: CompletionResult {
+            candidates,
+            hint,
+            replace_range: replacement_range,
+        },
+        syntax,
+    })
 }
 fn write_candidate_input(
     input: &str,
@@ -1951,6 +2163,21 @@ impl ListSlot<'_> {
         }
     }
 }
+fn push_completed_candidate(
+    candidates: &mut Vec<CompletionCandidate>,
+    intermediate_candidates: &mut Vec<bool>,
+    candidate_syntax: &mut Option<Vec<Option<CommandSyntax>>>,
+    candidate: CompletionCandidate,
+    intermediate: bool,
+    syntax: Option<CommandSyntax>,
+) {
+    if let Some(labels) = candidate_syntax.as_mut() {
+        labels.push(syntax);
+    }
+    candidates.push(candidate);
+    intermediate_candidates.push(intermediate);
+}
+
 fn claim_slot_range(
     range: &Range<usize>,
     list_slot: Option<(&ListSlot<'_>, char)>,
@@ -1958,6 +2185,7 @@ fn claim_slot_range(
     slot_range_is_list: &mut bool,
     candidates: &mut Vec<CompletionCandidate>,
     intermediate_candidates: &mut Vec<bool>,
+    candidate_syntax: &mut Option<Vec<Option<CommandSyntax>>>,
     replacement_range: &mut Option<Range<usize>>,
 ) -> bool {
     let protects_list = list_slot
@@ -1969,6 +2197,9 @@ fn claim_slot_range(
             }
             candidates.clear();
             intermediate_candidates.clear();
+            if let Some(labels) = candidate_syntax.as_mut() {
+                labels.clear();
+            }
             *replacement_range = None;
             *slot_range = Some(range.clone());
             *slot_range_is_list = true;
@@ -2294,6 +2525,7 @@ struct LogicalCandidate<'a> {
     label: Cow<'a, str>,
     description: Cow<'a, str>,
     intermediate: bool,
+    static_candidate: bool,
 }
 
 fn argument_candidates<'a>(
@@ -2355,6 +2587,7 @@ fn argument_candidates<'a>(
                                 super::safe_display_text,
                             ),
                             intermediate: false,
+                            static_candidate: false,
                         },
                         &argument.kind,
                     );
@@ -2379,6 +2612,7 @@ fn argument_candidates<'a>(
                                 label: Cow::Borrowed(&candidate.label),
                                 description: Cow::Borrowed(&candidate.description),
                                 intermediate: false,
+                                static_candidate: false,
                             },
                             &argument.kind,
                         );
@@ -2434,6 +2668,7 @@ fn append_segmented_candidates<'a>(
                 }),
                 description: Cow::Borrowed(description),
                 intermediate,
+                static_candidate: false,
             },
             kind,
         );
@@ -2479,6 +2714,7 @@ fn fixed_candidate<'a>(value: &'a str, description: &'a str) -> LogicalCandidate
         label: Cow::Borrowed(value),
         description: Cow::Borrowed(description),
         intermediate: false,
+        static_candidate: true,
     }
 }
 
@@ -2533,8 +2769,27 @@ fn grammar_accepts_arguments(spec: &CommandSpec) -> bool {
         .any(|alternative| !alternative.arguments.is_empty())
 }
 
-fn command_hint(spec: &CommandSpec) -> String {
-    format!("{} — {}", spec.usage, spec.summary)
+fn single_token_syntax(text: &str, role: CommandSyntaxRole) -> CommandSyntax {
+    let spans = if text.is_empty() {
+        Vec::new()
+    } else {
+        vec![CommandSyntaxSpan {
+            range: 0..text.len(),
+            role,
+        }]
+    };
+    CommandSyntax {
+        text: text.to_string(),
+        spans,
+    }
+}
+
+fn fixed_token_syntax(text: &str) -> CommandSyntax {
+    single_token_syntax(text, CommandSyntaxRole::Fixed)
+}
+
+fn option_label_syntax(spelling: &str) -> CommandSyntax {
+    single_token_syntax(spelling, CommandSyntaxRole::Option)
 }
 
 fn full_token_range(input: &str, cursor: usize, token_start: usize) -> Range<usize> {

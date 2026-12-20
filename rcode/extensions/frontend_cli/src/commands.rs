@@ -5,10 +5,11 @@ use rcode_command_contract::{model_command_spec, new_command_spec};
 #[cfg(test)]
 use rcode_command_contract::new_session_arguments;
 use rcode_protocol::{
-    classify_command_name, command_input_policy, parse_command, CommandArgCardinality,
-    CommandArgKind, CommandArgSpec, CommandAlternative, CommandCandidateSource, CommandChoice,
-    CommandGrammar, CommandHistory, CommandInputPolicy, CommandInputs, CommandInvocation,
-    CommandRegistry, CommandSpec, RegisteredCommand,
+    classify_command_name, command_input_policy, help_syntax, parse_command,
+    CommandArgCardinality, CommandArgKind, CommandArgSpec, CommandAlternative,
+    CommandCandidateSource, CommandChoice, CommandGrammar, CommandHistory, CommandInputPolicy,
+    CommandInputs, CommandInvocation, CommandRegistry, CommandSpec, CommandSyntax,
+    RegisteredCommand,
 };
 use std::collections::HashSet;
 
@@ -94,19 +95,16 @@ pub(crate) fn command_view(registry: Option<&CommandRegistry>, tui: bool) -> Com
         let mut shared_specs = registry.specs();
         shared_specs.sort_by(|left, right| left.name.cmp(&right.name));
         for mut shared in shared_specs {
-            let mut original_names = vec![shared.name.clone()];
-            original_names.append(&mut shared.aliases);
-            let visible_names = original_names
-                .iter()
+            let visible_names = std::iter::once(shared.name.as_str())
+                .chain(shared.aliases.iter().map(String::as_str))
                 .filter(|name| !conflicts_with_name(name, &specs))
-                .cloned()
+                .map(str::to_string)
                 .collect::<Vec<_>>();
             let Some(effective_name) = visible_names.first() else {
                 continue;
             };
             let is_caller =
                 matches!(registry.get(effective_name), Some(RegisteredCommand::Caller(_)));
-            shared.usage = effective_usage(&shared.usage, &original_names, &visible_names);
             shared.name = effective_name.clone();
             shared.aliases = visible_names.iter().skip(1).cloned().collect();
             registered_spellings.extend(visible_names.iter().cloned());
@@ -207,146 +205,12 @@ pub(crate) fn completion_specs(
 
 
 /// Formats help from the exact effective descriptor snapshot used by ingress.
-pub(super) fn surface_help_specs(specs: &[CommandSpec]) -> String {
-    let mut specs = specs.iter().collect::<Vec<_>>();
-    specs.sort_by(|left, right| left.name.cmp(&right.name));
-
-    let mut help = String::from("commands:");
-    for spec in specs {
-        help.push('\n');
-        help.push_str("  ");
-        help.push_str(&help_usage(spec));
-        help.push_str(" — ");
-        help.push_str(&spec.summary);
-    }
-    help.push_str("\nother input is submitted to the focused session");
-    help
-}
-
-fn effective_usage(usage: &str, original_names: &[String], visible_names: &[String]) -> String {
-    let mut usage = usage.to_string();
-    let mut changed = false;
-    for (index, original_name) in original_names.iter().enumerate() {
-        if visible_names.contains(original_name) {
-            continue;
-        }
-        let replacement = if index == 0
-            && !visible_names
-                .first()
-                .is_some_and(|name| usage_contains_spelling(&usage, name))
-        {
-            visible_names.first().map_or("", String::as_str)
-        } else {
-            ""
-        };
-        usage = replace_usage_spelling(&usage, original_name, replacement);
-        changed = true;
-    }
-    if changed {
-        normalize_usage(&usage)
-    } else {
-        usage
-    }
-}
-
-fn replace_usage_spelling(usage: &str, name: &str, replacement: &str) -> String {
-    let mut output = String::with_capacity(usage.len());
-    let mut offset = 0;
-    while let Some(relative) = usage[offset..].find(name) {
-        let start = offset + relative;
-        let end = start + name.len();
-        let boundary = usage[end..]
-            .chars()
-            .next()
-            .map_or(true, |character| !is_command_name_character(character));
-        if boundary {
-            output.push_str(&usage[offset..start]);
-            output.push_str(replacement);
-            offset = end;
-        } else {
-            output.push_str(&usage[offset..end]);
-            offset = end;
-        }
-    }
-    output.push_str(&usage[offset..]);
-    output
-}
-
-fn usage_contains_spelling(usage: &str, name: &str) -> bool {
-    let mut offset = 0;
-    while let Some(relative) = usage[offset..].find(name) {
-        let end = offset + relative + name.len();
-        if usage[end..]
-            .chars()
-            .next()
-            .map_or(true, |character| !is_command_name_character(character))
-        {
-            return true;
-        }
-        offset = end;
-    }
-    false
-}
-
-fn is_command_name_character(character: char) -> bool {
-    character.is_ascii_alphanumeric() || matches!(character, '_' | '-')
-}
-
-fn normalize_usage(usage: &str) -> String {
-    let mut normalized = String::with_capacity(usage.len());
-    for character in usage.chars() {
-        if character == ',' {
-            while normalized
-                .chars()
-                .last()
-                .is_some_and(char::is_whitespace)
-            {
-                normalized.pop();
-            }
-            if !normalized.is_empty() && !normalized.ends_with(',') {
-                normalized.push(',');
-            }
-        } else if character.is_whitespace() {
-            if !normalized.is_empty() {
-                if normalized.ends_with(',') {
-                    normalized.push(' ');
-                } else {
-                    normalized.push(character);
-                }
-            }
-        } else {
-            normalized.push(character);
-        }
-    }
-    while normalized
-        .chars()
-        .last()
-        .is_some_and(char::is_whitespace)
-        || normalized.ends_with(',')
-    {
-        normalized.pop();
-    }
-    normalized
-}
-
-fn help_usage(spec: &CommandSpec) -> String {
-    let mut usage = spec.usage.clone();
-    let aliases = spec
-        .aliases
-        .iter()
-        .filter(|alias| !usage_contains_spelling(&usage, alias))
-        .collect::<Vec<_>>();
-    if !aliases.is_empty() {
-        usage.push_str(" (aliases: ");
-        for (index, alias) in aliases.iter().enumerate() {
-            if index > 0 {
-                usage.push_str(", ");
-            }
-            usage.push_str(alias);
-        }
-        usage.push(')');
-    }
-    usage
+pub(super) fn surface_help_syntax(specs: &[CommandSpec]) -> CommandSyntax {
+    let mut syntax = help_syntax(specs);
+    syntax
+        .text
+        .push_str("\nother input is submitted to the focused session");
+    syntax
 }
 
 /// Returns the usage for a recognized command name or alias in the input.
@@ -366,7 +230,7 @@ pub(super) fn usage_for_input(input: &str, specs: &[CommandSpec]) -> Option<Stri
                     })
                 })
         })
-        .map(|spec| spec.usage.clone())
+        .map(|spec| spec.usage())
 }
 
 fn conflicts_with_name(name: &str, existing: &[CommandSpec]) -> bool {
@@ -379,7 +243,6 @@ fn local_command_specs(tui: bool) -> Vec<CommandSpec> {
     let mut retry = command_spec(
         "/retry",
         &[],
-        "/retry",
         "retry the focused session's latest interrupted request",
         vec![Vec::new()],
     );
@@ -392,7 +255,6 @@ fn local_command_specs(tui: bool) -> Vec<CommandSpec> {
         command_spec(
             "/exit",
             &["/q"],
-            "/exit, /q",
             "exit the CLI",
             vec![Vec::new()],
         ),
@@ -401,7 +263,6 @@ fn local_command_specs(tui: bool) -> Vec<CommandSpec> {
         specs.push(command_spec(
             "/thinking",
             &[],
-            "/thinking [on|off]",
             "expand or collapse provider thinking",
             vec![
                 Vec::new(),
@@ -435,7 +296,6 @@ fn fallback_command_specs() -> Vec<CommandSpec> {
         command_spec(
             "/help",
             &[],
-            "/help",
             "show this help",
             vec![Vec::new()],
         ),
@@ -447,14 +307,12 @@ fn fallback_command_specs() -> Vec<CommandSpec> {
 fn command_spec(
     name: &str,
     aliases: &[&str],
-    usage: &str,
     summary: &str,
     alternatives: Vec<Vec<CommandArgSpec>>,
 ) -> CommandSpec {
     CommandSpec {
         name: name.to_string(),
         aliases: aliases.iter().map(|alias| (*alias).to_string()).collect(),
-        usage: usage.to_string(),
         summary: summary.to_string(),
         grammar: CommandGrammar {
             alternatives: alternatives
@@ -473,7 +331,6 @@ fn session_command_spec() -> CommandSpec {
     command_spec(
         "/session",
         &[],
-        "/session {sw <session_id> | ls [current|all] | rm [<session_id>] confirm | rm}",
         "switch, list, or delete sessions",
         vec![
             vec![
@@ -503,12 +360,12 @@ fn subagent_command_spec() -> CommandSpec {
     let mut spec = command_spec(
         "/subagent",
         &[],
-        "/subagent [<child_agent_id>]",
         "inspect a child conversation",
         vec![
             Vec::new(),
             vec![CommandArgSpec {
                 name: "child_agent_id".to_string(),
+                syntax_label: None,
                 kind: CommandArgKind::Token,
                 cardinality: CommandArgCardinality::Required,
                 candidate_source: Some(CommandCandidateSource::Context {
@@ -526,12 +383,12 @@ fn tools_command_spec() -> CommandSpec {
     command_spec(
         "/tools",
         &[],
-        "/tools [<execution_id>]",
         "list or inspect tool presentations",
         vec![
             Vec::new(),
             vec![CommandArgSpec {
                 name: "execution_id".to_string(),
+                syntax_label: None,
                 kind: CommandArgKind::Token,
                 cardinality: CommandArgCardinality::Required,
                 candidate_source: Some(CommandCandidateSource::Context {
@@ -546,11 +403,9 @@ fn tools_command_spec() -> CommandSpec {
 fn session_action(action: &str, description: &str) -> CommandArgSpec {
     argument(
         "action",
-        CommandArgKind::Choice {
-            values: vec![CommandChoice {
-                value: action.to_string(),
-                description: description.to_string(),
-            }],
+        CommandArgKind::Literal {
+            value: action.to_string(),
+            description: description.to_string(),
         },
         CommandArgCardinality::Required,
     )
@@ -578,11 +433,9 @@ fn session_scope_argument() -> CommandArgSpec {
 fn confirmation_argument() -> CommandArgSpec {
     argument(
         "confirm",
-        CommandArgKind::Choice {
-            values: vec![CommandChoice {
-                value: "confirm".to_string(),
-                description: "confirm deletion".to_string(),
-            }],
+        CommandArgKind::Literal {
+            value: "confirm".to_string(),
+            description: "confirm deletion".to_string(),
         },
         CommandArgCardinality::Required,
     )
@@ -597,6 +450,7 @@ fn argument(
 ) -> CommandArgSpec {
     CommandArgSpec {
         name: name.to_string(),
+        syntax_label: None,
         kind,
         cardinality,
         candidate_source: None,
@@ -607,6 +461,7 @@ fn argument(
 fn session_id_argument() -> CommandArgSpec {
     CommandArgSpec {
         name: "session_id".to_string(),
+        syntax_label: None,
         kind: CommandArgKind::SessionId,
         cardinality: CommandArgCardinality::Required,
         candidate_source: Some(CommandCandidateSource::Sessions),
@@ -669,7 +524,6 @@ mod tests {
                 spec: command_spec(
                     "/report",
                     &["/q"],
-                    "/report",
                     "show report",
                     vec![Vec::new()],
                 ),
@@ -702,7 +556,6 @@ mod tests {
         let mut shared_session = command_spec(
             "/session",
             &["/quiet", "/alternate", "/q"],
-            "/session, /q",
             "shared session",
             vec![Vec::new()],
         );
@@ -720,7 +573,6 @@ mod tests {
                 spec: command_spec(
                     "/thinking",
                     &["/thinky"],
-                    "/thinking",
                     "shared thinking",
                     vec![Vec::new()],
                 ),
@@ -751,7 +603,8 @@ mod tests {
         assert!(!plain.is_registered_spelling("/session"));
         assert!(!plain.is_registered_spelling("/q"));
         assert_eq!(registry.get("/quiet").unwrap().spec().name, "/session");
-        assert!(surface_help_specs(plain.specs())
+        assert!(surface_help_syntax(plain.specs())
+            .text
             .contains("/quiet (aliases: /alternate) — shared session"));
         assert!(plain.is_registered_spelling("/thinking"));
         assert!(plain.is_registered_spelling("/thinky"));
@@ -781,7 +634,6 @@ mod tests {
                 spec: command_spec(
                     "/late",
                     &[],
-                    "/late",
                     "registered later",
                     vec![Vec::new()],
                 ),
@@ -795,10 +647,20 @@ mod tests {
 
     #[test]
     fn surface_help_uses_registered_or_fallback_descriptors() {
-        let fallback = surface_help_specs(command_view(None, false).specs());
+        let fallback_view = command_view(None, false);
+        let fallback = surface_help_syntax(fallback_view.specs()).text;
         assert!(!fallback.contains("/config"));
-        assert!(fallback.contains("/new [--dir <directory>] [title] — create a new session"));
-        assert!(fallback.contains("/session "));
+        let new_usage = fallback_view
+            .specs()
+            .iter()
+            .find(|spec| spec.name == "/new")
+            .expect("fallback new descriptor")
+            .usage()
+            .replace('\n', "\n  ");
+        assert!(fallback.contains(&format!("{new_usage} — create a new session")));
+        assert!(fallback.contains(
+            "  /session — switch, list, or delete sessions\n    /session sw <session_id>\n    /session ls\n"
+        ));
         assert!(fallback.contains("/retry — retry the focused session's latest interrupted request"));
         assert!(fallback.contains("/model"));
         assert!(!fallback.contains("/reload"));
@@ -807,25 +669,33 @@ mod tests {
         assert!(!fallback.contains("/close"));
         assert!(!fallback.contains("/thinking"));
 
-        let fallback_tui = surface_help_specs(command_view(None, true).specs());
-        assert!(fallback_tui.contains("/thinking [on|off]"));
+        let fallback_tui_view = command_view(None, true);
+        let fallback_tui = surface_help_syntax(fallback_tui_view.specs()).text;
+        let thinking_help = "  /thinking — expand or collapse provider thinking\n    /thinking\n    /thinking {on|off}";
+        assert!(fallback_tui.contains(thinking_help));
 
         let registry = report_registry();
-        let registered = surface_help_specs(command_view(Some(&registry), true).specs());
+        let registered = surface_help_syntax(command_view(Some(&registry), true).specs()).text;
         assert!(!registered.contains("/config"));
         assert!(registered.contains("/report — show report"));
-        assert!(registered.contains("/thinking [on|off]"));
+        assert!(registered.contains(thinking_help));
         assert!(!registered.contains("/new [title]"));
-        assert!(!surface_help_specs(command_view(Some(&registry), false).specs())
+        assert!(!surface_help_syntax(command_view(Some(&registry), false).specs())
+            .text
             .contains("/thinking"));
     }
 
     #[test]
     fn recognized_invalid_tui_commands_return_usage() {
         let tui_specs = completion_specs(None, true);
+        let thinking_usage = tui_specs
+            .iter()
+            .find(|spec| spec.name == "/thinking")
+            .expect("TUI thinking descriptor")
+            .usage();
         assert_eq!(
             usage_for_input("  /thinking maybe", &tui_specs).as_deref(),
-            Some("/thinking [on|off]")
+            Some(thinking_usage.as_str())
         );
 
         let plain_specs = completion_specs(None, false);
@@ -910,9 +780,14 @@ mod tests {
             completion
                 .candidates
                 .iter()
-                .map(|candidate| candidate.label.as_str())
+                .map(|candidate| {
+                    (
+                        candidate.label.as_str(),
+                        candidate.insert_text.as_str(),
+                    )
+                })
                 .collect::<Vec<_>>(),
-            vec!["fallbacks"]
+            vec![("fallbacks {clear|<provider/model:level,...>}", "fallbacks")]
         );
 
         let session_input = "/session sw session-";
@@ -985,7 +860,6 @@ mod tests {
         let mut aliased = command_spec(
             "/report",
             &["/r"],
-            "/report",
             "show report",
             vec![Vec::new()],
         );
@@ -1004,7 +878,6 @@ mod tests {
         let mut private = command_spec(
             "/private",
             &[],
-            "/private",
             "private input",
             vec![Vec::new()],
         );
@@ -1088,7 +961,7 @@ mod tests {
                 .iter()
                 .find(|spec| spec.name == "/retry")
                 .expect("local retry descriptor exists on both surfaces");
-            assert_eq!(retry.usage, "/retry");
+            assert_eq!(retry.usage(), "/retry");
             assert_eq!(
                 retry.summary,
                 "retry the focused session's latest interrupted request"
@@ -1234,7 +1107,10 @@ mod tests {
 
     #[test]
     fn local_choices_are_described_by_protocol_completion() {
-        fn suggestions(specs: &[CommandSpec], input: &str) -> Vec<(String, String)> {
+        fn suggestions(
+            specs: &[CommandSpec],
+            input: &str,
+        ) -> Vec<(String, String, String)> {
             rcode_protocol::complete_input(
                 input,
                 input.len(),
@@ -1244,7 +1120,13 @@ mod tests {
             .expect("local command input has completion")
             .candidates
             .into_iter()
-            .map(|candidate| (candidate.label, candidate.description))
+            .map(|candidate| {
+                (
+                    candidate.label,
+                    candidate.insert_text,
+                    candidate.description,
+                )
+            })
             .collect()
         }
 
@@ -1252,9 +1134,18 @@ mod tests {
         assert_eq!(
             suggestions(&specs, "/session "),
             vec![
-                ("sw".to_string(), "switch to a session".to_string()),
-                ("ls".to_string(), "list sessions".to_string()),
                 (
+                    "sw <session_id>".to_string(),
+                    "sw".to_string(),
+                    "switch to a session".to_string(),
+                ),
+                (
+                    "ls [{current|all}]".to_string(),
+                    "ls".to_string(),
+                    "list sessions".to_string(),
+                ),
+                (
+                    "rm [{<session_id> confirm|confirm}]".to_string(),
                     "rm".to_string(),
                     "delete a session with confirmation".to_string(),
                 ),
@@ -1265,9 +1156,11 @@ mod tests {
             vec![
                 (
                     "current".to_string(),
+                    "current".to_string(),
                     "list current sessions in the preferred directory".to_string(),
                 ),
                 (
+                    "all".to_string(),
                     "all".to_string(),
                     "list all sessions across all directories".to_string(),
                 ),
@@ -1275,16 +1168,22 @@ mod tests {
         );
         assert_eq!(
             suggestions(&specs, "/session rm "),
-            vec![("confirm".to_string(), "confirm deletion".to_string())],
+            vec![(
+                "confirm".to_string(),
+                "confirm".to_string(),
+                "confirm deletion".to_string(),
+            )],
         );
         assert_eq!(
             suggestions(&specs, "/thinking "),
             vec![
                 (
                     "on".to_string(),
+                    "on".to_string(),
                     "show provider thinking in the TUI".to_string(),
                 ),
                 (
+                    "off".to_string(),
                     "off".to_string(),
                     "hide provider thinking in the TUI".to_string(),
                 ),

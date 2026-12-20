@@ -18,9 +18,6 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::{Arc, OnceLock};
 
-const MODEL_USAGE: &str =
-    "usage: /model [<provider/model:level> [fallback1 ...] | fallbacks <spec1,spec2,...|clear> | reset]";
-
 pub(crate) fn register(registry: &CommandRegistry) -> CoreResult<()> {
     registry.register(Arc::new(NewCommand::new()))?;
     registry.register(Arc::new(ModelCommand::new()))?;
@@ -186,6 +183,7 @@ fn model_catalog_refresh_error(error: &CoreError) -> (ActivityStatus, &'static s
 }
 
 fn model_patch(
+    spec: &CommandSpec,
     invocation: &CommandInvocation,
     session_id: &SessionId,
 ) -> Result<(SessionModelPatch, String), CommandOutput> {
@@ -203,7 +201,7 @@ fn model_patch(
             )),
             Some("fallbacks") if invocation.arguments.len() == 2 => {
                 let Some(raw_fallbacks) = argument_value(invocation, "fallback_specs") else {
-                    return Err(command_output(MODEL_USAGE, true));
+                    return Err(command_output(spec.usage(), true));
                 };
                 if raw_fallbacks == "clear" {
                     Ok((
@@ -232,7 +230,7 @@ fn model_patch(
                     ))
                 }
             }
-            _ => Err(command_output(MODEL_USAGE, true)),
+            _ => Err(command_output(spec.usage(), true)),
         },
         Some("model") => {
             if invocation
@@ -241,10 +239,10 @@ fn model_patch(
                 .skip(1)
                 .any(|argument| argument.name != "fallback")
             {
-                return Err(command_output(MODEL_USAGE, true));
+                return Err(command_output(spec.usage(), true));
             }
             let Some(primary_raw) = argument_value(invocation, "model") else {
-                return Err(command_output(MODEL_USAGE, true));
+                return Err(command_output(spec.usage(), true));
             };
             let primary = match ModelSpec::parse(primary_raw) {
                 Ok(spec) => spec,
@@ -284,7 +282,7 @@ fn model_patch(
                 format!("updated model configuration for session {}", session_id.0),
             ))
         }
-        _ => Err(command_output(MODEL_USAGE, true)),
+        _ => Err(command_output(spec.usage(), true)),
     }
 }
 
@@ -425,7 +423,7 @@ impl SharedCommand for ModelCommand {
                     true,
                 ));
             };
-            return Ok(command_output(model_info(&session), false));
+            return Ok(command_output(model_info(&self.spec, &session), false));
         }
 
         if argument_value(invocation, "action") == Some("ls") {
@@ -507,7 +505,7 @@ impl SharedCommand for ModelCommand {
             .await;
             return Ok(command_output("no session is focused", true));
         };
-        let (patch, confirmation) = match model_patch(invocation, &session_id) {
+        let (patch, confirmation) = match model_patch(&self.spec, invocation, &session_id) {
             Ok(parsed) => parsed,
             Err(output) => {
                 complete_action(
@@ -575,16 +573,17 @@ impl SharedCommand for ModelCommand {
     }
 }
 
-fn model_info(session: &SessionMeta) -> String {
+fn model_info(spec: &CommandSpec, session: &SessionMeta) -> String {
     let model = session.metadata.get(session_metadata_keys::MODEL);
     let fallbacks = session.metadata.get(session_metadata_keys::MODEL_FALLBACKS);
+    let usage = spec.usage();
     match (model, fallbacks) {
         (None, None) => format!(
-            "session {} inherits global agent_runtime defaults\n{MODEL_USAGE}",
+            "session {} inherits global agent_runtime defaults\n{usage}",
             session.session_id.0
         ),
         (model, fallbacks) => format!(
-            "session {} model override: {}\nsession {} model_fallbacks override: {}\n{MODEL_USAGE}",
+            "session {} model override: {}\nsession {} model_fallbacks override: {}\n{usage}",
             session.session_id.0,
             model.map_or("inherited from global agent_runtime defaults", String::as_str),
             session.session_id.0,

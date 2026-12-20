@@ -354,7 +354,6 @@ mod tests {
         CommandSpec {
             name: name.to_string(),
             aliases: Vec::new(),
-            usage: name.to_string(),
             summary: "history test command".to_string(),
             grammar: rcode_protocol::CommandGrammar {
                 alternatives: vec![rcode_protocol::CommandAlternative {

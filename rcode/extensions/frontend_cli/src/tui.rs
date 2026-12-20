@@ -161,6 +161,103 @@ fn apply_status_template_style(style_tag: rcode_protocol::StatusTemplateStyle, s
     }
 }
 
+const COMPLETION_SELECTION_BACKGROUND: Color = Color::Rgb(0x33, 0x33, 0x4A);
+
+fn command_syntax_style(role: rcode_protocol::CommandSyntaxRole) -> Style {
+    match role {
+        rcode_protocol::CommandSyntaxRole::Command => Style::default()
+            .fg(Color::Rgb(0xC4, 0xA7, 0xFF))
+            .add_modifier(Modifier::BOLD),
+        rcode_protocol::CommandSyntaxRole::Fixed => {
+            Style::default().fg(Color::Rgb(0x6F, 0xCF, 0x97))
+        }
+        rcode_protocol::CommandSyntaxRole::Parameter => {
+            Style::default().fg(Color::Rgb(0xFF, 0xB8, 0x6C))
+        }
+        rcode_protocol::CommandSyntaxRole::Option => {
+            Style::default().fg(Color::Rgb(0x58, 0xA6, 0xFF))
+        }
+        rcode_protocol::CommandSyntaxRole::Punctuation => {
+            Style::default().fg(Color::Rgb(0x80, 0x80, 0x80))
+        }
+    }
+}
+
+fn command_syntax_spans_valid(syntax: &rcode_protocol::CommandSyntax) -> bool {
+    let text = syntax.text.as_str();
+    let mut cursor = 0usize;
+    for span in &syntax.spans {
+        if span.range.start < cursor
+            || span.range.end > text.len()
+            || span.range.start > span.range.end
+            || !text.is_char_boundary(span.range.start)
+            || !text.is_char_boundary(span.range.end)
+        {
+            return false;
+        }
+        cursor = span.range.end;
+    }
+    true
+}
+
+fn push_command_syntax(
+    rendered: &mut StyledText,
+    syntax: &rcode_protocol::CommandSyntax,
+    base_style: Style,
+) {
+    let text = syntax.text.as_str();
+    if !command_syntax_spans_valid(syntax) {
+        rendered.push(text, base_style);
+        return;
+    }
+    let mut cursor = 0usize;
+    for span in &syntax.spans {
+        if cursor < span.range.start {
+            rendered.push(&text[cursor..span.range.start], base_style);
+        }
+        if span.range.start < span.range.end {
+            rendered.push(
+                &text[span.range.start..span.range.end],
+                base_style.patch(command_syntax_style(span.role)),
+            );
+        }
+        cursor = span.range.end;
+    }
+    if cursor < text.len() {
+        rendered.push(&text[cursor..], base_style);
+    }
+}
+
+fn command_syntax_styled(
+    syntax: &rcode_protocol::CommandSyntax,
+    base_style: Style,
+) -> StyledText {
+    let mut rendered = StyledText::default();
+    push_command_syntax(&mut rendered, syntax, base_style);
+    rendered.width = str_display_width(&rendered.text);
+    rendered
+}
+
+fn plain_styled_text(text: &str, style: Style) -> StyledText {
+    let mut rendered = StyledText::default();
+    rendered.push(text, style);
+    rendered.width = str_display_width(&rendered.text);
+    rendered
+}
+
+fn wrap_styled_ranges(styled: &StyledText, width: usize) -> Vec<Range<usize>> {
+    if styled.text.is_empty() {
+        return vec![0..0];
+    }
+    wrap_str_words(&styled.text, width)
+        .into_iter()
+        .map(|text| {
+            let start = text.as_ptr() as usize - styled.text.as_ptr() as usize;
+            start..start + text.len()
+        })
+        .collect()
+}
+
 fn safe_status_value(value: &str) -> Cow<'_, str> {
     if value.chars().any(|character| character.is_control()) {
         Cow::Owned(
@@ -3334,6 +3431,52 @@ fn push_transcript_with_answer(
     }
 }
 
+fn push_syntax_notice_lines(
+    lines: &mut Vec<TuiLine>,
+    stream_open: &mut bool,
+    streams: &mut TranscriptStreams,
+    line_kind: LineKind,
+    content: &str,
+    formatted: Arc<StyledText>,
+    highlight: bool,
+) {
+    if content.is_empty() {
+        return;
+    }
+    if let Some(previous) = streams.generic.take() {
+        finish_stream_block(lines, previous.block, highlight);
+    }
+    let cursor = streams.new_cursor(line_kind, None);
+    let mut start = 0usize;
+    for (source_line, segment) in content
+        .split_inclusive('\n')
+        .map(|segment| segment.strip_suffix('\n').unwrap_or(segment))
+        .enumerate()
+    {
+        let end = start + segment.len();
+        let mut line = TuiLine::source(
+            segment.to_string(),
+            line_kind,
+            None,
+            cursor.block,
+            source_line,
+            cursor.display_order,
+            false,
+        );
+        line.formatted = Some(Arc::clone(&formatted));
+        line.formatted_range = Some(start..end);
+        lines.push(line);
+        start = end + 1;
+    }
+    streams.display_order.take();
+    *stream_open = false;
+    if lines.len() > MAX_TRANSCRIPT_LINES + TRIM_BATCH_LINES {
+        let trimmed = trim_transcript_lines(lines, streams, None);
+        apply_trim(lines, streams, trimmed, highlight, None);
+    }
+    finish_transcript_block(lines, streams, highlight);
+}
+
 fn append_formatted_message(
     lines: &mut Vec<TuiLine>,
     streams: &mut TranscriptStreams,
@@ -4066,7 +4209,9 @@ fn apply_completion_insertion(
 
 struct CompletionPopup {
     candidates: Vec<CompletionCandidate>,
+    candidate_syntax: Vec<Option<rcode_protocol::CommandSyntax>>,
     hint: String,
+    hint_syntax: Option<rcode_protocol::CommandSyntax>,
     replace_range: Option<(usize, usize)>,
 }
 
@@ -5099,6 +5244,37 @@ impl TuiModel {
             self.projection.invalidate();
         }
     }
+    fn push_syntax_notice(
+        &mut self,
+        kind: OutputKind,
+        content: &str,
+        syntax: &rcode_protocol::CommandSyntax,
+    ) {
+        if content.is_empty() {
+            return;
+        }
+        let line_kind = match kind {
+            OutputKind::Content => LineKind::Text,
+            OutputKind::Notice => LineKind::Notice,
+            OutputKind::Error => LineKind::Error,
+        };
+        let base_style = line_kind.style();
+        let styled = command_syntax_styled(syntax, base_style);
+        if styled.text != content {
+            self.push(kind, content, false);
+            return;
+        }
+        push_syntax_notice_lines(
+            &mut self.lines,
+            &mut self.stream_open,
+            &mut self.streams,
+            line_kind,
+            content,
+            Arc::new(styled),
+            self.highlight,
+        );
+        self.projection.invalidate();
+    }
     fn push_operation(
         &mut self,
         kind: OutputKind,
@@ -5974,7 +6150,9 @@ impl TuiModel {
         if let Some(index) = self.history_index {
             return Some(CompletionPopup {
                 candidates: Vec::new(),
+                candidate_syntax: Vec::new(),
                 hint: self.history_hint(index),
+                hint_syntax: None,
                 replace_range: None,
             });
         }
@@ -5985,23 +6163,33 @@ impl TuiModel {
             .command_inputs
             .raw_syntax_sources(&self.input)
             .collect::<Vec<_>>();
-        let result = rcode_protocol::complete_input_with_catalog_and_raw_syntax(
-            &self.input,
-            cursor,
-            &self.completion_specs,
-            &self.completion_context,
-            &input_sources,
-            &raw_syntax,
-            self.model_catalog.as_ref(),
-        )?;
-        let hint = if result.hint == "Command completion" {
-            self.completion_navigation_hint()
+        let (result, syntax) =
+            rcode_protocol::complete_input_with_syntax_spans(
+                &self.input,
+                cursor,
+                &self.completion_specs,
+                &self.completion_context,
+                &input_sources,
+                &raw_syntax,
+                self.model_catalog.as_ref(),
+            )?;
+        let (hint, hint_syntax) = if result.hint == "Command completion" {
+            (self.completion_navigation_hint(), None)
         } else {
-            result.hint
+            let hint = result.hint;
+            let hint_syntax =
+                (syntax.hint.text == hint && !syntax.hint.spans.is_empty())
+                    .then_some(syntax.hint);
+            (hint, hint_syntax)
         };
+        let mut candidate_syntax = syntax.candidate_labels;
+        candidate_syntax.truncate(result.candidates.len());
+        candidate_syntax.resize(result.candidates.len(), None);
         Some(CompletionPopup {
             candidates: result.candidates,
+            candidate_syntax,
             hint,
+            hint_syntax,
             replace_range: result.replace_range,
         })
     }
@@ -7706,7 +7894,20 @@ impl TuiModel {
             usize::from(transcript_area.width)
         };
         let wrap_width = inner_width.max(1);
-        let hint_lines = wrap_str_words(&popup.hint, wrap_width);
+        let hint_base_style = if popup.candidates.is_empty() {
+            Style::default().fg(Color::White)
+        } else {
+            Style::default().fg(Color::DarkGray)
+        };
+        let hint_styled = match popup
+            .hint_syntax
+            .as_ref()
+            .filter(|syntax| syntax.text == popup.hint)
+        {
+            Some(syntax) => command_syntax_styled(syntax, hint_base_style),
+            None => plain_styled_text(&popup.hint, hint_base_style),
+        };
+        let hint_ranges = wrap_styled_ranges(&hint_styled, wrap_width);
         let available_content = usize::from(available).saturating_sub(if bordered { 2 } else { 0 });
         let candidate_limit = if popup.candidates.is_empty() {
             0
@@ -7722,7 +7923,7 @@ impl TuiModel {
                 .min(5)
                 .min(candidate_slots.max(1))
         };
-        let mut candidate_texts = Vec::with_capacity(candidate_limit);
+        let mut candidate_rows: Vec<(StyledText, bool)> = Vec::with_capacity(candidate_limit);
         if candidate_limit > 0 {
             let selected = self.selected_index.min(popup.candidates.len() - 1);
             let first = selected
@@ -7736,34 +7937,43 @@ impl TuiModel {
                 .skip(first)
                 .take(candidate_limit)
             {
-                let style = if offset == selected {
+                let is_selected = offset == selected;
+                let base_style = if is_selected {
                     Style::default()
                         .fg(Color::Yellow)
-                        .add_modifier(Modifier::BOLD | Modifier::REVERSED)
+                        .add_modifier(Modifier::BOLD)
+                        .bg(COMPLETION_SELECTION_BACKGROUND)
                 } else {
                     Style::default().fg(Color::White)
                 };
-                let mut text = String::with_capacity(
-                    candidate.label.len() + candidate.description.len() + 7,
-                );
-                text.push_str(if offset == selected { "> " } else { "  " });
-                text.push_str(&candidate.label);
-                if !candidate.description.is_empty() {
-                    text.push_str(" — ");
-                    text.push_str(&candidate.description);
+                let mut row = StyledText::default();
+                row.push(if is_selected { "> " } else { "  " }, base_style);
+                match popup
+                    .candidate_syntax
+                    .get(offset)
+                    .and_then(Option::as_ref)
+                    .filter(|syntax| syntax.text == candidate.label)
+                {
+                    Some(syntax) => push_command_syntax(&mut row, syntax, base_style),
+                    None => row.push(&candidate.label, base_style),
                 }
-                candidate_texts.push((text, style));
+                if !candidate.description.is_empty() {
+                    row.push(" — ", base_style);
+                    row.push(&candidate.description, base_style);
+                }
+                row.width = str_display_width(&row.text);
+                candidate_rows.push((row, is_selected));
             }
         }
-        let candidate_lines: Vec<(Vec<&str>, Style)> = candidate_texts
+        let candidate_lines: Vec<Vec<Range<usize>>> = candidate_rows
             .iter()
-            .map(|(text, style)| (wrap_str_words(text, wrap_width), *style))
+            .map(|(row, _)| wrap_styled_ranges(row, wrap_width))
             .collect();
         let desired_content = candidate_lines
             .iter()
-            .map(|(lines, _)| lines.len())
+            .map(Vec::len)
             .sum::<usize>()
-            .saturating_add(hint_lines.len())
+            .saturating_add(hint_ranges.len())
             .max(1)
             .min(usize::from(available));
         let desired_height = if bordered {
@@ -7790,28 +8000,40 @@ impl TuiModel {
         let mut lines = Vec::with_capacity(inner_height);
         if popup.candidates.is_empty() {
             lines.extend(
-                hint_lines
+                hint_ranges
                     .iter()
                     .take(inner_height)
-                    .map(|text| Line::styled(*text, Style::default().fg(Color::White))),
+                    .map(|range| styled_text_range_line(&hint_styled, range)),
             );
         } else {
-            let hint_capacity = hint_lines.len().min(inner_height.saturating_sub(1));
+            let hint_capacity = hint_ranges.len().min(inner_height.saturating_sub(1));
             let mut candidate_capacity = inner_height.saturating_sub(hint_capacity);
-            for (candidate, style) in &candidate_lines {
-                for text in candidate.iter().take(candidate_capacity) {
-                    lines.push(Line::styled(*text, *style));
+            for ((row, is_selected), wrapped) in candidate_rows.iter().zip(&candidate_lines) {
+                for range in wrapped.iter().take(candidate_capacity) {
+                    let mut line = styled_text_range_line(row, range);
+                    if *is_selected {
+                        let used_width = str_display_width(&row.text[range.clone()]);
+                        let padding = wrap_width.saturating_sub(used_width);
+                        if padding > 0 {
+                            line.spans.push(Span::styled(
+                                " ".repeat(padding),
+                                Style::default().bg(COMPLETION_SELECTION_BACKGROUND),
+                            ));
+                        }
+                    }
+                    lines.push(line);
                 }
-                candidate_capacity = candidate_capacity.saturating_sub(candidate.len());
+                candidate_capacity = candidate_capacity.saturating_sub(wrapped.len());
                 if candidate_capacity == 0 {
                     break;
                 }
             }
+            let shown = lines.len();
             lines.extend(
-                hint_lines
+                hint_ranges
                     .iter()
-                    .take(inner_height.saturating_sub(lines.len()))
-                    .map(|text| Line::styled(*text, Style::default().fg(Color::DarkGray))),
+                    .take(inner_height.saturating_sub(shown))
+                    .map(|range| styled_text_range_line(&hint_styled, range)),
             );
         }
 
@@ -8016,6 +8238,29 @@ impl<B: Backend + Send> Surface for TuiSurface<B> {
         stream_chunk: bool,
     ) -> CoreResult<()> {
         self.model.push(kind, content, stream_chunk);
+        if self.model.transcript_overlay_clear() {
+            self.draw()?;
+        }
+        Ok(())
+    }
+
+    async fn write_syntax_notice(
+        &mut self,
+        kind: OutputKind,
+        content: &str,
+        syntax: Option<&rcode_protocol::CommandSyntax>,
+    ) -> CoreResult<()> {
+        match syntax {
+            Some(syntax)
+                if kind == OutputKind::Notice
+                    && !content.is_empty()
+                    && syntax.text == content
+                    && command_syntax_spans_valid(syntax) =>
+            {
+                self.model.push_syntax_notice(kind, content, syntax);
+            }
+            _ => self.model.push(kind, content, false),
+        }
         if self.model.transcript_overlay_clear() {
             self.draw()?;
         }
@@ -16331,6 +16576,159 @@ mod tests {
         assert!(model.global_transcript.lines.is_empty());
     }
 
+    fn sequential_syntax_spans(
+        content: &str,
+        tokens: &[(&str, rcode_protocol::CommandSyntaxRole)],
+    ) -> Vec<rcode_protocol::CommandSyntaxSpan> {
+        let mut cursor = 0usize;
+        tokens
+            .iter()
+            .map(|(needle, role)| {
+                let start = cursor
+                    + content[cursor..]
+                        .find(needle)
+                        .unwrap_or_else(|| panic!("syntax token {needle:?} is present"));
+                let end = start + needle.len();
+                cursor = end;
+                rcode_protocol::CommandSyntaxSpan {
+                    range: start..end,
+                    role: *role,
+                }
+            })
+            .collect()
+    }
+
+    fn buffer_token_column(row: &str, token: &str) -> u16 {
+        let byte = row
+            .find(token)
+            .unwrap_or_else(|| panic!("token {token:?} is in row {row:?}"));
+        row[..byte]
+            .chars()
+            .map(char_display_width)
+            .sum::<usize>() as u16
+    }
+
+    fn buffer_cell_at_token(buffer: &Buffer, token: &str) -> (Color, Modifier) {
+        for y in 0..buffer.area.height {
+            let row = buffer_row_text(buffer, y);
+            if row.contains(token) {
+                let column = buffer_token_column(&row, token);
+                let cell = buffer
+                    .cell((column, y))
+                    .expect("token cell is in the test buffer");
+                return (cell.fg, cell.modifier);
+            }
+        }
+        panic!("token {token:?} is visible in the test buffer");
+    }
+
+    fn buffer_cell_at_token_in_row(
+        buffer: &Buffer,
+        row_token: &str,
+        token: &str,
+    ) -> (Color, Modifier) {
+        for y in 0..buffer.area.height {
+            let row = buffer_row_text(buffer, y);
+            if row.contains(row_token) {
+                let column = buffer_token_column(&row, token);
+                let cell = buffer
+                    .cell((column, y))
+                    .expect("row token cell is in the test buffer");
+                return (cell.fg, cell.modifier);
+            }
+        }
+        panic!("row containing {row_token:?} is visible in the test buffer");
+    }
+
+    #[tokio::test]
+    async fn syntax_notice_styles_generated_help_syntax_with_typed_palette() {
+        use rcode_protocol::CommandSyntaxRole::{
+            Command, Fixed, Option, Parameter, Punctuation,
+        };
+        let config = CliConfig::default();
+        let mut model = TuiModel::new(&config);
+        apply_test_view(&mut model, &config, &[], &[]);
+        let mut surface = test_surface_sized(&config, &SharedFrontendTemplates::default(), 80, 16);
+        surface.model = model;
+        let content = "commands:\n  /session {sw|ls|rm} <session> [--all] — manage sessions\nother input is submitted to the focused session";
+        let syntax = rcode_protocol::CommandSyntax {
+            text: content.to_string(),
+            spans: sequential_syntax_spans(
+                content,
+                &[
+                    ("/session", Command),
+                    ("{", Punctuation),
+                    ("sw", Fixed),
+                    ("|", Punctuation),
+                    ("ls", Fixed),
+                    ("|", Punctuation),
+                    ("rm", Fixed),
+                    ("}", Punctuation),
+                    ("<session>", Parameter),
+                    ("[", Punctuation),
+                    ("--all", Option),
+                    ("]", Punctuation),
+                ],
+            ),
+        };
+        surface
+            .write_syntax_notice(OutputKind::Notice, content, Some(&syntax))
+            .await
+            .expect("writes syntax notice");
+        let buffer = surface.terminal.backend().buffer().clone();
+        let (command_fg, command_modifier) = buffer_cell_at_token(&buffer, "/session");
+        assert_eq!(command_fg, Color::Rgb(0xC4, 0xA7, 0xFF));
+        assert!(command_modifier.contains(Modifier::BOLD));
+        assert_eq!(
+            buffer_cell_at_token(&buffer, "sw").0,
+            Color::Rgb(0x6F, 0xCF, 0x97)
+        );
+        assert_eq!(
+            buffer_cell_at_token(&buffer, "<session>").0,
+            Color::Rgb(0xFF, 0xB8, 0x6C)
+        );
+        assert_eq!(
+            buffer_cell_at_token(&buffer, "--all").0,
+            Color::Rgb(0x58, 0xA6, 0xFF)
+        );
+        assert_eq!(
+            buffer_cell_at_token(&buffer, "{").0,
+            Color::Rgb(0x80, 0x80, 0x80)
+        );
+        assert_eq!(buffer_cell_at_token(&buffer, "manage").0, Color::Yellow);
+        let kinds = surface
+            .model
+            .lines
+            .iter()
+            .map(|line| (line.kind, line.block.is_some()))
+            .collect::<Vec<_>>();
+        assert!(kinds.iter().any(|(kind, block)| *kind == LineKind::Notice && *block));
+        assert!(surface
+            .model
+            .lines
+            .last()
+            .is_some_and(|line| line.block.is_none() && line.text.is_empty()));
+
+        let mut narrow_model = TuiModel::new(&config);
+        apply_test_view(&mut narrow_model, &config, &[], &[]);
+        let mut narrow = test_surface_sized(&config, &SharedFrontendTemplates::default(), 24, 20);
+        narrow.model = narrow_model;
+        narrow
+            .write_syntax_notice(OutputKind::Notice, content, Some(&syntax))
+            .await
+            .expect("writes wrapped syntax notice");
+        let narrow_buffer = narrow.terminal.backend().buffer().clone();
+        for color in [
+            Color::Rgb(0xC4, 0xA7, 0xFF),
+            Color::Rgb(0x6F, 0xCF, 0x97),
+            Color::Rgb(0xFF, 0xB8, 0x6C),
+            Color::Rgb(0x58, 0xA6, 0xFF),
+            Color::Rgb(0x80, 0x80, 0x80),
+        ] {
+            assert!(buffer_has_color(&narrow_buffer, color));
+        }
+    }
+
     #[test]
     fn session_history_seeds_all_dialog_roles_idempotently() {
         let mut config = CliConfig::default();
@@ -16644,11 +17042,244 @@ mod tests {
         model.push(OutputKind::Content, "hello world", false);
         type_input(&mut model, "/");
 
+        let popup = model
+            .completion_popup()
+            .expect("slash command completion popup");
+        assert_eq!(
+            popup.candidates.len(),
+            9,
+            "slash branch includes every local and fallback command"
+        );
+        for command in [
+            "/session",
+            "/subagent",
+            "/tools",
+            "/retry",
+            "/exit",
+            "/thinking",
+            "/help",
+            "/new",
+            "/model",
+        ] {
+            assert!(
+                popup
+                    .candidates
+                    .iter()
+                    .any(|candidate| candidate.insert_text == command),
+                "slash branch contains {command}"
+            );
+        }
+
         let rendered = render_text(&mut model);
-        assert!(rendered.contains("/help"), "matching command is visible");
+        assert!(
+            rendered.contains("/session"),
+            "first matching command is visible"
+        );
         assert!(rendered.contains("Tab complete"), "completion hint is visible");
         assert!(rendered.contains("hello world"), "transcript remains visible");
         assert!(rendered.contains("rcode> "), "prompt remains below the popup");
+    }
+
+    #[test]
+    fn completion_popup_hint_and_candidate_syntax_use_semantic_palette() {
+        use rcode_protocol::CommandSyntaxRole::{Command, Fixed, Option, Parameter, Punctuation};
+        let config = CliConfig::default();
+        let mut model = TuiModel::new(&config);
+        apply_test_view(&mut model, &config, &[], &[]);
+        type_input(&mut model, "/new ");
+        let popup = model.completion_popup().expect("new command hint popup");
+        let hint_syntax = popup
+            .hint_syntax
+            .as_ref()
+            .expect("command hint carries protocol syntax spans");
+        assert_eq!(hint_syntax.text, popup.hint);
+        assert!(hint_syntax
+            .spans
+            .iter()
+            .any(|span| span.role == Command && &hint_syntax.text[span.range.clone()] == "/new"));
+        assert!(hint_syntax
+            .spans
+            .iter()
+            .any(|span| span.role == Option && hint_syntax.text[span.range.clone()].starts_with('-')));
+        assert!(hint_syntax
+            .spans
+            .iter()
+            .any(|span| span.role == Parameter));
+        assert!(hint_syntax
+            .spans
+            .iter()
+            .any(|span| span.role == Punctuation));
+        let buffer = render_buffer_at(&mut model, 100, 20);
+        let hint_row = "/new [";
+        let (command_fg, command_modifier) =
+            buffer_cell_at_token_in_row(&buffer, hint_row, "/new");
+        assert_eq!(command_fg, Color::Rgb(0xC4, 0xA7, 0xFF));
+        assert!(command_modifier.contains(Modifier::BOLD));
+        assert_eq!(
+            buffer_cell_at_token_in_row(&buffer, hint_row, "--dir").0,
+            Color::Rgb(0x58, 0xA6, 0xFF)
+        );
+        assert_eq!(
+            buffer_cell_at_token_in_row(&buffer, hint_row, "directory").0,
+            Color::Rgb(0xFF, 0xB8, 0x6C)
+        );
+        assert_eq!(
+            buffer_cell_at_token_in_row(&buffer, hint_row, "[").0,
+            Color::Rgb(0x80, 0x80, 0x80)
+        );
+        assert!(render_text(&mut model).contains("create a new session"));
+
+        model.take_input();
+        type_input(&mut model, "/session ");
+        let session_popup = model.completion_popup().expect("session branch popup");
+        let syntax = session_popup
+            .candidate_syntax
+            .iter()
+            .zip(&session_popup.candidates)
+            .find_map(|(syntax, candidate)| {
+                (candidate.insert_text == "sw")
+                    .then_some(syntax.as_ref().expect("branch label syntax"))
+            })
+            .expect("sw branch candidate");
+        assert!(syntax
+            .spans
+            .iter()
+            .any(|span| span.role == Fixed && &syntax.text[span.range.clone()] == "sw"));
+        let session_buffer = render_buffer_at(&mut model, 100, 20);
+        let (branch_fg, branch_modifier) = buffer_cell_at_token(&session_buffer, "sw");
+        assert_eq!(branch_fg, Color::Rgb(0x6F, 0xCF, 0x97));
+        assert!(branch_modifier.contains(Modifier::BOLD));
+        assert!(!branch_modifier.contains(Modifier::REVERSED));
+
+        model.take_input();
+        type_input(&mut model, "/thinking ");
+        model.selected_index = 0;
+        let selected_buffer = render_buffer_at(&mut model, 100, 20);
+        let selected_rows = (0..selected_buffer.area.height)
+            .map(|row| buffer_row_text(&selected_buffer, row))
+            .collect::<Vec<_>>();
+        let selected_row = selected_rows
+            .iter()
+            .position(|row| row.contains("> on"))
+            .expect("selected on candidate row is visible") as u16;
+        let selected_column =
+            buffer_token_column(&selected_rows[usize::from(selected_row)], "on");
+        let selected_cell = selected_buffer
+            .cell((selected_column, selected_row))
+            .expect("selected candidate cell");
+        assert_eq!(selected_cell.fg, Color::Rgb(0x6F, 0xCF, 0x97));
+        assert!(selected_cell.modifier.contains(Modifier::BOLD));
+        assert!(!selected_cell.modifier.contains(Modifier::REVERSED));
+        assert_eq!(selected_cell.bg, COMPLETION_SELECTION_BACKGROUND);
+        let description_column =
+            buffer_token_column(&selected_rows[usize::from(selected_row)], "show");
+        let description_cell = selected_buffer
+            .cell((description_column, selected_row))
+            .expect("selected description cell");
+        assert_eq!(description_cell.fg, Color::Yellow);
+        assert!(!description_cell.modifier.contains(Modifier::REVERSED));
+        assert_eq!(description_cell.bg, COMPLETION_SELECTION_BACKGROUND);
+
+        model.selected_index = 1;
+        let unselected_buffer = render_buffer_at(&mut model, 100, 20);
+        let rows = (0..unselected_buffer.area.height)
+            .map(|row| buffer_row_text(&unselected_buffer, row))
+            .collect::<Vec<_>>();
+        let on_row = rows
+            .iter()
+            .position(|row| row.contains("  on — "))
+            .expect("unselected on candidate row is visible") as u16;
+        let on_column = buffer_token_column(&rows[usize::from(on_row)], "on");
+        let on_cell = unselected_buffer
+            .cell((on_column, on_row))
+            .expect("unselected candidate cell");
+        assert_eq!(on_cell.fg, Color::Rgb(0x6F, 0xCF, 0x97));
+        assert!(!on_cell.modifier.contains(Modifier::REVERSED));
+        let off_row = rows
+            .iter()
+            .position(|row| row.contains("> off"))
+            .expect("selected off candidate row is visible") as u16;
+        let off_column = buffer_token_column(&rows[usize::from(off_row)], "off");
+        let off_cell = unselected_buffer
+            .cell((off_column, off_row))
+            .expect("selected off cell");
+        assert_eq!(off_cell.fg, Color::Rgb(0x6F, 0xCF, 0x97));
+        assert!(!off_cell.modifier.contains(Modifier::REVERSED));
+        assert_eq!(off_cell.bg, COMPLETION_SELECTION_BACKGROUND);
+    }
+
+    #[test]
+    fn completion_popup_dynamic_session_labels_remain_unstyled() {
+        let config = CliConfig::default();
+        let sessions = vec![session("session-alpha", Some("Alpha"))];
+        let mut model = TuiModel::new(&config);
+        apply_test_view(&mut model, &config, &sessions, &[]);
+        type_input(&mut model, "/session sw ");
+        let popup = model.completion_popup().expect("session completion popup");
+        let index = popup
+            .candidates
+            .iter()
+            .position(|candidate| candidate.insert_text == "session-alpha")
+            .expect("session candidate is available");
+        assert_eq!(popup.candidate_syntax[index], None);
+        let buffer = render_buffer_at(&mut model, 100, 20);
+        let (fg, modifier) = buffer_cell_at_token(&buffer, "session-alpha");
+        assert_eq!(fg, Color::Yellow);
+        assert!(modifier.contains(Modifier::BOLD));
+        assert!(!modifier.contains(Modifier::REVERSED));
+    }
+
+    #[test]
+    fn selected_completion_rows_use_uniform_full_width_background_when_wrapped() {
+        let config = CliConfig::default();
+        let mut model = TuiModel::new(&config);
+        apply_test_view(&mut model, &config, &[], &[]);
+        type_input(&mut model, "/thinking ");
+        let buffer = render_buffer_at(&mut model, 24, 20);
+        let selected_rows = (0..buffer.area.height)
+            .filter(|&y| {
+                (0..buffer.area.width).any(|x| {
+                    buffer
+                        .cell((x, y))
+                        .is_some_and(|cell| cell.bg == COMPLETION_SELECTION_BACKGROUND)
+                })
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            selected_rows.len() >= 2,
+            "selected candidate wraps across visual rows: {selected_rows:?}"
+        );
+        let pointer_row = selected_rows
+            .iter()
+            .copied()
+            .find(|&y| buffer_row_text(&buffer, y).contains("> on"))
+            .expect("selected pointer row is visible");
+        assert!(selected_rows.iter().any(|&y| y > pointer_row));
+        for y in selected_rows {
+            let row = buffer_row_text(&buffer, y);
+            assert!(row.starts_with('│') && row.ends_with('│'), "{row:?}");
+            for x in 1..buffer.area.width - 1 {
+                let cell = buffer
+                    .cell((x, y))
+                    .expect("completion popup inner cell is in the buffer");
+                assert_eq!(cell.bg, COMPLETION_SELECTION_BACKGROUND, "{row:?} x={x}");
+                assert!(!cell.modifier.contains(Modifier::REVERSED), "{row:?} x={x}");
+            }
+        }
+        let pointer_text = buffer_row_text(&buffer, pointer_row);
+        let pointer_column = buffer_token_column(&pointer_text, "> on");
+        let pointer_cell = buffer
+            .cell((pointer_column, pointer_row))
+            .expect("selection pointer cell");
+        assert_eq!(pointer_cell.bg, COMPLETION_SELECTION_BACKGROUND);
+        assert!(!pointer_cell.modifier.contains(Modifier::REVERSED));
+        let label_column = buffer_token_column(&pointer_text, "on");
+        let label_cell = buffer
+            .cell((label_column, pointer_row))
+            .expect("selected candidate syntax cell");
+        assert_eq!(label_cell.fg, Color::Rgb(0x6F, 0xCF, 0x97));
+        assert_eq!(label_cell.bg, COMPLETION_SELECTION_BACKGROUND);
+        assert!(!label_cell.modifier.contains(Modifier::REVERSED));
     }
 
     #[test]
@@ -16774,7 +17405,7 @@ mod tests {
         type_input(&mut exit_model, "/q");
         let exit_popup = exit_model.completion_popup().expect("exit alias hint popup");
         assert!(exit_popup.candidates.is_empty());
-        assert!(exit_popup.hint.contains("/exit, /q"));
+        assert!(exit_popup.hint.contains("/q"));
         assert!(exit_popup.hint.contains("exit the CLI"));
 
         let mut slash_model = TuiModel::new(&config);
@@ -16784,7 +17415,7 @@ mod tests {
             .completion_popup()
             .expect("slash command completion popup");
         assert!(slash_popup.candidates.iter().any(|candidate| {
-            candidate.label == "/exit, /q" && candidate.insert_text == "/exit"
+            candidate.label == "/exit" && candidate.insert_text == "/exit"
         }));
     }
 
@@ -16801,14 +17432,14 @@ mod tests {
         type_input(&mut model, "/session s");
         let popup = model.completion_popup().expect("session action prefix popup");
         assert_eq!(popup.candidates.len(), 1);
-        assert_eq!(popup.candidates[0].label, "sw");
+        assert_eq!(popup.candidates[0].label, "sw <session_id>");
         assert_eq!(popup.candidates[0].description, "switch to a session");
 
         model.take_input();
         type_input(&mut model, "/session sw");
         let popup = model.completion_popup().expect("session action popup");
         assert_eq!(popup.candidates.len(), 1);
-        assert_eq!(popup.candidates[0].label, "sw");
+        assert_eq!(popup.candidates[0].label, "sw <session_id>");
         assert_eq!(popup.candidates[0].description, "switch to a session");
         model.take_input();
 
@@ -16841,16 +17472,21 @@ mod tests {
         model.take_input();
         type_input(&mut model, "/session ");
         let popup = model.completion_popup().expect("session action popup");
-        for (action, description) in [
-            ("sw", "switch to a session"),
-            ("ls", "list sessions"),
-            ("rm", "delete a session with confirmation"),
+        for (action, label, description) in [
+            ("sw", "sw <session_id>", "switch to a session"),
+            ("ls", "ls [{current|all}]", "list sessions"),
+            (
+                "rm",
+                "rm [{<session_id> confirm|confirm}]",
+                "delete a session with confirmation",
+            ),
         ] {
             let candidate = popup
                 .candidates
                 .iter()
-                .find(|candidate| candidate.label == action)
+                .find(|candidate| candidate.insert_text == action)
                 .expect("session action candidate");
+            assert_eq!(candidate.label, label);
             assert_eq!(candidate.description, description);
         }
 

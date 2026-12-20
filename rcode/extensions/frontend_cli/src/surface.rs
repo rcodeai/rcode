@@ -200,6 +200,18 @@ pub(crate) trait Surface: Send {
         self.write(kind, content, stream_chunk).await
     }
 
+    /// Writes an observable notice whose generated command syntax may be styled by TUI.
+    ///
+    /// Plain surfaces keep the ordinary unstyled write route.
+    async fn write_syntax_notice(
+        &mut self,
+        kind: OutputKind,
+        content: &str,
+        _syntax: Option<&rcode_protocol::CommandSyntax>,
+    ) -> CoreResult<()> {
+        self.write_session(None, kind, content, false).await
+    }
+
 
     /// Writes local feedback; surfaces without a private display route fall back to a notice.
     async fn write_private(&mut self, text: &str) -> CoreResult<()> {

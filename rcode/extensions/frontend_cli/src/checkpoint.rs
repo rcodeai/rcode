@@ -575,12 +575,12 @@ mod tests {
                 spec: CommandSpec {
                     name: "/review".to_string(),
                     aliases: vec!["/thinking".to_string()],
-                    usage: "/review <mode>".to_string(),
                     summary: "review".to_string(),
                     grammar: CommandGrammar {
                         alternatives: vec![CommandAlternative {
                             arguments: vec![CommandArgSpec {
                                 name: "mode".to_string(),
+                                syntax_label: None,
                                 kind: CommandArgKind::Choice {
                                     values: vec![CommandChoice {
                                         value: "off".to_string(),

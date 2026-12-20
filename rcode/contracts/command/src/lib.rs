@@ -22,7 +22,6 @@ const MODEL_FALLBACKS_DESCRIPTION: &str = "Set or clear fallback models";
 pub fn new_command_spec() -> CommandSpec {
     let mut spec = command_spec(
         "/new",
-        "/new [--dir <directory>] [title]",
         "create a new session",
         vec![vec![argument(
             "title",
@@ -73,7 +72,6 @@ pub fn new_session_arguments(invocation: &CommandInvocation) -> (Option<String>,
 pub fn model_command_spec() -> CommandSpec {
     command_spec(
         "/model",
-        "/model [ls [<provider> | --all] | refresh [<provider>] | <provider/model:level> [<provider/model:level> ...] | fallbacks <spec1,spec2,...|clear> | reset]",
         "inspect/update session overrides or browse/refresh the catalog",
         vec![
             Vec::new(),
@@ -146,25 +144,34 @@ pub fn model_command_spec() -> CommandSpec {
                     MODEL_FALLBACKS_DESCRIPTION,
                     CommandArgCardinality::Required,
                 ),
-                context_argument(
-                    "fallback_specs",
-                    CommandArgKind::Token,
-                    CommandArgCardinality::Required,
-                    "model.specs.csv",
+                with_syntax_label(
+                    context_argument(
+                        "fallback_specs",
+                        CommandArgKind::Token,
+                        CommandArgCardinality::Required,
+                        "model.specs.csv",
+                    ),
+                    "provider/model:level,...",
                 ),
             ],
             vec![
-                context_argument(
-                    "model",
-                    CommandArgKind::Token,
-                    CommandArgCardinality::Required,
-                    "model.specs",
+                with_syntax_label(
+                    context_argument(
+                        "model",
+                        CommandArgKind::Token,
+                        CommandArgCardinality::Required,
+                        "model.specs",
+                    ),
+                    "provider/model:level",
                 ),
-                context_argument(
-                    "fallback",
-                    CommandArgKind::Token,
-                    CommandArgCardinality::ZeroOrMore,
-                    "model.specs",
+                with_syntax_label(
+                    context_argument(
+                        "fallback",
+                        CommandArgKind::Token,
+                        CommandArgCardinality::ZeroOrMore,
+                        "model.specs",
+                    ),
+                    "provider/model:level",
                 ),
             ],
         ],
@@ -306,6 +313,11 @@ fn context_argument(
     argument
 }
 
+fn with_syntax_label(mut argument: CommandArgSpec, label: &str) -> CommandArgSpec {
+    argument.syntax_label = Some(label.to_string());
+    argument
+}
+
 /// Returns the canonical descriptor for the shared `/config` command.
 ///
 /// Spec: CMD-API-01
@@ -315,13 +327,13 @@ pub fn config_command_spec() -> CommandSpec {
         CommandArgKind::RawRemainder,
         CommandArgCardinality::Required,
     );
+    value.syntax_label = Some("raw TOML".to_string());
     value.raw_syntax = Some(CommandRawSyntaxSpec {
         source_key: "config_values".to_string(),
         key_argument: "path".to_string(),
     });
     let mut spec = command_spec(
         "/config",
-        "/config [show [path] | status | set <path> <raw TOML> | unset <path> | save [confirm] | reload]",
         "inspect or edit configuration",
         vec![
             Vec::new(),
@@ -397,14 +409,12 @@ pub fn config_command_spec() -> CommandSpec {
 
 fn command_spec(
     name: &str,
-    usage: &str,
     summary: &str,
     alternatives: Vec<Vec<CommandArgSpec>>,
 ) -> CommandSpec {
     CommandSpec {
         name: name.to_string(),
         aliases: Vec::new(),
-        usage: usage.to_string(),
         summary: summary.to_string(),
         grammar: CommandGrammar {
             alternatives: alternatives
@@ -427,6 +437,7 @@ fn argument(
 ) -> CommandArgSpec {
     CommandArgSpec {
         name: name.to_string(),
+        syntax_label: None,
         kind,
         cardinality,
         candidate_source: None,
@@ -453,6 +464,7 @@ fn literal_argument(
 fn config_path_argument(cardinality: CommandArgCardinality) -> CommandArgSpec {
     CommandArgSpec {
         name: "path".to_string(),
+        syntax_label: None,
         kind: CommandArgKind::Token,
         cardinality,
         candidate_source: Some(CommandCandidateSource::Context {
@@ -475,6 +487,7 @@ mod tests {
     ) -> CommandArgSpec {
         CommandArgSpec {
             name: name.to_string(),
+            syntax_label: None,
             kind,
             cardinality,
             candidate_source: None,
@@ -510,16 +523,22 @@ mod tests {
         argument
     }
 
+    fn expected_with_syntax_label(
+        mut argument: CommandArgSpec,
+        label: &str,
+    ) -> CommandArgSpec {
+        argument.syntax_label = Some(label.to_string());
+        argument
+    }
+
     fn expected_spec(
         name: &str,
-        usage: &str,
         summary: &str,
         alternatives: Vec<Vec<CommandArgSpec>>,
     ) -> CommandSpec {
         CommandSpec {
             name: name.to_string(),
             aliases: Vec::new(),
-            usage: usage.to_string(),
             summary: summary.to_string(),
             grammar: CommandGrammar {
                 alternatives: alternatives
@@ -583,7 +602,6 @@ mod tests {
     fn constructors_return_exact_canonical_descriptors() {
         let mut expected_new = expected_spec(
             "/new",
-            "/new [--dir <directory>] [title]",
             "create a new session",
             vec![vec![expected_argument(
                 "title",
@@ -608,7 +626,6 @@ mod tests {
             model_command_spec(),
             expected_spec(
                 "/model",
-                "/model [ls [<provider> | --all] | refresh [<provider>] | <provider/model:level> [<provider/model:level> ...] | fallbacks <spec1,spec2,...|clear> | reset]",
                 "inspect/update session overrides or browse/refresh the catalog",
                 vec![
                     Vec::new(),
@@ -681,25 +698,34 @@ mod tests {
                             "Set or clear fallback models",
                             CommandArgCardinality::Required,
                         ),
-                        expected_context_argument(
-                            "fallback_specs",
-                            CommandArgKind::Token,
-                            CommandArgCardinality::Required,
-                            "model.specs.csv",
+                        expected_with_syntax_label(
+                            expected_context_argument(
+                                "fallback_specs",
+                                CommandArgKind::Token,
+                                CommandArgCardinality::Required,
+                                "model.specs.csv",
+                            ),
+                            "provider/model:level,...",
                         ),
                     ],
                     vec![
-                        expected_context_argument(
-                            "model",
-                            CommandArgKind::Token,
-                            CommandArgCardinality::Required,
-                            "model.specs",
+                        expected_with_syntax_label(
+                            expected_context_argument(
+                                "model",
+                                CommandArgKind::Token,
+                                CommandArgCardinality::Required,
+                                "model.specs",
+                            ),
+                            "provider/model:level",
                         ),
-                        expected_context_argument(
-                            "fallback",
-                            CommandArgKind::Token,
-                            CommandArgCardinality::ZeroOrMore,
-                            "model.specs",
+                        expected_with_syntax_label(
+                            expected_context_argument(
+                                "fallback",
+                                CommandArgKind::Token,
+                                CommandArgCardinality::ZeroOrMore,
+                                "model.specs",
+                            ),
+                            "provider/model:level",
                         ),
                     ],
                 ],
@@ -1030,13 +1056,13 @@ mod tests {
             CommandArgKind::RawRemainder,
             CommandArgCardinality::Required,
         );
+        expected_value.syntax_label = Some("raw TOML".to_string());
         expected_value.raw_syntax = Some(CommandRawSyntaxSpec {
             source_key: "config_values".to_string(),
             key_argument: "path".to_string(),
         });
         let mut expected = expected_spec(
             "/config",
-            "/config [show [path] | status | set <path> <raw TOML> | unset <path> | save [confirm] | reload]",
             "inspect or edit configuration",
             vec![
                 Vec::new(),

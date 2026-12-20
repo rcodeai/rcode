@@ -1785,7 +1785,71 @@ mod unix {
         let specs = listed["result"]
             .as_array()
             .expect("command.list returns descriptors");
-        assert!(specs.iter().any(|spec| spec["name"] == json!("/config")));
+        assert!(
+            !listed.to_string().contains('\u{1b}')
+                && !listed.to_string().contains("\\u001b")
+                && !listed.to_string().contains("\\u001B")
+        );
+        for spec in specs {
+            assert!(
+                spec.get("usage").is_none(),
+                "command descriptors must not serialize usage: {spec}"
+            );
+            assert!(
+                !spec.to_string().contains('\u{1b}')
+                    && !spec.to_string().contains("\\u001b")
+                    && !spec.to_string().contains("\\u001B"),
+                "command descriptors must not contain ANSI control bytes: {spec}"
+            );
+        }
+        let config_spec = specs
+            .iter()
+            .find(|spec| spec["name"] == json!("/config"))
+            .expect("registered /config command");
+        assert_eq!(config_spec["summary"], json!("inspect or edit configuration"));
+        assert!(config_spec.get("usage").is_none());
+        let config_value = config_spec["grammar"]["alternatives"]
+            .as_array()
+            .expect("/config alternatives")
+            .iter()
+            .flat_map(|alternative| alternative["arguments"].as_array().expect("/config arguments"))
+            .find(|argument| argument["name"] == json!("value"))
+            .expect("/config value argument");
+        assert_eq!(config_value["kind"]["kind"], json!("raw_remainder"));
+        assert_eq!(config_value["syntax_label"], json!("raw TOML"));
+        let config_path = config_spec["grammar"]["alternatives"]
+            .as_array()
+            .expect("/config alternatives")
+            .iter()
+            .flat_map(|alternative| alternative["arguments"].as_array().expect("/config arguments"))
+            .find(|argument| argument["name"] == json!("path"))
+            .expect("/config path argument");
+        assert!(
+            config_path.get("syntax_label").is_none(),
+            "absent syntax_label must be omitted from the wire"
+        );
+        let action_descriptions = [
+            ("show", "show safe configuration settings"),
+            ("status", "show configuration status"),
+            ("set", "set a temporary configuration override"),
+            ("unset", "remove a temporary configuration override"),
+            ("save", "save accepted changes to the active configuration file"),
+            ("reload", "reload configuration from disk/environment"),
+            ("confirm", "confirm saving changes to the active configuration file"),
+        ];
+        for (action, description) in action_descriptions {
+            let literal = config_spec["grammar"]["alternatives"]
+                .as_array()
+                .expect("/config alternatives")
+                .iter()
+                .flat_map(|alternative| alternative["arguments"].as_array().expect("/config arguments"))
+                .find(|argument| {
+                    argument["kind"]["kind"] == json!("literal")
+                        && argument["kind"]["value"] == json!(action)
+                })
+                .unwrap_or_else(|| panic!("/config literal {action}"));
+            assert_eq!(literal["kind"]["description"], json!(description));
+        }
 
         let completion = daemon
             .request(
@@ -2258,15 +2322,40 @@ mod unix {
         let command_specs = commands["result"]
             .as_array()
             .expect("command.list descriptors");
+        assert!(
+            !commands.to_string().contains('\u{1b}')
+                && !commands.to_string().contains("\\u001b")
+                && !commands.to_string().contains("\\u001B")
+        );
+        for spec in command_specs {
+            assert!(
+                spec.get("usage").is_none(),
+                "command descriptors must not serialize usage: {spec}"
+            );
+            assert!(
+                !spec.to_string().contains('\u{1b}')
+                    && !spec.to_string().contains("\\u001b")
+                    && !spec.to_string().contains("\\u001B"),
+                "command descriptors must not contain ANSI control bytes: {spec}"
+            );
+        }
         let model_spec = command_specs
             .iter()
             .find(|spec| spec["name"] == json!("/model"))
             .expect("registered /model command");
-        let model_ls = model_spec["grammar"]["alternatives"]
+        assert_eq!(
+            model_spec["summary"],
+            json!("inspect/update session overrides or browse/refresh the catalog")
+        );
+        let model_arguments = model_spec["grammar"]["alternatives"]
             .as_array()
             .expect("/model alternatives")
             .iter()
             .flat_map(|alternative| alternative["arguments"].as_array().expect("/model arguments"))
+            .collect::<Vec<_>>();
+        let model_ls = model_arguments
+            .iter()
+            .copied()
             .find(|argument| {
                 argument["name"] == json!("action") && argument["kind"]["value"] == json!("ls")
             })
@@ -2275,13 +2364,83 @@ mod unix {
             model_ls["kind"]["description"],
             json!("List providers or browse their models")
         );
+        let model_literals = model_arguments
+            .iter()
+            .copied()
+            .filter(|argument| argument["kind"]["kind"] == json!("literal"))
+            .map(|argument| {
+                (
+                    argument["kind"]["value"].as_str().expect("literal value"),
+                    argument["kind"]["description"]
+                        .as_str()
+                        .expect("literal description"),
+                )
+            })
+            .collect::<Vec<_>>();
+        for (value, description) in [
+            ("ls", "List providers or browse their models"),
+            ("--all", "Show models from all providers"),
+            ("refresh", "Refresh the model catalog"),
+            ("reset", "Restore the default model and fallbacks"),
+            ("fallbacks", "Set or clear fallback models"),
+            ("clear", "Clear fallback model overrides"),
+        ] {
+            assert!(
+                model_literals
+                    .iter()
+                    .any(|(candidate, candidate_description)| {
+                        *candidate == value && *candidate_description == description
+                    }),
+                "/model literal {value} must carry its canonical description"
+            );
+        }
+        let model_token = model_arguments
+            .iter()
+            .copied()
+            .find(|argument| argument["name"] == json!("model"))
+            .expect("/model model argument");
+        assert_eq!(model_token["syntax_label"], json!("provider/model:level"));
+        let fallback_token = model_arguments
+            .iter()
+            .copied()
+            .find(|argument| argument["name"] == json!("fallback"))
+            .expect("/model fallback argument");
+        assert_eq!(fallback_token["syntax_label"], json!("provider/model:level"));
+        let csv_token = model_arguments
+            .iter()
+            .copied()
+            .find(|argument| {
+                argument["name"] == json!("fallback_specs")
+                    && argument["kind"]["kind"] == json!("token")
+            })
+            .expect("/model CSV fallback argument");
+        assert_eq!(
+            csv_token["syntax_label"],
+            json!("provider/model:level,...")
+        );
+        let provider_token = model_arguments
+            .iter()
+            .copied()
+            .find(|argument| argument["name"] == json!("provider"))
+            .expect("/model provider argument");
+        assert!(
+            provider_token.get("syntax_label").is_none(),
+            "absent syntax_label must be omitted from the wire"
+        );
         let new_spec = command_specs
             .iter()
             .find(|spec| spec["name"] == json!("/new"))
             .expect("registered /new command");
+        assert_eq!(new_spec["summary"], json!("create a new session"));
         assert_eq!(
             new_spec["grammar"]["alternatives"][0]["options"][0]["description"],
             json!("Set the working directory for the new session")
+        );
+        assert!(
+            new_spec["grammar"]["alternatives"][0]["arguments"][0]
+                .get("syntax_label")
+                .is_none(),
+            "absent syntax_label must be omitted from the wire"
         );
 
         let provider_completion_start = daemon.stdout_lines.len();

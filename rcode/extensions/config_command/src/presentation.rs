@@ -7,7 +7,7 @@ use rcode_config_contract::{
     SourceFlags,
 };
 use rcode_core::{ConfigPath, Scope};
-use rcode_protocol::Presentation;
+use rcode_protocol::{CommandSpec, Presentation};
 use std::collections::BTreeMap;
 use std::fmt::{self, Write as _};
 use std::sync::Arc;
@@ -35,8 +35,6 @@ const INVALID_CONFIRMATION: &str =
 const STATUS_PUBLIC_PATHS_NOTICE: &str = "Only authorized public paths are listed.";
 const HIDDEN_VALUE: &str = "<hidden>";
 const WITHHELD_VALUE: &str = "<withheld>";
-const CONFIG_USAGE: &str =
-    "Usage: /config [show [path] | status | set <path> <raw TOML> | unset <path> | save [confirm] | reload]";
 
 #[derive(Clone, Copy)]
 enum Role {
@@ -88,8 +86,8 @@ impl Rendered {
     }
 }
 
-pub(super) fn usage() -> Rendered {
-    Rendered::message(CONFIG_USAGE, Role::Notice, false)
+pub(super) fn usage(spec: &CommandSpec) -> Rendered {
+    Rendered::message(&spec.usage(), Role::Notice, false)
 }
 
 pub(super) fn unavailable() -> Rendered {

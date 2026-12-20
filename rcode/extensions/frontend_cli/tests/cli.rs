@@ -2175,10 +2175,23 @@ async fn builtin_commands_use_registered_services_without_panicking() {
     assert!(controller.closed_calls().is_empty());
     assert!(controller.deleted_calls().is_empty());
     assert!(output.contains("commands:"), "{output}");
-    assert!(output.contains("/exit, /q"), "{output}");
-    assert!(output.contains("/config [show [path]"), "{output}");
+    assert!(output.contains("/exit (aliases: /q)"), "{output}");
+    let config_spec = rcode_command_contract::config_command_spec();
+    let config_usage = config_spec
+        .usage()
+        .lines()
+        .map(|line| format!("    {line}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let config_help = format!("  {} — {}\n{config_usage}", config_spec.name, config_spec.summary);
+    assert!(output.contains(&config_help), "{output}");
     assert!(!output.contains("/reload"), "{output}");
-    assert!(output.contains("/session "), "{output}");
+    assert!(
+        output.contains(
+            "  /session — switch, list, or delete sessions\n    /session sw <session_id>\n    /session ls\n"
+        ),
+        "{output}"
+    );
     assert!(
         output.contains("/retry — retry the focused session's latest interrupted request"),
         "{output}"
@@ -2613,14 +2626,27 @@ async fn registered_help_merges_local_commands_on_the_plain_surface() {
     let output = terminal.drain().await;
     extension.shutdown(&scope).await.expect("shutdown");
 
-    assert!(output.contains("/session "), "{output}");
+    assert!(
+        output.contains(
+            "  /session — switch, list, or delete sessions\n    /session sw <session_id>\n    /session ls\n"
+        ),
+        "{output}"
+    );
     for local_command in [
         "/retry — retry the focused session's latest interrupted request",
-        "/exit, /q",
+        "/exit (aliases: /q)",
     ] {
         assert!(output.contains(local_command), "{output}");
     }
-    assert!(output.contains("/config [show [path]"), "{output}");
+    let config_spec = rcode_command_contract::config_command_spec();
+    let config_usage = config_spec
+        .usage()
+        .lines()
+        .map(|line| format!("    {line}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let config_help = format!("  {} — {}\n{config_usage}", config_spec.name, config_spec.summary);
+    assert!(output.contains(&config_help), "{output}");
     assert!(!output.contains("/reload"), "{output}");
     assert!(!output.contains("/sessions"), "{output}");
     assert!(!output.contains("/switch"), "{output}");
@@ -2665,7 +2691,7 @@ async fn builtin_commands_degrade_gracefully_without_services() {
     assert!(!output.contains("configuration reload failed"), "{output}");
     assert!(output.contains("extension 'protocol' error: unknown command"), "{output}");
     assert!(output.matches("unknown command").count() >= 2, "{output}");
-    assert!(!output.contains("/config ["), "{output}");
+    assert!(!output.contains("inspect or edit configuration"), "{output}");
     assert!(!output.contains("/reload"), "{output}");
     for fallback in ["/new", "/session", "/model"] {
         assert!(output.contains(fallback), "{output}");
@@ -2805,7 +2831,12 @@ async fn local_session_delete_requires_confirmation_and_uses_root_operation() {
         extension.shutdown(&scope).await.expect("shutdown");
         assert!(output.contains("warning: /session rm"), "{output}");
         assert_eq!(output.matches("[you · cli] session deleted").count(), 1, "{output}");
-        assert!(output.contains("/session "), "{output}");
+        assert!(
+        output.contains(
+            "  /session — switch, list, or delete sessions\n    /session sw <session_id>\n    /session ls\n"
+        ),
+        "{output}"
+    );
         assert!(!output.contains("/sessions"), "{output}");
         assert!(!output.contains("/switch"), "{output}");
         assert!(!output.contains("/close"), "{output}");
@@ -6812,13 +6843,13 @@ impl GenericPrivateHistoryCommand {
             spec: CommandSpec {
                 name: "/vault".to_string(),
                 aliases: Vec::new(),
-                usage: "/vault set <field> <value>".to_string(),
                 summary: "store a value".to_string(),
                 grammar: CommandGrammar {
                     alternatives: vec![CommandAlternative {
                         arguments: vec![
                             CommandArgSpec {
                                 name: "action".to_string(),
+                                syntax_label: None,
                                 kind: CommandArgKind::Literal {
                                     value: "set".to_string(),
                                     description: "store a value".to_string(),
@@ -6829,6 +6860,7 @@ impl GenericPrivateHistoryCommand {
                             },
                             CommandArgSpec {
                                 name: "field".to_string(),
+                                syntax_label: None,
                                 kind: CommandArgKind::Token,
                                 cardinality: CommandArgCardinality::Required,
                                 candidate_source: Some(CommandCandidateSource::Context {
@@ -6838,6 +6870,7 @@ impl GenericPrivateHistoryCommand {
                             },
                             CommandArgSpec {
                                 name: "value".to_string(),
+                                syntax_label: None,
                                 kind: CommandArgKind::RawRemainder,
                                 cardinality: CommandArgCardinality::Required,
                                 candidate_source: None,

@@ -137,7 +137,7 @@ impl CallerCommand for ConfigCommand {
             caller.discard_confirmation();
         }
         let result = if invocation.command_name != self.spec.name {
-            presentation::usage().with_operation_id(None)
+            presentation::usage(&self.spec).with_operation_id(None)
         } else {
             match action {
                 None => presentation::show(scope, None).await.with_operation_id(None),
@@ -154,7 +154,7 @@ impl CallerCommand for ConfigCommand {
                         argument(invocation, "value"),
                     ) else {
                         return Ok(caller_result(
-                            presentation::usage().with_operation_id(None),
+                            presentation::usage(&self.spec).with_operation_id(None),
                         ));
                     };
                     let Some(editor) = scope.service::<dyn ConfigEditor>() else {
@@ -184,7 +184,7 @@ impl CallerCommand for ConfigCommand {
                 Some("unset") => {
                     let Some(path) = argument(invocation, "path") else {
                         return Ok(caller_result(
-                            presentation::usage().with_operation_id(None),
+                            presentation::usage(&self.spec).with_operation_id(None),
                         ));
                     };
                     let Some(editor) = scope.service::<dyn ConfigEditor>() else {
@@ -209,8 +209,8 @@ impl CallerCommand for ConfigCommand {
                     }
                     .with_operation_id(operation_id)
                 }
-                Some("save") => save(scope, caller, confirmation).await,
-                Some(_) => presentation::usage().with_operation_id(None),
+                Some("save") => save(scope, caller, confirmation, &self.spec).await,
+                Some(_) => presentation::usage(&self.spec).with_operation_id(None),
             }
         };
         Ok(caller_result(result))
@@ -240,6 +240,7 @@ async fn save(
     scope: &Scope,
     caller: &mut CommandCaller,
     confirmation: CommandConfirmation,
+    spec: &CommandSpec,
 ) -> CommandResult {
     match confirmation {
         CommandConfirmation::Confirm => {
@@ -268,7 +269,7 @@ async fn save(
             .with_operation_id(operation_id);
         }
         CommandConfirmation::None => {
-            return presentation::usage().with_operation_id(None);
+            return presentation::usage(spec).with_operation_id(None);
         }
         CommandConfirmation::Preview => {}
     }

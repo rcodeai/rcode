@@ -19,12 +19,18 @@ use std::sync::{
 mod completion;
 mod lexer;
 mod parser;
+mod usage;
 
 pub use completion::{
     complete_input, complete_input_with_catalog, complete_input_with_catalog_and_raw_syntax,
-    complete_input_with_raw_syntax, complete_input_with_segments, complete_input_with_sources,
+    complete_input_with_syntax_spans, complete_input_with_raw_syntax,
+    complete_input_with_segments, complete_input_with_sources, CompletionSyntax,
 };
 pub use parser::{classify_command_name, parse_command};
+pub use usage::{
+    compact_branch_label_syntax, compact_hint_syntax, compact_usage_syntax, help_syntax,
+    CommandSyntax, CommandSyntaxRole, CommandSyntaxSpan,
+};
 
 /// One fixed choice and its completion description.
 ///
@@ -103,6 +109,8 @@ pub struct CommandRawSyntaxSpec {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommandArgSpec {
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub syntax_label: Option<String>,
     pub kind: CommandArgKind,
     pub cardinality: CommandArgCardinality,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -197,7 +205,6 @@ pub struct CommandSpec {
     pub name: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub aliases: Vec<String>,
-    pub usage: String,
     pub summary: String,
     pub grammar: CommandGrammar,
     /// Defaults to persistent history and echo; omitted on the wire when default.
@@ -772,7 +779,6 @@ impl Default for CommandRegistry {
         let spec = CommandSpec {
             name: "/help".to_string(),
             aliases: Vec::new(),
-            usage: "/help".to_string(),
             summary: "show this help".to_string(),
             grammar: CommandGrammar {
                 alternatives: vec![CommandAlternative {
@@ -1119,14 +1125,7 @@ impl SharedCommand for HelpCommand {
             .upgrade()
             .ok_or_else(|| command_registry_error("command registry is no longer available"))?;
         let specs = registry.specs();
-        let mut content = String::from("commands:");
-        for spec in specs {
-            content.push('\n');
-            content.push_str("  ");
-            content.push_str(&spec.usage);
-            content.push_str(" — ");
-            content.push_str(&spec.summary);
-        }
+        let content = help_syntax(&specs).text;
         Ok(CommandOutput {
             content,
             is_error: false,

@@ -305,6 +305,23 @@ pub(super) fn validate_spec(spec: &CommandSpec) -> Result<(), &'static str> {
             if argument.name.is_empty() || !names.insert(argument.name.as_str()) {
                 return Err("argument names must be non-empty and unique within an alternative");
             }
+            if let Some(label) = &argument.syntax_label {
+                if matches!(
+                    &argument.kind,
+                    CommandArgKind::Literal { .. } | CommandArgKind::Choice { .. }
+                ) {
+                    return Err("fixed arguments cannot declare a syntax label");
+                }
+                if label.trim().is_empty()
+                    || label
+                        .chars()
+                        .any(|character| character.is_control() || is_line_terminator(character))
+                {
+                    return Err(
+                        "argument syntax labels must be non-empty, single-line, and control-free",
+                    );
+                }
+            }
             let is_remainder = matches!(
                 &argument.kind,
                 CommandArgKind::FreeTextRemainder | CommandArgKind::RawRemainder

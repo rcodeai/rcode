@@ -277,9 +277,12 @@ fn fallback_command_descriptions_render_in_completion_popup() {
     surface.model.cursor = surface.model.input.chars().count();
     let model_actions = rendered(&draw_rows(&mut surface));
     for (action, description) in [
-        ("ls", "List providers or browse their models"),
-        ("refresh", "Refresh the model catalog"),
-        ("fallbacks", "Set or clear fallback models"),
+        ("ls {--all|[<provider>]}", "List providers or browse their models"),
+        ("refresh [<provider>]", "Refresh the model catalog"),
+        (
+            "fallbacks {clear|<provider/model:level,...>}",
+            "Set or clear fallback models",
+        ),
         ("reset", "Restore the default model and fallbacks"),
     ] {
         assert!(

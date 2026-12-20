@@ -37,7 +37,7 @@ use rcode_protocol::{
     classify_command_name, session_directory_label, session_metadata_keys,
     ActivityStatus, AgentId, CallerCommandResult, CommandCaller, CommandConfirmation,
     CommandContext, CommandHistory, CommandInputs, CommandInvocation, CommandKind, CommandOutput,
-    CommandRegistry, CommandTerminal, FrontendOutputDisplayEvent, FrontendOutputHookPayload, ModelFieldPatch,
+    CommandRegistry, CommandSyntax, CommandTerminal, FrontendOutputDisplayEvent, FrontendOutputHookPayload, ModelFieldPatch,
     ModelSpec, OperationContext, OperationId, OperationIdIssuer, OperationReloader,
     PreparedCommand, Presentation, ReloadTerminalEvent, ReloadTerminalObserver,
     SessionController, SessionId, SessionMeta,
@@ -61,12 +61,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::{oneshot, watch};
 #[cfg(feature = "tui")]
 use tokio::task::JoinSet;
-const MODEL_USAGE: &str = "usage: /model [ls [<provider> | --all] | refresh [<provider>] | <provider/model:level> [<provider/model:level> ...] | fallbacks <spec1,spec2,...|clear> | reset]";
-
-
-
-#[cfg(feature = "tui")]
-const THINKING_USAGE: &str = "usage: /thinking [on|off]";
 #[cfg(feature = "tui")]
 const TOOL_ANIMATION_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
 
@@ -911,6 +905,7 @@ enum LocalMessage<'a> {
         kind: OutputKind,
         session_id: Option<SessionId>,
         text: &'a str,
+        syntax: Option<&'a CommandSyntax>,
     },
     PrivateCommand(CommandOutput),
     PrivateNotice {
@@ -4202,9 +4197,16 @@ impl Ui {
                 kind,
                 session_id,
                 text,
+                syntax,
             } => {
-                self.render_event_content(kind, session_id, text.to_string(), false)
-                    .await?;
+                self.render_event_content_with_syntax(
+                    kind,
+                    session_id,
+                    text.to_string(),
+                    false,
+                    syntax,
+                )
+                .await?;
             }
             LocalMessage::PrivateCommand(output) => {
                 if output.content.is_empty() && output.presentation.is_none() {
@@ -4229,21 +4231,41 @@ impl Ui {
             kind: OutputKind::Notice,
             session_id: None,
             text,
+            syntax: None,
+        })
+        .await?;
+        Ok(true)
+    }
+
+    async fn notice_with_syntax(&mut self, syntax: &CommandSyntax) -> CoreResult<bool> {
+        self.write_local_message(LocalMessage::ObservableNotice {
+            kind: OutputKind::Notice,
+            session_id: None,
+            text: &syntax.text,
+            syntax: Some(syntax),
         })
         .await?;
         Ok(true)
     }
 
     /// Invokes `frontend.on_output_display` before user-visible event output (`CLI-API-03`).
-    async fn render_event_content(
+    async fn render_event_content_with_syntax(
         &mut self,
         kind: OutputKind,
         session_id: Option<SessionId>,
         content: String,
         is_stream_chunk: bool,
+        syntax: Option<&CommandSyntax>,
     ) -> CoreResult<bool> {
-        self.render_content(kind, session_id, content, is_stream_chunk, true)
-            .await
+        self.render_content_with_syntax(
+            kind,
+            session_id,
+            content,
+            is_stream_chunk,
+            true,
+            syntax,
+        )
+        .await
     }
 
     /// Shared renderer; `publish` is false when mirroring another producer's display event so
@@ -4256,7 +4278,33 @@ impl Ui {
         is_stream_chunk: bool,
         publish: bool,
     ) -> CoreResult<bool> {
-        self.render_content_with_turn(kind, session_id, content, is_stream_chunk, publish, None).await
+        self.render_content_with_syntax(kind, session_id, content, is_stream_chunk, publish, None)
+            .await
+    }
+
+    async fn render_content_with_syntax(
+        &mut self,
+        kind: OutputKind,
+        session_id: Option<SessionId>,
+        content: String,
+        is_stream_chunk: bool,
+        publish: bool,
+        syntax: Option<&CommandSyntax>,
+    ) -> CoreResult<bool> {
+        self.render_content_with_identity(
+            kind,
+            session_id,
+            content,
+            is_stream_chunk,
+            publish,
+            None,
+            None,
+            None,
+            None,
+            None,
+            syntax,
+        )
+        .await
     }
 
     async fn render_content_with_turn(
@@ -4275,6 +4323,7 @@ impl Ui {
             is_stream_chunk,
             publish,
             turn,
+            None,
             None,
             None,
             None,
@@ -4299,6 +4348,7 @@ impl Ui {
             None,
             None,
             Some(origin),
+            None,
             None,
             None,
         )
@@ -4326,6 +4376,7 @@ impl Ui {
             None,
             origin,
             answer_scope_context,
+            None,
         )
         .await
     }
@@ -4351,6 +4402,7 @@ impl Ui {
             Some(origin),
             None,
             None,
+            None,
         )
         .await
     }
@@ -4367,6 +4419,7 @@ impl Ui {
         session_notice: Option<SessionNoticeOrigin>,
         answer_origin: Option<&AnswerOrigin>,
         answer_scope_context: Option<AnswerScopeContext>,
+        syntax: Option<&CommandSyntax>,
     ) -> CoreResult<bool> {
         if content.is_empty() {
             return Ok(false);
@@ -4389,6 +4442,7 @@ impl Ui {
             return Ok(closed_stream);
         }
         let FrontendOutputHookPayload { session_id, content, is_stream_chunk } = payload;
+        let syntax = syntax.filter(|syntax| syntax.text == content);
         let session_notice = session_notice.map(|origin| {
             (
                 origin,
@@ -4470,6 +4524,12 @@ impl Ui {
                     standard,
                     is_stream_chunk,
                 )
+                .await?;
+        } else if let Some(syntax) =
+            syntax.filter(|_| session_id.is_none() && !is_stream_chunk)
+        {
+            self.surface
+                .write_syntax_notice(kind, &content, Some(syntax))
                 .await?;
         } else {
             self.surface
@@ -6079,15 +6139,15 @@ impl Ui {
                             return Ok(LineOutcome::Continue);
                         }
                     };
-                    let help_text = (canonical_name == "/help").then(|| {
-                        crate::commands::surface_help_specs(self.command_view.specs())
+                    let help_syntax = (canonical_name == "/help").then(|| {
+                        crate::commands::surface_help_syntax(self.command_view.specs())
                     });
                     return self
                         .dispatch_prepared_command(
                             prepared,
                             canonical_name,
                             registry,
-                            help_text,
+                            help_syntax,
                             confirmation,
                         )
                         .await;
@@ -6587,7 +6647,7 @@ impl Ui {
         prepared: PreparedCommand,
         name: String,
         registry: Arc<CommandRegistry>,
-        help_text: Option<String>,
+        help_syntax: Option<CommandSyntax>,
         confirmation: CommandConfirmation,
     ) -> CoreResult<LineOutcome> {
         let feedback = prepared.feedback();
@@ -6677,14 +6737,14 @@ impl Ui {
         let result = execution_result?;
         if !operation_message_feedback {
             match result {
-                Ok(output) => {
-                    let output = if name == "/help" && !output.is_error {
-                        let mut output = output;
-                        output.content =
-                            help_text.expect("help output uses the ingress descriptor snapshot");
-                        output
+                Ok(mut output) => {
+                    let help_syntax = if name == "/help" && !output.is_error {
+                        help_syntax.map(|syntax| {
+                            output.content = syntax.text.clone();
+                            syntax
+                        })
                     } else {
-                        output
+                        None
                     };
                     if output.presentation.is_some() {
                         self.finish_stream().await?;
@@ -6694,8 +6754,11 @@ impl Ui {
                             kind: OutputKind::Error,
                             session_id: None,
                             text: &output.content,
+                            syntax: None,
                         })
                         .await?;
+                    } else if let Some(syntax) = help_syntax.as_ref() {
+                        self.notice_with_syntax(syntax).await?;
                     } else {
                         self.notice(&output.content).await?;
                     }
@@ -7238,8 +7301,8 @@ impl Ui {
                 Ok(())
             }
             "/help" => {
-                let help = crate::commands::surface_help_specs(self.command_view.specs());
-                self.notice(&help).await?;
+                let help = crate::commands::surface_help_syntax(self.command_view.specs());
+                self.notice_with_syntax(&help).await?;
                 self.finish_command().await
             }
             "/new" => {
@@ -8055,15 +8118,21 @@ impl Ui {
 
         let arguments = invocation.arguments.as_slice();
         if arguments.is_empty() {
+            let model_usage = crate::commands::usage_for_input(
+                "/model",
+                self.command_view.specs(),
+            )
+            .expect("the effective command surface advertises /model");
+            let usage_line = format!("usage: {model_usage}");
             let model = session.metadata.get(session_metadata_keys::MODEL);
             let fallbacks = session.metadata.get(session_metadata_keys::MODEL_FALLBACKS);
             let text = match (model, fallbacks) {
                 (None, None) => format!(
-                    "session {} inherits global agent_runtime defaults\n{MODEL_USAGE}",
+                    "session {} inherits global agent_runtime defaults\n{usage_line}",
                     session.session_id.0
                 ),
                 (model, fallbacks) => format!(
-                    "session {} model override: {}\nsession {} model_fallbacks override: {}\n{MODEL_USAGE}",
+                    "session {} model override: {}\nsession {} model_fallbacks override: {}\n{usage_line}",
                     session.session_id.0,
                     model.map_or("inherited from global agent_runtime defaults", String::as_str),
                     session.session_id.0,
@@ -8205,7 +8274,7 @@ impl Ui {
         self.finish_command().await
     }
 
-    /// TUI-local `/thinking [on|off]` preference; never mutates configuration (`CLI-API-06`,
+    /// TUI-local `/thinking` preference; never mutates configuration (`CLI-API-06`,
     /// `CLI-ACC-16`).
     #[cfg(feature = "tui")]
     async fn set_thinking(&mut self, argument: Option<String>) -> CoreResult<()> {
@@ -8226,7 +8295,12 @@ impl Ui {
             Some("on") => true,
             Some("off") => false,
             Some(_) => {
-                self.notice(THINKING_USAGE).await?;
+                let thinking_usage = crate::commands::usage_for_input(
+                    "/thinking",
+                    self.command_view.specs(),
+                )
+                .expect("the TUI command surface advertises /thinking");
+                self.notice(&format!("usage: {thinking_usage}")).await?;
                 self.finish_command().await?;
                 return Ok(());
             }
@@ -13729,8 +13803,8 @@ mod thinking_tests {
             assert!(help.contains("/help"), "{help}");
             assert_eq!(
                 help.matches("/thinking").count(),
-                if tui { 1 } else { 0 },
-                "local /thinking appears exactly once only on the TUI surface: {help}"
+                if tui { 2 } else { 0 },
+                "local /thinking appears exactly in its full TUI usage only on the TUI surface: {help}"
             );
         }
     }
