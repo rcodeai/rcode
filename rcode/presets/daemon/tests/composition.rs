@@ -1218,7 +1218,15 @@ mod unix {
         let reload = first
             .request(br#"{"jsonrpc":"2.0","id":3,"method":"config.reload","params":{}}"#, 3)
             .await;
-        assert_eq!(reload["result"]["status"].as_str(), Some("Unchanged"), "{reload}");
+        assert!(
+            reload["result"]["operation_id"].as_str().is_some(),
+            "config.reload returns an operation envelope: {reload}"
+        );
+        assert_eq!(
+            reload["result"]["outcome"]["status"].as_str(),
+            Some("Unchanged"),
+            "{reload}"
+        );
 
         let contender = daemon_command(&home, &tmpdir, None, &[])
             .spawn()
@@ -1281,7 +1289,15 @@ mod unix {
         let reload = memory
             .request(br#"{"jsonrpc":"2.0","id":3,"method":"config.reload","params":{}}"#, 3)
             .await;
-        assert_eq!(reload["result"]["status"].as_str(), Some("Applied"), "{reload}");
+        assert!(
+            reload["result"]["operation_id"].as_str().is_some(),
+            "config.reload returns an operation envelope: {reload}"
+        );
+        assert_eq!(
+            reload["result"]["outcome"]["status"].as_str(),
+            Some("Applied"),
+            "{reload}"
+        );
         let memory_stdout = memory.terminate("-TERM").await;
         assert_response_ids(&memory_stdout, &[1, 2, 3]);
 
@@ -1306,7 +1322,15 @@ mod unix {
         let reload = jsonl
             .request(br#"{"jsonrpc":"2.0","id":3,"method":"config.reload","params":{}}"#, 3)
             .await;
-        assert_eq!(reload["result"]["status"].as_str(), Some("Unchanged"), "{reload}");
+        assert!(
+            reload["result"]["operation_id"].as_str().is_some(),
+            "config.reload returns an operation envelope: {reload}"
+        );
+        assert_eq!(
+            reload["result"]["outcome"]["status"].as_str(),
+            Some("Unchanged"),
+            "{reload}"
+        );
         let jsonl_stdout = jsonl.terminate("-TERM").await;
         assert_response_ids(&jsonl_stdout, &[1, 2, 3]);
     }
@@ -1806,7 +1830,9 @@ mod unix {
         assert!(status_content.contains("Unsaved paths: none"));
         assert!(status_content.contains("Saved-but-masked entries: 0"));
         assert!(status_content.contains("Saved-but-masked paths: none"));
+        assert!(status_content.contains("Only authorized public paths are listed."));
         assert!(!status_content.contains("19"));
+        assert!(!status_content.contains("stdio_ndjson"));
         let activity_start = daemon.stdout_lines.len();
 
         let set_request = serde_json::to_vec(&json!({
@@ -1924,6 +1950,271 @@ mod unix {
             readiness_notifications[0]["params"],
             json!({ "request_id": 7 })
         );
+    }
+
+    // Spec: CCM-API-02 / CCM-ACC-01 / CQC-ACC-09.
+    #[tokio::test]
+    async fn config_show_and_completion_preserve_protected_preset_boundaries() {
+        let temp = tempfile::tempdir().expect("create isolated config-protection directory");
+        let home = temp.path().join("home");
+        let tmpdir = temp.path().join("tmp");
+        std::fs::create_dir_all(&home).expect("create temporary HOME");
+        std::fs::create_dir_all(&tmpdir).expect("create temporary TMPDIR");
+        let config = temp.path().join("rcode.toml");
+        let log_file = temp.path().join("observability.log");
+        write_config(&config, &log_file);
+
+        let mut daemon = StdioDaemon::spawn(
+            &home,
+            &tmpdir,
+            Some(&config),
+            &[("RCODE__FRONTEND__DAEMON__MAX_REQUESTS_PER_SECOND", "19")],
+        )
+        .await;
+
+        let contains_candidate = |candidates: &[Value], needle: &str| {
+            candidates.iter().any(|candidate| {
+                candidate["insert_text"]
+                    .as_str()
+                    .is_some_and(|text| text.contains(needle))
+                    || candidate["label"]
+                        .as_str()
+                        .is_some_and(|text| text.contains(needle))
+            })
+        };
+
+        let safe_completion = daemon
+            .request(
+                &serde_json::to_vec(&json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "command.complete",
+                    "params": { "input": "/config set frontend.daemon." }
+                }))
+                .expect("encode safe completion request"),
+                1,
+            )
+            .await;
+        let candidates = safe_completion["result"]["candidates"]
+            .as_array()
+            .expect("safe completion candidates");
+        assert!(contains_candidate(
+            candidates,
+            "frontend.daemon.max_requests_per_second"
+        ));
+        assert!(!contains_candidate(candidates, "transport"));
+        assert!(!contains_candidate(candidates, "schedules"));
+
+        let providers_completion = daemon
+            .request(
+                &serde_json::to_vec(&json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "command.complete",
+                    "params": { "input": "/config set llm_providers" }
+                }))
+                .expect("encode providers completion request"),
+                2,
+            )
+            .await;
+        assert!(
+            providers_completion["result"].is_null()
+                || providers_completion["result"]["candidates"]
+                    .as_array()
+                    .is_some_and(|candidates| {
+                        !contains_candidate(candidates, "llm_providers")
+                            && !contains_candidate(candidates, "providers")
+                    }),
+            "opaque protected subtree must stay out of completion: {providers_completion}"
+        );
+
+        let safe_show = daemon
+            .request(
+                &serde_json::to_vec(&json!({
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "command.execute",
+                    "params": {
+                        "input": "/config show frontend.daemon.max_requests_per_second"
+                    }
+                }))
+                .expect("encode safe show request"),
+                3,
+            )
+            .await;
+        assert!(safe_show["result"].get("operation_id").is_none());
+        assert_eq!(safe_show["result"]["presentation"]["target"], json!("popup"));
+        let safe_content = safe_show["result"]["content"]
+            .as_str()
+            .expect("safe configuration show");
+        assert!(safe_content.contains("[frontend.daemon]"), "{safe_content}");
+        assert!(
+            safe_content.contains("max_requests_per_second"),
+            "{safe_content}"
+        );
+        assert!(safe_content.contains("19"), "{safe_content}");
+        assert!(!safe_content.contains("<hidden>"), "{safe_content}");
+
+        let transport_show = daemon
+            .request(
+                &serde_json::to_vec(&json!({
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "command.execute",
+                    "params": { "input": "/config show frontend.daemon.transport" }
+                }))
+                .expect("encode protected leaf show request"),
+                4,
+            )
+            .await;
+        assert!(transport_show["result"].get("operation_id").is_none());
+        assert_eq!(
+            transport_show["result"]["presentation"]["target"],
+            json!("popup")
+        );
+        let transport_content = transport_show["result"]["content"]
+            .as_str()
+            .expect("protected leaf show");
+        assert!(transport_content.contains("transport"), "{transport_content}");
+        assert!(transport_content.contains("<hidden>"), "{transport_content}");
+        assert!(
+            !transport_content.contains("stdio_ndjson"),
+            "{transport_content}"
+        );
+
+        let providers_show = daemon
+            .request(
+                &serde_json::to_vec(&json!({
+                    "jsonrpc": "2.0",
+                    "id": 5,
+                    "method": "command.execute",
+                    "params": { "input": "/config show llm_providers" }
+                }))
+                .expect("encode opaque protected subtree show request"),
+                5,
+            )
+            .await;
+        assert!(providers_show["result"].get("operation_id").is_none());
+        assert_eq!(
+            providers_show["result"]["presentation"]["target"],
+            json!("popup")
+        );
+        let providers_content = providers_show["result"]["content"]
+            .as_str()
+            .expect("opaque protected subtree show");
+        assert!(
+            providers_content.contains("[llm_providers]"),
+            "{providers_content}"
+        );
+        assert!(
+            providers_content.contains("Protected settings:"),
+            "{providers_content}"
+        );
+        assert!(providers_content.contains("<hidden>"), "{providers_content}");
+
+        let stdout = daemon.terminate("-TERM").await;
+        assert_response_ids(&stdout, &[1, 2, 3, 4, 5]);
+    }
+
+    // Spec: CCM-API-02 / CQC-API-02 / CFG-API-09.
+    #[tokio::test]
+    async fn config_show_public_restart_setting_reports_effective_pending_and_origin() {
+        let temp = tempfile::tempdir().expect("create isolated config-show directory");
+        let home = temp.path().join("home");
+        let tmpdir = temp.path().join("tmp");
+        std::fs::create_dir_all(&home).expect("create temporary HOME");
+        std::fs::create_dir_all(&tmpdir).expect("create temporary TMPDIR");
+        let config = temp.path().join("rcode.toml");
+        let log_file = temp.path().join("observability.log");
+        let toml_store = temp.path().join("vault-from-toml.db");
+        let env_store = temp.path().join("vault-from-env.db");
+        let desired_store = temp.path().join("vault-desired.db");
+        write_config(&config, &log_file);
+        let toml_literal = serde_json::to_string(&toml_store.to_string_lossy())
+            .expect("serialize TOML vault store path");
+        append_config(
+            &config,
+            &format!("\n[vault]\nstore_path = {toml_literal}\n"),
+        );
+        let env_store_text = env_store.to_string_lossy().into_owned();
+        let mut daemon = StdioDaemon::spawn(
+            &home,
+            &tmpdir,
+            Some(&config),
+            &[("RCODE__VAULT__STORE_PATH", env_store_text.as_str())],
+        )
+        .await;
+
+        let desired_literal = serde_json::to_string(&desired_store.to_string_lossy())
+            .expect("serialize desired vault store path");
+        let set_input = format!("/config set vault.store_path {desired_literal}");
+        let set = daemon
+            .request(
+                &serde_json::to_vec(&json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "command.execute",
+                    "params": { "input": set_input }
+                }))
+                .expect("encode restart setting mutation"),
+                1,
+            )
+            .await;
+        let _operation_id = assert_operation_envelope(&set).to_owned();
+        assert_eq!(set["result"]["outcome"]["is_error"], json!(false), "{set}");
+
+        let show = daemon
+            .request(
+                &serde_json::to_vec(&json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "command.execute",
+                    "params": { "input": "/config show vault." }
+                }))
+                .expect("encode trailing-dot config show request"),
+                2,
+            )
+            .await;
+        assert!(show["result"].get("operation_id").is_none(), "{show}");
+        assert_eq!(show["result"]["presentation"]["target"], json!("popup"));
+        let content = show["result"]["content"]
+            .as_str()
+            .expect("safe public restart setting show");
+        let env_literal = serde_json::to_string(&env_store_text)
+            .expect("serialize environment vault store path");
+        let store_row = content
+            .lines()
+            .find(|line| line.starts_with("store_path = "))
+            .unwrap_or_else(|| panic!("missing store_path row: {content}"));
+        assert!(
+            store_row.starts_with(&format!("store_path = {env_literal}")),
+            "effective environment value must be shown: {store_row}"
+        );
+        assert!(
+            store_row.contains("apply: restart"),
+            "restart timing must be shown: {store_row}"
+        );
+        assert!(
+            store_row.contains(&format!("; pending: {desired_literal}")),
+            "pending desired overlay value must be shown: {store_row}"
+        );
+        assert!(
+            store_row.contains(&format!("; origin: {toml_literal}")),
+            "origin lower supplier value must be shown: {store_row}"
+        );
+        assert!(
+            !store_row.contains("<withheld>"),
+            "owner-approved restart values must not be withheld: {store_row}"
+        );
+        assert!(
+            !content.contains("Protected settings:")
+                && !content.contains("stdio_ndjson")
+                && !content.contains("Field:"),
+            "vault selector must not disclose unrelated protected or error details: {content}"
+        );
+
+        let stdout = daemon.terminate("-TERM").await;
+        assert_response_ids(&stdout, &[1, 2]);
     }
 
     // Spec: DMN-API-03 / PROTO-API-05 / PROTO-API-08 / PROTO-API-12.

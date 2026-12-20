@@ -7,9 +7,10 @@ use async_trait::async_trait;
 use rcode_core::{
     BoxFuture, CheckpointBackend, CheckpointData, CheckpointParticipant,
     CheckpointParticipation, ConfigDocument, ConfigPath, ConfigReloadOutcome, ConfigReloadStatus,
-    CoreError, CoreResult, Engine, EngineBuilder, EventTopic, Extension, HookOutcome,
-    InMemoryCheckpointBackend, InterruptSignalPayload, ParticipantSnapshot, QuiescePhase, Scope,
-    ScopeFilter, CHECKPOINT_FORMAT_VERSION, HOOK_CONFIG_VALIDATE, HOOK_SIGNAL_INTERRUPT,
+    ConfigSourceAuthority, CoreError, CoreResult, Engine, EngineBuilder, EventTopic, Extension,
+    HookOutcome, InMemoryCheckpointBackend, InterruptSignalPayload, ParticipantSnapshot,
+    QuiescePhase, Scope, ScopeFilter, CHECKPOINT_FORMAT_VERSION, HOOK_CONFIG_VALIDATE,
+    HOOK_SIGNAL_INTERRUPT,
 };
 use rcode_frontend_cli::{create_extension, CliConfig, CliIo, FrontendCliExtension};
 #[cfg(feature = "tui")]
@@ -22,7 +23,7 @@ use rcode_protocol::{
     CommandArgCardinality, CommandArgKind, CommandArgSpec, CommandAlternative,
     CommandCandidateSource, CommandCaller, CommandContext, CommandFeedback, CommandGrammar,
     CommandHistory, CommandInputPolicy, CommandInputSource, CommandInvocation, CommandOutput,
-    CommandRegistry, CommandSpec, ContextMode, FrontendOutputDisplayEvent,
+    CommandRegistry, CommandSpec, CommandTerminal, ContextMode, FrontendOutputDisplayEvent,
     FrontendOutputHookPayload, ModelFieldPatch, ModelSpec, OperationContext, OperationId,
     OperationIdIssuer, LlmErrorEvent, LlmEventStream, LlmProvider, LlmRequest, LlmResponse,
     LiveSessionStatus, ModelCatalogProducer, ModelCatalogSnapshot, ModelCatalogStatus,
@@ -1499,6 +1500,13 @@ impl SharedCommand for NewSessionCommand {
         })
     }
 }
+fn config_reload_invocation(invocation: &CommandInvocation) -> bool {
+    invocation
+        .arguments
+        .iter()
+        .any(|argument| argument.name == "action" && argument.value == "reload")
+}
+
 struct RegisteredReloadCommand {
     spec: CommandSpec,
 }
@@ -1506,62 +1514,73 @@ struct RegisteredReloadCommand {
 impl RegisteredReloadCommand {
     fn new() -> Self {
         Self {
-            spec: command_spec(
-                "/reload",
-                "/reload",
-                "reload configuration",
-                Vec::new(),
-            ),
+            spec: rcode_command_contract::config_command_spec(),
         }
     }
 }
 
 #[async_trait]
-impl SharedCommand for RegisteredReloadCommand {
+impl CallerCommand for RegisteredReloadCommand {
     fn spec(&self) -> &CommandSpec {
         &self.spec
     }
 
-    fn kind(&self, _invocation: &CommandInvocation) -> rcode_protocol::CommandKind {
-        rcode_protocol::CommandKind::Action
-    }
-
-    fn feedback(&self) -> CommandFeedback {
-        CommandFeedback::Direct
-    }
-
-    fn terminal(&self, _: &rcode_protocol::CommandInvocation) -> rcode_protocol::CommandTerminal {
-        rcode_protocol::CommandTerminal::Reload
+    fn terminal(&self, invocation: &CommandInvocation) -> CommandTerminal {
+        if config_reload_invocation(invocation) {
+            CommandTerminal::Reload
+        } else {
+            CommandTerminal::None
+        }
     }
 
     async fn execute(
         &self,
         scope: &Scope,
+        _caller: &mut CommandCaller,
         operation: Option<OperationContext>,
         _context: &CommandContext,
         _invocation: &CommandInvocation,
-    ) -> CoreResult<CommandOutput> {
+    ) -> CoreResult<CallerCommandResult> {
         let operation = operation.ok_or_else(|| CoreError::External {
             extension: "frontend_cli_test".to_string(),
             message: "reload operation context is missing".to_string(),
         })?;
+        let operation_id = operation.operation_id().clone();
         let result = scope
             .require_service::<dyn OperationReloader>()?
             .reload_operation(operation)
-            .await?;
-        let status = match result.outcome.status {
-            ConfigReloadStatus::Applied => "Applied",
-            ConfigReloadStatus::Partial => "Partial",
-            ConfigReloadStatus::Unchanged => "Unchanged",
-        };
-        Ok(CommandOutput {
-            content: format!(
-                "config reloaded: {status} (version {})",
-                result.outcome.version
+            .await;
+        let (operation_id, output) = match result {
+            Ok(result) => {
+                let status = match result.outcome.status {
+                    ConfigReloadStatus::Applied => "Applied",
+                    ConfigReloadStatus::Partial => "Partial",
+                    ConfigReloadStatus::Unchanged => "Unchanged",
+                };
+                (
+                    Some(result.operation_id),
+                    CommandOutput {
+                        content: format!(
+                            "config reloaded: {status} (version {})",
+                            result.outcome.version
+                        ),
+                        is_error: false,
+                        extra: serde_json::Map::new(),
+                        presentation: None,
+                    },
+                )
+            }
+            Err(error) => (
+                Some(operation_id),
+                CommandOutput::presented(
+                    rcode_protocol::Presentation::message(error.to_string()),
+                    true,
+                ),
             ),
-            is_error: false,
-            extra: serde_json::Map::new(),
-            presentation: None,
+        };
+        Ok(CallerCommandResult {
+            operation_id,
+            output,
         })
     }
 }
@@ -1573,86 +1592,43 @@ struct RegisteredDirectReloadCommand {
 impl RegisteredDirectReloadCommand {
     fn new() -> Self {
         Self {
-            spec: command_spec(
-                "/reload",
-                "/reload",
-                "direct reload action",
-                Vec::new(),
-            ),
+            spec: rcode_command_contract::config_command_spec(),
         }
     }
 }
 
 #[async_trait]
-impl SharedCommand for RegisteredDirectReloadCommand {
+impl CallerCommand for RegisteredDirectReloadCommand {
     fn spec(&self) -> &CommandSpec {
         &self.spec
     }
 
-    fn kind(&self, _invocation: &CommandInvocation) -> rcode_protocol::CommandKind {
-        rcode_protocol::CommandKind::Action
-    }
-
-    fn feedback(&self) -> CommandFeedback {
-        CommandFeedback::Direct
-    }
-
-    fn terminal(&self, _: &rcode_protocol::CommandInvocation) -> rcode_protocol::CommandTerminal {
-        rcode_protocol::CommandTerminal::None
-    }
-
     async fn execute(
         &self,
-        scope: &Scope,
+        _scope: &Scope,
+        _caller: &mut CommandCaller,
         operation: Option<OperationContext>,
         _context: &CommandContext,
         _invocation: &CommandInvocation,
-    ) -> CoreResult<CommandOutput> {
-        let operation = operation.ok_or_else(|| CoreError::External {
-            extension: "frontend_cli_test".to_string(),
-            message: "direct reload operation context is missing".to_string(),
-        })?;
-        complete_test_operation(
-            scope,
-            operation,
-            "test.direct_reload",
-            None,
-            ActivityStatus::Succeeded,
-            None,
-        )
-        .await?;
-        Ok(CommandOutput {
-            content: "registered direct reload completed".to_string(),
-            is_error: false,
-            extra: serde_json::Map::new(),
-            presentation: None,
+    ) -> CoreResult<CallerCommandResult> {
+        if operation.is_some() {
+            return Err(CoreError::External {
+                extension: "frontend_cli_test".to_string(),
+                message: "direct reload must not receive an operation context".to_string(),
+            });
+        }
+        Ok(CallerCommandResult {
+            operation_id: None,
+            output: CommandOutput {
+                content: "registered direct reload completed".to_string(),
+                is_error: false,
+                extra: serde_json::Map::new(),
+                presentation: None,
+            },
         })
     }
 }
 
-
-
-fn command_spec(
-    name: &str,
-    usage: &str,
-    summary: &str,
-    arguments: Vec<CommandArgSpec>,
-) -> CommandSpec {
-    CommandSpec {
-        name: name.to_string(),
-        aliases: Vec::new(),
-        usage: usage.to_string(),
-        summary: summary.to_string(),
-        input_policy: CommandInputPolicy::default(),
-        grammar: CommandGrammar {
-            alternatives: vec![CommandAlternative {
-                arguments,
-                options: Vec::new(),
-                input_policy: None,
-            }],
-        },
-    }
-}
 
 
 enum ReloadResponse {
@@ -1663,13 +1639,19 @@ enum ReloadResponse {
 
 struct MockReloader {
     scope: Scope,
+    config_source: ConfigSourceAuthority,
     responses: Mutex<VecDeque<ReloadResponse>>,
 }
 
 impl MockReloader {
-    fn new(scope: Scope, responses: impl IntoIterator<Item = ReloadResponse>) -> Self {
+    fn new(
+        scope: Scope,
+        config_source: ConfigSourceAuthority,
+        responses: impl IntoIterator<Item = ReloadResponse>,
+    ) -> Self {
         Self {
             scope,
+            config_source,
             responses: Mutex::new(responses.into_iter().collect()),
         }
     }
@@ -1691,8 +1673,7 @@ impl OperationReloader for MockReloader {
         let outcome = match response {
             ReloadResponse::Outcome(outcome) => outcome,
             ReloadResponse::Config(document) => {
-                self.scope
-                    .config_store()
+                self.config_source
                     .propose_reload(&self.scope, document)
                     .await?
             }
@@ -1810,6 +1791,10 @@ fn scope_with(config: &CliConfig) -> Scope {
     Scope::new_root(config_document(config))
 }
 
+fn scope_with_authority(config: &CliConfig) -> (Scope, ConfigSourceAuthority) {
+    Scope::new_root_with_config_source(config_document(config))
+}
+
 
 fn install_controller(scope: &Scope) -> Arc<MockController> {
     let controller = Arc::new(MockController::new(scope.clone()));
@@ -1844,7 +1829,7 @@ fn install_new_session_registry(scope: &Scope, fail: bool) {
 fn install_reload_registry(scope: &Scope) {
     let registry = Arc::new(CommandRegistry::new());
     registry
-        .register(Arc::new(RegisteredReloadCommand::new()))
+        .register_caller(Arc::new(RegisteredReloadCommand::new()))
         .expect("reload command registers");
     scope
         .register_service::<CommandRegistry>(registry)
@@ -1854,7 +1839,7 @@ fn install_reload_registry(scope: &Scope) {
 fn install_direct_reload_registry(scope: &Scope) {
     let registry = Arc::new(CommandRegistry::new());
     registry
-        .register(Arc::new(RegisteredDirectReloadCommand::new()))
+        .register_caller(Arc::new(RegisteredDirectReloadCommand::new()))
         .expect("direct reload command registers");
     scope
         .register_service::<CommandRegistry>(registry)
@@ -1864,20 +1849,35 @@ fn install_direct_reload_registry(scope: &Scope) {
 
 
 
-fn install_reloader(scope: &Scope, responses: impl IntoIterator<Item = ReloadResponse>) {
-    let reloader: Arc<dyn OperationReloader> =
-        Arc::new(MockReloader::new(scope.clone(), responses));
+fn install_reloader(
+    scope: &Scope,
+    authority: &ConfigSourceAuthority,
+    responses: impl IntoIterator<Item = ReloadResponse>,
+) {
+    let reloader: Arc<dyn OperationReloader> = Arc::new(MockReloader::new(
+        scope.clone(),
+        authority.clone(),
+        responses,
+    ));
     scope
         .register_service::<dyn OperationReloader>(reloader)
         .expect("reloader service registers once");
 }
 
-fn install_outcome_reloader(scope: &Scope, outcome: ConfigReloadOutcome) {
-    install_reloader(scope, [ReloadResponse::Outcome(outcome)]);
+fn install_outcome_reloader(
+    scope: &Scope,
+    authority: &ConfigSourceAuthority,
+    outcome: ConfigReloadOutcome,
+) {
+    install_reloader(scope, authority, [ReloadResponse::Outcome(outcome)]);
 }
 
-fn install_failing_reloader(scope: &Scope, reason: &str) {
-    install_reloader(scope, [ReloadResponse::Error(reason.to_string())]);
+fn install_failing_reloader(
+    scope: &Scope,
+    authority: &ConfigSourceAuthority,
+    reason: &str,
+) {
+    install_reloader(scope, authority, [ReloadResponse::Error(reason.to_string())]);
 }
 
 fn freeze_reload(scope: &Scope) {
@@ -2098,12 +2098,12 @@ fn assert_no_temporary_history_files(directory: &Path) {
 
 async fn commit_history_change(
     scope: &Scope,
+    authority: &ConfigSourceAuthority,
     terminal: &mut TerminalHarness,
     config: &CliConfig,
     expected_prompt: &str,
 ) {
-    scope
-        .config_store()
+    authority
         .propose_reload(scope, config_document(config))
         .await
         .expect("valid frontend_cli history reload");
@@ -2116,10 +2116,12 @@ async fn commit_history_change(
 #[tokio::test]
 async fn builtin_commands_use_registered_services_without_panicking() {
     let config = CliConfig::default();
-    let scope = scope_with(&config);
+    let (scope, authority) = scope_with_authority(&config);
     let controller = install_controller(&scope);
+    install_reload_registry(&scope);
     install_outcome_reloader(
         &scope,
+        &authority,
         reload_outcome(ConfigReloadStatus::Applied, 9, Vec::new()),
     );
 
@@ -2131,7 +2133,7 @@ async fn builtin_commands_use_registered_services_without_panicking() {
         "/new alpha",
         "/session ls",
         "/session sw s-1",
-        "/reload",
+        "/config reload",
         "/session rm",
         "/session ls",
         "/help",
@@ -2158,7 +2160,8 @@ async fn builtin_commands_use_registered_services_without_panicking() {
     assert!(controller.deleted_calls().is_empty());
     assert!(output.contains("commands:"), "{output}");
     assert!(output.contains("/exit, /q"), "{output}");
-    assert!(!output.contains("/config"), "{output}");
+    assert!(output.contains("/config [show [path]"), "{output}");
+    assert!(!output.contains("/reload"), "{output}");
     assert!(output.contains("/session "), "{output}");
     assert!(
         output.contains("/retry — retry the focused session's latest interrupted request"),
@@ -2601,7 +2604,8 @@ async fn registered_help_merges_local_commands_on_the_plain_surface() {
     ] {
         assert!(output.contains(local_command), "{output}");
     }
-    assert!(!output.contains("/config ["), "{output}");
+    assert!(output.contains("/config [show [path]"), "{output}");
+    assert!(!output.contains("/reload"), "{output}");
     assert!(!output.contains("/sessions"), "{output}");
     assert!(!output.contains("/switch"), "{output}");
     assert!(!output.contains("/close"), "{output}");
@@ -2628,7 +2632,7 @@ async fn builtin_commands_degrade_gracefully_without_services() {
     ] {
         send_line_with_prompt(&mut terminal, line).await;
     }
-    send_line_with_prompt(&mut terminal, "/reload").await;
+    send_line_with_prompt(&mut terminal, "/config reload").await;
     terminal.send_line("/exit").await;
     finish_run(handle).await;
     let output = terminal.drain().await;
@@ -2642,10 +2646,12 @@ async fn builtin_commands_degrade_gracefully_without_services() {
     assert!(output.contains("unknown session: nowhere"), "{output}");
     assert!(output.contains("warning: /session rm"), "{output}");
     assert!(output.contains("no focused session"), "{output}");
-    assert!(output.contains("configuration reload failed"), "{output}");
+    assert!(!output.contains("configuration reload failed"), "{output}");
     assert!(output.contains("extension 'protocol' error: unknown command"), "{output}");
+    assert!(output.matches("unknown command").count() >= 2, "{output}");
     assert!(!output.contains("/config ["), "{output}");
-    for fallback in ["/new", "/session", "/model", "/reload"] {
+    assert!(!output.contains("/reload"), "{output}");
+    for fallback in ["/new", "/session", "/model"] {
         assert!(output.contains(fallback), "{output}");
     }
     assert!(!output.contains("/sessions"), "{output}");
@@ -2671,10 +2677,11 @@ async fn send_line_with_prompt_text(
 
 #[tokio::test]
 async fn config_reload_operation_message_is_not_repeated_by_lifecycle_events() {
-    let scope = scope_with(&CliConfig::default());
+    let (scope, authority) = scope_with_authority(&CliConfig::default());
     install_reload_registry(&scope);
     install_outcome_reloader(
         &scope,
+        &authority,
         reload_outcome(ConfigReloadStatus::Applied, 9, Vec::new()),
     );
     let (io, mut terminal) = TerminalHarness::new();
@@ -2682,7 +2689,7 @@ async fn config_reload_operation_message_is_not_repeated_by_lifecycle_events() {
     terminal.wait_for(PROMPT).await;
     freeze_reload(&scope);
 
-    send_line_with_prompt(&mut terminal, "/reload").await;
+    send_line_with_prompt(&mut terminal, "/config reload").await;
     terminal.wait_for("[you · cli] configuration reloaded").await;
 
     for prompt in ["auto-one> ", "auto-two> "] {
@@ -2690,8 +2697,7 @@ async fn config_reload_operation_message_is_not_repeated_by_lifecycle_events() {
             prompt: prompt.to_string(),
             ..CliConfig::default()
         };
-        scope
-            .config_store()
+        authority
             .propose_reload(&scope, config_document(&config))
             .await
             .expect("automatic config change succeeds");
@@ -2706,7 +2712,7 @@ async fn config_reload_operation_message_is_not_repeated_by_lifecycle_events() {
 
     assert_eq!(output.matches("[you · cli] configuration reloaded").count(), 1, "{output}");
     assert!(!output.contains("Configuration overrides are present."), "{output}");
-    assert!(!output.contains("config reloaded: v"), "{output}");
+    assert!(!output.contains("config reloaded: Applied"), "{output}");
 }
 
 #[tokio::test]
@@ -5753,7 +5759,7 @@ async fn hot_reload_updates_config_live_and_persists_history_on_shutdown() {
     initial.show_subagent_tree = false;
     assert!(!initial.enable_mouse_scroll);
 
-    let scope = scope_with(&initial);
+    let (scope, authority) = scope_with_authority(&initial);
     install_controller(&scope);
     let (io, mut terminal) = TerminalHarness::new();
     let (extension, handle) = start(&scope, io).await;
@@ -5834,8 +5840,7 @@ async fn hot_reload_updates_config_live_and_persists_history_on_shutdown() {
         show_tool_output: true,
         ..CliConfig::default()
     };
-    scope
-        .config_store()
+    authority
         .propose_reload(
             &scope,
             config_document_with_shared(
@@ -5937,7 +5942,7 @@ async fn history_switches_are_per_path_atomic_and_isolated() {
 
     let mut config = CliConfig::default();
     config.history_file = Some(path_a.clone());
-    let scope = scope_with(&config);
+    let (scope, authority) = scope_with_authority(&config);
     let (io, mut terminal) = TerminalHarness::new();
     let (extension, handle) = start(&scope, io).await;
     terminal.wait_for(PROMPT).await;
@@ -5951,6 +5956,7 @@ async fn history_switches_are_per_path_atomic_and_isolated() {
     with_b.prompt = "history-b> ".to_string();
     commit_history_change(
         &scope,
+        &authority,
         &mut terminal,
         &with_b,
         "history-b> ",
@@ -5965,6 +5971,7 @@ async fn history_switches_are_per_path_atomic_and_isolated() {
     with_a.prompt = "history-a> ".to_string();
     commit_history_change(
         &scope,
+        &authority,
         &mut terminal,
         &with_a,
         "history-a> ",
@@ -5976,6 +5983,7 @@ async fn history_switches_are_per_path_atomic_and_isolated() {
     without.prompt = "history-none> ".to_string();
     commit_history_change(
         &scope,
+        &authority,
         &mut terminal,
         &without,
         "history-none> ",
@@ -5990,6 +5998,7 @@ async fn history_switches_are_per_path_atomic_and_isolated() {
     with_c.prompt = "history-c> ".to_string();
     commit_history_change(
         &scope,
+        &authority,
         &mut terminal,
         &with_c,
         "history-c> ",
@@ -6017,7 +6026,7 @@ async fn unreadable_incoming_history_path_disables_persistence_without_overwriti
 
     let mut config = CliConfig::default();
     config.history_file = Some(outgoing.clone());
-    let scope = scope_with(&config);
+    let (scope, authority) = scope_with_authority(&config);
     let (io, mut terminal) = TerminalHarness::new();
     let (extension, handle) = start(&scope, io).await;
     terminal.wait_for(PROMPT).await;
@@ -6029,8 +6038,7 @@ async fn unreadable_incoming_history_path_disables_persistence_without_overwriti
     let mut changed = config.clone();
     changed.history_file = Some(incoming.clone());
     changed.prompt = "incoming> ".to_string();
-    scope
-        .config_store()
+    authority
         .propose_reload(&scope, config_document(&changed))
         .await
         .expect("valid frontend_cli history reload");
@@ -6045,7 +6053,7 @@ async fn unreadable_incoming_history_path_disables_persistence_without_overwriti
     assert!(!terminal.output.contains(incoming_text.as_str()));
 
     // Fix the configured path, then exercise input and an unrelated hot change. Neither may
-    // retry history persistence without an explicit /reload.
+    // retry history persistence without an explicit /config reload.
     std::fs::remove_dir(&incoming).expect("incoming directory is removable");
     write_history(&incoming, "repaired\n");
     terminal.send_line("/help").await;
@@ -6055,6 +6063,7 @@ async fn unreadable_incoming_history_path_disables_persistence_without_overwriti
     unrelated.prompt = "next> ".to_string();
     commit_history_change(
         &scope,
+        &authority,
         &mut terminal,
         &unrelated,
         "next> ",
@@ -6081,9 +6090,11 @@ async fn outgoing_history_save_failure_aborts_before_loading_incoming() {
 
     let mut config = CliConfig::default();
     config.history_file = Some(outgoing.clone());
-    let scope = scope_with(&config);
+    let (scope, authority) = scope_with_authority(&config);
+    install_reload_registry(&scope);
     install_outcome_reloader(
         &scope,
+        &authority,
         reload_outcome(ConfigReloadStatus::Unchanged, 2, Vec::new()),
     );
     let (io, mut terminal) = TerminalHarness::new();
@@ -6098,8 +6109,7 @@ async fn outgoing_history_save_failure_aborts_before_loading_incoming() {
     let mut changed = config.clone();
     changed.history_file = Some(incoming.clone());
     changed.prompt = "save-failure> ".to_string();
-    scope
-        .config_store()
+    authority
         .propose_reload(&scope, config_document(&changed))
         .await
         .expect("valid frontend_cli history reload");
@@ -6118,7 +6128,7 @@ async fn outgoing_history_save_failure_aborts_before_loading_incoming() {
 
     // The explicit recovery loads only the configured incoming path; it never retries the
     // failed outgoing save.
-    terminal.send_line("/reload").await;
+    terminal.send_line("/config reload").await;
     terminal.wait_for("[you · cli] configuration already current").await;
     terminal.send_line("/exit").await;
 
@@ -6145,10 +6155,11 @@ async fn registered_reload_defers_incoming_history_until_an_independent_retry() 
     changed.history_file = Some(incoming.clone());
     changed.prompt = "registered-reload> ".to_string();
 
-    let scope = scope_with(&config);
+    let (scope, authority) = scope_with_authority(&config);
     install_reload_registry(&scope);
     install_reloader(
         &scope,
+        &authority,
         [
             ReloadResponse::Config(config_document(&changed)),
             ReloadResponse::Outcome(reload_outcome(
@@ -6168,7 +6179,7 @@ async fn registered_reload_defers_incoming_history_until_an_independent_retry() 
     std::fs::remove_file(&outgoing).expect("outgoing history file is removable");
     std::fs::create_dir(&outgoing).expect("outgoing path becomes a directory");
 
-    terminal.send_line("/reload").await;
+    terminal.send_line("/config reload").await;
     terminal
         .wait_for("history file could not be saved; history persistence disabled")
         .await;
@@ -6183,7 +6194,7 @@ async fn registered_reload_defers_incoming_history_until_an_independent_retry() 
     assert_eq!(read_history(&incoming), "gamma\n");
     write_history(&incoming, "repaired\n");
 
-    terminal.send_line("/reload").await;
+    terminal.send_line("/config reload").await;
     terminal
         .wait_for("[you · cli] configuration already current")
         .await;
@@ -6208,10 +6219,12 @@ async fn startup_unreadable_history_is_not_retried_automatically_and_reload_reco
 
     let mut config = CliConfig::default();
     config.history_file = Some(path.clone());
-    let scope = scope_with(&config);
+    let (scope, authority) = scope_with_authority(&config);
+    install_reload_registry(&scope);
     let pending = ConfigPath::new(["server", "port"]).expect("pending path");
     install_reloader(
         &scope,
+        &authority,
         [
             ReloadResponse::Outcome(reload_outcome(
                 ConfigReloadStatus::Partial,
@@ -6243,6 +6256,7 @@ async fn startup_unreadable_history_is_not_retried_automatically_and_reload_reco
     unrelated.prompt = "next> ".to_string();
     commit_history_change(
         &scope,
+        &authority,
         &mut terminal,
         &unrelated,
         "next> ",
@@ -6251,7 +6265,7 @@ async fn startup_unreadable_history_is_not_retried_automatically_and_reload_reco
     terminal.drain_available();
     assert_eq!(terminal.occurrences(history_notice), 1);
 
-    terminal.send_line("/reload").await;
+    terminal.send_line("/config reload").await;
     terminal.wait_for("[you · cli] configuration reload partially applied").await;
     terminal.wait_for_occurrences(history_notice, 2).await;
     assert_eq!(terminal.occurrences(history_notice), 2);
@@ -6260,7 +6274,7 @@ async fn startup_unreadable_history_is_not_retried_automatically_and_reload_reco
 
     std::fs::remove_dir(&path).expect("unreadable fixture is removable");
     write_history(&path, "alpha\n");
-    terminal.send_line("/reload").await;
+    terminal.send_line("/config reload").await;
     terminal.wait_for("[you · cli] configuration already current").await;
     assert_eq!(terminal.occurrences(history_notice), 2);
     assert!(!terminal.output.contains(path_text.as_str()));
@@ -6280,8 +6294,9 @@ async fn failed_explicit_reload_still_retries_history_once() {
 
     let mut config = CliConfig::default();
     config.history_file = Some(path.clone());
-    let scope = scope_with(&config);
-    install_failing_reloader(&scope, "simulated reload failure");
+    let (scope, authority) = scope_with_authority(&config);
+    install_reload_registry(&scope);
+    install_failing_reloader(&scope, &authority, "simulated reload failure");
 
     let (io, mut terminal) = TerminalHarness::new();
     let (extension, handle) = start(&scope, io).await;
@@ -6293,7 +6308,7 @@ async fn failed_explicit_reload_still_retries_history_once() {
     std::fs::remove_dir(&path).expect("unreadable fixture is removable");
     write_history(&path, "beta\n");
 
-    terminal.send_line("/reload").await;
+    terminal.send_line("/config reload").await;
     terminal.wait_for("[you · cli] configuration reload failed").await;
     assert!(!terminal.output.contains("simulated reload failure"));
     assert!(!terminal.output.contains(path_text.as_str()));
@@ -6315,10 +6330,11 @@ async fn registered_unchanged_reload_recovers_repaired_history() {
         history_file: Some(path.clone()),
         ..CliConfig::default()
     };
-    let scope = scope_with(&config);
+    let (scope, authority) = scope_with_authority(&config);
     install_reload_registry(&scope);
     install_outcome_reloader(
         &scope,
+        &authority,
         reload_outcome(ConfigReloadStatus::Unchanged, 2, Vec::new()),
     );
 
@@ -6328,7 +6344,7 @@ async fn registered_unchanged_reload_recovers_repaired_history() {
     std::fs::remove_dir(&path).expect("unreadable fixture is removable");
     write_history(&path, "repaired\n");
 
-    terminal.send_line("/reload").await;
+    terminal.send_line("/config reload").await;
     terminal
         .wait_for("[you · cli] configuration already current")
         .await;
@@ -6351,9 +6367,9 @@ async fn registered_failed_reload_still_recovers_repaired_history() {
         history_file: Some(path.clone()),
         ..CliConfig::default()
     };
-    let scope = scope_with(&config);
+    let (scope, authority) = scope_with_authority(&config);
     install_reload_registry(&scope);
-    install_failing_reloader(&scope, "simulated reload failure");
+    install_failing_reloader(&scope, &authority, "simulated reload failure");
 
     let (io, mut terminal) = TerminalHarness::new();
     let (extension, handle) = start(&scope, io).await;
@@ -6361,7 +6377,7 @@ async fn registered_failed_reload_still_recovers_repaired_history() {
     std::fs::remove_dir(&path).expect("unreadable fixture is removable");
     write_history(&path, "repaired\n");
 
-    terminal.send_line("/reload").await;
+    terminal.send_line("/config reload").await;
     terminal.wait_for("[you · cli] configuration reload failed").await;
     assert_eq!(terminal.occurrences("[you · cli] configuration reload failed"), 1);
     assert!(!terminal.output.contains("simulated reload failure"));
@@ -6381,7 +6397,7 @@ async fn registered_direct_reload_without_terminal_finishes_without_waiting() {
     let (extension, handle) = start(&scope, io).await;
     terminal.wait_for(PROMPT).await;
 
-    terminal.send_line("/reload").await;
+    terminal.send_line("/config reload").await;
     terminal.wait_for("registered direct reload completed").await;
     assert_eq!(
         terminal.occurrences("registered direct reload completed"),
@@ -6400,7 +6416,7 @@ async fn registered_direct_reload_without_terminal_finishes_without_waiting() {
 #[tokio::test]
 async fn invalid_frontend_cli_config_is_rejected_by_the_validate_hook() {
     let config = CliConfig::default();
-    let scope = scope_with(&config);
+    let (scope, authority) = scope_with_authority(&config);
     let (io, _terminal) = TerminalHarness::new();
     let extension: Arc<dyn Extension> = Arc::new(FrontendCliExtension::with_io(io));
     extension.init(&scope).await.expect("init registers validation");
@@ -6408,8 +6424,7 @@ async fn invalid_frontend_cli_config_is_rejected_by_the_validate_hook() {
 
     let mut invalid = CliConfig::default();
     invalid.history_file = Some(PathBuf::new());
-    let error = scope
-        .config_store()
+    let error = authority
         .propose_reload(&scope, config_document(&invalid))
         .await
         .expect_err("empty history path is rejected");
@@ -6418,7 +6433,7 @@ async fn invalid_frontend_cli_config_is_rejected_by_the_validate_hook() {
 
     let mut invalid = CliConfig::default();
     invalid.local_state_dir = PathBuf::new();
-    let error = scope.config_store()
+    let error = authority
         .propose_reload(&scope, config_document(&invalid))
         .await
         .expect_err("empty local state directory is rejected");
@@ -6428,7 +6443,7 @@ async fn invalid_frontend_cli_config_is_rejected_by_the_validate_hook() {
     let directory = tempfile::tempdir().expect("temporary directory");
     let mut valid = CliConfig::default();
     valid.local_state_dir = directory.path().join("local-state");
-    let outcome = scope.config_store()
+    let outcome = authority
         .propose_reload(&scope, config_document(&valid))
         .await
         .expect("custom local state directory is hot");
@@ -6441,8 +6456,7 @@ async fn invalid_frontend_cli_config_is_rejected_by_the_validate_hook() {
         "frontend".to_string(),
         serde_json::json!({ "cli": { "prompt": 7 } }),
     );
-    let error = scope
-        .config_store()
+    let error = authority
         .propose_reload(&scope, document)
         .await
         .expect_err("non-string prompt is rejected");
@@ -6453,8 +6467,7 @@ async fn invalid_frontend_cli_config_is_rejected_by_the_validate_hook() {
         "frontend".to_string(),
         serde_json::json!({ "top_status_bar": ["safe", 7] }),
     );
-    let error = scope
-        .config_store()
+    let error = authority
         .propose_reload(&scope, invalid_shared)
         .await
         .expect_err("malformed shared template is rejected");
@@ -6469,7 +6482,7 @@ async fn invalid_frontend_cli_config_is_rejected_by_the_validate_hook() {
 async fn cli_validator_checks_frontend_in_desired_and_effective_candidates() {
     let mut initial = config_document(&CliConfig::default());
     initial.insert("external".to_string(), serde_json::json!({ "restart": 1 }));
-    let scope = Scope::new_root(initial);
+    let (scope, authority) = Scope::new_root_with_config_source(initial);
     let extension: Arc<dyn Extension> = Arc::new(FrontendCliExtension::new());
     extension.init(&scope).await.expect("init registers validation");
     let restart_path =
@@ -6517,8 +6530,7 @@ async fn cli_validator_checks_frontend_in_desired_and_effective_candidates() {
             .expect("default footer template serializes"),
     );
     desired_document.insert("external".to_string(), serde_json::json!({ "restart": 2 }));
-    let outcome = scope
-        .config_store()
+    let outcome = authority
         .propose_reload(&scope, desired_document)
         .await
         .expect("both desired and effective frontend candidates validate");
@@ -6575,15 +6587,14 @@ async fn tui_keybindings_are_validated_at_startup_and_reload() {
     );
 
     let config = CliConfig::default();
-    let scope = scope_with(&config);
+    let (scope, authority) = scope_with_authority(&config);
     let extension: Arc<dyn Extension> = Arc::new(FrontendCliExtension::new());
     extension.init(&scope).await.expect("valid startup config");
     freeze_reload(&scope);
 
     let mut duplicate = config.clone();
     duplicate.keybindings.scroll_down = "ctrl+c".to_string();
-    let error = scope
-        .config_store()
+    let error = authority
         .propose_reload(&scope, config_document(&duplicate))
         .await
         .expect_err("duplicate key chords are rejected");
@@ -6591,8 +6602,7 @@ async fn tui_keybindings_are_validated_at_startup_and_reload() {
     let active = active_cli_config(&scope);
     assert_eq!(active.keybindings, TuiKeybindings::default());
     assert_eq!(scope.config().version(), 1);
-    let outcome = scope
-        .config_store()
+    let outcome = authority
         .propose_reload(
             &scope,
             keybindings_document(serde_json::json!({
@@ -6608,8 +6618,7 @@ async fn tui_keybindings_are_validated_at_startup_and_reload() {
     assert_eq!(active.keybindings.quit, "ctrl+q");
     assert_eq!(scope.config().version(), 2);
 
-    let outcome = scope
-        .config_store()
+    let outcome = authority
         .propose_reload(
             &scope,
             keybindings_document(serde_json::json!({ "submit": "ctrl+s" })),
@@ -6622,8 +6631,7 @@ async fn tui_keybindings_are_validated_at_startup_and_reload() {
     assert_eq!(active.keybindings.newline, "enter");
     assert_eq!(scope.config().version(), 3);
 
-    let error = scope
-        .config_store()
+    let error = authority
         .propose_reload(
             &scope,
             keybindings_document(serde_json::json!({
@@ -6640,8 +6648,7 @@ async fn tui_keybindings_are_validated_at_startup_and_reload() {
     valid.keybindings.submit = "ctrl+s".to_string();
     valid.keybindings.scroll_down = "alt+down".to_string();
     assert_eq!(valid.keybindings.newline, "shift+enter");
-    let outcome = scope
-        .config_store()
+    let outcome = authority
         .propose_reload(&scope, config_document(&valid))
         .await
         .expect("distinct supported chords are accepted");
@@ -6802,6 +6809,7 @@ impl GenericPrivateHistoryCommand {
                                 },
                                 cardinality: CommandArgCardinality::Required,
                                 candidate_source: None,
+                                raw_syntax: None,
                             },
                             CommandArgSpec {
                                 name: "field".to_string(),
@@ -6810,12 +6818,14 @@ impl GenericPrivateHistoryCommand {
                                 candidate_source: Some(CommandCandidateSource::Context {
                                     key: GENERIC_PRIVATE_FIELD_SOURCE.to_string(),
                                 }),
+                                raw_syntax: None,
                             },
                             CommandArgSpec {
                                 name: "value".to_string(),
                                 kind: CommandArgKind::RawRemainder,
                                 cardinality: CommandArgCardinality::Required,
                                 candidate_source: None,
+                                raw_syntax: None,
                             },
                         ],
                         options: Vec::new(),
@@ -6913,6 +6923,7 @@ impl CallerCommand for GenericPrivateHistoryCommand {
         &self,
         _scope: &Scope,
         _caller: &mut CommandCaller,
+        _operation: Option<OperationContext>,
         _context: &CommandContext,
         _invocation: &CommandInvocation,
     ) -> CoreResult<CallerCommandResult> {
@@ -7002,44 +7013,6 @@ async fn capture_history_payload(
 }
 
 #[tokio::test]
-async fn stop_ingress_returns_before_gated_reload_and_drain_producers_joins_it() {
-    let config = CliConfig::default();
-    let scope = scope_with(&config);
-    let controller = install_controller(&scope);
-    let (entered, release) = install_gated_reloader(&scope);
-
-    let (io, mut terminal) = TerminalHarness::new();
-    let (extension, handle) = start(&scope, io).await;
-    terminal.wait_for(PROMPT).await;
-    terminal.send_line("/reload").await;
-    tokio::time::timeout(WAIT, entered.notified())
-        .await
-        .expect("reload call entered its gate");
-
-    tokio::time::timeout(WAIT, extension.quiesce(&scope, QuiescePhase::StopIngress))
-        .await
-        .expect("StopIngress must not wait for the admitted reload")
-        .expect("StopIngress succeeds");
-    assert!(!scope.cancellation().is_cancelled());
-
-    let mut drain = Box::pin(extension.quiesce(&scope, QuiescePhase::DrainProducers));
-    assert_future_pending(&mut drain, "DrainProducers").await;
-    release.notify_one();
-    tokio::time::timeout(WAIT, drain)
-        .await
-        .expect("DrainProducers joins the admitted reload")
-        .expect("DrainProducers succeeds");
-
-    assert!(controller.cancelled_calls().is_empty());
-    assert!(!scope.cancellation().is_cancelled());
-
-    scope.cancel();
-    finish_run(handle).await;
-    extension.shutdown(&scope).await.expect("shutdown");
-}
-
-// Spec: CLI-API-05
-#[tokio::test]
 async fn registered_reload_is_admitted_and_joined_by_drain_producers() {
     let config = CliConfig::default();
     let scope = scope_with(&config);
@@ -7050,7 +7023,7 @@ async fn registered_reload_is_admitted_and_joined_by_drain_producers() {
     let (io, mut terminal) = TerminalHarness::new();
     let (extension, handle) = start(&scope, io).await;
     terminal.wait_for(PROMPT).await;
-    terminal.send_line("/reload").await;
+    terminal.send_line("/config reload").await;
     tokio::time::timeout(WAIT, entered.notified())
         .await
         .expect("registered reload call entered its gate");
@@ -7203,7 +7176,7 @@ async fn checkpoint_capture_preserves_user_history_without_serializing_configura
         history_file: Some(path.clone()),
         ..Default::default()
     };
-    let scope = scope_with(&config);
+    let (scope, authority) = scope_with_authority(&config);
     let private_fields = Arc::new(Mutex::new(vec!["initial.private".to_string()]));
     let (source_refreshes, calls) =
         install_generic_private_history_caller(&scope, Arc::clone(&private_fields));
@@ -7227,8 +7200,7 @@ async fn checkpoint_capture_preserves_user_history_without_serializing_configura
         history_file: Some(reloaded_path.clone()),
         ..Default::default()
     };
-    scope
-        .config_store()
+    authority
         .propose_reload(&scope, config_document(&reloaded_config))
         .await
         .expect("history configuration reload succeeds");

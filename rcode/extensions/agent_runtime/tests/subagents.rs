@@ -2167,6 +2167,7 @@ async fn quota_reload_keeps_running_permits_pinned_and_updates_the_next_turn() {
         let mut reloaded_config = config.clone();
         reloaded_config.max_concurrent_subagents = 2;
         let reloaded_for_responder = reloaded_config.clone();
+        let config_source = common::TestConfigSource::default();
         let nested_error: Arc<Mutex<Option<CoreError>>> = Arc::new(Mutex::new(None));
         let nested_checked = Gate::new();
         let holder_hook_entered = Gate::new();
@@ -2189,6 +2190,7 @@ async fn quota_reload_keeps_running_permits_pinned_and_updates_the_next_turn() {
             let next_release = next_release.clone();
             let active = Arc::clone(&active);
             let peak = Arc::clone(&peak);
+            let config_source = config_source.clone();
             move |scope: Scope,
                   request: LlmRequest,
                   _index: usize|
@@ -2199,14 +2201,14 @@ async fn quota_reload_keeps_running_permits_pinned_and_updates_the_next_turn() {
                     let active = Arc::clone(&active);
                     let peak = Arc::clone(&peak);
                     let reloaded = reloaded_for_responder.clone();
+                    let config_source = config_source.clone();
                     Box::pin(async move {
                         let now = active.fetch_add(1, Ordering::SeqCst) + 1;
                         peak.fetch_max(now, Ordering::SeqCst);
                         let spawner = scope
                             .require_service::<dyn SubagentSpawner>()
                             .expect("spawner service");
-                        let outcome = scope
-                            .config_store()
+                        let outcome = config_source
                             .propose_reload(&scope, config_document(&reloaded))
                             .await
                             .expect("valid quota reload must commit");
@@ -2329,14 +2331,15 @@ async fn quota_reload_keeps_running_permits_pinned_and_updates_the_next_turn() {
                 })
             }
         }));
-        let harness = Harness::start(&config, |root, providers, _tools| {
-            providers.declare_provider(as_provider(Arc::clone(&provider)));
-            root.register_service::<dyn rcode_protocol::ToolExecutor>(as_executor(
-                Arc::clone(&executor),
-            ))
-            .unwrap();
-        })
-        .await;
+        let harness =
+            Harness::start_with_config_source(&config, config_source, |root, providers, _tools| {
+                providers.declare_provider(as_provider(Arc::clone(&provider)));
+                root.register_service::<dyn rcode_protocol::ToolExecutor>(as_executor(
+                    Arc::clone(&executor),
+                ))
+                .unwrap();
+            })
+            .await;
         harness
             .root
             .hooks()
@@ -4972,8 +4975,7 @@ async fn resume_restores_recorded_settings_and_ignores_hook_mutation() {
         reloaded.max_tokens = Some(999);
         reloaded.max_tool_iterations = 8;
         let reload = harness
-            .root
-            .config_store()
+            .config_source
             .propose_reload(&harness.root, config_document(&reloaded))
             .await
             .expect("valid settings reload must commit");

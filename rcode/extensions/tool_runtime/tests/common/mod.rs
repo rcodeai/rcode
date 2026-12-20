@@ -8,8 +8,9 @@
 use async_trait::async_trait;
 use futures_util::FutureExt;
 use rcode_core::{
-    BoxFuture, ConfigDocument, ConfigReloadOutcome, ConfigReloadStatus, ConfigValidationPayload,
-    CoreError, CoreResult, Extension, HookOutcome, Scope, ScopeId, HOOK_CONFIG_VALIDATE,
+    BoxFuture, CheckpointParticipation, ConfigDocument, ConfigReloadOutcome, ConfigReloadStatus,
+    ConfigSourceAuthority, ConfigValidationPayload, CoreError, CoreResult, Extension, HookOutcome,
+    Scope, ScopeId, HOOK_CONFIG_VALIDATE,
 };
 use rcode_protocol::{
     keys, AgentContextState, AgentId, ContextMode, ParamType, ParameterSpec, SessionId, SessionMeta,
@@ -110,9 +111,12 @@ pub async fn post_init(extension: &Arc<dyn Extension>, scope: &Scope) {
 /// Proposes a reload that must apply with no restart-required paths pending.
 ///
 /// Spec: TOOL-API-02, TOOL-ACC-06
-pub async fn reload_applied(scope: &Scope, document: ConfigDocument) -> ConfigReloadOutcome {
-    let outcome = scope
-        .config_store()
+pub async fn reload_applied(
+    scope: &Scope,
+    authority: &ConfigSourceAuthority,
+    document: ConfigDocument,
+) -> ConfigReloadOutcome {
+    let outcome = authority
         .propose_reload(scope, document)
         .await
         .expect("config reload");
@@ -130,6 +134,46 @@ pub async fn reload_applied(scope: &Scope, document: ConfigDocument) -> ConfigRe
     outcome
 }
 
+pub const SOURCE_COORDINATOR: &str = "tool_runtime_test_source_coordinator";
+
+/// Minimal coordinator fixture that stores the Engine-bound source authority (`CORE-API-07`).
+#[derive(Clone, Default)]
+pub struct TestSourceCoordinator {
+    authority: Arc<Mutex<Option<ConfigSourceAuthority>>>,
+}
+
+impl TestSourceCoordinator {
+    pub fn authority(&self) -> ConfigSourceAuthority {
+        self.authority
+            .lock()
+            .expect("source authority lock")
+            .clone()
+            .expect("source authority bound")
+    }
+}
+
+#[async_trait]
+impl Extension for TestSourceCoordinator {
+    fn name(&self) -> &str {
+        SOURCE_COORDINATOR
+    }
+
+    fn checkpoint_participation(&self) -> CheckpointParticipation {
+        CheckpointParticipation::Stateless
+    }
+
+    fn bind_config_source(&self, authority: ConfigSourceAuthority) -> CoreResult<()> {
+        let mut slot = self.authority.lock().expect("source authority lock");
+        if slot.is_some() {
+            return Err(CoreError::Config(
+                "source authority was already bound".to_string(),
+            ));
+        }
+        *slot = Some(authority);
+        Ok(())
+    }
+}
+
 /// A standalone run future kept pinned in the test task.
 ///
 /// The first poll installs the live `config.reloaded` subscription and performs startup
@@ -138,11 +182,16 @@ pub async fn reload_applied(scope: &Scope, document: ConfigDocument) -> ConfigRe
 /// live subscription path.
 pub struct PinnedRun {
     root: Scope,
+    authority: ConfigSourceAuthority,
     task: BoxFuture<'static, CoreResult<()>>,
 }
 
 impl PinnedRun {
-    pub fn start(extension: &Arc<dyn Extension>, root: &Scope) -> Self {
+    pub fn start(
+        extension: &Arc<dyn Extension>,
+        root: &Scope,
+        authority: &ConfigSourceAuthority,
+    ) -> Self {
         let extension = Arc::clone(extension);
         let scope = root.clone();
         let mut task: BoxFuture<'static, CoreResult<()>> =
@@ -151,7 +200,11 @@ impl PinnedRun {
             task.as_mut().now_or_never().is_none(),
             "extension run must install its subscription and park"
         );
-        Self { root: root.clone(), task }
+        Self {
+            root: root.clone(),
+            authority: authority.clone(),
+            task,
+        }
     }
 
     /// Processes one or more already-published `config.reloaded` events and parks again.
@@ -163,19 +216,9 @@ impl PinnedRun {
     }
 
     pub async fn reload(&mut self, document: ConfigDocument) -> ConfigReloadOutcome {
-        let outcome = reload_applied(&self.root, document).await;
+        let outcome = reload_applied(&self.root, &self.authority, document).await;
         self.drive();
         outcome
-    }
-
-    pub async fn propose(&mut self, document: ConfigDocument) -> CoreResult<ConfigReloadOutcome> {
-        let outcome = self
-            .root
-            .config_store()
-            .propose_reload(&self.root, document)
-            .await?;
-        self.drive();
-        Ok(outcome)
     }
 
     pub async fn stop(self) {

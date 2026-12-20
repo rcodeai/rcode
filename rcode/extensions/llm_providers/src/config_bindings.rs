@@ -1,16 +1,13 @@
-//! Owner-local typed configuration bindings and safe presentation for configured providers.
+//! Owner-local typed configuration bindings for configured providers.
 
 use crate::config::{resolve_section_value, LlmProvidersConfig};
 use rcode_config_contract::{
-    ApplyTiming, BindingGraph, BindingRegistry, ConfigPresentationPayload, Disclosure,
-    DisclosurePolicy, FactDeclaration, FactKey, FieldAbsent, FieldDeclaration, FieldKey,
-    FieldNull, FieldPath, InputDeclaration, OwnerDeclaration, OwnerRegistration, PartialSection,
-    PersistenceSensitivity, PresentationBatch, PresentationDeclaration, PresentationKey,
-    PresentationRow, SectionAbsent, SectionNull, UnknownFields, CONFIG_CONTRACT_PRESENTATION,
+    ApplyTiming, BindingGraph, BindingRegistry, DisclosurePolicy, FactDeclaration, FactKey,
+    FieldAbsent, FieldDeclaration, FieldKey, FieldNull, FieldPath, InputDeclaration,
+    OwnerDeclaration, OwnerRegistration, PartialSection, PersistenceSensitivity, SectionAbsent,
+    SectionNull, UnknownFields,
 };
-use rcode_core::{
-    BoxFuture, ConfigDocument, ConfigResolutionContext, CoreError, CoreResult, HookOutcome, Scope,
-};
+use rcode_core::{ConfigDocument, ConfigResolutionContext, CoreError, CoreResult, Scope};
 use serde_json::Value;
 use std::sync::Arc;
 
@@ -21,7 +18,6 @@ const SECTION_PATH: FieldPath = FieldPath::new(&["llm_providers"]);
 const APPLY_TIMING: ApplyTiming = ApplyTiming::NextUse;
 pub(crate) const CONFIG_FACT: FactKey<LlmProvidersConfig> = FactKey::new("llm_providers.config");
 const EMPTY_CONFIG_FACT: FactKey<LlmProvidersConfig> = FactKey::new("llm_providers.empty_config");
-const PRESENTATION_KEY: PresentationKey = PresentationKey::new("llm_providers", SECTION_PATH);
 pub(crate) const GRAPH_REJECTION: &str =
     "llm_providers: configuration binding graph is invalid";
 
@@ -48,7 +44,8 @@ pub(crate) fn register(
             None,
             DisclosurePolicy::OwnerSafeProjection,
             PersistenceSensitivity::Credential,
-        )],
+        )
+        .with_protected_subtree()],
     ));
     owner.register_fact(FactDeclaration::new(
         EMPTY_CONFIG_FACT,
@@ -64,20 +61,6 @@ pub(crate) fn register(
         [InputDeclaration::required(EMPTY_CONFIG_FACT)],
         resolve_config,
     ))?;
-    owner.register_presentation(PresentationDeclaration::new(
-        PRESENTATION_KEY,
-        "configure language model providers",
-        [],
-        [SECTION_FIELD],
-    ))?;
-    let presentation_owner = owner.clone();
-    scope.hooks().register(
-        &CONFIG_CONTRACT_PRESENTATION,
-        0,
-        move |scope, payload| {
-            presentation_hook(presentation_owner.clone(), scope, payload)
-        },
-    )?;
     Ok((registry, owner))
 }
 
@@ -131,30 +114,5 @@ fn value_at<'a>(document: &'a ConfigDocument, path: &FieldPath) -> Option<&'a Va
     Some(value)
 }
 
-fn presentation_hook<'a>(
-    owner: OwnerRegistration,
-    _scope: &'a Scope,
-    batch: &'a mut PresentationBatch,
-) -> BoxFuture<'a, CoreResult<HookOutcome>> {
-    Box::pin(async move {
-        batch.for_owner(&owner, |payload: &mut ConfigPresentationPayload| {
-            if *payload.request().metadata.key() != PRESENTATION_KEY {
-                return Ok(());
-            }
-            payload.push(
-                &owner,
-                PresentationRow {
-                    key: PRESENTATION_KEY,
-                    default: Disclosure::Withheld,
-                    effective: Disclosure::Withheld,
-                    apply: Disclosure::Withheld,
-                    pending: Disclosure::Withheld,
-                    source: Disclosure::Withheld,
-                },
-            )?;
-            Ok(())
-        })?;
-        Ok(HookOutcome::Continue)
-    })
-}
+
 

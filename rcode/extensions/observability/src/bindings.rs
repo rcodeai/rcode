@@ -9,11 +9,10 @@ use crate::config::{
 use rcode_config_contract::{
     ApplyTiming, BindingGraph, BindingRegistry, Candidate, ConfigPresentationPayload, Disclosure,
     DisclosurePolicy, FactDeclaration, FactId, FactKey, FieldAbsent, FieldDeclaration, FieldKey,
-    FieldNull, FieldPath, InputDeclaration, OwnerDeclaration, OwnerEvaluation, OwnerRegistration,
-    PartialSection, PersistenceSensitivity, PresentationBatch, PresentationDeclaration,
-    PresentationKey,
-    PresentationRow, SafeDisplayValue, SectionAbsent, SectionNull, SourceFlags, UnknownFields,
-    CONFIG_CONTRACT_PRESENTATION,
+    FieldNull, FieldPath, InputDeclaration, InputSyntax, OwnerDeclaration, OwnerEvaluation,
+    OwnerRegistration, PartialSection, PersistenceSensitivity, PresentationBatch,
+    PresentationDeclaration, PresentationKey, PresentationRow, SafeDisplayValue, SectionAbsent,
+    SectionNull, SourceFlags, UnknownFields, CONFIG_CONTRACT_PRESENTATION,
 };
 use rcode_core::{
     ConfigDocument, ConfigResolutionContext, ConfigSnapshot, CoreError, CoreResult, HookOutcome,
@@ -279,10 +278,11 @@ fn register_facts(
 }
 
 fn register_presentation(owner: &OwnerRegistration) -> CoreResult<()> {
-    for (key, description, final_value, default_value, field) in [
+    for (key, description, syntax, final_value, default_value, field) in [
         (
             LOG_FILTER_PRESENTATION,
             "filter diagnostic log output",
+            InputSyntax::String,
             LOG_FILTER.id(),
             DEFAULT_LOG_FILTER.id(),
             LOG_FILTER_FIELD,
@@ -290,6 +290,7 @@ fn register_presentation(owner: &OwnerRegistration) -> CoreResult<()> {
         (
             FORMAT_PRESENTATION,
             "choose the format for diagnostic log output",
+            InputSyntax::Enum(&["compact", "pretty", "json"]),
             FORMAT.id(),
             DEFAULT_FORMAT.id(),
             FORMAT_FIELD,
@@ -297,6 +298,7 @@ fn register_presentation(owner: &OwnerRegistration) -> CoreResult<()> {
         (
             LOG_FILE_PRESENTATION,
             "write diagnostic logs to a file",
+            InputSyntax::String,
             LOG_FILE.id(),
             DEFAULT_LOG_FILE.id(),
             LOG_FILE_FIELD,
@@ -304,6 +306,7 @@ fn register_presentation(owner: &OwnerRegistration) -> CoreResult<()> {
         (
             TRACK_TOKEN_USAGE_PRESENTATION,
             "track token-usage metrics",
+            InputSyntax::Bool,
             TRACK_TOKEN_USAGE.id(),
             DEFAULT_TRACK_TOKEN_USAGE.id(),
             TRACK_TOKEN_USAGE_FIELD,
@@ -311,6 +314,7 @@ fn register_presentation(owner: &OwnerRegistration) -> CoreResult<()> {
         (
             TRACK_TOOL_LATENCY_PRESENTATION,
             "track tool-latency metrics",
+            InputSyntax::Bool,
             TRACK_TOOL_LATENCY.id(),
             DEFAULT_TRACK_TOOL_LATENCY.id(),
             TRACK_TOOL_LATENCY_FIELD,
@@ -318,17 +322,21 @@ fn register_presentation(owner: &OwnerRegistration) -> CoreResult<()> {
         (
             TRACK_SUBAGENT_TREE_PRESENTATION,
             "track subagent-tree metrics",
+            InputSyntax::Bool,
             TRACK_SUBAGENT_TREE.id(),
             DEFAULT_TRACK_SUBAGENT_TREE.id(),
             TRACK_SUBAGENT_TREE_FIELD,
         ),
     ] {
-        owner.register_presentation(PresentationDeclaration::new(
-            key,
-            description,
-            [final_value, default_value],
-            [field],
-        ))?;
+        owner.register_presentation(
+            PresentationDeclaration::new(
+                key,
+                description,
+                [final_value, default_value],
+                [field],
+            )
+            .with_syntax(syntax),
+        )?;
     }
     Ok(())
 }
@@ -532,6 +540,30 @@ fn project_presentation(
     owner: &OwnerRegistration,
 ) -> CoreResult<()> {
     let key = *payload.request().metadata.key();
+    if payload.is_default_only() {
+        match key {
+            k if k == LOG_FILTER_PRESENTATION => {
+                push_default_only(payload, owner, k, &DEFAULT_LOG_FILTER, project_log_filter_value)?;
+            }
+            k if k == FORMAT_PRESENTATION => {
+                push_default_only(payload, owner, k, &DEFAULT_FORMAT, project_format_value)?;
+            }
+            k if k == LOG_FILE_PRESENTATION => {
+                push_default_only(payload, owner, k, &DEFAULT_LOG_FILE, project_log_file_option)?;
+            }
+            k if k == TRACK_TOKEN_USAGE_PRESENTATION => {
+                push_default_only(payload, owner, k, &DEFAULT_TRACK_TOKEN_USAGE, project_bool_value)?;
+            }
+            k if k == TRACK_TOOL_LATENCY_PRESENTATION => {
+                push_default_only(payload, owner, k, &DEFAULT_TRACK_TOOL_LATENCY, project_bool_value)?;
+            }
+            k if k == TRACK_SUBAGENT_TREE_PRESENTATION => {
+                push_default_only(payload, owner, k, &DEFAULT_TRACK_SUBAGENT_TREE, project_bool_value)?;
+            }
+            _ => {}
+        }
+        return Ok(());
+    }
     if key == LOG_FILTER_PRESENTATION {
         project_string(payload, owner, key, &DEFAULT_LOG_FILTER, &LOG_FILTER, ApplyTiming::Immediate)?;
     } else if key == FORMAT_PRESENTATION {
@@ -546,6 +578,35 @@ fn project_presentation(
         project_bool(payload, owner, key, &DEFAULT_TRACK_SUBAGENT_TREE, &TRACK_SUBAGENT_TREE)?;
     }
     Ok(())
+}
+
+fn push_default_only<T: Send + Sync + 'static>(
+    payload: &mut ConfigPresentationPayload,
+    owner: &OwnerRegistration,
+    key: PresentationKey,
+    default_fact: &FactKey<T>,
+    project: fn(&T) -> SafeDisplayValue,
+) -> CoreResult<()> {
+    let Some(value) = payload.evaluation(owner, &key, default_fact)? else {
+        return Ok(());
+    };
+    payload.push(owner, PresentationRow::default_only(key, Some(project(value.as_ref()))))
+}
+
+fn project_log_filter_value(value: &String) -> SafeDisplayValue {
+    SafeDisplayValue::string(value.as_str())
+}
+
+fn project_format_value(value: &LogFormat) -> SafeDisplayValue {
+    SafeDisplayValue::string(format_name(value))
+}
+
+fn project_log_file_option(value: &Option<PathBuf>) -> SafeDisplayValue {
+    value.as_deref().map(display_path).unwrap_or_else(SafeDisplayValue::absent)
+}
+
+fn project_bool_value(value: &bool) -> SafeDisplayValue {
+    SafeDisplayValue::boolean(*value)
 }
 
 fn project_string(
@@ -566,8 +627,8 @@ fn project_string(
         payload,
         owner,
         key,
-        Some(SafeDisplayValue::from_owner_projection(default.as_str().to_string())),
-        SafeDisplayValue::from_owner_projection(effective.as_str().to_string()),
+        Some(project_log_filter_value(default.as_ref())),
+        project_log_filter_value(effective.as_ref()),
         apply,
     )
 }
@@ -587,8 +648,8 @@ fn project_format(
         payload,
         owner,
         key,
-        Some(SafeDisplayValue::from_owner_projection(format_name(&default))),
-        SafeDisplayValue::from_owner_projection(format_name(&effective)),
+        Some(project_format_value(default.as_ref())),
+        project_format_value(effective.as_ref()),
         ApplyTiming::Restart,
     )
 }
@@ -604,12 +665,8 @@ fn project_log_file(
     let Some(effective) = payload.evaluation(owner, &key, &LOG_FILE)? else {
         return Ok(());
     };
-    let default = default.as_ref().as_deref().map(display_path);
-    let effective = effective
-        .as_ref()
-        .as_deref()
-        .map(display_path)
-        .unwrap_or_else(|| SafeDisplayValue::from_owner_projection("stderr"));
+    let default = Some(project_log_file_option(default.as_ref()));
+    let effective = project_log_file_option(effective.as_ref());
     push_row(payload, owner, key, default, effective, ApplyTiming::Restart)
 }
 
@@ -630,8 +687,8 @@ fn project_bool(
         payload,
         owner,
         key,
-        Some(SafeDisplayValue::from_owner_projection(default.to_string())),
-        SafeDisplayValue::from_owner_projection(effective.to_string()),
+        Some(project_bool_value(default.as_ref())),
+        project_bool_value(effective.as_ref()),
         ApplyTiming::Immediate,
     )
 }
@@ -644,18 +701,16 @@ fn push_row(
     effective: SafeDisplayValue,
     apply: ApplyTiming,
 ) -> CoreResult<()> {
-    let pending = payload.evidence().pending();
     let source = merged_source_flags(payload);
     payload.push(
         owner,
-        PresentationRow {
+        PresentationRow::new(
             key,
-            default: Disclosure::Known(default),
-            effective: Disclosure::Known(effective),
-            apply: Disclosure::Known(apply),
-            pending,
+            Disclosure::Known(default),
+            Disclosure::Known(effective),
+            Disclosure::Known(apply),
             source,
-        },
+        ),
     )
 }
 
@@ -688,5 +743,5 @@ fn format_name(format: &LogFormat) -> &'static str {
 }
 
 fn display_path(path: &Path) -> SafeDisplayValue {
-    SafeDisplayValue::from_owner_projection(path.to_string_lossy().into_owned())
+    SafeDisplayValue::string(path.to_string_lossy().into_owned())
 }

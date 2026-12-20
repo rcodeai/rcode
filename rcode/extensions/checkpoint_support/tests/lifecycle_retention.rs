@@ -1,17 +1,65 @@
 //! Real `ConfigStore` -> `CheckpointSupport` -> file backend hot-retention integration
 //! (`CSP-API-07`, `CSP-ACC-01`, `CSP-ACC-07`).
 
+use async_trait::async_trait;
 use rcode_checkpoint_support::{CheckpointConfig, CheckpointNamespace, CheckpointSupport};
 use rcode_core::{
     CheckpointBackend, CheckpointData, CheckpointParticipation, ConfigDocument,
-    ConfigReloadStatus, EngineBuilder, CHECKPOINT_FORMAT_VERSION,
+    ConfigReloadStatus, ConfigSourceAuthority, CoreError, CoreResult, EngineBuilder, Extension,
+    Scope, CHECKPOINT_FORMAT_VERSION,
 };
 use serde_json::json;
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tempfile::TempDir;
 
 const NAMESPACE: &str = "retention";
+const SOURCE_COORDINATOR: &str = "checkpoint_retention_source_coordinator";
+
+/// Minimal source-coordinator fixture that proposes through the privately bound authority.
+#[derive(Clone, Default)]
+struct SourceCoordinator {
+    authority: Arc<Mutex<Option<ConfigSourceAuthority>>>,
+}
+
+impl SourceCoordinator {
+    async fn propose_reload(
+        &self,
+        scope: &Scope,
+        desired: ConfigDocument,
+    ) -> CoreResult<rcode_core::ConfigReloadOutcome> {
+        let authority = self
+            .authority
+            .lock()
+            .expect("source authority lock")
+            .clone()
+            .ok_or_else(|| CoreError::Config("source authority was not bound".to_string()))?;
+        authority.propose_reload(scope, desired).await
+    }
+}
+
+#[async_trait]
+impl Extension for SourceCoordinator {
+    fn name(&self) -> &str {
+        SOURCE_COORDINATOR
+    }
+
+    fn checkpoint_participation(&self) -> CheckpointParticipation {
+        CheckpointParticipation::Stateless
+    }
+
+    fn bind_config_source(&self, authority: ConfigSourceAuthority) -> CoreResult<()> {
+        let mut slot = self.authority.lock().expect("source authority lock");
+        if slot.is_some() {
+            return Err(CoreError::Config(
+                "source authority was already bound".to_string(),
+            ));
+        }
+        *slot = Some(authority);
+        Ok(())
+    }
+}
 
 fn path_text(path: &Path) -> String {
     path.to_str()
@@ -65,6 +113,7 @@ fn committed_names(root: &Path) -> Vec<String> {
 async fn hot_retention_reload_pins_the_held_stage_and_applies_to_the_next_stage() {
     let temp = TempDir::new().expect("temporary checkpoint root");
     let root = temp.path().to_path_buf();
+    let coordinator = SourceCoordinator::default();
 
     let engine = EngineBuilder::new()
         .with_initial_config(checkpoint_document(&root, 3))
@@ -78,6 +127,9 @@ async fn hot_retention_reload_pins_the_held_stage_and_applies_to_the_next_stage(
             .expect("checkpoint support"),
         )
         .expect("register checkpoint support")
+        .register(coordinator.clone())
+        .expect("register source coordinator")
+        .with_config_source_coordinator(SOURCE_COORDINATOR)
         .build()
         .expect("build engine");
     engine.init().await.expect("initialize engine");
@@ -108,7 +160,7 @@ async fn hot_retention_reload_pins_the_held_stage_and_applies_to_the_next_stage(
         .await
         .expect("stage pinned generation");
 
-    let applied = store
+    let applied = coordinator
         .propose_reload(&scope, checkpoint_document(&root, 1))
         .await
         .expect("reload retention");

@@ -2,8 +2,9 @@ use super::lexer::{encode_word, next_word, raw_initial_slash_start, Word, WordMo
 use super::parser::{self, validate_spec};
 use super::{
     CommandArgCardinality, CommandArgKind, CommandAlternative, CommandCandidateSource,
-    CommandCompletionContext, CommandOptionArity, CommandSpec, CompletionCandidate,
-    CompletionResult, ModelCatalogCompletionCandidates, SegmentedCandidate, SegmentedSource,
+    CommandCompletionContext, CommandOptionArity, CommandRawSyntaxSource, CommandSpec,
+    CompletionCandidate, CompletionResult, ModelCatalogCompletionCandidates, RawSyntax,
+    SegmentedCandidate, SegmentedSource,
 };
 use std::borrow::Cow;
 use std::ops::Range;
@@ -42,7 +43,7 @@ pub fn complete_input(
     commands: &[CommandSpec],
     context: &CommandCompletionContext,
 ) -> Option<CompletionResult> {
-    complete_input_inner(input, cursor, commands, context, &[])
+    complete_input_inner(input, cursor, commands, context, &[], &[])
 }
 
 /// Returns grammar-aware completion using segmented leaves for one context source.
@@ -62,7 +63,21 @@ pub fn complete_input_with_segments(
         candidates,
         list_separator,
     }];
-    complete_input_with_sources(input, cursor, commands, context, &sources)
+    complete_input_inner(input, cursor, commands, context, &sources, &[])
+}
+
+/// Returns completion using descriptor-selected segmented sources and keyed raw syntax hints.
+///
+/// Spec: PROTO-API-08
+pub fn complete_input_with_raw_syntax(
+    input: &str,
+    cursor: usize,
+    commands: &[CommandSpec],
+    context: &CommandCompletionContext,
+    sources: &[SegmentedSource<'_>],
+    raw_syntax: &[&CommandRawSyntaxSource],
+) -> Option<CompletionResult> {
+    complete_input_inner(input, cursor, commands, context, sources, raw_syntax)
 }
 
 /// Returns completion using any number of descriptor-selected segmented sources.
@@ -75,7 +90,7 @@ pub fn complete_input_with_sources(
     context: &CommandCompletionContext,
     sources: &[SegmentedSource<'_>],
 ) -> Option<CompletionResult> {
-    complete_input_inner(input, cursor, commands, context, sources)
+    complete_input_with_raw_syntax(input, cursor, commands, context, sources, &[])
 }
 
 /// Combines caller-owned segmented sources with the two shared catalog sources.
@@ -88,6 +103,29 @@ pub fn complete_input_with_catalog(
     commands: &[CommandSpec],
     context: &CommandCompletionContext,
     config_sources: &[SegmentedSource<'_>],
+    catalog: &ModelCatalogCompletionCandidates,
+) -> Option<CompletionResult> {
+    complete_input_with_catalog_and_raw_syntax(
+        input,
+        cursor,
+        commands,
+        context,
+        config_sources,
+        &[],
+        catalog,
+    )
+}
+
+/// Combines segmented sources and keyed raw syntax sources with the shared catalog sources.
+///
+/// Spec: PROTO-API-08
+pub fn complete_input_with_catalog_and_raw_syntax(
+    input: &str,
+    cursor: usize,
+    commands: &[CommandSpec],
+    context: &CommandCompletionContext,
+    config_sources: &[SegmentedSource<'_>],
+    raw_syntax: &[&CommandRawSyntaxSource],
     catalog: &ModelCatalogCompletionCandidates,
 ) -> Option<CompletionResult> {
     let catalog_sources = [
@@ -103,13 +141,20 @@ pub fn complete_input_with_catalog(
         },
     ];
     if config_sources.is_empty() {
-        return complete_input_with_sources(input, cursor, commands, context, &catalog_sources);
+        return complete_input_inner(
+            input,
+            cursor,
+            commands,
+            context,
+            &catalog_sources,
+            raw_syntax,
+        );
     }
 
     let mut sources = Vec::with_capacity(config_sources.len() + catalog_sources.len());
     sources.extend_from_slice(config_sources);
     sources.extend_from_slice(&catalog_sources);
-    complete_input_with_sources(input, cursor, commands, context, &sources)
+    complete_input_inner(input, cursor, commands, context, &sources, raw_syntax)
 }
 
 fn complete_input_inner(
@@ -118,6 +163,7 @@ fn complete_input_inner(
     commands: &[CommandSpec],
     context: &CommandCompletionContext,
     sources: &[SegmentedSource<'_>],
+    raw_syntax: &[&CommandRawSyntaxSource],
 ) -> Option<CompletionResult> {
     let cursor = clamp_cursor(input, cursor);
     if input.chars().any(is_line_terminator) {
@@ -310,6 +356,7 @@ fn complete_input_inner(
                     kind: kind.clone(),
                     cardinality: CommandArgCardinality::Required,
                     candidate_source: candidate_source.clone(),
+                    raw_syntax: None,
                 };
                 let list_separator =
                     segmented_source_for(&argument, sources).and_then(|source| source.list_separator);
@@ -411,6 +458,7 @@ fn complete_input_inner(
                         label: logical.label.into_owned(),
                         description: logical.description.into_owned(),
                         trailing_space,
+                        cursor_offset: None,
                     });
                     intermediate_candidates.push(logical.intermediate);
                 }
@@ -484,6 +532,7 @@ fn complete_input_inner(
                         insert_text,
                         description: option.description.clone(),
                         trailing_space,
+                        cursor_offset: None,
                     });
                     intermediate_candidates.push(false);
                 }
@@ -505,6 +554,65 @@ fn complete_input_inner(
                 continue;
             };
             let argument = &alternative.arguments[argument_index];
+
+            if let Some(raw_syntax_spec) = &argument.raw_syntax {
+                let after_arguments = word_index
+                    .checked_sub(1)
+                    .and_then(|index| positional_words.get(index))
+                    .map_or(arguments_start, |word| word.span.end);
+                if let Some(key_value) = raw_syntax_key_value(
+                    input,
+                    after_arguments,
+                    spec,
+                    alternative_index,
+                    &raw_syntax_spec.key_argument,
+                ) {
+                    if let Some(source) = raw_syntax
+                        .iter()
+                        .copied()
+                        .find(|source| source.key == raw_syntax_spec.source_key.as_str())
+                    {
+                        if let Some(entry) = source
+                            .entries
+                            .iter()
+                            .find(|entry| entry.key.as_str() == key_value.as_str())
+                        {
+                            if let Some((range, suggestions)) = raw_syntax_completion(
+                                input,
+                                cursor,
+                                after_arguments,
+                                entry.syntax,
+                            ) {
+                                if claim_slot_range(
+                                    &range,
+                                    None,
+                                    &mut slot_range,
+                                    &mut slot_range_is_list,
+                                    &mut candidates,
+                                    &mut intermediate_candidates,
+                                    &mut replacement_range,
+                                ) {
+                                    if replacement_range.is_none() {
+                                        replacement_range = Some(range.clone());
+                                    }
+                                    for suggestion in suggestions {
+                                        if candidates.iter().any(|existing| {
+                                            existing.insert_text == suggestion.insert_text
+                                                && existing.cursor_offset
+                                                    == suggestion.cursor_offset
+                                        }) {
+                                            continue;
+                                        }
+                                        candidates.push(suggestion);
+                                        intermediate_candidates.push(false);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
 
             let list_separator =
                 segmented_source_for(argument, sources).and_then(|source| source.list_separator);
@@ -616,6 +724,7 @@ fn complete_input_inner(
                     label: logical.label.into_owned(),
                     description: logical.description.into_owned(),
                     trailing_space,
+                    cursor_offset: None,
                 });
                 intermediate_candidates.push(logical.intermediate);
             }
@@ -629,6 +738,619 @@ fn complete_input_inner(
         hint: command_hint(spec),
         replace_range: replacement_range.map(|range| (range.start, range.end)),
     })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RawScanKind {
+    OpenBracket,
+    CloseBracket,
+    Comma,
+    Bare,
+    String { quote: char, closed: bool },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RawScanToken {
+    kind: RawScanKind,
+    start: usize,
+    end: usize,
+    depth: usize,
+}
+
+struct RawSuggestion {
+    insert_text: String,
+    label: String,
+    description: String,
+    cursor_offset: Option<usize>,
+}
+
+fn scan_raw_tokens(text: &str) -> Option<Vec<RawScanToken>> {
+    let mut tokens = Vec::new();
+    let mut depth = 0usize;
+    let mut index = 0usize;
+    while index < text.len() {
+        let character = text[index..].chars().next()?;
+        if character.is_whitespace() {
+            index += character.len_utf8();
+            continue;
+        }
+        match character {
+            '[' => {
+                if depth >= 1 {
+                    return None;
+                }
+                tokens.push(RawScanToken {
+                    kind: RawScanKind::OpenBracket,
+                    start: index,
+                    end: index + 1,
+                    depth,
+                });
+                depth += 1;
+                index += 1;
+            }
+            ']' => {
+                if depth == 0 {
+                    return None;
+                }
+                tokens.push(RawScanToken {
+                    kind: RawScanKind::CloseBracket,
+                    start: index,
+                    end: index + 1,
+                    depth,
+                });
+                depth -= 1;
+                index += 1;
+            }
+            ',' => {
+                if depth == 0 {
+                    return None;
+                }
+                tokens.push(RawScanToken {
+                    kind: RawScanKind::Comma,
+                    start: index,
+                    end: index + 1,
+                    depth,
+                });
+                index += 1;
+            }
+            '{' | '}' => return None,
+            '"' | '\'' => {
+                let quote = character;
+                let start = index;
+                index += 1;
+                let mut closed = false;
+                while index < text.len() {
+                    let current = text[index..].chars().next()?;
+                    if quote == '"' && current == '\\' {
+                        index += 1;
+                        if index < text.len() {
+                            let escaped = text[index..].chars().next()?;
+                            index += escaped.len_utf8();
+                        }
+                        continue;
+                    }
+                    if current == quote {
+                        index += 1;
+                        closed = true;
+                        break;
+                    }
+                    index += current.len_utf8();
+                }
+                tokens.push(RawScanToken {
+                    kind: RawScanKind::String { quote, closed },
+                    start,
+                    end: index,
+                    depth,
+                });
+                if index < text.len() {
+                    let next = text[index..].chars().next()?;
+                    if !next.is_whitespace() && !matches!(next, ',' | ']') {
+                        return None;
+                    }
+                }
+            }
+            _ => {
+                let start = index;
+                while index < text.len() {
+                    let current = text[index..].chars().next()?;
+                    if current.is_whitespace()
+                        || matches!(current, ',' | '[' | ']' | '{' | '}' | '"' | '\'')
+                    {
+                        break;
+                    }
+                    index += current.len_utf8();
+                }
+                if start == index {
+                    return None;
+                }
+                tokens.push(RawScanToken {
+                    kind: RawScanKind::Bare,
+                    start,
+                    end: index,
+                    depth,
+                });
+                if index < text.len() {
+                    let next = text[index..].chars().next()?;
+                    if matches!(next, '"' | '\'') {
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+    Some(tokens)
+}
+
+fn raw_syntax_key_value(
+    input: &str,
+    after_arguments: usize,
+    spec: &CommandSpec,
+    alternative_index: usize,
+    key_argument: &str,
+) -> Option<String> {
+    let prefix = input.get(..after_arguments)?;
+    let parsed = parser::parse_prefix_for_completion(prefix, spec)?;
+    if parsed.alternative_index != alternative_index {
+        return None;
+    }
+    let mut values = parsed
+        .arguments
+        .iter()
+        .filter(|argument| argument.name == key_argument);
+    let value = values.next()?.value.clone();
+    if values.next().is_some() {
+        return None;
+    }
+    Some(value)
+}
+
+fn array_element_syntax(syntax: RawSyntax) -> Option<RawSyntax> {
+    match syntax {
+        RawSyntax::BoolArray => Some(RawSyntax::Bool),
+        RawSyntax::StringArray => Some(RawSyntax::String),
+        RawSyntax::EnumArray(choices) => Some(RawSyntax::Enum(choices)),
+        _ => None,
+    }
+}
+
+fn raw_choice_display_safe(choice: &str) -> bool {
+    !choice
+        .chars()
+        .any(|character| character.is_control() || is_line_terminator(character))
+}
+
+fn enum_description(choice: &str) -> String {
+    if choice.is_empty() {
+        "Empty string choice".to_string()
+    } else {
+        format!("Allowed value: {choice}")
+    }
+}
+
+fn encode_toml_basic_string_content(value: &str) -> Option<String> {
+    let mut encoded = String::with_capacity(value.len());
+    for character in value.chars() {
+        match character {
+            '\\' => encoded.push_str("\\\\"),
+            '"' => encoded.push_str("\\\""),
+            '\u{8}' => encoded.push_str("\\b"),
+            '\t' => encoded.push_str("\\t"),
+            '\n' => encoded.push_str("\\n"),
+            '\u{c}' => encoded.push_str("\\f"),
+            '\r' => encoded.push_str("\\r"),
+            character if character.is_control() || is_line_terminator(character) => {
+                return None;
+            }
+            character => encoded.push(character),
+        }
+    }
+    Some(encoded)
+}
+
+fn encode_toml_single_quoted_content(value: &str) -> Option<String> {
+    if value
+        .chars()
+        .any(|character| character == '\'' || character.is_control() || is_line_terminator(character))
+    {
+        return None;
+    }
+    Some(value.to_string())
+}
+
+fn quote_toml_choice(value: &str) -> Option<String> {
+    encode_toml_basic_string_content(value).map(|content| format!("\"{content}\""))
+}
+
+fn decode_toml_basic_prefix(raw: &str) -> Option<String> {
+    let mut decoded = String::with_capacity(raw.len());
+    let mut characters = raw.chars();
+    while let Some(character) = characters.next() {
+        if character != '\\' {
+            decoded.push(character);
+            continue;
+        }
+        match characters.next()? {
+            '"' => decoded.push('"'),
+            '\\' => decoded.push('\\'),
+            'b' => decoded.push('\u{8}'),
+            't' => decoded.push('\t'),
+            'n' => decoded.push('\n'),
+            'f' => decoded.push('\u{c}'),
+            'r' => decoded.push('\r'),
+            _ => return None,
+        }
+    }
+    Some(decoded)
+}
+
+fn push_bool_suggestions(prefix: &str, out: &mut Vec<RawSuggestion>) {
+    for (value, description) in [("true", "Boolean true"), ("false", "Boolean false")] {
+        if value.starts_with(prefix) {
+            out.push(RawSuggestion {
+                insert_text: value.to_string(),
+                label: value.to_string(),
+                description: description.to_string(),
+                cursor_offset: None,
+            });
+        }
+    }
+}
+
+fn push_string_pair_suggestions(out: &mut Vec<RawSuggestion>) {
+    out.push(RawSuggestion {
+        insert_text: "\"\"".to_string(),
+        label: "\"\"".to_string(),
+        description: "Quoted string value".to_string(),
+        cursor_offset: Some(1),
+    });
+}
+
+fn push_quoted_enum_suggestions(
+    choices: &[&'static str],
+    prefix: &str,
+    out: &mut Vec<RawSuggestion>,
+) {
+    for &choice in choices {
+        if !choice.starts_with(prefix) || !raw_choice_display_safe(choice) {
+            continue;
+        }
+        let Some(quoted) = quote_toml_choice(choice) else {
+            continue;
+        };
+        out.push(RawSuggestion {
+            insert_text: quoted.clone(),
+            label: quoted,
+            description: enum_description(choice),
+            cursor_offset: None,
+        });
+    }
+}
+
+fn push_raw_empty_value_suggestions(syntax: RawSyntax, out: &mut Vec<RawSuggestion>) {
+    match syntax {
+        RawSyntax::Bool => push_bool_suggestions("", out),
+        RawSyntax::String => push_string_pair_suggestions(out),
+        RawSyntax::Enum(choices) => push_quoted_enum_suggestions(choices, "", out),
+        RawSyntax::BoolArray | RawSyntax::StringArray | RawSyntax::EnumArray(_) => {
+            out.push(RawSuggestion {
+                insert_text: "[]".to_string(),
+                label: "[]".to_string(),
+                description: "Empty array".to_string(),
+                cursor_offset: Some(1),
+            });
+        }
+    }
+}
+
+fn push_raw_element_suggestions(syntax: RawSyntax, out: &mut Vec<RawSuggestion>) {
+    match syntax {
+        RawSyntax::Bool => push_bool_suggestions("", out),
+        RawSyntax::String => push_string_pair_suggestions(out),
+        RawSyntax::Enum(choices) => push_quoted_enum_suggestions(choices, "", out),
+        RawSyntax::BoolArray | RawSyntax::StringArray | RawSyntax::EnumArray(_) => {}
+    }
+}
+
+fn raw_atom_suggestions(
+    text: &str,
+    cursor_rel: usize,
+    token: &RawScanToken,
+    syntax: RawSyntax,
+    out: &mut Vec<RawSuggestion>,
+) -> Option<Range<usize>> {
+    match &token.kind {
+        RawScanKind::Bare => {
+            let range = token.start..token.end;
+            let prefix_end = cursor_rel.min(token.end);
+            let prefix = text.get(token.start..prefix_end)?;
+            match syntax {
+                RawSyntax::Bool => push_bool_suggestions(prefix, out),
+                RawSyntax::Enum(choices) => push_quoted_enum_suggestions(choices, prefix, out),
+                RawSyntax::String => {}
+                _ => {}
+            }
+            (!out.is_empty()).then_some(range)
+        }
+        RawScanKind::String { quote, closed } => {
+            let quote = *quote;
+            let closed = *closed;
+            let inner_start = token.start + 1;
+            let inner_end = if closed {
+                token.end.checked_sub(1)?
+            } else {
+                token.end
+            };
+            if inner_start > inner_end {
+                return None;
+            }
+            let prefix_end = cursor_rel.min(inner_end);
+            let raw_prefix = text.get(inner_start..prefix_end)?;
+            match syntax {
+                RawSyntax::String => {
+                    if !closed && inner_start == inner_end {
+                        let insert_text = format!("{quote}{quote}");
+                        out.push(RawSuggestion {
+                            insert_text: insert_text.clone(),
+                            label: insert_text,
+                            description: "Quoted string value".to_string(),
+                            cursor_offset: Some(quote.len_utf8()),
+                        });
+                        Some(token.start..token.end)
+                    } else {
+                        None
+                    }
+                }
+                RawSyntax::Enum(choices) => {
+                    let prefix = if quote == '"' {
+                        decode_toml_basic_prefix(raw_prefix)?
+                    } else {
+                        raw_prefix.to_string()
+                    };
+                    for &choice in choices {
+                        if !choice.starts_with(&prefix) || !raw_choice_display_safe(choice) {
+                            continue;
+                        }
+                        let content = if quote == '"' {
+                            encode_toml_basic_string_content(choice)
+                        } else {
+                            encode_toml_single_quoted_content(choice)
+                        };
+                        let Some(content) = content else {
+                            continue;
+                        };
+                        let Some(label) = quote_toml_choice(choice) else {
+                            continue;
+                        };
+                        let insert_text = if closed {
+                            content
+                        } else {
+                            format!("{content}{quote}")
+                        };
+                        out.push(RawSuggestion {
+                            insert_text,
+                            label,
+                            description: enum_description(choice),
+                            cursor_offset: None,
+                        });
+                    }
+                    if out.is_empty() {
+                        return None;
+                    }
+                    Some(inner_start..inner_end)
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn raw_syntax_completion(
+    input: &str,
+    cursor: usize,
+    region_start: usize,
+    syntax: RawSyntax,
+) -> Option<(Range<usize>, Vec<CompletionCandidate>)> {
+    if cursor < region_start || cursor > input.len() {
+        return None;
+    }
+    let text = input.get(region_start..)?;
+    let cursor_rel = cursor - region_start;
+    if !text.is_char_boundary(cursor_rel) || text.chars().any(is_line_terminator) {
+        return None;
+    }
+    let tokens = scan_raw_tokens(text)?;
+
+    let mut depth = 0usize;
+    for token in &tokens {
+        if token.end <= cursor_rel {
+            match token.kind {
+                RawScanKind::OpenBracket => depth += 1,
+                RawScanKind::CloseBracket => depth = depth.checked_sub(1)?,
+                _ => {}
+            }
+        } else {
+            break;
+        }
+    }
+    if depth > 1 {
+        return None;
+    }
+
+    let current = tokens.iter().find(|token| match &token.kind {
+        RawScanKind::Bare => token.start <= cursor_rel && cursor_rel <= token.end,
+        RawScanKind::String { .. } => cursor_rel > token.start && cursor_rel <= token.end,
+        _ => false,
+    });
+
+    let mut suggestions = Vec::new();
+    let range_rel = if let Some(token) = current {
+        match token.depth {
+            0 => {
+                if tokens.len() != 1 {
+                    return None;
+                }
+                if !matches!(syntax, RawSyntax::Bool | RawSyntax::String | RawSyntax::Enum(_)) {
+                    return None;
+                }
+                raw_atom_suggestions(text, cursor_rel, token, syntax, &mut suggestions)?
+            }
+            1 => {
+                if tokens.iter().any(|token| {
+                    matches!(
+                        token.kind,
+                        RawScanKind::Bare | RawScanKind::String { .. }
+                    ) && token.depth == 0
+                }) {
+                    return None;
+                }
+                let top_brackets = tokens
+                    .iter()
+                    .filter(|token| {
+                        matches!(token.kind, RawScanKind::OpenBracket) && token.depth == 0
+                    })
+                    .count();
+                if top_brackets != 1 {
+                    return None;
+                }
+                let segment_start = tokens
+                    .iter()
+                    .filter_map(|other| {
+                        if other.end > token.start {
+                            return None;
+                        }
+                        match other.kind {
+                            RawScanKind::OpenBracket if other.depth == 0 => Some(other.end),
+                            RawScanKind::Comma if other.depth == 1 => Some(other.end),
+                            _ => None,
+                        }
+                    })
+                    .max()
+                    .unwrap_or(0);
+                let segment_end = tokens
+                    .iter()
+                    .filter_map(|other| {
+                        if other.start < token.end {
+                            return None;
+                        }
+                        match other.kind {
+                            RawScanKind::Comma if other.depth == 1 => Some(other.start),
+                            RawScanKind::CloseBracket if other.depth == 1 => Some(other.start),
+                            _ => None,
+                        }
+                    })
+                    .min()
+                    .unwrap_or(text.len());
+                let adjacent_atom = tokens.iter().any(|other| {
+                    !std::ptr::eq(other, token)
+                        && matches!(
+                            other.kind,
+                            RawScanKind::Bare | RawScanKind::String { .. }
+                        )
+                        && other.depth == 1
+                        && other.end > segment_start
+                        && other.start < segment_end
+                });
+                if adjacent_atom {
+                    return None;
+                }
+                let element = array_element_syntax(syntax)?;
+                raw_atom_suggestions(text, cursor_rel, token, element, &mut suggestions)?
+            }
+            _ => return None,
+        }
+    } else {
+        match depth {
+            0 => {
+                if !tokens.is_empty() {
+                    return None;
+                }
+                push_raw_empty_value_suggestions(syntax, &mut suggestions);
+                cursor_rel..cursor_rel
+            }
+            1 => {
+                if tokens.iter().any(|token| {
+                    matches!(
+                        token.kind,
+                        RawScanKind::Bare | RawScanKind::String { .. }
+                    ) && token.depth == 0
+                }) {
+                    return None;
+                }
+                let top_brackets = tokens
+                    .iter()
+                    .filter(|token| {
+                        matches!(token.kind, RawScanKind::OpenBracket) && token.depth == 0
+                    })
+                    .count();
+                if top_brackets != 1 {
+                    return None;
+                }
+                let element = array_element_syntax(syntax)?;
+                let mut segment_start = None;
+                for token in &tokens {
+                    if token.end <= cursor_rel {
+                        match token.kind {
+                            RawScanKind::OpenBracket if token.depth == 0 => {
+                                segment_start = Some(token.end);
+                            }
+                            RawScanKind::Comma if token.depth == 1 => {
+                                segment_start = Some(token.end);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                let segment_start = segment_start?;
+                let segment_end = tokens
+                    .iter()
+                    .filter_map(|token| {
+                        if token.start < cursor_rel {
+                            return None;
+                        }
+                        match token.kind {
+                            RawScanKind::Comma if token.depth == 1 => Some(token.start),
+                            RawScanKind::CloseBracket if token.depth == 1 => Some(token.start),
+                            _ => None,
+                        }
+                    })
+                    .min()
+                    .unwrap_or(text.len());
+                if segment_end < segment_start {
+                    return None;
+                }
+                let segment_has_atom = tokens.iter().any(|token| {
+                    matches!(
+                        token.kind,
+                        RawScanKind::Bare | RawScanKind::String { .. }
+                    ) && token.depth == 1
+                        && token.end > segment_start
+                        && token.start < segment_end
+                });
+                if segment_has_atom {
+                    return None;
+                }
+                push_raw_element_suggestions(element, &mut suggestions);
+                cursor_rel..cursor_rel
+            }
+            _ => return None,
+        }
+    };
+    if suggestions.is_empty() {
+        return None;
+    }
+    let range = (region_start + range_rel.start)..(region_start + range_rel.end);
+    let candidates = suggestions
+        .into_iter()
+        .map(|suggestion| CompletionCandidate {
+            insert_text: suggestion.insert_text,
+            label: suggestion.label,
+            description: suggestion.description,
+            trailing_space: false,
+            cursor_offset: suggestion.cursor_offset,
+        })
+        .collect();
+    Some((range, candidates))
 }
 
 fn is_active_option_prefix(input: &str, cursor: usize, token: &ActiveToken<'_>) -> bool {
@@ -995,6 +1717,7 @@ fn complete_command(
             label: spec.usage.clone(),
             description: spec.summary.clone(),
             trailing_space,
+            cursor_offset: None,
         });
     }
 

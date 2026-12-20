@@ -1,7 +1,8 @@
 use crate::{
-    ApplyTiming, BindingGraph, DeclaredField, FactKey, FieldPath, OwnerEvaluation,
+    ApplyTiming, BindingGraph, DeclaredField, FactId, FactKey, FieldPath, OwnerEvaluation,
     OwnerRegistration, PresentationKey, PresentationMetadata,
 };
+use crate::graph::PresentationFact;
 use rcode_core::{
     ConfigPath, ConfigSnapshot, CoreError, CoreResult, HookErrorPolicy, HookKey, HookOutcome,
     Scope,
@@ -28,20 +29,225 @@ pub struct PresentationRequest {
     pub metadata: PresentationMetadata,
 }
 
-/// Owner-projected text. Rendering is intentionally limited to `as_str` (`CQC-API-02`).
-#[derive(Clone, PartialEq, Eq)]
-pub struct SafeDisplayValue(String);
+/// Owner-projected typed TOML display value (`CQC-API-02`).
+///
+/// Values retain their TOML type and escaping; rendering uses `as_str` and typed `spans`.
+#[derive(Clone)]
+pub struct SafeDisplayValue {
+    text: String,
+    spans: SpanStorage,
+}
+
+/// Constructor-assigned role of one displayed typed atom or key (`CQC-API-02`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DisplayRole {
+    String,
+    Number,
+    Boolean,
+    Key,
+    Marker,
+}
+
+#[derive(Clone, Debug)]
+struct DisplaySpan {
+    range: std::ops::Range<usize>,
+    role: DisplayRole,
+}
+
+#[derive(Clone, Debug)]
+enum SpanStorage {
+    Scalar(DisplayRole),
+    Nested(Vec<DisplaySpan>),
+}
+
+impl PartialEq for SafeDisplayValue {
+    fn eq(&self, other: &Self) -> bool {
+        self.text == other.text
+    }
+}
+
+impl Eq for SafeDisplayValue {}
+
+impl std::hash::Hash for SafeDisplayValue {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        std::hash::Hash::hash(&self.text, state);
+    }
+}
+
+impl std::fmt::Debug for SafeDisplayValue {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_tuple("SafeDisplayValue").field(&self.text).finish()
+    }
+}
 
 impl SafeDisplayValue {
-    /// Wraps only text already made safe by its owner (`CQC-API-02`).
-    pub fn from_owner_projection(value: impl Into<String>) -> Self {
-        Self(value.into())
+    fn scalar(text: String, role: DisplayRole) -> Self {
+        Self { text, spans: SpanStorage::Scalar(role) }
     }
 
-    /// Returns the owner-projected display text (`CQC-API-02`).
-    pub fn as_str(&self) -> &str {
-        &self.0
+    /// Projects a TOML basic string literal with escaping (`CQC-API-02`).
+    pub fn string(value: impl Into<String>) -> Self {
+        let value = value.into();
+        let mut literal = String::with_capacity(value.len() + 2);
+        push_toml_string(&mut literal, &value);
+        Self::scalar(literal, DisplayRole::String)
     }
+
+    /// Projects a TOML boolean literal (`CQC-API-02`).
+    pub fn boolean(value: bool) -> Self {
+        Self::scalar(if value { "true".to_string() } else { "false".to_string() }, DisplayRole::Boolean)
+    }
+
+    /// Projects a TOML integer literal (`CQC-API-02`).
+    pub fn integer(value: impl Into<i128>) -> Self {
+        Self::scalar(value.into().to_string(), DisplayRole::Number)
+    }
+
+    /// Projects a TOML float literal (`CQC-API-02`).
+    pub fn float(value: f64) -> Self {
+        if value.is_nan() {
+            return Self::scalar("nan".to_string(), DisplayRole::Number);
+        }
+        if value.is_infinite() {
+            return Self::scalar(
+                if value.is_sign_negative() { "-inf" } else { "inf" }.to_string(),
+                DisplayRole::Number,
+            );
+        }
+        let mut rendered = format!("{value:?}");
+        if !rendered.contains('.') && !rendered.contains('e') && !rendered.contains('E') {
+            rendered.push_str(".0");
+        }
+        Self::scalar(rendered, DisplayRole::Number)
+    }
+
+    /// Projects a TOML array literal (`CQC-API-02`).
+    pub fn array(values: Vec<Self>) -> Self {
+        if values.is_empty() {
+            return Self { text: "[]".to_string(), spans: SpanStorage::Nested(Vec::new()) };
+        }
+        let mut literal = String::from("[");
+        let mut spans = Vec::new();
+        for (index, value) in values.into_iter().enumerate() {
+            if index > 0 {
+                literal.push_str(", ");
+            }
+            let offset = literal.len();
+            let Self { text, spans: value_spans } = value;
+            literal.push_str(&text);
+            append_spans(text.len(), value_spans, offset, &mut spans);
+        }
+        literal.push(']');
+        Self { text: literal, spans: SpanStorage::Nested(spans) }
+    }
+
+    /// Projects a TOML inline table literal with escaped keys (`CQC-API-02`).
+    pub fn inline_table(entries: Vec<(String, Self)>) -> Self {
+        if entries.is_empty() {
+            return Self { text: "{}".to_string(), spans: SpanStorage::Nested(Vec::new()) };
+        }
+        let mut literal = String::from("{");
+        let mut spans = Vec::new();
+        for (index, (key, value)) in entries.into_iter().enumerate() {
+            literal.push_str(if index == 0 { " " } else { ", " });
+            let key_range = push_toml_key(&mut literal, &key);
+            spans.push(DisplaySpan { range: key_range, role: DisplayRole::Key });
+            literal.push_str(" = ");
+            let offset = literal.len();
+            let Self { text, spans: value_spans } = value;
+            literal.push_str(&text);
+            append_spans(text.len(), value_spans, offset, &mut spans);
+        }
+        literal.push_str(" }");
+        Self { text: literal, spans: SpanStorage::Nested(spans) }
+    }
+
+    /// Projects a fixed unquoted non-value marker (`CQC-API-02`).
+    pub fn absent() -> Self {
+        Self::scalar("absent".to_string(), DisplayRole::Marker)
+    }
+
+    /// Returns the preformatted TOML literal or fixed non-value marker (`CQC-API-02`).
+    pub fn as_str(&self) -> &str {
+        &self.text
+    }
+
+    /// Returns ordered, nonoverlapping byte ranges of `as_str` with constructor-assigned roles (`CQC-API-02`).
+    pub fn spans(&self) -> impl Iterator<Item = (std::ops::Range<usize>, DisplayRole)> + '_ {
+        let scalar = match &self.spans {
+            SpanStorage::Scalar(role) => Some((0..self.text.len(), *role)),
+            SpanStorage::Nested(_) => None,
+        };
+        let nested: &[DisplaySpan] = match &self.spans {
+            SpanStorage::Scalar(_) => &[],
+            SpanStorage::Nested(spans) => spans,
+        };
+        scalar
+            .into_iter()
+            .chain(nested.iter().map(|span| (span.range.clone(), span.role)))
+    }
+}
+
+fn append_spans(
+    text_len: usize,
+    storage: SpanStorage,
+    offset: usize,
+    output: &mut Vec<DisplaySpan>,
+) {
+    match storage {
+        SpanStorage::Scalar(role) => {
+            output.push(DisplaySpan { range: offset..offset + text_len, role });
+        }
+        SpanStorage::Nested(spans) => {
+            for mut span in spans {
+                span.range.start += offset;
+                span.range.end += offset;
+                output.push(span);
+            }
+        }
+    }
+}
+
+fn push_toml_string(output: &mut String, value: &str) {
+    output.push('"');
+    for character in value.chars() {
+        match character {
+            '"' => output.push_str("\\\""),
+            '\\' => output.push_str("\\\\"),
+            '\u{8}' => output.push_str("\\b"),
+            '\t' => output.push_str("\\t"),
+            '\n' => output.push_str("\\n"),
+            '\u{c}' => output.push_str("\\f"),
+            '\r' => output.push_str("\\r"),
+            character
+                if character.is_control()
+                    || matches!(character, '\u{2028}' | '\u{2029}') =>
+            {
+                let codepoint = character as u32;
+                if codepoint <= 0xffff {
+                    output.push_str(&format!("\\u{codepoint:04X}"));
+                } else {
+                    output.push_str(&format!("\\U{codepoint:08X}"));
+                }
+            }
+            character => output.push(character),
+        }
+    }
+    output.push('"');
+}
+
+fn push_toml_key(output: &mut String, key: &str) -> std::ops::Range<usize> {
+    let start = output.len();
+    if !key.is_empty()
+        && key
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+    {
+        output.push_str(key);
+    } else {
+        push_toml_string(output, key);
+    }
+    start..output.len()
 }
 
 /// Whether safe source layers contributed to a complete presentation closure (`CQC-API-02`, `CQC-ACC-08`).
@@ -66,13 +272,49 @@ pub enum Disclosure<T> {
 }
 
 /// One complete, safe projection for an exact registered key (`CQC-API-02`).
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PresentationRow {
     pub key: PresentationKey,
     pub default: Disclosure<Option<SafeDisplayValue>>,
     pub effective: Disclosure<SafeDisplayValue>,
     pub apply: Disclosure<ApplyTiming>,
-    pub pending: Disclosure<bool>,
+    pub pending: Disclosure<Option<SafeDisplayValue>>,
+    pub origin: Disclosure<Option<SafeDisplayValue>>,
     pub source: Disclosure<SourceFlags>,
+}
+
+impl PresentationRow {
+    /// Builds a root row; `pending` and `origin` are filled only by attested auxiliary views (`CQC-API-02`).
+    pub fn new(
+        key: PresentationKey,
+        default: Disclosure<Option<SafeDisplayValue>>,
+        effective: Disclosure<SafeDisplayValue>,
+        apply: Disclosure<ApplyTiming>,
+        source: Disclosure<SourceFlags>,
+    ) -> Self {
+        Self {
+            key,
+            default,
+            effective,
+            apply,
+            pending: Disclosure::Withheld,
+            origin: Disclosure::Withheld,
+            source,
+        }
+    }
+
+    /// Builds a source-independent default-only row for no-Loader presentation (`CQC-API-02`).
+    pub fn default_only(key: PresentationKey, default: Option<SafeDisplayValue>) -> Self {
+        Self {
+            key,
+            default: Disclosure::Known(default),
+            effective: Disclosure::Withheld,
+            apply: Disclosure::Withheld,
+            pending: Disclosure::Withheld,
+            origin: Disclosure::Withheld,
+            source: Disclosure::Withheld,
+        }
+    }
 }
 
 
@@ -206,6 +448,27 @@ impl EvidenceSet {
         }
     }
 
+    /// Gates one auxiliary private view by complete evidence for the metadata closure (`CQC-API-02`).
+    fn for_auxiliary_view(metadata: &PresentationMetadata, raw: EvidenceSet) -> Option<Self> {
+        let required_fields: Vec<_> = metadata
+            .field_closure()
+            .iter()
+            .map(|field| *field.path())
+            .collect();
+        let source_complete = required_fields.is_empty()
+            || has_complete_source_evidence(&required_fields, &raw.field_sources);
+        if !source_complete {
+            return None;
+        }
+        Some(Self {
+            field_sources: raw.field_sources,
+            pending_observation: None,
+            required_fields,
+            source_complete: true,
+            pending_value: Disclosure::Known(false),
+        })
+    }
+
     fn source_path(&self, path: &FieldPath) -> Disclosure<SourceFlags> {
         if !self.is_complete()
             || !self.required_fields.iter().any(|required| same_field_path(required, path))
@@ -247,11 +510,59 @@ impl PresentationEvidence {
     }
 }
 
+/// Auxiliary projection role attached to one admitted root input (`CQC-API-02`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AuxiliaryRole {
+    /// Accepted desired restart-difference value (`pending`).
+    Pending,
+    /// Next lower supplying layer below the active winner (`origin`).
+    Origin,
+}
+
+/// Independently attested private view for an auxiliary projection (`CQC-API-02`).
+pub enum AuxiliaryInput {
+    /// Proven independent view with its own snapshot identity and field evidence.
+    Proven {
+        snapshot: Arc<ConfigSnapshot>,
+        evidence: EvidenceSet,
+    },
+    /// Proven absence of an auxiliary projection for this role.
+    Absent,
+}
+
+impl AuxiliaryInput {
+    /// Attests one auxiliary private view bound to its own exact snapshot (`CQC-API-02`).
+    pub fn from_exact_view(snapshot: Arc<ConfigSnapshot>, evidence: EvidenceSet) -> Self {
+        Self::Proven { snapshot, evidence }
+    }
+
+    /// Attests one auxiliary private view from exact closure field evidence (`CQC-API-02`).
+    pub fn from_field_sources(
+        snapshot: Arc<ConfigSnapshot>,
+        field_sources: impl IntoIterator<Item = FieldSourceEvidence>,
+    ) -> Self {
+        Self::Proven {
+            snapshot,
+            evidence: EvidenceSet::new(field_sources, None),
+        }
+    }
+}
+
+/// Which view one projection payload presents to its owner callback (`CQC-API-02`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PresentationProjection {
+    Selected,
+    Pending,
+    Origin,
+}
+
 /// One selected view and its evidence; the snapshot is never exposed to callbacks (`CQC-API-02`, `CQC-ACC-08`).
 pub struct PresentationInput {
     view: PresentationView,
     snapshot: Arc<ConfigSnapshot>,
     evidence: PresentationEvidence,
+    pending: Option<AuxiliaryInput>,
+    origin: Option<AuxiliaryInput>,
 }
 
 impl PresentationInput {
@@ -261,7 +572,22 @@ impl PresentationInput {
         snapshot: Arc<ConfigSnapshot>,
         evidence: PresentationEvidence,
     ) -> Self {
-        Self { view, snapshot, evidence }
+        Self {
+            view,
+            snapshot,
+            evidence,
+            pending: None,
+            origin: None,
+        }
+    }
+
+    /// Attaches an independently attested auxiliary view for pending or origin (`CQC-API-02`).
+    pub fn with_auxiliary(mut self, role: AuxiliaryRole, input: AuxiliaryInput) -> Self {
+        match role {
+            AuxiliaryRole::Pending => self.pending = Some(input),
+            AuxiliaryRole::Origin => self.origin = Some(input),
+        }
+        self
     }
 }
 
@@ -274,6 +600,11 @@ pub struct ConfigPresentationPayload {
     evidence: EvidenceSet,
     rows: Vec<PresentationRow>,
     failed: bool,
+    projection: PresentationProjection,
+    auxiliary_rejected: bool,
+    default_only: bool,
+    default_fact: Option<FactId>,
+    default_evaluated: bool,
 }
 
 impl ConfigPresentationPayload {
@@ -296,20 +627,58 @@ impl ConfigPresentationPayload {
             &input.snapshot,
             input.evidence,
         );
-        Ok(Self {
+        Ok(Self::from_parts(
             request,
             graph,
-            snapshot: input.snapshot,
+            input.snapshot,
+            evidence,
+            PresentationProjection::Selected,
+        ))
+    }
+
+    fn from_parts(
+        request: PresentationRequest,
+        graph: BindingGraph,
+        snapshot: Arc<ConfigSnapshot>,
+        evidence: EvidenceSet,
+        projection: PresentationProjection,
+    ) -> Self {
+        let default_only =
+            projection == PresentationProjection::Selected && !evidence.is_complete();
+        let default_fact = if default_only {
+            graph.source_free_default_fact(request.metadata.key())
+        } else {
+            None
+        };
+        Self {
+            request,
+            graph,
+            snapshot,
             evaluation: None,
             evidence,
             rows: Vec::new(),
             failed: false,
-        })
+            projection,
+            auxiliary_rejected: false,
+            default_only,
+            default_fact,
+            default_evaluated: false,
+        }
     }
 
     /// Returns the exact selected key and metadata (`CQC-API-02`).
     pub fn request(&self) -> &PresentationRequest {
         &self.request
+    }
+
+    /// Returns which projection role this payload supplies (`CQC-API-02`).
+    pub fn projection(&self) -> PresentationProjection {
+        self.projection
+    }
+
+    /// Whether incomplete root evidence permits only source-independent defaults (`CQC-API-02`).
+    pub fn is_default_only(&self) -> bool {
+        self.default_only
     }
 
     /// Evaluates a direct root only after proving owner and complete exact-view evidence (`CQC-ACC-08`).
@@ -329,11 +698,75 @@ impl ConfigPresentationPayload {
         if !same_presentation_key(key, self.request.metadata.key()) {
             return self.reject("presentation key does not match request");
         }
+        if self.projection != PresentationProjection::Selected && self.auxiliary_rejected {
+            return Ok(None);
+        }
+        if self.default_only {
+            if self.default_fact != Some(fact.id()) {
+                return Ok(None);
+            }
+            self.ensure_evaluation(key)?;
+            let Some(value) = self.evaluate_presentation_fact(fact)? else {
+                return Ok(None);
+            };
+            self.default_evaluated = true;
+            return Ok(Some(value));
+        }
         if !self.evidence.is_complete() {
             return Ok(None);
         }
+        self.ensure_evaluation(key)?;
+        self.evaluate_presentation_fact(fact)
+    }
+
+    fn evaluate_presentation_fact<T: Send + Sync + 'static>(
+        &mut self,
+        fact: &FactKey<T>,
+    ) -> CoreResult<Option<Arc<T>>> {
+        let outcome = {
+            let evaluation = self
+                .evaluation
+                .as_ref()
+                .expect("presentation evaluation initialized");
+            if self.projection == PresentationProjection::Selected {
+                evaluation
+                    .get_presentation_fact(fact)
+                    .map(PresentationFact::Value)
+            } else {
+                evaluation.get_presentation_fact_outcome(fact)
+            }
+        };
+        match outcome {
+            Ok(PresentationFact::Value(value)) => Ok(Some(value)),
+            Ok(PresentationFact::Rejected(_error)) => {
+                self.auxiliary_rejected = true;
+                self.rows.clear();
+                self.evaluation = None;
+                Ok(None)
+            }
+            Err(error) => {
+                self.discard();
+                Err(error)
+            }
+        }
+    }
+
+    fn ensure_evaluation(&mut self, key: &PresentationKey) -> CoreResult<()> {
         if self.evaluation.is_none() {
-            match self.graph.evaluation_for_presentation(Arc::clone(&self.snapshot), key) {
+            let result = if self.default_only {
+                let Some(default_fact) = self.default_fact else {
+                    return Ok(());
+                };
+                self.graph.evaluation_for_default_only_presentation(
+                    Arc::clone(&self.snapshot),
+                    key,
+                    default_fact,
+                )
+            } else {
+                self.graph
+                    .evaluation_for_presentation(Arc::clone(&self.snapshot), key)
+            };
+            match result {
                 Ok(evaluation) => self.evaluation = Some(evaluation),
                 Err(error) => {
                     self.discard();
@@ -341,18 +774,7 @@ impl ConfigPresentationPayload {
                 }
             }
         }
-        let result = self
-            .evaluation
-            .as_ref()
-            .expect("presentation evaluation initialized")
-            .get_presentation_fact(fact);
-        match result {
-            Ok(value) => Ok(Some(value)),
-            Err(error) => {
-                self.discard();
-                Err(error)
-            }
-        }
+        Ok(())
     }
 
     /// Returns evidence scoped to the request's complete transitive closures (`CQC-ACC-08`).
@@ -373,19 +795,32 @@ impl ConfigPresentationPayload {
         if !same_presentation_key(&row.key, selected_key) {
             return self.reject("presentation row key does not match request");
         }
+        if self.projection != PresentationProjection::Selected && self.auxiliary_rejected {
+            return Ok(());
+        }
+        if self.default_only {
+            if !self.default_evaluated || !is_default_only_row(&row) {
+                return Ok(());
+            }
+            return self.stage_row(row);
+        }
         if !self.evidence.is_complete() {
             return Ok(());
         }
-        if let Disclosure::Known(source) = row.source {
-            if self.evidence.source_flags() != Disclosure::Known(source) {
-                return self.reject("presentation source does not match evidence");
+        if is_default_only_row(&row) {
+            return Ok(());
+        }
+        if self.projection == PresentationProjection::Selected {
+            if let Disclosure::Known(source) = row.source {
+                if self.evidence.source_flags() != Disclosure::Known(source) {
+                    return self.reject("presentation source does not match evidence");
+                }
             }
         }
-        if let Disclosure::Known(pending) = row.pending {
-            if self.evidence.pending() != Disclosure::Known(pending) {
-                return self.reject("presentation pending does not match evidence");
-            }
-        }
+        self.stage_row(row)
+    }
+
+    fn stage_row(&mut self, row: PresentationRow) -> CoreResult<()> {
         if self.rows.iter().any(|existing| {
             same_presentation_key(&existing.key, &row.key)
                 || same_field_path(&existing.key.path(), &row.key.path())
@@ -406,6 +841,15 @@ impl ConfigPresentationPayload {
         self.rows.clear();
         self.evaluation = None;
     }
+}
+
+fn is_default_only_row(row: &PresentationRow) -> bool {
+    matches!(row.default, Disclosure::Known(_))
+        && matches!(row.effective, Disclosure::Withheld)
+        && matches!(row.apply, Disclosure::Withheld)
+        && matches!(row.pending, Disclosure::Withheld)
+        && matches!(row.origin, Disclosure::Withheld)
+        && matches!(row.source, Disclosure::Withheld)
 }
 
 struct PresentationBatchEntry {
@@ -502,13 +946,70 @@ impl PresentationBatch {
                 let Some(input) = entry.input.take() else {
                     continue;
                 };
-                let mut payload =
-                    ConfigPresentationPayload::new(entry.request.clone(), input, graph.clone())?;
+                let PresentationInput {
+                    view,
+                    snapshot,
+                    evidence,
+                    pending: pending_aux,
+                    origin: origin_aux,
+                } = input;
+                let root_evidence = EvidenceSet::for_selected_view(
+                    &entry.request.metadata,
+                    view,
+                    &snapshot,
+                    evidence,
+                );
+                let root_pending = root_evidence.pending();
+                let mut payload = ConfigPresentationPayload::from_parts(
+                    entry.request.clone(),
+                    graph.clone(),
+                    snapshot,
+                    root_evidence,
+                    PresentationProjection::Selected,
+                );
+                let default_only = payload.default_only;
                 project(&mut payload)?;
                 if payload.failed {
                     return Err(CoreError::Config("presentation payload has failed".to_string()));
                 }
-                if let Some(row) = payload.rows.pop() {
+                if let Some(mut row) = payload.rows.pop() {
+                    let mut pending_value = Disclosure::Withheld;
+                    let mut origin_value = Disclosure::Withheld;
+                    if !default_only && view == PresentationView::Effective {
+                        pending_value = match root_pending {
+                            Disclosure::Known(false) => Disclosure::Known(None),
+                            Disclosure::Known(true) => match pending_aux {
+                                None | Some(AuxiliaryInput::Absent) => Disclosure::Withheld,
+                                Some(AuxiliaryInput::Proven { snapshot, evidence }) => {
+                                    project_auxiliary(
+                                        graph,
+                                        &entry.request,
+                                        snapshot,
+                                        evidence,
+                                        PresentationProjection::Pending,
+                                        &mut project,
+                                    )?
+                                }
+                            },
+                            Disclosure::Withheld => Disclosure::Withheld,
+                        };
+                        origin_value = match origin_aux {
+                            None => Disclosure::Withheld,
+                            Some(AuxiliaryInput::Absent) => Disclosure::Known(None),
+                            Some(AuxiliaryInput::Proven { snapshot, evidence }) => {
+                                project_auxiliary(
+                                    graph,
+                                    &entry.request,
+                                    snapshot,
+                                    evidence,
+                                    PresentationProjection::Origin,
+                                    &mut project,
+                                )?
+                            }
+                        };
+                    }
+                    row.pending = pending_value;
+                    row.origin = origin_value;
                     if entry.row.is_some() {
                         return Err(CoreError::Config("duplicate presentation row".to_string()));
                     }
@@ -560,6 +1061,40 @@ impl PresentationBatch {
             entry.input = None;
         }
     }
+}
+
+fn project_auxiliary(
+    graph: &BindingGraph,
+    request: &PresentationRequest,
+    snapshot: Arc<ConfigSnapshot>,
+    raw_evidence: EvidenceSet,
+    projection: PresentationProjection,
+    project: &mut impl FnMut(&mut ConfigPresentationPayload) -> CoreResult<()>,
+) -> CoreResult<Disclosure<Option<SafeDisplayValue>>> {
+    let Some(evidence) = EvidenceSet::for_auxiliary_view(&request.metadata, raw_evidence) else {
+        return Ok(Disclosure::Withheld);
+    };
+    let mut payload = ConfigPresentationPayload::from_parts(
+        request.clone(),
+        graph.clone(),
+        snapshot,
+        evidence,
+        projection,
+    );
+    project(&mut payload)?;
+    if payload.failed {
+        return Err(CoreError::Config("presentation payload has failed".to_string()));
+    }
+    if payload.auxiliary_rejected {
+        return Ok(Disclosure::Withheld);
+    }
+    Ok(match payload.rows.pop() {
+        Some(row) => match row.effective {
+            Disclosure::Known(value) => Disclosure::Known(Some(value)),
+            Disclosure::Withheld => Disclosure::Withheld,
+        },
+        None => Disclosure::Withheld,
+    })
 }
 
 fn pending_for_view(
@@ -740,14 +1275,13 @@ mod tests {
     }
 
     fn presentation_row(key: PresentationKey) -> PresentationRow {
-        PresentationRow {
+        PresentationRow::new(
             key,
-            default: Disclosure::Known(None),
-            effective: Disclosure::Known(SafeDisplayValue::from_owner_projection("safe")),
-            apply: Disclosure::Known(ApplyTiming::Immediate),
-            pending: Disclosure::Known(false),
-            source: Disclosure::Known(SourceFlags::default()),
-        }
+            Disclosure::Known(None),
+            Disclosure::Known(SafeDisplayValue::string("safe")),
+            Disclosure::Known(ApplyTiming::Immediate),
+            Disclosure::Known(SourceFlags::default()),
+        )
     }
 
     use rcode_core::{ConfigDocument, ConfigStore};
@@ -850,7 +1384,7 @@ mod tests {
     }
 
     #[test]
-    fn callback_source_and_pending_must_match_exact_evidence() {
+    fn callback_source_must_match_exact_evidence() {
         let (mut source_payload, key, _, owner) = presentation_payload(true, false);
         let mut row = presentation_row(key);
         row.source = Disclosure::Known(SourceFlags { file: true, ..SourceFlags::default() });
@@ -861,12 +1395,6 @@ mod tests {
         row.source = Disclosure::Known(SourceFlags { extension_override: true, ..SourceFlags::default() });
         assert!(extension_payload.push(&owner, row).is_err());
         assert!(extension_payload.rows.is_empty());
-
-        let (mut pending_payload, key, _, owner) = presentation_payload(true, false);
-        let mut row = presentation_row(key);
-        row.pending = Disclosure::Known(true);
-        assert!(pending_payload.push(&owner, row).is_err());
-        assert!(pending_payload.rows.is_empty());
     }
 
     #[test]
@@ -1248,6 +1776,722 @@ mod tests {
         .expect_err("projection did not panic");
         assert!(panic.is::<ProjectionPanic>());
 
+        let scope = Scope::new_root(ConfigDocument::new());
+        assert!(block_on_ready(batch.dispatch(&scope)).is_err());
+    }
+
+    #[test]
+    fn safe_display_values_keep_toml_types_and_escaping() {
+        assert_eq!(
+            SafeDisplayValue::string("a\"b\\c\n\u{1b}").as_str(),
+            "\"a\\\"b\\\\c\\n\\u001B\""
+        );
+        assert_eq!(SafeDisplayValue::boolean(false).as_str(), "false");
+        assert_eq!(SafeDisplayValue::integer(42u64).as_str(), "42");
+        assert_eq!(SafeDisplayValue::float(1.0).as_str(), "1.0");
+        assert_eq!(SafeDisplayValue::float(-2.5).as_str(), "-2.5");
+        assert_eq!(SafeDisplayValue::float(f64::NAN).as_str(), "nan");
+        assert_eq!(SafeDisplayValue::float(f64::INFINITY).as_str(), "inf");
+        assert_eq!(SafeDisplayValue::float(f64::NEG_INFINITY).as_str(), "-inf");
+        assert_eq!(
+            SafeDisplayValue::array(vec![
+                SafeDisplayValue::integer(1),
+                SafeDisplayValue::string("x"),
+            ])
+            .as_str(),
+            "[1, \"x\"]"
+        );
+        assert_eq!(SafeDisplayValue::array(Vec::new()).as_str(), "[]");
+        assert_eq!(
+            SafeDisplayValue::inline_table(vec![
+                ("bare".to_string(), SafeDisplayValue::boolean(true)),
+                ("needs quote".to_string(), SafeDisplayValue::string("d")),
+            ])
+            .as_str(),
+            "{ bare = true, \"needs quote\" = \"d\" }"
+        );
+        assert_eq!(SafeDisplayValue::inline_table(Vec::new()).as_str(), "{}");
+        assert_eq!(SafeDisplayValue::absent().as_str(), "absent");
+    }
+
+    #[test]
+    fn safe_display_spans_cover_typed_atoms_and_nested_offsets() {
+        for (value, role) in [
+            (SafeDisplayValue::string("a\n"), DisplayRole::String),
+            (SafeDisplayValue::boolean(false), DisplayRole::Boolean),
+            (SafeDisplayValue::float(-1.5), DisplayRole::Number),
+            (SafeDisplayValue::absent(), DisplayRole::Marker),
+        ] {
+            let spans: Vec<_> = value.spans().collect();
+            assert_eq!(spans, vec![(0..value.as_str().len(), role)]);
+        }
+        let value = SafeDisplayValue::inline_table(vec![
+            (
+                "bare".to_string(),
+                SafeDisplayValue::array(vec![
+                    SafeDisplayValue::integer(-2),
+                    SafeDisplayValue::string("x\"y"),
+                    SafeDisplayValue::absent(),
+                ]),
+            ),
+            (
+                "needs quote".to_string(),
+                SafeDisplayValue::inline_table(vec![
+                    ("flag".to_string(), SafeDisplayValue::boolean(true)),
+                ]),
+            ),
+        ]);
+        let text = value.as_str();
+        let spans: Vec<_> = value.spans().collect();
+        assert_eq!(
+            text,
+            "{ bare = [-2, \"x\\\"y\", absent], \"needs quote\" = { flag = true } }"
+        );
+        assert_eq!(
+            spans,
+            vec![
+                (2..6, DisplayRole::Key),
+                (10..12, DisplayRole::Number),
+                (14..20, DisplayRole::String),
+                (22..28, DisplayRole::Marker),
+                (31..44, DisplayRole::Key),
+                (49..53, DisplayRole::Key),
+                (56..60, DisplayRole::Boolean),
+            ]
+        );
+        assert!(spans.iter().all(|(range, _)| text.get(range.clone()).is_some()));
+    }
+
+    #[test]
+    fn source_free_default_only_projection_supplies_only_the_default() {
+        const FIELD: FieldKey = FieldKey::new("value");
+        const FIELD_PATH: FieldPath = FieldPath::new(&["default_only", "value"]);
+        const DEFAULT_FACT: FactKey<u32> = FactKey::new("default_only.default");
+        const FINAL_FACT: FactKey<u32> = FactKey::new("default_only.final");
+        const KEY: PresentationKey = PresentationKey::new("default_only.value", FIELD_PATH);
+        let registry = BindingRegistry::new();
+        let owner = registry.register_owner(OwnerDeclaration::new(
+            "default_only",
+            "default_only",
+            "default_only.validate",
+            crate::SectionAbsent::Reject,
+            SectionNull::Reject,
+            PartialSection::RequireComplete,
+            UnknownFields::Reject,
+            vec![FieldDeclaration::new(
+                FIELD,
+                FIELD_PATH,
+                FINAL_FACT.id(),
+                Some(DEFAULT_FACT.id()),
+                FieldAbsent::DefaultFact,
+                FieldNull::Reject,
+                ApplyTiming::Immediate,
+                None,
+                DisclosurePolicy::OwnerSafeProjection,
+                crate::PersistenceSensitivity::Ordinary,
+            )],
+        ));
+        for fact in [DEFAULT_FACT, FINAL_FACT] {
+            owner
+                .register_fact(FactDeclaration::new(
+                    fact,
+                    rcode_core::ConfigResolutionContext::new(None),
+                    [],
+                    [],
+                    constant_fact,
+                ))
+                .unwrap();
+        }
+        owner
+            .register_presentation(PresentationDeclaration::new(
+                KEY,
+                "show a default-only value",
+                [FINAL_FACT.id()],
+                [FIELD],
+            ))
+            .unwrap();
+        let graph = registry.verify().unwrap();
+        let selected = snapshot();
+        let request = PresentationRequest {
+            view: PresentationView::Effective,
+            metadata: graph.presentation_metadata(&KEY).unwrap().clone(),
+        };
+        let input = PresentationInput::from_selected_view(
+            PresentationView::Effective,
+            selected,
+            PresentationEvidence::unknown(),
+        );
+        let mut batch = PresentationBatch::new(vec![(request, input)], graph).unwrap();
+        batch
+            .for_owner(&owner, |payload| {
+                let key = *payload.request().metadata.key();
+                assert!(payload.is_default_only());
+                let default = payload.evaluation(&owner, &key, &DEFAULT_FACT)?;
+                assert!(payload.evaluation(&owner, &key, &FINAL_FACT)?.is_none());
+                if let Some(value) = default {
+                    payload.push(
+                        &owner,
+                        PresentationRow::default_only(
+                            key,
+                            Some(SafeDisplayValue::integer(u64::from(*value))),
+                        ),
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        let scope = Scope::new_root(ConfigDocument::new());
+        let rows = block_on_ready(batch.dispatch(&scope)).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].key, KEY);
+        assert!(matches!(
+            &rows[0].default,
+            Disclosure::Known(Some(value)) if value.as_str() == "7"
+        ));
+        assert_eq!(rows[0].effective, Disclosure::Withheld);
+        assert_eq!(rows[0].apply, Disclosure::Withheld);
+        assert_eq!(rows[0].pending, Disclosure::Withheld);
+        assert_eq!(rows[0].origin, Disclosure::Withheld);
+        assert_eq!(rows[0].source, Disclosure::Withheld);
+    }
+
+    #[test]
+    fn conditional_or_fabricated_defaults_yield_no_default_only_row() {
+        fn raw_default(
+            candidate: &crate::Candidate<'_>,
+            _: &crate::DeclaredInputs<'_>,
+        ) -> CoreResult<u32> {
+            candidate.with_raw_field(&FieldKey::new("value"), |_, _| Ok(7))
+        }
+        const FIELD: FieldKey = FieldKey::new("value");
+        const FIELD_PATH: FieldPath = FieldPath::new(&["conditional_default", "value"]);
+        const DEFAULT_FACT: FactKey<u32> = FactKey::new("conditional_default.default");
+        const FINAL_FACT: FactKey<u32> = FactKey::new("conditional_default.final");
+        const KEY: PresentationKey =
+            PresentationKey::new("conditional_default.value", FIELD_PATH);
+        let registry = BindingRegistry::new();
+        let owner = registry.register_owner(OwnerDeclaration::new(
+            "conditional_default",
+            "conditional_default",
+            "conditional_default.validate",
+            crate::SectionAbsent::Reject,
+            SectionNull::Reject,
+            PartialSection::RequireComplete,
+            UnknownFields::Reject,
+            vec![FieldDeclaration::new(
+                FIELD,
+                FIELD_PATH,
+                FINAL_FACT.id(),
+                Some(DEFAULT_FACT.id()),
+                FieldAbsent::DefaultFact,
+                FieldNull::Reject,
+                ApplyTiming::Immediate,
+                None,
+                DisclosurePolicy::OwnerSafeProjection,
+                crate::PersistenceSensitivity::Ordinary,
+            )],
+        ));
+        owner
+            .register_fact(FactDeclaration::new(
+                DEFAULT_FACT,
+                rcode_core::ConfigResolutionContext::new(None),
+                [FIELD],
+                [],
+                raw_default,
+            ))
+            .unwrap();
+        owner
+            .register_fact(FactDeclaration::new(
+                FINAL_FACT,
+                rcode_core::ConfigResolutionContext::new(None),
+                [],
+                [],
+                constant_fact,
+            ))
+            .unwrap();
+        owner
+            .register_presentation(PresentationDeclaration::new(
+                KEY,
+                "show a conditional default",
+                [DEFAULT_FACT.id(), FINAL_FACT.id()],
+                [FIELD],
+            ))
+            .unwrap();
+        let graph = registry.verify().unwrap();
+        let selected = snapshot();
+        let request = PresentationRequest {
+            view: PresentationView::Effective,
+            metadata: graph.presentation_metadata(&KEY).unwrap().clone(),
+        };
+        let input = PresentationInput::from_selected_view(
+            PresentationView::Effective,
+            selected,
+            PresentationEvidence::unknown(),
+        );
+        let mut batch = PresentationBatch::new(vec![(request, input)], graph).unwrap();
+        batch
+            .for_owner(&owner, |payload| {
+                let key = *payload.request().metadata.key();
+                assert!(payload.is_default_only());
+                assert!(payload
+                    .evaluation(&owner, &key, &DEFAULT_FACT)?
+                    .is_none());
+                payload.push(&owner, PresentationRow::default_only(key, None))?;
+                Ok(())
+            })
+            .unwrap();
+        let scope = Scope::new_root(ConfigDocument::new());
+        assert!(block_on_ready(batch.dispatch(&scope))
+            .unwrap()
+            .is_empty());
+    }
+
+    fn auxiliary_fixture(
+        view: PresentationView,
+    ) -> (
+        BindingGraph,
+        OwnerRegistration,
+        PresentationKey,
+        FactKey<String>,
+        Arc<ConfigSnapshot>,
+        Arc<ConfigSnapshot>,
+        Arc<ConfigSnapshot>,
+        ConfigPath,
+    ) {
+        fn read_value(
+            candidate: &crate::Candidate<'_>,
+            _: &crate::DeclaredInputs<'_>,
+        ) -> CoreResult<String> {
+            candidate.with_raw_field(&FieldKey::new("value"), |document, _| {
+                let Some(value) = document
+                    .get("aux_test")
+                    .and_then(|section| section.get("value"))
+                else {
+                    return Ok("missing".to_string());
+                };
+                value.as_str().map(str::to_string).ok_or_else(|| {
+                    CoreError::Config(
+                        "invalid value for 'aux_test.value': invalid_type".to_string(),
+                    )
+                })
+            })
+        }
+        fn compare(
+            _: &ConfigDocument,
+            _: &ConfigDocument,
+            _: &ConfigPath,
+        ) -> CoreResult<bool> {
+            Ok(true)
+        }
+        const FIELD: FieldKey = FieldKey::new("value");
+        const FIELD_PATH: FieldPath = FieldPath::new(&["aux_test", "value"]);
+        const FACT: FactKey<String> = FactKey::new("aux_test.value");
+        const KEY: PresentationKey = PresentationKey::new("aux_test.value", FIELD_PATH);
+        let registry = BindingRegistry::new();
+        let owner = registry.register_owner(OwnerDeclaration::new(
+            "aux_test",
+            "aux_test",
+            "aux_test.validate",
+            crate::SectionAbsent::Reject,
+            SectionNull::Reject,
+            PartialSection::RequireComplete,
+            UnknownFields::Reject,
+            vec![FieldDeclaration::new(
+                FIELD,
+                FIELD_PATH,
+                FACT.id(),
+                None,
+                FieldAbsent::Required,
+                FieldNull::Reject,
+                ApplyTiming::Restart,
+                Some(crate::RestartDeclaration {
+                    path: FIELD_PATH,
+                    comparator_id: "aux_test.value",
+                    comparator: compare,
+                }),
+                DisclosurePolicy::OwnerSafeProjection,
+                crate::PersistenceSensitivity::Ordinary,
+            )],
+        ));
+        owner
+            .register_fact(FactDeclaration::new(
+                FACT,
+                rcode_core::ConfigResolutionContext::new(None),
+                [FIELD],
+                [],
+                read_value,
+            ))
+            .unwrap();
+        owner
+            .register_presentation(PresentationDeclaration::new(
+                KEY,
+                "show an auxiliary test value",
+                [FACT.id()],
+                [FIELD],
+            ))
+            .unwrap();
+        let graph = registry.verify().unwrap();
+        let make_snapshot = |value: &str| {
+            let mut section = ConfigDocument::new();
+            section.insert(
+                "value".to_string(),
+                rcode_core::ConfigValue::String(value.to_string()),
+            );
+            let mut document = ConfigDocument::new();
+            document.insert(
+                "aux_test".to_string(),
+                rcode_core::ConfigValue::Object(section),
+            );
+            ConfigStore::new(document).current()
+        };
+        let root = make_snapshot("effective");
+        let desired = make_snapshot("pending");
+        let lower = make_snapshot("lower");
+        let restart_path = FIELD_PATH.to_core_path().unwrap();
+        let _ = view;
+        (graph, owner, KEY, FACT, root, desired, lower, restart_path)
+    }
+
+    fn auxiliary_input(
+        view: PresentationView,
+        graph: &BindingGraph,
+        key: &PresentationKey,
+        field_path: FieldPath,
+        root: &Arc<ConfigSnapshot>,
+        pending: Option<&Arc<ConfigSnapshot>>,
+        origin: Option<&Arc<ConfigSnapshot>>,
+        restart_path: &ConfigPath,
+    ) -> (PresentationRequest, PresentationInput) {
+        let source = SourceFlags::default();
+        let root_evidence = PresentationEvidence::from_exact_view(
+            Arc::clone(root),
+            EvidenceSet::new(
+                vec![FieldSourceEvidence { path: field_path, source }],
+                Some(match view {
+                    PresentationView::Effective => {
+                        PendingObservation::from_core_admission(Arc::clone(root), vec![restart_path.clone()])
+                    }
+                    PresentationView::Pinned => {
+                        PendingObservation::from_exact_pin(Arc::clone(root), Vec::new())
+                    }
+                }),
+            ),
+        );
+        let mut input =
+            PresentationInput::from_selected_view(view, Arc::clone(root), root_evidence);
+        if let Some(desired) = pending {
+            input = input.with_auxiliary(
+                AuxiliaryRole::Pending,
+                AuxiliaryInput::from_exact_view(
+                    Arc::clone(desired),
+                    EvidenceSet::new(
+                        vec![FieldSourceEvidence { path: field_path, source }],
+                        None,
+                    ),
+                ),
+            );
+        }
+        if let Some(lower) = origin {
+            input = input.with_auxiliary(
+                AuxiliaryRole::Origin,
+                AuxiliaryInput::from_exact_view(
+                    Arc::clone(lower),
+                    EvidenceSet::new(
+                        vec![FieldSourceEvidence { path: field_path, source }],
+                        None,
+                    ),
+                ),
+            );
+        }
+        (
+            PresentationRequest {
+                view,
+                metadata: graph.presentation_metadata(key).unwrap().clone(),
+            },
+            input,
+        )
+    }
+
+    #[test]
+    fn auxiliary_views_fold_pending_and_origin_independently_in_one_dispatch() {
+        let (graph, owner, key, fact, root, desired, lower, restart_path) =
+            auxiliary_fixture(PresentationView::Effective);
+        let field_path = key.path();
+        let (request, input) = auxiliary_input(
+            PresentationView::Effective,
+            &graph,
+            &key,
+            field_path,
+            &root,
+            Some(&desired),
+            Some(&lower),
+            &restart_path,
+        );
+        let roles = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let hook_roles = Arc::clone(&roles);
+        let scope = Scope::new_root(ConfigDocument::new());
+        scope
+            .hooks()
+            .register(&CONFIG_CONTRACT_PRESENTATION, 0, move |_, batch: &mut PresentationBatch| {
+                let roles = Arc::clone(&hook_roles);
+                let owner = owner.clone();
+                Box::pin(async move {
+                    batch.for_owner(&owner, |payload| {
+                        let selected = *payload.request().metadata.key();
+                        roles.lock().unwrap().push(payload.projection());
+                        let value = payload.evaluation(&owner, &selected, &fact)?;
+                        let Some(value) = value else {
+                            return Ok(());
+                        };
+                        payload.push(
+                            &owner,
+                            PresentationRow::new(
+                                selected,
+                                Disclosure::Known(None),
+                                Disclosure::Known(SafeDisplayValue::string((*value).clone())),
+                                Disclosure::Known(ApplyTiming::Restart),
+                                Disclosure::Known(SourceFlags::default()),
+                            ),
+                        )
+                    })?;
+                    Ok(HookOutcome::Continue)
+                })
+            })
+            .unwrap();
+        let batch = PresentationBatch::new(vec![(request, input)], graph).unwrap();
+        let rows = block_on_ready(batch.dispatch(&scope)).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(matches!(
+            &rows[0].effective,
+            Disclosure::Known(value) if value.as_str() == "\"effective\""
+        ));
+        assert!(matches!(
+            &rows[0].pending,
+            Disclosure::Known(Some(value)) if value.as_str() == "\"pending\""
+        ));
+        assert!(matches!(
+            &rows[0].origin,
+            Disclosure::Known(Some(value)) if value.as_str() == "\"lower\""
+        ));
+        assert_eq!(
+            *roles.lock().unwrap(),
+            vec![
+                PresentationProjection::Selected,
+                PresentationProjection::Pending,
+                PresentationProjection::Origin,
+            ]
+        );
+    }
+
+    #[test]
+    fn incomplete_auxiliary_evidence_withholds_aux_only_and_pinned_ignores_aux() {
+        let (graph, owner, key, fact, root, desired, lower, restart_path) =
+            auxiliary_fixture(PresentationView::Effective);
+        let field_path = key.path();
+        let (request, mut input) = auxiliary_input(
+            PresentationView::Effective,
+            &graph,
+            &key,
+            field_path,
+            &root,
+            Some(&desired),
+            Some(&lower),
+            &restart_path,
+        );
+        input = input.with_auxiliary(
+            AuxiliaryRole::Pending,
+            AuxiliaryInput::from_exact_view(
+                Arc::clone(&desired),
+                EvidenceSet::new(Vec::new(), None),
+            ),
+        );
+        input = input.with_auxiliary(AuxiliaryRole::Origin, AuxiliaryInput::Absent);
+        let roles = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let hook_roles = Arc::clone(&roles);
+        let scope = Scope::new_root(ConfigDocument::new());
+        scope
+            .hooks()
+            .register(&CONFIG_CONTRACT_PRESENTATION, 0, move |_, batch: &mut PresentationBatch| {
+                let roles = Arc::clone(&hook_roles);
+                let owner = owner.clone();
+                Box::pin(async move {
+                    batch.for_owner(&owner, |payload| {
+                        let selected = *payload.request().metadata.key();
+                        roles.lock().unwrap().push(payload.projection());
+                        let value = payload.evaluation(&owner, &selected, &fact)?;
+                        let Some(value) = value else {
+                            return Ok(());
+                        };
+                        payload.push(
+                            &owner,
+                            PresentationRow::new(
+                                selected,
+                                Disclosure::Known(None),
+                                Disclosure::Known(SafeDisplayValue::string((*value).clone())),
+                                Disclosure::Known(ApplyTiming::Restart),
+                                Disclosure::Known(SourceFlags::default()),
+                            ),
+                        )
+                    })?;
+                    Ok(HookOutcome::Continue)
+                })
+            })
+            .unwrap();
+        let batch = PresentationBatch::new(vec![(request, input)], graph).unwrap();
+        let rows = block_on_ready(batch.dispatch(&scope)).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(matches!(&rows[0].effective, Disclosure::Known(_)));
+        assert_eq!(rows[0].pending, Disclosure::Withheld);
+        assert_eq!(rows[0].origin, Disclosure::Known(None));
+        assert_eq!(*roles.lock().unwrap(), vec![PresentationProjection::Selected]);
+
+        let (graph, owner, key, fact, root, desired, lower, restart_path) =
+            auxiliary_fixture(PresentationView::Pinned);
+        let field_path = key.path();
+        let (request, input) = auxiliary_input(
+            PresentationView::Pinned,
+            &graph,
+            &key,
+            field_path,
+            &root,
+            Some(&desired),
+            Some(&lower),
+            &restart_path,
+        );
+        let roles = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let hook_roles = Arc::clone(&roles);
+        let scope = Scope::new_root(ConfigDocument::new());
+        scope
+            .hooks()
+            .register(&CONFIG_CONTRACT_PRESENTATION, 0, move |_, batch: &mut PresentationBatch| {
+                let roles = Arc::clone(&hook_roles);
+                let owner = owner.clone();
+                Box::pin(async move {
+                    batch.for_owner(&owner, |payload| {
+                        let selected = *payload.request().metadata.key();
+                        roles.lock().unwrap().push(payload.projection());
+                        let value = payload.evaluation(&owner, &selected, &fact)?;
+                        let Some(value) = value else {
+                            return Ok(());
+                        };
+                        payload.push(
+                            &owner,
+                            PresentationRow::new(
+                                selected,
+                                Disclosure::Known(None),
+                                Disclosure::Known(SafeDisplayValue::string((*value).clone())),
+                                Disclosure::Known(ApplyTiming::Restart),
+                                Disclosure::Known(SourceFlags::default()),
+                            ),
+                        )
+                    })?;
+                    Ok(HookOutcome::Continue)
+                })
+            })
+            .unwrap();
+        let batch = PresentationBatch::new(vec![(request, input)], graph).unwrap();
+        let rows = block_on_ready(batch.dispatch(&scope)).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].pending, Disclosure::Withheld);
+        assert_eq!(rows[0].origin, Disclosure::Withheld);
+        assert_eq!(*roles.lock().unwrap(), vec![PresentationProjection::Selected]);
+    }
+
+    #[test]
+    fn auxiliary_typed_value_rejection_withholds_only_that_auxiliary() {
+        let (graph, owner, key, fact, root, desired, _, restart_path) =
+            auxiliary_fixture(PresentationView::Effective);
+        let invalid_lower = {
+            let mut section = ConfigDocument::new();
+            section.insert("value".to_string(), rcode_core::ConfigValue::Bool(true));
+            let mut document = ConfigDocument::new();
+            document.insert(
+                "aux_test".to_string(),
+                rcode_core::ConfigValue::Object(section),
+            );
+            ConfigStore::new(document).current()
+        };
+        let field_path = key.path();
+        let (request, input) = auxiliary_input(
+            PresentationView::Effective,
+            &graph,
+            &key,
+            field_path,
+            &root,
+            Some(&desired),
+            Some(&invalid_lower),
+            &restart_path,
+        );
+        let mut batch = PresentationBatch::new(vec![(request, input)], graph).unwrap();
+        batch
+            .for_owner(&owner, |payload| {
+                let selected = *payload.request().metadata.key();
+                let Some(value) = payload.evaluation(&owner, &selected, &fact)? else {
+                    return Ok(());
+                };
+                payload.push(
+                    &owner,
+                    PresentationRow::new(
+                        selected,
+                        Disclosure::Known(None),
+                        Disclosure::Known(SafeDisplayValue::string((*value).clone())),
+                        Disclosure::Known(ApplyTiming::Restart),
+                        Disclosure::Known(SourceFlags::default()),
+                    ),
+                )
+            })
+            .unwrap();
+        let scope = Scope::new_root(ConfigDocument::new());
+        let rows = block_on_ready(batch.dispatch(&scope)).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(matches!(
+            &rows[0].effective,
+            Disclosure::Known(value) if value.as_str() == "\"effective\""
+        ));
+        assert!(matches!(
+            &rows[0].pending,
+            Disclosure::Known(Some(value)) if value.as_str() == "\"pending\""
+        ));
+        assert_eq!(rows[0].origin, Disclosure::Withheld);
+    }
+
+    #[test]
+    fn auxiliary_hook_error_still_poisons_the_batch() {
+        let (graph, owner, key, fact, root, _, lower, restart_path) =
+            auxiliary_fixture(PresentationView::Effective);
+        let field_path = key.path();
+        let (request, input) = auxiliary_input(
+            PresentationView::Effective,
+            &graph,
+            &key,
+            field_path,
+            &root,
+            None,
+            Some(&lower),
+            &restart_path,
+        );
+        let mut batch = PresentationBatch::new(vec![(request, input)], graph).unwrap();
+        assert!(batch
+            .for_owner(&owner, |payload| {
+                if payload.projection() == PresentationProjection::Origin {
+                    return Err(CoreError::Config("projection failed".to_string()));
+                }
+                let selected = *payload.request().metadata.key();
+                let Some(value) = payload.evaluation(&owner, &selected, &fact)? else {
+                    return Ok(());
+                };
+                payload.push(
+                    &owner,
+                    PresentationRow::new(
+                        selected,
+                        Disclosure::Known(None),
+                        Disclosure::Known(SafeDisplayValue::string((*value).clone())),
+                        Disclosure::Known(ApplyTiming::Restart),
+                        Disclosure::Known(SourceFlags::default()),
+                    ),
+                )
+            })
+            .is_err());
         let scope = Scope::new_root(ConfigDocument::new());
         assert!(block_on_ready(batch.dispatch(&scope)).is_err());
     }

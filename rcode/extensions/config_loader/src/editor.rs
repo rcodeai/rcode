@@ -742,7 +742,8 @@ mod tests {
 
     #[tokio::test]
     async fn terminal_observer_panic_preflight_is_value_free() {
-        let scope = Scope::new_root(ConfigDocument::new());
+        let (scope, authority) =
+            Scope::new_root_with_config_source(ConfigDocument::new());
         scope
             .config_store()
             .register_observer("editor-test-panic", |_, _| panic!("private observer payload"))
@@ -753,8 +754,7 @@ mod tests {
             .expect("configuration store freezes");
         let mut candidate = scope.config().document().clone();
         candidate.insert("changed".to_string(), serde_json::Value::Bool(true));
-        let error = scope
-            .config_store()
+        let error = authority
             .propose_reload(&scope, candidate)
             .await
             .expect_err("observer panic is terminal");

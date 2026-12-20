@@ -1,5 +1,5 @@
 //! CQC-API-03: Optional local configuration editor contract.
-use crate::{PresentationKey, PresentationRow};
+use crate::{InputSyntax, PresentationKey, PresentationRow, ProtectedEntry};
 use rcode_core::{ConfigPath, ConfigReloadOutcome};
 use std::future::Future;
 use std::hash::{Hash, Hasher};
@@ -9,6 +9,60 @@ use std::sync::Arc;
 /// CQC-API-03: Standard-library future used by the object-safe editor service.
 pub type EditorFuture<'a, T> =
     Pin<Box<dyn Future<Output = Result<T, EditorError>> + Send + 'a>>;
+
+/// CQC-API-03: Parses one complete TOML dotted-key expression into exact configuration segments.
+pub fn parse_editor_path(raw: &str) -> Result<ConfigPath, EditorError> {
+    let trimmed_start = raw.trim_start();
+    if trimmed_start.is_empty()
+        || trimmed_start.starts_with('.')
+        || ends_with_unquoted_separator(raw.trim_end())
+    {
+        return Err(EditorError::InvalidPath);
+    }
+    let keys = toml_edit::Key::parse(raw).map_err(|_| EditorError::InvalidPath)?;
+    ConfigPath::new(keys.iter().map(|key| key.get())).map_err(|_| EditorError::InvalidPath)
+}
+
+/// CQC-API-03: Parses a show selector, accepting one optional final separator outside quotes.
+pub fn parse_editor_show_path(raw: &str) -> Result<ConfigPath, EditorError> {
+    let selected = if ends_with_unquoted_separator(raw) {
+        &raw[..raw.len() - 1]
+    } else {
+        raw
+    };
+    parse_editor_path(selected)
+}
+
+fn ends_with_unquoted_separator(raw: &str) -> bool {
+    if !raw.ends_with('.') {
+        return false;
+    }
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for character in raw.chars() {
+        match quote {
+            Some('\'') => {
+                if character == '\'' {
+                    quote = None;
+                }
+            }
+            Some(_) => {
+                if escaped {
+                    escaped = false;
+                } else if character == '\\' {
+                    escaped = true;
+                } else if character == '"' {
+                    quote = None;
+                }
+            }
+            None => match character {
+                '"' | '\'' => quote = Some(character),
+                _ => {}
+            },
+        }
+    }
+    quote.is_none()
+}
 /// CQC-API-03: Value-free result of one editor mutation.
 pub struct EditorReply<T> {
     pub operation_id: Option<rcode_protocol::OperationId>,
@@ -70,6 +124,7 @@ pub struct EditorStatus {
 /// CQC-API-03: Safe presentation rows selected for inspection.
 pub struct Inspection {
     pub rows: Vec<PresentationRow>,
+    pub protected: Vec<ProtectedEntry>,
     pub unavailable: Option<InspectionUnavailable>,
 }
 
@@ -77,6 +132,7 @@ pub struct Inspection {
 pub struct SafePathCandidate {
     pub path: ConfigPath,
     pub key: PresentationKey,
+    pub syntax: Option<InputSyntax>,
     pub description: &'static str,
 }
 
@@ -186,8 +242,62 @@ impl SaveConfirmation {
 
 #[cfg(test)]
 mod tests {
-    use super::{SaveConfirmation, SaveConfirmationKey};
+    use super::{parse_editor_path, parse_editor_show_path, EditorError, SaveConfirmation, SaveConfirmationKey};
+    use rcode_core::ConfigPath;
     use std::collections::{HashMap, HashSet};
+
+    #[test]
+    fn shared_editor_path_parser_decodes_complete_toml_dotted_keys() {
+        let escaped = parse_editor_path(r#"providers."a\\b""#).expect("parse escaped key");
+        let literal = parse_editor_path(r"providers.'a\b'").expect("parse literal key");
+        assert_eq!(escaped, literal);
+        assert_eq!(
+            escaped.segments(),
+            ["providers".to_owned(), "a\\b".to_owned()].as_slice()
+        );
+        assert_eq!(
+            parse_editor_path(r#"providers."a.b""#)
+                .expect("parse literal dot")
+                .segments(),
+            ["providers".to_owned(), "a.b".to_owned()].as_slice()
+        );
+        for raw in [
+            "",
+            ".",
+            ".alpha",
+            "alpha.",
+            "alpha..beta",
+            "alpha = 1",
+            "alpha.beta = 1",
+            "alpha = 1\nbeta = 2",
+            "[alpha]",
+        ] {
+            assert_eq!(parse_editor_path(raw), Err(EditorError::InvalidPath), "{raw}");
+        }
+    }
+
+    #[test]
+    fn show_selector_accepts_one_optional_unquoted_trailing_separator() {
+        assert_eq!(
+            parse_editor_show_path("alpha.beta.").expect("trailing separator"),
+            ConfigPath::new(["alpha", "beta"]).unwrap()
+        );
+        assert_eq!(
+            parse_editor_show_path(r#"providers."a.b"."#).expect("quoted key separator"),
+            ConfigPath::new(["providers", "a.b"]).unwrap()
+        );
+        assert_eq!(
+            parse_editor_show_path(r#"providers."a.b.""#).expect("literal trailing dot in key"),
+            ConfigPath::new(["providers", "a.b."]).unwrap()
+        );
+        for raw in ["alpha..", "..", ".alpha.", r#"providers."unterminated."#] {
+            assert_eq!(
+                parse_editor_show_path(raw),
+                Err(EditorError::InvalidPath),
+                "{raw}"
+            );
+        }
+    }
 
     #[test]
     fn consumed_confirmation_matches_its_retained_plan_key() {

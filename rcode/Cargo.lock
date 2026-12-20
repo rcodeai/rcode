@@ -2032,6 +2032,7 @@ version = "0.1.0"
 dependencies = [
  "rcode-core",
  "rcode-protocol",
+ "toml_edit",
 ]
 
 [[package]]
@@ -2040,7 +2041,6 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "notify",
- "rcode-command-contract",
  "rcode-config-contract",
  "rcode-core",
  "rcode-protocol",

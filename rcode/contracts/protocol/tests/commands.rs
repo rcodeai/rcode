@@ -6,6 +6,7 @@ use async_trait::async_trait;
 use rcode_core::{CoreError, CoreResult, Scope};
 use rcode_protocol::{
     classify_command_name, command_input_policy, complete_input, complete_input_with_catalog,
+    complete_input_with_catalog_and_raw_syntax, complete_input_with_raw_syntax,
     complete_input_with_segments, completion_id_label, model_catalog_completion_candidates,
     parse_command, scan_status_template, session_directory_label, short_session_id, CallerCommand,
     CallerCommandResult, CommandArgCardinality, CommandArgKind, CommandArgSpec, CommandArgument,
@@ -13,12 +14,12 @@ use rcode_protocol::{
     CommandCompletionContext, CommandConfirmation, CommandContext, CommandFeedback,
     CommandGrammar, CommandHistory, CommandInputPolicy, CommandInputSource,
     CommandInvocation, CommandKind, CommandOptionArity, CommandOptionOccurrence, CommandOptionSpec,
-    CommandOutput, CommandRegistry, CommandSpec, CommandTerminal, CompletionCandidate,
-    CompletionResult, CompletionSession, ModelCatalogSnapshot, ModelCatalogStatus,
-    OperationContext, OperationId, OperationIdIssuer, OperationSource, Presentation,
-    PresentationTarget, ProviderModelCatalog, ProviderModelInfo, SegmentBoundary,
-    SegmentedCandidate, SegmentedSource, SessionId, SharedCommand, StatusTemplateToken,
-    ThinkingLevel,
+    CommandOutput, CommandRawSyntaxSource, CommandRawSyntaxSpec, CommandRegistry, CommandSpec,
+    CommandTerminal, CompletionCandidate, CompletionResult, CompletionSession,
+    ModelCatalogSnapshot, ModelCatalogStatus, OperationContext, OperationId, OperationIdIssuer,
+    OperationSource, Presentation, PresentationTarget, ProviderModelCatalog, ProviderModelInfo,
+    RawSyntax, RawSyntaxEntry, SegmentBoundary, SegmentedCandidate, SegmentedSource, SessionId,
+    SharedCommand, StatusTemplateToken, ThinkingLevel,
 };
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -134,6 +135,7 @@ fn arg_with_source(
         kind,
         cardinality,
         candidate_source,
+        raw_syntax: None,
     }
 }
 
@@ -309,6 +311,7 @@ impl CallerCommand for RecordingCallerCommand {
         &self,
         _scope: &Scope,
         caller: &mut CommandCaller,
+        _operation: Option<OperationContext>,
         _ctx: &CommandContext,
         invocation: &CommandInvocation,
     ) -> CoreResult<CallerCommandResult> {
@@ -552,6 +555,7 @@ fn caller_execution_is_prepared_once_and_rejects_the_shared_route() {
     let result = poll_ready(registry.execute_caller(
         &scope,
         &mut caller,
+        None,
         &context,
         caller_prepared,
     ))
@@ -580,6 +584,7 @@ fn caller_execution_is_prepared_once_and_rejects_the_shared_route() {
         poll_ready(registry.execute_caller(
             &scope,
             &mut caller,
+            None,
             &context,
             caller_on_shared_route,
         ))
@@ -4480,10 +4485,27 @@ fn command_dtos_roundtrip_and_serialize_the_grammar_descriptor_shape() {
         kind: CommandArgKind::Token,
         cardinality: CommandArgCardinality::Required,
         candidate_source: None,
+        raw_syntax: None,
     })
     .expect("argument spec must serialize")
     .get("candidate_source")
     .is_none());
+    let raw_syntax_value = serde_json::to_value(CommandArgSpec {
+        name: "value".to_string(),
+        kind: CommandArgKind::RawRemainder,
+        cardinality: CommandArgCardinality::Required,
+        candidate_source: None,
+        raw_syntax: Some(CommandRawSyntaxSpec {
+            source_key: "config_values".to_string(),
+            key_argument: "path".to_string(),
+        }),
+    })
+    .expect("raw syntax argument spec must serialize");
+    assert_eq!(
+        raw_syntax_value.get("raw_syntax"),
+        Some(&json!({"source_key": "config_values", "key_argument": "path"}))
+    );
+    assert!(raw_syntax_value.get("candidate_source").is_none());
 
     let mut extra = Map::new();
     extra.insert("request_id".to_string(), json!(42));
@@ -4595,18 +4617,43 @@ fn command_dtos_roundtrip_and_serialize_the_grammar_descriptor_shape() {
         arguments: vec![argument],
         options: Vec::new(),
     });
+    let candidate_with_offset = CompletionCandidate {
+        insert_text: "\"\"".to_string(),
+        label: "\"\"".to_string(),
+        description: "Quoted string value".to_string(),
+        trailing_space: false,
+        cursor_offset: Some(1),
+    };
+    assert_eq!(
+        serde_json::to_value(&candidate_with_offset)
+            .expect("cursor-offset candidate must serialize")["cursor_offset"],
+        json!(1)
+    );
+    assert!(serde_json::to_value(CompletionCandidate {
+        insert_text: "\"workspace alpha\"".to_string(),
+        label: "Workspace Alpha".to_string(),
+        description: "primary workspace".to_string(),
+        trailing_space: false,
+        cursor_offset: None,
+    })
+    .expect("candidate must serialize")
+    .get("cursor_offset")
+    .is_none());
     assert_roundtrip(CompletionCandidate {
         insert_text: "\"workspace alpha\"".to_string(),
         label: "Workspace Alpha".to_string(),
         description: "primary workspace".to_string(),
         trailing_space: false,
+        cursor_offset: None,
     });
+    assert_roundtrip(candidate_with_offset);
     assert_roundtrip(CompletionResult {
         candidates: vec![CompletionCandidate {
             insert_text: "session-1".to_string(),
             label: "session-1".to_string(),
             description: "active session".to_string(),
             trailing_space: false,
+            cursor_offset: None,
         }],
         hint: "/switch <id> — focus another session".to_string(),
         replace_range: Some((8, 10)),
@@ -4669,6 +4716,7 @@ impl CallerCommand for InputSourceCallerCommand {
         &self,
         _scope: &Scope,
         _caller: &mut CommandCaller,
+        _operation: Option<OperationContext>,
         _ctx: &CommandContext,
         _invocation: &CommandInvocation,
     ) -> CoreResult<CallerCommandResult> {
@@ -4835,6 +4883,7 @@ impl CallerCommand for ConfirmationCallerCommand {
         &self,
         _scope: &Scope,
         caller: &mut CommandCaller,
+        _operation: Option<OperationContext>,
         _ctx: &CommandContext,
         invocation: &CommandInvocation,
     ) -> CoreResult<CallerCommandResult> {
@@ -4910,6 +4959,7 @@ fn caller_confirmations_are_typed_single_use_and_command_owned() {
     let preview = poll_ready(registry.execute_caller(
         &scope,
         &mut caller,
+        None,
         &context,
         registry
             .prepare("/a preview")
@@ -4922,6 +4972,7 @@ fn caller_confirmations_are_typed_single_use_and_command_owned() {
     let no_token_preview = poll_ready(registry.execute_caller(
         &scope,
         &mut caller,
+        None,
         &context,
         registry
             .prepare("/alpha empty")
@@ -4934,6 +4985,7 @@ fn caller_confirmations_are_typed_single_use_and_command_owned() {
     poll_ready(registry.execute_caller(
         &scope,
         &mut caller,
+        None,
         &context,
         registry
             .prepare("/alpha preview")
@@ -4945,6 +4997,7 @@ fn caller_confirmations_are_typed_single_use_and_command_owned() {
     let other_command = poll_ready(registry.execute_caller(
         &scope,
         &mut caller,
+        None,
         &context,
         registry
             .prepare("/beta confirm")
@@ -4957,6 +5010,7 @@ fn caller_confirmations_are_typed_single_use_and_command_owned() {
     let confirmation = poll_ready(registry.execute_caller(
         &scope,
         &mut caller,
+        None,
         &context,
         registry
             .prepare("/alpha confirm")
@@ -4969,6 +5023,7 @@ fn caller_confirmations_are_typed_single_use_and_command_owned() {
     let repeated = poll_ready(registry.execute_caller(
         &scope,
         &mut caller,
+        None,
         &context,
         registry
             .prepare("/alpha confirm")
@@ -4979,6 +5034,7 @@ fn caller_confirmations_are_typed_single_use_and_command_owned() {
     let failed_preview = poll_ready(registry.execute_caller(
         &scope,
         &mut caller,
+        None,
         &context,
         registry
             .prepare("/alpha preview-error")
@@ -4991,6 +5047,7 @@ fn caller_confirmations_are_typed_single_use_and_command_owned() {
     poll_ready(registry.execute_caller(
         &scope,
         &mut caller,
+        None,
         &context,
         registry
             .prepare("/alpha ordinary")
@@ -5004,6 +5061,7 @@ fn caller_confirmations_are_typed_single_use_and_command_owned() {
     poll_ready(registry.execute_caller(
         &scope,
         &mut caller,
+        None,
         &context,
         registry
             .prepare("/alpha preview")
@@ -5016,4 +5074,776 @@ fn caller_confirmations_are_typed_single_use_and_command_owned() {
 
     caller.set_confirmation(String::from("unbound"));
     assert!(!caller.has_confirmation());
+}
+
+static RAW_ENUM_CHOICES: &'static [&'static str] = &["alpha", "beta", "two,three"];
+
+fn raw_syntax_spec() -> CommandSpec {
+    let mut value = arg(
+        "value",
+        CommandArgKind::RawRemainder,
+        CommandArgCardinality::Required,
+    );
+    value.raw_syntax = Some(CommandRawSyntaxSpec {
+        source_key: "config_values".to_string(),
+        key_argument: "path".to_string(),
+    });
+    command_spec(
+        "/raw",
+        &[],
+        "/raw <path> <value>",
+        "complete static embedded syntax",
+        vec![
+            arg("path", CommandArgKind::Token, CommandArgCardinality::Required),
+            value,
+        ],
+    )
+}
+
+fn raw_syntax_source() -> CommandRawSyntaxSource {
+    CommandRawSyntaxSource {
+        key: "config_values",
+        entries: vec![
+            RawSyntaxEntry {
+                key: "bool".to_string(),
+                syntax: RawSyntax::Bool,
+            },
+            RawSyntaxEntry {
+                key: "string".to_string(),
+                syntax: RawSyntax::String,
+            },
+            RawSyntaxEntry {
+                key: "enum".to_string(),
+                syntax: RawSyntax::Enum(RAW_ENUM_CHOICES),
+            },
+            RawSyntaxEntry {
+                key: "bools".to_string(),
+                syntax: RawSyntax::BoolArray,
+            },
+            RawSyntaxEntry {
+                key: "strings".to_string(),
+                syntax: RawSyntax::StringArray,
+            },
+            RawSyntaxEntry {
+                key: "enums".to_string(),
+                syntax: RawSyntax::EnumArray(RAW_ENUM_CHOICES),
+            },
+        ],
+    }
+}
+
+fn complete_raw(input: &str, cursor: usize) -> rcode_protocol::CompletionResult {
+    let source = raw_syntax_source();
+    let spec = raw_syntax_spec();
+    complete_input_with_raw_syntax(
+        input,
+        cursor,
+        std::slice::from_ref(&spec),
+        &CommandCompletionContext::default(),
+        &[],
+        &[&source],
+    )
+    .expect("raw syntax input keeps a viable completion state")
+}
+
+fn apply_replacement(
+    input: &str,
+    result: &rcode_protocol::CompletionResult,
+    candidate: &CompletionCandidate,
+) -> String {
+    let (start, end) = result
+        .replace_range
+        .expect("completion result carries a replacement range");
+    format!("{}{}{}", &input[..start], candidate.insert_text, &input[end..])
+}
+
+#[test]
+fn raw_syntax_completion_offers_static_scalars_pairs_and_enum_choices() {
+    let input = "/raw bool ";
+    let result = complete_raw(input, input.len());
+    assert_eq!(result.replace_range, Some((input.len(), input.len())));
+    let texts: Vec<_> = result
+        .candidates
+        .iter()
+        .map(|candidate| candidate.insert_text.as_str())
+        .collect();
+    assert_eq!(texts, vec!["true", "false"]);
+    for candidate in &result.candidates {
+        assert!(!candidate.trailing_space);
+        assert_eq!(candidate.cursor_offset, None);
+        assert!(!candidate.description.trim().is_empty());
+    }
+
+    let input = "/raw bool t";
+    let result = complete_raw(input, input.len());
+    assert_eq!(result.candidates.len(), 1);
+    let candidate = &result.candidates[0];
+    assert_eq!(candidate.insert_text, "true");
+    assert_eq!(result.replace_range, Some((input.len() - 1, input.len())));
+    assert_eq!(
+        apply_replacement(input, &result, candidate),
+        "/raw bool true"
+    );
+
+    let input = "/raw string ";
+    let result = complete_raw(input, input.len());
+    let candidate = result
+        .candidates
+        .iter()
+        .find(|candidate| candidate.insert_text == "\"\"")
+        .expect("string syntax offers an empty quote pair");
+    assert_eq!(candidate.cursor_offset, Some(1));
+    assert!(!candidate.trailing_space);
+    assert_eq!(result.replace_range, Some((input.len(), input.len())));
+    assert_eq!(
+        apply_replacement(input, &result, candidate),
+        "/raw string \"\""
+    );
+    let cursor = result.replace_range.expect("pair range").0
+        + candidate.cursor_offset.expect("pair cursor offset");
+    assert_eq!(cursor, input.len() + 1);
+
+    let input = "/raw enum ";
+    let result = complete_raw(input, input.len());
+    let texts: Vec<_> = result
+        .candidates
+        .iter()
+        .map(|candidate| candidate.insert_text.as_str())
+        .collect();
+    assert_eq!(texts, vec!["\"alpha\"", "\"beta\"", "\"two,three\""]);
+    let alpha = result
+        .candidates
+        .iter()
+        .find(|candidate| candidate.insert_text == "\"alpha\"")
+        .expect("quoted enum choice");
+    assert_eq!(alpha.description, "Allowed value: alpha");
+    assert_eq!(alpha.cursor_offset, None);
+    assert!(!alpha.trailing_space);
+    assert_eq!(
+        apply_replacement(input, &result, alpha),
+        "/raw enum \"alpha\""
+    );
+
+    let input = "/raw enum \"be";
+    let result = complete_raw(input, input.len());
+    assert_eq!(result.candidates.len(), 1);
+    let candidate = &result.candidates[0];
+    assert_eq!(candidate.insert_text, "beta\"");
+    assert_eq!(candidate.label, "\"beta\"");
+    assert_eq!(
+        result.replace_range,
+        Some((input.len() - 2, input.len()))
+    );
+    assert_eq!(
+        apply_replacement(input, &result, candidate),
+        "/raw enum \"beta\""
+    );
+
+    let input = "/raw enum \"be\"";
+    let cursor = input.len() - 1;
+    let result = complete_raw(input, cursor);
+    assert_eq!(result.candidates.len(), 1);
+    let candidate = &result.candidates[0];
+    assert_eq!(candidate.insert_text, "beta");
+    let content_start = input.find("be").expect("quoted content prefix");
+    assert_eq!(
+        result.replace_range,
+        Some((content_start, content_start + 2))
+    );
+    assert_eq!(
+        apply_replacement(input, &result, candidate),
+        "/raw enum \"beta\""
+    );
+}
+
+#[test]
+fn raw_syntax_completion_inside_arrays_preserves_bytes_and_quoted_commas() {
+    let input = "/raw bools ";
+    let result = complete_raw(input, input.len());
+    let candidate = result
+        .candidates
+        .iter()
+        .find(|candidate| candidate.insert_text == "[]")
+        .expect("array syntax offers an empty bracket pair");
+    assert_eq!(candidate.cursor_offset, Some(1));
+    assert!(!candidate.trailing_space);
+    assert_eq!(result.replace_range, Some((input.len(), input.len())));
+    assert_eq!(
+        apply_replacement(input, &result, candidate),
+        "/raw bools []"
+    );
+
+    let input = "/raw bools [";
+    let result = complete_raw(input, input.len());
+    let texts: Vec<_> = result
+        .candidates
+        .iter()
+        .map(|candidate| candidate.insert_text.as_str())
+        .collect();
+    assert_eq!(texts, vec!["true", "false"]);
+    assert_eq!(result.replace_range, Some((input.len(), input.len())));
+
+    let input = "/raw bools [tr";
+    let result = complete_raw(input, input.len());
+    assert_eq!(result.candidates.len(), 1);
+    let candidate = &result.candidates[0];
+    assert_eq!(candidate.insert_text, "true");
+    assert_eq!(
+        result.replace_range,
+        Some((input.len() - 2, input.len()))
+    );
+    assert_eq!(
+        apply_replacement(input, &result, candidate),
+        "/raw bools [true"
+    );
+
+    let input = "/raw bools [tr]";
+    let cursor = input.find(']').expect("closing bracket");
+    let result = complete_raw(input, cursor);
+    assert_eq!(result.candidates.len(), 1);
+    let candidate = &result.candidates[0];
+    assert_eq!(candidate.insert_text, "true");
+    assert_eq!(
+        result.replace_range,
+        Some((cursor - 2, cursor))
+    );
+    assert_eq!(
+        apply_replacement(input, &result, candidate),
+        "/raw bools [true]"
+    );
+
+    let input = "/raw strings []";
+    let cursor = input.find(']').expect("closing bracket suffix");
+    let result = complete_raw(input, cursor);
+    let candidate = result
+        .candidates
+        .iter()
+        .find(|candidate| candidate.insert_text == "\"\"")
+        .expect("string array element offers an empty quote pair");
+    assert_eq!(candidate.cursor_offset, Some(1));
+    assert_eq!(result.replace_range, Some((cursor, cursor)));
+    assert_eq!(
+        apply_replacement(input, &result, candidate),
+        "/raw strings [\"\"]"
+    );
+
+    let input = "/raw enums [\"one\", ]";
+    let cursor = input.find(']').expect("closing bracket suffix");
+    let result = complete_raw(input, cursor);
+    assert_eq!(result.replace_range, Some((cursor, cursor)));
+    let texts: Vec<_> = result
+        .candidates
+        .iter()
+        .map(|candidate| candidate.insert_text.as_str())
+        .collect();
+    assert_eq!(texts, vec!["\"alpha\"", "\"beta\"", "\"two,three\""]);
+    let beta = result
+        .candidates
+        .iter()
+        .find(|candidate| candidate.insert_text == "\"beta\"")
+        .expect("quoted enum array element");
+    assert_eq!(
+        apply_replacement(input, &result, beta),
+        "/raw enums [\"one\", \"beta\"]"
+    );
+
+    let input = "/raw enums [\"two,three\", \"be";
+    let result = complete_raw(input, input.len());
+    assert_eq!(result.candidates.len(), 1);
+    let candidate = &result.candidates[0];
+    assert_eq!(candidate.insert_text, "beta\"");
+    assert_eq!(
+        result.replace_range,
+        Some((input.len() - 2, input.len()))
+    );
+    assert_eq!(
+        apply_replacement(input, &result, candidate),
+        "/raw enums [\"two,three\", \"beta\""
+    );
+
+    let input = "/raw enums [\"one\" ]";
+    let cursor = input.find(']').expect("closing bracket");
+    let result = complete_raw(input, cursor);
+    assert!(result.candidates.is_empty());
+    assert_eq!(result.replace_range, None);
+
+    let input = "/raw bools [true false]";
+    let cursor = input.find(']').expect("closing bracket");
+    let result = complete_raw(input, cursor);
+    assert!(result.candidates.is_empty());
+    assert_eq!(result.replace_range, None);
+
+    let input = "/raw bools [[";
+    let result = complete_raw(input, input.len());
+    assert!(result.candidates.is_empty());
+    assert_eq!(result.replace_range, None);
+
+    let input = "/raw bool true, false";
+    let result = complete_raw(input, input.len());
+    assert!(result.candidates.is_empty());
+    assert_eq!(result.replace_range, None);
+}
+
+#[test]
+fn raw_syntax_completion_rejects_nested_array_inline_tables_and_preserves_quoted_delimiters()
+{
+    let input = "/raw bools [{a=1,b=2}, false]";
+    let cursor = input.find("b=2").expect("inline table member");
+    let result = complete_raw(input, cursor);
+    assert!(result.candidates.is_empty());
+    assert_eq!(result.replace_range, None);
+
+    let input = "/raw bools [{a=1,b=2}, false]";
+    let cursor = input.find("false").expect("array element after inline table");
+    let result = complete_raw(input, cursor);
+    assert!(result.candidates.is_empty());
+    assert_eq!(result.replace_range, None);
+
+    let input = "/raw strings [\"{a=1,b=2}\", ]";
+    let cursor = input.find(']').expect("closing bracket suffix");
+    let result = complete_raw(input, cursor);
+    let candidate = result
+        .candidates
+        .iter()
+        .find(|candidate| candidate.insert_text == "\"\"")
+        .expect("second string array element offers an empty quote pair");
+    assert_eq!(candidate.cursor_offset, Some(1));
+    assert!(!candidate.trailing_space);
+    assert_eq!(result.replace_range, Some((cursor, cursor)));
+    assert_eq!(
+        apply_replacement(input, &result, candidate),
+        "/raw strings [\"{a=1,b=2}\", \"\"]"
+    );
+}
+
+#[test]
+fn raw_syntax_completion_requires_matching_key_and_scoped_source() {
+    let input = "/raw missing ";
+    let source = raw_syntax_source();
+    let spec = raw_syntax_spec();
+    let result = complete_input_with_raw_syntax(
+        input,
+        input.len(),
+        std::slice::from_ref(&spec),
+        &CommandCompletionContext::default(),
+        &[],
+        &[&source],
+    )
+    .expect("an unmatched key still keeps the raw slot viable");
+    assert!(result.candidates.is_empty());
+    assert_eq!(result.replace_range, None);
+
+    let other = CommandRawSyntaxSource {
+        key: "other_source",
+        entries: source.entries.clone(),
+    };
+    let result = complete_input_with_raw_syntax(
+        "/raw bool ",
+        "/raw bool ".len(),
+        std::slice::from_ref(&spec),
+        &CommandCompletionContext::default(),
+        &[],
+        &[&other],
+    )
+    .expect("an unrelated source key keeps the raw slot viable");
+    assert!(result.candidates.is_empty());
+    assert_eq!(result.replace_range, None);
+}
+
+#[test]
+fn raw_syntax_descriptor_validation_rejects_malformed_opt_in() {
+    let registry = CommandRegistry::new();
+    let mut token_value = arg(
+        "value",
+        CommandArgKind::Token,
+        CommandArgCardinality::Required,
+    );
+    token_value.raw_syntax = Some(CommandRawSyntaxSpec {
+        source_key: "config_values".to_string(),
+        key_argument: "path".to_string(),
+    });
+    assert_protocol_error(
+        registry
+            .register(Arc::new(RecordingCommand::new(command_spec(
+                "/bad-token",
+                &[],
+                "/bad-token <path> <value>",
+                "invalid raw syntax",
+                vec![
+                    arg("path", CommandArgKind::Token, CommandArgCardinality::Required),
+                    token_value,
+                ],
+            ))))
+            .expect_err("raw syntax on a token argument must be rejected"),
+        &[],
+    );
+
+    for (name, source_key, key_argument) in [
+        ("/bad-blank-source", "", "path"),
+        ("/bad-blank-key", "config_values", ""),
+        ("/bad-missing-key", "config_values", "missing"),
+        ("/bad-self-key", "config_values", "value"),
+    ] {
+        let mut value = arg(
+            "value",
+            CommandArgKind::RawRemainder,
+            CommandArgCardinality::Required,
+        );
+        value.raw_syntax = Some(CommandRawSyntaxSpec {
+            source_key: source_key.to_string(),
+            key_argument: key_argument.to_string(),
+        });
+        assert_protocol_error(
+            registry
+                .register(Arc::new(RecordingCommand::new(command_spec(
+                    name,
+                    &[],
+                    "/bad <path> <value>",
+                    "invalid raw syntax",
+                    vec![
+                        arg("path", CommandArgKind::Token, CommandArgCardinality::Required),
+                        value,
+                    ],
+                ))))
+                .expect_err("malformed raw syntax metadata must be rejected"),
+            &[],
+        );
+    }
+
+    let mut free_text = arg(
+        "value",
+        CommandArgKind::FreeTextRemainder,
+        CommandArgCardinality::Required,
+    );
+    free_text.raw_syntax = Some(CommandRawSyntaxSpec {
+        source_key: "config_values".to_string(),
+        key_argument: "path".to_string(),
+    });
+    assert_protocol_error(
+        registry
+            .register(Arc::new(RecordingCommand::new(command_spec(
+                "/bad-free",
+                &[],
+                "/bad-free <path> <value>",
+                "invalid raw syntax",
+                vec![
+                    arg("path", CommandArgKind::Token, CommandArgCardinality::Required),
+                    free_text,
+                ],
+            ))))
+            .expect_err("raw syntax on free text must be rejected"),
+        &[],
+    );
+
+    let valid = raw_syntax_spec();
+    registry
+        .register(Arc::new(RecordingCommand::new(valid.clone())))
+        .expect("valid raw syntax descriptor must register");
+    let invocation = parse_command("/raw path true", &[valid]).expect("raw value parses");
+    assert_eq!(invocation.arguments[1].name, "value");
+    assert_eq!(invocation.arguments[1].value, "true");
+}
+
+struct RawSourceCallerCommand {
+    spec: CommandSpec,
+    raw_source: CommandRawSyntaxSource,
+    checkpoint_calls: Mutex<usize>,
+    async_calls: Mutex<usize>,
+}
+
+#[async_trait]
+impl CallerCommand for RawSourceCallerCommand {
+    fn spec(&self) -> &CommandSpec {
+        &self.spec
+    }
+
+    fn checkpoint_raw_syntax_sources(&self, _scope: &Scope) -> Vec<CommandRawSyntaxSource> {
+        *self
+            .checkpoint_calls
+            .lock()
+            .expect("checkpoint raw syntax lock") += 1;
+        vec![self.raw_source.clone()]
+    }
+
+    async fn raw_syntax_sources(&self, _scope: &Scope) -> Vec<CommandRawSyntaxSource> {
+        *self.async_calls.lock().expect("raw syntax lock") += 1;
+        vec![self.raw_source.clone()]
+    }
+
+    async fn execute(
+        &self,
+        _scope: &Scope,
+        _caller: &mut CommandCaller,
+        _operation: Option<OperationContext>,
+        _ctx: &CommandContext,
+        _invocation: &CommandInvocation,
+    ) -> CoreResult<CallerCommandResult> {
+        Ok(CallerCommandResult {
+            operation_id: None,
+            output: CommandOutput {
+                content: String::new(),
+                is_error: false,
+                extra: Map::new(),
+                presentation: None,
+            },
+        })
+    }
+}
+
+#[test]
+fn caller_raw_syntax_sources_are_command_scoped_and_feed_completion() {
+    let registry = CommandRegistry::new();
+    let command = Arc::new(RawSourceCallerCommand {
+        spec: raw_syntax_spec(),
+        raw_source: raw_syntax_source(),
+        checkpoint_calls: Mutex::new(0),
+        async_calls: Mutex::new(0),
+    });
+    registry
+        .register_caller(Arc::clone(&command) as Arc<dyn CallerCommand>)
+        .expect("raw syntax caller command must register");
+    registry
+        .register_caller(Arc::new(ConfirmationCallerCommand {
+            spec: caller_spec("/other", &[]),
+        }))
+        .expect("other caller command must register");
+    let scope = Scope::new_root(Map::new());
+    let specs = registry.specs();
+
+    let input = "/raw bool ";
+    let inputs = poll_ready(registry.command_inputs(&scope, input));
+    assert_eq!(*command.async_calls.lock().unwrap(), 1);
+    let raw: Vec<_> = inputs.raw_syntax_sources(input).collect();
+    assert_eq!(raw.len(), 1);
+    assert_eq!(raw[0].key, "config_values");
+    assert_eq!(raw[0].entries.len(), 6);
+    let result = complete_input_with_catalog_and_raw_syntax(
+        input,
+        input.len(),
+        &specs,
+        &CommandCompletionContext::default(),
+        &[],
+        &raw,
+        &rcode_protocol::ModelCatalogCompletionCandidates::default(),
+    )
+    .expect("scoped raw sources feed catalog completion");
+    let texts: Vec<_> = result
+        .candidates
+        .iter()
+        .map(|candidate| candidate.insert_text.as_str())
+        .collect();
+    assert_eq!(texts, vec!["true", "false"]);
+    assert!(inputs.raw_syntax_sources("/other bool ").next().is_none());
+
+    let checkpoint = registry.checkpoint_inputs(&scope);
+    assert_eq!(*command.checkpoint_calls.lock().unwrap(), 1);
+    let checkpoint_raw: Vec<_> = checkpoint.raw_syntax_sources(input).collect();
+    assert_eq!(checkpoint_raw.len(), 1);
+    assert_eq!(checkpoint_raw[0].key, "config_values");
+    assert!(checkpoint
+        .raw_syntax_sources("/other bool ")
+        .next()
+        .is_none());
+}
+
+struct TerminalCallerCommand {
+    spec: CommandSpec,
+    operations: Mutex<Vec<Option<(OperationId, bool, OperationSource)>>>,
+    confirmations: Mutex<usize>,
+}
+
+#[async_trait]
+impl CallerCommand for TerminalCallerCommand {
+    fn spec(&self) -> &CommandSpec {
+        &self.spec
+    }
+
+    fn terminal(&self, invocation: &CommandInvocation) -> CommandTerminal {
+        match invocation
+            .arguments
+            .first()
+            .map(|argument| argument.value.as_str())
+        {
+            Some("reload") => CommandTerminal::Reload,
+            _ => CommandTerminal::None,
+        }
+    }
+
+    fn confirmation(&self, _invocation: &CommandInvocation) -> CommandConfirmation {
+        *self.confirmations.lock().expect("confirmation lock") += 1;
+        CommandConfirmation::None
+    }
+
+    async fn execute(
+        &self,
+        _scope: &Scope,
+        _caller: &mut CommandCaller,
+        operation: Option<OperationContext>,
+        _ctx: &CommandContext,
+        invocation: &CommandInvocation,
+    ) -> CoreResult<CallerCommandResult> {
+        self.operations
+            .lock()
+            .expect("terminal operations lock")
+            .push(operation.map(|operation| {
+                (
+                    operation.operation_id().clone(),
+                    operation.is_completion_owner(),
+                    operation.source(),
+                )
+            }));
+        Ok(CallerCommandResult {
+            operation_id: None,
+            output: CommandOutput {
+                content: invocation.arguments[0].value.clone(),
+                is_error: false,
+                extra: Map::new(),
+                presentation: None,
+            },
+        })
+    }
+}
+
+#[test]
+fn caller_terminal_reload_requires_matching_root_source_and_rejects_extra_context() {
+    let registry = CommandRegistry::new();
+    let command = Arc::new(TerminalCallerCommand {
+        spec: command_spec(
+            "/term",
+            &[],
+            "/term <action>",
+            "exercise caller terminals",
+            vec![arg(
+                "action",
+                CommandArgKind::Token,
+                CommandArgCardinality::Required,
+            )],
+        ),
+        operations: Mutex::new(Vec::new()),
+        confirmations: Mutex::new(0),
+    });
+    registry
+        .register_caller(Arc::clone(&command) as Arc<dyn CallerCommand>)
+        .expect("terminal caller command must register");
+    let scope = Scope::new_root(Map::new());
+    let context = CommandContext::default();
+    let issuer = OperationIdIssuer::new();
+
+    let reload = registry.prepare("/term reload").expect("reload prepares");
+    assert_eq!(reload.kind(), CommandKind::Caller);
+    assert_eq!(reload.terminal(), CommandTerminal::Reload);
+    let plain = registry.prepare("/term plain").expect("plain prepares");
+    assert_eq!(plain.terminal(), CommandTerminal::None);
+
+    let mut caller = CommandCaller::with_source(OperationSource::Watcher);
+    let operation_id = issuer.issue().expect("reload operation identity");
+    let root = OperationContext::new(operation_id.clone()).with_source(OperationSource::Watcher);
+    let result = poll_ready(registry.execute_caller(
+        &scope,
+        &mut caller,
+        Some(root),
+        &context,
+        reload,
+    ))
+    .expect("matching root reload context executes");
+    assert_eq!(result.output.content, "reload");
+    assert_eq!(*command.confirmations.lock().unwrap(), 1);
+    assert_eq!(
+        *command.operations.lock().unwrap(),
+        vec![Some((
+            operation_id.clone(),
+            true,
+            OperationSource::Watcher
+        ))]
+    );
+
+    let confirmations_before = *command.confirmations.lock().unwrap();
+    let operations_before = command.operations.lock().unwrap().len();
+    let reload = registry.prepare("/term reload").expect("reload prepares");
+    assert!(
+        poll_ready(registry.execute_caller(
+            &scope,
+            &mut caller,
+            None,
+            &context,
+            reload,
+        ))
+        .is_err(),
+        "a reload terminal rejects a missing operation context"
+    );
+    assert_eq!(*command.confirmations.lock().unwrap(), confirmations_before);
+    assert_eq!(command.operations.lock().unwrap().len(), operations_before);
+
+    let reload = registry.prepare("/term reload").expect("reload prepares");
+    let nested_root =
+        OperationContext::new(operation_id.clone()).with_source(OperationSource::Watcher);
+    assert!(
+        poll_ready(registry.execute_caller(
+            &scope,
+            &mut caller,
+            Some(nested_root.nested()),
+            &context,
+            reload,
+        ))
+        .is_err(),
+        "a reload terminal rejects a nested operation context"
+    );
+    assert_eq!(*command.confirmations.lock().unwrap(), confirmations_before);
+    assert_eq!(command.operations.lock().unwrap().len(), operations_before);
+
+    let reload = registry.prepare("/term reload").expect("reload prepares");
+    let mismatched = OperationContext::new(issuer.issue().expect("mismatch operation identity"))
+        .with_source(OperationSource::Internal);
+    assert!(
+        poll_ready(registry.execute_caller(
+            &scope,
+            &mut caller,
+            Some(mismatched),
+            &context,
+            reload,
+        ))
+        .is_err(),
+        "a reload terminal rejects a mismatched caller source"
+    );
+    assert_eq!(*command.confirmations.lock().unwrap(), confirmations_before);
+    assert_eq!(command.operations.lock().unwrap().len(), operations_before);
+
+    let plain = registry.prepare("/term plain").expect("plain prepares");
+    let extra = OperationContext::new(issuer.issue().expect("extra operation identity"))
+        .with_source(OperationSource::Watcher);
+    assert!(
+        poll_ready(registry.execute_caller(
+            &scope,
+            &mut caller,
+            Some(extra),
+            &context,
+            plain,
+        ))
+        .is_err(),
+        "a non-reload caller command rejects any operation context"
+    );
+    assert_eq!(*command.confirmations.lock().unwrap(), confirmations_before);
+    assert_eq!(command.operations.lock().unwrap().len(), operations_before);
+
+    let plain = registry.prepare("/term plain").expect("plain prepares");
+    let result = poll_ready(registry.execute_caller(
+        &scope,
+        &mut caller,
+        None,
+        &context,
+        plain,
+    ))
+    .expect("a non-reload caller command without an operation executes");
+    assert_eq!(result.output.content, "plain");
+    assert_eq!(*command.confirmations.lock().unwrap(), confirmations_before + 1);
+    assert_eq!(
+        command
+            .operations
+            .lock()
+            .unwrap()
+            .last()
+            .cloned()
+            .expect("plain operation recorded"),
+        None
+    );
 }

@@ -3,8 +3,8 @@ use crate::system::SystemStore;
 use crate::VaultExtension;
 use rcode_core::{
     CheckpointBackend, CheckpointParticipation, ConfigDocument, ConfigPath, ConfigReloadStatus,
-    CoreError, CoreResult, EngineBuilder, Extension, InMemoryCheckpointBackend, QuiescePhase,
-    Scope, ScopeFilter,
+    ConfigValidationPayload, CoreError, CoreResult, EngineBuilder, Extension, HookOutcome,
+    InMemoryCheckpointBackend, QuiescePhase, Scope, ScopeFilter, HOOK_CONFIG_VALIDATE,
 };
 use rcode_protocol::{operation_message_kinds, topics, ActivityStatus};
 use rcode_vault_contract::{Vault, VaultError};
@@ -232,23 +232,33 @@ async fn startup_config_resolves_validated_paths_and_registers_restart_fields() 
             "key_path": key_path.to_string_lossy().to_string(),
         }),
     );
-    let engine = EngineBuilder::new()
-        .register(VaultExtension::with_system(
-            Some(home.path().to_path_buf()),
-            Arc::new(AbsentSystem),
-        ))
-        .expect("register vault")
-        .with_root_checkpoint_participation(CheckpointParticipation::Stateless)
-        .build()
-        .expect("build engine");
-    let backend: Arc<dyn CheckpointBackend> = Arc::new(InMemoryCheckpointBackend::new());
-    let root = engine.root_scope();
-    root.register_service(backend)
-        .expect("register test checkpoint backend");
-    root.config_store()
-        .replace_initial(initial)
+    let (root, authority) = Scope::new_root_with_config_source(ConfigDocument::new());
+    let extension = VaultExtension::with_system(
+        Some(home.path().to_path_buf()),
+        Arc::new(AbsentSystem),
+    );
+    extension.init(&root).await.expect("register vault");
+    authority
+        .replace_initial(&root, initial)
         .expect("install startup configuration");
-    engine.init().await.expect("valid startup vault configuration");
+    let snapshot = root.config();
+    let mut payload = ConfigValidationPayload {
+        current: Arc::clone(&snapshot),
+        candidate: snapshot,
+        changed_sections: Vec::new(),
+        rejection_reason: None,
+    };
+    let outcome = root
+        .hooks()
+        .trigger(&HOOK_CONFIG_VALIDATE, &root, &mut payload)
+        .await
+        .expect("startup validation hook");
+    assert!(
+        matches!(outcome, HookOutcome::Continue),
+        "startup vault configuration rejected: {:?}",
+        payload.rejection_reason
+    );
+    root.config_store().freeze_startup().expect("freeze startup");
 
     assert_eq!(
         root.config_store().restart_required_paths(),
@@ -264,7 +274,7 @@ async fn startup_config_resolves_validated_paths_and_registers_restart_fields() 
     assert!(store_path.exists(), "configured database path is used");
     assert!(key_path.exists(), "configured key path is used");
 
-    engine.shutdown().await.expect("shutdown engine");
+    extension.shutdown(&root).await.expect("shutdown vault");
 }
 
 /// VEX-API-03: explicit file custody is silent and never probes the system store.
@@ -316,23 +326,13 @@ async fn restart_only_vault_settings_keep_validated_startup_values_after_reload(
     let home = tempfile::tempdir().expect("temporary home");
     let mut initial = ConfigDocument::new();
     initial.insert("vault".to_string(), json!({ "system_storage": false }));
-    let engine = EngineBuilder::new()
-        .register(VaultExtension::with_system(
-            Some(home.path().to_path_buf()),
-            Arc::new(AbsentSystem),
-        ))
-        .expect("register vault")
-        .with_root_checkpoint_participation(CheckpointParticipation::Stateless)
-        .build()
-        .expect("build engine");
-    let backend: Arc<dyn CheckpointBackend> = Arc::new(InMemoryCheckpointBackend::new());
-    let root = engine.root_scope();
-    root.register_service(backend)
-        .expect("register test checkpoint backend");
-    root.config_store()
-        .replace_initial(initial)
-        .expect("install startup configuration");
-    engine.init().await.expect("initialize engine");
+    let (root, authority) = Scope::new_root_with_config_source(initial);
+    let extension = VaultExtension::with_system(
+        Some(home.path().to_path_buf()),
+        Arc::new(AbsentSystem),
+    );
+    extension.init(&root).await.expect("initialize engine");
+    root.config_store().freeze_startup().expect("freeze startup");
 
     let vault = root.require_service::<dyn Vault>().expect("vault service");
     let key = rcode_vault_contract::VaultKey::new("test", "restart").expect("valid key");
@@ -341,8 +341,7 @@ async fn restart_only_vault_settings_keep_validated_startup_values_after_reload(
     assert!(default_store.exists());
 
     // Omission is distinct from explicit false; the desired change is pending restart.
-    let outcome = root
-        .config_store()
+    let outcome = authority
         .propose_reload(&root, ConfigDocument::new())
         .await
         .expect("reload omitting system_storage");
@@ -363,8 +362,7 @@ async fn restart_only_vault_settings_keep_validated_startup_values_after_reload(
             "key_path": other_key.to_string_lossy().to_string(),
         }),
     );
-    let outcome = root
-        .config_store()
+    let outcome = authority
         .propose_reload(&root, changed)
         .await
         .expect("reload changing vault settings");
@@ -385,7 +383,7 @@ async fn restart_only_vault_settings_keep_validated_startup_values_after_reload(
     assert!(!other_store.exists());
     assert!(!other_key.exists());
 
-    engine.shutdown().await.expect("shutdown engine");
+    extension.shutdown(&root).await.expect("shutdown");
 }
 
 /// VEX-API-01, VEX-ACC-01: missing injected home fails lazily on first use; explicit

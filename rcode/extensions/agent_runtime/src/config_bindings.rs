@@ -6,9 +6,9 @@ use crate::config::{AgentRuntimeConfig, SubagentRoleConfig, SECTION};
 use rcode_config_contract::{
     ApplyTiming, BindingGraph, BindingGraphError, BindingRegistry, ConfigPresentationPayload,
     Disclosure, DisclosurePolicy, FactDeclaration, FactKey, FieldAbsent, FieldDeclaration,
-    FieldKey, FieldNull, FieldPath, OwnerDeclaration, OwnerRegistration, PartialSection,
-    PersistenceSensitivity, PresentationBatch, PresentationDeclaration, PresentationKey,
-    PresentationRow, SafeDisplayValue, SectionAbsent, SectionNull, UnknownFields,
+    FieldKey, FieldNull, FieldPath, InputSyntax, OwnerDeclaration, OwnerRegistration,
+    PartialSection, PersistenceSensitivity, PresentationBatch, PresentationDeclaration,
+    PresentationKey, PresentationRow, SafeDisplayValue, SectionAbsent, SectionNull, UnknownFields,
     CONFIG_CONTRACT_PRESENTATION,
 };
 use rcode_core::{
@@ -16,7 +16,6 @@ use rcode_core::{
     DurationResolver, DurationUnit, HookOutcome, Scope,
 };
 use serde::de::DeserializeOwned;
-use serde::Serialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -373,8 +372,8 @@ fn owner_declaration() -> OwnerDeclaration {
             declare_field!(default_provider),
             declare_field!(default_model),
             declare_field!(fallback_models),
-            declare_field!(subagent_roles),
-            declare_field!(system_prompt),
+            declare_field!(subagent_roles).with_protected_name(),
+            declare_field!(system_prompt).with_protected_name(),
             declare_field!(temperature),
             declare_field!(max_tokens),
             declare_field!(request_timeout_ms),
@@ -420,6 +419,17 @@ macro_rules! register_presentation {
             [$field::FINAL.id(), $field::DEFAULT.id()],
             [$field::KEY],
         ))?
+    };
+    ($owner:expr, $field:ident, $syntax:expr) => {
+        $owner.register_presentation(
+            PresentationDeclaration::new(
+                $field::PRESENTATION,
+                $field::DESCRIPTION,
+                [$field::FINAL.id(), $field::DEFAULT.id()],
+                [$field::KEY],
+            )
+            .with_syntax($syntax),
+        )?
     };
 }
 
@@ -497,21 +507,21 @@ pub(crate) fn register(scope: &Scope) -> CoreResult<Arc<AgentRuntimeBindings>> {
     register_field!(owner, auto_create_session)?;
     register_field!(owner, mailbox_capacity)?;
 
-    register_presentation!(owner, default_provider);
-    register_presentation!(owner, default_model);
-    register_presentation!(owner, fallback_models);
+    register_presentation!(owner, default_provider, InputSyntax::String);
+    register_presentation!(owner, default_model, InputSyntax::String);
+    register_presentation!(owner, fallback_models, InputSyntax::StringArray);
     register_presentation!(owner, temperature);
     register_presentation!(owner, max_tokens);
     register_presentation!(owner, request_timeout_ms);
     register_presentation!(owner, streaming_timeout_ms);
     register_presentation!(owner, max_retries);
-    register_presentation!(owner, stream_responses);
+    register_presentation!(owner, stream_responses, InputSyntax::Bool);
     register_presentation!(owner, max_tool_iterations);
     register_presentation!(owner, max_concurrent_sessions);
     register_presentation!(owner, max_subagent_depth);
     register_presentation!(owner, max_concurrent_subagents);
     register_presentation!(owner, tool_batch_timeout_ms);
-    register_presentation!(owner, auto_create_session);
+    register_presentation!(owner, auto_create_session, InputSyntax::Bool);
     register_presentation!(owner, mailbox_capacity);
 
     let presentation_owner = owner.clone();
@@ -538,6 +548,19 @@ macro_rules! project_if_requested {
         }
     };
 }
+
+macro_rules! project_default_if_requested {
+    ($payload:expr, $owner:expr, $key:expr, $field:ident) => {
+        if $key == $field::PRESENTATION {
+            push_default_only(
+                $payload,
+                $owner,
+                $field::PRESENTATION,
+                $field::DEFAULT,
+            )?;
+        }
+    };
+}
 fn present<'a>(
     _scope: &'a Scope,
     batch: &'a mut PresentationBatch,
@@ -556,6 +579,25 @@ fn project_owner_payload(
     owner: &OwnerRegistration,
 ) -> CoreResult<()> {
     let key = *payload.request().metadata.key();
+    if payload.is_default_only() {
+        project_default_if_requested!(payload, owner, key, default_provider);
+        project_default_if_requested!(payload, owner, key, default_model);
+        project_default_if_requested!(payload, owner, key, fallback_models);
+        project_default_if_requested!(payload, owner, key, temperature);
+        project_default_if_requested!(payload, owner, key, max_tokens);
+        project_default_if_requested!(payload, owner, key, request_timeout_ms);
+        project_default_if_requested!(payload, owner, key, streaming_timeout_ms);
+        project_default_if_requested!(payload, owner, key, max_retries);
+        project_default_if_requested!(payload, owner, key, stream_responses);
+        project_default_if_requested!(payload, owner, key, max_tool_iterations);
+        project_default_if_requested!(payload, owner, key, max_concurrent_sessions);
+        project_default_if_requested!(payload, owner, key, max_subagent_depth);
+        project_default_if_requested!(payload, owner, key, max_concurrent_subagents);
+        project_default_if_requested!(payload, owner, key, tool_batch_timeout_ms);
+        project_default_if_requested!(payload, owner, key, auto_create_session);
+        project_default_if_requested!(payload, owner, key, mailbox_capacity);
+        return Ok(());
+    }
     project_if_requested!(payload, owner, key, default_provider);
     project_if_requested!(payload, owner, key, default_model);
     project_if_requested!(payload, owner, key, fallback_models);
@@ -576,7 +618,122 @@ fn project_owner_payload(
 }
 
 
-fn push_row<T: Serialize + Send + Sync + 'static>(
+trait PresentationProjection {
+    fn effective(value: &Self) -> SafeDisplayValue;
+    fn default_value(value: &Self) -> Option<SafeDisplayValue>;
+}
+
+impl PresentationProjection for String {
+    fn effective(value: &Self) -> SafeDisplayValue {
+        SafeDisplayValue::string(value.clone())
+    }
+
+    fn default_value(value: &Self) -> Option<SafeDisplayValue> {
+        Some(Self::effective(value))
+    }
+}
+
+impl PresentationProjection for Vec<String> {
+    fn effective(value: &Self) -> SafeDisplayValue {
+        SafeDisplayValue::array(
+            value
+                .iter()
+                .map(|item| SafeDisplayValue::string(item.clone()))
+                .collect(),
+        )
+    }
+
+    fn default_value(value: &Self) -> Option<SafeDisplayValue> {
+        Some(Self::effective(value))
+    }
+}
+
+impl PresentationProjection for bool {
+    fn effective(value: &Self) -> SafeDisplayValue {
+        SafeDisplayValue::boolean(*value)
+    }
+
+    fn default_value(value: &Self) -> Option<SafeDisplayValue> {
+        Some(Self::effective(value))
+    }
+}
+
+impl PresentationProjection for u64 {
+    fn effective(value: &Self) -> SafeDisplayValue {
+        SafeDisplayValue::integer(*value)
+    }
+
+    fn default_value(value: &Self) -> Option<SafeDisplayValue> {
+        Some(Self::effective(value))
+    }
+}
+
+impl PresentationProjection for u32 {
+    fn effective(value: &Self) -> SafeDisplayValue {
+        SafeDisplayValue::integer(u64::from(*value))
+    }
+
+    fn default_value(value: &Self) -> Option<SafeDisplayValue> {
+        Some(Self::effective(value))
+    }
+}
+
+impl PresentationProjection for usize {
+    fn effective(value: &Self) -> SafeDisplayValue {
+        SafeDisplayValue::integer(*value as u64)
+    }
+
+    fn default_value(value: &Self) -> Option<SafeDisplayValue> {
+        Some(Self::effective(value))
+    }
+}
+
+impl PresentationProjection for Option<f32> {
+    fn effective(value: &Self) -> SafeDisplayValue {
+        match value {
+            Some(value) => SafeDisplayValue::float(f64::from(*value)),
+            None => SafeDisplayValue::absent(),
+        }
+    }
+
+    fn default_value(value: &Self) -> Option<SafeDisplayValue> {
+        value
+            .as_ref()
+            .map(|value| SafeDisplayValue::float(f64::from(*value)))
+    }
+}
+
+impl PresentationProjection for Option<u32> {
+    fn effective(value: &Self) -> SafeDisplayValue {
+        match value {
+            Some(value) => SafeDisplayValue::integer(u64::from(*value)),
+            None => SafeDisplayValue::absent(),
+        }
+    }
+
+    fn default_value(value: &Self) -> Option<SafeDisplayValue> {
+        value
+            .as_ref()
+            .map(|value| SafeDisplayValue::integer(u64::from(*value)))
+    }
+}
+
+fn push_default_only<T: PresentationProjection + Send + Sync + 'static>(
+    payload: &mut ConfigPresentationPayload,
+    owner: &OwnerRegistration,
+    key: PresentationKey,
+    default_fact: FactKey<T>,
+) -> CoreResult<()> {
+    let Some(default) = payload.evaluation(owner, &key, &default_fact)? else {
+        return Ok(());
+    };
+    payload.push(
+        owner,
+        PresentationRow::default_only(key, T::default_value(default.as_ref())),
+    )
+}
+
+fn push_row<T: PresentationProjection + Send + Sync + 'static>(
     payload: &mut ConfigPresentationPayload,
     owner: &OwnerRegistration,
     key: PresentationKey,
@@ -590,16 +747,6 @@ fn push_row<T: Serialize + Send + Sync + 'static>(
     let Some(default) = payload.evaluation(owner, &key, &default_fact)? else {
         return Ok(());
     };
-    let effective = serde_json::to_value(effective.as_ref())
-        .map_err(|_| CoreError::Config("agent_runtime presentation projection failed".to_string()))?;
-    let default = serde_json::to_value(default.as_ref())
-        .map_err(|_| CoreError::Config("agent_runtime presentation projection failed".to_string()))?;
-    let default = match default {
-        Value::Null => Disclosure::Known(None),
-        value => Disclosure::Known(Some(SafeDisplayValue::from_owner_projection(
-            value.to_string(),
-        ))),
-    };
     let field = payload
         .request()
         .metadata
@@ -608,22 +755,26 @@ fn push_row<T: Serialize + Send + Sync + 'static>(
         .find(|field| field.path().segments() == key.path().segments())
         .ok_or_else(|| CoreError::Config("agent_runtime presentation field is missing".to_string()))?;
     let source = payload.evidence().source(field);
-    let pending = payload.evidence().pending();
-    payload.push(owner, PresentationRow {
-        key,
-        default,
-        effective: Disclosure::Known(SafeDisplayValue::from_owner_projection(
-            effective.to_string(),
-        )),
-        apply: Disclosure::Known(apply),
-        pending,
-        source,
-    })
+    payload.push(
+        owner,
+        PresentationRow::new(
+            key,
+            Disclosure::Known(T::default_value(default.as_ref())),
+            Disclosure::Known(T::effective(effective.as_ref())),
+            Disclosure::Known(apply),
+            source,
+        ),
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::{defaults, register, AgentRuntimeBindings, SECTION};
+    use rcode_config_contract::{
+        Disclosure, EvidenceSet, FieldSourceEvidence, PendingObservation, PresentationBatch,
+        PresentationEvidence, PresentationInput, PresentationRequest, PresentationView,
+        SafeDisplayValue, SourceFlags,
+    };
     use rcode_core::{ConfigDocument, ConfigPath, Scope};
     use serde_json::json;
     use std::sync::Arc;
@@ -719,5 +870,286 @@ mod tests {
             pinned.raw_section(SECTION).expect("raw pinned section")["request_timeout_ms"],
             json!("2m")
         );
+    }
+
+    #[test]
+    fn protected_prompt_and_roles_use_public_names() {
+        let (bindings, _) = register_bindings(ConfigDocument::new());
+        let graph = bindings.registry.verify().expect("verified owner graph");
+        let entries = graph.protected_entries();
+        assert_eq!(entries.len(), 2);
+        let roles = rcode_config_contract::ProtectedEntry {
+            path: ConfigPath::new(["agent_runtime", "subagent_roles"])
+                .expect("role collection path"),
+            subtree: false,
+        };
+        let prompt = rcode_config_contract::ProtectedEntry {
+            path: ConfigPath::new(["agent_runtime", "system_prompt"])
+                .expect("system prompt path"),
+            subtree: false,
+        };
+        assert!(entries.contains(&roles));
+        assert!(entries.contains(&prompt));
+        assert_eq!(
+            graph.select_protected_entries(&["agent_runtime".to_string()]).len(),
+            2
+        );
+        for protected in ["agent_runtime.subagent_roles", "agent_runtime.system_prompt"] {
+            assert!(graph
+                .select_presentation_metadata(&["agent_runtime".to_string()])
+                .iter()
+                .all(|metadata| metadata.key().name() != protected));
+        }
+    }
+
+    #[test]
+    fn presentation_metadata_declares_static_input_syntax() {
+        let (bindings, _) = register_bindings(ConfigDocument::new());
+        let metadata = bindings
+            .registry
+            .presentation_metadata()
+            .expect("verified safe presentation metadata");
+        let syntax = |name: &str| {
+            metadata
+                .iter()
+                .find(|item| item.key().name() == name)
+                .expect("presentation metadata")
+                .syntax()
+        };
+        assert!(matches!(
+            syntax("agent_runtime.default_provider"),
+            Some(rcode_config_contract::InputSyntax::String)
+        ));
+        assert!(matches!(
+            syntax("agent_runtime.default_model"),
+            Some(rcode_config_contract::InputSyntax::String)
+        ));
+        assert!(matches!(
+            syntax("agent_runtime.fallback_models"),
+            Some(rcode_config_contract::InputSyntax::StringArray)
+        ));
+        assert!(matches!(
+            syntax("agent_runtime.stream_responses"),
+            Some(rcode_config_contract::InputSyntax::Bool)
+        ));
+        assert!(matches!(
+            syntax("agent_runtime.auto_create_session"),
+            Some(rcode_config_contract::InputSyntax::Bool)
+        ));
+        assert!(syntax("agent_runtime.temperature").is_none());
+        assert!(syntax("agent_runtime.request_timeout_ms").is_none());
+    }
+
+    #[tokio::test]
+    async fn pinned_presentation_uses_typed_effective_projections() {
+        let mut document = ConfigDocument::new();
+        document.insert(
+            "agent_runtime".to_string(),
+            json!({
+                "default_provider": "openai",
+                "fallback_models": ["backup-model"],
+                "temperature": 0.5,
+                "max_tokens": null,
+                "stream_responses": false,
+                "max_concurrent_sessions": 12
+            }),
+        );
+        let scope = Scope::new_root(document);
+        let bindings = register(&scope).expect("register agent runtime CQC owner");
+        let snapshot = scope.config();
+        let metadata = bindings
+            .registry
+            .presentation_metadata()
+            .expect("verified presentation metadata");
+        let names = [
+            "agent_runtime.default_provider",
+            "agent_runtime.fallback_models",
+            "agent_runtime.temperature",
+            "agent_runtime.max_tokens",
+            "agent_runtime.stream_responses",
+            "agent_runtime.max_concurrent_sessions",
+        ];
+        let entries = names
+            .iter()
+            .copied()
+            .map(|name| {
+                let metadata = metadata
+                    .iter()
+                    .find(|metadata| metadata.key().name() == name)
+                    .expect("selected metadata")
+                    .clone();
+                let fields: Vec<FieldSourceEvidence> = metadata
+                    .field_closure()
+                    .iter()
+                    .map(|field| FieldSourceEvidence {
+                        path: *field.path(),
+                        source: SourceFlags {
+                            file: true,
+                            ..SourceFlags::default()
+                        },
+                    })
+                    .collect();
+                let evidence = PresentationEvidence::from_exact_view(
+                    snapshot.clone(),
+                    EvidenceSet::new(
+                        fields,
+                        Some(PendingObservation::from_exact_pin(
+                            snapshot.clone(),
+                            Vec::new(),
+                        )),
+                    ),
+                );
+                (
+                    PresentationRequest {
+                        view: PresentationView::Pinned,
+                        metadata,
+                    },
+                    PresentationInput::from_selected_view(
+                        PresentationView::Pinned,
+                        snapshot.clone(),
+                        evidence,
+                    ),
+                )
+            })
+            .collect();
+        let rows = PresentationBatch::new(entries, bindings.registry.verify().unwrap())
+            .expect("pinned batch")
+            .dispatch(&scope)
+            .await
+            .expect("pinned dispatch");
+        assert_eq!(rows.len(), names.len());
+        let row = |name: &str| {
+            rows.iter()
+                .find(|row| row.key.name() == name)
+                .expect("pinned row")
+        };
+        assert_eq!(
+            row("agent_runtime.default_provider").effective,
+            Disclosure::Known(SafeDisplayValue::string("openai"))
+        );
+        assert_eq!(
+            row("agent_runtime.fallback_models").effective,
+            Disclosure::Known(SafeDisplayValue::array(vec![SafeDisplayValue::string(
+                "backup-model"
+            )]))
+        );
+        assert_eq!(
+            row("agent_runtime.temperature").effective,
+            Disclosure::Known(SafeDisplayValue::float(0.5))
+        );
+        assert_eq!(
+            row("agent_runtime.max_tokens").effective,
+            Disclosure::Known(SafeDisplayValue::absent())
+        );
+        assert_eq!(
+            row("agent_runtime.stream_responses").effective,
+            Disclosure::Known(SafeDisplayValue::boolean(false))
+        );
+        assert_eq!(
+            row("agent_runtime.max_concurrent_sessions").effective,
+            Disclosure::Known(SafeDisplayValue::integer(12u64))
+        );
+        for row in &rows {
+            assert_eq!(
+                row.source,
+                Disclosure::Known(SourceFlags {
+                    file: true,
+                    ..SourceFlags::default()
+                })
+            );
+            assert_eq!(row.pending, Disclosure::Withheld);
+            assert_eq!(row.origin, Disclosure::Withheld);
+        }
+    }
+
+    #[tokio::test]
+    async fn default_only_presentation_uses_typed_source_free_defaults() {
+        let scope = Scope::new_root(ConfigDocument::new());
+        let bindings = register(&scope).expect("register agent runtime CQC owner");
+        let snapshot = scope.config();
+        let metadata = bindings
+            .registry
+            .presentation_metadata()
+            .expect("verified presentation metadata");
+        let names = [
+            "agent_runtime.default_provider",
+            "agent_runtime.fallback_models",
+            "agent_runtime.temperature",
+            "agent_runtime.request_timeout_ms",
+            "agent_runtime.stream_responses",
+            "agent_runtime.max_concurrent_sessions",
+        ];
+        let entries = names
+            .iter()
+            .copied()
+            .map(|name| {
+                let metadata = metadata
+                    .iter()
+                    .find(|metadata| metadata.key().name() == name)
+                    .expect("selected metadata")
+                    .clone();
+                (
+                    PresentationRequest {
+                        view: PresentationView::Effective,
+                        metadata,
+                    },
+                    PresentationInput::from_selected_view(
+                        PresentationView::Effective,
+                        snapshot.clone(),
+                        PresentationEvidence::unknown(),
+                    ),
+                )
+            })
+            .collect();
+        let rows = PresentationBatch::new(entries, bindings.registry.verify().unwrap())
+            .expect("default-only batch")
+            .dispatch(&scope)
+            .await
+            .expect("default-only dispatch");
+        assert_eq!(rows.len(), names.len());
+        let row = |name: &str| {
+            rows.iter()
+                .find(|row| row.key.name() == name)
+                .expect("default-only row")
+        };
+        assert_eq!(
+            row("agent_runtime.default_provider").default,
+            Disclosure::Known(Some(SafeDisplayValue::string(
+                defaults::DEFAULT_PROVIDER,
+            )))
+        );
+        assert_eq!(
+            row("agent_runtime.fallback_models").default,
+            Disclosure::Known(Some(SafeDisplayValue::array(Vec::new())))
+        );
+        assert_eq!(
+            row("agent_runtime.temperature").default,
+            Disclosure::Known(None)
+        );
+        assert_eq!(
+            row("agent_runtime.request_timeout_ms").default,
+            Disclosure::Known(Some(SafeDisplayValue::integer(
+                defaults::REQUEST_TIMEOUT_MS,
+            )))
+        );
+        assert_eq!(
+            row("agent_runtime.stream_responses").default,
+            Disclosure::Known(Some(SafeDisplayValue::boolean(
+                defaults::STREAM_RESPONSES,
+            )))
+        );
+        assert_eq!(
+            row("agent_runtime.max_concurrent_sessions").default,
+            Disclosure::Known(Some(SafeDisplayValue::integer(
+                defaults::MAX_CONCURRENT_SESSIONS as u64,
+            )))
+        );
+        for row in &rows {
+            assert_eq!(row.effective, Disclosure::Withheld);
+            assert_eq!(row.apply, Disclosure::Withheld);
+            assert_eq!(row.pending, Disclosure::Withheld);
+            assert_eq!(row.origin, Disclosure::Withheld);
+            assert_eq!(row.source, Disclosure::Withheld);
+        }
     }
 }

@@ -4,11 +4,8 @@
 
 mod common;
 
-use common::{initialize_llm_providers, validate_startup, MapEnv, TestProviderPlugins};
-use rcode_config_contract::{
-    BindingRegistry, PersistenceSensitivity, PresentationBatch,
-    PresentationEvidence, PresentationInput, PresentationRequest, PresentationView,
-};
+use common::{initialize_llm_providers, validate_startup, ConfigSourceFixture, MapEnv, TestProviderPlugins};
+use rcode_config_contract::{BindingRegistry, PersistenceSensitivity, ProtectedEntry};
 use rcode_core::{
     CheckpointBackend, CheckpointParticipation, ConfigDocument, ConfigPath, ConfigReloadOutcome,
     ConfigReloadStatus, CoreError, CoreResult, Engine, EngineBuilder, Extension,
@@ -97,10 +94,16 @@ fn build_test_engine(
     config: ConfigDocument,
     extensions: Vec<Arc<dyn Extension>>,
     backend: &Arc<InMemoryCheckpointBackend>,
+    config_source: &Arc<ConfigSourceFixture>,
 ) -> Engine {
+    let config_source_extension: Arc<dyn Extension> = config_source.clone();
     let mut builder = EngineBuilder::new()
         .with_root_checkpoint_participation(CheckpointParticipation::Stateless)
-        .with_initial_config(config);
+        .with_initial_config(config)
+        .with_config_source_coordinator(ConfigSourceFixture::EXTENSION_NAME);
+    builder = builder
+        .register_arc(config_source_extension)
+        .expect("register config source fixture");
     for extension in extensions {
         builder = builder
             .register_arc(extension)
@@ -132,7 +135,7 @@ async fn init_preserves_third_party_providers_and_reload_upserts_and_removes() {
         (Arc::clone(&custom), true),
         (Arc::clone(&late), false),
     ]);
-    let scope = Scope::new_root(config(&[
+    let (scope, authority) = Scope::new_root_with_config_source(config(&[
         ("alpha", entry("openai", "http://127.0.0.1:9/v1")),
         ("beta", entry("anthropic", "http://127.0.0.1:9/v1")),
     ]));
@@ -173,8 +176,7 @@ async fn init_preserves_third_party_providers_and_reload_upserts_and_removes() {
     // The spawned run loop registers its subscription before waiting for events; a
     // cooperative yield lets it reach that subscription point before we publish.
     tokio::task::yield_now().await;
-    let outcome: ConfigReloadOutcome = scope
-        .config_store()
+    let outcome: ConfigReloadOutcome = authority
         .propose_reload(&scope, candidate)
         .await
         .expect("valid reload commits");
@@ -225,8 +227,7 @@ async fn init_preserves_third_party_providers_and_reload_upserts_and_removes() {
             extra_headers: HashMap::new(),
         },
     )]);
-    let error = scope
-        .config_store()
+    let error = authority
         .propose_reload(&scope, bad)
         .await
         .expect_err("malformed base URL must be rejected");
@@ -265,7 +266,7 @@ async fn disabled_plugin_reservation_rejects_configured_provider_hot_reload() {
     let extension = LlmProvidersExtension::with_env(environment()).expect("extension");
     let disabled: Arc<dyn LlmProvider> = Arc::new(MockProvider::new("disabled-owner"));
     let plugins = TestProviderPlugins::new(vec![(disabled, false)]);
-    let scope = Scope::new_root(config(&[]));
+    let (scope, authority) = Scope::new_root_with_config_source(config(&[]));
     plugins.init(&scope).await.expect("declare disabled plugin owner");
     initialize_llm_providers(&extension, &scope)
         .await
@@ -279,8 +280,7 @@ async fn disabled_plugin_reservation_rejects_configured_provider_hot_reload() {
         "disabled-owner",
         entry("openai", "http://127.0.0.1:9/v1"),
     )]);
-    let error = scope
-        .config_store()
+    let error = authority
         .propose_reload(&scope, candidate)
         .await
         .expect_err("disabled plugin IDs remain reserved during hot reload");
@@ -300,7 +300,7 @@ async fn reload_validation_handles_unrelated_pending_paths() {
         Arc::new(LlmProvidersExtension::with_env(environment()).expect("extension"));
     let mut initial = config(&[("alpha", entry("openai", "http://127.0.0.1:9/v1"))]);
     initial.insert("unrelated".to_string(), json!({"mode": "a"}));
-    let scope = Scope::new_root(initial);
+    let (scope, authority) = Scope::new_root_with_config_source(initial);
     extension.init(&scope).await.expect("initialize extension");
     validate_startup(&scope)
         .await
@@ -332,8 +332,7 @@ async fn reload_validation_handles_unrelated_pending_paths() {
     candidate.insert("unrelated".to_string(), json!({"mode": "b"}));
     // The restart-required path is outside `llm_providers`, so core validates both the desired
     // and the reverted effective snapshot; the provider hook must accept both.
-    let outcome: ConfigReloadOutcome = scope
-        .config_store()
+    let outcome: ConfigReloadOutcome = authority
         .propose_reload(&scope, candidate)
         .await
         .expect("dual validation accepts a valid provider section");
@@ -361,8 +360,7 @@ async fn reload_validation_handles_unrelated_pending_paths() {
 
     let mut invalid = config(&[("alpha", entry("openai", "not a url"))]);
     invalid.insert("unrelated".to_string(), json!({"mode": "b"}));
-    let error = scope
-        .config_store()
+    let error = authority
         .propose_reload(&scope, invalid)
         .await
         .expect_err("invalid provider section is rejected during pending reload");
@@ -433,7 +431,7 @@ async fn startup_validation_rejects_invalid_configuration_before_activation() {
 #[tokio::test]
 async fn config_validate_rejects_unsupported_kinds_and_bad_timeouts() {
     let extension = LlmProvidersExtension::with_env(environment()).expect("extension");
-    let scope = Scope::new_root(config(&[]));
+    let (scope, authority) = Scope::new_root_with_config_source(config(&[]));
     initialize_llm_providers(&extension, &scope)
         .await
         .expect("initialize extension");
@@ -456,8 +454,7 @@ async fn config_validate_rejects_unsupported_kinds_and_bad_timeouts() {
             extra_headers: HashMap::new(),
         },
     )]);
-    let error = scope
-        .config_store()
+    let error = authority
         .propose_reload(&scope, bad_kind)
         .await
         .expect_err("unsupported kind is rejected");
@@ -486,8 +483,7 @@ async fn config_validate_rejects_unsupported_kinds_and_bad_timeouts() {
             extra_headers: HashMap::new(),
         },
     )]);
-    let error = scope
-        .config_store()
+    let error = authority
         .propose_reload(&scope, bad_timeout)
         .await
         .expect_err("zero timeout is rejected");
@@ -506,8 +502,7 @@ async fn config_validate_rejects_unsupported_kinds_and_bad_timeouts() {
                 ..entry("openai", "http://127.0.0.1:9/v1")
             },
         )]);
-        let error = scope
-            .config_store()
+        let error = authority
             .propose_reload(&scope, bad_api_key)
             .await
             .expect_err("empty API keys are rejected");
@@ -526,8 +521,7 @@ async fn config_validate_rejects_unsupported_kinds_and_bad_timeouts() {
             ..entry("openai", "http://127.0.0.1:9/v1")
         },
     )]);
-    let error = scope
-        .config_store()
+    let error = authority
         .propose_reload(&scope, wrong_chat_kind)
         .await
         .expect_err("chat_protocol is restricted to openai_compat");
@@ -545,8 +539,7 @@ async fn config_validate_rejects_unsupported_kinds_and_bad_timeouts() {
             ..entry("openai", "http://127.0.0.1:9/v1")
         },
     )]);
-    let error = scope
-        .config_store()
+    let error = authority
         .propose_reload(&scope, empty_scope)
         .await
         .expect_err("an empty native_context_scope is rejected");
@@ -566,8 +559,7 @@ async fn config_validate_rejects_unsupported_kinds_and_bad_timeouts() {
             ..entry("openai", "http://127.0.0.1:9/v1")
         },
     )]);
-    let error = scope
-        .config_store()
+    let error = authority
         .propose_reload(&scope, empty_prompt_cache_scope)
         .await
         .expect_err("an empty prompt-cache scope is rejected");
@@ -600,8 +592,7 @@ async fn config_validate_rejects_unsupported_kinds_and_bad_timeouts() {
                 extra_headers: HashMap::new(),
             },
         )]);
-        let error = scope
-            .config_store()
+        let error = authority
             .propose_reload(&scope, missing_base_url)
             .await
             .expect_err("openai_compat without base_url is rejected");
@@ -620,8 +611,7 @@ async fn config_validate_rejects_unsupported_kinds_and_bad_timeouts() {
                     ..entry("openai_compat", "http://127.0.0.1:9/v1")
                 },
             )]);
-            let outcome = scope
-                .config_store()
+            let outcome = authority
                 .propose_reload(&scope, valid_chat_protocol)
                 .await
                 .expect("supported openai_compat chat_protocol is accepted");
@@ -635,8 +625,7 @@ async fn config_validate_rejects_unsupported_kinds_and_bad_timeouts() {
                 ..entry("openai_compat", "http://127.0.0.1:9/v1")
             },
         )]);
-        let error = scope
-            .config_store()
+        let error = authority
             .propose_reload(&scope, invalid_chat_protocol)
             .await
             .expect_err("unsupported chat_protocol is rejected");
@@ -656,8 +645,7 @@ async fn config_validate_rejects_unsupported_kinds_and_bad_timeouts() {
                 ..entry("deepseek_responses", "http://127.0.0.1:9/v1")
             },
         )]);
-        scope
-            .config_store()
+        authority
             .propose_reload(&scope, deepseek_responses)
             .await
             .expect("deepseek_responses is a supported openai-compat kind");
@@ -666,7 +654,7 @@ async fn config_validate_rejects_unsupported_kinds_and_bad_timeouts() {
 #[tokio::test]
 async fn reload_rejects_positional_prompt_cache_without_replacing_provider() {
     let extension = LlmProvidersExtension::with_env(environment()).expect("extension");
-    let scope = Scope::new_root(config(&[(
+    let (scope, authority) = Scope::new_root_with_config_source(config(&[(
         "openai",
         entry("openai", "https://api.openai.com/v1"),
     )]));
@@ -692,8 +680,7 @@ async fn reload_rejects_positional_prompt_cache_without_replacing_provider() {
         }),
     );
 
-    let error = scope
-        .config_store()
+    let error = authority
         .propose_reload(&scope, malformed)
         .await
         .expect_err("positional prompt-cache config must be rejected");
@@ -705,7 +692,7 @@ async fn reload_rejects_positional_prompt_cache_without_replacing_provider() {
 }
 
 #[tokio::test]
-async fn provider_presentation_withholds_dynamic_settings_with_unknown_evidence() {
+async fn provider_section_is_an_opaque_protected_subtree() {
     let extension = LlmProvidersExtension::with_env(environment()).expect("extension");
     let mut configured = entry("openai", "https://endpoint-secret.invalid/private-path");
     configured.api_key = Some("provider-secret-sentinel".to_string());
@@ -719,39 +706,26 @@ async fn provider_presentation_withholds_dynamic_settings_with_unknown_evidence(
         .service::<BindingRegistry>()
         .expect("owner binding registry");
     let graph = bindings.verify().expect("verified owner graph");
-    let metadata = graph
-        .presentation_metadata_iter()
-        .find(|metadata| metadata.key().name() == "llm_providers")
-        .expect("provider presentation metadata")
-        .clone();
-    let snapshot = scope.config();
-    let batch = PresentationBatch::new(
-        vec![(
-            PresentationRequest {
-                view: PresentationView::Effective,
-                metadata,
-            },
-            PresentationInput::from_selected_view(
-                PresentationView::Effective,
-                Arc::clone(&snapshot),
-                PresentationEvidence::unknown(),
-            ),
-        )],
-        graph,
-    )
-    .expect("build unknown-evidence batch");
-    assert!(
-        batch
-            .dispatch(&scope)
-            .await
-            .expect("unknown evidence is withheld")
-            .is_empty()
+    let providers_path = ConfigPath::new(["llm_providers"]).expect("exact provider section path");
+    let expected = ProtectedEntry {
+        path: providers_path.clone(),
+        subtree: true,
+    };
+    assert_eq!(graph.protected_entries(), vec![expected.clone()]);
+    assert_eq!(
+        graph.select_protected_entries(&["llm_providers".to_string()]),
+        vec![expected]
     );
+    assert!(graph
+        .select_protected_entries(&["other".to_string()])
+        .is_empty());
+    assert!(graph
+        .select_presentation_metadata(&[])
+        .iter()
+        .all(|metadata| metadata.key().name() != "llm_providers"));
     assert_eq!(
         bindings
-            .persistence_sensitivity(
-                &ConfigPath::new(["llm_providers"]).expect("exact provider section path"),
-            )
+            .persistence_sensitivity(&providers_path)
             .expect("provider field sensitivity"),
         Some(PersistenceSensitivity::Credential),
     );
@@ -776,6 +750,8 @@ async fn shared_provider_extension_keeps_two_engine_owners_root_local() {
     )]));
     let backend_a = Arc::new(InMemoryCheckpointBackend::new());
     let backend_b = Arc::new(InMemoryCheckpointBackend::new());
+    let source_a = Arc::new(ConfigSourceFixture::new());
+    let source_b = Arc::new(ConfigSourceFixture::new());
     let engine_a = build_test_engine(
         config(&[(
             "provider-a",
@@ -783,6 +759,7 @@ async fn shared_provider_extension_keeps_two_engine_owners_root_local() {
         )]),
         vec![extension_a, plugin_a],
         &backend_a,
+        &source_a,
     );
     let engine_b = build_test_engine(
         config(&[(
@@ -791,6 +768,7 @@ async fn shared_provider_extension_keeps_two_engine_owners_root_local() {
         )]),
         vec![extension_b, plugin_b],
         &backend_b,
+        &source_b,
     );
 
     engine_a.init().await.expect("initialize first engine");
@@ -810,8 +788,7 @@ async fn shared_provider_extension_keeps_two_engine_owners_root_local() {
         "reserved-a",
         entry("openai", "http://127.0.0.1:9/v1"),
     )]);
-    let error = scope_a
-        .config_store()
+    let error = source_a
         .propose_reload(&scope_a, candidate)
         .await
         .expect_err("the first root's disabled plugin ID remains reserved");
@@ -835,7 +812,7 @@ async fn shared_provider_extension_keeps_two_engine_owners_root_local() {
 #[tokio::test]
 async fn thinking_source_is_restricted_to_openai_responses() {
     let extension = LlmProvidersExtension::with_env(environment()).expect("extension");
-    let scope = Scope::new_root(config(&[]));
+    let (scope, authority) = Scope::new_root_with_config_source(config(&[]));
     initialize_llm_providers(&extension, &scope)
         .await
         .expect("initialize extension");
@@ -847,8 +824,7 @@ async fn thinking_source_is_restricted_to_openai_responses() {
             ..entry("openai", "http://127.0.0.1:9/v1")
         },
     )]);
-    scope
-        .config_store()
+    authority
         .propose_reload(&scope, openai)
         .await
         .expect("OpenAI Responses policy is accepted");
@@ -860,8 +836,7 @@ async fn thinking_source_is_restricted_to_openai_responses() {
             ..entry("anthropic", "http://127.0.0.1:9/v1")
         },
     )]);
-    let error = scope
-        .config_store()
+    let error = authority
         .propose_reload(&scope, anthropic)
         .await
         .expect_err("explicit policy on a non-OpenAI kind is rejected");

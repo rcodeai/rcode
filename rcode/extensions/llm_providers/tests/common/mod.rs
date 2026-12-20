@@ -3,8 +3,9 @@
 #![allow(dead_code)]
 
 use rcode_core::{
-    CheckpointParticipation, ConfigValidationPayload, CoreError, CoreResult, Extension,
-    HookOutcome, Scope, HOOK_CONFIG_VALIDATE,
+    CheckpointParticipation, ConfigDocument, ConfigReloadOutcome, ConfigSourceAuthority,
+    ConfigValidationPayload, CoreError, CoreResult, Extension, HookOutcome, Scope,
+    HOOK_CONFIG_VALIDATE,
 };
 use rcode_llm_providers::{EnvSource, LlmProvidersExtension};
 use rcode_protocol::{LlmProvider, PluginProviderOwner, ProviderRegistry};
@@ -71,6 +72,62 @@ pub async fn initialize_llm_providers(
     validate_startup(scope).await?;
     scope.config_store().freeze_startup()?;
     extension.post_init(scope).await
+}
+
+/// Minimal extension that privately retains the engine's configuration source authority.
+pub struct ConfigSourceFixture {
+    authority: Mutex<Option<ConfigSourceAuthority>>,
+}
+
+impl ConfigSourceFixture {
+    pub const EXTENSION_NAME: &'static str = "test_config_source";
+
+    pub fn new() -> Self {
+        Self {
+            authority: Mutex::new(None),
+        }
+    }
+
+    pub async fn propose_reload(
+        &self,
+        scope: &Scope,
+        desired: ConfigDocument,
+    ) -> CoreResult<ConfigReloadOutcome> {
+        let authority = self
+            .authority
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+            .ok_or_else(|| {
+                CoreError::Config("config source authority was not bound".to_string())
+            })?;
+        authority.propose_reload(scope, desired).await
+    }
+}
+
+#[async_trait::async_trait]
+impl Extension for ConfigSourceFixture {
+    fn name(&self) -> &str {
+        Self::EXTENSION_NAME
+    }
+
+    fn checkpoint_participation(&self) -> CheckpointParticipation {
+        CheckpointParticipation::Stateless
+    }
+
+    fn bind_config_source(&self, authority: ConfigSourceAuthority) -> CoreResult<()> {
+        let mut slot = self
+            .authority
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if slot.is_some() {
+            return Err(CoreError::Config(
+                "config source authority was already bound".to_string(),
+            ));
+        }
+        *slot = Some(authority);
+        Ok(())
+    }
 }
 
 pub struct TestProviderPlugins {

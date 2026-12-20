@@ -6,9 +6,10 @@ use crate::config::{self, CheckpointConfig};
 use rcode_config_contract::{
     ApplyTiming, BindingGraph, BindingRegistry, Candidate, ConfigPresentationPayload,
     DeclaredInputs, Disclosure, DisclosurePolicy, FactDeclaration, FactKey, FieldAbsent,
-    FieldDeclaration, FieldKey, FieldNull, FieldPath, OwnerDeclaration, OwnerRegistration,
-    PartialSection, PersistenceSensitivity, PresentationDeclaration, PresentationKey,
-    PresentationRow, SafeDisplayValue, SectionAbsent, SectionNull, SourceFlags, UnknownFields,
+    FieldDeclaration, FieldKey, FieldNull, FieldPath, InputSyntax, OwnerDeclaration,
+    OwnerRegistration, PartialSection, PersistenceSensitivity, PresentationDeclaration,
+    PresentationKey, PresentationRow, SafeDisplayValue, SectionAbsent, SectionNull, SourceFlags,
+    UnknownFields,
 };
 use rcode_core::{
     ConfigDocument, ConfigResolutionContext, ConfigSnapshot, ConfigValidationPayload, CoreError,
@@ -119,12 +120,15 @@ pub(crate) fn register(
         [],
         compute_retention,
     ))?;
-    owner.register_presentation(PresentationDeclaration::new(
-        DIRECTORY_PRESENTATION,
-        "set the root directory for checkpoint data",
-        [DIRECTORY_VALUE.id(), DIRECTORY_DEFAULT.id()],
-        [DIRECTORY_FIELD],
-    ))?;
+    owner.register_presentation(
+        PresentationDeclaration::new(
+            DIRECTORY_PRESENTATION,
+            "set the root directory for checkpoint data",
+            [DIRECTORY_VALUE.id(), DIRECTORY_DEFAULT.id()],
+            [DIRECTORY_FIELD],
+        )
+        .with_syntax(InputSyntax::String),
+    )?;
     owner.register_presentation(PresentationDeclaration::new(
         RETENTION_PRESENTATION,
         "set how many complete checkpoint generations to retain",
@@ -206,8 +210,34 @@ pub(crate) fn present(
     owner: &OwnerRegistration,
     payload: &mut ConfigPresentationPayload,
 ) -> CoreResult<()> {
-    let selected = payload.request().metadata.key();
-    if *selected == DIRECTORY_PRESENTATION {
+    let selected = *payload.request().metadata.key();
+    if payload.is_default_only() {
+        if selected == DIRECTORY_PRESENTATION {
+            if let Some(default) = payload.evaluation(owner, &selected, &DIRECTORY_DEFAULT)? {
+                payload.push(
+                    owner,
+                    PresentationRow::default_only(
+                        DIRECTORY_PRESENTATION,
+                        Some(SafeDisplayValue::string(
+                            default.to_string_lossy().into_owned(),
+                        )),
+                    ),
+                )?;
+            }
+        } else if selected == RETENTION_PRESENTATION {
+            if let Some(default) = payload.evaluation(owner, &selected, &RETENTION_DEFAULT)? {
+                payload.push(
+                    owner,
+                    PresentationRow::default_only(
+                        RETENTION_PRESENTATION,
+                        Some(SafeDisplayValue::integer(*default as u64)),
+                    ),
+                )?;
+            }
+        }
+        return Ok(());
+    }
+    if selected == DIRECTORY_PRESENTATION {
         let Some(effective) =
             payload.evaluation(owner, &DIRECTORY_PRESENTATION, &DIRECTORY_VALUE)?
         else {
@@ -218,26 +248,24 @@ pub(crate) fn present(
         else {
             return Ok(());
         };
-        let (pending, source) = presentation_evidence(payload, DIRECTORY_FIELD)?;
-        let (Disclosure::Known(pending), Disclosure::Known(source)) = (pending, source) else {
+        let Disclosure::Known(source) = presentation_source(payload, DIRECTORY_FIELD)? else {
             return Ok(());
         };
         payload.push(
             owner,
-            PresentationRow {
-                key: DIRECTORY_PRESENTATION,
-                default: Disclosure::Known(Some(SafeDisplayValue::from_owner_projection(
-                    default.display().to_string(),
+            PresentationRow::new(
+                DIRECTORY_PRESENTATION,
+                Disclosure::Known(Some(SafeDisplayValue::string(
+                    default.to_string_lossy().into_owned(),
                 ))),
-                effective: Disclosure::Known(SafeDisplayValue::from_owner_projection(
-                    effective.display().to_string(),
+                Disclosure::Known(SafeDisplayValue::string(
+                    effective.to_string_lossy().into_owned(),
                 )),
-                apply: Disclosure::Known(DIRECTORY_APPLY),
-                pending: Disclosure::Known(pending),
-                source: Disclosure::Known(source),
-            },
+                Disclosure::Known(DIRECTORY_APPLY),
+                Disclosure::Known(source),
+            ),
         )?;
-    } else if *selected == RETENTION_PRESENTATION {
+    } else if selected == RETENTION_PRESENTATION {
         let Some(effective) =
             payload.evaluation(owner, &RETENTION_PRESENTATION, &RETENTION_VALUE)?
         else {
@@ -248,34 +276,28 @@ pub(crate) fn present(
         else {
             return Ok(());
         };
-        let (pending, source) = presentation_evidence(payload, RETENTION_FIELD)?;
-        let (Disclosure::Known(pending), Disclosure::Known(source)) = (pending, source) else {
+        let Disclosure::Known(source) = presentation_source(payload, RETENTION_FIELD)? else {
             return Ok(());
         };
         payload.push(
             owner,
-            PresentationRow {
-                key: RETENTION_PRESENTATION,
-                default: Disclosure::Known(Some(SafeDisplayValue::from_owner_projection(
-                    default.to_string(),
-                ))),
-                effective: Disclosure::Known(SafeDisplayValue::from_owner_projection(
-                    effective.to_string(),
-                )),
-                apply: Disclosure::Known(RETENTION_APPLY),
-                pending: Disclosure::Known(pending),
-                source: Disclosure::Known(source),
-            },
+            PresentationRow::new(
+                RETENTION_PRESENTATION,
+                Disclosure::Known(Some(SafeDisplayValue::integer(*default as u64))),
+                Disclosure::Known(SafeDisplayValue::integer(*effective as u64)),
+                Disclosure::Known(RETENTION_APPLY),
+                Disclosure::Known(source),
+            ),
         )?;
     }
     Ok(())
 }
 
 
-fn presentation_evidence(
+fn presentation_source(
     payload: &ConfigPresentationPayload,
     key: FieldKey,
-) -> CoreResult<(Disclosure<bool>, Disclosure<SourceFlags>)> {
+) -> CoreResult<Disclosure<SourceFlags>> {
     let field = payload
         .request()
         .metadata
@@ -283,7 +305,7 @@ fn presentation_evidence(
         .iter()
         .find(|field| field.key() == &key)
         .ok_or_else(|| CoreError::Config(BINDINGS_INVALID.to_string()))?;
-    Ok((payload.evidence().pending(), payload.evidence().source(field)))
+    Ok(payload.evidence().source(field))
 }
 
 

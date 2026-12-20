@@ -66,6 +66,7 @@ async fn run() -> AppResult<()> {
     let engine = EngineBuilder::new()
         .with_registry(build_generated_registry()?)?
         .replace(vault)
+        .with_config_source_coordinator("config_loader")
         .with_root_checkpoint_participation(CheckpointParticipation::Stateless)
         .with_checkpoint_preparation_timeout(Duration::from_secs(30))
         .with_shutdown_timeout(Duration::from_secs(5))

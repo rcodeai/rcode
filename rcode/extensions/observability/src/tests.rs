@@ -10,10 +10,10 @@ use crate::metrics::{
 };
 use rcode_core::{
     CheckpointBackend, CheckpointParticipant, CheckpointParticipation, ConfigDocument,
-    ConfigPath, ConfigReloadStatus, ConfigStore, ConfigValidationPayload, CoreError, EngineBuilder,
-    EventEnvelope, EventReceiver, Extension, HookOutcome, InMemoryCheckpointBackend,
-    QuiescePhase, Scope, ScopeFilter, HOOK_CONFIG_VALIDATE, TOPIC_CONFIG_RELOADED,
-    TOPIC_CONFIG_RESTART_REQUIRED,
+    ConfigPath, ConfigReloadStatus, ConfigSourceAuthority, ConfigStore, ConfigValidationPayload,
+    CoreError, EngineBuilder, EventEnvelope, EventReceiver, Extension, HookOutcome,
+    InMemoryCheckpointBackend, QuiescePhase, Scope, ScopeFilter, HOOK_CONFIG_VALIDATE,
+    TOPIC_CONFIG_RELOADED, TOPIC_CONFIG_RESTART_REQUIRED,
 };
 
 use rcode_protocol::{
@@ -25,7 +25,7 @@ use rcode_protocol::{
     TurnStartedEvent,
 };
 use rcode_config_contract::{
-    ApplyTiming, BindingRegistry, Disclosure, EvidenceSet, FieldSourceEvidence,
+    ApplyTiming, BindingRegistry, Disclosure, EvidenceSet, FieldSourceEvidence, InputSyntax,
     OwnerDeclaration, PartialSection, PendingObservation, PresentationBatch,
     PresentationEvidence, PresentationInput, PresentationRequest, PresentationView,
     SectionAbsent, SectionNull, SourceFlags, UnknownFields,
@@ -237,18 +237,19 @@ impl ObserverEntryProbe for ObserverGate {
 
 async fn gated_setup() -> (
     Scope,
+    ConfigSourceAuthority,
     Arc<ObservabilityExtension>,
     Arc<ObserverGate>,
     mpsc::Receiver<MetricKind>,
 ) {
-    let root = Scope::new_root(document(valid_section()));
+    let (root, authority) = Scope::new_root_with_config_source(document(valid_section()));
     let (applied_tx, applied_rx) = mpsc::channel();
     let gate = Arc::new(ObserverGate::new(applied_tx));
     let mut extension = ObservabilityExtension::isolated();
     extension.observer_probe = Some(gate.clone());
     let extension = Arc::new(extension);
     init_and_activate(&extension, &root).await;
-    (root, extension, gate, applied_rx)
+    (root, authority, extension, gate, applied_rx)
 }
 
 fn spawn_gated_run(
@@ -282,7 +283,13 @@ fn wait_applied(applied: &mpsc::Receiver<MetricKind>, expected: MetricKind) {
     assert_eq!(actual, expected);
 }
 
-async fn reload_tracking(root: &Scope, token: bool, tool: bool, tree: bool) {
+async fn reload_tracking(
+    authority: &ConfigSourceAuthority,
+    root: &Scope,
+    token: bool,
+    tool: bool,
+    tree: bool,
+) {
     let mut candidate = root.config().document().clone();
     {
         let section = candidate
@@ -293,8 +300,7 @@ async fn reload_tracking(root: &Scope, token: bool, tool: bool, tree: bool) {
         section.insert("track_tool_latency".to_string(), json!(tool));
         section.insert("track_subagent_tree".to_string(), json!(tree));
     }
-    let outcome = root
-        .config_store()
+    let outcome = authority
         .propose_reload(root, candidate)
         .await
         .expect("tracking reload");
@@ -396,7 +402,7 @@ async fn finish_gated(
 
 #[tokio::test]
 async fn tool_latency_samples_tracking_at_observer_processing_entry() {
-    let (root, extension, gate, applied) = gated_setup().await;
+    let (root, authority, extension, gate, applied) = gated_setup().await;
     let run = spawn_gated_run(Arc::clone(&extension), &root);
     let session_id = session("session-gate-tool");
     let agent_id = agent("agent-gate-tool");
@@ -406,7 +412,7 @@ async fn tool_latency_samples_tracking_at_observer_processing_entry() {
     let (entered, release) = gate.arm(MetricKind::ToolLatency, SamplePhase::Before);
     publish_tool_completed(&root, &session_id, &agent_id, &turn_id, 25).await;
     wait_entered(entered);
-    reload_tracking(&root, true, false, true).await;
+    reload_tracking(&authority, &root, true, false, true).await;
     release.send(()).expect("release pre-sample tool event");
     wait_applied(&applied, MetricKind::ToolLatency);
     assert_eq!(extension.metrics.global_snapshot().total_tool_calls, 1);
@@ -422,11 +428,11 @@ async fn tool_latency_samples_tracking_at_observer_processing_entry() {
 
     // Race 2: sample enabled, hold before aggregation, disable in between; this event keeps the
     // sampled enabled tracking and the next event uses the disabling commit.
-    reload_tracking(&root, true, true, true).await;
+    reload_tracking(&authority, &root, true, true, true).await;
     let (entered, release) = gate.arm(MetricKind::ToolLatency, SamplePhase::After);
     publish_tool_completed(&root, &session_id, &agent_id, &turn_id, 40).await;
     wait_entered(entered);
-    reload_tracking(&root, true, false, true).await;
+    reload_tracking(&authority, &root, true, false, true).await;
     release.send(()).expect("release sampled tool event");
     wait_applied(&applied, MetricKind::ToolLatency);
     assert_eq!(extension.metrics.global_snapshot().total_tool_calls, 2);
@@ -453,7 +459,7 @@ async fn tool_latency_samples_tracking_at_observer_processing_entry() {
 
 #[tokio::test]
 async fn token_tracking_samples_tracking_at_observer_processing_entry() {
-    let (root, extension, gate, applied) = gated_setup().await;
+    let (root, authority, extension, gate, applied) = gated_setup().await;
     let run = spawn_gated_run(Arc::clone(&extension), &root);
     let session_id = session("session-gate-token");
     let agent_id = agent("agent-gate-token");
@@ -470,7 +476,7 @@ async fn token_tracking_samples_tracking_at_observer_processing_entry() {
     )
     .await;
     wait_entered(entered);
-    reload_tracking(&root, false, true, true).await;
+    reload_tracking(&authority, &root, false, true, true).await;
     release.send(()).expect("release pre-sample turn event");
     wait_applied(&applied, MetricKind::Token);
     assert_eq!(extension.metrics.global_snapshot().total_turns, 1);
@@ -479,7 +485,7 @@ async fn token_tracking_samples_tracking_at_observer_processing_entry() {
 
     // Race 2: sample enabled, disable after sampling; the second event keeps its sample and the
     // third event observes the disabling commit.
-    reload_tracking(&root, true, true, true).await;
+    reload_tracking(&authority, &root, true, true, true).await;
     let (entered, release) = gate.arm(MetricKind::Token, SamplePhase::After);
     publish_turn_completed(
         &root,
@@ -491,7 +497,7 @@ async fn token_tracking_samples_tracking_at_observer_processing_entry() {
     )
     .await;
     wait_entered(entered);
-    reload_tracking(&root, false, true, true).await;
+    reload_tracking(&authority, &root, false, true, true).await;
     release.send(()).expect("release sampled turn event");
     wait_applied(&applied, MetricKind::Token);
     assert_eq!(extension.metrics.global_snapshot().total_turns, 2);
@@ -525,7 +531,7 @@ async fn token_tracking_samples_tracking_at_observer_processing_entry() {
 
 #[tokio::test]
 async fn subagent_tree_samples_tracking_at_observer_processing_entry() {
-    let (root, extension, gate, applied) = gated_setup().await;
+    let (root, authority, extension, gate, applied) = gated_setup().await;
     let run = spawn_gated_run(Arc::clone(&extension), &root);
     let session_id = session("session-gate-tree");
     let parent_id = agent("agent-gate-tree-parent");
@@ -537,7 +543,7 @@ async fn subagent_tree_samples_tracking_at_observer_processing_entry() {
     let (entered, release) = gate.arm(MetricKind::SubagentTree, SamplePhase::Before);
     publish_subagent_spawned(&root, &session_id, &parent_id, &first_child).await;
     wait_entered(entered);
-    reload_tracking(&root, true, true, false).await;
+    reload_tracking(&authority, &root, true, true, false).await;
     release.send(()).expect("release pre-sample spawn event");
     wait_applied(&applied, MetricKind::SubagentTree);
     assert_eq!(
@@ -555,11 +561,11 @@ async fn subagent_tree_samples_tracking_at_observer_processing_entry() {
 
     // Race 2: tree enabled at sample, disabled before aggregation; this event inserts, while the
     // next event observes the disabling commit.
-    reload_tracking(&root, true, true, true).await;
+    reload_tracking(&authority, &root, true, true, true).await;
     let (entered, release) = gate.arm(MetricKind::SubagentTree, SamplePhase::After);
     publish_subagent_spawned(&root, &session_id, &parent_id, &second_child).await;
     wait_entered(entered);
-    reload_tracking(&root, true, true, false).await;
+    reload_tracking(&authority, &root, true, true, false).await;
     release.send(()).expect("release sampled spawn event");
     wait_applied(&applied, MetricKind::SubagentTree);
     assert_eq!(
@@ -598,7 +604,7 @@ async fn subagent_tree_samples_tracking_at_observer_processing_entry() {
 
 #[tokio::test]
 async fn observed_events_are_queryable_through_the_metrics_reader_service() {
-    let root = Scope::new_root(document(valid_section()));
+    let (root, authority) = Scope::new_root_with_config_source(document(valid_section()));
     let extension = Arc::new(ObservabilityExtension::isolated());
     init_and_activate(&extension, &root).await;
     let reader = root
@@ -821,8 +827,7 @@ async fn observed_events_are_queryable_through_the_metrics_reader_service() {
 
     let mut candidate = root.config().document().clone();
     set_log_filter(&mut candidate, "debug");
-    let outcome = root
-        .config_store()
+    let outcome = authority
         .propose_reload(&root, candidate)
         .await
         .expect("valid observability reload commits");
@@ -868,8 +873,7 @@ async fn observed_events_are_queryable_through_the_metrics_reader_service() {
     // leaves the committed snapshot untouched.
     let mut invalid = root.config().document().clone();
     invalid.insert(NAMESPACE.to_string(), json!({ "log_filter": "foo=wat" }));
-    assert!(root
-        .config_store()
+    assert!(authority
         .propose_reload(&root, invalid)
         .await
         .is_err());
@@ -948,15 +952,14 @@ async fn observer_subscriptions_never_backpressure_reliable_producers() {
 
 #[tokio::test]
 async fn invalid_candidates_are_rejected_without_altering_the_active_snapshot() {
-    let root = Scope::new_root(document(valid_section()));
+    let (root, authority) = Scope::new_root_with_config_source(document(valid_section()));
     let extension = ObservabilityExtension::isolated();
     init_and_activate(&extension, &root).await;
     let original_version = root.config().version();
 
     let mut candidate = root.config().document().clone();
     candidate.insert(NAMESPACE.to_string(), json!({ "log_filter": "foo=wat" }));
-    let error = root
-        .config_store()
+    let error = authority
         .propose_reload(&root, candidate)
         .await
         .expect_err("invalid EnvFilter must be rejected");
@@ -973,8 +976,7 @@ async fn invalid_candidates_are_rejected_without_altering_the_active_snapshot() 
 
     let mut candidate = root.config().document().clone();
     candidate.insert(NAMESPACE.to_string(), json!({ "format": "yaml" }));
-    let error = root
-        .config_store()
+    let error = authority
         .propose_reload(&root, candidate)
         .await
         .expect_err("malformed section must be rejected");
@@ -983,8 +985,7 @@ async fn invalid_candidates_are_rejected_without_altering_the_active_snapshot() 
 
     let mut candidate = root.config().document().clone();
     set_log_filter(&mut candidate, "debug");
-    let outcome = root
-        .config_store()
+    let outcome = authority
         .propose_reload(&root, candidate)
         .await
         .expect("valid directive commits");
@@ -1003,7 +1004,7 @@ async fn invalid_candidates_are_rejected_without_altering_the_active_snapshot() 
 
 #[tokio::test]
 async fn partial_reload_keeps_output_settings_pending_and_applies_live_fields() {
-    let root = Scope::new_root(document(valid_section()));
+    let (root, authority) = Scope::new_root_with_config_source(document(valid_section()));
     let extension = Arc::new(ObservabilityExtension::isolated());
     init_and_activate(&extension, &root).await;
 
@@ -1035,8 +1036,7 @@ async fn partial_reload_keeps_output_settings_pending_and_applies_live_fields() 
             "track_subagent_tree": true,
         }),
     );
-    let outcome = root
-        .config_store()
+    let outcome = authority
         .propose_reload(&root, pending)
         .await
         .expect("pending-only partial reload");
@@ -1074,8 +1074,7 @@ async fn partial_reload_keeps_output_settings_pending_and_applies_live_fields() 
             "track_subagent_tree": false,
         }),
     );
-    let outcome = root
-        .config_store()
+    let outcome = authority
         .propose_reload(&root, mixed)
         .await
         .expect("mixed partial reload");
@@ -1170,8 +1169,7 @@ async fn partial_reload_keeps_output_settings_pending_and_applies_live_fields() 
             "track_subagent_tree": false,
         }),
     );
-    let outcome = root
-        .config_store()
+    let outcome = authority
         .propose_reload(&root, reverted)
         .await
         .expect("revert clears pending paths");
@@ -1187,7 +1185,7 @@ async fn partial_reload_keeps_output_settings_pending_and_applies_live_fields() 
 
 #[tokio::test]
 async fn cqc_keeps_hot_fields_live_while_format_and_log_file_stay_restart_required() {
-    let root = Scope::new_root(document(valid_section()));
+    let (root, authority) = Scope::new_root_with_config_source(document(valid_section()));
     let extension = ObservabilityExtension::isolated();
     init_and_activate(&extension, &root).await;
 
@@ -1206,8 +1204,7 @@ async fn cqc_keeps_hot_fields_live_while_format_and_log_file_stay_restart_requir
             "track_subagent_tree": true,
         }),
     );
-    let outcome = root
-        .config_store()
+    let outcome = authority
         .propose_reload(&root, desired)
         .await
         .expect("mixed hot and restart-required reload");
@@ -1242,7 +1239,7 @@ async fn cqc_keeps_hot_fields_live_while_format_and_log_file_stay_restart_requir
 
 #[tokio::test]
 async fn output_setting_restart_equivalence_is_schema_default_normalized() {
-    let root = Scope::new_root(ConfigDocument::new());
+    let (root, authority) = Scope::new_root_with_config_source(ConfigDocument::new());
     let extension = ObservabilityExtension::isolated();
     init_and_activate(&extension, &root).await;
     assert_eq!(
@@ -1268,8 +1265,7 @@ async fn output_setting_restart_equivalence_is_schema_default_normalized() {
         NAMESPACE.to_string(),
         json!({ "log_filter": "info", "format": "compact" }),
     );
-    let outcome = root
-        .config_store()
+    let outcome = authority
         .propose_reload(&root, added.clone())
         .await
         .expect("explicit defaults are not restart-pending");
@@ -1288,8 +1284,7 @@ async fn output_setting_restart_equivalence_is_schema_default_normalized() {
     assert_eq!(root.config().document(), &added);
 
     // Removing the section again restores the same normalized defaults.
-    let outcome = root
-        .config_store()
+    let outcome = authority
         .propose_reload(&root, ConfigDocument::new())
         .await
         .expect("removing the section is not restart-pending");
@@ -1305,8 +1300,7 @@ async fn output_setting_restart_equivalence_is_schema_default_normalized() {
         NAMESPACE.to_string(),
         json!({ "log_file": null }),
     );
-    let outcome = root
-        .config_store()
+    let outcome = authority
         .propose_reload(&root, null_log.clone())
         .await
         .expect("omitted and null log_file are equivalent");
@@ -1322,8 +1316,7 @@ async fn output_setting_restart_equivalence_is_schema_default_normalized() {
         NAMESPACE.to_string(),
         json!({ "log_file": null, "unheard_of": { "nested": true } }),
     );
-    let outcome = root
-        .config_store()
+    let outcome = authority
         .propose_reload(&root, unknown_key.clone())
         .await
         .expect("unknown keys do not affect restart equivalence");
@@ -1364,6 +1357,10 @@ async fn presentation_requires_exact_complete_source_and_pending_evidence() {
         .find(|metadata| metadata.key().name() == "observability.format")
         .expect("format presentation metadata")
         .clone();
+    assert_eq!(
+        metadata.syntax(),
+        Some(InputSyntax::Enum(&["compact", "pretty", "json"]))
+    );
     let snapshot = root.config();
     let source = SourceFlags {
         file: true,
@@ -1407,14 +1404,18 @@ async fn presentation_requires_exact_complete_source_and_pending_evidence() {
     let row = rows.first().expect("safe format row");
     assert!(matches!(
         &row.default,
-        Disclosure::Known(Some(value)) if value.as_str() == "compact"
+        Disclosure::Known(Some(value)) if value.as_str() == "\"compact\""
     ));
     assert!(matches!(
         &row.effective,
-        Disclosure::Known(value) if value.as_str() == "json"
+        Disclosure::Known(value) if value.as_str() == "\"json\""
     ));
     assert!(matches!(&row.apply, Disclosure::Known(ApplyTiming::Restart)));
-    assert!(matches!(&row.pending, Disclosure::Known(true)));
+    assert!(matches!(&row.pending, Disclosure::Withheld));
+    assert!(matches!(
+        &row.origin,
+        Disclosure::Withheld
+    ));
     assert!(matches!(
         &row.source,
         Disclosure::Known(flags) if *flags == source
@@ -1446,10 +1447,24 @@ async fn presentation_requires_exact_complete_source_and_pending_evidence() {
         .dispatch(&root)
         .await
         .expect("pinned presentation dispatch");
-    assert!(
-        rows.is_empty(),
-        "mismatched snapshot evidence must not disclose config-derived rows"
+    assert_eq!(
+        rows.len(),
+        1,
+        "incomplete mismatch evidence yields only the source-independent default row"
     );
+    let row = rows.first().expect("default-only row");
+    assert!(matches!(
+        &row.default,
+        Disclosure::Known(Some(value)) if value.as_str() == "\"compact\""
+    ));
+    assert!(
+        matches!(&row.effective, Disclosure::Withheld),
+        "mismatched snapshot evidence must not disclose config-derived effective values"
+    );
+    assert!(matches!(&row.apply, Disclosure::Withheld));
+    assert!(matches!(&row.pending, Disclosure::Withheld));
+    assert!(matches!(&row.origin, Disclosure::Withheld));
+    assert!(matches!(&row.source, Disclosure::Withheld));
 }
 
 #[tokio::test]
@@ -1457,7 +1472,7 @@ async fn log_file_restart_equivalence_is_lexical_and_never_opens_pending_sinks()
     let dir = tempfile::tempdir().expect("tempdir");
     let active_log = dir.path().join("observability.log");
     let active_value = active_log.to_string_lossy().to_string();
-    let root = Scope::new_root(document(json!({
+    let (root, authority) = Scope::new_root_with_config_source(document(json!({
         "log_filter": "info",
         "format": "compact",
         "log_file": active_value,
@@ -1490,8 +1505,7 @@ async fn log_file_restart_equivalence_is_lexical_and_never_opens_pending_sinks()
         .and_then(serde_json::Value::as_object_mut)
         .expect("observability section")
         .insert("log_file".to_string(), json!(equivalent));
-    let outcome = root
-        .config_store()
+    let outcome = authority
         .propose_reload(&root, equivalent_document)
         .await
         .expect("lexically equal spelling is not restart-pending");
@@ -1516,8 +1530,7 @@ async fn log_file_restart_equivalence_is_lexical_and_never_opens_pending_sinks()
         .and_then(serde_json::Value::as_object_mut)
         .expect("observability section")
         .insert("log_file".to_string(), json!(pending_log.to_string_lossy()));
-    let outcome = root
-        .config_store()
+    let outcome = authority
         .propose_reload(&root, pending_document)
         .await
         .expect("a differing log path is restart-pending");
@@ -1546,8 +1559,7 @@ async fn log_file_restart_equivalence_is_lexical_and_never_opens_pending_sinks()
     );
 
     // Re-proposing the active document clears the pending path without a new version.
-    let outcome = root
-        .config_store()
+    let outcome = authority
         .propose_reload(&root, root.config().document().clone())
         .await
         .expect("reverting clears pending paths");
@@ -1593,8 +1605,7 @@ async fn log_file_restart_equivalence_is_lexical_and_never_opens_pending_sinks()
             .and_then(serde_json::Value::as_object_mut)
             .expect("observability section")
             .insert("log_file".to_string(), json!(alias.to_string_lossy()));
-        let outcome = root
-            .config_store()
+        let outcome = authority
             .propose_reload(&root, alias_document)
             .await
             .expect("a symlink alias is restart-pending");
@@ -2027,7 +2038,8 @@ async fn checkpoint_drains_queued_observers_and_restores_the_complete_metrics_st
     assert_eq!(payload, repeated);
 
     // Two-phase restore into a fresh extension: prepare performs no live mutation.
-    let restored_root = Scope::new_root(checkpoint_document());
+    let (restored_root, restored_authority) =
+        Scope::new_root_with_config_source(checkpoint_document());
     let restored = Arc::new(ObservabilityExtension::isolated());
     init_and_activate(&restored, &restored_root).await;
     let restored_participant = checkpoint_participant(&restored);
@@ -2114,8 +2126,7 @@ async fn checkpoint_drains_queued_observers_and_restores_the_complete_metrics_st
     };
     let mut candidate = restored_root.config().document().clone();
     set_log_filter(&mut candidate, "debug");
-    let outcome = restored_root
-        .config_store()
+    let outcome = restored_authority
         .propose_reload(&restored_root, candidate)
         .await
         .expect("post-restore reload");

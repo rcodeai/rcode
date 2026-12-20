@@ -18,10 +18,10 @@ use rcode_core::{
     TOPIC_CONFIG_RESTART_REQUIRED,
 };
 use rcode_protocol::{
-    classify_command_name, complete_input_with_catalog, operation_message_kinds, topics,
-    ActivityCompletionPermit, ActivityCompletedEvent, ActivityStatus, CommandCaller,
+    classify_command_name, complete_input_with_catalog_and_raw_syntax, operation_message_kinds,
+    topics, ActivityCompletionPermit, ActivityCompletedEvent, ActivityStatus, CommandCaller,
     CommandCompletionContext, CommandConfirmation, CommandContext, CommandKind, CommandRegistry,
-    FrontendPresentationEvent, LlmResponseChunkEvent, LlmResponseCompletedEvent, MetricsReader,
+    CommandTerminal, FrontendPresentationEvent, LlmResponseChunkEvent, LlmResponseCompletedEvent, MetricsReader,
     ModelCatalogSnapshot, ModelCatalogUpdatedEvent, ModelFieldPatch, ModelSpec, OperationContext,
     OperationId, OperationIdIssuer, OperationMessage, OperationReloader, OperationResult,
     OperationSource, ProviderModelInfo, ProviderRegistry, RegisteredCommand,
@@ -1607,9 +1607,20 @@ async fn command_complete(scope: &Scope, params: Value) -> Result<Value, RpcErro
     let completion = if input_targets_caller(&registry, &input) {
         let inputs = registry.command_inputs(scope, &input).await;
         let sources = inputs.completion_sources(&input);
-        complete_input_with_catalog(&input, cursor, &specs, &context, &sources, &catalog)
+        let raw_syntax = inputs.raw_syntax_sources(&input).collect::<Vec<_>>();
+        complete_input_with_catalog_and_raw_syntax(
+            &input,
+            cursor,
+            &specs,
+            &context,
+            &sources,
+            &raw_syntax,
+            &catalog,
+        )
     } else {
-        complete_input_with_catalog(&input, cursor, &specs, &context, &[], &catalog)
+        complete_input_with_catalog_and_raw_syntax(
+            &input, cursor, &specs, &context, &[], &[], &catalog,
+        )
     };
     serde_json::to_value(completion).map_err(|_| RpcError::internal())
 }
@@ -1698,6 +1709,10 @@ async fn command_execute(
             if caller_turn.is_none() || state.caller.is_disconnected() {
                 return Err(fixed_value_error());
             }
+            let reload_terminal = prepared.terminal() == CommandTerminal::Reload;
+            if reload_terminal && scope.service::<dyn OperationReloader>().is_none() {
+                return Err(fixed_value_error());
+            }
             let command_name =
                 registered_caller_command_name(&registry, &input).ok_or_else(fixed_value_error)?;
             let is_preview = confirmation == CommandConfirmation::Preview;
@@ -1721,8 +1736,14 @@ async fn command_execute(
                     return Err(fixed_value_error());
                 }
             }
+            let (issued_operation_id, operation) = if reload_terminal {
+                let (operation_id, operation) = operation_context(scope, state.source)?;
+                (Some(operation_id), Some(operation))
+            } else {
+                (None, None)
+            };
             let result = match registry
-                .execute_caller(scope, &mut caller, &context, prepared)
+                .execute_caller(scope, &mut caller, operation, &context, prepared)
                 .await
             {
                 Ok(result) => result,
@@ -1731,7 +1752,10 @@ async fn command_execute(
                         caller.discard_confirmation();
                         state.caller.clear_preview();
                     }
-                    return Err(fixed_value_error());
+                    return Err(match issued_operation_id.as_ref() {
+                        Some(operation_id) => RpcError::operation_failed(Some(operation_id)),
+                        None => fixed_value_error(),
+                    });
                 }
             };
             let has_pending = caller.has_confirmation();
@@ -1764,7 +1788,18 @@ async fn command_execute(
                 }
                 None
             };
+            if reload_terminal && result.output.is_error {
+                if let Some(operation_id) = result.operation_id.as_ref() {
+                    let operation_id = issued_operation_id.as_ref().unwrap_or(operation_id);
+                    return Err(RpcError::operation_failed(Some(operation_id)));
+                }
+            }
             if let Some(operation_id) = result.operation_id {
+                let operation_id = if reload_terminal {
+                    issued_operation_id.unwrap_or(operation_id)
+                } else {
+                    operation_id
+                };
                 serde_json::to_value(OperationResult {
                     operation_id,
                     outcome: result.output,

@@ -1,7 +1,7 @@
 use super::*;
 use crate::config::SharedFrontendTemplates;
 use async_trait::async_trait;
-use rcode_core::{ConfigDocument, ScopeFilter};
+use rcode_core::{ConfigDocument, ConfigSourceAuthority, ScopeFilter};
 use rcode_protocol::{
     operation_message_kinds,
     ActivityStatus, AgentId, CommandFeedback, CommandInvocation, CommandKind, CommandOutput, CommandSpec,
@@ -1321,6 +1321,7 @@ impl StatusBarItemProvider for TestStatus {
 
 struct Harness {
     scope: Scope,
+    authority: ConfigSourceAuthority,
     state: Arc<Mutex<CliState>>,
     controller: Arc<TestController>,
     log: Arc<Mutex<SurfaceLog>>,
@@ -1374,7 +1375,7 @@ impl Harness {
         };
         let document =
             frontend_config_document(&config, &SharedFrontendTemplates::default());
-        let scope = Scope::new_root(document);
+        let (scope, authority) = Scope::new_root_with_config_source(document);
         let controller = Arc::new(TestController {
             scope: scope.clone(),
             created_event_mode: Mutex::new(CreationEventMode::Matching),
@@ -1443,7 +1444,7 @@ impl Harness {
                 break view;
             }
         };
-        Self { scope, state, controller, log, input, views, task, initial, config_frozen: false }
+        Self { scope, authority, state, controller, log, input, views, task, initial, config_frozen: false }
     }
 
     fn send(&self, input: &str) {
@@ -1604,8 +1605,7 @@ impl Harness {
             turn_footer,
         };
         let document = frontend_config_document(&config, &shared);
-        self.scope
-            .config_store()
+        self.authority
             .propose_reload(&self.scope, document)
             .await
             .expect("status templates reload");
@@ -1634,8 +1634,7 @@ impl Harness {
             )
         };
         let document = frontend_config_document(&config, &shared);
-        self.scope
-            .config_store()
+        self.authority
             .propose_reload(&self.scope, document)
             .await
             .expect("history file reloads");
@@ -2351,7 +2350,7 @@ async fn hot_directory_switch_does_not_migrate_state_or_change_focus() {
     let config = CliConfig { local_state_dir: second.clone(), ..CliConfig::default() };
     let document =
         frontend_config_document(&config, &SharedFrontendTemplates::default());
-    harness.scope.config_store().propose_reload(&harness.scope, document).await.expect("directory reload commits");
+    harness.authority.propose_reload(&harness.scope, document).await.expect("directory reload commits");
     let view = harness.next_view(|view| view.local_state_dir == second).await;
     assert_eq!(view.focused, Some(a.session_id));
     assert_eq!(std::fs::read(state_file(&second)).expect("incoming remains").as_slice(), incoming);
@@ -4677,6 +4676,7 @@ impl GenericHistoryInputCaller {
                                 },
                                 cardinality: rcode_protocol::CommandArgCardinality::Required,
                                 candidate_source: None,
+                                raw_syntax: None,
                             },
                             rcode_protocol::CommandArgSpec {
                                 name: "field".to_string(),
@@ -4687,12 +4687,14 @@ impl GenericHistoryInputCaller {
                                         key: source_key.to_string(),
                                     },
                                 ),
+                                raw_syntax: None,
                             },
                             rcode_protocol::CommandArgSpec {
                                 name: "value".to_string(),
                                 kind: rcode_protocol::CommandArgKind::RawRemainder,
                                 cardinality: rcode_protocol::CommandArgCardinality::Required,
                                 candidate_source: None,
+                                raw_syntax: None,
                             },
                         ],
                         options: Vec::new(),
@@ -4780,6 +4782,7 @@ impl rcode_protocol::CallerCommand for GenericHistoryInputCaller {
         &self,
         _scope: &Scope,
         _caller: &mut rcode_protocol::CommandCaller,
+        _operation: Option<rcode_protocol::OperationContext>,
         _context: &rcode_protocol::CommandContext,
         _invocation: &CommandInvocation,
     ) -> rcode_core::CoreResult<rcode_protocol::CallerCommandResult> {
@@ -4828,6 +4831,7 @@ fn generic_confirmation_spec() -> CommandSpec {
                         },
                         cardinality: rcode_protocol::CommandArgCardinality::Required,
                         candidate_source: None,
+                        raw_syntax: None,
                     }],
                     options: Vec::new(),
                     input_policy: None,
@@ -4866,6 +4870,7 @@ impl rcode_protocol::CallerCommand for GenericConfirmationCommand {
         &self,
         _scope: &rcode_core::Scope,
         caller: &mut rcode_protocol::CommandCaller,
+        _operation: Option<rcode_protocol::OperationContext>,
         _context: &rcode_protocol::CommandContext,
         invocation: &CommandInvocation,
     ) -> rcode_core::CoreResult<rcode_protocol::CallerCommandResult> {
@@ -5311,12 +5316,13 @@ async fn missing_root_registry_keeps_fallback_command_completion() {
     );
 
     ui.refresh_command_view().expect("fallback command view builds");
-    for fallback in ["/new", "/session", "/model", "/reload"] {
+    for fallback in ["/new", "/session", "/model"] {
         assert!(
             ui.command_view.specs().iter().any(|spec| spec.name == fallback),
             "fallback descriptor missing for {fallback}"
         );
     }
+    assert!(!ui.command_view.specs().iter().any(|spec| spec.name == "/reload"));
     assert!(!ui.command_view.specs().iter().any(|spec| spec.name == "/config"));
     assert!(parse("/config status", ui.command_view.specs()).is_err());
     assert!(!ui.command_view.is_registered_spelling("/config"));

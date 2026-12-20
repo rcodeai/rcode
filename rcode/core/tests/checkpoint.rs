@@ -8,10 +8,10 @@
 use async_trait::async_trait;
 use rcode_core::{
     CheckpointBackend, CheckpointData, CheckpointParticipant, CheckpointParticipation,
-    CheckpointStaging, ConfigDocument, CoreError, CoreResult, DeliveryMode, Engine, EngineBuilder,
-    EventReceiver, EventTopic, Extension, InMemoryCheckpointBackend, ParticipantSnapshot,
-    PreparedRestore, QuiescePhase, Scope, ScopeFilter, CHECKPOINT_FORMAT_VERSION,
-    ROOT_PARTICIPANT_ID,
+    CheckpointStaging, ConfigDocument, ConfigSourceAuthority, CoreError, CoreResult, DeliveryMode,
+    Engine, EngineBuilder, EventReceiver, EventTopic, Extension, InMemoryCheckpointBackend,
+    ParticipantSnapshot, PreparedRestore, QuiescePhase, Scope, ScopeFilter,
+    CHECKPOINT_FORMAT_VERSION, ROOT_PARTICIPANT_ID,
 };
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -723,6 +723,7 @@ impl Extension for LateRunExtension {
 struct ObserverPanicExtension {
     name: &'static str,
     log: Log,
+    authority: Arc<Mutex<Option<ConfigSourceAuthority>>>,
 }
 
 impl ObserverPanicExtension {
@@ -730,6 +731,7 @@ impl ObserverPanicExtension {
         Self {
             name,
             log: Arc::clone(log),
+            authority: Arc::new(Mutex::new(None)),
         }
     }
 }
@@ -742,6 +744,11 @@ impl Extension for ObserverPanicExtension {
 
     fn checkpoint_participation(&self) -> CheckpointParticipation {
         CheckpointParticipation::Stateless
+    }
+
+    fn bind_config_source(&self, authority: ConfigSourceAuthority) -> CoreResult<()> {
+        *self.authority.lock().expect("authority slot poisoned") = Some(authority);
+        Ok(())
     }
 
     async fn init(&self, scope: &Scope) -> CoreResult<()> {
@@ -757,7 +764,13 @@ impl Extension for ObserverPanicExtension {
         record(&self.log, format!("run:{}", self.name));
         let mut desired = ConfigDocument::new();
         desired.insert("boom".to_string(), serde_json::json!(true));
-        let result = scope.config_store().propose_reload(&scope, desired).await;
+        let authority = self
+            .authority
+            .lock()
+            .expect("authority slot poisoned")
+            .clone()
+            .expect("source authority bound before run");
+        let result = authority.propose_reload(&scope, desired).await;
         let outcome = match result {
             Err(CoreError::ConfigObserverPanicked { observer_id, version }) => {
                 format!("panicked:{observer_id}:{version}")
@@ -3451,6 +3464,7 @@ async fn panicking_config_observer_force_cancels_work_and_skips_checkpointing() 
         base_builder()
             .register(ObserverPanicExtension::new("observer", &log))
             .unwrap()
+            .with_config_source_coordinator("observer")
             .build()
             .unwrap(),
         backend.clone(),

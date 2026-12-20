@@ -631,8 +631,7 @@ async fn retry_uses_recorded_effective_limits_after_reload() {
     reloaded.max_retries = 5;
     reloaded.tool_batch_timeout_ms = 100;
     harness
-        .root
-        .config_store()
+        .config_source
         .propose_reload(&harness.root, config_document(&reloaded))
         .await
         .expect("valid reload must commit");

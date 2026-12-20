@@ -13,8 +13,9 @@
 use super::*;
 use rcode_config_contract::{
     ApplyTiming, BindingGraph, BindingRegistry, Disclosure, EvidenceSet, FieldSourceEvidence,
-    PendingObservation, PersistenceSensitivity, PresentationBatch, PresentationEvidence,
-    PresentationInput, PresentationMetadata, PresentationRequest, PresentationView, SourceFlags,
+    InputSyntax, PendingObservation, PersistenceSensitivity, PresentationBatch,
+    PresentationEvidence, PresentationInput, PresentationMetadata, PresentationRequest,
+    PresentationView, ProtectedEntry, SourceFlags,
 };
 use crate::checkpoint::SessionStoreCheckpointParticipant;
 use crate::common::{recovery_binds_history, recovery_is_monotonic_progress};
@@ -27,9 +28,9 @@ use crate::locks::shared_session_gate;
 use crate::runtime::{HotSettings, StoreRuntime};
 use rcode_core::{
     CheckpointParticipant, ConfigDocument, ConfigPath, ConfigReloadStatus, ConfigResolutionContext,
-    ConfigValidationPayload, CoreError, CoreResult, EventEnvelope, EventReceiver, Extension,
-    HookOutcome, Scope, ScopeFilter, HOOK_CONFIG_VALIDATE, TOPIC_CONFIG_RELOADED,
-    TOPIC_CONFIG_RESTART_REQUIRED,
+    ConfigSourceAuthority, ConfigValidationPayload, CoreError, CoreResult, EventEnvelope,
+    EventReceiver, Extension, HookOutcome, Scope, ScopeFilter, HOOK_CONFIG_VALIDATE,
+    TOPIC_CONFIG_RELOADED, TOPIC_CONFIG_RESTART_REQUIRED,
 };
 use rcode_protocol::{
     agent_history_binding_bytes, project_turn_status_value, AgentArtifactSnapshot, AgentId,
@@ -62,6 +63,7 @@ use std::time::Duration;
 
 struct Harness {
     scope: Scope,
+    authority: ConfigSourceAuthority,
     extension: Arc<SessionStoreExtension>,
     store: Arc<dyn SessionStore>,
 }
@@ -170,23 +172,23 @@ async fn start_extension(extension: &SessionStoreExtension, scope: &Scope) -> Co
 }
 
 async fn setup_document(initial: ConfigDocument) -> Harness {
-    let scope = Scope::new_root(initial);
+    let (scope, authority) = Scope::new_root_with_config_source(initial);
     let extension = Arc::new(SessionStoreExtension::new());
     start_extension(&extension, &scope).await.expect("extension startup");
     let store = scope
         .require_service::<dyn SessionStore>()
         .expect("SessionStore service registered");
-    Harness { scope, extension, store }
+    Harness { scope, authority, extension, store }
 }
 
 async fn setup_with_home(config: SessionStoreConfig, home: HomeReader) -> Harness {
-    let scope = Scope::new_root(document(&config));
+    let (scope, authority) = Scope::new_root_with_config_source(document(&config));
     let extension = Arc::new(SessionStoreExtension::with_home_reader(home));
     start_extension(&extension, &scope).await.expect("extension startup");
     let store = scope
         .require_service::<dyn SessionStore>()
         .expect("SessionStore service registered");
-    Harness { scope, extension, store }
+    Harness { scope, authority, extension, store }
 }
 
 fn make_presentation_batch(
@@ -2251,9 +2253,28 @@ async fn config_contract_preserves_required_defaults_safe_evidence_and_restart_c
         .into_iter()
         .collect()
     );
+    let syntax_for = |name: &str| {
+        metadata
+            .iter()
+            .find(|item| item.key().name() == name)
+            .expect("presentation metadata")
+            .syntax()
+    };
+    assert_eq!(
+        syntax_for("session_store.backend"),
+        Some(InputSyntax::Enum(&["memory", "jsonl"]))
+    );
+    assert_eq!(
+        syntax_for("session_store.fsync_on_append"),
+        Some(InputSyntax::Bool)
+    );
+    assert_eq!(syntax_for("session_store.max_messages_per_context"), None);
 
     let backend_path = ConfigPath::new([CONFIG_NAMESPACE, "backend"]).expect("backend path");
     let data_dir_path = ConfigPath::new([CONFIG_NAMESPACE, "data_dir"]).expect("data_dir path");
+    assert!(graph
+        .select_protected_entries(&[])
+        .contains(&ProtectedEntry { path: data_dir_path.clone(), subtree: false }));
     let backend_restart = graph
         .restart_declaration_for_path(&backend_path)
         .expect("backend restart comparator");
@@ -2352,14 +2373,14 @@ async fn config_contract_preserves_required_defaults_safe_evidence_and_restart_c
     let max_row = max_rows.first().expect("message-limit row");
     assert!(matches!(
         &max_row.default,
-        Disclosure::Known(Some(value)) if value.as_str() == "unlimited"
+        Disclosure::Known(Some(value)) if value.as_str() == "absent"
     ));
     assert!(matches!(
         &max_row.effective,
-        Disclosure::Known(value) if value.as_str() == "unlimited"
+        Disclosure::Known(value) if value.as_str() == "absent"
     ));
     assert_eq!(max_row.apply, Disclosure::Known(ApplyTiming::NextUse));
-    assert_eq!(max_row.pending, Disclosure::Known(false));
+    assert_eq!(max_row.pending, Disclosure::Known(None));
     assert_eq!(
         max_row.source,
         Disclosure::Known(SourceFlags {
@@ -2389,7 +2410,7 @@ async fn config_contract_preserves_required_defaults_safe_evidence_and_restart_c
         Disclosure::Known(value) if value.as_str() == "false"
     ));
     assert_eq!(fsync_row.apply, Disclosure::Known(ApplyTiming::NextUse));
-    assert_eq!(fsync_row.pending, Disclosure::Known(false));
+    assert_eq!(fsync_row.pending, Disclosure::Known(None));
     assert_eq!(
         fsync_row.source,
         Disclosure::Known(SourceFlags {
@@ -2410,7 +2431,7 @@ async fn config_contract_preserves_required_defaults_safe_evidence_and_restart_c
     assert!(matches!(&backend_row.default, Disclosure::Known(None)));
     assert!(matches!(
         &backend_row.effective,
-        Disclosure::Known(value) if value.as_str() == "memory"
+        Disclosure::Known(value) if value.as_str() == "\"memory\""
     ));
     assert_eq!(backend_row.apply, Disclosure::Known(ApplyTiming::Restart));
     assert_eq!(backend_metadata.field_closure().len(), 1);
@@ -2418,7 +2439,7 @@ async fn config_contract_preserves_required_defaults_safe_evidence_and_restart_c
         backend_metadata.field_closure()[0].path().segments(),
         &[CONFIG_NAMESPACE, "backend"]
     );
-    assert_eq!(backend_row.pending, Disclosure::Known(false));
+    assert_eq!(backend_row.pending, Disclosure::Known(None));
     assert_eq!(
         backend_row.source,
         Disclosure::Known(SourceFlags {
@@ -4771,8 +4792,8 @@ async fn config_validation_requires_section_and_fields_and_defers_topology_chang
     assert!(scope.config_store().pending_restart_paths().is_empty());
 
     // A missing section is rejected by the hook (`STR-ACC-04`).
-    let error = scope
-        .config_store()
+    let error = harness
+        .authority
         .propose_reload(&scope, ConfigDocument::new())
         .await
         .expect_err("missing section rejected");
@@ -4785,8 +4806,8 @@ async fn config_validation_requires_section_and_fields_and_defers_topology_chang
         json!({"backend": "sqlite", "fsync_on_append": false}),
         json!({"backend": "memory", "fsync_on_append": false, "data_dir": {"bad": true}}),
     ] {
-        let error = scope
-            .config_store()
+        let error = harness
+            .authority
             .propose_reload(&scope, raw_document(section))
             .await
             .expect_err("invalid section rejected");
@@ -4799,8 +4820,8 @@ async fn config_validation_requires_section_and_fields_and_defers_topology_chang
     let mut switched = memory_config();
     switched.backend = StoreBackend::Jsonl;
     switched.data_dir = Some(PathBuf::from("deferred-jsonl"));
-    let outcome = scope
-        .config_store()
+    let outcome = harness
+        .authority
         .propose_reload(&scope, document(&switched))
         .await
         .expect("valid topology change is pending");
@@ -4812,8 +4833,8 @@ async fn config_validation_requires_section_and_fields_and_defers_topology_chang
     // A data_dir-only change with the active Memory backend is pending as well.
     let mut moved = memory_config();
     moved.data_dir = Some(PathBuf::from("deferred-data-dir"));
-    let outcome = scope
-        .config_store()
+    let outcome = harness
+        .authority
         .propose_reload(&scope, document(&moved))
         .await
         .expect("valid data_dir change is pending");
@@ -4848,8 +4869,8 @@ async fn config_validation_requires_section_and_fields_and_defers_topology_chang
     // Reverting the topology to the active values clears pending paths; the hot field applies.
     let mut hot = memory_config();
     hot.max_messages_per_context = Some(2);
-    let outcome = scope
-        .config_store()
+    let outcome = harness
+        .authority
         .propose_reload(&scope, document(&hot))
         .await
         .expect("valid hot reload");
@@ -4883,8 +4904,8 @@ async fn partial_reload_keeps_effective_store_and_applies_hot_fields() {
     topology.data_dir = Some(pending_data_dir.clone());
 
     // Pending-only reload: no effective change, no version bump, no JSONL initialization.
-    let outcome = scope
-        .config_store()
+    let outcome = harness
+        .authority
         .propose_reload(&scope, document(&topology))
         .await
         .expect("valid topology change is pending");
@@ -4936,8 +4957,8 @@ async fn partial_reload_keeps_effective_store_and_applies_hot_fields() {
     // A valid hot change alongside the pending topology applies to the effective snapshot.
     let mut hot = topology.clone();
     hot.max_messages_per_context = Some(2);
-    let outcome = scope
-        .config_store()
+    let outcome = harness
+        .authority
         .propose_reload(&scope, document(&hot))
         .await
         .expect("desired schema with changed topology and hot field is valid");
@@ -4996,8 +5017,8 @@ async fn partial_reload_keeps_effective_store_and_applies_hot_fields() {
     // Reverting topology to the active values clears pending paths without a version bump.
     let mut reverted = memory_config();
     reverted.max_messages_per_context = Some(2);
-    let outcome = scope
-        .config_store()
+    let outcome = harness
+        .authority
         .propose_reload(&scope, document(&reverted))
         .await
         .expect("reverting pending topology");
@@ -5031,8 +5052,8 @@ async fn jsonl_data_dir_change_is_pending_restart() {
     let elsewhere = temp.path().join("elsewhere");
     let mut moved = initial.clone();
     moved.data_dir = Some(elsewhere.clone());
-    let outcome = scope
-        .config_store()
+    let outcome = harness
+        .authority
         .propose_reload(&scope, document(&moved))
         .await
         .expect("valid data_dir change is pending");
@@ -5086,8 +5107,8 @@ async fn normalized_restart_comparators_apply_representation_only_changes() {
     // Omitted `data_dir` and explicit `null` normalize to the same `None`.
     let mut explicit_null = section.clone();
     explicit_null.insert("data_dir".to_string(), Value::Null);
-    let outcome = scope
-        .config_store()
+    let outcome = harness
+        .authority
         .propose_reload(&scope, raw_document(Value::Object(explicit_null)))
         .await
         .expect("explicit null data_dir is representation-only");
@@ -5100,8 +5121,8 @@ async fn normalized_restart_comparators_apply_representation_only_changes() {
     assert!(try_recv(&mut restart).await.is_none(), "equivalent paths must not be pending");
 
     // Removing the explicit `null` applies again as a representation-only change.
-    let outcome = scope
-        .config_store()
+    let outcome = harness
+        .authority
         .propose_reload(&scope, raw_document(Value::Object(section.clone())))
         .await
         .expect("removing explicit null is representation-only");
@@ -5114,8 +5135,8 @@ async fn normalized_restart_comparators_apply_representation_only_changes() {
     // Unknown-key-only changes that leave backend/data_dir normalized-equal also apply.
     let mut extended = section.clone();
     extended.insert("future_option".to_string(), json!({"nested": [1, 2, 3]}));
-    let outcome = scope
-        .config_store()
+    let outcome = harness
+        .authority
         .propose_reload(&scope, raw_document(Value::Object(extended)))
         .await
         .expect("unknown key is representation-only");
@@ -5157,8 +5178,8 @@ async fn data_dir_comparator_is_lexical_and_performs_no_io() {
     // A trailing separator is lexically equal, so it applies without a pending path.
     let mut version = 1;
     let trailing = PathBuf::from(format!("{}{}", data_dir.display(), std::path::MAIN_SEPARATOR));
-    let outcome = scope
-        .config_store()
+    let outcome = harness
+        .authority
         .propose_reload(&scope, document(&jsonl_config(&trailing)))
         .await
         .expect("trailing separator is representation-only");
@@ -5191,8 +5212,8 @@ async fn data_dir_comparator_is_lexical_and_performs_no_io() {
         let separator = std::path::MAIN_SEPARATOR;
         let (prefix, name) = raw.rsplit_once(separator).expect("data_dir has a parent");
         let redundant = PathBuf::from(format!("{prefix}{separator}{separator}{name}"));
-        let outcome = scope
-            .config_store()
+        let outcome = harness
+            .authority
             .propose_reload(&scope, document(&jsonl_config(&redundant)))
             .await
             .expect("redundant separators are representation-only");
@@ -5210,8 +5231,8 @@ async fn data_dir_comparator_is_lexical_and_performs_no_io() {
     {
         let alias = temp.path().join("alias-store");
         std::os::unix::fs::symlink(&data_dir, &alias).expect("symlink alias");
-        let outcome = scope
-            .config_store()
+        let outcome = harness
+            .authority
             .propose_reload(&scope, document(&jsonl_config(&alias)))
             .await
             .expect("symlink alias is a lexical difference");
@@ -5229,8 +5250,8 @@ async fn data_dir_comparator_is_lexical_and_performs_no_io() {
 
     // A nonexistent lexically different path is pending: canonicalization or stat would fail.
     let missing = data_dir.join("..").join("nonexistent-store");
-    let outcome = scope
-        .config_store()
+    let outcome = harness
+        .authority
         .propose_reload(&scope, document(&jsonl_config(&missing)))
         .await
         .expect("nonexistent paths compare without filesystem I/O");
@@ -5254,8 +5275,8 @@ async fn data_dir_comparator_is_lexical_and_performs_no_io() {
     );
 
     // A comparator-equivalent spelling clears the pending path while the store keeps serving.
-    let outcome = scope
-        .config_store()
+    let outcome = harness
+        .authority
         .propose_reload(&scope, document(&jsonl_config(&data_dir)))
         .await
         .expect("reverting to a comparator-equivalent spelling");
@@ -5309,8 +5330,8 @@ async fn home_availability_does_not_block_hot_reload() {
     available.store(false, Ordering::SeqCst);
     let mut hot = config;
     hot.max_messages_per_context = Some(2);
-    let outcome = scope
-        .config_store()
+    let outcome = harness
+        .authority
         .propose_reload(&scope, document(&hot))
         .await
         .expect("hot reload does not re-resolve home");
@@ -5352,8 +5373,8 @@ async fn jsonl_hot_reload_applies_compaction() {
     let mut hot = initial;
     hot.max_messages_per_context = Some(2);
     hot.fsync_on_append = true;
-    let outcome = scope
-        .config_store()
+    let outcome = harness
+        .authority
         .propose_reload(&scope, document(&hot))
         .await
         .expect("valid hot reload");
@@ -5412,8 +5433,8 @@ async fn memory_hot_reload_applies_pruning() {
 
     let mut hot = memory_config();
     hot.max_messages_per_context = Some(3);
-    let outcome = scope
-        .config_store()
+    let outcome = harness
+        .authority
         .propose_reload(&scope, document(&hot))
         .await
         .expect("valid hot reload");

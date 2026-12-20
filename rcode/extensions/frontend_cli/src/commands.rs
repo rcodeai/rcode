@@ -1,7 +1,7 @@
 //! Local slash-command parsing (`CLI-ACC-01`).
 
 use rcode_core::CoreResult;
-use rcode_command_contract::{model_command_spec, new_command_spec, reload_command_spec};
+use rcode_command_contract::{model_command_spec, new_command_spec};
 #[cfg(test)]
 use rcode_command_contract::new_session_arguments;
 use rcode_protocol::{
@@ -441,7 +441,6 @@ fn fallback_command_specs() -> Vec<CommandSpec> {
         ),
         new_command_spec(),
         model_command_spec(),
-        reload_command_spec(),
     ]
 }
 
@@ -515,6 +514,7 @@ fn subagent_command_spec() -> CommandSpec {
                 candidate_source: Some(CommandCandidateSource::Context {
                     key: "subagent_id".to_string(),
                 }),
+                raw_syntax: None,
             }],
         ],
     );
@@ -537,6 +537,7 @@ fn tools_command_spec() -> CommandSpec {
                 candidate_source: Some(CommandCandidateSource::Context {
                     key: TOOL_EXECUTION_COMPLETION_KEY.to_string(),
                 }),
+                raw_syntax: None,
             }],
         ],
     )
@@ -599,6 +600,7 @@ fn argument(
         kind,
         cardinality,
         candidate_source: None,
+        raw_syntax: None,
     }
 }
 
@@ -608,6 +610,7 @@ fn session_id_argument() -> CommandArgSpec {
         kind: CommandArgKind::SessionId,
         cardinality: CommandArgCardinality::Required,
         candidate_source: Some(CommandCandidateSource::Sessions),
+        raw_syntax: None,
     }
 }
 
@@ -798,7 +801,7 @@ mod tests {
         assert!(fallback.contains("/session "));
         assert!(fallback.contains("/retry — retry the focused session's latest interrupted request"));
         assert!(fallback.contains("/model"));
-        assert!(fallback.contains("/reload"));
+        assert!(!fallback.contains("/reload"));
         assert!(!fallback.contains("/sessions"));
         assert!(!fallback.contains("/switch"));
         assert!(!fallback.contains("/close"));
@@ -837,18 +840,14 @@ mod tests {
     #[test]
     fn shared_fallbacks_use_canonical_specs_for_parsing_and_completion() {
         let specs = fallback_specs();
-        let canonical_specs = [
-            new_command_spec(),
-
-            model_command_spec(),
-            reload_command_spec(),
-        ];
+        let canonical_specs = [new_command_spec(), model_command_spec()];
         for canonical in &canonical_specs {
             assert_eq!(
                 specs.iter().find(|spec| spec.name == canonical.name),
                 Some(canonical)
             );
         }
+        assert!(!specs.iter().any(|spec| spec.name == "/reload"));
 
         let new = invocation(parse("/new alpha beta --dir /tmp/chats", &specs).unwrap());
         assert_eq!(new.arguments[0].name, "title");
@@ -860,9 +859,7 @@ mod tests {
             .arguments
             .iter()
             .any(|argument| argument.name == "action" && argument.value == "ls"));
-        assert!(invocation(parse("/reload", &specs).unwrap())
-            .arguments
-            .is_empty());
+        assert!(parse("/reload", &specs).is_err());
 
         let reset = invocation(parse("/model reset", &specs).unwrap());
         assert_eq!(reset.arguments[0].name, "action");
@@ -1184,12 +1181,13 @@ mod tests {
     #[test]
     fn model_fallback_is_advertised_when_registry_does_not_claim_it() {
         let fallback = fallback_specs();
-        for name in ["/new", "/session", "/subagent", "/model", "/reload"] {
+        for name in ["/new", "/session", "/subagent", "/model"] {
             assert!(
                 fallback.iter().any(|spec| spec.name == name),
                 "missing fallback completion for {name}"
             );
         }
+        assert!(!fallback.iter().any(|spec| spec.name == "/reload"));
         assert!(!fallback.iter().any(|spec| spec.name == "/config"));
         assert!(parse("/config status", &fallback).is_err());
 

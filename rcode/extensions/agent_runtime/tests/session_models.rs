@@ -87,8 +87,7 @@ async fn sessions_without_model_overrides_follow_hot_reloaded_defaults_and_fallb
         reloaded.default_model = "model-b".to_string();
         reloaded.fallback_models = vec!["fallback/fallback-model:vendor-fast-v2".to_string()];
         let outcome = harness
-            .root
-            .config_store()
+            .config_source
             .propose_reload(&harness.root, config_document(&reloaded))
             .await
             .expect("valid model-routing reload must commit");

@@ -9,7 +9,8 @@ use common::{
     PinnedRun, SpawnerMock,
 };
 use rcode_core::{
-    BoxFuture, ConfigDocument, CoreResult, Extension, HookOutcome, Scope, ScopeFilter, StateKey,
+    BoxFuture, ConfigDocument, ConfigSourceAuthority, CoreResult, Extension, HookOutcome, Scope,
+    ScopeFilter, StateKey,
 };
 use rcode_protocol::{
     hooks, topics, AgentId, ContextMode, ParamType, SubagentResult, SubagentResume,
@@ -49,37 +50,48 @@ fn preset(spawner: &SpawnerMock, status: TurnCompletionStatus, output: impl Into
 async fn setup(
     max_output_bytes: usize,
 ) -> (TempDir, Scope, Arc<SpawnerMock>, Arc<dyn Extension>) {
-    setup_with_custom(max_output_bytes, false).await
+    let (temp, root, spawner, extension) =
+        setup_with_custom(max_output_bytes, false).await;
+    (temp, root, spawner, extension)
 }
 
 async fn setup_with_custom(
     max_output_bytes: usize,
     enable_custom_subagent: bool,
 ) -> (TempDir, Scope, Arc<SpawnerMock>, Arc<dyn Extension>) {
-    setup_with_spawner(
+    let (temp, root, _authority, spawner, extension) = setup_with_spawner(
         max_output_bytes,
         enable_custom_subagent,
         Arc::new(SpawnerMock::default()),
     )
-    .await
+    .await;
+    (temp, root, spawner, extension)
 }
 
 async fn setup_with_spawner<S: SubagentSpawner + 'static>(
     max_output_bytes: usize,
     enable_custom_subagent: bool,
     spawner: Arc<S>,
-) -> (TempDir, Scope, Arc<S>, Arc<dyn Extension>) {
+) -> (
+    TempDir,
+    Scope,
+    ConfigSourceAuthority,
+    Arc<S>,
+    Arc<dyn Extension>,
+) {
     let temp = TempDir::new().expect("temp dir");
     let workspace = temp.path().join("workspace");
     std::fs::create_dir(&workspace).expect("workspace dir");
 
-    let root = Scope::new_root(common::config_document(section_with(
-        &workspace,
-        json!({
-            "max_output_bytes": max_output_bytes,
-            "enable_custom_subagent": enable_custom_subagent,
-        }),
-    )));
+    let (root, authority) = Scope::new_root_with_config_source(common::config_document(
+        section_with(
+            &workspace,
+            json!({
+                "max_output_bytes": max_output_bytes,
+                "enable_custom_subagent": enable_custom_subagent,
+            }),
+        ),
+    ));
     let service: Arc<dyn SubagentSpawner> = spawner.clone();
     root.register_service::<dyn SubagentSpawner>(service)
         .expect("spawner service");
@@ -88,7 +100,7 @@ async fn setup_with_spawner<S: SubagentSpawner + 'static>(
         .expect("on_error hook registration");
     let extension = init(&root).await;
     common::post_init(&extension, &root).await;
-    (temp, root, spawner, extension)
+    (temp, root, authority, spawner, extension)
 }
 
 struct DelegatedSpawner {
@@ -772,7 +784,7 @@ async fn delegated_spawner_owns_actual_child_failure_feedback() {
     let delegated = Arc::new(DelegatedSpawner {
         inner: Arc::new(SpawnerMock::default()),
     });
-    let (_temp, root, spawner, _extension) =
+    let (_temp, root, _authority, spawner, _extension) =
         setup_with_spawner(4_096, false, delegated).await;
     let caller = caller(&root);
     caller.set_local(&SUBAGENT_ERRORS, 0usize);
@@ -816,7 +828,7 @@ async fn pre_child_spawn_failure_uses_standard_tool_feedback() {
     let delegated = Arc::new(DelegatedSpawner {
         inner: Arc::new(SpawnerMock::default()),
     });
-    let (_temp, root, spawner, _extension) =
+    let (_temp, root, _authority, spawner, _extension) =
         setup_with_spawner(4_096, false, delegated).await;
     let caller = caller(&root);
     let mut completed = caller
@@ -1143,7 +1155,7 @@ async fn resume_subagent_visibility_and_limits_follow_current_toggles() {
     let workspace = temp.path().join("workspace");
     std::fs::create_dir(&workspace).expect("workspace dir");
     let spawner = Arc::new(SpawnerMock::default());
-    let root = Scope::new_root(config_document(section_with(
+    let (root, authority) = Scope::new_root_with_config_source(config_document(section_with(
         &workspace,
         json!({
             "enable_builtin_subagent_tool": true,
@@ -1159,7 +1171,7 @@ async fn resume_subagent_visibility_and_limits_follow_current_toggles() {
         .expect("freeze startup configuration");
     common::post_init(&extension, &root).await;
     let registry = common::registry(&root);
-    let mut run = PinnedRun::start(&extension, &root);
+    let mut run = PinnedRun::start(&extension, &root, &authority);
     let caller = caller(&root);
 
     let results = execute(
@@ -1302,14 +1314,14 @@ async fn in_flight_resume_keeps_sampled_limits_and_survives_disable_reload() {
         output: "z".repeat(1_000),
         total_usage: TokenUsage::default(),
     });
-    let (temp, root, spawner, extension) =
+    let (temp, root, authority, spawner, extension) =
         setup_with_spawner(4_096, false, spawner).await;
     let workspace = temp.path().join("workspace");
     root.config_store()
         .freeze_startup()
         .expect("freeze startup configuration");
     let registry = common::registry(&root);
-    let mut run = PinnedRun::start(&extension, &root);
+    let mut run = PinnedRun::start(&extension, &root, &authority);
     let caller = caller(&root);
     let task_caller = caller.clone();
     let batch = tokio::spawn(async move {
@@ -1374,7 +1386,7 @@ async fn resume_subagent_timeout_returns_ordinary_uncertain_error_result() {
         release: Some(Arc::new(tokio::sync::Notify::new())),
         ..SpawnerMock::default()
     });
-    let (temp, root, spawner, _extension) =
+    let (temp, root, _authority, spawner, _extension) =
         setup_with_spawner(4_096, false, spawner).await;
     let workspace = temp.path().join("workspace");
     let caller = caller_with_policy(

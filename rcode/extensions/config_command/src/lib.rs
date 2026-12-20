@@ -16,8 +16,9 @@ use rcode_config_contract::{ConfigEditor, SaveConfirmation, SaveOutcome};
 use rcode_core::{CheckpointParticipation, CoreResult, Extension, Scope};
 use rcode_protocol::{
     CallerCommand, CallerCommandResult, CommandCaller, CommandConfirmation, CommandContext,
-    CommandHistory, CommandInputSource, CommandInvocation, CommandOutput, CommandRegistry,
-    CommandSpec, OperationId,
+    CommandHistory, CommandInputSource, CommandInvocation, CommandOutput, CommandRawSyntaxSource,
+    CommandRegistry, CommandSpec, CommandTerminal, OperationContext, OperationId,
+    OperationReloader,
 };
 use std::sync::Arc;
 
@@ -73,6 +74,14 @@ impl CallerCommand for ConfigCommand {
         completion::input_sources(scope).await
     }
 
+    fn checkpoint_raw_syntax_sources(&self, scope: &Scope) -> Vec<CommandRawSyntaxSource> {
+        completion::checkpoint_raw_syntax_sources(scope)
+    }
+
+    async fn raw_syntax_sources(&self, scope: &Scope) -> Vec<CommandRawSyntaxSource> {
+        completion::raw_syntax_sources(scope).await
+    }
+
     fn refine_history(
         &self,
         input: &str,
@@ -96,13 +105,33 @@ impl CallerCommand for ConfigCommand {
         }
     }
 
+    fn terminal(&self, invocation: &CommandInvocation) -> CommandTerminal {
+        if invocation.command_name == self.spec.name
+            && argument(invocation, "action").map(|argument| argument.value.as_str())
+                == Some("reload")
+        {
+            CommandTerminal::Reload
+        } else {
+            CommandTerminal::None
+        }
+    }
+
     async fn execute(
         &self,
         scope: &Scope,
         caller: &mut CommandCaller,
+        operation: Option<OperationContext>,
         _ctx: &CommandContext,
         invocation: &CommandInvocation,
     ) -> CoreResult<CallerCommandResult> {
+        let action = if invocation.command_name == self.spec.name {
+            argument(invocation, "action").map(|argument| argument.value.as_str())
+        } else {
+            None
+        };
+        if action == Some("reload") {
+            return Ok(caller_result(reload(scope, operation).await));
+        }
         let confirmation = self.confirmation(invocation);
         if confirmation != CommandConfirmation::Confirm {
             caller.discard_confirmation();
@@ -110,7 +139,7 @@ impl CallerCommand for ConfigCommand {
         let result = if invocation.command_name != self.spec.name {
             presentation::usage().with_operation_id(None)
         } else {
-            match argument(invocation, "action").map(|argument| argument.value.as_str()) {
+            match action {
                 None => presentation::show(scope, None).await.with_operation_id(None),
                 Some("show") => presentation::show(
                     scope,
@@ -140,11 +169,15 @@ impl CallerCommand for ConfigCommand {
                     let operation_id = reply.operation_id;
                     match reply.outcome {
                         Ok(_) => presentation::change_submitted(),
-                        Err(error) => presentation::editor_error(
-                            &error,
-                            presentation::EditorAction::Set,
-                            Some(&path.value),
-                        ),
+                        Err(error) => {
+                            let field =
+                                presentation::canonical_editor_field(&path.value);
+                            presentation::editor_error(
+                                &error,
+                                presentation::EditorAction::Set,
+                                field.as_deref(),
+                            )
+                        }
                     }
                     .with_operation_id(operation_id)
                 }
@@ -164,11 +197,15 @@ impl CallerCommand for ConfigCommand {
                     let operation_id = reply.operation_id;
                     match reply.outcome {
                         Ok(_) => presentation::change_submitted(),
-                        Err(error) => presentation::editor_error(
-                            &error,
-                            presentation::EditorAction::Unset,
-                            Some(&path.value),
-                        ),
+                        Err(error) => {
+                            let field =
+                                presentation::canonical_editor_field(&path.value);
+                            presentation::editor_error(
+                                &error,
+                                presentation::EditorAction::Unset,
+                                field.as_deref(),
+                            )
+                        }
                     }
                     .with_operation_id(operation_id)
                 }
@@ -181,6 +218,22 @@ impl CallerCommand for ConfigCommand {
 }
 struct PendingConfirmation {
     token: SaveConfirmation,
+}
+
+async fn reload(scope: &Scope, operation: Option<OperationContext>) -> CommandResult {
+    let Some(reloader) = scope.service::<dyn OperationReloader>() else {
+        return presentation::reload_unavailable().with_operation_id(None);
+    };
+    let Some(operation) = operation else {
+        return presentation::reload_unavailable().with_operation_id(None);
+    };
+    let operation_id = operation.operation_id().clone();
+    match reloader.reload_operation(operation).await {
+        Ok(result) => {
+            presentation::reload_submitted().with_operation_id(Some(result.operation_id))
+        }
+        Err(_) => presentation::reload_failed().with_operation_id(Some(operation_id)),
+    }
 }
 
 async fn save(

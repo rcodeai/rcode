@@ -147,6 +147,8 @@ pub struct FieldDeclaration {
     pub restart: Option<RestartDeclaration>,
     pub disclosure: DisclosurePolicy,
     pub persistence_sensitivity: PersistenceSensitivity,
+    protected_name: bool,
+    protected_subtree: bool,
 }
 
 impl FieldDeclaration {
@@ -163,7 +165,32 @@ impl FieldDeclaration {
         disclosure: DisclosurePolicy,
         persistence_sensitivity: PersistenceSensitivity,
     ) -> Self {
-        Self { key, path, final_value, default_value, absent, null, apply, restart, disclosure, persistence_sensitivity }
+        Self {
+            key,
+            path,
+            final_value,
+            default_value,
+            absent,
+            null,
+            apply,
+            restart,
+            disclosure,
+            persistence_sensitivity,
+            protected_name: false,
+            protected_subtree: false,
+        }
+    }
+
+    /// Marks the exact declared field name as public but protected (`CQC-API-02`).
+    pub fn with_protected_name(mut self) -> Self {
+        self.protected_name = true;
+        self
+    }
+
+    /// Marks the declared path as an opaque protected subtree marker (`CQC-API-02`).
+    pub fn with_protected_subtree(mut self) -> Self {
+        self.protected_subtree = true;
+        self
     }
 }
 
@@ -337,6 +364,24 @@ impl PresentationKey {
     pub const fn path(self) -> FieldPath { self.path }
 }
 
+/// Static input syntax hint for safe completion (`CQC-API-02`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputSyntax {
+    Bool,
+    String,
+    Enum(&'static [&'static str]),
+    BoolArray,
+    StringArray,
+    EnumArray(&'static [&'static str]),
+}
+
+/// Constant verified protected inventory entry (`CQC-API-02`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ProtectedEntry {
+    pub path: ConfigPath,
+    pub subtree: bool,
+}
+
 /// Owner-static description and roots for one safe presentation row (`CQC-API-02`).
 #[derive(Clone, Debug)]
 pub struct PresentationDeclaration {
@@ -344,6 +389,7 @@ pub struct PresentationDeclaration {
     pub description: &'static str,
     pub fact_roots: Vec<FactId>,
     pub field_roots: Vec<FieldKey>,
+    syntax: Option<InputSyntax>,
 }
 
 impl PresentationDeclaration {
@@ -358,7 +404,14 @@ impl PresentationDeclaration {
             description,
             fact_roots: fact_roots.into_iter().collect(),
             field_roots: field_roots.into_iter().collect(),
+            syntax: None,
         }
+    }
+
+    /// Attaches a static input syntax hint to this presentation (`CQC-API-02`).
+    pub fn with_syntax(mut self, syntax: InputSyntax) -> Self {
+        self.syntax = Some(syntax);
+        self
     }
 }
 
@@ -383,6 +436,7 @@ pub struct PresentationMetadata {
     fact_closure: Vec<FactId>,
     field_closure: Vec<DeclaredField>,
     restart_paths: Vec<FieldPath>,
+    syntax: Option<InputSyntax>,
 }
 
 impl PresentationMetadata {
@@ -394,6 +448,9 @@ impl PresentationMetadata {
     pub fn field_closure(&self) -> &[DeclaredField] { &self.field_closure }
 
     pub fn restart_paths(&self) -> &[FieldPath] { &self.restart_paths }
+
+    /// Returns the optional static input syntax hint (`CQC-API-02`).
+    pub const fn syntax(&self) -> Option<InputSyntax> { self.syntax }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -523,10 +580,15 @@ impl BindingRegistry {
         Ok(graph.presentation_for_path(path).cloned())
     }
 
-    /// Returns all explicitly registered safe presentation metadata in deterministic key order.
+    /// Returns all explicitly registered safe public presentation metadata in deterministic key order.
     pub fn presentation_metadata(&self) -> Result<Vec<PresentationMetadata>, BindingGraphError> {
         let graph = self.verify()?;
         Ok(graph.presentation_metadata_iter().cloned().collect())
+    }
+
+    /// Returns whether a canonical path is an authorized public name for display/status (`CQC-API-02/03`).
+    pub fn is_authorized_public_path(&self, path: &ConfigPath) -> Result<bool, BindingGraphError> {
+        Ok(self.verify()?.is_authorized_public_path(path))
     }
 
     /// Returns sensitivity for one exact declared leaf, independent of disclosure policy.
@@ -602,6 +664,7 @@ struct VerifiedGraph {
     presentations: BTreeMap<PresentationKey, VerifiedPresentation>,
     fields_by_path: BTreeMap<FieldPath, FieldDeclaration>,
     restart_by_path: BTreeMap<FieldPath, RestartDeclaration>,
+    protected_entries: Vec<ProtectedEntry>,
 }
 
 /// Immutable, cloneable result of whole-graph verification (`CQC-API-01..02`).
@@ -614,14 +677,118 @@ pub struct BindingGraph { inner: Arc<VerifiedGraph> }
 pub type FinalizedBindings = BindingGraph;
 
 impl BindingGraph {
+    fn field_path_is_protected(&self, path: FieldPath) -> bool {
+        let segments = path.segments();
+        self.inner.protected_entries.iter().any(|entry| {
+            let entry_segments = entry.path.segments();
+            if entry.subtree {
+                segments.len() >= entry_segments.len()
+                    && entry_segments
+                        .iter()
+                        .zip(segments.iter())
+                        .all(|(entry_segment, segment)| entry_segment.as_str() == *segment)
+            } else {
+                segments.len() == entry_segments.len()
+                    && entry_segments
+                        .iter()
+                        .zip(segments.iter())
+                        .all(|(entry_segment, segment)| entry_segment.as_str() == *segment)
+            }
+        })
+    }
+
+    fn presentation_is_public(&self, presentation: &VerifiedPresentation) -> bool {
+        !self.field_path_is_protected(presentation.metadata.key.path)
+    }
+
     fn presentation_for_path(&self, path: &ConfigPath) -> Option<&PresentationMetadata> {
         self.inner.presentations.values()
+            .filter(|presentation| self.presentation_is_public(presentation))
             .find(|presentation| presentation.metadata.key.path.matches_core_path(path))
             .map(|presentation| &presentation.metadata)
     }
 
     pub(crate) fn presentation_metadata(&self, key: &PresentationKey) -> Option<&PresentationMetadata> {
-        self.inner.presentations.get(key).map(|presentation| &presentation.metadata)
+        let presentation = self.inner.presentations.get(key)?;
+        self.presentation_is_public(presentation).then_some(&presentation.metadata)
+    }
+
+    /// Returns the source-independent declared default fact for a verified public key (`CQC-API-02`).
+    pub(crate) fn source_free_default_fact(&self, key: &PresentationKey) -> Option<FactId> {
+        let presentation = self.inner.presentations.get(key)?;
+        if !self.presentation_is_public(presentation) {
+            return None;
+        }
+        let field = self.inner.fields_by_path.get(&key.path())?;
+        let default = field.default_value?;
+        let producer = self.inner.producers.get(&default)?;
+        (producer.raw_fields.is_empty() && producer.inputs.is_empty()).then_some(default)
+    }
+
+    /// Selects public verified presentation metadata by exact decoded segment prefix (`CQC-API-02`).
+    pub fn select_presentation_metadata(&self, selector: &[String]) -> Vec<PresentationMetadata> {
+        let mut selected: Vec<_> = self
+            .inner
+            .presentations
+            .values()
+            .filter(|presentation| self.presentation_is_public(presentation))
+            .filter(|presentation| {
+                selector.is_empty()
+                    || (presentation.metadata.key.path.segments().len() >= selector.len()
+                        && presentation
+                            .metadata
+                            .key
+                            .path
+                            .segments()
+                            .iter()
+                            .zip(selector)
+                            .all(|(segment, selected)| *segment == selected.as_str()))
+            })
+            .map(|presentation| presentation.metadata.clone())
+            .collect();
+        selected.sort_by_key(|metadata| (metadata.key.name(), metadata.key.path()));
+        selected
+    }
+
+    /// Returns the complete verified static protected inventory (`CQC-API-02`).
+    pub fn protected_entries(&self) -> Vec<ProtectedEntry> {
+        self.inner.protected_entries.clone()
+    }
+
+    /// Selects verified static protected entries by exact decoded segment prefix (`CQC-API-02`).
+    pub fn select_protected_entries(&self, selector: &[String]) -> Vec<ProtectedEntry> {
+        self.inner
+            .protected_entries
+            .iter()
+            .filter(|entry| {
+                selector.is_empty()
+                    || (entry.path.segments().len() >= selector.len()
+                        && entry
+                            .path
+                            .segments()
+                            .iter()
+                            .zip(selector)
+                            .all(|(segment, selected)| segment.as_str() == selected.as_str()))
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Returns whether a canonical path matches an authorized public display name (`CQC-API-02/03`).
+    pub fn is_authorized_public_path(&self, path: &ConfigPath) -> bool {
+        if self
+            .inner
+            .protected_entries
+            .iter()
+            .any(|entry| entry.path.segments() == path.segments())
+        {
+            return true;
+        }
+        self.inner
+            .presentations
+            .values()
+            .filter(|presentation| self.presentation_is_public(presentation))
+            .any(|presentation| presentation.metadata.key.path.matches_core_path(path))
     }
     pub(crate) fn presentation_owner_matches(
         &self,
@@ -658,9 +825,13 @@ impl BindingGraph {
         }
     }
 
-    /// Borrows every verified presentation in deterministic key order.
+    /// Borrows every verified public presentation in deterministic key order (`CQC-API-02`).
     pub fn presentation_metadata_iter(&self) -> impl Iterator<Item = &PresentationMetadata> {
-        self.inner.presentations.values().map(|presentation| &presentation.metadata)
+        self.inner
+            .presentations
+            .values()
+            .filter(|presentation| self.presentation_is_public(presentation))
+            .map(|presentation| &presentation.metadata)
     }
 
     /// Returns only an exact registered leaf classification; unknown paths remain unowned.
@@ -692,6 +863,25 @@ impl BindingGraph {
             Some(presentation.fact_roots.clone()),
         ))
     }
+
+    pub(crate) fn evaluation_for_default_only_presentation(
+        &self,
+        snapshot: Arc<ConfigSnapshot>,
+        key: &PresentationKey,
+        default_fact: FactId,
+    ) -> CoreResult<OwnerEvaluation> {
+        let Some(presentation) = self.inner.presentations.get(key) else {
+            return Err(CoreError::Config("presentation key is not registered".to_string()));
+        };
+        let mut roots = presentation.fact_roots.clone();
+        roots.insert(default_fact);
+        Ok(OwnerEvaluation::new(
+            self.clone(),
+            presentation.owner_index,
+            snapshot,
+            Some(roots),
+        ))
+    }
 }
 
 /// Exact-snapshot fact evaluation with a local memo, never shared across candidates (`CQC-API-01`, `CQC-ACC-04`).
@@ -702,6 +892,12 @@ pub struct OwnerEvaluation {
     memo: RefCell<HashMap<FactId, ErasedValue>>,
     in_progress: RefCell<HashSet<FactId>>,
     presentation_roots: Option<BTreeSet<FactId>>,
+}
+
+/// Result of one presentation-root evaluation: an admitted value or producer value rejection (`CQC-API-02`).
+pub(crate) enum PresentationFact<T> {
+    Value(Arc<T>),
+    Rejected(CoreError),
 }
 
 impl OwnerEvaluation {
@@ -727,11 +923,53 @@ impl OwnerEvaluation {
     }
 
     pub(crate) fn get_presentation_fact<T: Send + Sync + 'static>(&self, key: &FactKey<T>) -> CoreResult<Arc<T>> {
+        match self.get_presentation_fact_outcome(key)? {
+            PresentationFact::Value(value) => Ok(value),
+            PresentationFact::Rejected(error) => Err(error),
+        }
+    }
+
+    /// Separates producer value rejection from structural presentation evaluation errors (`CQC-API-02`).
+    pub(crate) fn get_presentation_fact_outcome<T: Send + Sync + 'static>(
+        &self,
+        key: &FactKey<T>,
+    ) -> CoreResult<PresentationFact<T>> {
         if !self.presentation_roots.as_ref().is_some_and(|roots| roots.contains(&key.id())) {
             return Err(CoreError::Config("fact is not a direct root of this presentation".to_string()));
         }
-        self.get_erased(key.id(), TypeId::of::<T>())?.downcast::<T>()
-            .map_err(|_| CoreError::Config("registered fact type does not match requested type".to_string()))
+        let Some(producer) = self.graph.inner.producers.get(&key.id()) else {
+            return Err(CoreError::Config("fact producer is not registered".to_string()));
+        };
+        if producer.type_id != TypeId::of::<T>() {
+            return Err(CoreError::Config("registered fact type does not match requested type".to_string()));
+        }
+        if let Some(value) = self.memo.borrow().get(&key.id()).cloned() {
+            return value
+                .downcast::<T>()
+                .map(PresentationFact::Value)
+                .map_err(|_| CoreError::Config("registered fact type does not match requested type".to_string()));
+        }
+        if !self.in_progress.borrow_mut().insert(key.id()) {
+            return Err(CoreError::Config("fact evaluation encountered a dependency cycle".to_string()));
+        }
+        let candidate = Candidate {
+            document: self.snapshot.document(),
+            context: producer.context.as_ref(),
+            raw_fields: &producer.raw_fields,
+        };
+        let inputs = DeclaredInputs { evaluation: self, edges: &producer.inputs };
+        let result = producer.compute.run(&candidate, &inputs);
+        self.in_progress.borrow_mut().remove(&key.id());
+        match result {
+            Ok(value) => {
+                self.memo.borrow_mut().insert(key.id(), Arc::clone(&value));
+                value
+                    .downcast::<T>()
+                    .map(PresentationFact::Value)
+                    .map_err(|_| CoreError::Config("registered fact type does not match requested type".to_string()))
+            }
+            Err(error) => Ok(PresentationFact::Rejected(error)),
+        }
     }
 
     fn get_erased(&self, id: FactId, expected_type: TypeId) -> CoreResult<ErasedValue> {
@@ -875,16 +1113,40 @@ fn verify_owners(
                 fact_closure: fact_closure.into_iter().collect(),
                 field_closure: field_closure.into_iter().collect(),
                 restart_paths: restart_paths.into_iter().collect(),
+                syntax: declaration.syntax,
             };
             presentations.insert(declaration.key, VerifiedPresentation { owner_index, metadata, fact_roots });
         }
     }
 
+    let mut protected_entries: Vec<ProtectedEntry> = fields_by_path
+        .values()
+        .filter(|field| field.protected_name || field.protected_subtree)
+        .filter_map(|field| {
+            field.path.to_core_path().ok().map(|path| ProtectedEntry {
+                path,
+                subtree: field.protected_subtree,
+            })
+        })
+        .collect();
+    protected_entries.sort();
+    let markers: Vec<ConfigPath> = protected_entries
+        .iter()
+        .filter(|entry| entry.subtree)
+        .map(|entry| entry.path.clone())
+        .collect();
+    protected_entries.retain(|entry| {
+        !markers.iter().any(|marker| {
+            marker.segments() != entry.path.segments()
+                && entry.path.segments().starts_with(marker.segments())
+        })
+    });
+
     for owner in &mut verified_owners {
         owner.facts = Vec::new();
         owner.presentations = Vec::new();
     }
-    Ok(BindingGraph { inner: Arc::new(VerifiedGraph { registry_identity, owners: verified_owners, producers, presentations, fields_by_path, restart_by_path }) })
+    Ok(BindingGraph { inner: Arc::new(VerifiedGraph { registry_identity, owners: verified_owners, producers, presentations, fields_by_path, restart_by_path, protected_entries }) })
 }
 
 fn validate_owners(owners: &[OwnerRecord], issues: &mut BTreeSet<GraphIssue>) {
@@ -970,8 +1232,9 @@ fn validate_owners(owners: &[OwnerRecord], issues: &mut BTreeSet<GraphIssue>) {
             let key = presentation.key;
             let key_id = format!("{}@{}", key.name(), key.path().segments().join("."));
             let has_declared_path = declaration.fields.iter().any(|field| field.path == key.path());
-            if key.name().is_empty() || !key.path().is_valid()
+            if key.name().is_empty() || !key.path.is_valid()
                 || !presentation_description_is_valid(presentation.description)
+                || presentation.syntax.is_some_and(|syntax| !input_syntax_is_valid(syntax))
                 || !path_is_in_namespace(key.path(), declaration.namespace)
                 || !has_declared_path
             {
@@ -2039,6 +2302,266 @@ mod tests {
         assert_eq!(field_error.kind(), BindingGraphErrorKind::InvalidDeclaration);
         assert!(field_error.ids().contains(&SECOND_FIELD.name().to_string()));
     }
+
+    #[test]
+    fn presentation_syntax_hints_validate_and_expose_static_metadata() {
+        const FIELD: FieldKey = FieldKey::new("value");
+        const PATH: FieldPath = FieldPath::new(&["syntax_test", "value"]);
+        const FACT: FactKey<usize> = FactKey::new("test.syntax.value");
+        const KEY: PresentationKey = PresentationKey::new("syntax_test.value", PATH);
+        const CHOICES: &[&str] = &["one", "two"];
+
+        let build = |syntax: Option<InputSyntax>| {
+            let registry = BindingRegistry::new();
+            let owner = registry.register_owner(owner(
+                "syntax_test",
+                "syntax_test",
+                vec![declared_field(
+                    FIELD,
+                    PATH,
+                    FACT.id(),
+                    DisclosurePolicy::OwnerSafeProjection,
+                )],
+            ));
+            owner
+                .register_fact(FactDeclaration::new(
+                    FACT,
+                    ConfigResolutionContext::new(None),
+                    [],
+                    [],
+                    pure_compute,
+                ))
+                .unwrap();
+            let declaration = PresentationDeclaration::new(
+                KEY,
+                "show a syntax hinted setting",
+                [FACT.id()],
+                [FIELD],
+            );
+            let declaration = match syntax {
+                Some(syntax) => declaration.with_syntax(syntax),
+                None => declaration,
+            };
+            owner.register_presentation(declaration).unwrap();
+            registry.verify()
+        };
+
+        let graph = build(Some(InputSyntax::Enum(CHOICES))).unwrap();
+        let metadata = graph.presentation_metadata(&KEY).unwrap();
+        assert_eq!(metadata.syntax(), Some(InputSyntax::Enum(CHOICES)));
+        assert!(build(None).unwrap().presentation_metadata(&KEY).unwrap().syntax().is_none());
+        for syntax in [
+            InputSyntax::Bool,
+            InputSyntax::String,
+            InputSyntax::BoolArray,
+            InputSyntax::StringArray,
+            InputSyntax::EnumArray(CHOICES),
+        ] {
+            assert!(build(Some(syntax)).is_ok());
+        }
+        for invalid in [
+            InputSyntax::Enum(&[]),
+            InputSyntax::Enum(&["one", "one"]),
+            InputSyntax::Enum(&["bad\nchoice"]),
+            InputSyntax::EnumArray(&[" "]),
+        ] {
+            let error = build(Some(invalid)).err().unwrap();
+            assert_eq!(error.kind(), BindingGraphErrorKind::InvalidDeclaration);
+            assert!(error.ids().contains(&"syntax_test.value@syntax_test.value".to_string()));
+        }
+    }
+
+    #[test]
+    fn protected_inventory_and_selectors_hide_protected_fields_and_subtrees() {
+        const PUBLIC_FIELD: FieldKey = FieldKey::new("public");
+        const PUBLIC_PATH: FieldPath = FieldPath::new(&["visibility", "public"]);
+        const PUBLIC_FACT: FactKey<usize> = FactKey::new("test.visibility.public");
+        const SECRET_FIELD: FieldKey = FieldKey::new("secret");
+        const SECRET_PATH: FieldPath = FieldPath::new(&["visibility", "secret"]);
+        const SECRET_FACT: FactKey<usize> = FactKey::new("test.visibility.secret");
+        const PROVIDER_FIELD: FieldKey = FieldKey::new("providers");
+        const PROVIDER_PATH: FieldPath = FieldPath::new(&["providers"]);
+        const PROVIDER_FACT: FactKey<usize> = FactKey::new("test.providers.section");
+        const CHILD_FIELD: FieldKey = FieldKey::new("value");
+        const CHILD_PATH: FieldPath = FieldPath::new(&["providers", "child", "value"]);
+        const CHILD_FACT: FactKey<usize> = FactKey::new("test.providers.child.value");
+
+        let registry = BindingRegistry::new();
+        let make_owner = |name: &'static str,
+                          namespace: &'static str,
+                          validator: &'static str,
+                          fields: Vec<FieldDeclaration>| {
+            OwnerDeclaration::new(
+                name,
+                namespace,
+                validator,
+                SectionAbsent::Reject,
+                SectionNull::Reject,
+                PartialSection::RequireComplete,
+                UnknownFields::Reject,
+                fields,
+            )
+        };
+        let visibility = registry.register_owner(make_owner(
+            "visibility",
+            "visibility",
+            "validate.visibility",
+            vec![
+                declared_field(
+                    PUBLIC_FIELD,
+                    PUBLIC_PATH,
+                    PUBLIC_FACT.id(),
+                    DisclosurePolicy::OwnerSafeProjection,
+                ),
+                declared_field(
+                    SECRET_FIELD,
+                    SECRET_PATH,
+                    SECRET_FACT.id(),
+                    DisclosurePolicy::OwnerSafeProjection,
+                )
+                .with_protected_name(),
+            ],
+        ));
+        let providers = registry.register_owner(make_owner(
+            "providers",
+            "providers",
+            "validate.providers",
+            vec![declared_field(
+                PROVIDER_FIELD,
+                PROVIDER_PATH,
+                PROVIDER_FACT.id(),
+                DisclosurePolicy::OwnerSafeProjection,
+            )
+            .with_protected_subtree()],
+        ));
+        let child = registry.register_owner(make_owner(
+            "providers.child",
+            "providers.child",
+            "validate.providers.child",
+            vec![declared_field(
+                CHILD_FIELD,
+                CHILD_PATH,
+                CHILD_FACT.id(),
+                DisclosurePolicy::OwnerSafeProjection,
+            )],
+        ));
+
+        for (registration, fact) in [
+            (&visibility, PUBLIC_FACT),
+            (&visibility, SECRET_FACT),
+            (&providers, PROVIDER_FACT),
+            (&child, CHILD_FACT),
+        ] {
+            registration
+                .register_fact(FactDeclaration::new(
+                    fact,
+                    ConfigResolutionContext::new(None),
+                    [],
+                    [],
+                    pure_compute,
+                ))
+                .unwrap();
+        }
+        let public_key = PresentationKey::new("visibility.public", PUBLIC_PATH);
+        let secret_key = PresentationKey::new("visibility.secret", SECRET_PATH);
+        let provider_key = PresentationKey::new("providers", PROVIDER_PATH);
+        let child_key = PresentationKey::new("providers.child.value", CHILD_PATH);
+        visibility
+            .register_presentation(PresentationDeclaration::new(
+                public_key,
+                "show the public setting",
+                [PUBLIC_FACT.id()],
+                [PUBLIC_FIELD],
+            ))
+            .unwrap();
+        visibility
+            .register_presentation(PresentationDeclaration::new(
+                secret_key,
+                "show the protected name",
+                [SECRET_FACT.id()],
+                [SECRET_FIELD],
+            ))
+            .unwrap();
+        providers
+            .register_presentation(PresentationDeclaration::new(
+                provider_key,
+                "show the opaque section",
+                [PROVIDER_FACT.id()],
+                [PROVIDER_FIELD],
+            ))
+            .unwrap();
+        child
+            .register_presentation(PresentationDeclaration::new(
+                child_key,
+                "show a provider child",
+                [CHILD_FACT.id()],
+                [CHILD_FIELD],
+            ))
+            .unwrap();
+
+        let graph = registry.verify().unwrap();
+        let expected_protected = vec![
+            ProtectedEntry {
+                path: ConfigPath::new(["providers"]).unwrap(),
+                subtree: true,
+            },
+            ProtectedEntry {
+                path: ConfigPath::new(["visibility", "secret"]).unwrap(),
+                subtree: false,
+            },
+        ];
+        assert_eq!(graph.protected_entries(), expected_protected);
+        assert_eq!(graph.select_protected_entries(&[]), expected_protected);
+        assert_eq!(
+            graph.select_protected_entries(&["providers".to_string()]),
+            vec![expected_protected[0].clone()]
+        );
+        assert!(graph
+            .select_protected_entries(&["providers".to_string(), "child".to_string()])
+            .is_empty());
+        assert_eq!(
+            graph.select_protected_entries(&["visibility".to_string()]),
+            vec![expected_protected[1].clone()]
+        );
+
+        let all_public: Vec<_> = graph
+            .select_presentation_metadata(&[])
+            .into_iter()
+            .map(|metadata| *metadata.key())
+            .collect();
+        assert_eq!(all_public, vec![public_key]);
+        assert_eq!(
+            graph
+                .select_presentation_metadata(&["visibility".to_string()])
+                .into_iter()
+                .map(|metadata| *metadata.key())
+                .collect::<Vec<_>>(),
+            vec![public_key]
+        );
+        assert!(graph
+            .select_presentation_metadata(&["visibility".to_string(), "secret".to_string()])
+            .is_empty());
+        assert!(graph
+            .select_presentation_metadata(&["providers".to_string()])
+            .is_empty());
+        assert_eq!(
+            graph.presentation_metadata_iter().count(),
+            1
+        );
+        assert!(graph.presentation_metadata(&secret_key).is_none());
+        assert!(graph.presentation_metadata(&provider_key).is_none());
+        assert!(graph.presentation_metadata(&child_key).is_none());
+        assert!(registry.presentation_for_path(&SECRET_PATH.to_core_path().unwrap()).unwrap().is_none());
+        assert!(registry.presentation_for_path(&PUBLIC_PATH.to_core_path().unwrap()).unwrap().is_some());
+
+        assert!(graph.is_authorized_public_path(&PUBLIC_PATH.to_core_path().unwrap()));
+        assert!(graph.is_authorized_public_path(&SECRET_PATH.to_core_path().unwrap()));
+        assert!(graph.is_authorized_public_path(&PROVIDER_PATH.to_core_path().unwrap()));
+        assert!(!graph.is_authorized_public_path(&CHILD_PATH.to_core_path().unwrap()));
+        assert!(!graph.is_authorized_public_path(
+            &ConfigPath::new(["visibility", "unregistered"]).unwrap()
+        ));
+    }
 }
 
 
@@ -2075,6 +2598,28 @@ fn presentation_description_is_valid(description: &str) -> bool {
         && !description.chars().any(|character| {
             character.is_control() || matches!(character, '\u{2028}' | '\u{2029}')
         })
+}
+
+fn input_syntax_is_valid(syntax: InputSyntax) -> bool {
+    fn choices_are_valid(choices: &'static [&'static str]) -> bool {
+        !choices.is_empty()
+            && choices.iter().all(|choice| {
+                !choice.trim().is_empty()
+                    && !choice.chars().any(|character| {
+                        character.is_control() || matches!(character, '\u{2028}' | '\u{2029}')
+                    })
+            })
+            && choices.iter().enumerate().all(|(index, choice)| {
+                !choices[..index].iter().any(|earlier| earlier == choice)
+            })
+    }
+    match syntax {
+        InputSyntax::Bool
+        | InputSyntax::String
+        | InputSyntax::BoolArray
+        | InputSyntax::StringArray => true,
+        InputSyntax::Enum(choices) | InputSyntax::EnumArray(choices) => choices_are_valid(choices),
+    }
 }
 
 fn path_is_in_namespace(path: FieldPath, namespace: &str) -> bool {

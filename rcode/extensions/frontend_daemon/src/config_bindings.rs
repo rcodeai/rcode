@@ -17,7 +17,6 @@ use rcode_core::{
 };
 use serde::Deserialize;
 use serde_json::Value;
-use std::fmt::Display;
 use std::sync::Arc;
 
 
@@ -117,7 +116,8 @@ impl DaemonConfigBindings {
                     }),
                     DisclosurePolicy::Withhold,
                     PersistenceSensitivity::Sensitive,
-                ),
+                )
+                .with_protected_name(),
                 field_declaration(
                     MAX_CONNECTIONS_FIELD,
                     MAX_CONNECTIONS_PATH,
@@ -172,7 +172,8 @@ impl DaemonConfigBindings {
                     None,
                     DisclosurePolicy::Withhold,
                     PersistenceSensitivity::Sensitive,
-                ),
+                )
+                .with_protected_name(),
             ],
         ));
 
@@ -589,6 +590,7 @@ fn present_daemon_config(
             MAX_CONNECTIONS_DEFAULT,
             MAX_CONNECTIONS_FIELD,
             APPLY_MAX_CONNECTIONS,
+            project_usize,
         )?,
         "frontend.daemon.max_frame_bytes" => push_scalar(
             owner,
@@ -598,6 +600,7 @@ fn present_daemon_config(
             MAX_FRAME_BYTES_DEFAULT,
             MAX_FRAME_BYTES_FIELD,
             APPLY_MAX_FRAME_BYTES,
+            project_usize,
         )?,
         "frontend.daemon.max_requests_per_second" => push_scalar(
             owner,
@@ -607,6 +610,7 @@ fn present_daemon_config(
             MAX_REQUESTS_PER_SECOND_DEFAULT,
             MAX_REQUESTS_PER_SECOND_FIELD,
             APPLY_RATE_LIMITS,
+            project_u32,
         )?,
         "frontend.daemon.max_request_burst" => push_scalar(
             owner,
@@ -616,13 +620,14 @@ fn present_daemon_config(
             MAX_REQUEST_BURST_DEFAULT,
             MAX_REQUEST_BURST_FIELD,
             APPLY_RATE_LIMITS,
+            project_u32,
         )?,
         _ => return Ok(()),
     }
     Ok(())
 }
 
-fn push_scalar<T: Display + Send + Sync + 'static>(
+fn push_scalar<T: Send + Sync + 'static>(
     owner: &OwnerRegistration,
     payload: &mut ConfigPresentationPayload,
     key: PresentationKey,
@@ -630,7 +635,17 @@ fn push_scalar<T: Display + Send + Sync + 'static>(
     default_fact: FactKey<T>,
     field_key: FieldKey,
     apply: ApplyTiming,
+    project: fn(&T) -> SafeDisplayValue,
 ) -> CoreResult<()> {
+    if payload.is_default_only() {
+        let Some(default) = payload.evaluation(owner, &key, &default_fact)? else {
+            return Ok(());
+        };
+        return payload.push(
+            owner,
+            PresentationRow::default_only(key, Some(project(default.as_ref()))),
+        );
+    }
     let Some(value) = payload.evaluation(owner, &key, &final_fact)? else {
         return Ok(());
     };
@@ -644,21 +659,23 @@ fn push_scalar<T: Display + Send + Sync + 'static>(
         .iter()
         .find(|field| *field.key() == field_key)
         .ok_or_else(|| CoreError::Config("daemon presentation metadata is invalid".to_string()))?;
-    let pending = payload.evidence().pending();
     let source = payload.evidence().source(field);
     payload.push(
         owner,
-        PresentationRow {
+        PresentationRow::new(
             key,
-            default: Disclosure::Known(Some(SafeDisplayValue::from_owner_projection(
-                default.to_string(),
-            ))),
-            effective: Disclosure::Known(SafeDisplayValue::from_owner_projection(
-                value.to_string(),
-            )),
-            apply: Disclosure::Known(apply),
-            pending,
+            Disclosure::Known(Some(project(default.as_ref()))),
+            Disclosure::Known(project(value.as_ref())),
+            Disclosure::Known(apply),
             source,
-        },
+        ),
     )
+}
+
+fn project_usize(value: &usize) -> SafeDisplayValue {
+    SafeDisplayValue::integer(*value as u64)
+}
+
+fn project_u32(value: &u32) -> SafeDisplayValue {
+    SafeDisplayValue::integer(u64::from(*value))
 }

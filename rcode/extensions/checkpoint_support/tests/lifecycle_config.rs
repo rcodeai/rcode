@@ -11,13 +11,15 @@ use rcode_checkpoint_support::{
     default_retention, CheckpointConfig, CheckpointNamespace, CheckpointSupport,
 };
 use rcode_config_contract::{
-    BindingRegistry, Disclosure, EvidenceSet, FieldSourceEvidence, PendingObservation,
+    BindingRegistry, Disclosure, EvidenceSet, FieldSourceEvidence, InputSyntax, PendingObservation,
     PersistenceSensitivity, PresentationBatch, PresentationEvidence, PresentationInput,
-    PresentationRequest, PresentationView, SourceFlags, CONFIG_CONTRACT_PRESENTATION,
+    PresentationRequest, PresentationView, SafeDisplayValue, SourceFlags,
+    CONFIG_CONTRACT_PRESENTATION,
 };
 use rcode_core::{
     CheckpointBackend, CheckpointParticipation, ConfigDocument, ConfigPath, ConfigReloadStatus,
-    ConfigStore, CoreError, CoreResult, Engine, EngineBuilder, Extension, Scope,
+    ConfigSourceAuthority, ConfigStore, CoreError, CoreResult, Engine, EngineBuilder, Extension,
+    Scope,
 };
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -70,6 +72,52 @@ fn same_id_comparator(
 /// Re-registers the directory path during `init` to exercise the core registry rules.
 struct RegistrationProbe {
     recorded: Arc<Mutex<(bool, bool)>>,
+}
+
+const SOURCE_COORDINATOR: &str = "checkpoint_test_source_coordinator";
+
+/// Minimal source-coordinator fixture that proposes through the privately bound authority.
+#[derive(Clone, Default)]
+struct SourceCoordinator {
+    authority: Arc<Mutex<Option<ConfigSourceAuthority>>>,
+}
+
+impl SourceCoordinator {
+    async fn propose_reload(
+        &self,
+        scope: &Scope,
+        desired: ConfigDocument,
+    ) -> CoreResult<rcode_core::ConfigReloadOutcome> {
+        let authority = self
+            .authority
+            .lock()
+            .expect("source authority lock")
+            .clone()
+            .ok_or_else(|| CoreError::Config("source authority was not bound".to_string()))?;
+        authority.propose_reload(scope, desired).await
+    }
+}
+
+#[async_trait]
+impl Extension for SourceCoordinator {
+    fn name(&self) -> &str {
+        SOURCE_COORDINATOR
+    }
+
+    fn checkpoint_participation(&self) -> CheckpointParticipation {
+        CheckpointParticipation::Stateless
+    }
+
+    fn bind_config_source(&self, authority: ConfigSourceAuthority) -> CoreResult<()> {
+        let mut slot = self.authority.lock().expect("source authority lock");
+        if slot.is_some() {
+            return Err(CoreError::Config(
+                "source authority was already bound".to_string(),
+            ));
+        }
+        *slot = Some(authority);
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -386,6 +434,7 @@ async fn owner_bindings_claim_only_exact_checkpoint_fields() {
         .find(|item| item.key().path().segments().join(".") == "checkpoint.retention")
         .unwrap();
     assert_eq!(directory.key().name(), "checkpoint.directory");
+    assert!(matches!(directory.syntax(), Some(InputSyntax::String)));
     assert_eq!(directory.field_closure().len(), 1);
     assert_eq!(directory.fact_closure().len(), 2);
     assert_eq!(
@@ -398,6 +447,7 @@ async fn owner_bindings_claim_only_exact_checkpoint_fields() {
         "checkpoint.directory"
     );
     assert_eq!(retention.key().name(), "checkpoint.retention");
+    assert!(retention.syntax().is_none());
     assert_eq!(retention.field_closure().len(), 1);
     assert_eq!(retention.fact_closure().len(), 2);
     assert_eq!(
@@ -504,11 +554,14 @@ async fn checkpoint_presentation_dispatch_uses_exact_pinned_evidence() {
         .unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].key.name(), "checkpoint.directory");
-    assert!(matches!(
-        &rows[0].effective,
-        Disclosure::Known(value) if value.as_str() == pinned_directory.display().to_string()
-    ));
-    assert_eq!(rows[0].pending, Disclosure::Known(false));
+    assert_eq!(
+        rows[0].effective,
+        Disclosure::Known(SafeDisplayValue::string(
+            pinned_directory.to_string_lossy().into_owned(),
+        ))
+    );
+    assert_eq!(rows[0].pending, Disclosure::Withheld);
+    assert_eq!(rows[0].origin, Disclosure::Withheld);
 
     let metadata = registry
         .presentation_for_path(&retention_path())
@@ -547,18 +600,19 @@ async fn checkpoint_presentation_dispatch_uses_exact_pinned_evidence() {
     .unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].key.name(), "checkpoint.retention");
-    assert!(matches!(
-        &rows[0].default,
-        Disclosure::Known(Some(value)) if value.as_str() == "3"
-    ));
-    assert!(matches!(
-        &rows[0].effective,
-        Disclosure::Known(value) if value.as_str() == "7"
-    ));
-    assert_eq!(rows[0].pending, Disclosure::Known(false));
+    assert_eq!(
+        rows[0].default,
+        Disclosure::Known(Some(SafeDisplayValue::integer(3)))
+    );
+    assert_eq!(
+        rows[0].effective,
+        Disclosure::Known(SafeDisplayValue::integer(7))
+    );
+    assert_eq!(rows[0].pending, Disclosure::Withheld);
+    assert_eq!(rows[0].origin, Disclosure::Withheld);
 
     let metadata = registry
-        .presentation_for_path(&directory_path())
+        .presentation_for_path(&retention_path())
         .unwrap()
         .unwrap();
     let input = PresentationInput::from_selected_view(
@@ -575,7 +629,64 @@ async fn checkpoint_presentation_dispatch_uses_exact_pinned_evidence() {
     .dispatch(&scope)
     .await
     .unwrap();
-    assert!(rows.is_empty(), "unknown evidence must disclose no config value");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].key.name(), "checkpoint.retention");
+    assert_eq!(
+        rows[0].default,
+        Disclosure::Known(Some(SafeDisplayValue::integer(3)))
+    );
+    assert_eq!(rows[0].effective, Disclosure::Withheld);
+    assert_eq!(rows[0].apply, Disclosure::Withheld);
+    assert_eq!(rows[0].pending, Disclosure::Withheld);
+    assert_eq!(rows[0].origin, Disclosure::Withheld);
+    assert_eq!(rows[0].source, Disclosure::Withheld);
+
+    engine.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn checkpoint_presentation_attests_source_free_defaults_without_evidence() {
+    let temp = tempfile::tempdir().unwrap();
+    let engine = build_engine(checkpoint_document(
+        json!(temp.path().join("active").to_string_lossy().into_owned()),
+        3,
+    ))
+    .unwrap();
+    engine.init().await.unwrap();
+    let scope = engine.root_scope();
+    let registry = scope.require_service::<BindingRegistry>().unwrap();
+    let snapshot = scope.config();
+    let metadata = registry
+        .presentation_for_path(&retention_path())
+        .unwrap()
+        .unwrap();
+    let entries = vec![(
+        PresentationRequest {
+            view: PresentationView::Effective,
+            metadata,
+        },
+        PresentationInput::from_selected_view(
+            PresentationView::Effective,
+            snapshot,
+            PresentationEvidence::unknown(),
+        ),
+    )];
+    let rows = PresentationBatch::new(entries, registry.verify().unwrap())
+        .unwrap()
+        .dispatch(&scope)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].key.name(), "checkpoint.retention");
+    assert_eq!(
+        rows[0].default,
+        Disclosure::Known(Some(SafeDisplayValue::integer(3)))
+    );
+    assert_eq!(rows[0].effective, Disclosure::Withheld);
+    assert_eq!(rows[0].apply, Disclosure::Withheld);
+    assert_eq!(rows[0].pending, Disclosure::Withheld);
+    assert_eq!(rows[0].origin, Disclosure::Withheld);
+    assert_eq!(rows[0].source, Disclosure::Withheld);
 
     engine.shutdown().await.unwrap();
 }
@@ -616,13 +727,27 @@ async fn reload_applies_normalized_equal_raw_changes_and_pends_directory_changes
     let raw_equal = format!("{}/active//./", temp.path().display());
     let normalized_different = format!("{}/other", temp.path().display());
 
-    let engine = build_engine(checkpoint_document(json!(active_raw), 3)).unwrap();
+    let coordinator = SourceCoordinator::default();
+    let engine = EngineBuilder::new()
+        .with_initial_config(checkpoint_document(json!(active_raw), 3))
+        .with_root_checkpoint_participation(CheckpointParticipation::Stateless)
+        .with_checkpoint_preparation_timeout(Duration::from_secs(5))
+        .with_shutdown_timeout(Duration::from_secs(5))
+        .register(
+            CheckpointSupport::new(CheckpointNamespace::new(NAMESPACE).unwrap()).unwrap(),
+        )
+        .unwrap()
+        .register(coordinator.clone())
+        .unwrap()
+        .with_config_source_coordinator(SOURCE_COORDINATOR)
+        .build()
+        .unwrap();
     engine.init().await.unwrap();
     let scope = engine.root_scope();
     let store = scope.config_store().clone();
     let initial_version = store.current().version();
 
-    let applied = store
+    let applied = coordinator
         .propose_reload(&scope, checkpoint_document(json!(raw_equal.clone()), 4))
         .await
         .unwrap();
@@ -650,7 +775,7 @@ async fn reload_applies_normalized_equal_raw_changes_and_pends_directory_changes
         "retention applies while the normalized-equal directory remains live"
     );
 
-    let pending = store
+    let pending = coordinator
         .propose_reload(&scope, checkpoint_document(json!(normalized_different.clone()), 5))
         .await
         .unwrap();
@@ -680,7 +805,7 @@ async fn reload_applies_normalized_equal_raw_changes_and_pends_directory_changes
     assert!(Path::new(&active_raw).join(NAMESPACE).is_dir());
     assert!(!Path::new(&normalized_different).exists());
 
-    let cleared = store
+    let cleared = coordinator
         .propose_reload(&scope, store.current().document().clone())
         .await
         .unwrap();
@@ -688,7 +813,7 @@ async fn reload_applies_normalized_equal_raw_changes_and_pends_directory_changes
     assert_eq!(cleared.version, pending.version);
     assert!(cleared.pending_paths.is_empty());
 
-    let rejected = store
+    let rejected = coordinator
         .propose_reload(&scope, checkpoint_document(json!(raw_equal), 0))
         .await
         .unwrap_err();

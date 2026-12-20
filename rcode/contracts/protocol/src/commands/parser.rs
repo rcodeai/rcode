@@ -318,6 +318,27 @@ pub(super) fn validate_spec(spec: &CommandSpec) -> Result<(), &'static str> {
             if argument.candidate_source.is_some() && is_remainder {
                 return Err("completion sources require a token-valued argument");
             }
+            if let Some(raw_syntax) = &argument.raw_syntax {
+                if !matches!(&argument.kind, CommandArgKind::RawRemainder) {
+                    return Err("raw syntax completion requires a raw remainder argument");
+                }
+                if raw_syntax.source_key.trim().is_empty()
+                    || raw_syntax.source_key.chars().any(char::is_control)
+                    || raw_syntax.key_argument.trim().is_empty()
+                    || raw_syntax.key_argument.chars().any(char::is_control)
+                {
+                    return Err("raw syntax completion requires a static source key and key argument");
+                }
+                if !alternative.arguments[..index].iter().any(|previous| {
+                    previous.name == raw_syntax.key_argument
+                        && !matches!(
+                            &previous.kind,
+                            CommandArgKind::FreeTextRemainder | CommandArgKind::RawRemainder
+                        )
+                }) {
+                    return Err("raw syntax key argument must precede the raw remainder");
+                }
+            }
             validate_fixed_kind(&argument.kind)?;
         }
         let mut option_names = HashSet::with_capacity(alternative.options.len());

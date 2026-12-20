@@ -11,7 +11,8 @@ mod common;
 use async_trait::async_trait;
 use common::{
     call, caller, caller_with_policy, config_document, execute, init, initialized, policy,
-    register_tool, reload_applied, section, section_with, workspace_policy,
+    register_tool, reload_applied, section, section_with, workspace_policy, TestSourceCoordinator,
+    SOURCE_COORDINATOR,
 };
 use futures_util::FutureExt;
 use rcode_core::{
@@ -289,12 +290,16 @@ async fn quiesce_is_a_prompt_noop_after_run_exited_and_applies_no_deferred_reloa
     let backend = Arc::new(InMemoryCheckpointBackend::new());
 
     let tool_runtime = rcode_tool_runtime::create_extension().expect("factory");
+    let coordinator = TestSourceCoordinator::default();
     let engine = attach_backend(
         EngineBuilder::new()
             .with_root_checkpoint_participation(CheckpointParticipation::Stateless)
             .with_initial_config(config_document(section(&workspace)))
             .register_arc(Arc::clone(&tool_runtime))
             .expect("tool runtime extension")
+            .register(coordinator.clone())
+            .expect("source coordinator")
+            .with_config_source_coordinator(SOURCE_COORDINATOR)
             .build()
             .expect("engine"),
         &backend,
@@ -307,8 +312,10 @@ async fn quiesce_is_a_prompt_noop_after_run_exited_and_applies_no_deferred_reloa
 
     // A committed reload that the (already finished) `run` loop never applies. Quiesce must not
     // act as a deferred config-application path either.
+    let authority = coordinator.authority();
     reload_applied(
         &root,
+        &authority,
         config_document(section_with(
             &workspace,
             json!({

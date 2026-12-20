@@ -23,7 +23,8 @@ pub use checkpoint::{
 pub use config::{
     ConfigComparator, ConfigDocument, ConfigPath, ConfigValue, ConfigReloadFailedEvent, ConfigReloadOutcome,
     ConfigReloadStatus, ConfigReloadedEvent, ConfigReloader, ConfigRestartRequiredEvent,
-    ConfigSnapshot, ConfigStore, ConfigValidationPayload, InterruptSignalPayload,
+    ConfigSnapshot, ConfigSourceAuthority, ConfigStore, ConfigValidationPayload,
+    InterruptSignalPayload,
     HOOK_CONFIG_VALIDATE, HOOK_SIGNAL_INTERRUPT, TOPIC_CONFIG_RELOAD_FAILED, TOPIC_CONFIG_RELOADED,
     TOPIC_CONFIG_RESTART_REQUIRED,
 };

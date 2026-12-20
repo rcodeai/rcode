@@ -1931,7 +1931,7 @@ async fn automatic_native_scope_changes_for_custom_provider_route_changes() {
         document
     };
     let extension = LlmProvidersExtension::with_env(env()).expect("build extension");
-    let scope = Scope::new_root(provider_config(&first_server.base_url()));
+    let (scope, authority) = Scope::new_root_with_config_source(provider_config(&first_server.base_url()));
     initialize_llm_providers(&extension, &scope)
         .await
         .expect("initialize extension");
@@ -1953,8 +1953,7 @@ async fn automatic_native_scope_changes_for_custom_provider_route_changes() {
         original_capability.scope
     );
 
-    scope
-        .config_store()
+    authority
         .propose_reload(&scope, provider_config(&second_server.base_url()))
         .await
         .expect("commit custom provider route change");

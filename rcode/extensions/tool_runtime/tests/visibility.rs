@@ -193,7 +193,8 @@ async fn missing_spawner_stays_reservation_only_across_reloads_and_late_registra
     let temp = TempDir::new().expect("temp dir");
     let workspace_root = workspace(&temp, "workspace");
 
-    let root = Scope::new_root(config_document(section(&workspace_root)));
+    let (root, authority) =
+        Scope::new_root_with_config_source(config_document(section(&workspace_root)));
     let extension = init(&root).await;
     root.config_store()
         .freeze_startup()
@@ -215,7 +216,7 @@ async fn missing_spawner_stays_reservation_only_across_reloads_and_late_registra
     assert!(!registry.is_registered("resume_subagent"));
     assert!(registry.get("resume_subagent").is_none());
 
-    let mut run = PinnedRun::start(&extension, &root);
+    let mut run = PinnedRun::start(&extension, &root, &authority);
 
     // A committed enable reload must not synthesize the bridge.
     run.reload(config_document(section_with(
@@ -287,7 +288,8 @@ async fn custom_subagent_defaults_hidden_and_hot_toggles_when_spawner_is_bound()
         .expect("tool_runtime section object")
         .remove("enable_custom_subagent")
         .expect("default custom subagent flag");
-    let root = Scope::new_root(config_document(configuration));
+    let (root, authority) =
+        Scope::new_root_with_config_source(config_document(configuration));
     register_spawner(&root, Arc::new(SpawnerMock::default()));
     let extension = init(&root).await;
     root.config_store()
@@ -304,7 +306,7 @@ async fn custom_subagent_defaults_hidden_and_hot_toggles_when_spawner_is_bound()
     assert!(!visible_builtin_definitions(&registry)
         .contains(&"spawn_custom_subagent".to_string()));
 
-    let mut run = PinnedRun::start(&extension, &root);
+    let mut run = PinnedRun::start(&extension, &root, &authority);
     run.reload(config_document(section_with(
         &workspace_root,
         json!({ "enable_custom_subagent": true }),
@@ -331,7 +333,7 @@ async fn disabled_builtins_stay_reserved_hidden_and_toggle_without_rebinding() {
     let workspace_root = workspace(&temp, "workspace");
     std::fs::write(workspace_root.join("hello.txt"), "hello").expect("fixture file");
 
-    let root = Scope::new_root(config_document(section_with(
+    let (root, authority) = Scope::new_root_with_config_source(config_document(section_with(
         &workspace_root,
         json!({
             "enable_builtin_fs": false,
@@ -378,7 +380,7 @@ async fn disabled_builtins_stay_reserved_hidden_and_toggle_without_rebinding() {
     assert!(registry.reserve("read_file").is_err());
     assert!(registry.get("read_file").is_none());
 
-    let mut run = PinnedRun::start(&extension, &root);
+    let mut run = PinnedRun::start(&extension, &root, &authority);
 
     // Enable only the fs tools: command and spawner stay hidden.
     run.reload(config_document(section_with(
@@ -425,8 +427,7 @@ async fn disabled_builtins_stay_reserved_hidden_and_toggle_without_rebinding() {
     assert_eq!(results[0].output, "hello");
 
     // A rejected candidate leaves the active policy and every visibility unchanged.
-    assert!(root
-        .config_store()
+    assert!(authority
         .propose_reload(
             &root,
             config_document(section_with(
@@ -529,7 +530,7 @@ async fn in_flight_spawn_subagent_survives_a_disable_and_narrowing_reload() {
         total_usage: TokenUsage::default(),
     });
 
-    let root = Scope::new_root(config_document(section_with(
+    let (root, authority) = Scope::new_root_with_config_source(config_document(section_with(
         &first_root,
         json!({ "max_output_bytes": 4_096 }),
     )));
@@ -542,7 +543,7 @@ async fn in_flight_spawn_subagent_survives_a_disable_and_narrowing_reload() {
     let registry = root
         .require_service::<ToolRegistry>()
         .expect("tool registry service");
-    let mut run = PinnedRun::start(&extension, &root);
+    let mut run = PinnedRun::start(&extension, &root, &authority);
 
     let caller = caller(&root);
     let task_caller = caller.clone();
@@ -617,7 +618,8 @@ async fn in_flight_builtin_call_survives_a_disable_reload() {
     let workspace_root = workspace(&temp, "workspace");
     std::fs::write(workspace_root.join("hello.txt"), "hello").expect("fixture file");
 
-    let root = Scope::new_root(config_document(section(&workspace_root)));
+    let (root, authority) =
+        Scope::new_root_with_config_source(config_document(section(&workspace_root)));
     let extension = init(&root).await;
     root.config_store()
         .freeze_startup()
@@ -635,7 +637,7 @@ async fn in_flight_builtin_call_survives_a_disable_reload() {
         .register(&hooks::TOOL_BEFORE_EXECUTE, 0, gate_before_execute)
         .expect("gate hook registration");
 
-    let mut run = PinnedRun::start(&extension, &root);
+    let mut run = PinnedRun::start(&extension, &root, &authority);
     let caller = caller(&root);
     let task_caller = caller.clone();
     let batch = tokio::spawn(async move {
@@ -709,7 +711,7 @@ async fn in_flight_call_keeps_its_captured_policy_while_future_calls_use_the_new
     let second_root = workspace(&temp, "second");
     std::fs::write(second_root.join("new.txt"), "new").expect("fixture file");
 
-    let root = Scope::new_root(config_document(section_with(
+    let (root, authority) = Scope::new_root_with_config_source(config_document(section_with(
         &first_root,
         json!({ "max_output_bytes": 4_096 }),
     )));
@@ -736,7 +738,7 @@ async fn in_flight_call_keeps_its_captured_policy_while_future_calls_use_the_new
         .register(Arc::new(LongOutputTool))
         .expect("long output tool registration");
 
-    let mut run = PinnedRun::start(&extension, &root);
+    let mut run = PinnedRun::start(&extension, &root, &authority);
     let caller = caller(&root);
     let task_caller = caller.clone();
     let batch = tokio::spawn(async move {
@@ -870,7 +872,7 @@ async fn run_post_capture_tool_error(
     let temp = TempDir::new().expect("temp dir");
     let workspace_root = workspace(&temp, "workspace");
 
-    let root = Scope::new_root(config_document(section_with(
+    let (root, authority) = Scope::new_root_with_config_source(config_document(section_with(
         &workspace_root,
         json!({ "max_output_bytes": initial_cap }),
     )));
@@ -897,7 +899,7 @@ async fn run_post_capture_tool_error(
         .register(&hooks::TOOL_ON_ERROR, 0, record_tool_error)
         .expect("error hook registration");
 
-    let mut run = PinnedRun::start(&extension, &root);
+    let mut run = PinnedRun::start(&extension, &root, &authority);
     let caller = caller(&root);
     let mut completed = caller
         .event_bus()
@@ -985,7 +987,7 @@ async fn run_post_capture_after_hook_error(
     let temp = TempDir::new().expect("temp dir");
     let workspace_root = workspace(&temp, "workspace");
 
-    let root = Scope::new_root(config_document(section_with(
+    let (root, authority) = Scope::new_root_with_config_source(config_document(section_with(
         &workspace_root,
         json!({ "max_output_bytes": initial_cap }),
     )));
@@ -1009,7 +1011,7 @@ async fn run_post_capture_after_hook_error(
         .register(&hooks::TOOL_AFTER_EXECUTE, 0, gate_and_fail_after_execute)
         .expect("after hook registration");
 
-    let mut run = PinnedRun::start(&extension, &root);
+    let mut run = PinnedRun::start(&extension, &root, &authority);
     let caller = caller(&root);
     let mut completed = caller
         .event_bus()
@@ -1098,7 +1100,7 @@ async fn partial_reload_with_pending_unrelated_field_applies_hot_tool_flags() {
         "unrelated".to_string(),
         json!({ "restart_field": "startup" }),
     );
-    let root = Scope::new_root(initial);
+    let (root, authority) = Scope::new_root_with_config_source(initial);
 
     let restart_path =
         ConfigPath::new(["unrelated", "restart_field"]).expect("restart-required path");
@@ -1124,7 +1126,7 @@ async fn partial_reload_with_pending_unrelated_field_applies_hot_tool_flags() {
     ];
     assert_eq!(registered_builtins(&registry), old_group);
 
-    let mut run = PinnedRun::start(&extension, &root);
+    let mut run = PinnedRun::start(&extension, &root, &authority);
 
     let mut desired = config_document(section_with(
         &workspace_root,
@@ -1138,7 +1140,11 @@ async fn partial_reload_with_pending_unrelated_field_applies_hot_tool_flags() {
         "unrelated".to_string(),
         json!({ "restart_field": "changed" }),
     );
-    let outcome: ConfigReloadOutcome = run.propose(desired).await.expect("partial reload");
+    let outcome: ConfigReloadOutcome = authority
+        .propose_reload(&root, desired)
+        .await
+        .expect("partial reload");
+    run.drive();
     assert_eq!(outcome.status, ConfigReloadStatus::Partial);
     assert_eq!(outcome.pending_paths, vec![restart_path]);
 
@@ -1179,7 +1185,7 @@ async fn concurrent_readers_observe_complete_old_or_new_visibility_groups() {
     let temp = TempDir::new().expect("temp dir");
     let workspace_root = workspace(&temp, "workspace");
 
-    let root = Scope::new_root(config_document(section_with(
+    let (root, authority) = Scope::new_root_with_config_source(config_document(section_with(
         &workspace_root,
         json!({ "enable_builtin_command": false }),
     )));
@@ -1202,7 +1208,7 @@ async fn concurrent_readers_observe_complete_old_or_new_visibility_groups() {
     let new_group = vec!["execute_command".to_string()];
     assert_eq!(registered_builtins(&registry), old_group);
 
-    let mut run = PinnedRun::start(&extension, &root);
+    let mut run = PinnedRun::start(&extension, &root, &authority);
 
     let reader_count = 4;
     let start_gate = Arc::new(Barrier::new(reader_count + 1));

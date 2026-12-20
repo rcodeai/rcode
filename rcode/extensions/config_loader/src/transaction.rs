@@ -982,7 +982,7 @@ impl LoaderCore {
             )
             .map_err(|error| update_error(&error))?;
         *lock(&conflicts) = std::mem::take(&mut sources.extension_conflicts);
-        let (outcome, candidate_cache) = self
+        let (outcome, reverted_paths, candidate_cache) = self
             .propose_resolved_candidate(
                 scope,
                 sources.document,
@@ -992,10 +992,10 @@ impl LoaderCore {
             .await
             .map_err(|error| update_error(&error))?;
         let command_cache =
-            super::command_cache::CommandResolutionCache::preserve_pending(
+            super::command_cache::CommandResolutionCache::preserve_reverted(
                 &active_command_cache,
                 candidate_cache,
-                &outcome.pending_paths,
+                &reverted_paths,
             );
         self.accept_overlay_transaction(
             scope,
@@ -1536,7 +1536,12 @@ impl LoaderCore {
             state.pending_save = None;
         }
         drop(state_guard);
-        self.update_participation_after_save(&selected, &final_sources.provenance);
+        let CandidateSources {
+            document: final_document,
+            provenance: final_provenance,
+            ..
+        } = final_sources;
+        self.update_proof_after_save(&selected, &final_document, final_provenance);
         Ok(SaveOutcome::Saved {
             entry_count,
             saved_but_masked: masked_paths.len(),

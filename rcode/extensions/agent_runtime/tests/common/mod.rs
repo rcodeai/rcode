@@ -9,8 +9,9 @@ use async_trait::async_trait;
 use rcode_agent_runtime::{create_extension, AgentRuntimeConfig};
 use rcode_core::{
     BoxFuture, CheckpointBackend, CheckpointParticipant, CheckpointParticipation, ConfigDocument,
-    CoreError, CoreResult, Engine, EngineBuilder, EventReceiver, EventTopic, Extension,
-    InMemoryCheckpointBackend, QuiescePhase, Scope, ScopeFilter,
+    ConfigReloadOutcome, ConfigSourceAuthority, CoreError, CoreResult, Engine, EngineBuilder,
+    EventReceiver, EventTopic, Extension, InMemoryCheckpointBackend, QuiescePhase, Scope,
+    ScopeFilter,
 };
 use rcode_protocol::{
     keys, session_metadata_keys, AgentHistoryBinding, AgentId, AgentLaunchKind,
@@ -1803,12 +1804,64 @@ impl Extension for TestProviderPlugin {
 }
 
 
+const CONFIG_SOURCE_COORDINATOR: &str = "agent_runtime_test_config_source";
+
+/// Minimal source-coordinator fixture that proposes through the privately bound authority.
+#[derive(Clone, Default)]
+pub struct TestConfigSource {
+    authority: Arc<Mutex<Option<ConfigSourceAuthority>>>,
+}
+
+impl TestConfigSource {
+    pub async fn propose_reload(
+        &self,
+        scope: &Scope,
+        desired: ConfigDocument,
+    ) -> CoreResult<ConfigReloadOutcome> {
+        let authority = self
+            .authority
+            .lock()
+            .expect("config source authority lock")
+            .clone()
+            .ok_or_else(|| {
+                CoreError::Config("config source authority was not bound".to_string())
+            })?;
+        authority.propose_reload(scope, desired).await
+    }
+}
+
+#[async_trait]
+impl Extension for TestConfigSource {
+    fn name(&self) -> &str {
+        CONFIG_SOURCE_COORDINATOR
+    }
+
+    fn checkpoint_participation(&self) -> CheckpointParticipation {
+        CheckpointParticipation::Stateless
+    }
+
+    fn bind_config_source(&self, authority: ConfigSourceAuthority) -> CoreResult<()> {
+        let mut slot = self
+            .authority
+            .lock()
+            .expect("config source authority lock");
+        if slot.is_some() {
+            return Err(CoreError::Config(
+                "config source authority was already bound".to_string(),
+            ));
+        }
+        *slot = Some(authority);
+        Ok(())
+    }
+}
+
 // --- Harness ---
 
 pub struct Harness {
     _engine: Engine,
     pub root: Scope,
     pub extension: Arc<dyn Extension>,
+    pub config_source: TestConfigSource,
     pub providers: Arc<ProviderRegistry>,
     pub provider_plugin: Arc<TestProviderPlugin>,
     pub tools: Arc<ToolRegistry>,
@@ -1822,16 +1875,30 @@ impl Harness {
     where
         F: FnOnce(&Scope, &Arc<TestProviderPlugin>, &Arc<ToolRegistry>),
     {
+        Self::start_with_config_source(config, TestConfigSource::default(), setup).await
+    }
+
+    pub async fn start_with_config_source<F>(
+        config: &AgentRuntimeConfig,
+        config_source: TestConfigSource,
+        setup: F,
+    ) -> Self
+    where
+        F: FnOnce(&Scope, &Arc<TestProviderPlugin>, &Arc<ToolRegistry>),
+    {
         let extension = create_extension().expect("agent runtime factory");
         let provider_plugin = Arc::new(TestProviderPlugin::default());
         let provider_plugin_extension: Arc<dyn Extension> = provider_plugin.clone();
         let engine = EngineBuilder::new()
             .register_arc(provider_plugin_extension)
             .expect("register test provider plugin")
+            .register_arc(Arc::new(config_source.clone()))
+            .expect("register test config source")
             .register_arc(Arc::clone(&extension))
             .expect("register agent runtime")
             .with_initial_config(config_document(config))
             .with_root_checkpoint_participation(CheckpointParticipation::Stateless)
+            .with_config_source_coordinator(CONFIG_SOURCE_COORDINATOR)
             .build()
             .expect("build test engine");
         let root = engine.root_scope();
@@ -1863,6 +1930,7 @@ impl Harness {
             _engine: engine,
             root,
             extension,
+            config_source,
             providers,
             provider_plugin,
             tools,

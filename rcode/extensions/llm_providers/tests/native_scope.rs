@@ -510,7 +510,7 @@ async fn vault_failure_keeps_generic_chat_enabled() {
 #[tokio::test]
 async fn empty_configuration_reload_loads_key_when_automatic_provider_is_added() {
     let vault = Arc::new(TestVault::new());
-    let scope = Scope::new_root(ConfigDocument::new());
+    let (scope, authority) = Scope::new_root_with_config_source(ConfigDocument::new());
     let service: Arc<dyn Vault> = vault.clone();
     scope
         .register_service::<dyn Vault>(service)
@@ -532,8 +532,7 @@ async fn empty_configuration_reload_loads_key_when_automatic_provider_is_added()
     let handle = tokio::spawn(async move { runner.run(run_scope).await });
     tokio::task::yield_now().await;
 
-    scope
-        .config_store()
+    authority
         .propose_reload(
             &scope,
             config(&[(
@@ -635,7 +634,7 @@ async fn unfiltered_refresh_recovers_pending_activation_with_empty_registry() {
 #[tokio::test]
 async fn changed_configuration_supersedes_failed_automatic_activation() {
     let vault = Arc::new(TestVault::failing());
-    let scope = Scope::new_root(config(&[(
+    let (scope, authority) = Scope::new_root_with_config_source(config(&[(
         "superseded",
         automatic_entry("openai", "http://127.0.0.1:9000/v1"),
     )]));
@@ -661,8 +660,7 @@ async fn changed_configuration_supersedes_failed_automatic_activation() {
 
     let mut current = automatic_entry("openai", "http://127.0.0.1:9001/v1");
     current.native_context_scope = Some("current-explicit-scope".to_string());
-    scope
-        .config_store()
+    authority
         .propose_reload(&scope, config(&[("current", current)]))
         .await
         .expect("commit changed provider configuration");
@@ -689,7 +687,7 @@ async fn provider_is_withdrawn_before_blocked_vault_load_and_latest_config_wins(
     let vault = Arc::new(TestVault::new());
     let mut old = automatic_entry("openai", "http://127.0.0.1:9000/v1");
     old.native_context_scope = Some("old-explicit-scope".to_string());
-    let scope = Scope::new_root(config(&[("old", old)]));
+    let (scope, authority) = Scope::new_root_with_config_source(config(&[("old", old)]));
     let service: Arc<dyn Vault> = vault.clone();
     scope
         .register_service::<dyn Vault>(service)
@@ -721,8 +719,7 @@ async fn provider_is_withdrawn_before_blocked_vault_load_and_latest_config_wins(
     superseded.auto_discover = Some(false);
     let mut safe = automatic_entry("openai", "http://127.0.0.1:9003/v1");
     safe.native_context_scope = Some("safe-explicit-scope".to_string());
-    scope
-        .config_store()
+    authority
         .propose_reload(
             &scope,
             config(&[("superseded", superseded), ("safe", safe)]),
@@ -741,8 +738,7 @@ async fn provider_is_withdrawn_before_blocked_vault_load_and_latest_config_wins(
 
     let mut latest = automatic_entry("openai", "http://127.0.0.1:9002/v1");
     latest.native_context_scope = Some("latest-explicit-scope".to_string());
-    scope
-        .config_store()
+    authority
         .propose_reload(&scope, config(&[("latest", latest)]))
         .await
         .expect("commit newer configuration while Vault load is blocked");

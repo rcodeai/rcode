@@ -1,13 +1,18 @@
-use rcode_config_contract::{BindingRegistry, ConfigEditor, PresentationMetadata, SafePathCandidate};
+use rcode_config_contract::{
+    BindingRegistry, ConfigEditor, InputSyntax, PresentationMetadata, SafePathCandidate,
+};
 use rcode_core::Scope;
 use rcode_protocol::{
     classify_command_name, parse_command, CommandHistory, CommandInputSource, CommandInvocation,
-    CommandSpec, SegmentedCandidate, SegmentBoundary,
+    CommandRawSyntaxSource, CommandSpec, RawSyntax, RawSyntaxEntry, SegmentedCandidate,
+    SegmentBoundary,
 };
 use std::fmt::Write as _;
 
 /// Context key declared by the shared `/config` descriptor.
 pub(super) const CONFIG_PATH_CANDIDATES: &str = "config_paths";
+/// Raw-syntax source key declared by the shared `/config set` value argument.
+pub(super) const CONFIG_VALUES_SOURCE: &str = "config_values";
 
 pub(super) fn checkpoint_sources(scope: &Scope) -> Vec<CommandInputSource> {
     let Some(registry) = scope.service::<BindingRegistry>() else {
@@ -29,6 +34,26 @@ pub(super) async fn input_sources(scope: &Scope) -> Vec<CommandInputSource> {
     checkpoint_sources(scope)
 }
 
+pub(super) fn checkpoint_raw_syntax_sources(scope: &Scope) -> Vec<CommandRawSyntaxSource> {
+    let Some(registry) = scope.service::<BindingRegistry>() else {
+        return Vec::new();
+    };
+    let Ok(graph) = registry.verify() else {
+        return Vec::new();
+    };
+    raw_syntax_from_metadata(graph.presentation_metadata_iter())
+}
+
+pub(super) async fn raw_syntax_sources(scope: &Scope) -> Vec<CommandRawSyntaxSource> {
+    if let Some(editor) = scope.service::<dyn ConfigEditor>() {
+        return match editor.complete_path(&[]).await {
+            Ok(candidates) => raw_syntax_from_candidates(candidates),
+            Err(_) => Vec::new(),
+        };
+    }
+    checkpoint_raw_syntax_sources(scope)
+}
+
 fn source_from_candidates(
     candidates: impl IntoIterator<Item = SafePathCandidate>,
 ) -> Vec<CommandInputSource> {
@@ -38,6 +63,61 @@ fn source_from_candidates(
             candidate.description,
         )
     }))
+}
+
+fn raw_syntax_from_candidates(
+    candidates: impl IntoIterator<Item = SafePathCandidate>,
+) -> Vec<CommandRawSyntaxSource> {
+    raw_syntax_entries(candidates.into_iter().filter_map(|candidate| {
+        candidate.syntax.map(|syntax| {
+            (
+                display_path(candidate.path.segments()),
+                raw_syntax(syntax),
+            )
+        })
+    }))
+}
+
+fn raw_syntax_from_metadata<'a>(
+    metadata: impl IntoIterator<Item = &'a PresentationMetadata>,
+) -> Vec<CommandRawSyntaxSource> {
+    raw_syntax_entries(metadata.into_iter().filter_map(|metadata| {
+        metadata.syntax().map(|syntax| {
+            (
+                display_path(metadata.key().path().segments().iter().copied()),
+                raw_syntax(syntax),
+            )
+        })
+    }))
+}
+
+fn raw_syntax_entries(
+    entries: impl IntoIterator<Item = (String, RawSyntax)>,
+) -> Vec<CommandRawSyntaxSource> {
+    let mut entries: Vec<_> = entries
+        .into_iter()
+        .map(|(key, syntax)| RawSyntaxEntry { key, syntax })
+        .collect();
+    entries.sort_by(|left, right| left.key.cmp(&right.key));
+    entries.dedup_by(|left, right| left.key == right.key);
+    if entries.is_empty() {
+        return Vec::new();
+    }
+    vec![CommandRawSyntaxSource {
+        key: CONFIG_VALUES_SOURCE,
+        entries,
+    }]
+}
+
+pub(super) fn raw_syntax(syntax: InputSyntax) -> RawSyntax {
+    match syntax {
+        InputSyntax::Bool => RawSyntax::Bool,
+        InputSyntax::String => RawSyntax::String,
+        InputSyntax::Enum(choices) => RawSyntax::Enum(choices),
+        InputSyntax::BoolArray => RawSyntax::BoolArray,
+        InputSyntax::StringArray => RawSyntax::StringArray,
+        InputSyntax::EnumArray(choices) => RawSyntax::EnumArray(choices),
+    }
 }
 
 fn source_from_metadata<'a>(

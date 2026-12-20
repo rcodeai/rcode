@@ -1,18 +1,23 @@
 use super::*;
 use rcode_config_contract::{
-    BindingRegistry, ConfigEditor, EditorError, EditorFuture, EditorMutationFuture, EditorReply,
-    FactDeclaration, FactKey, FieldAbsent, FieldDeclaration, FieldKey, FieldNull, FieldPath,
-    OwnerDeclaration, PartialSection, PersistenceSensitivity, PresentationDeclaration,
-    PresentationKey, SaveConfirmationKey, SaveWarning, SectionAbsent, SectionNull, UnknownFields,
+    BindingRegistry, Candidate, ConfigEditor, ConfigPresentationPayload, DeclaredInputs,
+    DisclosurePolicy, EditorError, EditorFuture, EditorMutationFuture, EditorReply, FactDeclaration,
+    FactKey, FieldAbsent, FieldDeclaration, FieldKey, FieldNull, FieldPath, InputSyntax,
+    OwnerDeclaration, OwnerRegistration, PartialSection, PersistenceSensitivity, PresentationBatch,
+    PresentationDeclaration, PresentationKey, PresentationRow, SafeDisplayValue, SafePathCandidate,
+    SaveConfirmationKey, SaveWarning, SectionAbsent, SectionNull, UnknownFields, ApplyTiming,
+    CONFIG_CONTRACT_PRESENTATION,
 };
 use rcode_core::{
-    CheckpointParticipation, ConfigDocument, ConfigPath, ConfigResolutionContext,
+    CheckpointParticipation, ConfigDocument, ConfigPath, ConfigReloadOutcome, ConfigReloadStatus,
+    ConfigResolutionContext, CoreError, HookOutcome,
 };
 use rcode_protocol::{
-    command_input_policy, parse_command, CommandCompletionContext, CommandConfirmation,
-    CommandContext, CommandHistory, CommandInputPolicy, CommandInputSource, CommandInvocation,
-    CommandRegistry, OperationId, OperationIdIssuer, OperationSource, PresentationTarget,
-    SegmentedSource, SegmentBoundary,
+    command_input_policy, parse_command, CallerCommand, CommandCompletionContext,
+    CommandConfirmation, CommandContext, CommandHistory, CommandInputPolicy, CommandInputSource,
+    CommandInvocation, CommandRawSyntaxSource, CommandRegistry, CommandTerminal, OperationContext,
+    OperationId, OperationIdIssuer, OperationReloader, OperationResult, OperationSource,
+    PresentationTarget, RawSyntax, RawSyntaxEntry, SegmentedSource, SegmentBoundary,
 };
 use std::future::Future;
 use std::sync::{Arc, Mutex};
@@ -28,6 +33,7 @@ fn descriptor_keeps_strict_grammar_and_default_history_policy() {
     let spec = config_command_spec();
     assert_eq!(spec.name, "/config");
     assert_eq!(spec.summary, "inspect or edit configuration");
+    assert!(spec.aliases.iter().all(|alias| alias != "/reload"));
     assert_eq!(
         spec.input_policy,
         CommandInputPolicy {
@@ -46,8 +52,20 @@ fn descriptor_keeps_strict_grammar_and_default_history_policy() {
         invocation("/config save confirm").arguments[1].value,
         "confirm"
     );
+    let reload = invocation("/config reload");
+    assert_eq!(reload.command_name, "/config");
+    assert_eq!(
+        reload.arguments.iter().find(|arg| arg.name == "action").map(|arg| arg.value.as_str()),
+        Some("reload")
+    );
 
-    for input in ["/config", "/config show", "/config status", "/config save"] {
+    for input in [
+        "/config",
+        "/config show",
+        "/config status",
+        "/config save",
+        "/config reload",
+    ] {
         assert_eq!(
             command_input_policy(input, &specs),
             CommandInputPolicy {
@@ -83,6 +101,7 @@ fn path_history_requires_exact_keyed_owner_metadata_and_never_widens() {
     for input in [
         r#"/config show "completion.\"quoted.key\"""#,
         r#"/config unset "completion.\"quoted.key\"""#,
+        "/config reload",
     ] {
         assert_eq!(
             command.refine_history(input, &sources, persistent),
@@ -93,6 +112,7 @@ fn path_history_requires_exact_keyed_owner_metadata_and_never_widens() {
     for input in [
         "/config show completion.quoted.key",
         "/config show completion",
+        "/config show completion.",
         "/config unset completion.unknown",
         r#"/config show "completion.\"quoted.key\"" extra"#,
     ] {
@@ -148,6 +168,10 @@ fn confirmation_classifier_only_marks_valid_config_save_invocations() {
         command.confirmation(&invocation("/config status")),
         CommandConfirmation::None
     );
+    assert_eq!(
+        command.confirmation(&invocation("/config reload")),
+        CommandConfirmation::None
+    );
 
     let spec = config_command_spec();
     for input in [
@@ -177,6 +201,7 @@ fn extension_composes_the_command_without_loader_and_has_no_fallback_when_absent
 
     let registry = scope.service::<CommandRegistry>().expect("root registry");
     assert!(registry.get("/config").is_some());
+    assert!(registry.get("/reload").is_none());
     assert_eq!(
         registry
             .specs()
@@ -189,12 +214,16 @@ fn extension_composes_the_command_without_loader_and_has_no_fallback_when_absent
     let result = block_on(registry.execute_caller(
         &scope,
         &mut CommandCaller::default(),
+        None,
         &CommandContext::default(),
         prepared,
     ))
     .unwrap();
     assert!(result.output.is_error);
-    assert_eq!(result.output.content, "Configuration editor is unavailable.");
+    assert_eq!(
+        result.output.content,
+        "Configuration editor is unavailable; compose the configuration loader to use this operation."
+    );
 }
 
 #[test]
@@ -217,11 +246,68 @@ fn input_sources_use_verified_metadata_and_fail_closed_on_editor_error() {
         "show the quoted setting"
     );
 
+    let checkpoint_raw = command.checkpoint_raw_syntax_sources(&scope);
+    let raw = block_on(command.raw_syntax_sources(&scope));
+    assert_eq!(raw, checkpoint_raw);
+    assert_eq!(
+        raw,
+        vec![CommandRawSyntaxSource {
+            key: "config_values",
+            entries: vec![RawSyntaxEntry {
+                key: "completion.\"quoted.key\"".to_string(),
+                syntax: RawSyntax::Bool,
+            }],
+        }]
+    );
+
     let editor = SaveEditor::new(OperationIdIssuer::new().issue().unwrap());
     scope
         .register_service::<dyn ConfigEditor>(Arc::new(editor))
         .unwrap();
     assert!(block_on(command.input_sources(&scope)).is_empty());
+    assert!(block_on(command.raw_syntax_sources(&scope)).is_empty());
+}
+
+#[test]
+fn editor_sources_project_path_candidates_and_config_values_syntax() {
+    let scope = rcode_core::Scope::new_root(ConfigDocument::new());
+    scope
+        .register_service::<dyn ConfigEditor>(Arc::new(CompletionEditor))
+        .unwrap();
+
+    let command = ConfigCommand::new();
+    let sources = block_on(command.input_sources(&scope));
+    assert_eq!(sources.len(), 1);
+    assert_eq!(sources[0].candidates[0].label, "completion.\"quoted.key\"");
+    let raw = block_on(command.raw_syntax_sources(&scope));
+    assert_eq!(
+        raw,
+        vec![CommandRawSyntaxSource {
+            key: "config_values",
+            entries: vec![RawSyntaxEntry {
+                key: "completion.\"quoted.key\"".to_string(),
+                syntax: RawSyntax::Enum(&["dark", "light"]),
+            }],
+        }]
+    );
+}
+
+#[test]
+fn raw_syntax_mapping_covers_every_static_input_shape() {
+    use crate::completion::raw_syntax;
+
+    assert_eq!(raw_syntax(InputSyntax::Bool), RawSyntax::Bool);
+    assert_eq!(raw_syntax(InputSyntax::String), RawSyntax::String);
+    assert_eq!(
+        raw_syntax(InputSyntax::Enum(&["dark", "light"])),
+        RawSyntax::Enum(&["dark", "light"])
+    );
+    assert_eq!(raw_syntax(InputSyntax::BoolArray), RawSyntax::BoolArray);
+    assert_eq!(raw_syntax(InputSyntax::StringArray), RawSyntax::StringArray);
+    assert_eq!(
+        raw_syntax(InputSyntax::EnumArray(&["a", "b"])),
+        RawSyntax::EnumArray(&["a", "b"])
+    );
 }
 
 #[test]
@@ -232,7 +318,8 @@ fn registry_uses_registered_config_sources_for_completion_history_and_checkpoint
     block_on(extension.init(&scope)).unwrap();
     let registry = scope.service::<CommandRegistry>().unwrap();
 
-    let inputs = block_on(registry.command_inputs(&scope, r#"/config show "completion.\"quo"#));
+    let input = r#"/config show "completion.\"quo"#;
+    let inputs = block_on(registry.command_inputs(&scope, input));
     let sources: Vec<_> = inputs.sources().cloned().collect();
     assert_eq!(sources.len(), 1);
     assert_eq!(sources[0].key, "config_paths");
@@ -247,20 +334,33 @@ fn registry_uses_registered_config_sources_for_completion_history_and_checkpoint
         inputs.history("/config show completion.unknown", CommandHistory::Persistent),
         CommandHistory::Process
     );
-    let completion = complete_config_paths(
-        r#"/config show "completion.\"quo"#,
-        &sources,
-    )
-    .unwrap();
+    let completion = complete_config_paths(input, &sources).unwrap();
     assert_eq!(
         completion.candidates[0].label,
         "completion.\"quoted.key\""
     );
 
+    let raw_input = r#"/config set "completion.\"quoted.key\"""#;
+    let raw_inputs = block_on(registry.command_inputs(&scope, raw_input));
+    let raw: Vec<_> = raw_inputs.raw_syntax_sources(raw_input).cloned().collect();
+    assert_eq!(
+        raw,
+        vec![CommandRawSyntaxSource {
+            key: "config_values",
+            entries: vec![RawSyntaxEntry {
+                key: "completion.\"quoted.key\"".to_string(),
+                syntax: RawSyntax::Bool,
+            }],
+        }]
+    );
+
     let checkpoint_inputs = registry.checkpoint_inputs(&scope);
     let checkpoint_sources: Vec<_> = checkpoint_inputs.sources().cloned().collect();
     assert_eq!(checkpoint_sources, sources);
+    let checkpoint_raw: Vec<_> = checkpoint_inputs.raw_syntax_sources(raw_input).cloned().collect();
+    assert_eq!(checkpoint_raw, raw);
 }
+
 #[test]
 fn segmented_completion_preserves_leaf_and_navigation_descriptions() {
     let mut leaf = crate::completion::display_segmented_path(["completion", "nested", "leaf"]);
@@ -319,6 +419,8 @@ fn segmented_completion_preserves_leaf_and_navigation_descriptions() {
         completion_candidate(&confirm, "confirm").description,
         "confirm saving changes to the active configuration file"
     );
+    let reload = complete_config_paths("/config r", &sources).unwrap();
+    assert!(reload.candidates.iter().any(|candidate| candidate.label == "reload"));
 }
 
 #[test]
@@ -429,6 +531,101 @@ fn a_new_config_action_supersedes_the_callers_pending_confirmation() {
 }
 
 #[test]
+fn reload_preserves_confirmation_and_returns_one_fixed_private_receipt() {
+    let editor = SaveEditor::new(OperationIdIssuer::new().issue().unwrap());
+    let scope = rcode_core::Scope::new_root(ConfigDocument::new());
+    scope
+        .register_service::<dyn ConfigEditor>(Arc::new(editor))
+        .unwrap();
+    let reloader_state = Arc::new(Mutex::new(ReloaderState::default()));
+    scope
+        .register_service::<dyn OperationReloader>(Arc::new(RecordingReloader {
+            state: Arc::clone(&reloader_state),
+        }))
+        .unwrap();
+    let registry = config_command_registry();
+
+    let reload_prepared = registry.prepare("/config reload").unwrap();
+    assert_eq!(reload_prepared.terminal(), CommandTerminal::Reload);
+    assert_eq!(
+        registry.prepare("/config status").unwrap().terminal(),
+        CommandTerminal::None
+    );
+
+    let source = OperationSource::rpc();
+    let operation_id = OperationIdIssuer::new().issue().unwrap();
+    let mut caller = CommandCaller::with_source(source);
+    execute_line(&registry, &scope, &mut caller, "/config save");
+    assert!(caller.has_confirmation());
+
+    let result = execute_line_with_operation(
+        &registry,
+        &scope,
+        &mut caller,
+        "/config reload",
+        Some(OperationContext::new(operation_id.clone()).with_source(source)),
+    )
+    .unwrap();
+    assert_eq!(result.operation_id, Some(operation_id.clone()));
+    assert!(!result.output.is_error);
+    assert_eq!(result.output.content, "Configuration reload requested.");
+    assert!(!result.output.content.contains("applied"));
+    assert!(!result.output.content.contains("version"));
+    assert!(caller.has_confirmation());
+
+    {
+        let state = reloader_state.lock().unwrap();
+        assert_eq!(state.calls, 1);
+        assert_eq!(state.operation_ids, vec![operation_id.clone()]);
+        assert_eq!(state.sources, vec![source]);
+    }
+
+    let failed_id = OperationIdIssuer::new().issue().unwrap();
+    reloader_state.lock().unwrap().fail = true;
+    let failed = execute_line_with_operation(
+        &registry,
+        &scope,
+        &mut caller,
+        "/config reload",
+        Some(OperationContext::new(failed_id.clone()).with_source(source)),
+    )
+    .unwrap();
+    assert_eq!(failed.operation_id, Some(failed_id));
+    assert!(failed.output.is_error);
+    assert_eq!(
+        failed.output.content,
+        "Configuration reload failed. Check the configuration source and retry /config reload."
+    );
+    assert!(!failed.output.content.contains("underlying secret detail"));
+    assert!(caller.has_confirmation());
+    assert_eq!(reloader_state.lock().unwrap().calls, 2);
+}
+
+#[test]
+fn reload_without_reloader_is_unavailable_without_an_operation_id() {
+    let scope = rcode_core::Scope::new_root(ConfigDocument::new());
+    let registry = config_command_registry();
+    let source = OperationSource::cli(false);
+    let operation_id = OperationIdIssuer::new().issue().unwrap();
+    let mut caller = CommandCaller::with_source(source);
+
+    let result = execute_line_with_operation(
+        &registry,
+        &scope,
+        &mut caller,
+        "/config reload",
+        Some(OperationContext::new(operation_id).with_source(source)),
+    )
+    .unwrap();
+    assert_eq!(result.operation_id, None);
+    assert!(result.output.is_error);
+    assert_eq!(
+        result.output.content,
+        "Configuration reload is unavailable; compose the configuration loader to use this operation."
+    );
+}
+
+#[test]
 fn set_forwards_decoded_path_and_raw_toml_but_returns_fixed_private_feedback() {
     let operation_id = OperationIdIssuer::new().issue().unwrap();
     let source = OperationSource::rpc();
@@ -489,9 +686,120 @@ fn unset_forwards_the_trusted_callers_source() {
 }
 
 #[test]
+fn malformed_private_inputs_use_fixed_diagnostics_without_echoing_fields_or_values() {
+    let raw_path = r#"bad = "draft-value""#;
+
+    let cold = rcode_core::Scope::new_root(ConfigDocument::new());
+    let cold_show = block_on(presentation::show(&cold, Some(raw_path)));
+    assert!(cold_show.is_error);
+    let cold_text = cold_show.presentation.plain_text();
+    assert!(cold_text.contains("Configuration field path is invalid."));
+    assert!(!cold_text.contains("draft-value"));
+    assert!(!cold_text.contains("Field:"));
+
+    let registry_scope = default_only_scope();
+    let registry_show = block_on(presentation::show(&registry_scope, Some(raw_path)));
+    assert!(registry_show.is_error);
+    let registry_text = registry_show.presentation.plain_text();
+    assert!(registry_text.contains("Configuration field path is invalid."));
+    assert!(!registry_text.contains("draft-value"));
+    assert!(!registry_text.contains("Field:"));
+
+    let editor = SaveEditor::new(OperationIdIssuer::new().issue().unwrap());
+    let state = Arc::clone(&editor.state);
+    let scope = rcode_core::Scope::new_root(ConfigDocument::new());
+    scope
+        .register_service::<dyn ConfigEditor>(Arc::new(editor))
+        .unwrap();
+    let registry = config_command_registry();
+    let mut caller = CommandCaller::with_source(OperationSource::rpc());
+
+    let show = execute_line(
+        &registry,
+        &scope,
+        &mut caller,
+        r#"/config show 'bad = "draft-value"'"#,
+    );
+    assert!(show.output.is_error);
+    let content = &show.output.content;
+    assert!(content.contains("Configuration field path is invalid."));
+    assert!(!content.contains("draft-value"));
+    assert!(!content.contains("Field:"));
+    let presentation = show.output.presentation.as_ref().unwrap();
+    assert!(!presentation.template.contains("draft-value"));
+    assert!(!presentation.template.contains("Field:"));
+
+    let set = execute_line(
+        &registry,
+        &scope,
+        &mut caller,
+        r#"/config set 'bad = "draft-value"' { secret = "TOPSECRET" }"#,
+    );
+    assert!(set.output.is_error);
+    let content = &set.output.content;
+    assert!(content.contains("Configuration field path is invalid."));
+    assert!(!content.contains("draft-value"));
+    assert!(!content.contains("TOPSECRET"));
+    assert!(!content.contains("Field:"));
+    let presentation = set.output.presentation.as_ref().unwrap();
+    assert!(!presentation.template.contains("draft-value"));
+    assert!(!presentation.template.contains("TOPSECRET"));
+    assert_eq!(
+        state
+            .lock()
+            .unwrap()
+            .set_args
+            .as_ref()
+            .map(|(path, value, _)| (path.as_str(), value.as_str())),
+        Some((raw_path, r#"{ secret = "TOPSECRET" }"#))
+    );
+
+    let unset = execute_line(
+        &registry,
+        &scope,
+        &mut caller,
+        r#"/config unset 'bad = "draft-value"'"#,
+    );
+    assert!(unset.output.is_error);
+    let content = &unset.output.content;
+    assert!(content.contains("Configuration field path is invalid."));
+    assert!(!content.contains("draft-value"));
+    assert!(!content.contains("Field:"));
+    assert!(state.lock().unwrap().unset_source.is_some());
+
+    let canonical = execute_line(
+        &registry,
+        &scope,
+        &mut caller,
+        r#"/config set "providers.'a.b'" { token = "HIDDENVALUE" }"#,
+    );
+    assert!(canonical.output.is_error);
+    let content = &canonical.output.content;
+    assert!(content.contains("Field: providers.\"a.b\""));
+    assert!(!content.contains("providers.'a.b'"));
+    assert!(!content.contains("HIDDENVALUE"));
+
+    let malformed_value = execute_line(
+        &registry,
+        &scope,
+        &mut caller,
+        "/config set providers.token { invalid = [ TOPSECRET",
+    );
+    assert!(malformed_value.output.is_error);
+    let content = &malformed_value.output.content;
+    assert!(content.contains("Configuration input was rejected."));
+    assert!(content.contains("Field: providers.token"));
+    assert!(!content.contains("TOPSECRET"));
+    assert!(!content.contains("{ invalid"));
+    let presentation = malformed_value.output.presentation.as_ref().unwrap();
+    assert!(!presentation.template.contains("TOPSECRET"));
+}
+
+#[test]
 fn absent_editor_only_shows_attested_defaults_and_other_operations_are_fixed() {
     let scope = rcode_core::Scope::new_root(ConfigDocument::new());
     assert!(block_on(ConfigCommand::new().input_sources(&scope)).is_empty());
+    assert!(block_on(ConfigCommand::new().raw_syntax_sources(&scope)).is_empty());
 
     let result = block_on(presentation::show(&scope, None));
     assert_eq!(
@@ -508,6 +816,74 @@ fn absent_editor_only_shows_attested_defaults_and_other_operations_are_fixed() {
         status.output.content,
         "Configuration editor is unavailable; compose the configuration loader to use this operation."
     );
+}
+
+#[test]
+fn show_without_loader_selects_prefix_defaults_and_protected_rows() {
+    let scope = default_only_scope();
+    let command = ConfigCommand::new();
+    let paths = block_on(command.input_sources(&scope));
+    assert_eq!(paths.len(), 1);
+    let labels: Vec<_> = paths[0]
+        .candidates
+        .iter()
+        .map(|candidate| candidate.label.as_str())
+        .collect();
+    assert_eq!(labels, vec!["demo.greeting"]);
+    let raw = block_on(command.raw_syntax_sources(&scope));
+    assert_eq!(raw.len(), 1);
+    assert_eq!(raw[0].key, "config_values");
+    let raw_keys: Vec<_> = raw[0]
+        .entries
+        .iter()
+        .map(|entry| entry.key.as_str())
+        .collect();
+    assert_eq!(raw_keys, vec!["demo.greeting"]);
+
+    let all = block_on(presentation::show(&scope, None));
+    let text = all.presentation.plain_text();
+    assert!(text.starts_with("Safe configuration settings:\n\n[demo]\n"));
+    assert!(text.contains(
+        "greeting = <withheld> (default: \"hello\"; apply: <withheld>; source: <withheld>)"
+    ));
+    assert!(text.contains("Protected settings:"));
+    assert!(text.contains("[demo]\ntoken = <hidden>"));
+    assert!(text.contains("[providers]\n<hidden>"));
+    assert_eq!(text.matches("Safe configuration settings:").count(), 1);
+    assert_eq!(text.matches("Protected settings:").count(), 1);
+
+    let prefix = block_on(presentation::show(&scope, Some("demo.")));
+    let text = prefix.presentation.plain_text();
+    assert!(text.contains("greeting = <withheld>"));
+    assert!(text.contains("token = <hidden>"));
+    assert!(!text.contains("[providers]"));
+
+    let leaf = block_on(presentation::show(&scope, Some("demo.greeting")));
+    let text = leaf.presentation.plain_text();
+    assert!(text.contains("greeting = <withheld>"));
+    assert!(!text.contains("Protected settings:"));
+    assert!(!text.contains("token"));
+
+    let subtree = block_on(presentation::show(&scope, Some("providers")));
+    assert_eq!(
+        subtree.presentation.plain_text(),
+        "Protected settings:\n\n[providers]\n<hidden>"
+    );
+
+    let below_subtree = block_on(presentation::show(&scope, Some("providers.openai")));
+    assert!(below_subtree.is_error);
+    let below_text = below_subtree.presentation.plain_text();
+    assert!(below_text.starts_with(
+        "No safe setting is registered for that path. Use /config show without a path to browse registered settings."
+    ));
+    assert!(below_text.contains("Field: providers.openai"));
+
+    let invalid = block_on(presentation::show(&scope, Some("demo..greeting")));
+    assert!(invalid.is_error);
+    assert!(invalid
+        .presentation
+        .plain_text()
+        .contains("Configuration field path is invalid."));
 }
 
 fn complete_config_paths(
@@ -547,10 +923,10 @@ const FIELD: FieldKey = FieldKey::new("quoted");
 const PATH: FieldPath = FieldPath::new(&["completion", "quoted.key"]);
 const FACT: FactKey<bool> = FactKey::new("completion.quoted.final");
 
-fn metadata_registry() -> BindingRegistry {
+fn metadata_fixture() -> (BindingRegistry, OwnerRegistration) {
     fn completion_fact(
-        _candidate: &rcode_config_contract::Candidate<'_>,
-        _inputs: &rcode_config_contract::DeclaredInputs<'_>,
+        _candidate: &Candidate<'_>,
+        _inputs: &DeclaredInputs<'_>,
     ) -> rcode_core::CoreResult<bool> {
         Ok(false)
     }
@@ -571,9 +947,9 @@ fn metadata_registry() -> BindingRegistry {
             None,
             FieldAbsent::Required,
             FieldNull::Reject,
-            rcode_config_contract::ApplyTiming::Immediate,
+            ApplyTiming::Immediate,
             None,
-            rcode_config_contract::DisclosurePolicy::OwnerSafeProjection,
+            DisclosurePolicy::OwnerSafeProjection,
             PersistenceSensitivity::Ordinary,
         )],
     ));
@@ -587,20 +963,206 @@ fn metadata_registry() -> BindingRegistry {
         ))
         .unwrap();
     owner
-        .register_presentation(PresentationDeclaration::new(
-            PresentationKey::new("completion.quoted", PATH),
-            "show the quoted setting",
-            [FACT.id()],
-            [FIELD],
-        ))
+        .register_presentation(
+            PresentationDeclaration::new(
+                PresentationKey::new("completion.quoted", PATH),
+                "show the quoted setting",
+                [FACT.id()],
+                [FIELD],
+            )
+            .with_syntax(InputSyntax::Bool),
+        )
         .unwrap();
-    registry
+    (registry, owner)
+}
+
+fn metadata_registry() -> BindingRegistry {
+    metadata_fixture().0
 }
 
 fn verified_sources() -> Vec<CommandInputSource> {
     let scope = rcode_core::Scope::new_root(ConfigDocument::new());
     scope.register_service(Arc::new(metadata_registry())).unwrap();
     ConfigCommand::new().checkpoint_sources(&scope)
+}
+
+const GREETING_FIELD: FieldKey = FieldKey::new("greeting");
+const GREETING_PATH: FieldPath = FieldPath::new(&["demo", "greeting"]);
+const GREETING_DEFAULT: FactKey<String> = FactKey::new("demo.greeting.default");
+const GREETING_FINAL: FactKey<String> = FactKey::new("demo.greeting.final");
+const GREETING_PRESENTATION: PresentationKey =
+    PresentationKey::new("demo.greeting", GREETING_PATH);
+const TOKEN_FIELD: FieldKey = FieldKey::new("token");
+const TOKEN_PATH: FieldPath = FieldPath::new(&["demo", "token"]);
+const TOKEN_FINAL: FactKey<String> = FactKey::new("demo.token.final");
+const TOKEN_PRESENTATION: PresentationKey = PresentationKey::new("demo.token", TOKEN_PATH);
+const PROVIDERS_FIELD: FieldKey = FieldKey::new("providers");
+const PROVIDERS_PATH: FieldPath = FieldPath::new(&["providers"]);
+const PROVIDERS_FINAL: FactKey<String> = FactKey::new("providers.subtree.final");
+
+fn greeting_value(
+    _candidate: &Candidate<'_>,
+    _inputs: &DeclaredInputs<'_>,
+) -> rcode_core::CoreResult<String> {
+    Ok("hello".to_string())
+}
+
+fn empty_secret(
+    _candidate: &Candidate<'_>,
+    _inputs: &DeclaredInputs<'_>,
+) -> rcode_core::CoreResult<String> {
+    Ok(String::new())
+}
+
+fn default_only_scope() -> rcode_core::Scope {
+    let registry = BindingRegistry::new();
+    let owner = registry.register_owner(OwnerDeclaration::new(
+        "demo",
+        "demo",
+        "validate.demo",
+        SectionAbsent::Reject,
+        SectionNull::Reject,
+        PartialSection::RequireComplete,
+        UnknownFields::Reject,
+        vec![
+            FieldDeclaration::new(
+                GREETING_FIELD,
+                GREETING_PATH,
+                GREETING_FINAL.id(),
+                Some(GREETING_DEFAULT.id()),
+                FieldAbsent::DefaultFact,
+                FieldNull::Reject,
+                ApplyTiming::Immediate,
+                None,
+                DisclosurePolicy::OwnerSafeProjection,
+                PersistenceSensitivity::Ordinary,
+            ),
+            FieldDeclaration::new(
+                TOKEN_FIELD,
+                TOKEN_PATH,
+                TOKEN_FINAL.id(),
+                None,
+                FieldAbsent::Required,
+                FieldNull::Reject,
+                ApplyTiming::Immediate,
+                None,
+                DisclosurePolicy::OwnerSafeProjection,
+                PersistenceSensitivity::Credential,
+            )
+            .with_protected_name(),
+        ],
+    ));
+    let providers_owner = registry.register_owner(OwnerDeclaration::new(
+        "providers",
+        "providers",
+        "validate.providers",
+        SectionAbsent::Reject,
+        SectionNull::Reject,
+        PartialSection::RequireComplete,
+        UnknownFields::Reject,
+        vec![FieldDeclaration::new(
+            PROVIDERS_FIELD,
+            PROVIDERS_PATH,
+            PROVIDERS_FINAL.id(),
+            None,
+            FieldAbsent::Required,
+            FieldNull::Reject,
+            ApplyTiming::Immediate,
+            None,
+            DisclosurePolicy::Withhold,
+            PersistenceSensitivity::Credential,
+        )
+        .with_protected_subtree()],
+    ));
+    owner
+        .register_fact(FactDeclaration::new(
+            GREETING_DEFAULT,
+            ConfigResolutionContext::new(None),
+            [],
+            [],
+            greeting_value,
+        ))
+        .unwrap();
+    owner
+        .register_fact(FactDeclaration::new(
+            GREETING_FINAL,
+            ConfigResolutionContext::new(None),
+            [],
+            [],
+            greeting_value,
+        ))
+        .unwrap();
+    owner
+        .register_fact(FactDeclaration::new(
+            TOKEN_FINAL,
+            ConfigResolutionContext::new(None),
+            [],
+            [],
+            empty_secret,
+        ))
+        .unwrap();
+    providers_owner
+        .register_fact(FactDeclaration::new(
+            PROVIDERS_FINAL,
+            ConfigResolutionContext::new(None),
+            [],
+            [],
+            empty_secret,
+        ))
+        .unwrap();
+    owner
+        .register_presentation(
+            PresentationDeclaration::new(
+                GREETING_PRESENTATION,
+                "greet the user",
+                [GREETING_DEFAULT.id(), GREETING_FINAL.id()],
+                [GREETING_FIELD],
+            )
+            .with_syntax(InputSyntax::String),
+        )
+        .unwrap();
+    owner
+        .register_presentation(
+            PresentationDeclaration::new(
+                TOKEN_PRESENTATION,
+                "protected token",
+                [TOKEN_FINAL.id()],
+                [TOKEN_FIELD],
+            )
+            .with_syntax(InputSyntax::String),
+        )
+        .unwrap();
+
+    let scope = rcode_core::Scope::new_root(ConfigDocument::new());
+    scope.register_service(Arc::new(registry)).unwrap();
+    let hook_owner = owner.clone();
+    scope
+        .hooks()
+        .register(&CONFIG_CONTRACT_PRESENTATION, 0, move |_scope, batch: &mut PresentationBatch| {
+            let owner = hook_owner.clone();
+            Box::pin(async move {
+                batch.for_owner(&owner, |payload: &mut ConfigPresentationPayload| {
+                    let key = *payload.request().metadata.key();
+                    if payload.is_default_only() && key == GREETING_PRESENTATION {
+                        if let Some(default) =
+                            payload.evaluation(&owner, &key, &GREETING_DEFAULT)?
+                        {
+                            payload.push(
+                                &owner,
+                                PresentationRow::default_only(
+                                    key,
+                                    Some(SafeDisplayValue::string(default.as_str())),
+                                ),
+                            )?;
+                        }
+                    }
+                    Ok(())
+                })?;
+                Ok(HookOutcome::Continue)
+            })
+        })
+        .unwrap();
+    scope
 }
 
 fn config_command_registry() -> CommandRegistry {
@@ -617,14 +1179,24 @@ fn execute_line(
     caller: &mut CommandCaller,
     input: &str,
 ) -> CallerCommandResult {
+    execute_line_with_operation(registry, scope, caller, input, None).unwrap()
+}
+
+fn execute_line_with_operation(
+    registry: &CommandRegistry,
+    scope: &rcode_core::Scope,
+    caller: &mut CommandCaller,
+    input: &str,
+    operation: Option<OperationContext>,
+) -> rcode_core::CoreResult<CallerCommandResult> {
     let prepared = registry.prepare(input).unwrap();
     block_on(registry.execute_caller(
         scope,
         caller,
+        operation,
         &CommandContext::default(),
         prepared,
     ))
-    .unwrap()
 }
 
 fn block_on<F: Future>(future: F) -> F::Output {
@@ -641,6 +1213,110 @@ fn block_on<F: Future>(future: F) -> F::Output {
             Poll::Ready(output) => return output,
             Poll::Pending => std::thread::yield_now(),
         }
+    }
+}
+
+#[derive(Default)]
+struct ReloaderState {
+    calls: usize,
+    operation_ids: Vec<OperationId>,
+    sources: Vec<OperationSource>,
+    fail: bool,
+}
+
+struct RecordingReloader {
+    state: Arc<Mutex<ReloaderState>>,
+}
+
+#[async_trait::async_trait]
+impl OperationReloader for RecordingReloader {
+    async fn reload_operation(
+        &self,
+        operation: OperationContext,
+    ) -> rcode_core::CoreResult<OperationResult<ConfigReloadOutcome>> {
+        let mut state = self.state.lock().unwrap();
+        state.calls += 1;
+        state.operation_ids.push(operation.operation_id().clone());
+        state.sources.push(operation.source());
+        if state.fail {
+            return Err(CoreError::Config("underlying secret detail".to_string()));
+        }
+        Ok(OperationResult {
+            operation_id: operation.operation_id().clone(),
+            outcome: ConfigReloadOutcome {
+                status: ConfigReloadStatus::Applied,
+                version: 7,
+                pending_paths: Vec::new(),
+            },
+        })
+    }
+}
+
+struct CompletionEditor;
+
+impl ConfigEditor for CompletionEditor {
+    fn inspect<'a>(
+        &'a self,
+        _path: Option<String>,
+    ) -> EditorFuture<'a, rcode_config_contract::Inspection> {
+        Box::pin(async { Err(EditorError::SourceUnavailable) })
+    }
+
+    fn status<'a>(&'a self) -> EditorFuture<'a, rcode_config_contract::EditorStatus> {
+        Box::pin(async { Err(EditorError::SourceUnavailable) })
+    }
+
+    fn complete_path<'a>(
+        &'a self,
+        _prefix: &'a [String],
+    ) -> EditorFuture<'a, Vec<SafePathCandidate>> {
+        let candidate = SafePathCandidate {
+            path: ConfigPath::new(["completion", "quoted.key"]).unwrap(),
+            key: PresentationKey::new("completion.quoted", PATH),
+            description: "show the quoted setting",
+            syntax: Some(InputSyntax::Enum(&["dark", "light"])),
+        };
+        Box::pin(async move { Ok(vec![candidate]) })
+    }
+
+    fn set<'a>(
+        &'a self,
+        _path: String,
+        _raw_toml_value: String,
+        _source: OperationSource,
+    ) -> EditorMutationFuture<'a, rcode_config_contract::EditOutcome> {
+        Box::pin(async {
+            EditorReply {
+                operation_id: None,
+                outcome: Err(EditorError::SourceUnavailable),
+            }
+        })
+    }
+
+    fn unset<'a>(
+        &'a self,
+        _path: String,
+        _source: OperationSource,
+    ) -> EditorMutationFuture<'a, rcode_config_contract::EditOutcome> {
+        Box::pin(async {
+            EditorReply {
+                operation_id: None,
+                outcome: Err(EditorError::SourceUnavailable),
+            }
+        })
+    }
+
+    fn save<'a>(
+        &'a self,
+        _confirmation: Option<rcode_config_contract::SaveConfirmation>,
+        _source: OperationSource,
+    ) -> EditorMutationFuture<'a, rcode_config_contract::SaveOutcome> {
+        Box::pin(async {
+            EditorReply {
+                operation_id: None,
+                outcome: Err(EditorError::SourceUnavailable),
+            }
+        })
     }
 }
 
@@ -675,9 +1351,17 @@ impl SaveEditor {
 impl ConfigEditor for SaveEditor {
     fn inspect<'a>(
         &'a self,
-        _path: Option<String>,
+        path: Option<String>,
     ) -> EditorFuture<'a, rcode_config_contract::Inspection> {
-        Box::pin(async { Err(EditorError::SourceUnavailable) })
+        let outcome: Result<rcode_config_contract::Inspection, EditorError> = match path {
+            Some(path)
+                if rcode_config_contract::parse_editor_show_path(&path).is_err() =>
+            {
+                Err(EditorError::InvalidPath)
+            }
+            _ => Err(EditorError::SourceUnavailable),
+        };
+        Box::pin(async move { outcome })
     }
 
     fn status<'a>(&'a self) -> EditorFuture<'a, rcode_config_contract::EditorStatus> {
@@ -687,7 +1371,7 @@ impl ConfigEditor for SaveEditor {
     fn complete_path<'a>(
         &'a self,
         _prefix: &'a [String],
-    ) -> EditorFuture<'a, Vec<rcode_config_contract::SafePathCandidate>> {
+    ) -> EditorFuture<'a, Vec<SafePathCandidate>> {
         Box::pin(async { Err(EditorError::SourceUnavailable) })
     }
 
@@ -697,28 +1381,44 @@ impl ConfigEditor for SaveEditor {
         raw_toml_value: String,
         source: OperationSource,
     ) -> EditorMutationFuture<'a, rcode_config_contract::EditOutcome> {
+        let invalid_path = rcode_config_contract::parse_editor_path(&path).is_err();
         let state = Arc::clone(&self.state);
         Box::pin(async move {
             let mut state = state.lock().unwrap();
             state.set_args = Some((path, raw_toml_value, source));
-            EditorReply {
-                operation_id: Some(state.operation_id.clone()),
-                outcome: Err(EditorError::InvalidInput),
+            if invalid_path {
+                EditorReply {
+                    operation_id: None,
+                    outcome: Err(EditorError::InvalidPath),
+                }
+            } else {
+                EditorReply {
+                    operation_id: Some(state.operation_id.clone()),
+                    outcome: Err(EditorError::InvalidInput),
+                }
             }
         })
     }
 
     fn unset<'a>(
         &'a self,
-        _path: String,
+        path: String,
         source: OperationSource,
     ) -> EditorMutationFuture<'a, rcode_config_contract::EditOutcome> {
+        let invalid_path = rcode_config_contract::parse_editor_path(&path).is_err();
         let state = Arc::clone(&self.state);
         Box::pin(async move {
             state.lock().unwrap().unset_source = Some(source);
-            EditorReply {
-                operation_id: None,
-                outcome: Err(EditorError::InvalidInput),
+            if invalid_path {
+                EditorReply {
+                    operation_id: None,
+                    outcome: Err(EditorError::InvalidPath),
+                }
+            } else {
+                EditorReply {
+                    operation_id: None,
+                    outcome: Err(EditorError::InvalidInput),
+                }
             }
         })
     }

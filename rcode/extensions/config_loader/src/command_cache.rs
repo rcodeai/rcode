@@ -22,7 +22,7 @@ struct CachedCommand {
 }
 enum CachedCommandEvidence {
     Resolved(CachedCommand),
-    Pending {
+    Reverted {
         effective: Option<CachedCommand>,
         desired: Option<CachedCommand>,
     },
@@ -33,7 +33,7 @@ impl CachedCommandEvidence {
         match self {
             Self::Resolved(cached) if cached.expression == expression => Some(cached),
             Self::Resolved(_) => None,
-            Self::Pending { effective, desired } => desired
+            Self::Reverted { effective, desired } => desired
                 .iter()
                 .chain(effective.iter())
                 .find(|cached| cached.expression == expression),
@@ -43,25 +43,27 @@ impl CachedCommandEvidence {
     fn effective(&self) -> Option<&CachedCommand> {
         match self {
             Self::Resolved(cached) => Some(cached),
-            Self::Pending { effective, .. } => effective.as_ref(),
+            Self::Reverted { effective, .. } => effective.as_ref(),
         }
     }
 
     fn candidate(&self) -> Option<&CachedCommand> {
         match self {
             Self::Resolved(cached) => Some(cached),
-            Self::Pending { effective, desired } => desired.as_ref().or(effective.as_ref()),
+            Self::Reverted { effective, desired } => desired.as_ref().or(effective.as_ref()),
         }
     }
 }
 
 impl CommandResolutionCache {
-    pub(super) fn preserve_pending(
+    /// Retains active effective evidence and desired evidence for commands overlapping the exact
+    /// reverted paths from the successful `CORE-API-07` receipt, never the recomputed pending set.
+    pub(super) fn preserve_reverted(
         active: &Self,
         desired: Self,
-        pending_paths: &[ConfigPath],
+        reverted_paths: &[ConfigPath],
     ) -> Self {
-        if pending_paths.is_empty() {
+        if reverted_paths.is_empty() {
             return desired;
         }
 
@@ -70,8 +72,8 @@ impl CommandResolutionCache {
             let Some(command) = evidence.candidate().cloned() else {
                 continue;
             };
-            if overlaps_pending_path(&path, pending_paths) {
-                let effective = if is_under_pending_path(&path, pending_paths) {
+            if overlaps_reverted_path(&path, reverted_paths) {
+                let effective = if is_under_reverted_path(&path, reverted_paths) {
                     active
                         .entries
                         .get(&path)
@@ -82,7 +84,7 @@ impl CommandResolutionCache {
                 };
                 entries.insert(
                     path,
-                    CachedCommandEvidence::Pending {
+                    CachedCommandEvidence::Reverted {
                         effective,
                         desired: Some(command),
                     },
@@ -93,11 +95,11 @@ impl CommandResolutionCache {
         }
 
         for (path, evidence) in &active.entries {
-            if is_under_pending_path(path, pending_paths) && !entries.contains_key(path) {
+            if is_under_reverted_path(path, reverted_paths) && !entries.contains_key(path) {
                 if let Some(effective) = evidence.effective().cloned() {
                     entries.insert(
                         (*path).clone(),
-                        CachedCommandEvidence::Pending {
+                        CachedCommandEvidence::Reverted {
                             effective: Some(effective),
                             desired: None,
                         },
@@ -110,9 +112,9 @@ impl CommandResolutionCache {
     }
 }
 
-fn is_under_pending_path(path: &CommandPath, pending_paths: &[ConfigPath]) -> bool {
-    pending_paths.iter().any(|pending| {
-        let segments = pending.segments();
+fn is_under_reverted_path(path: &CommandPath, reverted_paths: &[ConfigPath]) -> bool {
+    reverted_paths.iter().any(|reverted| {
+        let segments = reverted.segments();
         segments.len() <= path.0.len()
             && segments.iter().zip(&path.0).all(|(expected, actual)| {
                 matches!(actual, PathSegment::Object(key) if key == expected)
@@ -120,10 +122,10 @@ fn is_under_pending_path(path: &CommandPath, pending_paths: &[ConfigPath]) -> bo
     })
 }
 
-fn overlaps_pending_path(path: &CommandPath, pending_paths: &[ConfigPath]) -> bool {
-    is_under_pending_path(path, pending_paths)
-        || pending_paths.iter().any(|pending| {
-            let segments = pending.segments();
+fn overlaps_reverted_path(path: &CommandPath, reverted_paths: &[ConfigPath]) -> bool {
+    is_under_reverted_path(path, reverted_paths)
+        || reverted_paths.iter().any(|reverted| {
+            let segments = reverted.segments();
             path.0.len() < segments.len()
                 && path.0.iter().zip(segments).all(|(actual, expected)| {
                     matches!(actual, PathSegment::Object(key) if key == expected)
@@ -438,7 +440,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn preserves_effective_and_desired_results_for_pending_commands() {
+    async fn preserves_effective_and_desired_results_for_reverted_commands() {
         let effective_runner = RecordingRunner::new("effective-output");
         let mut effective_document = document(json!({
             "service": {"commands": ["!effective-command"]}
@@ -460,11 +462,11 @@ mod tests {
                 .await
                 .unwrap();
 
-        let pending_paths = [ConfigPath::new(["service"]).unwrap()];
-        let mut accepted_cache = CommandResolutionCache::preserve_pending(
+        let reverted_paths = [ConfigPath::new(["service"]).unwrap()];
+        let mut accepted_cache = CommandResolutionCache::preserve_reverted(
             &effective_cache,
             desired_cache,
-            &pending_paths,
+            &reverted_paths,
         );
         assert_eq!(effective_runner.calls(), vec!["effective-command"]);
         assert_eq!(desired_runner.calls(), vec!["desired-command"]);
@@ -491,10 +493,10 @@ mod tests {
                 .unwrap(),
             "desired-output"
         );
-        accepted_cache = CommandResolutionCache::preserve_pending(
+        accepted_cache = CommandResolutionCache::preserve_reverted(
             &accepted_cache,
             unchanged_cache,
-            &pending_paths,
+            &reverted_paths,
         );
 
         let withdrawal_runner = RecordingRunner::new("unexpected-output");
@@ -519,7 +521,7 @@ mod tests {
                 .unwrap(),
             "effective-output"
         );
-        let _accepted = CommandResolutionCache::preserve_pending(
+        let _accepted = CommandResolutionCache::preserve_reverted(
             &accepted_cache,
             withdrawal_cache,
             &[],
@@ -527,7 +529,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn retains_effective_command_when_pending_desired_has_no_expression() {
+    async fn retains_effective_command_when_reverted_desired_has_no_expression() {
         let effective_runner = RecordingRunner::new("effective-output");
         let mut effective_document = document(json!({
             "service": {"command": "!effective-command"}
@@ -546,11 +548,11 @@ mod tests {
             resolve_command_values(&mut desired_document, &desired_runner, None)
                 .await
                 .unwrap();
-        let pending_paths = [ConfigPath::new(["service"]).unwrap()];
-        let accepted_cache = CommandResolutionCache::preserve_pending(
+        let reverted_paths = [ConfigPath::new(["service"]).unwrap()];
+        let accepted_cache = CommandResolutionCache::preserve_reverted(
             &effective_cache,
             desired_cache,
-            &pending_paths,
+            &reverted_paths,
         );
 
         let withdrawal_runner = RecordingRunner::new("unexpected-output");
@@ -593,11 +595,11 @@ mod tests {
             resolve_command_values(&mut desired_document, &desired_runner, None)
                 .await
                 .unwrap();
-        let nested_pending = [ConfigPath::new(["service", "restart"]).unwrap()];
-        let pending_cache = CommandResolutionCache::preserve_pending(
+        let nested_reverted = [ConfigPath::new(["service", "restart"]).unwrap()];
+        let reverted_cache = CommandResolutionCache::preserve_reverted(
             &active_cache,
             desired_cache,
-            &nested_pending,
+            &nested_reverted,
         );
 
         let next_runner = RecordingRunner::new("unexpected-output");
@@ -605,14 +607,14 @@ mod tests {
             "service": {"other": "new"}
         }));
         let next_cache =
-            resolve_command_values(&mut next_document, &next_runner, Some(&pending_cache))
+            resolve_command_values(&mut next_document, &next_runner, Some(&reverted_cache))
                 .await
                 .unwrap();
-        let parent_pending = [ConfigPath::new(["service"]).unwrap()];
-        let pending_cache = CommandResolutionCache::preserve_pending(
-            &pending_cache,
+        let parent_reverted = [ConfigPath::new(["service"]).unwrap()];
+        let reverted_cache = CommandResolutionCache::preserve_reverted(
+            &reverted_cache,
             next_cache,
-            &parent_pending,
+            &parent_reverted,
         );
 
         let withdrawal_runner = RecordingRunner::new("fresh-output");
@@ -620,7 +622,7 @@ mod tests {
         let _withdrawal_cache = resolve_command_values(
             &mut withdrawal_document,
             &withdrawal_runner,
-            Some(&pending_cache),
+            Some(&reverted_cache),
         )
         .await
         .unwrap();
@@ -631,6 +633,78 @@ mod tests {
         assert_eq!(
             withdrawal_document.get("service").unwrap(),
             "fresh-output"
+        );
+    }
+
+    #[tokio::test]
+    async fn retains_effective_evidence_only_for_actual_reverted_paths() {
+        let active_runner = RecordingRunner::new("active-output");
+        let mut active_document = document(json!({
+            "service": {
+                "mode": "!active-mode",
+                "flag": "!active-flag"
+            }
+        }));
+        let active_cache =
+            resolve_command_values(&mut active_document, &active_runner, None)
+                .await
+                .unwrap();
+
+        let desired_runner = RecordingRunner::new("desired-output");
+        let mut desired_document = document(json!({
+            "service": {
+                "mode": "!desired-mode",
+                "flag": "!desired-flag"
+            }
+        }));
+        let desired_cache =
+            resolve_command_values(&mut desired_document, &desired_runner, None)
+                .await
+                .unwrap();
+
+        let reverted_paths = [ConfigPath::new(["service", "mode"]).unwrap()];
+        let reverted_cache = CommandResolutionCache::preserve_reverted(
+            &active_cache,
+            desired_cache,
+            &reverted_paths,
+        );
+
+        let next_runner = RecordingRunner::new("fresh-output");
+        let mut next_document = document(json!({
+            "service": {
+                "mode": "!active-mode",
+                "flag": "!active-flag"
+            }
+        }));
+        let _next_cache = resolve_command_values(
+            &mut next_document,
+            &next_runner,
+            Some(&reverted_cache),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            next_runner.calls(),
+            vec!["active-flag"],
+            "only the actual reverted path retains active command evidence"
+        );
+        assert_eq!(
+            next_document
+                .get("service")
+                .unwrap()
+                .get("mode")
+                .unwrap(),
+            "active-output",
+            "reverted path reuses retained active evidence"
+        );
+        assert_eq!(
+            next_document
+                .get("service")
+                .unwrap()
+                .get("flag")
+                .unwrap(),
+            "fresh-output",
+            "non-reverted sibling must not inherit stale active evidence"
         );
     }
 

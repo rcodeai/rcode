@@ -21,8 +21,8 @@ mod lexer;
 mod parser;
 
 pub use completion::{
-    complete_input, complete_input_with_catalog, complete_input_with_segments,
-    complete_input_with_sources,
+    complete_input, complete_input_with_catalog, complete_input_with_catalog_and_raw_syntax,
+    complete_input_with_raw_syntax, complete_input_with_segments, complete_input_with_sources,
 };
 pub use parser::{classify_command_name, parse_command};
 
@@ -85,6 +85,18 @@ pub enum CommandCandidateSource {
     Context { key: String },
 }
 
+/// Descriptor-scoped syntax-only source for completing one raw remainder.
+///
+/// `source_key` selects the caller-scoped [`CommandRawSyntaxSource`], and `key_argument`
+/// names an earlier decoded argument whose value keys that source's entries.
+///
+/// Spec: PROTO-API-08
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandRawSyntaxSpec {
+    pub source_key: String,
+    pub key_argument: String,
+}
+
 /// One argument descriptor in a shared command grammar.
 ///
 /// Spec: PROTO-API-08
@@ -95,6 +107,8 @@ pub struct CommandArgSpec {
     pub cardinality: CommandArgCardinality,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub candidate_source: Option<CommandCandidateSource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_syntax: Option<CommandRawSyntaxSpec>,
 }
 
 /// Eligibility of a submitted command line for history.
@@ -424,15 +438,22 @@ impl PreparedCommand {
         }
     }
 
-    /// Returns terminal behavior for an action, independent of its feedback route.
+    /// Returns terminal behavior for an action or parsed caller invocation, independent of
+    /// its feedback route.
     pub fn terminal(&self) -> CommandTerminal {
-        if self.kind != CommandKind::Action {
-            return CommandTerminal::None;
-        }
-
         match &self.handler {
-            RegisteredCommand::Shared(command) => command.terminal(&self.invocation),
-            RegisteredCommand::Caller(_) => CommandTerminal::None,
+            RegisteredCommand::Shared(command) => {
+                if self.kind != CommandKind::Action {
+                    return CommandTerminal::None;
+                }
+                command.terminal(&self.invocation)
+            }
+            RegisteredCommand::Caller(command) => {
+                if self.kind != CommandKind::Caller {
+                    return CommandTerminal::None;
+                }
+                command.terminal(&self.invocation)
+            }
         }
     }
 
@@ -494,6 +515,14 @@ pub trait CallerCommand: Send + Sync {
         self.checkpoint_sources(scope)
     }
 
+    fn checkpoint_raw_syntax_sources(&self, _scope: &Scope) -> Vec<CommandRawSyntaxSource> {
+        Vec::new()
+    }
+
+    async fn raw_syntax_sources(&self, scope: &Scope) -> Vec<CommandRawSyntaxSource> {
+        self.checkpoint_raw_syntax_sources(scope)
+    }
+
     fn refine_history(
         &self,
         _input: &str,
@@ -507,10 +536,16 @@ pub trait CallerCommand: Send + Sync {
         CommandConfirmation::None
     }
 
+    /// Returns terminal behavior declared for this parsed caller invocation.
+    fn terminal(&self, _invocation: &CommandInvocation) -> CommandTerminal {
+        CommandTerminal::None
+    }
+
     async fn execute(
         &self,
         scope: &Scope,
         caller: &mut CommandCaller,
+        operation: Option<OperationContext>,
         ctx: &CommandContext,
         invocation: &CommandInvocation,
     ) -> CoreResult<CallerCommandResult>;
@@ -875,6 +910,7 @@ impl CommandRegistry {
                 .into_iter()
                 .map(|command| CommandInputEntry {
                     sources: command.checkpoint_sources(scope),
+                    raw_syntax_sources: command.checkpoint_raw_syntax_sources(scope),
                     command,
                 })
                 .collect(),
@@ -894,8 +930,13 @@ impl CommandRegistry {
             return CommandInputs::default();
         };
         let sources = command.input_sources(scope).await;
+        let raw_syntax_sources = command.raw_syntax_sources(scope).await;
         CommandInputs {
-            commands: vec![CommandInputEntry { command, sources }],
+            commands: vec![CommandInputEntry {
+                command,
+                sources,
+                raw_syntax_sources,
+            }],
         }
     }
 
@@ -983,6 +1024,7 @@ impl CommandRegistry {
         &self,
         scope: &Scope,
         caller: &mut CommandCaller,
+        operation: Option<OperationContext>,
         ctx: &CommandContext,
         prepared: PreparedCommand,
     ) -> CoreResult<CallerCommandResult> {
@@ -994,6 +1036,34 @@ impl CommandRegistry {
         let RegisteredCommand::Caller(handler) = prepared.handler else {
             return Err(command_registry_error("shared commands require execute"));
         };
+        let operation = match handler.terminal(&prepared.invocation) {
+            CommandTerminal::None => {
+                if operation.is_some() {
+                    return Err(command_registry_error(
+                        "a non-reload caller command cannot receive an operation context",
+                    ));
+                }
+                None
+            }
+            CommandTerminal::Reload => {
+                let Some(context) = operation else {
+                    return Err(command_registry_error(
+                        "a reload caller command requires a root operation context",
+                    ));
+                };
+                if !context.is_completion_owner() {
+                    return Err(command_registry_error(
+                        "a reload caller command requires a root operation context",
+                    ));
+                }
+                if context.source() != caller.source() {
+                    return Err(command_registry_error(
+                        "a reload operation context must match the caller source",
+                    ));
+                }
+                Some(context)
+            }
+        };
         let command_name = prepared.invocation.command_name.as_str();
         let confirmation = handler.confirmation(&prepared.invocation);
         if confirmation == CommandConfirmation::Preview {
@@ -1002,7 +1072,7 @@ impl CommandRegistry {
         let mut confirmation_owner =
             caller.bind_confirmation_owner(command_name, confirmation);
         let result = handler
-            .execute(scope, caller, ctx, &prepared.invocation)
+            .execute(scope, caller, operation, ctx, &prepared.invocation)
             .await;
         if let Ok(result) = &result {
             if confirmation == CommandConfirmation::Preview && !result.output.is_error {
@@ -1209,6 +1279,39 @@ pub struct SegmentedSource<'a> {
     pub list_separator: Option<char>,
 }
 
+/// Static syntax shape for one verified key's raw remainder completion.
+///
+/// Protocol does not depend on configuration types; callers project their own safe
+/// syntax declarations into this generic form. Never serialized.
+/// Spec: PROTO-API-08
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RawSyntax {
+    Bool,
+    String,
+    Enum(&'static [&'static str]),
+    BoolArray,
+    StringArray,
+    EnumArray(&'static [&'static str]),
+}
+
+/// One decoded preceding-argument key and its static raw syntax.
+///
+/// Spec: PROTO-API-08
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawSyntaxEntry {
+    pub key: String,
+    pub syntax: RawSyntax,
+}
+
+/// Caller-scoped static raw-syntax sources keyed by the declared preceding argument value.
+///
+/// Spec: PROTO-API-08
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandRawSyntaxSource {
+    pub key: &'static str,
+    pub entries: Vec<RawSyntaxEntry>,
+}
+
 /// Descriptor-scoped safe completion values supplied by a caller-bound command.
 ///
 /// Spec: PROTO-API-08
@@ -1228,6 +1331,7 @@ pub struct CommandInputs {
 struct CommandInputEntry {
     command: Arc<dyn CallerCommand>,
     sources: Vec<CommandInputSource>,
+    raw_syntax_sources: Vec<CommandRawSyntaxSource>,
 }
 
 impl CommandInputs {
@@ -1239,28 +1343,28 @@ impl CommandInputs {
             .flat_map(|command| command.sources.iter())
     }
 
+    fn entry_for_input(&self, input: &str) -> Option<&CommandInputEntry> {
+        let classification = parser::classify_command_name_word(input)?;
+        if classification.ambiguous {
+            return None;
+        }
+        self.commands.iter().find(|entry| {
+            command_matches_classification(
+                &classification.decoded_name,
+                classification.ambiguous,
+                entry.command.spec(),
+            )
+        })
+    }
+
     fn sources_for_input<'a>(
         &'a self,
         input: &str,
     ) -> impl Iterator<Item = &'a CommandInputSource> + 'a {
-        let classification = parser::classify_command_name_word(input);
-        let sources = classification
-            .as_ref()
-            .filter(|classification| !classification.ambiguous)
-            .and_then(|classification| {
-                self.commands
-                    .iter()
-                    .find(|entry| {
-                        command_matches_classification(
-                            &classification.decoded_name,
-                            classification.ambiguous,
-                            entry.command.spec(),
-                        )
-                    })
-                    .map(|entry| entry.sources.as_slice())
-            })
-            .unwrap_or(&[]);
-        sources.iter()
+        self.entry_for_input(input)
+            .map(|entry| entry.sources.as_slice())
+            .unwrap_or(&[])
+            .iter()
     }
 
     /// Projects only the selected command's sources into the shared pure completion API.
@@ -1272,6 +1376,17 @@ impl CommandInputs {
                 list_separator: source.list_separator,
             })
             .collect()
+    }
+
+    /// Projects only the selected command's static raw-syntax sources.
+    pub fn raw_syntax_sources<'a>(
+        &'a self,
+        input: &str,
+    ) -> impl Iterator<Item = &'a CommandRawSyntaxSource> + 'a {
+        self.entry_for_input(input)
+            .map(|entry| entry.raw_syntax_sources.as_slice())
+            .unwrap_or(&[])
+            .iter()
     }
 
     /// Applies caller-specific history refinement without allowing eligibility to be widened.
@@ -1475,6 +1590,9 @@ pub struct CompletionCandidate {
     pub label: String,
     pub description: String,
     pub trailing_space: bool,
+    /// Optional relative UTF-8 byte offset into `insert_text` for placing the cursor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor_offset: Option<usize>,
 }
 
 /// Completion candidates, contextual hint, and the byte range to replace in the input.

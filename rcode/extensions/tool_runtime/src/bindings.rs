@@ -3,7 +3,7 @@ use rcode_config_contract::{
     ApplyTiming, BindingGraph, BindingGraphError, BindingRegistry, Candidate, Compute,
     ConfigPresentationPayload, DeclaredInputs, Disclosure, DisclosurePolicy, FactDeclaration,
     FactKey, FieldAbsent, FieldDeclaration, FieldKey, FieldNull, FieldPath, InputDeclaration,
-    OwnerDeclaration, OwnerRegistration, PartialSection, PersistenceSensitivity,
+    InputSyntax, OwnerDeclaration, OwnerRegistration, PartialSection, PersistenceSensitivity,
     PresentationBatch, PresentationDeclaration, PresentationKey, PresentationRow,
     SafeDisplayValue, SectionAbsent,
     SectionNull, UnknownFields, CONFIG_CONTRACT_PRESENTATION,
@@ -382,6 +382,7 @@ fn register_presentations(registration: &OwnerRegistration) -> CoreResult<()> {
         registration,
         WORKSPACE_ROOT_PRESENTATION,
         "set the workspace boundary for file and command access",
+        Some(InputSyntax::String),
         WORKSPACE_ROOT_FIELD,
         WORKSPACE_ROOT_DEFAULT,
         WORKSPACE_ROOT_FINAL,
@@ -390,6 +391,7 @@ fn register_presentations(registration: &OwnerRegistration) -> CoreResult<()> {
         registration,
         DEFAULT_TIMEOUT_MS_PRESENTATION,
         "limit the duration of each tool call",
+        None,
         DEFAULT_TIMEOUT_MS_FIELD,
         DEFAULT_TIMEOUT_MS_DEFAULT,
         DEFAULT_TIMEOUT_MS_FINAL,
@@ -398,6 +400,7 @@ fn register_presentations(registration: &OwnerRegistration) -> CoreResult<()> {
         registration,
         MAX_OUTPUT_BYTES_PRESENTATION,
         "limit returned output bytes for each tool call",
+        None,
         MAX_OUTPUT_BYTES_FIELD,
         MAX_OUTPUT_BYTES_DEFAULT,
         MAX_OUTPUT_BYTES_FINAL,
@@ -406,6 +409,7 @@ fn register_presentations(registration: &OwnerRegistration) -> CoreResult<()> {
         registration,
         ALLOWED_COMMANDS_PRESENTATION,
         "allow exact executable strings for command calls",
+        Some(InputSyntax::StringArray),
         ALLOWED_COMMANDS_FIELD,
         ALLOWED_COMMANDS_DEFAULT,
         ALLOWED_COMMANDS_FINAL,
@@ -414,6 +418,7 @@ fn register_presentations(registration: &OwnerRegistration) -> CoreResult<()> {
         registration,
         MAX_PARALLEL_CALLS_PRESENTATION,
         "limit concurrent tool calls in a batch",
+        None,
         MAX_PARALLEL_CALLS_FIELD,
         MAX_PARALLEL_CALLS_DEFAULT,
         MAX_PARALLEL_CALLS_FINAL,
@@ -422,6 +427,7 @@ fn register_presentations(registration: &OwnerRegistration) -> CoreResult<()> {
         registration,
         ENABLE_BUILTIN_FS_PRESENTATION,
         "enable built-in file reading and writing",
+        Some(InputSyntax::Bool),
         ENABLE_BUILTIN_FS_FIELD,
         ENABLE_BUILTIN_FS_DEFAULT,
         ENABLE_BUILTIN_FS_FINAL,
@@ -430,6 +436,7 @@ fn register_presentations(registration: &OwnerRegistration) -> CoreResult<()> {
         registration,
         ENABLE_BUILTIN_COMMAND_PRESENTATION,
         "enable external command execution",
+        Some(InputSyntax::Bool),
         ENABLE_BUILTIN_COMMAND_FIELD,
         ENABLE_BUILTIN_COMMAND_DEFAULT,
         ENABLE_BUILTIN_COMMAND_FINAL,
@@ -438,6 +445,7 @@ fn register_presentations(registration: &OwnerRegistration) -> CoreResult<()> {
         registration,
         ENABLE_BUILTIN_SUBAGENT_TOOL_PRESENTATION,
         "enable spawning configured subagents",
+        Some(InputSyntax::Bool),
         ENABLE_BUILTIN_SUBAGENT_TOOL_FIELD,
         ENABLE_BUILTIN_SUBAGENT_TOOL_DEFAULT,
         ENABLE_BUILTIN_SUBAGENT_TOOL_FINAL,
@@ -446,6 +454,7 @@ fn register_presentations(registration: &OwnerRegistration) -> CoreResult<()> {
         registration,
         ENABLE_CUSTOM_SUBAGENT_PRESENTATION,
         "enable custom subagent model and prompt overrides",
+        Some(InputSyntax::Bool),
         ENABLE_CUSTOM_SUBAGENT_FIELD,
         ENABLE_CUSTOM_SUBAGENT_DEFAULT,
         ENABLE_CUSTOM_SUBAGENT_FINAL,
@@ -456,16 +465,22 @@ fn register_presentation<T>(
     registration: &OwnerRegistration,
     key: PresentationKey,
     description: &'static str,
+    syntax: Option<InputSyntax>,
     field: FieldKey,
     default_fact: FactKey<T>,
     final_fact: FactKey<T>,
 ) -> CoreResult<()> {
-    registration.register_presentation(PresentationDeclaration::new(
+    let declaration = PresentationDeclaration::new(
         key,
         description,
         [default_fact.id(), final_fact.id()],
         [field],
-    ))
+    );
+    let declaration = match syntax {
+        Some(syntax) => declaration.with_syntax(syntax),
+        None => declaration,
+    };
+    registration.register_presentation(declaration)
 }
 
 fn register_presentation_hook(
@@ -496,8 +511,8 @@ fn present(
     payload: &mut ConfigPresentationPayload,
     owner: &OwnerRegistration,
 ) -> CoreResult<()> {
-    let selected = payload.request().metadata.key();
-    if selected == &WORKSPACE_ROOT_PRESENTATION {
+    let selected = *payload.request().metadata.key();
+    if selected == WORKSPACE_ROOT_PRESENTATION {
         return project_field(
             payload,
             owner,
@@ -505,10 +520,10 @@ fn present(
             WORKSPACE_ROOT_FIELD,
             WORKSPACE_ROOT_DEFAULT,
             WORKSPACE_ROOT_FINAL,
-            display_path,
+            project_path,
         );
     }
-    if selected == &DEFAULT_TIMEOUT_MS_PRESENTATION {
+    if selected == DEFAULT_TIMEOUT_MS_PRESENTATION {
         return project_field(
             payload,
             owner,
@@ -516,10 +531,10 @@ fn present(
             DEFAULT_TIMEOUT_MS_FIELD,
             DEFAULT_TIMEOUT_MS_DEFAULT,
             DEFAULT_TIMEOUT_MS_FINAL,
-            display_scalar,
+            project_u64,
         );
     }
-    if selected == &MAX_OUTPUT_BYTES_PRESENTATION {
+    if selected == MAX_OUTPUT_BYTES_PRESENTATION {
         return project_field(
             payload,
             owner,
@@ -527,10 +542,10 @@ fn present(
             MAX_OUTPUT_BYTES_FIELD,
             MAX_OUTPUT_BYTES_DEFAULT,
             MAX_OUTPUT_BYTES_FINAL,
-            display_scalar,
+            project_usize,
         );
     }
-    if selected == &ALLOWED_COMMANDS_PRESENTATION {
+    if selected == ALLOWED_COMMANDS_PRESENTATION {
         return project_field(
             payload,
             owner,
@@ -538,10 +553,10 @@ fn present(
             ALLOWED_COMMANDS_FIELD,
             ALLOWED_COMMANDS_DEFAULT,
             ALLOWED_COMMANDS_FINAL,
-            display_commands,
+            project_string_array,
         );
     }
-    if selected == &MAX_PARALLEL_CALLS_PRESENTATION {
+    if selected == MAX_PARALLEL_CALLS_PRESENTATION {
         return project_field(
             payload,
             owner,
@@ -549,10 +564,10 @@ fn present(
             MAX_PARALLEL_CALLS_FIELD,
             MAX_PARALLEL_CALLS_DEFAULT,
             MAX_PARALLEL_CALLS_FINAL,
-            display_scalar,
+            project_usize,
         );
     }
-    if selected == &ENABLE_BUILTIN_FS_PRESENTATION {
+    if selected == ENABLE_BUILTIN_FS_PRESENTATION {
         return project_field(
             payload,
             owner,
@@ -560,10 +575,10 @@ fn present(
             ENABLE_BUILTIN_FS_FIELD,
             ENABLE_BUILTIN_FS_DEFAULT,
             ENABLE_BUILTIN_FS_FINAL,
-            display_scalar,
+            project_bool,
         );
     }
-    if selected == &ENABLE_BUILTIN_COMMAND_PRESENTATION {
+    if selected == ENABLE_BUILTIN_COMMAND_PRESENTATION {
         return project_field(
             payload,
             owner,
@@ -571,10 +586,10 @@ fn present(
             ENABLE_BUILTIN_COMMAND_FIELD,
             ENABLE_BUILTIN_COMMAND_DEFAULT,
             ENABLE_BUILTIN_COMMAND_FINAL,
-            display_scalar,
+            project_bool,
         );
     }
-    if selected == &ENABLE_BUILTIN_SUBAGENT_TOOL_PRESENTATION {
+    if selected == ENABLE_BUILTIN_SUBAGENT_TOOL_PRESENTATION {
         return project_field(
             payload,
             owner,
@@ -582,10 +597,10 @@ fn present(
             ENABLE_BUILTIN_SUBAGENT_TOOL_FIELD,
             ENABLE_BUILTIN_SUBAGENT_TOOL_DEFAULT,
             ENABLE_BUILTIN_SUBAGENT_TOOL_FINAL,
-            display_scalar,
+            project_bool,
         );
     }
-    if selected == &ENABLE_CUSTOM_SUBAGENT_PRESENTATION {
+    if selected == ENABLE_CUSTOM_SUBAGENT_PRESENTATION {
         return project_field(
             payload,
             owner,
@@ -593,7 +608,7 @@ fn present(
             ENABLE_CUSTOM_SUBAGENT_FIELD,
             ENABLE_CUSTOM_SUBAGENT_DEFAULT,
             ENABLE_CUSTOM_SUBAGENT_FINAL,
-            display_scalar,
+            project_bool,
         );
     }
     Ok(())
@@ -606,8 +621,17 @@ fn project_field<T: Send + Sync + 'static>(
     field_key: FieldKey,
     default_fact: FactKey<T>,
     final_fact: FactKey<T>,
-    display: fn(&T) -> String,
+    project: fn(&T) -> SafeDisplayValue,
 ) -> CoreResult<()> {
+    if payload.is_default_only() {
+        if let Some(default) = payload.evaluation(owner, &key, &default_fact)? {
+            payload.push(
+                owner,
+                PresentationRow::default_only(key, Some(project(default.as_ref()))),
+            )?;
+        }
+        return Ok(());
+    }
     let Some(effective) = payload.evaluation(owner, &key, &final_fact)? else {
         return Ok(());
     };
@@ -623,32 +647,40 @@ fn project_field<T: Send + Sync + 'static>(
         .map_or(Disclosure::Withheld, |field| payload.evidence().source(field));
     payload.push(
         owner,
-        PresentationRow {
+        PresentationRow::new(
             key,
-            default: Disclosure::Known(Some(SafeDisplayValue::from_owner_projection(
-                display(default.as_ref()),
-            ))),
-            effective: Disclosure::Known(SafeDisplayValue::from_owner_projection(
-                display(effective.as_ref()),
-            )),
-            apply: Disclosure::Known(ApplyTiming::NextUse),
-            pending: payload.evidence().pending(),
+            Disclosure::Known(Some(project(default.as_ref()))),
+            Disclosure::Known(project(effective.as_ref())),
+            Disclosure::Known(ApplyTiming::NextUse),
             source,
-        },
+        ),
     )?;
     Ok(())
 }
 
-fn display_path(value: &PathBuf) -> String {
-    format!("{value:?}")
+fn project_path(value: &PathBuf) -> SafeDisplayValue {
+    SafeDisplayValue::string(value.to_string_lossy().into_owned())
 }
 
-fn display_commands(value: &Vec<String>) -> String {
-    format!("{value:?}")
+fn project_string_array(value: &Vec<String>) -> SafeDisplayValue {
+    SafeDisplayValue::array(
+        value
+            .iter()
+            .map(|item| SafeDisplayValue::string(item.clone()))
+            .collect(),
+    )
 }
 
-fn display_scalar<T: std::fmt::Display>(value: &T) -> String {
-    value.to_string()
+fn project_u64(value: &u64) -> SafeDisplayValue {
+    SafeDisplayValue::integer(*value)
+}
+
+fn project_usize(value: &usize) -> SafeDisplayValue {
+    SafeDisplayValue::integer(*value as u64)
+}
+
+fn project_bool(value: &bool) -> SafeDisplayValue {
+    SafeDisplayValue::boolean(*value)
 }
 
 fn default_workspace_root(_: &Candidate<'_>, _: &DeclaredInputs<'_>) -> CoreResult<PathBuf> {
@@ -1065,5 +1097,106 @@ mod tests {
             .expect("verified safe presentation metadata");
         assert_eq!(metadata.len(), declaration.fields.len());
         assert!(metadata.iter().all(|item| item.restart_paths().is_empty()));
+        let syntax = |name: &str| {
+            metadata
+                .iter()
+                .find(|item| item.key().name() == name)
+                .expect("presentation metadata")
+                .syntax()
+        };
+        assert!(matches!(
+            syntax("tool_runtime.workspace_root"),
+            Some(InputSyntax::String)
+        ));
+        assert!(matches!(
+            syntax("tool_runtime.allowed_commands"),
+            Some(InputSyntax::StringArray)
+        ));
+        for name in [
+            "tool_runtime.enable_builtin_fs",
+            "tool_runtime.enable_builtin_command",
+            "tool_runtime.enable_builtin_subagent_tool",
+            "tool_runtime.enable_custom_subagent",
+        ] {
+            assert!(matches!(syntax(name), Some(InputSyntax::Bool)));
+        }
+        assert!(syntax("tool_runtime.default_timeout_ms").is_none());
+        assert!(syntax("tool_runtime.max_output_bytes").is_none());
+        assert!(syntax("tool_runtime.max_parallel_calls").is_none());
+    }
+
+    #[tokio::test]
+    async fn default_only_presentation_uses_typed_source_free_defaults() {
+        use rcode_config_contract::{
+            PresentationEvidence, PresentationInput, PresentationRequest, PresentationView,
+        };
+
+        let root_scope = scope(None);
+        let owner = owner(&root_scope);
+        let snapshot = root_scope.config();
+        let metadata = owner
+            .registry
+            .presentation_metadata()
+            .expect("verified presentation metadata");
+        let entries = [
+            "tool_runtime.workspace_root",
+            "tool_runtime.default_timeout_ms",
+            "tool_runtime.allowed_commands",
+            "tool_runtime.enable_builtin_fs",
+        ]
+        .into_iter()
+        .map(|name| {
+            let metadata = metadata
+                .iter()
+                .find(|metadata| metadata.key().name() == name)
+                .expect("selected metadata")
+                .clone();
+            (
+                PresentationRequest {
+                    view: PresentationView::Effective,
+                    metadata,
+                },
+                PresentationInput::from_selected_view(
+                    PresentationView::Effective,
+                    snapshot.clone(),
+                    PresentationEvidence::unknown(),
+                ),
+            )
+        })
+        .collect();
+        let rows = PresentationBatch::new(entries, owner.registry.verify().unwrap())
+            .expect("default-only batch")
+            .dispatch(&root_scope)
+            .await
+            .expect("default-only dispatch");
+        assert_eq!(rows.len(), 4);
+        let row = |name: &str| {
+            rows.iter()
+                .find(|row| row.key.name() == name)
+                .expect("default-only row")
+        };
+        assert_eq!(
+            row("tool_runtime.workspace_root").default,
+            Disclosure::Known(Some(SafeDisplayValue::string(".")))
+        );
+        assert_eq!(
+            row("tool_runtime.default_timeout_ms").default,
+            Disclosure::Known(Some(SafeDisplayValue::integer(1_800_000)))
+        );
+        assert_eq!(
+            row("tool_runtime.allowed_commands").default,
+            Disclosure::Known(Some(SafeDisplayValue::array(Vec::new())))
+        );
+        assert_eq!(
+            row("tool_runtime.enable_builtin_fs").default,
+            Disclosure::Known(Some(SafeDisplayValue::boolean(true)))
+        );
+        for row in &rows {
+            assert_eq!(row.effective, Disclosure::Withheld);
+            assert_eq!(row.apply, Disclosure::Withheld);
+            assert_eq!(row.pending, Disclosure::Withheld);
+            assert_eq!(row.origin, Disclosure::Withheld);
+            assert_eq!(row.source, Disclosure::Withheld);
+        }
     }
 }

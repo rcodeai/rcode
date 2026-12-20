@@ -7,8 +7,8 @@ use rcode_config_contract::{
 use rcode_config_loader::PresetDefaults;
 use rcode_core::{
     CheckpointBackend, CheckpointParticipation, ConfigDocument, ConfigPath, ConfigReloadStatus,
-    ConfigReloader, ConfigValidationPayload, CoreResult, Engine, EngineBuilder, Extension,
-    HookOutcome, InMemoryCheckpointBackend, Scope, ScopeFilter, SourceContext,
+    ConfigReloader, ConfigValidationPayload, CoreError, CoreResult, Engine, EngineBuilder,
+    Extension, HookOutcome, InMemoryCheckpointBackend, Scope, ScopeFilter, SourceContext,
     HOOK_CONFIG_VALIDATE,
 };
 use rcode_protocol::{operation_message_kinds, topics, ActivityStatus, OperationSource};
@@ -61,6 +61,7 @@ struct OverrideSource {
     name: &'static str,
     initial_ops: Mutex<Option<Vec<OverrideOp>>>,
     reload_ops: Mutex<Option<Vec<OverrideOp>>>,
+    reload_failure: Mutex<Option<&'static str>>,
     restart_paths: Vec<ConfigPath>,
     preparations: AtomicUsize,
     lower_observations: Mutex<Vec<LowerObservation>>,
@@ -77,6 +78,7 @@ impl OverrideSource {
             name,
             initial_ops: Mutex::new(initial_ops),
             reload_ops: Mutex::new(None),
+            reload_failure: Mutex::new(None),
             restart_paths,
             preparations: AtomicUsize::new(0),
             lower_observations: Mutex::new(Vec::new()),
@@ -95,6 +97,10 @@ impl OverrideSource {
 
     fn set_reload_ops(&self, ops: Vec<OverrideOp>) {
         *self.reload_ops.lock().expect("reload operations lock") = Some(ops);
+    }
+
+    fn fail_next_reload(&self, reason: &'static str) {
+        *self.reload_failure.lock().expect("reload failure lock") = Some(reason);
     }
 
     fn preparation_count(&self) -> usize {
@@ -138,6 +144,16 @@ impl Extension for OverrideSource {
         };
         if let Some(ops) = ops {
             ConfigOverrides::stage(ctx, ops);
+        }
+        if pass > 0 {
+            if let Some(reason) = self
+                .reload_failure
+                .lock()
+                .expect("reload failure lock")
+                .take()
+            {
+                return Err(CoreError::Config(reason.to_string()));
+            }
         }
         Ok(())
     }
@@ -329,7 +345,8 @@ fn build_engine(
 
     let mut builder = EngineBuilder::new()
         .with_initial_config(config)
-        .with_root_checkpoint_participation(CheckpointParticipation::Stateless);
+        .with_root_checkpoint_participation(CheckpointParticipation::Stateless)
+        .with_config_source_coordinator("config_loader");
     for source in sources {
         builder = builder
             .register_arc(source)
@@ -602,31 +619,76 @@ async fn runtime_batches_are_atomic_and_preserve_pending_and_owner_scoped_clear(
     assert_eq!(read_path(&scope, &["demo", "bad_value"]), None);
     assert!(handle.apply_batch(Vec::new()).await.is_err());
 
-    let pending = handle
+    let rejected_restart = handle
         .set(path(&["demo", "restart"]), json!("desired"))
+        .await;
+    assert!(
+        rejected_restart.is_err(),
+        "runtime batches cannot change restart-required contributions"
+    );
+    assert_eq!(read_path(&scope, &["demo", "restart"]), Some(json!("active")));
+
+    let pending = editor
+        .set(
+            "demo.restart".to_string(),
+            "\"desired\"".to_string(),
+            OperationSource::Internal,
+        )
         .await
-        .expect("restart-required source change is accepted as pending");
-    assert_eq!(pending.status, ConfigReloadStatus::Partial);
-    assert_eq!(pending.pending_paths, vec![restart_path.clone()]);
+        .outcome
+        .expect("editor restart change is accepted as pending");
+    assert_eq!(pending.reload.status, ConfigReloadStatus::Partial);
+    assert_eq!(pending.reload.pending_paths, vec![restart_path.clone()]);
     let status = editor.status().await.expect("read pending editor status");
     assert_eq!(status.pending_paths, vec![restart_path.clone()]);
-
     assert_eq!(read_path(&scope, &["demo", "restart"]), Some(json!("active")));
-    let restored = handle
-        .set(path(&["demo", "restart"]), json!("active"))
+
+    let preserved = handle
+        .set(path(&["demo", "pending_hot"]), json!(1))
         .await
-        .expect("restoring the active restart value clears pending state");
-    assert_eq!(restored.status, ConfigReloadStatus::Unchanged);
-    assert!(restored.pending_paths.is_empty());
+        .expect("ordinary runtime hot update is accepted while pending");
+    assert_eq!(preserved.status, ConfigReloadStatus::Partial);
+    assert_eq!(preserved.pending_paths, vec![restart_path.clone()]);
+    assert_eq!(read_path(&scope, &["demo", "pending_hot"]), Some(json!(1)));
+    assert_eq!(read_path(&scope, &["demo", "restart"]), Some(json!("active")));
+
+    let cleared_pending = editor
+        .unset("demo.restart".to_string(), OperationSource::Internal)
+        .await
+        .outcome
+        .expect("unsetting the pending overlay entry clears pending");
+    assert_eq!(cleared_pending.reload.status, ConfigReloadStatus::Unchanged);
+    assert!(cleared_pending.reload.pending_paths.is_empty());
     let status = editor.status().await.expect("read cleared editor status");
     assert!(status.pending_paths.is_empty());
 
-    let cleared = handle.clear().await.expect("clear only this owner's layer");
+    let rejected_clear = handle.clear().await;
+    assert!(
+        rejected_clear.is_err(),
+        "clearing an owner contribution cannot remove accepted restart paths"
+    );
+    assert_eq!(read_path(&scope, &["demo", "restart"]), Some(json!("active")));
+    assert_eq!(read_path(&scope, &["demo", "owned"]), Some(json!("extension-owned")));
+    assert_eq!(read_path(&scope, &["demo", "keep"]), Some(json!("extension-keep")));
+    assert_eq!(read_path(&scope, &["demo", "owned_scalar"]), Some(json!(5)));
+    assert_eq!(read_path(&scope, &["demo", "pending_hot"]), Some(json!(1)));
+    let status = editor
+        .status()
+        .await
+        .expect("read editor status after rejected clear");
+    assert!(status.pending_paths.is_empty());
+
+    let other_handle = other.handle();
+    let cleared = other_handle
+        .clear()
+        .await
+        .expect("clear an owner without an accepted restart contribution");
     assert_eq!(cleared.status, ConfigReloadStatus::Applied);
-    assert_eq!(read_path(&scope, &["demo", "owned"]), Some(json!("file-owned")));
-    assert_eq!(read_path(&scope, &["demo", "keep"]), Some(json!("file-keep")));
-    assert_eq!(read_path(&scope, &["demo", "other"]), Some(json!("other-extension")));
-    assert_eq!(read_path(&scope, &["demo", "owned_scalar"]), None);
+    assert_eq!(read_path(&scope, &["demo", "other"]), Some(json!("file-other")));
+    assert_eq!(read_path(&scope, &["demo", "owned"]), Some(json!("extension-owned")));
+    assert_eq!(read_path(&scope, &["demo", "keep"]), Some(json!("extension-keep")));
+    assert_eq!(read_path(&scope, &["demo", "owned_scalar"]), Some(json!(5)));
+    assert_eq!(read_path(&scope, &["demo", "pending_hot"]), Some(json!(1)));
     assert!(cleared.pending_paths.is_empty());
 
     engine.shutdown().await.expect("shutdown engine");
@@ -1006,6 +1068,461 @@ async fn temporary_overlay_wins_but_confirmed_save_excludes_extension_data() {
     let status = editor.status().await.expect("read editor status after unset");
     assert_eq!(status.save.saved_but_masked_entries, 0);
     assert!(status.save.saved_but_masked_paths.is_empty());
+
+    engine.shutdown().await.expect("shutdown engine");
+}
+
+#[tokio::test]
+async fn runtime_restart_override_changes_are_rejected_atomically_and_keep_prior_contribution() {
+    let directory = tempfile::tempdir().expect("temporary config directory");
+    let config_path = write_config(
+        directory.path(),
+        "[demo]\nrestart = \"file-active\"\nfile_keep = \"file\"\n",
+    );
+    let restart_path = path(&["demo", "restart"]);
+    let owner = OverrideSource::new(
+        "restart_runtime_owner",
+        Some(vec![
+            set(&["demo", "restart"], json!("accepted")),
+            set(&["demo", "owned"], json!("kept")),
+        ]),
+        vec![restart_path],
+    );
+    let empty_owner = OverrideSource::new("restart_runtime_empty_owner", None, Vec::new());
+    let engine = build_engine(
+        &config_path,
+        vec![Arc::clone(&owner), Arc::clone(&empty_owner)],
+        TestSupport::new(),
+        Vec::new(),
+    );
+    engine.init().await.expect("initialize extensions");
+    let scope = engine.root_scope();
+    let mut messages = scope
+        .event_bus()
+        .subscribe_observer(&topics::OPERATION_MESSAGE, ScopeFilter::All)
+        .expect("subscribe to global operation messages");
+    let handle = owner.handle();
+    let version = scope.config().version();
+
+    let rejected = handle
+        .apply_batch(vec![
+            set(&["demo", "atomic_hot"], json!(true)),
+            set(&["demo", "restart"], json!("changed")),
+        ])
+        .await;
+    assert!(rejected.is_err());
+    assert_eq!(read_path(&scope, &["demo", "atomic_hot"]), None);
+    assert_eq!(
+        read_path(&scope, &["demo", "restart"]),
+        Some(json!("accepted"))
+    );
+    assert_eq!(read_path(&scope, &["demo", "owned"]), Some(json!("kept")));
+    assert_eq!(scope.config().version(), version);
+    assert!(scope.config_store().pending_restart_paths().is_empty());
+
+    let removed = handle.remove(path(&["demo", "restart"])).await;
+    assert!(removed.is_err());
+    assert_eq!(
+        read_path(&scope, &["demo", "restart"]),
+        Some(json!("accepted"))
+    );
+    assert_eq!(read_path(&scope, &["demo", "owned"]), Some(json!("kept")));
+    assert_eq!(scope.config().version(), version);
+
+    let replaced_ancestor = handle.set(path(&["demo"]), json!("leaf")).await;
+    assert!(replaced_ancestor.is_err());
+    assert_eq!(read_path(&scope, &["demo", "owned"]), Some(json!("kept")));
+    assert_eq!(
+        read_path(&scope, &["demo", "restart"]),
+        Some(json!("accepted"))
+    );
+    assert_eq!(scope.config().version(), version);
+
+    let empty_rejected = empty_owner
+        .handle()
+        .apply_batch(vec![
+            set(&["demo", "empty_hot"], json!(true)),
+            set(&["demo", "restart"], json!("new")),
+        ])
+        .await;
+    assert!(
+        empty_rejected.is_err(),
+        "an owner without an accepted restart contribution cannot introduce one"
+    );
+    assert_eq!(read_path(&scope, &["demo", "empty_hot"]), None);
+    assert_eq!(
+        read_path(&scope, &["demo", "restart"]),
+        Some(json!("accepted"))
+    );
+    assert_eq!(scope.config().version(), version);
+
+    let accepted = handle
+        .apply_batch(vec![
+            set(&["demo", "restart"], json!("accepted")),
+            set(&["demo", "hot"], json!(7)),
+        ])
+        .await
+        .expect("restart-equivalent raw contribution with hot change is accepted");
+    assert_eq!(accepted.status, ConfigReloadStatus::Applied);
+    assert_eq!(read_path(&scope, &["demo", "hot"]), Some(json!(7)));
+    assert!(scope.config_store().pending_restart_paths().is_empty());
+    let runtime_restart_warnings = messages
+        .drain_observer_snapshot()
+        .expect("operation message observer")
+        .iter()
+        .filter(|envelope| {
+            envelope.payload.kind == operation_message_kinds::CONFIG_EXTENSION_RESTART_REJECTED
+        })
+        .count();
+    assert_eq!(
+        runtime_restart_warnings, 0,
+        "runtime batch rejection returns an atomic error without a restart warning"
+    );
+
+    engine.shutdown().await.expect("shutdown engine");
+}
+
+#[tokio::test]
+async fn runtime_restart_violation_is_rejected_when_conflicted_and_masked_by_overlay() {
+    let directory = tempfile::tempdir().expect("temporary config directory");
+    let config_path = write_config(directory.path(), "[demo]\nrestart = \"file-active\"\n");
+    let restart_path = path(&["demo", "restart"]);
+    let owner_a = OverrideSource::new(
+        "restart_conflict_owner_a",
+        Some(vec![
+            set(&["demo", "restart"], json!("accepted-a")),
+            set(&["demo", "owned_a"], json!(1)),
+        ]),
+        vec![restart_path.clone()],
+    );
+    let owner_b = OverrideSource::new(
+        "restart_conflict_owner_b",
+        Some(vec![set(&["demo", "restart"], json!("accepted-b"))]),
+        Vec::new(),
+    );
+    let engine = build_engine(
+        &config_path,
+        vec![Arc::clone(&owner_a), Arc::clone(&owner_b)],
+        TestSupport::new(),
+        Vec::new(),
+    );
+    engine.init().await.expect("initialize extensions");
+    let scope = engine.root_scope();
+    assert_eq!(
+        read_path(&scope, &["demo", "restart"]),
+        Some(json!("file-active"))
+    );
+    let editor = scope
+        .require_service::<dyn ConfigEditor>()
+        .expect("root config editor service");
+    let edit = editor
+        .set(
+            "demo.restart".to_string(),
+            "\"overlay\"".to_string(),
+            OperationSource::Internal,
+        )
+        .await
+        .outcome
+        .expect("stage overlay restart change");
+    assert_eq!(edit.reload.status, ConfigReloadStatus::Partial);
+    assert_eq!(
+        read_path(&scope, &["demo", "restart"]),
+        Some(json!("file-active"))
+    );
+    let version = scope.config().version();
+    let pending = scope.config_store().pending_restart_paths();
+    assert_eq!(pending, vec![restart_path]);
+
+    let rejected = owner_a
+        .handle()
+        .apply_batch(vec![
+            set(&["demo", "masked_hot"], json!(true)),
+            set(&["demo", "restart"], json!("changed-a")),
+        ])
+        .await;
+    assert!(
+        rejected.is_err(),
+        "conflicted and overlay-masked restart subtrees are still compared raw"
+    );
+    assert_eq!(read_path(&scope, &["demo", "masked_hot"]), None);
+    assert_eq!(read_path(&scope, &["demo", "owned_a"]), Some(json!(1)));
+    assert_eq!(
+        read_path(&scope, &["demo", "restart"]),
+        Some(json!("file-active"))
+    );
+    assert_eq!(scope.config().version(), version);
+    assert_eq!(scope.config_store().pending_restart_paths(), pending);
+
+    engine.shutdown().await.expect("shutdown engine");
+}
+
+#[tokio::test]
+async fn repeat_preparation_discards_only_restart_violating_owners_and_warns() {
+    let directory = tempfile::tempdir().expect("temporary config directory");
+    let config_path = write_config(directory.path(), "[demo]\nfile = 1\n");
+    let restart_path = path(&["demo", "restart"]);
+    let owner_a = OverrideSource::new(
+        "restart_repeat_owner_a",
+        Some(vec![
+            set(&["demo", "restart"], json!("accepted-restart-sentinel")),
+            set(&["demo", "a"], json!("kept-owner-a-sentinel")),
+        ]),
+        vec![restart_path.clone()],
+    );
+    let owner_b = OverrideSource::new(
+        "restart_repeat_owner_b",
+        Some(vec![set(&["demo", "b"], json!("initial-owner-b-sentinel"))]),
+        Vec::new(),
+    );
+    let empty_owner = OverrideSource::new("restart_repeat_empty_owner", None, Vec::new());
+    let engine = build_engine(
+        &config_path,
+        vec![
+            Arc::clone(&owner_a),
+            Arc::clone(&owner_b),
+            Arc::clone(&empty_owner),
+        ],
+        TestSupport::new(),
+        Vec::new(),
+    );
+    engine.init().await.expect("initialize extensions");
+    let scope = engine.root_scope();
+    let mut messages = scope
+        .event_bus()
+        .subscribe_observer(&topics::OPERATION_MESSAGE, ScopeFilter::All)
+        .expect("subscribe to global operation messages");
+    let reloader = scope
+        .require_service::<dyn ConfigReloader>()
+        .expect("config reloader service");
+
+    std::fs::write(&config_path, "[demo]\nfile = 2\n").expect("change active config file");
+    owner_a.set_reload_ops(vec![
+        set(&["demo", "restart"], json!("violating-restart-sentinel")),
+        set(&["demo", "a"], json!("discarded-owner-a-sentinel")),
+    ]);
+    owner_b.set_reload_ops(vec![
+        set(&["demo", "b"], json!("reloaded-owner-b-sentinel")),
+        set(&["demo", "b_hot"], json!(2)),
+    ]);
+    empty_owner.set_reload_ops(vec![
+        set(&["demo", "restart"], json!("empty-owner-restart-sentinel")),
+        set(&["demo", "empty_hot"], json!("empty-owner-hot-sentinel")),
+    ]);
+
+    let outcome = reloader
+        .reload_now()
+        .await
+        .expect("reload accepts other owners after discarding restart violations");
+    assert_eq!(outcome.status, ConfigReloadStatus::Applied);
+    assert_eq!(outcome.version, 2);
+    assert!(outcome.pending_paths.is_empty());
+    assert_eq!(read_path(&scope, &["demo", "file"]), Some(json!(2)));
+    assert_eq!(
+        read_path(&scope, &["demo", "restart"]),
+        Some(json!("accepted-restart-sentinel"))
+    );
+    assert_eq!(
+        read_path(&scope, &["demo", "a"]),
+        Some(json!("kept-owner-a-sentinel"))
+    );
+    assert_eq!(
+        read_path(&scope, &["demo", "b"]),
+        Some(json!("reloaded-owner-b-sentinel"))
+    );
+    assert_eq!(read_path(&scope, &["demo", "b_hot"]), Some(json!(2)));
+    assert_eq!(read_path(&scope, &["demo", "empty_hot"]), None);
+    assert_eq!(owner_a.preparation_count(), 2);
+    assert_eq!(owner_b.preparation_count(), 2);
+    assert_eq!(empty_owner.preparation_count(), 2);
+
+    let warning = timeout(Duration::from_secs(2), async {
+        loop {
+            let envelope = messages.recv().await.expect("operation message stream");
+            if envelope.payload.kind
+                == operation_message_kinds::CONFIG_EXTENSION_RESTART_REJECTED
+            {
+                return envelope;
+            }
+        }
+    })
+    .await
+    .expect("restart rejection warning is published");
+    assert_eq!(warning.payload.source, OperationSource::Internal);
+    assert_eq!(warning.payload.status, ActivityStatus::Partial);
+    assert!(warning.payload.operation_id.is_none());
+    let content = &warning.payload.content;
+    assert!(!content.contains("demo.restart"));
+    assert!(!content.contains("accepted-restart-sentinel"));
+    assert!(!content.contains("violating-restart-sentinel"));
+    assert!(!content.contains("discarded-owner-a-sentinel"));
+    assert!(!content.contains("empty-owner-restart-sentinel"));
+    assert!(!content.contains("empty-owner-hot-sentinel"));
+    assert!(!content.contains("restart_repeat_owner_a"));
+    assert!(!content.contains("restart_repeat_empty_owner"));
+    assert!(!content.contains(config_path.to_string_lossy().as_ref()));
+    let remaining_warnings = messages
+        .drain_observer_snapshot()
+        .expect("operation message observer")
+        .iter()
+        .filter(|envelope| {
+            envelope.payload.kind == operation_message_kinds::CONFIG_EXTENSION_RESTART_REJECTED
+        })
+        .count();
+    assert_eq!(
+        remaining_warnings, 0,
+        "restart rejection warning is published exactly once"
+    );
+
+    owner_a.set_reload_ops(vec![
+        set(&["demo", "a"], json!("updated-owner-a-sentinel")),
+        set(&["demo", "a_hot"], json!(3)),
+    ]);
+    let outcome = reloader
+        .reload_now()
+        .await
+        .expect("later valid reload preserves the kept restart contribution");
+    assert_eq!(outcome.status, ConfigReloadStatus::Applied);
+    assert_eq!(
+        read_path(&scope, &["demo", "a"]),
+        Some(json!("updated-owner-a-sentinel"))
+    );
+    assert_eq!(read_path(&scope, &["demo", "a_hot"]), Some(json!(3)));
+    assert_eq!(
+        read_path(&scope, &["demo", "restart"]),
+        Some(json!("accepted-restart-sentinel"))
+    );
+    assert_eq!(scope.config_store().pending_restart_paths(), Vec::<ConfigPath>::new());
+    let second_reload_warnings = messages
+        .drain_observer_snapshot()
+        .expect("operation message observer")
+        .iter()
+        .filter(|envelope| {
+            envelope.payload.kind == operation_message_kinds::CONFIG_EXTENSION_RESTART_REJECTED
+        })
+        .count();
+    assert_eq!(
+        second_reload_warnings, 0,
+        "accepted passes without restart violations publish no warning"
+    );
+
+    engine.shutdown().await.expect("shutdown engine");
+}
+
+#[tokio::test]
+async fn repeat_preparation_rolls_back_staged_changes_atomically_when_another_owner_fails() {
+    let directory = tempfile::tempdir().expect("temporary config directory");
+    let config_path = write_config(directory.path(), "[demo]\nfile = 1\n");
+    let restart_path = path(&["demo", "restart"]);
+    let owner_a = OverrideSource::new(
+        "restart_atomic_owner_a",
+        Some(vec![
+            set(&["demo", "restart"], json!("kept-restart-sentinel")),
+            set(&["demo", "a"], json!("kept-atomic-a-sentinel")),
+        ]),
+        vec![restart_path],
+    );
+    let owner_b = OverrideSource::new(
+        "restart_atomic_owner_b",
+        Some(vec![set(&["demo", "b"], json!("kept-atomic-b-sentinel"))]),
+        Vec::new(),
+    );
+    let engine = build_engine(
+        &config_path,
+        vec![Arc::clone(&owner_a), Arc::clone(&owner_b)],
+        TestSupport::new(),
+        Vec::new(),
+    );
+    engine.init().await.expect("initialize extensions");
+    let scope = engine.root_scope();
+    let mut messages = scope
+        .event_bus()
+        .subscribe_observer(&topics::OPERATION_MESSAGE, ScopeFilter::All)
+        .expect("subscribe to global operation messages");
+    let reloader = scope
+        .require_service::<dyn ConfigReloader>()
+        .expect("config reloader service");
+
+    std::fs::write(&config_path, "[demo]\nfile = 2\n").expect("change active config file");
+    owner_a.set_reload_ops(vec![
+        set(&["demo", "restart"], json!("violating-atomic-restart-sentinel")),
+        set(&["demo", "a"], json!("discarded-atomic-a-sentinel")),
+    ]);
+    owner_b.set_reload_ops(vec![
+        set(&["demo", "b"], json!("staged-atomic-b-sentinel")),
+        set(&["demo", "b_hot"], json!(true)),
+    ]);
+    owner_b.fail_next_reload("forced preparation failure");
+
+    let error = reloader
+        .reload_now()
+        .await
+        .expect_err("preparation failure rejects the whole reload");
+    assert!(matches!(error, CoreError::ConfigReloadRejected { .. }));
+    assert_eq!(scope.config().version(), 1);
+    assert_eq!(read_path(&scope, &["demo", "file"]), Some(json!(1)));
+    assert_eq!(
+        read_path(&scope, &["demo", "restart"]),
+        Some(json!("kept-restart-sentinel"))
+    );
+    assert_eq!(
+        read_path(&scope, &["demo", "a"]),
+        Some(json!("kept-atomic-a-sentinel"))
+    );
+    assert_eq!(
+        read_path(&scope, &["demo", "b"]),
+        Some(json!("kept-atomic-b-sentinel"))
+    );
+    assert_eq!(read_path(&scope, &["demo", "b_hot"]), None);
+    assert!(scope.config_store().pending_restart_paths().is_empty());
+    let restart_warnings = messages
+        .drain_observer_snapshot()
+        .expect("operation message observer")
+        .iter()
+        .filter(|envelope| {
+            envelope.payload.kind == operation_message_kinds::CONFIG_EXTENSION_RESTART_REJECTED
+        })
+        .count();
+    assert_eq!(
+        restart_warnings, 0,
+        "a failed pass publishes no accepted-pass restart warning"
+    );
+
+    owner_a.set_reload_ops(vec![
+        set(&["demo", "a"], json!("staged-atomic-a-sentinel")),
+        set(&["demo", "a_hot"], json!(true)),
+    ]);
+    owner_b.set_reload_ops(vec![set(&["demo", "bad\nsegment"], json!(1))]);
+    let error = reloader
+        .reload_now()
+        .await
+        .expect_err("invalid staged override rejects the whole reload");
+    assert!(matches!(error, CoreError::ConfigReloadRejected { .. }));
+    assert_eq!(scope.config().version(), 1);
+    assert_eq!(read_path(&scope, &["demo", "file"]), Some(json!(1)));
+    assert_eq!(
+        read_path(&scope, &["demo", "restart"]),
+        Some(json!("kept-restart-sentinel"))
+    );
+    assert_eq!(
+        read_path(&scope, &["demo", "a"]),
+        Some(json!("kept-atomic-a-sentinel"))
+    );
+    assert_eq!(
+        read_path(&scope, &["demo", "b"]),
+        Some(json!("kept-atomic-b-sentinel"))
+    );
+    assert_eq!(read_path(&scope, &["demo", "a_hot"]), None);
+    assert_eq!(read_path(&scope, &["demo", "b_hot"]), None);
+    assert!(scope.config_store().pending_restart_paths().is_empty());
+    let restart_warnings = messages
+        .drain_observer_snapshot()
+        .expect("operation message observer")
+        .iter()
+        .filter(|envelope| {
+            envelope.payload.kind == operation_message_kinds::CONFIG_EXTENSION_RESTART_REJECTED
+        })
+        .count();
+    assert_eq!(restart_warnings, 0);
 
     engine.shutdown().await.expect("shutdown engine");
 }

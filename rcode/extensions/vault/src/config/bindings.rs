@@ -10,9 +10,10 @@ use super::{
 use rcode_config_contract::{
     ApplyTiming, BindingGraph, BindingRegistry, Candidate, ConfigPresentationPayload, DeclaredInputs,
     Disclosure, DisclosurePolicy, FactDeclaration, FactKey, FieldAbsent, FieldDeclaration, FieldKey,
-    FieldNull, FieldPath, InputDeclaration, OwnerDeclaration, OwnerRegistration, PartialSection,
-    PersistenceSensitivity, PresentationDeclaration, PresentationKey, PresentationRow,
-    RestartDeclaration, SafeDisplayValue, SectionAbsent, SectionNull, SourceFlags, UnknownFields,
+    FieldNull, FieldPath, InputDeclaration, InputSyntax, OwnerDeclaration, OwnerRegistration,
+    PartialSection, PersistenceSensitivity, PresentationDeclaration, PresentationKey,
+    PresentationRow, RestartDeclaration, SafeDisplayValue, SectionAbsent, SectionNull,
+    SourceFlags, UnknownFields,
 };
 use rcode_core::{
     ConfigDocument, ConfigResolutionContext, ConfigSnapshot, ConfigValidationPayload, CoreError,
@@ -170,24 +171,33 @@ pub(crate) fn register(
         final_key_path,
     ))?;
 
-    owner.register_presentation(PresentationDeclaration::new(
-        SYSTEM_STORAGE_PRESENTATION,
-        SYSTEM_STORAGE_DESCRIPTION,
-        [SYSTEM_STORAGE_VALUE.id(), SYSTEM_STORAGE_DEFAULT.id()],
-        [SYSTEM_STORAGE_FIELD_KEY],
-    ))?;
-    owner.register_presentation(PresentationDeclaration::new(
-        STORE_PATH_PRESENTATION,
-        STORE_PATH_DESCRIPTION,
-        [STORE_PATH_VALUE.id(), STORE_PATH_DEFAULT.id()],
-        [STORE_PATH_FIELD_KEY],
-    ))?;
-    owner.register_presentation(PresentationDeclaration::new(
-        KEY_PATH_PRESENTATION,
-        KEY_PATH_DESCRIPTION,
-        [KEY_PATH_VALUE.id(), KEY_PATH_DEFAULT.id()],
-        [KEY_PATH_FIELD_KEY],
-    ))?;
+    owner.register_presentation(
+        PresentationDeclaration::new(
+            SYSTEM_STORAGE_PRESENTATION,
+            SYSTEM_STORAGE_DESCRIPTION,
+            [SYSTEM_STORAGE_VALUE.id(), SYSTEM_STORAGE_DEFAULT.id()],
+            [SYSTEM_STORAGE_FIELD_KEY],
+        )
+        .with_syntax(InputSyntax::Bool),
+    )?;
+    owner.register_presentation(
+        PresentationDeclaration::new(
+            STORE_PATH_PRESENTATION,
+            STORE_PATH_DESCRIPTION,
+            [STORE_PATH_VALUE.id(), STORE_PATH_DEFAULT.id()],
+            [STORE_PATH_FIELD_KEY],
+        )
+        .with_syntax(InputSyntax::String),
+    )?;
+    owner.register_presentation(
+        PresentationDeclaration::new(
+            KEY_PATH_PRESENTATION,
+            KEY_PATH_DESCRIPTION,
+            [KEY_PATH_VALUE.id(), KEY_PATH_DEFAULT.id()],
+            [KEY_PATH_FIELD_KEY],
+        )
+        .with_syntax(InputSyntax::String),
+    )?;
 
     Ok(owner)
 }
@@ -264,8 +274,29 @@ pub(crate) fn present(
     owner: &OwnerRegistration,
     payload: &mut ConfigPresentationPayload,
 ) -> CoreResult<()> {
-    let selected = payload.request().metadata.key();
-    if *selected == SYSTEM_STORAGE_PRESENTATION {
+    let selected = *payload.request().metadata.key();
+    if payload.is_default_only() {
+        if selected == SYSTEM_STORAGE_PRESENTATION {
+            let Some(default) =
+                payload.evaluation(owner, &selected, &SYSTEM_STORAGE_DEFAULT)?
+            else {
+                return Ok(());
+            };
+            payload.push(
+                owner,
+                PresentationRow::default_only(
+                    selected,
+                    Some(project_system_storage(*default.as_ref())),
+                ),
+            )?;
+        } else if selected == STORE_PATH_PRESENTATION {
+            present_default_path(owner, payload, STORE_PATH_PRESENTATION, &STORE_PATH_DEFAULT)?;
+        } else if selected == KEY_PATH_PRESENTATION {
+            present_default_path(owner, payload, KEY_PATH_PRESENTATION, &KEY_PATH_DEFAULT)?;
+        }
+        return Ok(());
+    }
+    if selected == SYSTEM_STORAGE_PRESENTATION {
         let Some(default) =
             payload.evaluation(owner, &SYSTEM_STORAGE_PRESENTATION, &SYSTEM_STORAGE_DEFAULT)?
         else {
@@ -276,26 +307,21 @@ pub(crate) fn present(
         else {
             return Ok(());
         };
-        let (pending, source) = presentation_evidence(payload, SYSTEM_STORAGE_FIELD_KEY)?;
-        let (Disclosure::Known(pending), Disclosure::Known(source)) = (pending, source) else {
+        let Disclosure::Known(source) = presentation_source(payload, SYSTEM_STORAGE_FIELD_KEY)?
+        else {
             return Ok(());
         };
         payload.push(
             owner,
-            PresentationRow {
-                key: SYSTEM_STORAGE_PRESENTATION,
-                default: Disclosure::Known(Some(SafeDisplayValue::from_owner_projection(
-                    display_system_storage(*default.as_ref()),
-                ))),
-                effective: Disclosure::Known(SafeDisplayValue::from_owner_projection(
-                    display_system_storage(*effective.as_ref()),
-                )),
-                apply: Disclosure::Known(ApplyTiming::Restart),
-                pending: Disclosure::Known(pending),
-                source: Disclosure::Known(source),
-            },
+            PresentationRow::new(
+                SYSTEM_STORAGE_PRESENTATION,
+                Disclosure::Known(Some(project_system_storage(*default.as_ref()))),
+                Disclosure::Known(project_system_storage(*effective.as_ref())),
+                Disclosure::Known(ApplyTiming::Restart),
+                Disclosure::Known(source),
+            ),
         )?;
-    } else if *selected == STORE_PATH_PRESENTATION {
+    } else if selected == STORE_PATH_PRESENTATION {
         present_path(
             owner,
             payload,
@@ -304,7 +330,7 @@ pub(crate) fn present(
             &STORE_PATH_VALUE,
             STORE_PATH_FIELD_KEY,
         )?;
-    } else if *selected == KEY_PATH_PRESENTATION {
+    } else if selected == KEY_PATH_PRESENTATION {
         present_path(
             owner,
             payload,
@@ -315,6 +341,24 @@ pub(crate) fn present(
         )?;
     }
     Ok(())
+}
+
+fn present_default_path(
+    owner: &OwnerRegistration,
+    payload: &mut ConfigPresentationPayload,
+    key: PresentationKey,
+    default_key: &FactKey<VaultPath>,
+) -> CoreResult<()> {
+    let Some(default) = payload.evaluation(owner, &key, default_key)? else {
+        return Ok(());
+    };
+    payload.push(
+        owner,
+        PresentationRow::default_only(
+            key,
+            Some(SafeDisplayValue::string(default.display())),
+        ),
+    )
 }
 
 fn present_path(
@@ -331,31 +375,25 @@ fn present_path(
     let Some(effective) = payload.evaluation(owner, &key, value_key)? else {
         return Ok(());
     };
-    let (pending, source) = presentation_evidence(payload, field)?;
-    let (Disclosure::Known(pending), Disclosure::Known(source)) = (pending, source) else {
+    let Disclosure::Known(source) = presentation_source(payload, field)? else {
         return Ok(());
     };
     payload.push(
         owner,
-        PresentationRow {
+        PresentationRow::new(
             key,
-            default: Disclosure::Known(Some(SafeDisplayValue::from_owner_projection(
-                default.display(),
-            ))),
-            effective: Disclosure::Known(SafeDisplayValue::from_owner_projection(
-                effective.display(),
-            )),
-            apply: Disclosure::Known(ApplyTiming::Restart),
-            pending: Disclosure::Known(pending),
-            source: Disclosure::Known(source),
-        },
+            Disclosure::Known(Some(SafeDisplayValue::string(default.display()))),
+            Disclosure::Known(SafeDisplayValue::string(effective.display())),
+            Disclosure::Known(ApplyTiming::Restart),
+            Disclosure::Known(source),
+        ),
     )
 }
 
-fn presentation_evidence(
+fn presentation_source(
     payload: &ConfigPresentationPayload,
     key: FieldKey,
-) -> CoreResult<(Disclosure<bool>, Disclosure<SourceFlags>)> {
+) -> CoreResult<Disclosure<SourceFlags>> {
     let field = payload
         .request()
         .metadata
@@ -363,14 +401,13 @@ fn presentation_evidence(
         .iter()
         .find(|field| field.key() == &key)
         .ok_or_else(|| CoreError::Config(BINDINGS_INVALID.to_string()))?;
-    Ok((payload.evidence().pending(), payload.evidence().source(field)))
+    Ok(payload.evidence().source(field))
 }
 
-fn display_system_storage(value: Option<bool>) -> String {
+fn project_system_storage(value: Option<bool>) -> SafeDisplayValue {
     match value {
-        None => "automatic".to_string(),
-        Some(true) => "system credential storage".to_string(),
-        Some(false) => "local key file".to_string(),
+        None => SafeDisplayValue::absent(),
+        Some(value) => SafeDisplayValue::boolean(value),
     }
 }
 
@@ -468,7 +505,7 @@ fn value_at<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rcode_config_contract::BindingRegistry;
+    use rcode_config_contract::{BindingRegistry, InputSyntax};
     use rcode_core::{
         ConfigPath, ConfigStore, ConfigValidationPayload, ConfigResolutionContext, HookOutcome,
     };
@@ -645,10 +682,22 @@ mod tests {
         let context = ConfigResolutionContext::new(Some(home.path().to_path_buf()));
         let (registry, _owner) = registered(&context);
 
-        for (field, description) in [
-            (SYSTEM_STORAGE_FIELD, SYSTEM_STORAGE_DESCRIPTION),
-            (STORE_PATH_FIELD, STORE_PATH_DESCRIPTION),
-            (KEY_PATH_FIELD, KEY_PATH_DESCRIPTION),
+        for (field, description, syntax) in [
+            (
+                SYSTEM_STORAGE_FIELD,
+                SYSTEM_STORAGE_DESCRIPTION,
+                InputSyntax::Bool,
+            ),
+            (
+                STORE_PATH_FIELD,
+                STORE_PATH_DESCRIPTION,
+                InputSyntax::String,
+            ),
+            (
+                KEY_PATH_FIELD,
+                KEY_PATH_DESCRIPTION,
+                InputSyntax::String,
+            ),
         ] {
             let path = ConfigPath::new([CONFIG_NAMESPACE, field]).expect("field path");
             let metadata = registry
@@ -656,6 +705,7 @@ mod tests {
                 .expect("presentation metadata query")
                 .expect("presentation metadata exists");
             assert_eq!(metadata.description(), description);
+            assert_eq!(metadata.syntax(), Some(syntax));
             assert!(metadata
                 .restart_paths()
                 .iter()

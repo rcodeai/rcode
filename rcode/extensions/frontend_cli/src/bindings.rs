@@ -7,8 +7,8 @@ use crate::config::TuiKeybindings;
 use rcode_config_contract::{
     ApplyTiming, BindingGraph, BindingRegistry, Candidate, ConfigPresentationPayload,
     DeclaredInputs, Disclosure, DisclosurePolicy, FactDeclaration, FactId, FactKey, FieldAbsent,
-    FieldDeclaration, FieldKey, FieldNull, FieldPath, InputDeclaration, OwnerDeclaration,
-    OwnerRegistration, PartialSection, PersistenceSensitivity,
+    FieldDeclaration, FieldKey, FieldNull, FieldPath, InputDeclaration, InputSyntax,
+    OwnerDeclaration, OwnerRegistration, PartialSection, PersistenceSensitivity,
     PresentationDeclaration, PresentationKey, PresentationRow, SafeDisplayValue, SectionAbsent,
     SectionNull, SourceFlags, UnknownFields,
 };
@@ -415,7 +415,8 @@ fn cli_declaration() -> OwnerDeclaration {
             FieldNull::ExplicitNone,
             hidden,
             sensitive,
-        ),
+        )
+        .with_protected_name(),
         declared_field(
             FIELD_LOCAL_STATE_DIR,
             PATH_LOCAL_STATE_DIR,
@@ -424,7 +425,8 @@ fn cli_declaration() -> OwnerDeclaration {
             FieldNull::Reject,
             hidden,
             sensitive,
-        ),
+        )
+        .with_protected_name(),
         declared_field(
             FIELD_SYNTAX_HIGHLIGHTING,
             PATH_SYNTAX_HIGHLIGHTING,
@@ -1296,13 +1298,16 @@ fn register_cli_facts(
 }
 
 macro_rules! register_presentation {
-    ($owner:ident, $key:ident, $description:literal, $default:ident, $final:ident, $field:ident) => {
-        $owner.register_presentation(PresentationDeclaration::new(
-            $key,
-            $description,
-            [$default.id(), $final.id()],
-            [$field],
-        ))?;
+    ($owner:ident, $key:ident, $description:literal, $syntax:expr, $default:ident, $final:ident, $field:ident) => {
+        $owner.register_presentation(
+            PresentationDeclaration::new(
+                $key,
+                $description,
+                [$default.id(), $final.id()],
+                [$field],
+            )
+            .with_syntax($syntax),
+        )?;
     };
 }
 
@@ -1311,6 +1316,7 @@ fn register_shared_presentations(owner: &OwnerRegistration) -> CoreResult<()> {
         owner,
         TOP_STATUS_PRESENTATION,
         "configure TUI top status-bar template items",
+        InputSyntax::StringArray,
         TOP_STATUS_DEFAULT,
         TOP_STATUS_FINAL,
         FIELD_TOP_STATUS
@@ -1319,6 +1325,7 @@ fn register_shared_presentations(owner: &OwnerRegistration) -> CoreResult<()> {
         owner,
         STATUS_PRESENTATION,
         "configure TUI bottom status-bar template items",
+        InputSyntax::StringArray,
         STATUS_DEFAULT,
         STATUS_FINAL,
         FIELD_STATUS
@@ -1327,6 +1334,7 @@ fn register_shared_presentations(owner: &OwnerRegistration) -> CoreResult<()> {
         owner,
         TURN_FOOTER_PRESENTATION,
         "configure TUI per-turn reply footer template items",
+        InputSyntax::StringArray,
         TURN_FOOTER_DEFAULT,
         TURN_FOOTER_FINAL,
         FIELD_TURN_FOOTER
@@ -1339,6 +1347,7 @@ fn register_cli_presentations(owner: &OwnerRegistration) -> CoreResult<()> {
         owner,
         HIDDEN_NOTIFICATIONS_PRESENTATION,
         "hide matching global operation messages from the TUI by kind",
+        InputSyntax::StringArray,
         HIDDEN_NOTIFICATIONS_DEFAULT,
         HIDDEN_NOTIFICATIONS_FINAL,
         FIELD_HIDDEN_NOTIFICATIONS
@@ -1347,16 +1356,16 @@ fn register_cli_presentations(owner: &OwnerRegistration) -> CoreResult<()> {
         owner,
         NOTIFICATION_GROUPING_PRESENTATION,
         "group adjacent TUI notifications by global, normal, all, or none category",
+        InputSyntax::Enum(&["global", "normal", "all", "none"]),
         NOTIFICATION_GROUPING_DEFAULT,
         NOTIFICATION_GROUPING_FINAL,
         FIELD_NOTIFICATION_GROUPING
     );
-
-
     register_presentation!(
         owner,
         PROMPT_PRESENTATION,
         "format the CLI input prompt",
+        InputSyntax::String,
         PROMPT_DEFAULT,
         PROMPT_FINAL,
         FIELD_PROMPT
@@ -1365,6 +1374,7 @@ fn register_cli_presentations(owner: &OwnerRegistration) -> CoreResult<()> {
         owner,
         SYNTAX_HIGHLIGHTING_PRESENTATION,
         "highlight fenced code in the TUI",
+        InputSyntax::Bool,
         SYNTAX_HIGHLIGHTING_DEFAULT,
         SYNTAX_HIGHLIGHTING_FINAL,
         FIELD_SYNTAX_HIGHLIGHTING
@@ -1373,6 +1383,7 @@ fn register_cli_presentations(owner: &OwnerRegistration) -> CoreResult<()> {
         owner,
         MOUSE_SCROLL_PRESENTATION,
         "enable mouse-wheel scrolling",
+        InputSyntax::Bool,
         MOUSE_SCROLL_DEFAULT,
         MOUSE_SCROLL_FINAL,
         FIELD_MOUSE_SCROLL
@@ -1381,6 +1392,7 @@ fn register_cli_presentations(owner: &OwnerRegistration) -> CoreResult<()> {
         owner,
         SUBAGENT_TREE_PRESENTATION,
         "show subagent notices for the focused session",
+        InputSyntax::Bool,
         SUBAGENT_TREE_DEFAULT,
         SUBAGENT_TREE_FINAL,
         FIELD_SUBAGENT_TREE
@@ -1389,6 +1401,7 @@ fn register_cli_presentations(owner: &OwnerRegistration) -> CoreResult<()> {
         owner,
         TOOL_OUTPUT_PRESENTATION,
         "show tool activity and output",
+        InputSyntax::Bool,
         TOOL_OUTPUT_DEFAULT,
         TOOL_OUTPUT_FINAL,
         FIELD_TOOL_OUTPUT
@@ -1397,6 +1410,7 @@ fn register_cli_presentations(owner: &OwnerRegistration) -> CoreResult<()> {
         owner,
         SHOW_THINKING_PRESENTATION,
         "display provider thinking text in the TUI",
+        InputSyntax::Bool,
         SHOW_THINKING_DEFAULT,
         SHOW_THINKING_FINAL,
         FIELD_SHOW_THINKING
@@ -1405,6 +1419,7 @@ fn register_cli_presentations(owner: &OwnerRegistration) -> CoreResult<()> {
         owner,
         DIVIDER_COLOR_PRESENTATION,
         "set the TUI status-bar divider color",
+        InputSyntax::String,
         DIVIDER_COLOR_DEFAULT,
         DIVIDER_COLOR_FINAL,
         FIELD_DIVIDER_COLOR
@@ -1415,6 +1430,7 @@ fn register_cli_presentations(owner: &OwnerRegistration) -> CoreResult<()> {
             owner,
             KEYBINDING_SUBMIT_PRESENTATION,
             "submit the current input",
+            InputSyntax::String,
             KEYBINDING_SUBMIT_DEFAULT,
             KEYBINDING_SUBMIT_FINAL,
             FIELD_KEYBINDING_SUBMIT
@@ -1423,6 +1439,7 @@ fn register_cli_presentations(owner: &OwnerRegistration) -> CoreResult<()> {
             owner,
             KEYBINDING_NEWLINE_PRESENTATION,
             "insert a newline in the prompt",
+            InputSyntax::String,
             KEYBINDING_NEWLINE_DEFAULT,
             KEYBINDING_NEWLINE_FINAL,
             FIELD_KEYBINDING_NEWLINE
@@ -1431,6 +1448,7 @@ fn register_cli_presentations(owner: &OwnerRegistration) -> CoreResult<()> {
             owner,
             KEYBINDING_CLEAR_INPUT_PRESENTATION,
             "clear a non-empty draft input",
+            InputSyntax::String,
             KEYBINDING_CLEAR_INPUT_DEFAULT,
             KEYBINDING_CLEAR_INPUT_FINAL,
             FIELD_KEYBINDING_CLEAR_INPUT
@@ -1439,6 +1457,7 @@ fn register_cli_presentations(owner: &OwnerRegistration) -> CoreResult<()> {
             owner,
             KEYBINDING_CANCEL_TURN_PRESENTATION,
             "cancel the focused session's active turn",
+            InputSyntax::String,
             KEYBINDING_CANCEL_TURN_DEFAULT,
             KEYBINDING_CANCEL_TURN_FINAL,
             FIELD_KEYBINDING_CANCEL_TURN
@@ -1447,6 +1466,7 @@ fn register_cli_presentations(owner: &OwnerRegistration) -> CoreResult<()> {
             owner,
             KEYBINDING_NEXT_SESSION_PRESENTATION,
             "focus the next session",
+            InputSyntax::String,
             KEYBINDING_NEXT_SESSION_DEFAULT,
             KEYBINDING_NEXT_SESSION_FINAL,
             FIELD_KEYBINDING_NEXT_SESSION
@@ -1455,6 +1475,7 @@ fn register_cli_presentations(owner: &OwnerRegistration) -> CoreResult<()> {
             owner,
             KEYBINDING_SCROLL_UP_PRESENTATION,
             "page the visible scrolling surface up",
+            InputSyntax::String,
             KEYBINDING_SCROLL_UP_DEFAULT,
             KEYBINDING_SCROLL_UP_FINAL,
             FIELD_KEYBINDING_SCROLL_UP
@@ -1463,6 +1484,7 @@ fn register_cli_presentations(owner: &OwnerRegistration) -> CoreResult<()> {
             owner,
             KEYBINDING_SCROLL_DOWN_PRESENTATION,
             "page the visible scrolling surface down",
+            InputSyntax::String,
             KEYBINDING_SCROLL_DOWN_DEFAULT,
             KEYBINDING_SCROLL_DOWN_FINAL,
             FIELD_KEYBINDING_SCROLL_DOWN
@@ -1471,6 +1493,7 @@ fn register_cli_presentations(owner: &OwnerRegistration) -> CoreResult<()> {
             owner,
             KEYBINDING_QUIT_PRESENTATION,
             "request a graceful TUI exit",
+            InputSyntax::String,
             KEYBINDING_QUIT_DEFAULT,
             KEYBINDING_QUIT_FINAL,
             FIELD_KEYBINDING_QUIT
@@ -1557,8 +1580,17 @@ fn register_presentation_row<T: Send + Sync + 'static>(
     default: &FactKey<T>,
     final_value: &FactKey<T>,
     path: FieldPath,
-    render: fn(&T) -> String,
+    project: fn(&T) -> SafeDisplayValue,
 ) -> CoreResult<()> {
+    if payload.is_default_only() {
+        let Some(default_value) = payload.evaluation(owner, &key, default)? else {
+            return Ok(());
+        };
+        return payload.push(
+            owner,
+            PresentationRow::default_only(key, Some(project(default_value.as_ref()))),
+        );
+    }
     let Some(default_value) = payload.evaluation(owner, &key, default)? else {
         return Ok(());
     };
@@ -1575,45 +1607,41 @@ fn register_presentation_row<T: Send + Sync + 'static>(
     let Disclosure::Known(source) = complete_source_flags(payload) else {
         return Ok(());
     };
-    let Disclosure::Known(pending) = payload.evidence().pending() else {
-        return Ok(());
-    };
     payload.push(
         owner,
-        PresentationRow {
+        PresentationRow::new(
             key,
-            default: Disclosure::Known(Some(SafeDisplayValue::from_owner_projection(
-                render(&default_value),
-            ))),
-            effective: Disclosure::Known(SafeDisplayValue::from_owner_projection(
-                render(&final_value),
-            )),
-            apply: Disclosure::Known(ApplyTiming::Immediate),
-            pending: Disclosure::Known(pending),
-            source: Disclosure::Known(source),
-        },
+            Disclosure::Known(Some(project(default_value.as_ref()))),
+            Disclosure::Known(project(final_value.as_ref())),
+            Disclosure::Known(ApplyTiming::Immediate),
+            Disclosure::Known(source),
+        ),
     )
 }
 
-fn render_notification_grouping(value: &NotificationGrouping) -> String {
-    match value {
+fn render_notification_grouping(value: &NotificationGrouping) -> SafeDisplayValue {
+    SafeDisplayValue::string(match value {
         NotificationGrouping::Global => "global",
         NotificationGrouping::Normal => "normal",
         NotificationGrouping::All => "all",
         NotificationGrouping::None => "none",
-    }
-    .to_string()
+    })
 }
 
-fn render_string(value: &String) -> String {
-    value.clone()
+fn render_string(value: &String) -> SafeDisplayValue {
+    SafeDisplayValue::string(value.clone())
 }
-fn render_bool(value: &bool) -> String {
-    value.to_string()
+fn render_bool(value: &bool) -> SafeDisplayValue {
+    SafeDisplayValue::boolean(*value)
 }
 
-fn render_string_array(value: &Vec<String>) -> String {
-    serde_json::to_string(value).expect("string arrays serialize")
+fn render_string_array(value: &Vec<String>) -> SafeDisplayValue {
+    SafeDisplayValue::array(
+        value
+            .iter()
+            .map(|item| SafeDisplayValue::string(item.clone()))
+            .collect(),
+    )
 }
 
 fn complete_source_flags(payload: &ConfigPresentationPayload) -> Disclosure<SourceFlags> {
@@ -1807,7 +1835,8 @@ mod tests {
     use super::*;
     use rcode_config_contract::{
         EvidenceSet, FieldSourceEvidence, PendingObservation, PresentationBatch,
-        PresentationEvidence, PresentationInput, PresentationRequest, PresentationView, SourceFlags,
+        PresentationEvidence, PresentationInput, PresentationRequest, PresentationView,
+        ProtectedEntry, SourceFlags,
     };
     use serde_json::json;
 
@@ -1873,11 +1902,11 @@ mod tests {
         assert_eq!(enter_submit.version(), other_submit.version());
         assert_eq!(
             pinned_newline_value(&owner_scope, &graph, &metadata, enter_submit).await,
-            "shift+enter"
+            "\"shift+enter\""
         );
         assert_eq!(
             pinned_newline_value(&owner_scope, &graph, &metadata, other_submit).await,
-            "enter"
+            "\"enter\""
         );
     }
 
@@ -1951,6 +1980,7 @@ mod tests {
             metadata.description(),
             "hide matching global operation messages from the TUI by kind"
         );
+        assert_eq!(metadata.syntax(), Some(InputSyntax::StringArray));
 
         let snapshot = scope_with_frontend(json!({
             "cli": {
@@ -2003,13 +2033,13 @@ mod tests {
         assert!(matches!(
             &row.effective,
             Disclosure::Known(value)
-                if value.as_str() == r#"["session.create","model.catalog.*"]"#
+                if value.as_str() == r#"["session.create", "model.catalog.*"]"#
         ));
         assert!(matches!(
             &row.apply,
             Disclosure::Known(ApplyTiming::Immediate)
         ));
-        assert!(matches!(&row.pending, Disclosure::Known(false)));
+        assert!(matches!(&row.pending, Disclosure::Known(None)));
         assert!(matches!(&row.source, Disclosure::Known(source) if source.file));
     }
 
@@ -2024,6 +2054,7 @@ mod tests {
             .find(|metadata| metadata.key() == &TOP_STATUS_PRESENTATION)
             .expect("top template presentation is registered")
             .clone();
+        assert_eq!(metadata.syntax(), Some(InputSyntax::StringArray));
         let snapshot = scope_with_frontend(json!({ "top_status_bar": ["configured"] })).config();
         let source = SourceFlags {
             file: true,
@@ -2073,7 +2104,7 @@ mod tests {
             &row.source,
             Disclosure::Known(flags) if flags.file && flags.extension_override
         ));
-        assert!(matches!(&row.pending, Disclosure::Known(false)));
+        assert!(matches!(&row.pending, Disclosure::Known(None)));
     }
 
     #[tokio::test]
@@ -2105,7 +2136,15 @@ mod tests {
             .await
             .expect("incomplete evidence withholds projection");
 
-        assert!(rows.is_empty());
+        assert_eq!(
+            rows.len(),
+            1,
+            "incomplete evidence yields only the source-independent default row"
+        );
+        let row = rows.first().expect("default-only row");
+        assert!(matches!(&row.default, Disclosure::Known(Some(_))));
+        assert!(matches!(&row.effective, Disclosure::Withheld));
+        assert!(matches!(&row.source, Disclosure::Withheld));
     }
 
     #[test]
@@ -2197,6 +2236,19 @@ mod tests {
             metadata.description(),
             "group adjacent TUI notifications by global, normal, all, or none category"
         );
+        assert_eq!(
+            metadata.syntax(),
+            Some(InputSyntax::Enum(&["global", "normal", "all", "none"]))
+        );
+        let protected = graph.select_protected_entries(&[]);
+        assert!(protected.contains(&ProtectedEntry {
+            path: PATH_HISTORY_FILE.to_core_path().expect("history path"),
+            subtree: false,
+        }));
+        assert!(protected.contains(&ProtectedEntry {
+            path: PATH_LOCAL_STATE_DIR.to_core_path().expect("local state path"),
+            subtree: false,
+        }));
 
         let snapshot = scope_with_frontend(json!({
             "cli": { "notification_grouping": "none" }
@@ -2252,17 +2304,17 @@ mod tests {
 
         assert!(matches!(
             &row.default,
-            Disclosure::Known(Some(value)) if value.as_str() == "global"
+            Disclosure::Known(Some(value)) if value.as_str() == "\"global\""
         ));
         assert!(matches!(
             &row.effective,
-            Disclosure::Known(value) if value.as_str() == "none"
+            Disclosure::Known(value) if value.as_str() == "\"none\""
         ));
         assert!(matches!(
             &row.apply,
             Disclosure::Known(ApplyTiming::Immediate)
         ));
-        assert!(matches!(&row.pending, Disclosure::Known(false)));
+        assert!(matches!(&row.pending, Disclosure::Known(None)));
         assert!(matches!(&row.source, Disclosure::Known(source) if source.file));
     }
 

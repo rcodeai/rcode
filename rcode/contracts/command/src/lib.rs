@@ -7,8 +7,9 @@
 use rcode_protocol::{
     CommandAlternative, CommandArgCardinality, CommandArgKind, CommandArgSpec,
     CommandCandidateSource, CommandGrammar, CommandHistory, CommandInputPolicy,
-    CommandInvocation, CommandOptionArity, CommandOptionSpec, CommandOutput, CommandSpec,
-    ModelCatalogSnapshot, Presentation, ProviderModelCatalog,
+    CommandInvocation, CommandOptionArity, CommandOptionSpec, CommandOutput,
+    CommandRawSyntaxSpec, CommandSpec, ModelCatalogSnapshot, Presentation,
+    ProviderModelCatalog,
 };
 use std::path::PathBuf;
 
@@ -305,25 +306,22 @@ fn context_argument(
     argument
 }
 
-/// Returns the canonical descriptor for Loader's `/reload` command.
-///
-/// Spec: CMD-API-01
-pub fn reload_command_spec() -> CommandSpec {
-    command_spec(
-        "/reload",
-        "/reload",
-        "reload configuration from disk/environment",
-        vec![Vec::new()],
-    )
-}
-
 /// Returns the canonical descriptor for the shared `/config` command.
 ///
 /// Spec: CMD-API-01
 pub fn config_command_spec() -> CommandSpec {
+    let mut value = argument(
+        "value",
+        CommandArgKind::RawRemainder,
+        CommandArgCardinality::Required,
+    );
+    value.raw_syntax = Some(CommandRawSyntaxSpec {
+        source_key: "config_values".to_string(),
+        key_argument: "path".to_string(),
+    });
     let mut spec = command_spec(
         "/config",
-        "/config [show [path] | status | set <path> <raw TOML> | unset <path> | save [confirm]]",
+        "/config [show [path] | status | set <path> <raw TOML> | unset <path> | save [confirm] | reload]",
         "inspect or edit configuration",
         vec![
             Vec::new(),
@@ -350,11 +348,7 @@ pub fn config_command_spec() -> CommandSpec {
                     CommandArgCardinality::Required,
                 ),
                 config_path_argument(CommandArgCardinality::Required),
-                argument(
-                    "value",
-                    CommandArgKind::RawRemainder,
-                    CommandArgCardinality::Required,
-                ),
+                value,
             ],
             vec![
                 literal_argument(
@@ -379,6 +373,12 @@ pub fn config_command_spec() -> CommandSpec {
                     CommandArgCardinality::Optional,
                 ),
             ],
+            vec![literal_argument(
+                "action",
+                "reload",
+                "reload configuration from disk/environment",
+                CommandArgCardinality::Required,
+            )],
         ],
     );
     spec.input_policy = CommandInputPolicy {
@@ -389,7 +389,7 @@ pub fn config_command_spec() -> CommandSpec {
         history: CommandHistory::Persistent,
         echo: false,
     };
-    for index in [0, 1, 2, 4, 5] {
+    for index in [0, 1, 2, 4, 5, 6] {
         spec.grammar.alternatives[index].input_policy = Some(persistent_policy);
     }
     spec
@@ -430,6 +430,7 @@ fn argument(
         kind,
         cardinality,
         candidate_source: None,
+        raw_syntax: None,
     }
 }
 
@@ -457,6 +458,7 @@ fn config_path_argument(cardinality: CommandArgCardinality) -> CommandArgSpec {
         candidate_source: Some(CommandCandidateSource::Context {
             key: "config_paths".to_string(),
         }),
+        raw_syntax: None,
     }
 }
 
@@ -476,6 +478,7 @@ mod tests {
             kind,
             cardinality,
             candidate_source: None,
+            raw_syntax: None,
         }
     }
     fn expected_literal_argument(
@@ -702,15 +705,6 @@ mod tests {
                 ],
             )
         );
-        assert_eq!(
-            reload_command_spec(),
-            expected_spec(
-                "/reload",
-                "/reload",
-                "reload configuration from disk/environment",
-                vec![Vec::new()],
-            )
-        );
     }
 
     #[test]
@@ -761,7 +755,13 @@ mod tests {
                 ("set", "set a temporary configuration override"),
                 ("unset", "remove a temporary configuration override"),
                 ("save", "save accepted changes to the active configuration file"),
+                ("reload", "reload configuration from disk/environment"),
             ],
+        );
+        assert_completion_descriptions(
+            &commands,
+            "/config r",
+            &[("reload", "reload configuration from disk/environment")],
         );
         assert_completion_descriptions(
             &commands,
@@ -818,12 +818,12 @@ mod tests {
         assert_rejected(&model, "/model reset extra");
         assert_rejected(&model, "/model fallbacks");
 
-        let reload = reload_command_spec();
-        assert_parses(&reload, "/reload", &[]);
-        assert_rejected(&reload, "/reload extra");
+        let config = config_command_spec();
+        assert_parses(&config, "/config reload", &[("action", "reload")]);
+        assert_rejected(&config, "/config reload extra");
 
-        let shared = [new, model, reload, config_command_spec()];
-        for input in ["/sessions", "/close"] {
+        let shared = [new, model, config];
+        for input in ["/sessions", "/close", "/reload"] {
             assert!(
                 parse_command(input, &shared).is_err(),
                 "legacy command unexpectedly matched: {input}"
@@ -1025,14 +1025,18 @@ mod tests {
         });
         let mut path_required = path_optional.clone();
         path_required.cardinality = CommandArgCardinality::Required;
-        let expected_value = expected_argument(
+        let mut expected_value = expected_argument(
             "value",
             CommandArgKind::RawRemainder,
             CommandArgCardinality::Required,
         );
+        expected_value.raw_syntax = Some(CommandRawSyntaxSpec {
+            source_key: "config_values".to_string(),
+            key_argument: "path".to_string(),
+        });
         let mut expected = expected_spec(
             "/config",
-            "/config [show [path] | status | set <path> <raw TOML> | unset <path> | save [confirm]]",
+            "/config [show [path] | status | set <path> <raw TOML> | unset <path> | save [confirm] | reload]",
             "inspect or edit configuration",
             vec![
                 Vec::new(),
@@ -1084,6 +1088,12 @@ mod tests {
                         CommandArgCardinality::Optional,
                     ),
                 ],
+                vec![expected_literal_argument(
+                    "action",
+                    "reload",
+                    "reload configuration from disk/environment",
+                    CommandArgCardinality::Required,
+                )],
             ],
         );
         expected.input_policy = CommandInputPolicy {
@@ -1094,7 +1104,7 @@ mod tests {
             history: CommandHistory::Persistent,
             echo: false,
         };
-        for index in [0, 1, 2, 4, 5] {
+        for index in [0, 1, 2, 4, 5, 6] {
             expected.grammar.alternatives[index].input_policy = Some(persistent_policy);
         }
         let config = config_command_spec();
@@ -1128,8 +1138,10 @@ mod tests {
             "/config save confirm",
             &[("action", "save"), ("confirm", "confirm")],
         );
+        assert_parses(&config, "/config reload", &[("action", "reload")]);
         assert_rejected(&config, "/config set ui.title");
         assert_rejected(&config, "/config save now");
+        assert_rejected(&config, "/config reload now");
 
         for input in [
             "/config",
@@ -1138,6 +1150,7 @@ mod tests {
             "/config unset ui.title",
             "/config save",
             "/config save confirm",
+            "/config reload",
         ] {
             assert_eq!(
                 rcode_protocol::command_input_policy(input, std::slice::from_ref(&config)),

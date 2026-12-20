@@ -1,19 +1,37 @@
 use super::{LoaderCore, Scope};
+use crate::provenance::AcceptedProof;
+pub(super) use rcode_config_contract::parse_editor_path;
 use rcode_config_contract::{
-    BindingRegistry, EditorError, EditorStatus, EvidenceSet, Inspection, InspectionUnavailable,
-    OverrideHint, PendingObservation, PresentationBatch, PresentationEvidence, PresentationInput,
-    PresentationRequest, PresentationView, SafePathCandidate, SaveStatus,
+    parse_editor_show_path, AuxiliaryRole, BindingRegistry, EditorError, EditorStatus,
+    EvidenceSet, Inspection, InspectionUnavailable, OverrideHint, PendingObservation,
+    PresentationBatch, PresentationEvidence, PresentationInput, PresentationRequest,
+    PresentationView, SafePathCandidate, SaveStatus,
 };
-use rcode_core::{ConfigPath, CoreError};
+use rcode_core::{ConfigPath, ConfigSnapshot, CoreError};
 use std::sync::Arc;
 
-/// Parses exactly one TOML dotted-key expression into exact configuration segments.
-/// (`CFG-API-09`, `CQC-API-03`)
-pub(super) fn parse_editor_path(raw: &str) -> Result<ConfigPath, EditorError> {
-    let keys = toml_edit::Key::parse(raw).map_err(|_| EditorError::InvalidPath)?;
-    ConfigPath::new(keys.iter().map(|key| key.get())).map_err(|_| EditorError::InvalidPath)
+/// Verifies the shared binding graph, treating an absent registry as the empty graph.
+/// (`CQC-API-02`, `CFG-API-09`)
+fn verified_graph(
+    scope: &Scope,
+) -> Result<rcode_config_contract::BindingGraph, EditorError> {
+    let graph = match scope.service::<BindingRegistry>() {
+        Some(registry) => registry.verify(),
+        None => BindingRegistry::new().verify(),
+    };
+    graph.map_err(|_| EditorError::SourceUnavailable)
 }
 
+/// Captures the accepted proof once and requires its pending set to match Core's sampled set.
+/// (`CQC-API-02`, `CFG-API-09`)
+fn capture_matching_proof(
+    core: &LoaderCore,
+    selected: &Arc<ConfigSnapshot>,
+    pending_paths: &[ConfigPath],
+) -> Option<AcceptedProof> {
+    core.capture_proof(selected)
+        .filter(|proof| proof.pending_matches_sampled(pending_paths))
+}
 
 impl LoaderCore {
     /// Presents the selected exact safe keys through one canonical batch dispatch.
@@ -23,33 +41,18 @@ impl LoaderCore {
         scope: &Scope,
         path: Option<String>,
     ) -> Result<Inspection, EditorError> {
-        let path = path.map(|path| parse_editor_path(&path)).transpose()?;
+        let selector = path
+            .map(|raw| parse_editor_show_path(&raw).map(|path| path.segments().to_vec()))
+            .transpose()?
+            .unwrap_or_default();
         let store = scope.config_store();
         if !store.is_startup_frozen() {
             return Err(EditorError::SourceUnavailable);
         }
 
-        let (graph, metadata) = if let Some(registry) = scope.service::<BindingRegistry>() {
-            let graph = registry
-                .verify()
-                .map_err(|_| EditorError::SourceUnavailable)?;
-            let metadata = match path.as_ref() {
-                Some(path) => registry
-                    .presentation_for_path(path)
-                    .map_err(|_| EditorError::SourceUnavailable)?
-                    .into_iter()
-                    .collect(),
-                None => registry
-                    .presentation_metadata()
-                    .map_err(|_| EditorError::SourceUnavailable)?,
-            };
-            (graph, metadata)
-        } else {
-            let graph = BindingRegistry::new()
-                .verify()
-                .map_err(|_| EditorError::SourceUnavailable)?;
-            (graph, Vec::new())
-        };
+        let graph = verified_graph(scope)?;
+        let metadata = graph.select_presentation_metadata(&selector);
+        let protected = graph.select_protected_entries(&selector);
 
         let selected = store.current();
         let (identity_matches, pending_paths) = store
@@ -61,32 +64,47 @@ impl LoaderCore {
             })
             .map_err(map_read_error)?;
 
+        let accepted = if identity_matches {
+            capture_matching_proof(self, &selected, &pending_paths)
+        } else {
+            None
+        };
+
         let selected_count = metadata.len();
         let mut entries = Vec::with_capacity(metadata.len());
         for metadata in metadata {
-            let evidence = if identity_matches {
-                match self.evidence_for(&selected, &metadata, &pending_paths) {
-                    Some(fields) => PresentationEvidence::from_exact_view(
-                        Arc::clone(&selected),
-                        EvidenceSet::new(
-                            fields,
-                            Some(PendingObservation::from_core_admission(
-                                Arc::clone(&selected),
-                                pending_paths.clone(),
-                            )),
-                        ),
+            let evidence = match accepted.as_ref().and_then(|proof| {
+                proof.evidence_for(&selected, &metadata, &pending_paths)
+            }) {
+                Some(fields) => PresentationEvidence::from_exact_view(
+                    Arc::clone(&selected),
+                    EvidenceSet::new(
+                        fields,
+                        Some(PendingObservation::from_core_admission(
+                            Arc::clone(&selected),
+                            pending_paths.clone(),
+                        )),
                     ),
-                    None => PresentationEvidence::unknown(),
-                }
-            } else {
-                PresentationEvidence::unknown()
+                ),
+                None => PresentationEvidence::unknown(),
             };
             let view = PresentationView::Effective;
-            let input = PresentationInput::from_selected_view(
-                view,
-                Arc::clone(&selected),
-                evidence,
-            );
+            let input =
+                PresentationInput::from_selected_view(view, Arc::clone(&selected), evidence);
+            let input = if let Some(proof) = accepted.as_ref() {
+                let mut input = input;
+                if let Some(auxiliary) =
+                    proof.pending_auxiliary(&selected, &metadata, &pending_paths)
+                {
+                    input = input.with_auxiliary(AuxiliaryRole::Pending, auxiliary);
+                }
+                if let Some(auxiliary) = proof.origin_auxiliary(&selected, &metadata) {
+                    input = input.with_auxiliary(AuxiliaryRole::Origin, auxiliary);
+                }
+                input
+            } else {
+                input
+            };
             entries.push((PresentationRequest { view, metadata }, input));
         }
         let batch = PresentationBatch::new(entries, graph).map_err(map_read_error)?;
@@ -98,7 +116,11 @@ impl LoaderCore {
             }
             _ => None,
         };
-        Ok(Inspection { rows, unavailable })
+        Ok(Inspection {
+            rows,
+            protected,
+            unavailable,
+        })
     }
 
     pub(super) fn status_editor(&self, scope: &Scope) -> Result<EditorStatus, EditorError> {
@@ -113,13 +135,24 @@ impl LoaderCore {
                 )
             })
             .map_err(map_read_error)?;
+        let graph = verified_graph(scope)?;
 
         let override_hint = if identity_matches {
             self.override_hint(&selected)
         } else {
             OverrideHint::Unknown
         };
-        let save: SaveStatus = self.save_status();
+        let pending_paths = pending_paths
+            .into_iter()
+            .filter(|path| graph.is_authorized_public_path(path))
+            .collect();
+        let mut save: SaveStatus = self.save_status();
+        save.unsaved_paths
+            .retain(|path| graph.is_authorized_public_path(path));
+        save.saved_but_masked_paths
+            .retain(|path| graph.is_authorized_public_path(path));
+        save.unsaved_entries = save.unsaved_paths.len();
+        save.saved_but_masked_entries = save.saved_but_masked_paths.len();
         Ok(EditorStatus {
             effective_version,
             pending_paths,
@@ -133,28 +166,20 @@ impl LoaderCore {
         scope: &Scope,
         prefix: &[String],
     ) -> Result<Vec<SafePathCandidate>, EditorError> {
-        let Some(registry) = scope.service::<BindingRegistry>() else {
+        let Ok(graph) = verified_graph(scope) else {
             return Ok(Vec::new());
         };
-        let metadata = registry.presentation_metadata().unwrap_or_default();
+        let metadata = graph.select_presentation_metadata(prefix);
         let mut candidates = Vec::with_capacity(metadata.len());
         for metadata in metadata {
             let key = *metadata.key();
-            let segments = key.path().segments();
-            if prefix.len() > segments.len()
-                || !segments
-                    .iter()
-                    .zip(prefix)
-                    .all(|(segment, prefix)| *segment == prefix)
-            {
-                continue;
-            }
             let Ok(path) = key.path().to_core_path() else {
                 continue;
             };
             candidates.push(SafePathCandidate {
                 path,
                 key,
+                syntax: metadata.syntax(),
                 description: metadata.description(),
             });
         }
@@ -324,13 +349,15 @@ mod tests {
         ));
     }
     #[tokio::test]
-    async fn admitted_pending_paths_withhold_matching_closure_on_same_snapshot() {
+    async fn admitted_pending_paths_keep_effective_evidence_on_same_snapshot() {
         let core = LoaderCore::new();
         let initial = serde_json::json!({"config_loader": {"path": "active.toml"}})
             .as_object()
             .expect("configuration is an object")
             .clone();
-        let scope = Scope::new_root(initial.clone());
+        let (scope, authority) = Scope::new_root_with_config_source(initial.clone());
+        core.bind_source_authority(authority)
+            .expect("bind test source authority");
         let registry = Arc::new(BindingRegistry::new());
         super::super::bindings::register(
             &registry,
@@ -363,16 +390,26 @@ mod tests {
             state.proof = Some(SnapshotProof::new(Arc::clone(&selected), provenance));
             state.participation = Some(participation);
         }
+        assert!(
+            capture_matching_proof(&core, &selected, &[]).is_some(),
+            "matching empty pending sets are accepted"
+        );
+        assert!(
+            capture_matching_proof(&core, &selected, &[pending_path.clone()]).is_none(),
+            "an empty accepted pending set must not pair with a non-empty sampled set"
+        );
 
         let desired = serde_json::json!({"config_loader": {"path": "pending.toml"}})
             .as_object()
             .expect("configuration is an object")
             .clone();
-        let outcome = scope
-            .config_store()
-            .propose_reload(&scope, desired)
+        let mut desired_provenance = CandidateProvenance::default();
+        desired_provenance.merge_layer(&desired, SourceLayer::File);
+        desired_provenance.matches_document(&desired);
+        let outcome = core
+            .propose_attested(&scope, desired, desired_provenance)
             .await
-            .expect("pending-only Core proposal succeeds");
+            .expect("pending-only attested proposal succeeds");
         assert_eq!(outcome.status, rcode_core::ConfigReloadStatus::Partial);
         let selected_after = scope.config_store().current();
         assert!(Arc::ptr_eq(&selected, &selected_after));
@@ -394,35 +431,75 @@ mod tests {
             .into_iter()
             .next()
             .expect("registered path presentation");
-        assert!(core
-            .evidence_for(&selected_after, &metadata, &admitted_pending)
-            .is_none());
+        assert!(
+            capture_matching_proof(&core, &selected_after, &admitted_pending).is_some(),
+            "matching admitted pending sets pair the accepted proof"
+        );
+        assert!(
+            capture_matching_proof(&core, &selected_after, &[]).is_none(),
+            "a non-empty accepted pending set must not pair with an empty sampled set"
+        );
+        let captured = capture_matching_proof(&core, &selected_after, &admitted_pending)
+            .expect("capture accepted proof once for inspection");
+        assert!(
+            captured
+                .evidence_for(&selected_after, &metadata, &admitted_pending)
+                .is_some(),
+            "pending restart differences are auxiliary and do not withhold proven effective evidence"
+        );
+        let pending = captured
+            .pending_auxiliary(&selected_after, &metadata, &admitted_pending)
+            .expect("attested accepted desired view is available");
+        match pending {
+            rcode_config_contract::AuxiliaryInput::Proven { snapshot, .. } => {
+                assert_eq!(snapshot.document()["config_loader"]["path"], "pending.toml");
+            }
+            rcode_config_contract::AuxiliaryInput::Absent => {
+                panic!("admitted pending difference must have a proven desired view")
+            }
+        }
     }
 
 
     #[test]
-    fn status_lists_actual_unsaved_and_saved_but_masked_paths() {
+    fn status_lists_only_authorized_public_paths_and_counts_visible_entries() {
         let core = LoaderCore::new();
         let scope = Scope::new_root(ConfigDocument::new());
-        let unsaved = vec!["demo".to_owned(), "draft".to_owned()];
-        let masked = vec!["demo".to_owned(), "masked".to_owned()];
+        let registry = Arc::new(BindingRegistry::new());
+        super::super::bindings::register(&registry, &ConfigResolutionContext::new(None))
+            .expect("register test presentations");
+        scope
+            .register_service::<BindingRegistry>(registry)
+            .expect("register binding registry");
+
+        let unsaved_visible = vec!["config_loader".to_owned(), "watch_enabled".to_owned()];
+        let unsaved_hidden = vec!["demo".to_owned(), "draft".to_owned()];
+        let masked_visible = vec!["config_loader".to_owned(), "debounce_ms".to_owned()];
+        let masked_hidden = vec!["demo".to_owned(), "masked".to_owned()];
         let mut saved_overlay = BTreeMap::new();
+        saved_overlay.insert(masked_visible.clone(), toml::Value::Integer(347));
         saved_overlay.insert(
-            masked.clone(),
+            masked_hidden.clone(),
             toml::Value::String("saved".to_owned()),
         );
         {
             let mut state = super::super::lock(&core.state);
             state
                 .overlay
-                .insert(unsaved.clone(), toml::Value::String("draft".to_owned()));
+                .insert(unsaved_visible.clone(), toml::Value::Boolean(false));
             state
                 .overlay
-                .insert(masked.clone(), toml::Value::String("saved".to_owned()));
+                .insert(unsaved_hidden, toml::Value::String("draft".to_owned()));
+            state
+                .overlay
+                .insert(masked_visible.clone(), toml::Value::Integer(347));
+            state
+                .overlay
+                .insert(masked_hidden.clone(), toml::Value::String("saved".to_owned()));
             state.save_receipts.record_publication(
                 &saved_overlay,
                 &saved_overlay,
-                &BTreeSet::from([masked.clone()]),
+                &BTreeSet::from([masked_visible.clone(), masked_hidden]),
             );
         }
 
@@ -431,11 +508,11 @@ mod tests {
         assert_eq!(status.save.saved_but_masked_entries, 1);
         assert_eq!(
             status.save.unsaved_paths,
-            vec![ConfigPath::new(unsaved).unwrap()]
+            vec![ConfigPath::new(unsaved_visible).unwrap()]
         );
         assert_eq!(
             status.save.saved_but_masked_paths,
-            vec![ConfigPath::new(masked).unwrap()]
+            vec![ConfigPath::new(masked_visible).unwrap()]
         );
     }
 }

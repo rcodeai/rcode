@@ -29,9 +29,9 @@ use rcode_config_contract::{
     UnknownFields, CONFIG_CONTRACT_PRESENTATION,
 };
 use rcode_protocol::{
-    ActivityStatus, CommandContext, CommandFeedback, CommandKind, CommandRegistry, CommandTerminal,
-    OperationContext, OperationId, OperationIdIssuer, OperationReloader, OperationSource,
-    ReloadTerminalEvent, ReloadTerminalObserver, ReloadTerminalStatus, SafeReloadFailure, topics,
+    ActivityStatus, OperationContext, OperationId, OperationIdIssuer, OperationReloader,
+    OperationSource, ReloadTerminalEvent, ReloadTerminalObserver, ReloadTerminalStatus,
+    SafeReloadFailure, topics,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -168,6 +168,17 @@ fn editor(harness: &Harness) -> Arc<dyn ConfigEditor> {
         .expect("root ConfigEditor service registered")
 }
 
+fn source_authority_for(extension: &ConfigLoaderExtension) -> rcode_core::ConfigSourceAuthority {
+    extension
+        .core
+        .source_authority()
+        .expect("loader source authority is bound")
+}
+
+fn harness_source_authority(harness: &Harness) -> rcode_core::ConfigSourceAuthority {
+    source_authority_for(&*harness.extension)
+}
+
 async fn editor_set(
     harness: &Harness,
     path: &str,
@@ -268,6 +279,7 @@ fn engine_with_config_loader_extensions(
 ) -> Engine {
     let loader: Arc<dyn Extension> = extension;
     let builder = EngineBuilder::new()
+        .with_config_source_coordinator("config_loader")
         .with_root_checkpoint_participation(CheckpointParticipation::Stateless)
         .with_initial_config(document(initial))
         .register_arc(loader)
@@ -391,6 +403,7 @@ fn engine_with_conflicting_override_sources(
         value: "right-private-value",
     });
     let engine = EngineBuilder::new()
+        .with_config_source_coordinator("config_loader")
         .with_root_checkpoint_participation(CheckpointParticipation::Stateless)
         .with_initial_config(document(initial))
         .register_arc(loader)
@@ -664,20 +677,16 @@ fn editor_test_project(
         .iter()
         .find(|field| field.key() == field_key)
         .expect("test presentation metadata declares its projected field");
-    let pending = payload.evidence().pending();
     let source = payload.evidence().source(field);
     payload.push(
         owner,
-        PresentationRow {
-            key: *key,
-            default: Disclosure::Withheld,
-            effective: Disclosure::Known(SafeDisplayValue::from_owner_projection(
-                value.clone(),
-            )),
-            apply: Disclosure::Known(ApplyTiming::Immediate),
-            pending,
+        PresentationRow::new(
+            *key,
+            Disclosure::Withheld,
+            Disclosure::Known(SafeDisplayValue::string(value.clone())),
+            Disclosure::Known(ApplyTiming::Immediate),
             source,
-        },
+        ),
     )?;
     Ok(())
 }
@@ -689,6 +698,7 @@ fn engine_with_editor_scenario_owner(
     let loader: Arc<dyn Extension> = extension;
     let scenario_owner: Arc<dyn Extension> = Arc::new(EditorScenarioOwner);
     let engine = EngineBuilder::new()
+        .with_config_source_coordinator("config_loader")
         .with_root_checkpoint_participation(CheckpointParticipation::Stateless)
         .with_initial_config(document(initial))
         .register_arc(loader)
@@ -887,6 +897,7 @@ fn engine_with(
 ) -> Engine {
     let extension: Arc<dyn Extension> = extension;
     let engine = EngineBuilder::new()
+        .with_config_source_coordinator("config_loader")
         .with_root_checkpoint_participation(CheckpointParticipation::Stateless)
         .with_initial_config(document(initial))
         .register_arc(extension)
@@ -1714,7 +1725,7 @@ async fn operation_reload_succeeds_without_activity_or_private_subscribers() {
 }
 
 #[tokio::test]
-async fn reload_command_transfers_its_root_context_to_loader_once() {
+async fn operation_reload_root_context_publishes_events_and_private_terminal_once() {
     let directory = TempDir::new().expect("unique temporary directory");
     let config_path = directory.path().join("rcode.toml");
     write_file(&config_path, "[demo]\nvalue = \"before\"\n");
@@ -1725,14 +1736,10 @@ async fn reload_command_transfers_its_root_context_to_loader_once() {
         false,
     )
     .await;
-    let registry = harness
-        .scope
-        .require_service::<CommandRegistry>()
-        .expect("command registry registered");
-    let prepared = registry.prepare("/reload").expect("prepare reload command");
-    assert_eq!(prepared.kind(), CommandKind::Action);
-    assert_eq!(prepared.feedback(), CommandFeedback::OperationMessage);
-    assert_eq!(prepared.terminal(), CommandTerminal::Reload);
+    assert!(
+        harness.scope.service::<rcode_protocol::CommandRegistry>().is_none(),
+        "config_loader registers no standalone slash command"
+    );
     let mut reloaded = harness
         .scope
         .event_bus()
@@ -1755,23 +1762,19 @@ async fn reload_command_transfers_its_root_context_to_loader_once() {
     let operation_id = next_operation_id();
     let source = OperationSource::cli(false);
     write_file(&config_path, "[demo]\nvalue = \"after\"\n");
-    let output = registry
-        .execute(
-            &harness.scope,
-            Some(
-                OperationContext::with_reload_terminal_observer(
-                    operation_id.clone(),
-                    probe.clone(),
-                )
-                .with_source(source),
-            ),
-            &CommandContext::default(),
-            prepared,
+    let result = registered_operation_reloader(&harness)
+        .reload_operation(
+            OperationContext::with_reload_terminal_observer(
+                operation_id.clone(),
+                probe.clone(),
+            )
+            .with_source(source),
         )
         .await
-        .expect("execute reload command");
+        .expect("operation reload succeeds");
 
-    assert!(output.content.contains("Applied"));
+    assert_eq!(result.operation_id, operation_id);
+    assert_eq!(result.outcome.status, ConfigReloadStatus::Applied);
     assert_eq!(harness.scope.config().version(), 2);
     let reloaded = recv_event(&mut reloaded).await;
     assert_eq!(reloaded.payload.previous_version, 1);
@@ -2161,9 +2164,7 @@ async fn validation_rejects_invalid_path_schema_during_reload() {
         .and_then(Value::as_object_mut)
         .expect("demo section")
         .insert("value".to_string(), json!("invalid"));
-    let error = harness
-        .scope
-        .config_store()
+    let error = harness_source_authority(&harness)
         .propose_reload(&harness.scope, candidate)
         .await
         .err()
@@ -3205,9 +3206,7 @@ async fn raw_path_representation_changes_apply_without_pending() {
         .and_then(Value::as_object_mut)
         .expect("config_loader section")
         .insert("path".to_string(), Value::Null);
-    let outcome = harness
-        .scope
-        .config_store()
+    let outcome = harness_source_authority(&harness)
         .propose_reload(&harness.scope, candidate)
         .await
         .expect("an equivalent raw path change is accepted");
@@ -3234,9 +3233,7 @@ async fn raw_path_representation_changes_apply_without_pending() {
 
     // The otherwise identical candidate leaves the effective snapshot unchanged.
     let candidate = harness.scope.config().document().clone();
-    let outcome = harness
-        .scope
-        .config_store()
+    let outcome = harness_source_authority(&harness)
         .propose_reload(&harness.scope, candidate)
         .await
         .expect("an identical candidate is accepted");
@@ -3254,9 +3251,7 @@ async fn raw_path_representation_changes_apply_without_pending() {
     candidate
         .remove("config_loader")
         .expect("config_loader section");
-    let outcome = harness
-        .scope
-        .config_store()
+    let outcome = harness_source_authority(&harness)
         .propose_reload(&harness.scope, candidate)
         .await
         .expect("section removal with no normalized path is accepted");
@@ -3273,9 +3268,7 @@ async fn raw_path_representation_changes_apply_without_pending() {
         "config_loader".to_string(),
         json!({ "watch_enabled": false, "debounce_ms": 20 }),
     );
-    let outcome = harness
-        .scope
-        .config_store()
+    let outcome = harness_source_authority(&harness)
         .propose_reload(&harness.scope, candidate)
         .await
         .expect("a section omitting path is accepted");
@@ -3523,9 +3516,7 @@ async fn hot_watch_toggle_drops_and_restarts_without_replay() {
         .and_then(Value::as_object_mut)
         .expect("config_loader section")
         .insert("watch_enabled".to_string(), json!(true));
-    let outcome = harness
-        .scope
-        .config_store()
+    let outcome = harness_source_authority(&harness)
         .propose_reload(&harness.scope, candidate)
         .await
         .expect("commit the hot watch enable");
@@ -3602,9 +3593,7 @@ async fn pending_debounce_keeps_old_interval_across_hot_debounce_change() {
         .and_then(Value::as_object_mut)
         .expect("config_loader section")
         .insert("debounce_ms".to_string(), json!(3000));
-    harness
-        .scope
-        .config_store()
+    harness_source_authority(&harness)
         .propose_reload(&harness.scope, candidate)
         .await
         .expect("programmatic debounce-only commit");
@@ -3734,9 +3723,7 @@ async fn duration_strings_are_validated_before_commit() {
         .and_then(Value::as_object_mut)
         .expect("config_loader section")
         .insert("debounce_ms".to_string(), json!("19ms"));
-    let error = harness
-        .scope
-        .config_store()
+    let error = harness_source_authority(&harness)
         .propose_reload(&harness.scope, candidate)
         .await
         .expect_err("a duration below the floor is rejected");
@@ -4541,9 +4528,7 @@ async fn stop_ingress_drops_watcher_clears_debounce_and_ignores_late_ingress() {
         .expect("config_loader section in the active snapshot");
     section.insert("watch_enabled".to_string(), Value::Bool(true));
     section.insert("debounce_ms".to_string(), json!(21));
-    harness
-        .scope
-        .config_store()
+    harness_source_authority(&harness)
         .propose_reload(&harness.scope, candidate)
         .await
         .expect("commit hot settings after the latch");
@@ -7158,7 +7143,7 @@ async fn editor_status_and_inspection_withhold_command_taint_and_unattested_exte
     assert_eq!(inspection.rows.len(), 1);
     assert_eq!(inspection.rows[0].key.name(), "editor_test.demo.value");
     match &inspection.rows[0].effective {
-        Disclosure::Known(value) => assert_eq!(value.as_str(), "safe literal"),
+        Disclosure::Known(value) => assert_eq!(value.as_str(), "\"safe literal\""),
         Disclosure::Withheld => panic!("attested literal value is owner-projected"),
     }
 
@@ -7169,9 +7154,7 @@ async fn editor_status_and_inspection_withhold_command_taint_and_unattested_exte
         .as_object_mut()
         .expect("demo configuration is an object")
         .insert("value".to_string(), json!("external private value"));
-    let external = harness
-        .scope
-        .config_store()
+    let external = harness_source_authority(&harness)
         .propose_reload(&harness.scope, external_candidate)
         .await
         .expect("direct external Core write commits");
@@ -7280,8 +7263,7 @@ async fn editor_latches_terminal_observer_failure_for_every_public_operation() {
 
     let mut direct_candidate = scope.config().document().clone();
     direct_candidate.insert("direct_writer".to_string(), json!(true));
-    let direct_error = scope
-        .config_store()
+    let direct_error = source_authority_for(&*extension)
         .propose_reload(&scope, direct_candidate)
         .await
         .expect_err("direct writer observer panic is terminal");
@@ -7595,12 +7577,26 @@ async fn display_override_hint_tracks_identical_overlay_and_clears_after_save() 
         .await
         .expect("inspection retains original snapshot provenance");
     assert_eq!(inspection.rows.len(), 1);
-    match inspection.rows[0].source {
+    match &inspection.rows[0].source {
         Disclosure::Known(source) => {
-            assert!(source.file);
-            assert!(!source.temporary_overlay);
+            assert!(
+                source.temporary_overlay,
+                "identical overlay is still the winning raw source before save"
+            );
+            assert!(
+                !source.file,
+                "equal file bytes must not be attributed as the winning source"
+            );
         }
-        Disclosure::Withheld => panic!("file source evidence remains exact for the snapshot"),
+        Disclosure::Withheld => panic!("overlay source evidence remains exact for the snapshot"),
+    }
+    match &inspection.rows[0].origin {
+        Disclosure::Known(Some(value)) => assert_eq!(
+            value.as_str(),
+            "\"initial\"",
+            "origin is the next lower file supplier below the identical overlay"
+        ),
+        other => panic!("expected known file origin before save, got {other:?}"),
     }
 
     assert_saved(
@@ -7612,6 +7608,28 @@ async fn display_override_hint_tracks_identical_overlay_and_clears_after_save() 
         1,
         0,
     );
+    let inspection = service
+        .inspect(Some("demo.value".to_string()))
+        .await
+        .expect("post-save inspection reflects the published file source");
+    assert_eq!(inspection.rows.len(), 1);
+    match &inspection.rows[0].source {
+        Disclosure::Known(source) => {
+            assert!(
+                source.file,
+                "published file is the winning source after save"
+            );
+            assert!(
+                !source.temporary_overlay,
+                "saved overlay entry must not remain the winning source"
+            );
+        }
+        Disclosure::Withheld => panic!("saved file source evidence remains exact"),
+    }
+    match &inspection.rows[0].origin {
+        Disclosure::Known(None) => {}
+        other => panic!("saved file must not retain a stale lower origin, got {other:?}"),
+    }
     let status = service.status().await.expect("status after overlay is saved");
     assert_eq!(status.effective_version, 1);
     assert_eq!(status.override_hint, rcode_config_contract::OverrideHint::None);

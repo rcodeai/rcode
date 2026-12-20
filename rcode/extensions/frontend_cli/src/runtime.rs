@@ -37,10 +37,10 @@ use rcode_protocol::{
     classify_command_name, session_directory_label, session_metadata_keys,
     ActivityStatus, AgentId, CallerCommandResult, CommandCaller, CommandConfirmation,
     CommandContext, CommandHistory, CommandInputs, CommandInvocation, CommandKind, CommandOutput,
-    CommandRegistry, FrontendOutputDisplayEvent, FrontendOutputHookPayload, ModelFieldPatch,
+    CommandRegistry, CommandTerminal, FrontendOutputDisplayEvent, FrontendOutputHookPayload, ModelFieldPatch,
     ModelSpec, OperationContext, OperationId, OperationIdIssuer, OperationReloader,
     PreparedCommand, Presentation, ReloadTerminalEvent, ReloadTerminalObserver,
-    ReloadTerminalStatus, SafeReloadFailure, SessionController, SessionId, SessionMeta,
+    SessionController, SessionId, SessionMeta,
     SessionModelPatch, SessionStore, StatusBarUpdatedEvent, ToolPresentation,
     ToolPresentationDetail, ToolPresentationMode, ToolPresentationStatus,
     TurnCompletionStatus, TurnId, TurnStartedEvent, TurnSubmittedEvent,
@@ -57,6 +57,7 @@ use std::future::Future;
 #[cfg(feature = "tui")]
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::{oneshot, watch};
 #[cfg(feature = "tui")]
 use tokio::task::JoinSet;
@@ -932,10 +933,20 @@ impl ReloadTerminalObserver for ReloadTerminalSlot {
         }
     }
 }
+
+struct ReloadTerminalReservation(Arc<AtomicBool>);
+
+impl Drop for ReloadTerminalReservation {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 pub(crate) struct Ui {
     scope: Scope,
     operation_issuer: Arc<OperationIdIssuer>,
     operation_source: OperationSource,
+    reload_terminal_reservation: Arc<AtomicBool>,
     state: Arc<Mutex<CliState>>,
     control: Arc<DrainControl>,
     startup_directory: Option<PathBuf>,
@@ -1235,6 +1246,7 @@ impl Ui {
             startup_directory,
             operation_issuer,
             operation_source,
+            reload_terminal_reservation: Arc::new(AtomicBool::new(false)),
             control,
             resolution,
             surface,
@@ -2575,7 +2587,7 @@ impl Ui {
         failure
     }
 
-    /// Retries the active configured sink as part of an admitted explicit `/reload`.
+    /// Retries the active configured sink as part of an admitted explicit `/config reload`.
     async fn retry_history_after_reload_admitted(&mut self) -> Option<HistoryFailure> {
         let configured = lock(&self.state).config.cli.history_file.clone();
         let path = configured?;
@@ -5966,6 +5978,12 @@ impl Ui {
                 .get(name)
                 .map(|command| command.spec().name.clone())
         });
+        let reload_terminal = selected_caller_name.is_some()
+            && self
+                .command_registry
+                .prepare(line)
+                .ok()
+                .is_some_and(|prepared| prepared.terminal() == CommandTerminal::Reload);
         let confirmation_matches = confirmation == CommandConfirmation::Confirm
             && preview_generation.is_some_and(|generation| {
                 self.pending_confirmation.as_ref().is_some_and(|pending| {
@@ -5978,9 +5996,10 @@ impl Ui {
         if confirmation_matches {
             self.pending_confirmation = None;
             self.surface.set_input_preview_generation(None);
-        } else if confirmation != CommandConfirmation::Confirm
-            || self.pending_confirmation.is_none()
-            || !self.command_caller.has_confirmation()
+        } else if !reload_terminal
+            && (confirmation != CommandConfirmation::Confirm
+                || self.pending_confirmation.is_none()
+                || !self.command_caller.has_confirmation())
         {
             self.discard_pending_confirmation();
         }
@@ -6131,7 +6150,7 @@ impl Ui {
                 None if invocation.arguments.is_empty() => CommandKind::Query,
                 None => CommandKind::Action,
             },
-            "/exit" | "/thinking" | "/new" | "/reload" | "/retry" => CommandKind::Action,
+            "/exit" | "/thinking" | "/new" | "/retry" => CommandKind::Action,
 
             _ => CommandKind::Query,
         }
@@ -6195,10 +6214,17 @@ impl Ui {
         &mut self,
         registry: Arc<CommandRegistry>,
         prepared: PreparedCommand,
+        operation: Option<OperationContext>,
         context: CommandContext,
-    ) -> (CoreResult<CallerCommandResult>, Option<CoreError>) {
+        reload_terminal: Option<(oneshot::Receiver<ReloadTerminalEvent>, OperationId)>,
+    ) -> (
+        CoreResult<CallerCommandResult>,
+        Option<CoreError>,
+        Option<ReloadTerminalEvent>,
+    ) {
         enum WaitStep {
             Output(CoreResult<CallerCommandResult>),
+            Terminal(Result<ReloadTerminalEvent, oneshot::error::RecvError>),
             ConfigChanged(bool),
             Event(CoreResult<Option<SequencedBusEvent>>),
             ToolAnimationTick,
@@ -6213,10 +6239,25 @@ impl Ui {
         let mut service_error = None;
         let mut config_watch_open = self.config_watch_open;
         let mut event_stream_open = true;
+        let terminal_operation_id = reload_terminal.as_ref().map(|(_, id)| id.clone());
+        let mut terminal_rx = reload_terminal.map(|(receiver, _)| receiver);
+        let mut terminal = None;
+        let mut terminal_route_error = None;
+        let mut wait_for_terminal = false;
         let output = {
-            let execution = registry.execute_caller(&scope, &mut caller, &context, prepared);
+            let execution =
+                registry.execute_caller(&scope, &mut caller, operation, &context, prepared);
             tokio::pin!(execution);
+            let mut output: Option<CoreResult<CallerCommandResult>> = None;
             loop {
+                if output.is_some() {
+                    if !wait_for_terminal
+                        || terminal.is_some()
+                        || terminal_rx.is_none()
+                    {
+                        break;
+                    }
+                }
                 #[cfg(feature = "tui")]
                 let tool_animation_tick = {
                     let deadline = self.tool_animation_deadline();
@@ -6264,8 +6305,19 @@ impl Ui {
                 };
                 #[cfg(not(feature = "tui"))]
                 let status_hydration = std::future::pending::<WaitStep>();
+                let terminal_enabled = terminal_rx.is_some() && terminal.is_none();
                 let step = tokio::select! {
-                    output = &mut execution => WaitStep::Output(output),
+                    execution_result = &mut execution, if output.is_none() => {
+                        WaitStep::Output(execution_result)
+                    }
+                    terminal_result = async {
+                        match terminal_rx.as_mut() {
+                            Some(receiver) => receiver.await,
+                            None => std::future::pending().await,
+                        }
+                    }, if terminal_enabled => {
+                        WaitStep::Terminal(terminal_result)
+                    }
                     changed = self.config_rx.changed(), if config_watch_open => {
                         WaitStep::ConfigChanged(changed.is_ok())
                     }
@@ -6274,7 +6326,36 @@ impl Ui {
                     _ = tool_animation_tick => WaitStep::ToolAnimationTick,
                 };
                 match step {
-                    WaitStep::Output(output) => break output,
+                    WaitStep::Output(execution_result) => {
+                        wait_for_terminal = match &execution_result {
+                            Ok(result) => result.operation_id.is_some(),
+                            Err(_) => terminal_operation_id.is_some(),
+                        };
+                        output = Some(execution_result);
+                    }
+                    WaitStep::Terminal(terminal_result) => match terminal_result {
+                        Ok(event) => {
+                            if let Some(operation_id) = terminal_operation_id.as_ref() {
+                                if event.operation_id.as_str() != operation_id.as_str() {
+                                    terminal_route_error = Some(CoreError::External {
+                                        extension: "frontend_cli".to_string(),
+                                        message: "reload terminal route returned a mismatched operation"
+                                            .to_string(),
+                                    });
+                                    terminal_rx = None;
+                                    continue;
+                                }
+                            }
+                            terminal = Some(event);
+                        }
+                        Err(_) => {
+                            terminal_route_error = Some(CoreError::External {
+                                extension: "frontend_cli".to_string(),
+                                message: "reload terminal route closed without a result".to_string(),
+                            });
+                            terminal_rx = None;
+                        }
+                    },
                     WaitStep::ConfigChanged(true) => {
                         let result = async {
                             self.apply_config()?;
@@ -6356,9 +6437,18 @@ impl Ui {
                     }
                 }
             }
+            output.expect("private caller operation result was observed")
         };
         self.command_caller = caller;
-        (output, service_error)
+        if let Some(error) = terminal_route_error {
+            if terminal.is_none()
+                && matches!(&output, Ok(result) if result.operation_id.is_some())
+                && service_error.is_none()
+            {
+                service_error = Some(error);
+            }
+        }
+        (output, service_error, terminal)
     }
 
     async fn dispatch_caller_command(
@@ -6368,24 +6458,88 @@ impl Ui {
         command_name: String,
         confirmation: CommandConfirmation,
     ) -> CoreResult<LineOutcome> {
+        let reload_action = prepared.terminal() == CommandTerminal::Reload;
+        if self.control.is_latched() {
+            if !reload_action {
+                self.discard_pending_confirmation();
+            }
+            self.finish_command().await?;
+            return Ok(LineOutcome::Continue);
+        }
+        let mut reload_reservation = None;
+        let (operation_id, operation, reload_terminal) = if reload_action {
+            if self.scope.service::<dyn OperationReloader>().is_none() {
+                self.write_private_command_message("configuration reload is unavailable")
+                    .await?;
+                return Ok(LineOutcome::Continue);
+            }
+            let operation_id = self.issue_operation_id()?;
+            let Some((terminal_rx, reload_observer, reservation)) =
+                self.reserve_reload_terminal()
+            else {
+                self.write_private_command_message("configuration reload is unavailable")
+                    .await?;
+                return Ok(LineOutcome::Continue);
+            };
+            reload_reservation = Some(reservation);
+            let operation = OperationContext::with_reload_terminal_observer(
+                operation_id.clone(),
+                reload_observer,
+            )
+            .with_source(self.operation_source);
+            (
+                Some(operation_id.clone()),
+                Some(operation),
+                Some((terminal_rx, operation_id)),
+            )
+        } else {
+            (None, None, None)
+        };
         let Some(permit) = self.control.try_admit() else {
-            self.discard_pending_confirmation();
+            if !reload_action {
+                self.discard_pending_confirmation();
+            }
+            drop(reload_reservation);
             self.finish_command().await?;
             return Ok(LineOutcome::Continue);
         };
+        if let Some(operation_id) = operation_id.as_ref() {
+            self.active_operations.insert(operation_id.clone());
+        }
+        let history_failure_generation = self.history_failure_generation;
         let context = CommandContext {
             session_id: lock(&self.state).focused.clone(),
             ..CommandContext::default()
         };
-        let (result, service_error) = self
-            .await_private_caller(registry, prepared, context)
+        let (result, service_error, terminal) = self
+            .await_private_caller(
+                registry,
+                prepared,
+                operation,
+                context,
+                reload_terminal,
+            )
             .await;
         self.drain_operation_boundary().await?;
+        let admitted = match &result {
+            Ok(result) => result.operation_id.is_some() || (reload_action && terminal.is_some()),
+            Err(_) => reload_action && terminal.is_some(),
+        };
+        let reload_result = if reload_action && admitted {
+            self.apply_reload_terminal_history(history_failure_generation)
+                .await
+        } else {
+            Ok(())
+        };
+        if let Some(operation_id) = operation_id.as_ref() {
+            self.active_operations.remove(operation_id);
+        }
+        reload_result?;
         let (output, admitted, command_error) = match result {
             Ok(result) => (result.output, result.operation_id.is_some(), None),
             Err(error) => (
                 CommandOutput::presented(Presentation::message(error.to_string()), true),
-                false,
+                reload_action && terminal.is_some(),
                 Some(error),
             ),
         };
@@ -6416,12 +6570,13 @@ impl Ui {
             } else {
                 self.discard_pending_confirmation();
             }
-        } else {
+        } else if !reload_action {
             self.discard_pending_confirmation();
         }
         self.finish_command().await?;
         drop(permit);
-        if let Some(error) = service_error.or(command_error) {
+        drop(reload_reservation);
+        if let Some(error) = service_error.or(command_error.filter(|_| !admitted)) {
             return Err(error);
         }
         Ok(LineOutcome::Continue)
@@ -7037,30 +7192,14 @@ impl Ui {
             return self.dispatch_session_command(invocation, kind).await;
         }
         let name = invocation.command_name.as_str();
-        let reload_action = name == "/reload" && kind == CommandKind::Action;
-        let (terminal_rx, reload_observer) = if reload_action {
-            let (sender, receiver) = oneshot::channel();
-            let observer: Arc<dyn ReloadTerminalObserver> =
-                Arc::new(ReloadTerminalSlot(Mutex::new(Some(sender))));
-            (Some(receiver), Some(observer))
-        } else {
-            (None, None)
-        };
         let operation_id = if kind == CommandKind::Action {
             Some(self.issue_operation_id()?)
         } else {
             None
         };
-        let operation = match (operation_id.as_ref(), reload_observer) {
-            (Some(operation_id), Some(observer)) => Some(
-                OperationContext::with_reload_terminal_observer(operation_id.clone(), observer)
-                    .with_source(self.operation_source),
-            ),
-            (Some(operation_id), None) => Some(
-                OperationContext::new(operation_id.clone()).with_source(self.operation_source),
-            ),
-            (None, _) => None,
-        };
+        let operation = operation_id.as_ref().map(|operation_id| {
+            OperationContext::new(operation_id.clone()).with_source(self.operation_source)
+        });
         let Some(permit) = self.control.try_admit() else {
             self.finish_command().await?;
             return Ok(LineOutcome::Continue);
@@ -7114,13 +7253,6 @@ impl Ui {
                 .await
             }
             "/model" => self.update_model(&invocation, operation).await,
-            "/reload" => {
-                self.reload_config(
-                    operation.expect("/reload is classified as an action"),
-                    terminal_rx.expect("/reload action reserved its terminal route"),
-                )
-                .await
-            }
             _ => {
                 self.notice(&format!("unknown command: {name} (try /help)"))
                     .await?;
@@ -7135,9 +7267,6 @@ impl Ui {
         }
         drop(permit);
         result?;
-        if name == "/reload" {
-            self.refresh_command_view()?;
-        }
         Ok(LineOutcome::Continue)
     }
 
@@ -7303,6 +7432,30 @@ impl Ui {
     }
     fn issue_operation_id(&self) -> CoreResult<OperationId> {
         self.operation_issuer.issue()
+    }
+
+    fn reserve_reload_terminal(
+        &self,
+    ) -> Option<(
+        oneshot::Receiver<ReloadTerminalEvent>,
+        Arc<dyn ReloadTerminalObserver>,
+        ReloadTerminalReservation,
+    )> {
+        if self
+            .reload_terminal_reservation
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return None;
+        }
+        let (sender, receiver) = oneshot::channel();
+        let observer: Arc<dyn ReloadTerminalObserver> =
+            Arc::new(ReloadTerminalSlot(Mutex::new(Some(sender))));
+        Some((
+            receiver,
+            observer,
+            ReloadTerminalReservation(Arc::clone(&self.reload_terminal_reservation)),
+        ))
     }
 
     async fn publish_cli_completion(
@@ -7640,52 +7793,6 @@ impl Ui {
         Ok(lock(&self.state).focused.clone())
     }
 
-
-    async fn reload_config(
-        &mut self,
-        operation: OperationContext,
-        terminal_rx: oneshot::Receiver<ReloadTerminalEvent>,
-    ) -> CoreResult<()> {
-        let operation_id = operation.operation_id().clone();
-        let history_failure_generation = self.history_failure_generation;
-        self.active_operations.insert(operation_id.clone());
-        let Some(reloader) = self.scope.service::<dyn OperationReloader>() else {
-            operation.notify_reload_terminal(
-                ReloadTerminalStatus::Failed(SafeReloadFailure::Unavailable),
-                None,
-            );
-            self.publish_cli_completion(
-                operation,
-                "config.reload",
-                ActivityStatus::Failed,
-                None,
-                Some((
-                    operation_message_kinds::CONFIG_RELOAD,
-                    "configuration reload failed: service unavailable".to_string(),
-                )),
-            )
-            .await?;
-            let (_, _terminal) = self
-                .await_reload_with_events(
-                    async { Ok::<(), CoreError>(()) },
-                    terminal_rx,
-                    &operation_id,
-                )
-                .await?;
-            self.apply_reload_terminal_history(history_failure_generation)
-                .await?;
-            self.active_operations.remove(&operation_id);
-            return self.finish_command().await;
-        };
-        let future = reloader.reload_operation(operation);
-        let (_, _terminal) = self
-            .await_reload_with_events(future, terminal_rx, &operation_id)
-            .await?;
-        self.apply_reload_terminal_history(history_failure_generation)
-            .await?;
-        self.active_operations.remove(&operation_id);
-        self.finish_command().await
-    }
 
     async fn create_session(
         &mut self,
@@ -8439,6 +8546,108 @@ mod checkpoint_tests {
         assert_eq!(envelope.payload.input, "hello");
         assert_eq!(lock(&state).active_turns.len(), 1);
         assert!(!scope.cancellation().is_cancelled());
+    }
+
+    struct RefusingReloader {
+        called: Arc<AtomicBool>,
+    }
+
+    #[async_trait::async_trait]
+    impl OperationReloader for RefusingReloader {
+        async fn reload_operation(
+            &self,
+            _operation: OperationContext,
+        ) -> CoreResult<rcode_protocol::OperationResult<rcode_core::ConfigReloadOutcome>> {
+            self.called.store(true, Ordering::SeqCst);
+            Err(CoreError::External {
+                extension: "frontend_cli_test".to_string(),
+                message: "reloader must not be called".to_string(),
+            })
+        }
+    }
+
+    struct ReloadCaller {
+        spec: rcode_protocol::CommandSpec,
+        called: Arc<AtomicBool>,
+    }
+
+    #[async_trait::async_trait]
+    impl rcode_protocol::CallerCommand for ReloadCaller {
+        fn spec(&self) -> &rcode_protocol::CommandSpec {
+            &self.spec
+        }
+
+        fn terminal(
+            &self,
+            invocation: &rcode_protocol::CommandInvocation,
+        ) -> rcode_protocol::CommandTerminal {
+            if invocation
+                .arguments
+                .iter()
+                .any(|argument| argument.name == "action" && argument.value == "reload")
+            {
+                CommandTerminal::Reload
+            } else {
+                CommandTerminal::None
+            }
+        }
+
+        async fn execute(
+            &self,
+            _scope: &Scope,
+            _caller: &mut rcode_protocol::CommandCaller,
+            _operation: Option<OperationContext>,
+            _context: &rcode_protocol::CommandContext,
+            _invocation: &rcode_protocol::CommandInvocation,
+        ) -> CoreResult<CallerCommandResult> {
+            self.called.store(true, Ordering::SeqCst);
+            Ok(CallerCommandResult {
+                operation_id: None,
+                output: CommandOutput::presented(Presentation::message("unexpected call"), true),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn reload_terminal_reservation_failure_rejects_dispatch_without_admission() {
+        let scope = Scope::new_root(ConfigDocument::new());
+        let caller_called = Arc::new(AtomicBool::new(false));
+        let reloader_called = Arc::new(AtomicBool::new(false));
+        let registry = Arc::new(CommandRegistry::new());
+        registry
+            .register_caller(Arc::new(ReloadCaller {
+                spec: rcode_command_contract::config_command_spec(),
+                called: Arc::clone(&caller_called),
+            }))
+            .expect("caller registers");
+        scope
+            .register_service::<CommandRegistry>(registry)
+            .expect("command registry registers");
+        scope
+            .register_service::<dyn OperationReloader>(Arc::new(RefusingReloader {
+                called: Arc::clone(&reloader_called),
+            }))
+            .expect("reloader registers");
+        let events = EventStreams::subscribe(&scope).expect("event subscriptions");
+        let mut ui = Ui::new(
+            scope.clone(),
+            Arc::new(Mutex::new(CliState::default())),
+            Arc::new(DrainControl::new()),
+            Box::new(SilentSurface),
+            events,
+            Arc::new(ConfigResolutionContext::new(None)),
+        );
+        ui.refresh_command_view().expect("command view refreshes");
+        ui.reload_terminal_reservation
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let outcome = ui
+            .handle_input(InputEvent::Line("/config reload".to_string()))
+            .await
+            .expect("reservation failure is contained");
+        assert!(matches!(outcome, LineOutcome::Continue));
+        assert!(!caller_called.load(Ordering::SeqCst));
+        assert!(!reloader_called.load(Ordering::SeqCst));
+        assert!(ui.active_operations.is_empty());
     }
 }
 
@@ -11070,7 +11279,7 @@ mod transcript_isolation_tests {
 #[cfg(all(test, feature = "tui"))]
 mod thinking_tests {
     use super::*;
-    use rcode_core::{ConfigDocument, ScopeFilter};
+    use rcode_core::{ConfigDocument, ConfigSourceAuthority, ScopeFilter};
     use rcode_protocol::{
         AgentId, DialogMessage, FinishReason, LlmResponseChunkEvent, LlmResponseCompletedEvent,
         LlmThinkingChunkEvent, SessionClosedEvent, SessionCreatedEvent, SessionMeta,
@@ -11306,7 +11515,7 @@ mod thinking_tests {
         })
     }
 
-    fn scope_with(show_thinking: bool) -> Scope {
+    fn thinking_document(show_thinking: bool) -> ConfigDocument {
         let config = CliConfig {
             show_thinking,
             ..CliConfig::default()
@@ -11316,10 +11525,25 @@ mod thinking_tests {
             "frontend".to_string(),
             frontend_config_value(&config),
         );
-        let scope = Scope::new_root(document);
+        document
+    }
+
+    fn register_frontend_bindings(scope: &Scope) {
         let resolution = ConfigResolutionContext::new(Some(PathBuf::from("/home/frontend-test")));
-        CliBindings::register(&scope, &resolution).expect("frontend bindings register");
+        CliBindings::register(scope, &resolution).expect("frontend bindings register");
+    }
+
+    fn scope_with(show_thinking: bool) -> Scope {
+        let scope = Scope::new_root(thinking_document(show_thinking));
+        register_frontend_bindings(&scope);
         scope
+    }
+
+    fn scope_with_authority(show_thinking: bool) -> (Scope, ConfigSourceAuthority) {
+        let (scope, authority) =
+            Scope::new_root_with_config_source(thinking_document(show_thinking));
+        register_frontend_bindings(&scope);
+        (scope, authority)
     }
 
     fn ui(
@@ -11350,7 +11574,7 @@ mod thinking_tests {
 
     #[tokio::test]
     async fn override_survives_same_version_and_resets_on_the_next_effective_version() {
-        let scope = scope_with(true);
+        let (scope, authority) = scope_with_authority(true);
         let state = Arc::new(Mutex::new(CliState::default()));
         let log = Arc::new(Mutex::new(ThinkingLog::default()));
         let mut ui = ui(&scope, Arc::clone(&state), Arc::clone(&log), true);
@@ -11388,8 +11612,7 @@ mod thinking_tests {
             "frontend".to_string(),
             frontend_config_value(&reloaded),
         );
-        scope
-            .config_store()
+        authority
             .propose_reload(&scope, document)
             .await
             .expect("reload commits a new effective version");

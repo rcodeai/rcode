@@ -379,7 +379,7 @@ mod tests {
 
     #[tokio::test]
     async fn config_reload_is_value_free_and_changes_tool_and_hook_behavior() {
-        let scope = Scope::new_root(config_document(json!({
+        let (scope, authority) = Scope::new_root_with_config_source(config_document(json!({
             "echo_prefix": "[old] ",
             "max_note_chars": 20,
             "block_empty_turns": false
@@ -394,7 +394,7 @@ mod tests {
             "max_note_chars": 20,
             "block_empty_turns": false
         }));
-        match scope.config_store().propose_reload(&scope, invalid).await.unwrap_err() {
+        match authority.propose_reload(&scope, invalid).await.unwrap_err() {
             CoreError::ConfigReloadRejected { reason } => {
                 assert_eq!(reason, INVALID_CONFIG_REASON);
                 assert!(!reason.contains("private"));
@@ -422,8 +422,7 @@ mod tests {
         assert_eq!(outcome, HookOutcome::Continue);
         assert!(blank_before_reload.short_circuit_reply.is_none());
 
-        let outcome = scope
-            .config_store()
+        let outcome = authority
             .propose_reload(
                 &scope,
                 config_document(json!({

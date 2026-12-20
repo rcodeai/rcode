@@ -79,8 +79,9 @@ impl LoaderCore {
             ));
         }
 
+        let restart_paths = scope.config_store().restart_required_paths();
         extension_overrides
-            .apply(owner, ops)
+            .apply_runtime(owner, ops, &restart_paths)
             .map_err(|error| {
                 CoreError::Config(super::extension_override_failure("runtime", owner, &error))
             })?;
@@ -100,7 +101,7 @@ impl LoaderCore {
                 Some(&command_cache),
             )
             .await;
-        let (outcome, candidate_cache) = match proposal {
+        let (outcome, reverted_paths, candidate_cache) = match proposal {
             Ok(proposal) => proposal,
             Err(error) => {
                 drop(transaction);
@@ -117,10 +118,10 @@ impl LoaderCore {
         };
 
         let candidate_cache =
-            super::command_cache::CommandResolutionCache::preserve_pending(
+            super::command_cache::CommandResolutionCache::preserve_reverted(
                 command_cache.as_ref(),
                 candidate_cache,
-                &outcome.pending_paths,
+                &reverted_paths,
             );
         let settings = merge::loader_config_from(scope.config().document(), &context).ok();
         {

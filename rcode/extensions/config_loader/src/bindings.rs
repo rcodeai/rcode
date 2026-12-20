@@ -2,9 +2,9 @@ use super::{compare_path_setting, merge, ConfigLoaderConfig, NAMESPACE, PATH_COM
 use rcode_config_contract::{
     ApplyTiming, BindingRegistry, ConfigPresentationPayload, Disclosure, DisclosurePolicy,
     FactDeclaration, FactKey, FieldAbsent, FieldDeclaration, FieldKey, FieldNull, FieldPath,
-    InputDeclaration, OwnerDeclaration, OwnerRegistration, PartialSection, PersistenceSensitivity,
-    PresentationBatch, PresentationDeclaration, PresentationKey, PresentationRow, SafeDisplayValue,
-    SectionAbsent, SectionNull, SourceFlags, UnknownFields,
+    InputDeclaration, InputSyntax, OwnerDeclaration, OwnerRegistration, PartialSection,
+    PersistenceSensitivity, PresentationBatch, PresentationDeclaration, PresentationKey,
+    PresentationRow, SafeDisplayValue, SectionAbsent, SectionNull, SourceFlags, UnknownFields,
 };
 use rcode_core::{ConfigDocument, ConfigResolutionContext, CoreResult};
 use serde_json::Value;
@@ -111,7 +111,8 @@ pub(super) fn register(
                 None,
                 DisclosurePolicy::Withhold,
                 PersistenceSensitivity::Ordinary,
-            ),
+            )
+            .with_protected_name(),
         ],
     ));
 
@@ -172,18 +173,24 @@ pub(super) fn register(
         final_env_prefix,
     ))?;
 
-    owner.register_presentation(PresentationDeclaration::new(
-        PATH_PRESENTATION,
-        "select the TOML configuration file",
-        [PATH_DEFAULT.id(), PATH_VALUE.id()],
-        [PATH_FIELD],
-    ))?;
-    owner.register_presentation(PresentationDeclaration::new(
-        WATCH_ENABLED_PRESENTATION,
-        "reload configuration automatically when the file changes",
-        [WATCH_ENABLED_DEFAULT.id(), WATCH_ENABLED_VALUE.id()],
-        [WATCH_ENABLED_FIELD],
-    ))?;
+    owner.register_presentation(
+        PresentationDeclaration::new(
+            PATH_PRESENTATION,
+            "select the TOML configuration file",
+            [PATH_DEFAULT.id(), PATH_VALUE.id()],
+            [PATH_FIELD],
+        )
+        .with_syntax(InputSyntax::String),
+    )?;
+    owner.register_presentation(
+        PresentationDeclaration::new(
+            WATCH_ENABLED_PRESENTATION,
+            "reload configuration automatically when the file changes",
+            [WATCH_ENABLED_DEFAULT.id(), WATCH_ENABLED_VALUE.id()],
+            [WATCH_ENABLED_FIELD],
+        )
+        .with_syntax(InputSyntax::Bool),
+    )?;
     owner.register_presentation(PresentationDeclaration::new(
         DEBOUNCE_MS_PRESENTATION,
         "coalesce file-change events before reloading",
@@ -309,6 +316,43 @@ fn present_payload(
     payload: &mut ConfigPresentationPayload,
 ) -> CoreResult<()> {
     let selected_key = payload.request().metadata.key().clone();
+    if payload.is_default_only() {
+        match selected_key {
+            key if key == PATH_PRESENTATION => {
+                let Some(default) = payload.evaluation(owner, &key, &PATH_DEFAULT)? else {
+                    return Ok(());
+                };
+                let value = default
+                    .as_ref()
+                    .as_ref()
+                    .map(display_path)
+                    .unwrap_or_else(SafeDisplayValue::absent);
+                payload.push(owner, PresentationRow::default_only(key, Some(value)))?;
+            }
+            key if key == WATCH_ENABLED_PRESENTATION => {
+                let Some(default) =
+                    payload.evaluation(owner, &key, &WATCH_ENABLED_DEFAULT)?
+                else {
+                    return Ok(());
+                };
+                payload.push(
+                    owner,
+                    PresentationRow::default_only(key, Some(SafeDisplayValue::boolean(*default))),
+                )?;
+            }
+            key if key == DEBOUNCE_MS_PRESENTATION => {
+                let Some(default) = payload.evaluation(owner, &key, &DEBOUNCE_MS_DEFAULT)? else {
+                    return Ok(());
+                };
+                payload.push(
+                    owner,
+                    PresentationRow::default_only(key, Some(SafeDisplayValue::integer(*default))),
+                )?;
+            }
+            _ => {}
+        }
+        return Ok(());
+    }
     match selected_key {
         key if key == PATH_PRESENTATION => present_path(owner, payload)?,
         key if key == WATCH_ENABLED_PRESENTATION => present_watch_enabled(owner, payload)?,
@@ -328,23 +372,31 @@ fn present_path(
     let Some(effective) = payload.evaluation(owner, &PATH_PRESENTATION, &PATH_VALUE)? else {
         return Ok(());
     };
-    let Some((source, pending)) = evidence(payload, PATH_CONFIG_PATH) else {
+    let Some(source) = evidence(payload, PATH_CONFIG_PATH) else {
         return Ok(());
     };
-    let default = default.as_ref().as_ref().map(display_path);
+    let default = Some(
+        default
+            .as_ref()
+            .as_ref()
+            .map(display_path)
+            .unwrap_or_else(SafeDisplayValue::absent),
+    );
     let effective = effective
         .as_ref()
         .as_ref()
         .map(display_path)
-        .unwrap_or_else(|| SafeDisplayValue::from_owner_projection("not set"));
-    payload.push(owner, PresentationRow {
-        key: PATH_PRESENTATION,
-        default: Disclosure::Known(default),
-        effective: Disclosure::Known(effective),
-        apply: Disclosure::Known(ApplyTiming::Restart),
-        pending: Disclosure::Known(pending),
-        source: Disclosure::Known(source),
-    })
+        .unwrap_or_else(SafeDisplayValue::absent);
+    payload.push(
+        owner,
+        PresentationRow::new(
+            PATH_PRESENTATION,
+            Disclosure::Known(default),
+            Disclosure::Known(effective),
+            Disclosure::Known(ApplyTiming::Restart),
+            Disclosure::Known(source),
+        ),
+    )
 }
 
 fn present_watch_enabled(
@@ -361,17 +413,19 @@ fn present_watch_enabled(
     else {
         return Ok(());
     };
-    let Some((source, pending)) = evidence(payload, WATCH_ENABLED_CONFIG_PATH) else {
+    let Some(source) = evidence(payload, WATCH_ENABLED_CONFIG_PATH) else {
         return Ok(());
     };
-    payload.push(owner, PresentationRow {
-        key: WATCH_ENABLED_PRESENTATION,
-        default: Disclosure::Known(Some(display_text((*default).to_string()))),
-        effective: Disclosure::Known(display_text((*effective).to_string())),
-        apply: Disclosure::Known(ApplyTiming::Immediate),
-        pending: Disclosure::Known(pending),
-        source: Disclosure::Known(source),
-    })
+    payload.push(
+        owner,
+        PresentationRow::new(
+            WATCH_ENABLED_PRESENTATION,
+            Disclosure::Known(Some(SafeDisplayValue::boolean(*default))),
+            Disclosure::Known(SafeDisplayValue::boolean(*effective)),
+            Disclosure::Known(ApplyTiming::Immediate),
+            Disclosure::Known(source),
+        ),
+    )
 }
 
 fn present_debounce_ms(
@@ -388,24 +442,26 @@ fn present_debounce_ms(
     else {
         return Ok(());
     };
-    let Some((source, pending)) = evidence(payload, DEBOUNCE_MS_CONFIG_PATH) else {
+    let Some(source) = evidence(payload, DEBOUNCE_MS_CONFIG_PATH) else {
         return Ok(());
     };
-    payload.push(owner, PresentationRow {
-        key: DEBOUNCE_MS_PRESENTATION,
-        default: Disclosure::Known(Some(display_text(format!("{}ms", *default)))),
-        effective: Disclosure::Known(display_text(format!("{}ms", *effective))),
-        apply: Disclosure::Known(ApplyTiming::Immediate),
-        pending: Disclosure::Known(pending),
-        source: Disclosure::Known(source),
-    })
+    payload.push(
+        owner,
+        PresentationRow::new(
+            DEBOUNCE_MS_PRESENTATION,
+            Disclosure::Known(Some(SafeDisplayValue::integer(*default))),
+            Disclosure::Known(SafeDisplayValue::integer(*effective)),
+            Disclosure::Known(ApplyTiming::Immediate),
+            Disclosure::Known(source),
+        ),
+    )
 }
 
 
 fn evidence(
     payload: &ConfigPresentationPayload,
     path: FieldPath,
-) -> Option<(SourceFlags, bool)> {
+) -> Option<SourceFlags> {
     let field = payload
         .request()
         .metadata
@@ -415,18 +471,11 @@ fn evidence(
     let Disclosure::Known(source) = payload.evidence().source(field) else {
         return None;
     };
-    let Disclosure::Known(pending) = payload.evidence().pending() else {
-        return None;
-    };
-    Some((source, pending))
+    Some(source)
 }
 
 
 fn display_path(path: &PathBuf) -> SafeDisplayValue {
-    display_text(path.to_string_lossy().into_owned())
-}
-
-fn display_text(value: impl Into<String>) -> SafeDisplayValue {
-    SafeDisplayValue::from_owner_projection(value)
+    SafeDisplayValue::string(path.to_string_lossy().into_owned())
 }
 

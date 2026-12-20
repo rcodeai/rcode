@@ -10,7 +10,6 @@ description = "Layered TOML/environment configuration loading and debounced atom
 entry = "create_extension"
 
 [dependencies]
-rcode-command-contract = { path = "../../contracts/command" }
 rcode-config-contract = { path = "../../contracts/config", features = ["editor"] }
 rcode-core = { path = "../../core" }
 rcode-protocol = { path = "../../contracts/protocol" }

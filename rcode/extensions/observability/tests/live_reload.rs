@@ -41,7 +41,7 @@ async fn reloading_log_filter_changes_live_output_and_never_touches_stdout() {
         }),
     );
 
-    let scope = Scope::new_root(document);
+    let (scope, authority) = Scope::new_root_with_config_source(document);
     let extension = rcode_observability::create_extension().expect("extension factory");
     extension.init(&scope).await.expect("init");
     assert!(!log_path.exists(), "init must not create the configured sink");
@@ -83,8 +83,7 @@ async fn reloading_log_filter_changes_live_output_and_never_touches_stdout() {
             "log_file": log_path.to_string_lossy(),
         }),
     );
-    let outcome = scope
-        .config_store()
+    let outcome = authority
         .propose_reload(&scope, candidate)
         .await
         .expect("valid filter reload commits");

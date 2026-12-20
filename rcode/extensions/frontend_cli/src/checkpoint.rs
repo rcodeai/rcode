@@ -379,8 +379,8 @@ fn checkpoint_error(message: &'static str) -> CoreError {
 ///
 /// `StopIngress` closes the latch once and it never reopens within one engine lifetime. Every
 /// already-admitted history recording, `session.turn.submitted` publication, config-driven
-/// history switch, or explicit `/reload` call holds an [`AdmittedProducer`] permit until its
-/// future settles; `DrainProducers` waits for the count to reach zero. The latch excludes new
+/// history switch, or explicit `/config reload` call holds an [`AdmittedProducer`] permit until
+/// its future settles; `DrainProducers` waits for the count to reach zero. The latch excludes new
 /// work so the count cannot grow after `DrainProducers` observes zero.
 pub(crate) struct DrainControl {
     state: Mutex<DrainState>,
@@ -589,6 +589,7 @@ mod tests {
                                 },
                                 cardinality: CommandArgCardinality::Required,
                                 candidate_source: None,
+                                raw_syntax: None,
                             }],
                             options: Vec::new(),
                             input_policy: None,

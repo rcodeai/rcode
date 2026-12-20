@@ -306,7 +306,7 @@ fn request_forced_shutdown_cancels_the_root_work_tree_only() {
 fn pinned_fork_freezes_its_config_view() {
     let mut document = ConfigDocument::new();
     document.insert("value".to_string(), serde_json::json!(1));
-    let root = Scope::new_root(document);
+    let (root, authority) = Scope::new_root_with_config_source(document);
     let pinned = root.fork_pinned();
     let live = root.fork();
 
@@ -315,7 +315,7 @@ fn pinned_fork_freezes_its_config_view() {
 
     let mut merged = ConfigDocument::new();
     merged.insert("value".to_string(), serde_json::json!(2));
-    root.config_store().replace_initial(merged).unwrap();
+    authority.replace_initial(&root, merged).unwrap();
 
     assert_eq!(pinned.config().raw_section("value"), Some(&serde_json::json!(1)));
     assert_eq!(live.config().raw_section("value"), Some(&serde_json::json!(2)));

@@ -4024,6 +4024,46 @@ struct VisualInputRow<'a> {
 
 type CompletionCandidate = rcode_protocol::CompletionCandidate;
 
+fn apply_completion_insertion(
+    input: &mut String,
+    start: usize,
+    end: usize,
+    candidate: &CompletionCandidate,
+) -> Option<(usize, bool)> {
+    if input.get(start..end).is_none() {
+        return None;
+    }
+    let insert_text = candidate.insert_text.as_str();
+    let insert_end = start.checked_add(insert_text.len())?;
+    let cursor_offset = match candidate.cursor_offset {
+        Some(offset) if offset <= insert_text.len() => Some(offset),
+        Some(_) => return None,
+        None => None,
+    };
+    let mut input_changed = input.get(start..end) != Some(insert_text);
+    input.replace_range(start..end, insert_text);
+    let followed_by_whitespace = input
+        .get(insert_end..)
+        .and_then(|suffix| suffix.chars().next())
+        .is_some_and(char::is_whitespace);
+    let insert_space =
+        cursor_offset.is_none() && candidate.trailing_space && !followed_by_whitespace;
+    if insert_space {
+        input.insert_str(insert_end, " ");
+        input_changed = true;
+    }
+    let cursor_byte = if let Some(offset) = cursor_offset {
+        let mut byte = start + offset;
+        while byte > start && !input.is_char_boundary(byte) {
+            byte -= 1;
+        }
+        byte
+    } else {
+        insert_end + usize::from(insert_space)
+    };
+    Some((cursor_byte, input_changed))
+}
+
 struct CompletionPopup {
     candidates: Vec<CompletionCandidate>,
     hint: String,
@@ -5941,12 +5981,17 @@ impl TuiModel {
 
         let cursor = self.byte_index(self.cursor);
         let input_sources = self.command_inputs.completion_sources(&self.input);
-        let result = rcode_protocol::complete_input_with_catalog(
+        let raw_syntax = self
+            .command_inputs
+            .raw_syntax_sources(&self.input)
+            .collect::<Vec<_>>();
+        let result = rcode_protocol::complete_input_with_catalog_and_raw_syntax(
             &self.input,
             cursor,
             &self.completion_specs,
             &self.completion_context,
             &input_sources,
+            &raw_syntax,
             self.model_catalog.as_ref(),
         )?;
         let hint = if result.hint == "Command completion" {
@@ -5981,24 +6026,11 @@ impl TuiModel {
         }
         let index = self.selected_index.min(popup.candidates.len() - 1);
         let candidate = &popup.candidates[index];
-        let insert_text = candidate.insert_text.as_str();
-        let trailing_space = candidate.trailing_space;
-        let Some(insert_end) = start.checked_add(insert_text.len()) else {
+        let Some((cursor_byte, input_changed)) =
+            apply_completion_insertion(&mut self.input, start, end, candidate)
+        else {
             return false;
         };
-        let mut input_changed = self.input.get(start..end) != Some(insert_text);
-        self.input.replace_range(start..end, insert_text);
-        let followed_by_whitespace = self
-            .input
-            .get(insert_end..)
-            .and_then(|suffix| suffix.chars().next())
-            .is_some_and(char::is_whitespace);
-        let insert_space = trailing_space && !followed_by_whitespace;
-        if insert_space {
-            self.input.insert_str(insert_end, " ");
-            input_changed = true;
-        }
-        let cursor_byte = insert_end + usize::from(insert_space);
         self.cursor = self.input[..cursor_byte].chars().count();
         self.clear_history_navigation();
         self.popup_dismissed = false;
@@ -16941,6 +16973,45 @@ mod tests {
             ModelKeyOutcome::Consumed
         );
         assert_eq!(session_model.input, "/session sw session-2");
+    }
+
+    #[test]
+    fn completion_cursor_offset_preserves_suffix_and_avoids_trailing_space() {
+        let mut input = "/config set a old suffix".to_string();
+        let start = input.find("old").expect("replaceable token");
+        let end = start + "old".len();
+        let candidate = CompletionCandidate {
+            insert_text: "\"\"".to_string(),
+            label: "value".to_string(),
+            description: "value".to_string(),
+            trailing_space: true,
+            cursor_offset: Some(1),
+        };
+        let (cursor, changed) =
+            apply_completion_insertion(&mut input, start, end, &candidate)
+                .expect("completion insertion applies");
+        assert!(changed);
+        assert_eq!(input, "/config set a \"\" suffix");
+        assert_eq!(cursor, start + 1, "cursor lands inside paired delimiters");
+        assert!(
+            !input[..cursor].ends_with(' ') && !input[cursor..].starts_with(' '),
+            "cursor_offset suppresses trailing space"
+        );
+
+        let mut unicode = "/config set a old".to_string();
+        let start = unicode.find("old").expect("replaceable token");
+        let end = start + "old".len();
+        let candidate = CompletionCandidate {
+            insert_text: "é\"".to_string(),
+            label: "value".to_string(),
+            description: "value".to_string(),
+            trailing_space: false,
+            cursor_offset: Some(1),
+        };
+        let (cursor, _) = apply_completion_insertion(&mut unicode, start, end, &candidate)
+            .expect("unicode completion insertion applies");
+        assert_eq!(cursor, start, "mid-codepoint offset snaps to a valid boundary");
+        assert!(unicode.is_char_boundary(cursor));
     }
 
     #[test]

@@ -237,8 +237,7 @@ async fn in_flight_tree_keeps_creation_capacity_and_later_turns_use_the_reload()
         let mut reloaded = config.clone();
         reloaded.mailbox_capacity = 5;
         let outcome = harness
-            .root
-            .config_store()
+            .config_source
             .propose_reload(&harness.root, config_document(&reloaded))
             .await
             .expect("valid mailbox capacity reload must commit");
@@ -392,8 +391,7 @@ async fn session_created_after_reload_uses_new_mailbox_capacity() {
         let mut reloaded = config.clone();
         reloaded.mailbox_capacity = 5;
         let outcome = harness
-            .root
-            .config_store()
+            .config_source
             .propose_reload(&harness.root, config_document(&reloaded))
             .await
             .expect("valid mailbox capacity reload must commit");

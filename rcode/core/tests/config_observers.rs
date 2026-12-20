@@ -7,9 +7,9 @@ use async_trait::async_trait;
 use rcode_core::{
     BoxFuture, CheckpointBackend, CheckpointParticipation, ConfigDocument, ConfigPath,
     ConfigReloadFailedEvent, ConfigReloadStatus, ConfigReloadedEvent, ConfigRestartRequiredEvent,
-    ConfigStore, ConfigValidationPayload, CoreError, CoreResult, Engine, EngineBuilder,
-    EventReceiver, Extension, HookOutcome, InMemoryCheckpointBackend, Scope, ScopeFilter,
-    HOOK_CONFIG_VALIDATE, TOPIC_CONFIG_RELOAD_FAILED, TOPIC_CONFIG_RELOADED,
+    ConfigSourceAuthority, ConfigStore, ConfigValidationPayload, CoreError, CoreResult, Engine,
+    EngineBuilder, EventReceiver, Extension, HookOutcome, InMemoryCheckpointBackend, Scope,
+    ScopeFilter, HOOK_CONFIG_VALIDATE, TOPIC_CONFIG_RELOAD_FAILED, TOPIC_CONFIG_RELOADED,
     TOPIC_CONFIG_RESTART_REQUIRED,
 };
 use serde_json::json;
@@ -22,6 +22,10 @@ const RAW_SENTINEL: &str = "raw-config-value-sentinel-91bc";
 
 fn scope() -> Scope {
     Scope::new_root(ConfigDocument::new())
+}
+
+fn source_scope(initial: ConfigDocument) -> (Scope, ConfigSourceAuthority) {
+    Scope::new_root_with_config_source(initial)
 }
 
 fn builder() -> EngineBuilder {
@@ -185,7 +189,7 @@ struct ObserverCall {
 // `CORE-ACC-09(a)`: unique non-empty IDs before freeze; everything else without registry change.
 #[tokio::test]
 async fn observer_registration_is_unique_and_startup_only() {
-    let scope = scope();
+    let (scope, authority) = source_scope(ConfigDocument::new());
     let store = scope.config_store();
     let calls: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
 
@@ -219,7 +223,7 @@ async fn observer_registration_is_unique_and_startup_only() {
         Err(CoreError::ConfigStoreStartupClosed { operation: "register_observer" })
     ));
 
-    let outcome = store.propose_reload(&scope, document(json!({ "value": 1 }))).await.unwrap();
+    let outcome = authority.propose_reload(&scope, document(json!({ "value": 1 }))).await.unwrap();
     assert_eq!(outcome.status, ConfigReloadStatus::Applied);
     assert_eq!(outcome.version, 2);
     assert_eq!(*calls.lock().unwrap(), vec!["first", "second"]);
@@ -228,7 +232,7 @@ async fn observer_registration_is_unique_and_startup_only() {
 // `CORE-ACC-09(b)`: registration order, previous/effective snapshots, effective `current()`.
 #[tokio::test]
 async fn observers_receive_previous_and_effective_in_registration_order() {
-    let scope = scope();
+    let (scope, authority) = source_scope(ConfigDocument::new());
     let store = scope.config_store();
     let captured: Arc<Mutex<Vec<ObserverCall>>> = Arc::new(Mutex::new(Vec::new()));
 
@@ -251,10 +255,11 @@ async fn observers_receive_previous_and_effective_in_registration_order() {
     }
 
     store.freeze_startup().unwrap();
-    let (outcome, snapshot) = store
+    let (outcome, snapshot, differences) = authority
         .propose_reload_with_snapshot(&scope, document(json!({ "value": 1 })))
         .await
         .unwrap();
+    assert!(differences.is_empty());
     assert!(Arc::ptr_eq(&snapshot, &store.current()));
     assert_eq!(snapshot.version(), outcome.version);
     assert_eq!(snapshot.document(), &document(json!({ "value": 1 })));
@@ -278,7 +283,7 @@ async fn observers_receive_previous_and_effective_in_registration_order() {
 // `CORE-ACC-09(c)`: no invocation for silent, rejected, no-op, or pending-only transactions.
 #[tokio::test]
 async fn observers_skip_silent_rejected_and_pending_only_transactions() {
-    let scope = scope();
+    let (scope, authority) = Scope::new_root_with_config_source(ConfigDocument::new());
     let store = scope.config_store();
     let calls = Arc::new(AtomicUsize::new(0));
     let observer_calls = Arc::clone(&calls);
@@ -288,24 +293,26 @@ async fn observers_skip_silent_rejected_and_pending_only_transactions() {
         })
         .unwrap();
 
-    store.replace_initial(document(json!({ "value": 1 }))).unwrap();
+    authority.replace_initial(&scope, document(json!({ "value": 1 }))).unwrap();
     store.declare_restart_required(path(&["restart"])).unwrap();
     store.freeze_startup().unwrap();
     let initial_snapshot = store.current();
 
-    let (outcome, snapshot) = store
+    let (outcome, snapshot, differences) = authority
         .propose_reload_with_snapshot(&scope, document(json!({ "value": 1 })))
         .await
         .unwrap();
+    assert!(differences.is_empty());
     assert_eq!(outcome.status, ConfigReloadStatus::Unchanged);
     assert!(Arc::ptr_eq(&snapshot, &initial_snapshot));
     assert!(Arc::ptr_eq(&snapshot, &store.current()));
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 
-    let (outcome, snapshot) = store
+    let (outcome, snapshot, differences) = authority
         .propose_reload_with_snapshot(&scope, document(json!({ "value": 1, "restart": 2 })))
         .await
         .unwrap();
+    assert_eq!(differences, vec![path(&["restart"])]);
     assert_eq!(outcome.status, ConfigReloadStatus::Partial);
     assert_eq!(outcome.version, 1);
     assert_eq!(outcome.pending_paths, vec![path(&["restart"])]);
@@ -314,10 +321,11 @@ async fn observers_skip_silent_rejected_and_pending_only_transactions() {
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 
     // A `Partial` whose effective document raw-changed invokes observers exactly once.
-    let (outcome, snapshot) = store
+    let (outcome, snapshot, differences) = authority
         .propose_reload_with_snapshot(&scope, document(json!({ "value": 2, "restart": 2 })))
         .await
         .unwrap();
+    assert_eq!(differences, vec![path(&["restart"])]);
     assert_eq!(outcome.status, ConfigReloadStatus::Partial);
     assert_eq!(outcome.version, 2);
     assert!(Arc::ptr_eq(&snapshot, &store.current()));
@@ -325,7 +333,7 @@ async fn observers_skip_silent_rejected_and_pending_only_transactions() {
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 
     scope.hooks().register(&HOOK_CONFIG_VALIDATE, 0, reject_validation()).unwrap();
-    match store.propose_reload(&scope, document(json!({ "value": 3 }))).await {
+    match authority.propose_reload(&scope, document(json!({ "value": 3 }))).await {
         Err(CoreError::ConfigReloadRejected { .. }) => {}
         other => panic!("expected ConfigReloadRejected, got {other:?}"),
     }
@@ -337,7 +345,7 @@ async fn observers_skip_silent_rejected_and_pending_only_transactions() {
 // `CORE-ACC-09(d)`: admission closure observes the pre-commit snapshot and excludes the commit.
 #[tokio::test]
 async fn admission_excludes_commit_and_observes_pre_commit_snapshot() {
-    let scope = scope();
+    let (scope, authority) = source_scope(ConfigDocument::new());
     let store = scope.config_store();
     let order: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
     let observer_order = Arc::clone(&order);
@@ -346,7 +354,7 @@ async fn admission_excludes_commit_and_observes_pre_commit_snapshot() {
             observer_order.lock().unwrap().push("observer");
         })
         .unwrap();
-    store.replace_initial(document(json!({ "value": 1 }))).unwrap();
+    authority.replace_initial(&scope, document(json!({ "value": 1 }))).unwrap();
     store.freeze_startup().unwrap();
     let mut reloaded = subscribe_reloaded(&scope);
 
@@ -381,10 +389,9 @@ async fn admission_excludes_commit_and_observes_pre_commit_snapshot() {
     });
     entered_rx.await.unwrap();
 
-    let proposal_store = store.clone();
     let proposal_scope = scope.clone();
     let proposal = tokio::spawn(async move {
-        proposal_store.propose_reload(&proposal_scope, document(json!({ "value": 2 }))).await
+        authority.propose_reload(&proposal_scope, document(json!({ "value": 2 }))).await
     });
     validated.notified().await;
     assert!(!proposal.is_finished(), "commit must not complete while an admission is active");
@@ -427,9 +434,9 @@ fn concurrent_admissions_may_overlap() {
 // `CORE-ACC-09(e)`: validation awaits hold neither the reload mutex for readers nor the gate.
 #[tokio::test]
 async fn proposal_validation_does_not_gate_snapshot_reads() {
-    let scope = scope();
+    let (scope, authority) = source_scope(ConfigDocument::new());
     let store = scope.config_store();
-    store.replace_initial(document(json!({ "value": 1 }))).unwrap();
+    authority.replace_initial(&scope, document(json!({ "value": 1 }))).unwrap();
     store.freeze_startup().unwrap();
     let subscription = store.subscribe();
     let mut reloaded = subscribe_reloaded(&scope);
@@ -445,10 +452,9 @@ async fn proposal_validation_does_not_gate_snapshot_reads() {
         )
         .unwrap();
 
-    let proposal_store = store.clone();
     let proposal_scope = scope.clone();
     let proposal = tokio::spawn(async move {
-        proposal_store.propose_reload(&proposal_scope, document(json!({ "value": 2 }))).await
+        authority.propose_reload(&proposal_scope, document(json!({ "value": 2 }))).await
     });
     entered.notified().await;
 
@@ -468,7 +474,7 @@ async fn proposal_validation_does_not_gate_snapshot_reads() {
 // `CORE-ACC-09(f)`: proposals still serialize on the reload mutex with no lost updates.
 #[tokio::test]
 async fn concurrent_proposals_serialize_without_lost_updates() {
-    let scope = scope();
+    let (scope, authority) = source_scope(ConfigDocument::new());
     let store = scope.config_store();
     store.freeze_startup().unwrap();
 
@@ -485,21 +491,21 @@ async fn concurrent_proposals_serialize_without_lost_updates() {
 
     let barrier = Arc::new(AsyncBarrier::new(2));
     let first = {
-        let store = store.clone();
+        let authority = authority.clone();
         let scope = scope.clone();
         let barrier = Arc::clone(&barrier);
         tokio::spawn(async move {
             barrier.wait().await;
-            store.propose_reload(&scope, document(json!({ "first": 1 }))).await
+            authority.propose_reload(&scope, document(json!({ "first": 1 }))).await
         })
     };
     let second = {
-        let store = store.clone();
+        let authority = authority.clone();
         let scope = scope.clone();
         let barrier = Arc::clone(&barrier);
         tokio::spawn(async move {
             barrier.wait().await;
-            store.propose_reload(&scope, document(json!({ "second": 1 }))).await
+            authority.propose_reload(&scope, document(json!({ "second": 1 }))).await
         })
     };
     let (first, second) = tokio::join!(first, second);
@@ -522,7 +528,8 @@ async fn concurrent_proposals_serialize_without_lost_updates() {
 // `CORE-ACC-10`: panic stops the chain, preserves the commit/pending/events, latches terminal.
 #[tokio::test]
 async fn observer_panic_preserves_commit_events_and_root_cancellation() {
-    let scope = Scope::new_root(document(json!({ "restart": 1, "live": 0 })));
+    let (scope, authority) =
+        Scope::new_root_with_config_source(document(json!({ "restart": 1, "live": 0 })));
     let store = scope.config_store();
     store.declare_restart_required(path(&["restart"])).unwrap();
     store
@@ -543,7 +550,7 @@ async fn observer_panic_preserves_commit_events_and_root_cancellation() {
     let mut restart = subscribe_restart(&scope);
     let mut failed = subscribe_failed(&scope);
 
-    let error = store
+    let error = authority
         .propose_reload(&scope, document(json!({ "restart": 2, "live": RAW_SENTINEL })))
         .await
         .unwrap_err();
@@ -592,7 +599,7 @@ async fn observer_panic_preserves_commit_events_and_root_cancellation() {
     expect_no_more_restart(&scope, &mut restart).await;
     expect_no_failed(&scope, &mut failed).await;
 
-    match store.propose_reload(&scope, document(json!({ "later": 1 }))).await {
+    match authority.propose_reload(&scope, document(json!({ "later": 1 }))).await {
         Err(CoreError::ConfigObserverPanicked { observer_id, version }) => {
             assert_eq!(observer_id, "panic.first");
             assert_eq!(version, 2);
@@ -621,11 +628,25 @@ struct TerminalExtension {
     phase: TerminalPhase,
     log: Arc<Mutex<Vec<String>>>,
     desired: ConfigDocument,
+    authority: Arc<Mutex<Option<ConfigSourceAuthority>>>,
 }
 
 impl TerminalExtension {
     fn new(phase: TerminalPhase, log: Arc<Mutex<Vec<String>>>) -> Self {
-        Self { phase, log, desired: document(json!({ "engine": true })) }
+        Self {
+            phase,
+            log,
+            desired: document(json!({ "engine": true })),
+            authority: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    fn bound_authority(&self) -> ConfigSourceAuthority {
+        self.authority
+            .lock()
+            .expect("authority slot poisoned")
+            .clone()
+            .expect("source authority bound before init")
     }
 }
 
@@ -637,6 +658,11 @@ impl Extension for TerminalExtension {
 
     fn checkpoint_participation(&self) -> CheckpointParticipation {
         CheckpointParticipation::Stateless
+    }
+
+    fn bind_config_source(&self, authority: ConfigSourceAuthority) -> CoreResult<()> {
+        *self.authority.lock().expect("authority slot poisoned") = Some(authority);
+        Ok(())
     }
 
     async fn init(&self, scope: &Scope) -> CoreResult<()> {
@@ -652,14 +678,16 @@ impl Extension for TerminalExtension {
 
     async fn post_init(&self, scope: &Scope) -> CoreResult<()> {
         if self.phase == TerminalPhase::PostInit {
-            let _ = scope.config_store().propose_reload(scope, self.desired.clone()).await;
+            let authority = self.bound_authority();
+            let _ = authority.propose_reload(scope, self.desired.clone()).await;
         }
         Ok(())
     }
 
     async fn run(&self, scope: Scope) -> CoreResult<()> {
         if self.phase == TerminalPhase::Run {
-            let _ = scope.config_store().propose_reload(&scope, self.desired.clone()).await;
+            let authority = self.bound_authority();
+            let _ = authority.propose_reload(&scope, self.desired.clone()).await;
         }
         Ok(())
     }
@@ -677,6 +705,7 @@ async fn engine_init_surfaces_discarded_post_init_observer_panic() {
     let engine = builder()
         .register(TerminalExtension::new(TerminalPhase::PostInit, Arc::clone(&log)))
         .unwrap()
+        .with_config_source_coordinator("terminal-extension")
         .build()
         .unwrap();
     let engine = with_backend(engine);
@@ -709,6 +738,7 @@ async fn engine_run_surfaces_discarded_observer_panic() {
     let engine = builder()
         .register(TerminalExtension::new(TerminalPhase::Run, Arc::clone(&log)))
         .unwrap()
+        .with_config_source_coordinator("terminal-extension")
         .build()
         .unwrap();
     let engine = with_backend(engine);
@@ -781,12 +811,12 @@ async fn post_init_cannot_register_config_observers() {
     engine.shutdown().await.unwrap();
 }
 
-// `CORE-ACC-10`: store-terminality is store-wide, while only the invoking root is cancelled.
+// `CORE-ACC-10`: bound authority rejects a foreign root and only cancels its bound root.
 #[tokio::test]
-async fn standalone_store_shared_across_roots_cancels_only_invoking_root() {
-    let store = ConfigStore::new(ConfigDocument::new());
-    let root_a = scope();
+async fn standalone_authority_rejects_foreign_root_and_latches_bound_root() {
+    let (root_a, authority) = source_scope(ConfigDocument::new());
     let root_b = scope();
+    let store = root_a.config_store();
     store
         .register_observer("shared.panic", |_, _| {
             panic!("{}", PANIC_SENTINEL);
@@ -794,7 +824,15 @@ async fn standalone_store_shared_across_roots_cancels_only_invoking_root() {
         .unwrap();
     store.freeze_startup().unwrap();
 
-    match store.propose_reload(&root_a, document(json!({ "x": 1 }))).await {
+    match authority.propose_reload(&root_b, document(json!({ "x": 1 }))).await {
+        Err(CoreError::Config(_)) => {}
+        other => panic!("expected wrong-store Config error, got {other:?}"),
+    }
+    assert!(!root_a.cancellation().is_cancelled());
+    assert!(!root_b.cancellation().is_cancelled());
+    assert!(store.terminal_error().is_none());
+
+    match authority.propose_reload(&root_a, document(json!({ "x": 1 }))).await {
         Err(CoreError::ConfigObserverPanicked { observer_id, version }) => {
             assert_eq!(observer_id, "shared.panic");
             assert_eq!(version, 2);
@@ -804,15 +842,17 @@ async fn standalone_store_shared_across_roots_cancels_only_invoking_root() {
     assert!(root_a.cancellation().is_cancelled());
     assert!(!root_b.cancellation().is_cancelled());
 
-    for root in [&root_a, &root_b] {
-        match store.propose_reload(root, document(json!({ "y": 1 }))).await {
-            Err(CoreError::ConfigObserverPanicked { observer_id, version }) => {
-                assert_eq!(observer_id, "shared.panic");
-                assert_eq!(version, 2);
-            }
-            other => panic!("expected latched ConfigObserverPanicked, got {other:?}"),
+    match authority.propose_reload(&root_a, document(json!({ "y": 1 }))).await {
+        Err(CoreError::ConfigObserverPanicked { observer_id, version }) => {
+            assert_eq!(observer_id, "shared.panic");
+            assert_eq!(version, 2);
         }
+        other => panic!("expected latched ConfigObserverPanicked, got {other:?}"),
     }
+    assert!(matches!(
+        authority.propose_reload(&root_b, document(json!({ "y": 1 }))).await,
+        Err(CoreError::Config(_))
+    ));
     assert!(matches!(
         store.admit(|_| ()),
         Err(CoreError::ConfigObserverPanicked { observer_id: "shared.panic", version: 2 })

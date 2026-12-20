@@ -1,11 +1,5 @@
-//! Versioned configuration store with a startup-frozen comparator-aware restart-required
-//! registry, dual desired/effective validation, atomic partial reload, startup-frozen
-//! synchronous commit observers behind a commit gate with gated admission, terminal
-//! observer-panic handling, plus core-owned `config.validate` / `signal.interrupt` hooks and
-//! `config.*` topics.
-//!
-//! Spec: CORE-API-07, CORE-API-08, CTR-EVT-02, CTR-HOOK-02, CORE-INV-05, CORE-INV-06,
-//! CORE-INV-07, CORE-INV-08
+//! Versioned configuration store, restart registry, observers, atomic reload, hooks/events.
+//! Spec: CORE-API-07, CORE-API-08, CTR-EVT-02, CTR-HOOK-02, CORE-INV-05..08
 use crate::error::{CoreError, CoreResult};
 use crate::keys::{DeliveryMode, EventTopic, HookErrorPolicy, HookKey, HookOutcome};
 use crate::scope::Scope;
@@ -16,25 +10,16 @@ use std::fmt;
 use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 use tokio::sync::{watch, Mutex};
-/// Schema-agnostic root configuration document (`CORE-DEC-04`).
 pub type ConfigValue = serde_json::Value;
 pub type ConfigDocument = serde_json::Map<String, serde_json::Value>;
-/// A non-empty array of object-key segments identifying one configuration value path.
-///
-/// Array indices are not segments; a path may name a scalar, object subtree, or array, in
-/// which case the whole value is compared/reverted as one unit (`CORE-API-07`).
+/// Non-empty object-key segment path (`CORE-API-07`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize)]
 #[serde(transparent)]
 pub struct ConfigPath(Vec<String>);
 impl ConfigPath {
-    /// Rejects an empty path or any empty segment with `CoreError::Config`.
     pub fn new<I, S>(segments: I) -> CoreResult<Self>
-    where
-        I: IntoIterator<Item = S>,
-        S: AsRef<str>,
-    {
-        let segments: Vec<String> =
-            segments.into_iter().map(|segment| segment.as_ref().to_string()).collect();
+    where I: IntoIterator<Item = S>, S: AsRef<str> {
+        let segments: Vec<String> = segments.into_iter().map(|s| s.as_ref().to_string()).collect();
         if segments.is_empty() {
             return Err(CoreError::Config("config path must not be empty".to_string()));
         }
@@ -43,34 +28,19 @@ impl ConfigPath {
         }
         Ok(Self(segments))
     }
-    pub fn segments(&self) -> &[String] {
-        &self.0
-    }
+    pub fn segments(&self) -> &[String] { &self.0 }
 }
-/// Pure, non-capturing semantic comparator attached to one restart-required path.
-///
-/// The first document is the active/base document; the second is the proposed/desired
-/// document. `Ok(true)` means the values at `path` are equivalent for restart purposes, so a
-/// raw representation difference is applied instead of becoming pending. Implementations must
-/// be deterministic, path-local, capture no state, perform no I/O, and return value-free errors
-/// (`CORE-API-07`, `CORE-INV-07`).
-pub type ConfigComparator =
-    fn(&ConfigDocument, &ConfigDocument, &ConfigPath) -> CoreResult<bool>;
+/// Pure path-local comparator: `(active, desired, path) -> equivalent?` (`CORE-API-07`, `CORE-INV-07`).
+pub type ConfigComparator = fn(&ConfigDocument, &ConfigDocument, &ConfigPath) -> CoreResult<bool>;
 const CONFIG_SOURCE: &str = "rcode-core";
-/// Immutable configuration snapshot; the initial snapshot is version 1 and commits bump it.
 #[derive(Clone)]
 pub struct ConfigSnapshot {
-    pub version: u64,
-    pub updated_at_ms: u64,
-    document: ConfigDocument,
+    pub version: u64, pub updated_at_ms: u64, document: ConfigDocument,
 }
-/// `Debug` renders only `version`/`updated_at_ms` and never the raw document (`CTR-INV-06`).
 impl fmt::Debug for ConfigSnapshot {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ConfigSnapshot")
-            .field("version", &self.version)
-            .field("updated_at_ms", &self.updated_at_ms)
-            .finish()
+        f.debug_struct("ConfigSnapshot").field("version", &self.version)
+            .field("updated_at_ms", &self.updated_at_ms).finish()
     }
 }
 impl ConfigSnapshot {
@@ -79,7 +49,6 @@ impl ConfigSnapshot {
     }
     pub fn version(&self) -> u64 { self.version }
     pub fn document(&self) -> &ConfigDocument { &self.document }
-    /// Deserializes a named section, returning `Ok(None)` when the namespace is absent.
     pub fn section<T: DeserializeOwned>(&self, namespace: &str) -> CoreResult<Option<T>> {
         match self.document.get(namespace) {
             None => Ok(None),
@@ -95,93 +64,51 @@ impl ConfigSnapshot {
         self.document.get(namespace)
     }
 }
-/// Payload of the atomic-reload validation pass (`CORE-API-07`).
-/// `Debug` inherits the safe `ConfigSnapshot` rendering for `current`/`candidate` (`CTR-INV-06`).
 #[derive(Debug, Clone)]
 pub struct ConfigValidationPayload {
-    pub current: Arc<ConfigSnapshot>,
-    pub candidate: Arc<ConfigSnapshot>,
-    pub changed_sections: Vec<String>,
-    pub rejection_reason: Option<String>,
+    pub current: Arc<ConfigSnapshot>, pub candidate: Arc<ConfigSnapshot>,
+    pub changed_sections: Vec<String>, pub rejection_reason: Option<String>,
 }
 #[derive(Debug, Clone)]
 pub struct ConfigReloadedEvent {
-    pub previous_version: u64,
-    pub new_version: u64,
-    pub changed_sections: Vec<String>,
+    pub previous_version: u64, pub new_version: u64, pub changed_sections: Vec<String>,
 }
 #[derive(Debug, Clone)]
-pub struct ConfigReloadFailedEvent {
-    pub active_version: u64,
-    pub reason: String,
-}
-/// Value-free notification that the complete pending restart-required path set changed.
+pub struct ConfigReloadFailedEvent { pub active_version: u64, pub reason: String }
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ConfigRestartRequiredEvent {
-    /// Active snapshot version the pending paths are relative to.
-    pub version: u64,
-    /// Complete sorted set of registered paths whose desired values are comparator-non-equivalent
-    /// to the active snapshot.
-    pub pending_paths: Vec<ConfigPath>,
-}
+pub struct ConfigRestartRequiredEvent { pub version: u64, pub pending_paths: Vec<ConfigPath> }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum ConfigReloadStatus {
-    /// The effective document changed and no restart-required path is pending.
-    Applied,
-    /// At least one restart-required path is pending, whether or not the effective document changed.
-    Partial,
-    /// The effective document did not change and no restart-required path is pending.
-    Unchanged,
-}
+pub enum ConfigReloadStatus { Applied, Partial, Unchanged }
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct ConfigReloadOutcome {
-    pub status: ConfigReloadStatus,
-    pub version: u64,
-    pub pending_paths: Vec<ConfigPath>,
+    pub status: ConfigReloadStatus, pub version: u64, pub pending_paths: Vec<ConfigPath>,
 }
-/// Cooperative interactive-interrupt payload (`CORE-API-08`).
 #[derive(Debug, Clone)]
-pub struct InterruptSignalPayload {
-    pub count: u64,
-    pub handled_by: Option<String>,
-}
-/// Gatekeeper hook run at the end of `Engine::init` and before every hot-reload commit.
+pub struct InterruptSignalPayload { pub count: u64, pub handled_by: Option<String> }
 pub const HOOK_CONFIG_VALIDATE: HookKey<ConfigValidationPayload> =
     HookKey::new("config.validate", HookErrorPolicy::FailFast);
-/// Broadcast notification of a committed configuration snapshot.
 pub const TOPIC_CONFIG_RELOADED: EventTopic<ConfigReloadedEvent> =
     EventTopic::new("config.reloaded", DeliveryMode::Broadcast);
-/// Broadcast notification of a rejected configuration candidate.
 pub const TOPIC_CONFIG_RELOAD_FAILED: EventTopic<ConfigReloadFailedEvent> =
     EventTopic::new("config.reload.failed", DeliveryMode::Broadcast);
-/// Broadcast, value-free notification that the pending restart-required path set changed.
 pub const TOPIC_CONFIG_RESTART_REQUIRED: EventTopic<ConfigRestartRequiredEvent> =
     EventTopic::new("config.restart_required", DeliveryMode::Broadcast);
-/// Cooperative `SIGINT` / `Ctrl+C` delegation hook; `ShortCircuit` suppresses root shutdown.
 pub const HOOK_SIGNAL_INTERRUPT: HookKey<InterruptSignalPayload> =
     HookKey::new("signal.interrupt", HookErrorPolicy::FailFast);
-/// Service contract for extensions that reload configuration from their own source.
 #[async_trait::async_trait]
 pub trait ConfigReloader: Send + Sync {
     async fn reload_now(&self) -> CoreResult<ConfigReloadOutcome>;
 }
-/// Stable comparator ID of raw JSON deep equality with absence distinct from `null`.
 const EXACT_COMPARATOR_ID: &str = "core.exact";
 #[derive(Clone, Copy)]
-struct RegisteredComparator {
-    id: &'static str,
-    compare: ConfigComparator,
-}
+struct RegisteredComparator { id: &'static str, compare: ConfigComparator }
 #[derive(Clone)]
 struct RegisteredObserver {
-    id: &'static str,
-    callback: Arc<dyn Fn(&ConfigSnapshot, &ConfigSnapshot) + Send + Sync>,
+    id: &'static str, callback: Arc<dyn Fn(&ConfigSnapshot, &ConfigSnapshot) + Send + Sync>,
 }
 #[derive(Default)]
 struct StartupRegistry {
-    frozen: bool,
-    paths: BTreeMap<ConfigPath, RegisteredComparator>,
-    observers: Vec<RegisteredObserver>,
+    frozen: bool, paths: BTreeMap<ConfigPath, RegisteredComparator>, observers: Vec<RegisteredObserver>,
 }
 fn exact_comparator(
     active: &ConfigDocument,
@@ -191,29 +118,19 @@ fn exact_comparator(
     Ok(value_at(active, path.segments()) == value_at(desired, path.segments()))
 }
 struct ConfigStoreInner {
-    active: watch::Sender<Arc<ConfigSnapshot>>,
-    reload: Mutex<()>,
-    registry: StdMutex<StartupRegistry>,
-    pending: StdMutex<Vec<ConfigPath>>,
-    gate: StdRwLock<()>,
-    terminal: StdMutex<Option<(&'static str, u64)>>,
+    active: watch::Sender<Arc<ConfigSnapshot>>, reload: Mutex<()>, registry: StdMutex<StartupRegistry>,
+    pending: StdMutex<Vec<ConfigPath>>, gate: StdRwLock<()>, terminal: StdMutex<Option<(&'static str, u64)>>,
 }
-async fn validate_candidate(
-    scope: &Scope,
-    current: &Arc<ConfigSnapshot>,
-    candidate: &Arc<ConfigSnapshot>,
-) -> Result<Vec<String>, String> {
+async fn validate_candidate(scope: &Scope, current: &Arc<ConfigSnapshot>, candidate: &Arc<ConfigSnapshot>)
+    -> Result<Vec<String>, String> {
     let changed_sections = changed_sections(current.document(), candidate.document());
     let mut payload = ConfigValidationPayload {
-        current: Arc::clone(current),
-        candidate: Arc::clone(candidate),
-        changed_sections: changed_sections.clone(),
-        rejection_reason: None,
+        current: Arc::clone(current), candidate: Arc::clone(candidate),
+        changed_sections: changed_sections.clone(), rejection_reason: None,
     };
     match scope.hooks().trigger(&HOOK_CONFIG_VALIDATE, scope, &mut payload).await {
         Ok(HookOutcome::Continue) => Ok(changed_sections),
-        Ok(HookOutcome::ShortCircuit) => Err(payload
-            .rejection_reason
+        Ok(HookOutcome::ShortCircuit) => Err(payload.rejection_reason
             .unwrap_or_else(|| "configuration validation short-circuited".to_string())),
         Err(error) => Err(error.to_string()),
     }
@@ -221,6 +138,60 @@ async fn validate_candidate(
 #[derive(Clone)]
 pub struct ConfigStore {
     inner: Arc<ConfigStoreInner>,
+}
+/// Opaque authority bound to one fresh `ConfigStore`; not obtainable from an existing store (`CORE-API-07`).
+#[derive(Clone)]
+pub struct ConfigSourceAuthority {
+    store: Arc<ConfigStoreInner>,
+}
+impl ConfigSourceAuthority {
+    fn ensure_bound_to(&self, scope: &Scope) -> CoreResult<()> {
+        if Arc::ptr_eq(&self.store, &scope.config_store().inner) {
+            Ok(())
+        } else {
+            Err(CoreError::Config(
+                "configuration source authority is bound to a different config store".to_string(),
+            ))
+        }
+    }
+
+    /// Startup-only replacement of the initial document; silent, version-preserving, and
+    /// rejected with `ConfigStoreStartupClosed` after freeze.
+    pub fn replace_initial(&self, scope: &Scope, merged: ConfigDocument) -> CoreResult<()> {
+        self.ensure_bound_to(scope)?;
+        let store = scope.config_store();
+        let registry = lock_or_recover(&store.inner.registry);
+        if registry.frozen {
+            return Err(CoreError::ConfigStoreStartupClosed { operation: "replace_initial" });
+        }
+        let version = store.current().version;
+        store.inner.active.send_replace(Arc::new(ConfigSnapshot::new(version, merged)));
+        drop(registry);
+        Ok(())
+    }
+
+    /// Atomically reloads configuration under the reload mutex, deriving the effective
+    /// candidate and pending paths from registered restart-required comparators.
+    pub async fn propose_reload(
+        &self,
+        scope: &Scope,
+        desired: ConfigDocument,
+    ) -> CoreResult<ConfigReloadOutcome> {
+        self.propose_reload_with_snapshot(scope, desired)
+            .await
+            .map(|(outcome, _, _)| outcome)
+    }
+
+    /// Same transaction; returns the exact active snapshot selected inside it plus the exact
+    /// sorted pre-reversion comparator differences (including overlapping markers).
+    pub async fn propose_reload_with_snapshot(
+        &self,
+        scope: &Scope,
+        desired: ConfigDocument,
+    ) -> CoreResult<(ConfigReloadOutcome, Arc<ConfigSnapshot>, Vec<ConfigPath>)> {
+        self.ensure_bound_to(scope)?;
+        scope.config_store().propose_authorized(scope, desired).await
+    }
 }
 impl ConfigStore {
     /// Creates a startup-open store at version `1` (`CORE-API-07`).
@@ -236,6 +207,11 @@ impl ConfigStore {
                 terminal: StdMutex::new(None),
             }),
         }
+    }
+    pub(crate) fn new_with_source_authority(initial: ConfigDocument) -> (Self, ConfigSourceAuthority) {
+        let store = Self::new(initial);
+        let authority = ConfigSourceAuthority { store: Arc::clone(&store.inner) };
+        (store, authority)
     }
     pub fn current(&self) -> Arc<ConfigSnapshot> {
         Arc::clone(&self.inner.active.borrow())
@@ -345,60 +321,37 @@ impl ConfigStore {
         latch
             .map(|(observer_id, version)| CoreError::ConfigObserverPanicked { observer_id, version })
     }
-    /// Startup-only replacement of the initial document; keeps the version and emits no event.
-    pub fn replace_initial(&self, merged: ConfigDocument) -> CoreResult<()> {
-        let registry = lock_or_recover(&self.inner.registry);
-        if registry.frozen {
-            return Err(CoreError::ConfigStoreStartupClosed { operation: "replace_initial" });
-        }
-        let version = self.current().version;
-        self.inner.active.send_replace(Arc::new(ConfigSnapshot::new(version, merged)));
-        drop(registry);
-        Ok(())
-    }
-    /// Atomically reloads desired configuration under the reload mutex (`CORE-INV-05`, `CORE-INV-06`).
-    pub async fn propose_reload(
+    async fn propose_authorized(
         &self,
         scope: &Scope,
         desired: ConfigDocument,
-    ) -> CoreResult<ConfigReloadOutcome> {
-        self.propose_reload_with_snapshot(scope, desired)
-            .await
-            .map(|(outcome, _)| outcome)
+    ) -> CoreResult<(ConfigReloadOutcome, Arc<ConfigSnapshot>, Vec<ConfigPath>)> {
+        self.submit(scope, desired).await
     }
-    /// Same transaction as `propose_reload`; on success, returns the exact active snapshot
-    /// selected inside it, including when the effective document does not change.
-    pub async fn propose_reload_with_snapshot(
-        &self,
-        scope: &Scope,
-        desired: ConfigDocument,
-    ) -> CoreResult<(ConfigReloadOutcome, Arc<ConfigSnapshot>)> {
+    async fn submit(&self, scope: &Scope, desired: ConfigDocument)
+        -> CoreResult<(ConfigReloadOutcome, Arc<ConfigSnapshot>, Vec<ConfigPath>)> {
         let _serialized = self.inner.reload.lock().await;
-        if let Some(error) = self.terminal_error() {
-            return Err(error);
-        }
+        if let Some(error) = self.terminal_error() { return Err(error); }
         let registered = {
             let registry = lock_or_recover(&self.inner.registry);
-            if !registry.frozen {
-                return Err(CoreError::ConfigStoreNotReady);
-            }
+            if !registry.frozen { return Err(CoreError::ConfigStoreNotReady); }
             registry.paths.clone()
         };
         let current = self.current();
+        let previous_pending = self.pending_restart_paths();
         let desired = Arc::new(ConfigSnapshot::new(current.version + 1, desired));
-        // `CORE-INV-05`: validate the full desired candidate before evaluating any comparator.
         let desired_sections = match validate_candidate(scope, &current, &desired).await {
             Ok(sections) => sections,
             Err(reason) => return self.reject(scope, current.version, reason).await,
         };
-        let revert = match evaluate_comparators(current.document(), desired.document(), &registered) {
+        let comparator_differences = match evaluate_comparators(current.document(), desired.document(), &registered) {
             Ok(paths) => paths,
             Err(reason) => return self.reject(scope, current.version, reason).await,
         };
-        let (effective, changed_sections) = if revert.is_empty() {
+        let (effective, changed_sections) = if comparator_differences.is_empty() {
             (Arc::clone(&desired), desired_sections)
         } else {
-            let document = revert_pending(desired.document(), current.document(), &revert);
+            let document = revert_pending(desired.document(), current.document(), &comparator_differences);
             if &document == desired.document() {
                 (Arc::clone(&desired), desired_sections)
             } else {
@@ -409,57 +362,40 @@ impl ConfigStore {
                 }
             }
         };
-        // Recompute pending paths against the prospective new active document (`CORE-INV-05`).
-        let pending =
-            match evaluate_comparators(effective.document(), desired.document(), &registered) {
-                Ok(paths) => paths,
-                Err(reason) => return self.reject(scope, current.version, reason).await,
-            };
-        let previous_pending = self.pending_restart_paths();
+        let pending = match evaluate_comparators(effective.document(), desired.document(), &registered) {
+            Ok(paths) => paths,
+            Err(reason) => return self.reject(scope, current.version, reason).await,
+        };
         let pending_changed = previous_pending != pending;
         let effective_changed = effective.document() != current.document();
         let version = if effective_changed { desired.version } else { current.version };
-        let snapshot =
-            if effective_changed { Arc::clone(&effective) } else { Arc::clone(&current) };
+        let snapshot = if effective_changed { Arc::clone(&effective) } else { Arc::clone(&current) };
         let mut panicked = None;
         if effective_changed {
             let observers = lock_or_recover(&self.inner.registry).observers.clone();
-            let gate =
-                self.inner.gate.write().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let gate = self.inner.gate.write().unwrap_or_else(|poisoned| poisoned.into_inner());
             self.inner.active.send_replace(Arc::clone(&effective));
             *lock_or_recover(&self.inner.pending) = pending.clone();
             for observer in &observers {
                 let call = AssertUnwindSafe(|| (observer.callback.as_ref())(&current, &effective));
                 if std::panic::catch_unwind(call).is_err() {
-                    // Deliberately drop the panic payload: never format, log, or return it.
+                    // Drop the panic payload; terminal latch records only ID/version.
                     *lock_or_recover(&self.inner.terminal) = Some((observer.id, version));
-                    // Never a graceful request: a terminal panic must skip checkpointing.
                     scope.request_forced_shutdown();
                     panicked = Some((observer.id, version));
                     break;
                 }
             }
             drop(gate);
-            self.publish(
-                scope,
-                &TOPIC_CONFIG_RELOADED,
-                ConfigReloadedEvent {
-                    previous_version: current.version,
-                    new_version: version,
-                    changed_sections,
-                },
-            )
-            .await;
+            self.publish(scope, &TOPIC_CONFIG_RELOADED, ConfigReloadedEvent {
+                previous_version: current.version, new_version: version, changed_sections,
+            }).await;
         } else {
             *lock_or_recover(&self.inner.pending) = pending.clone();
         }
         if pending_changed {
-            self.publish(
-                scope,
-                &TOPIC_CONFIG_RESTART_REQUIRED,
-                ConfigRestartRequiredEvent { version, pending_paths: pending.clone() },
-            )
-            .await;
+            self.publish(scope, &TOPIC_CONFIG_RESTART_REQUIRED,
+                ConfigRestartRequiredEvent { version, pending_paths: pending.clone() }).await;
         }
         if let Some((observer_id, version)) = panicked {
             return Err(CoreError::ConfigObserverPanicked { observer_id, version });
@@ -469,7 +405,7 @@ impl ConfigStore {
             (true, true) => ConfigReloadStatus::Applied,
             (false, true) => ConfigReloadStatus::Unchanged,
         };
-        Ok((ConfigReloadOutcome { status, version, pending_paths: pending }, snapshot))
+        Ok((ConfigReloadOutcome { status, version, pending_paths: pending }, snapshot, comparator_differences))
     }
     async fn reject<T>(
         &self,

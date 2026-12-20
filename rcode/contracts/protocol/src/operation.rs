@@ -113,6 +113,8 @@ pub mod operation_message_kinds {
     pub const CONFIG_UNSET: &'static str = "config.unset";
     pub const CONFIG_SAVE: &'static str = "config.save";
     pub const CONFIG_EXTENSION_CONFLICT: &'static str = "config.extension.conflict";
+    pub const CONFIG_EXTENSION_RESTART_REJECTED: &'static str =
+        "config.extension.restart_rejected";
     pub const SUBAGENT_FAILED: &'static str = "subagent.failed";
     pub const SUBAGENT_CANCELLED: &'static str = "subagent.cancelled";
     pub const SUBAGENT_MAX_ITERATIONS: &'static str = "subagent.max_iterations";

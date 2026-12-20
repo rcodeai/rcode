@@ -377,7 +377,7 @@ async fn hot_reload_updates_policy_and_rejects_invalid_candidates() {
     let workspace = temp.path().join("workspace");
     std::fs::create_dir(&workspace).expect("workspace dir");
 
-    let root = Scope::new_root(config_document(section_with(
+    let (root, authority) = Scope::new_root_with_config_source(config_document(section_with(
         &workspace,
         json!({ "max_output_bytes": 4_096 }),
     )));
@@ -397,13 +397,13 @@ async fn hot_reload_updates_policy_and_rejects_invalid_candidates() {
     assert!(!before[0].truncated);
     assert_eq!(before[0].output.len(), 1_000);
 
-    let mut run = PinnedRun::start(&extension, &root);
+    let mut run = PinnedRun::start(&extension, &root, &authority);
 
     let invalid = config_document(section_with(
         &workspace,
         json!({ "default_timeout_ms": 10 }),
     ));
-    assert!(root.config_store().propose_reload(&root, invalid).await.is_err());
+    assert!(authority.propose_reload(&root, invalid).await.is_err());
     assert_eq!(workspace_policy(&root).max_output_bytes, 4_096);
 
     let valid = config_document(section_with(
@@ -432,12 +432,13 @@ async fn hot_reload_widens_and_narrows_workspace_root() {
     std::fs::create_dir_all(&inner).expect("workspace dirs");
     std::fs::write(outer.join("wide.txt"), "wide").expect("fixture file");
 
-    let root = Scope::new_root(config_document(section(&inner)));
+    let (root, authority) =
+        Scope::new_root_with_config_source(config_document(section(&inner)));
     let extension = init(&root).await;
     root.config_store()
         .freeze_startup()
         .expect("freeze startup configuration");
-    let mut run = PinnedRun::start(&extension, &root);
+    let mut run = PinnedRun::start(&extension, &root, &authority);
     let caller = caller(&root);
     let target = outer.join("wide.txt").to_string_lossy().into_owned();
 
@@ -487,12 +488,13 @@ async fn hot_reload_adds_and_removes_allowed_commands() {
     let workspace = temp.path().join("workspace");
     std::fs::create_dir(&workspace).expect("workspace dir");
 
-    let root = Scope::new_root(config_document(section(&workspace)));
+    let (root, authority) =
+        Scope::new_root_with_config_source(config_document(section(&workspace)));
     let extension = init(&root).await;
     root.config_store()
         .freeze_startup()
         .expect("freeze startup configuration");
-    let mut run = PinnedRun::start(&extension, &root);
+    let mut run = PinnedRun::start(&extension, &root, &authority);
     let caller = caller(&root);
 
     let denied = execute(

@@ -7,8 +7,9 @@ description = "Typed owner configuration facts and presentation contract for rco
 
 [features]
 default = []
-editor = ["dep:rcode-protocol"]
+editor = ["dep:rcode-protocol", "dep:toml_edit"]
 
 [dependencies]
 rcode-core = { path = "../../core" }
 rcode-protocol = { path = "../protocol", optional = true }
+toml_edit = { workspace = true, optional = true, features = ["parse"] }

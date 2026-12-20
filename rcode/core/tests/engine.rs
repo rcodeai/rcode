@@ -7,9 +7,9 @@
 use async_trait::async_trait;
 use rcode_core::{
     BoxFuture, CheckpointBackend, CheckpointParticipation, ConfigDocument, ConfigPath,
-    ConfigReloadStatus, ConfigValidationPayload, CoreError, CoreResult, Engine, EngineBuilder,
-    Extension, ExtensionRegistry, HookOutcome, InMemoryCheckpointBackend, Scope, StateKey,
-    HOOK_CONFIG_VALIDATE,
+    ConfigReloadStatus, ConfigSourceAuthority, ConfigValidationPayload, CoreError, CoreResult,
+    Engine, EngineBuilder, Extension, ExtensionRegistry, HookOutcome, InMemoryCheckpointBackend,
+    Scope, StateKey, HOOK_CONFIG_VALIDATE,
 };
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -126,6 +126,71 @@ impl Extension for ProbeExtension {
 
     async fn shutdown(&self, _scope: &Scope) -> CoreResult<()> {
         record(&self.log, format!("shutdown:{}", self.label));
+        Ok(())
+    }
+}
+
+struct ConfigSourceCarrier {
+    name: &'static str,
+    log: Log,
+    authority: Arc<Mutex<Option<ConfigSourceAuthority>>>,
+    restart_path: Option<ConfigPath>,
+}
+
+impl ConfigSourceCarrier {
+    fn new(
+        name: &'static str,
+        log: &Log,
+    ) -> (Self, Arc<Mutex<Option<ConfigSourceAuthority>>>) {
+        let authority = Arc::new(Mutex::new(None));
+        (
+            Self {
+                name,
+                log: Arc::clone(log),
+                authority: Arc::clone(&authority),
+                restart_path: None,
+            },
+            authority,
+        )
+    }
+
+    fn declaring(mut self, path: ConfigPath) -> Self {
+        self.restart_path = Some(path);
+        self
+    }
+}
+
+#[async_trait]
+impl Extension for ConfigSourceCarrier {
+    fn name(&self) -> &str {
+        self.name
+    }
+
+    fn checkpoint_participation(&self) -> CheckpointParticipation {
+        CheckpointParticipation::Stateless
+    }
+
+    fn bind_config_source(&self, authority: ConfigSourceAuthority) -> CoreResult<()> {
+        record(&self.log, format!("bind:{}", self.name));
+        let mut slot = self.authority.lock().expect("authority slot poisoned");
+        if slot.is_some() {
+            return Err(CoreError::Config("source authority already bound".to_string()));
+        }
+        *slot = Some(authority);
+        Ok(())
+    }
+
+    async fn init(&self, scope: &Scope) -> CoreResult<()> {
+        let bound = self.authority.lock().expect("authority slot poisoned").is_some();
+        record(&self.log, format!("init:{}:bound:{bound}", self.name));
+        if let Some(path) = &self.restart_path {
+            scope.config_store().declare_restart_required(path.clone())?;
+        }
+        Ok(())
+    }
+
+    async fn shutdown(&self, _scope: &Scope) -> CoreResult<()> {
+        record(&self.log, format!("shutdown:{}", self.name));
         Ok(())
     }
 }
@@ -845,6 +910,7 @@ async fn startup_validation_rejection_rolls_back_every_extension() {
 async fn startup_freezes_registry_after_validation_before_post_init() {
     let log = log();
     let declared = ConfigPath::new(["server", "port"]).unwrap();
+    let (carrier, authority_slot) = ConfigSourceCarrier::new("source", &log);
     let engine = builder()
         .register(RegistrarExtension {
             name: "registrar",
@@ -859,6 +925,9 @@ async fn startup_freezes_registry_after_validation_before_post_init() {
             propagate: false,
         })
         .unwrap()
+        .register(carrier)
+        .unwrap()
+        .with_config_source_coordinator("source")
         .build()
         .unwrap();
     let engine = with_backend(engine);
@@ -886,11 +955,106 @@ async fn startup_freezes_registry_after_validation_before_post_init() {
         "the rejected post-init declaration leaves the frozen registry unchanged"
     );
 
+    let authority = authority_slot
+        .lock()
+        .expect("authority slot poisoned")
+        .clone()
+        .expect("selected coordinator received the source authority");
+    assert!(root.service::<ConfigSourceAuthority>().is_none(), "authority stays private");
     let mut desired = ConfigDocument::new();
     desired.insert("server".to_string(), serde_json::json!({ "port": 2 }));
-    let outcome = root.config_store().propose_reload(&root, desired).await.unwrap();
+    let outcome = authority.propose_reload(&root, desired).await.unwrap();
     assert_eq!(outcome.status, ConfigReloadStatus::Partial);
     assert_eq!(outcome.pending_paths, vec![declared]);
+    engine.shutdown().await.unwrap();
+}
+
+#[test]
+fn build_rejects_invalid_config_source_coordinator_selection() {
+    let log = log();
+    let missing = builder()
+        .register(ProbeExtension::new("probe", "probe", &log))
+        .unwrap()
+        .with_config_source_coordinator("ghost")
+        .build();
+    match missing {
+        Err(CoreError::ExtensionNotFound(name)) => assert_eq!(name, "ghost"),
+        Err(other) => panic!("expected ExtensionNotFound, got {other}"),
+        Ok(_) => panic!("missing coordinator target was accepted"),
+    }
+
+    let duplicate = builder()
+        .register(ProbeExtension::new("probe", "probe", &log))
+        .unwrap()
+        .with_config_source_coordinator("probe")
+        .with_config_source_coordinator("probe")
+        .build();
+    assert!(matches!(duplicate, Err(CoreError::Config(_))));
+
+    let unsupported = builder()
+        .register(ProbeExtension::new("probe", "probe", &log))
+        .unwrap()
+        .with_config_source_coordinator("probe")
+        .build();
+    assert!(matches!(unsupported, Err(CoreError::Config(_))));
+    assert!(entries(&log).is_empty(), "failed construction never runs init");
+}
+
+#[tokio::test]
+async fn engine_builder_binds_source_authority_privately_before_init() {
+    let log = log();
+    let declared = ConfigPath::new(["restart"]).unwrap();
+    let (carrier, authority_slot) = ConfigSourceCarrier::new("source", &log);
+    let carrier = carrier.declaring(declared.clone());
+    let engine = builder()
+        .register(carrier)
+        .unwrap()
+        .with_config_source_coordinator("source")
+        .build()
+        .unwrap();
+    let engine = with_backend(engine);
+    let root = engine.root_scope();
+    assert_eq!(entries(&log), vec!["bind:source"], "binding occurs during build before init");
+    assert!(root.service::<ConfigSourceAuthority>().is_none(), "authority is never a service");
+
+    engine.init().await.unwrap();
+    let sequence = entries(&log);
+    assert_eq!(
+        ordered(&sequence, "init:"),
+        vec!["init:source:bound:true"],
+        "bind precedes init"
+    );
+    assert!(root.service::<ConfigSourceAuthority>().is_none());
+
+    let authority = authority_slot
+        .lock()
+        .expect("authority slot poisoned")
+        .clone()
+        .expect("coordinator received the bound authority");
+    let mut desired = ConfigDocument::new();
+    desired.insert("restart".to_string(), serde_json::json!(2));
+    desired.insert("hot".to_string(), serde_json::json!(1));
+    let outcome = authority.propose_reload(&root, desired).await.unwrap();
+    assert_eq!(outcome.status, ConfigReloadStatus::Partial);
+    assert_eq!(outcome.pending_paths, vec![declared]);
+    assert_eq!(root.config().raw_section("hot"), Some(&serde_json::json!(1)));
+    assert_eq!(root.config().raw_section("restart"), None);
+    engine.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn no_coordinator_selection_grants_no_source_authority() {
+    let log = log();
+    let (carrier, authority_slot) = ConfigSourceCarrier::new("source", &log);
+    let engine = builder().register(carrier).unwrap().build().unwrap();
+    let engine = with_backend(engine);
+    let root = engine.root_scope();
+    assert!(root.service::<ConfigSourceAuthority>().is_none());
+    engine.init().await.unwrap();
+    assert!(
+        authority_slot.lock().expect("authority slot poisoned").is_none(),
+        "unselected extension receives no authority"
+    );
     engine.shutdown().await.unwrap();
 }
 
@@ -898,6 +1062,7 @@ async fn startup_freezes_registry_after_validation_before_post_init() {
 async fn failed_startup_validation_leaves_registry_unfrozen() {
     let log = log();
     let declared = ConfigPath::new(["server", "port"]).unwrap();
+    let (carrier, authority_slot) = ConfigSourceCarrier::new("source", &log);
     let engine = builder()
         .register(RegistrarExtension {
             name: "registrar",
@@ -907,6 +1072,9 @@ async fn failed_startup_validation_leaves_registry_unfrozen() {
         .unwrap()
         .register(ValidatorExtension::rejecting("validator", &log))
         .unwrap()
+        .register(carrier)
+        .unwrap()
+        .with_config_source_coordinator("source")
         .build()
         .unwrap();
     let engine = with_backend(engine);
@@ -919,8 +1087,13 @@ async fn failed_startup_validation_leaves_registry_unfrozen() {
     let root = engine.root_scope();
     assert!(!root.config_store().is_startup_frozen());
     assert_eq!(root.config_store().restart_required_paths(), vec![declared]);
+    let authority = authority_slot
+        .lock()
+        .expect("authority slot poisoned")
+        .clone()
+        .expect("selected coordinator received the source authority");
     assert!(matches!(
-        root.config_store().propose_reload(&root, ConfigDocument::new()).await.unwrap_err(),
+        authority.propose_reload(&root, ConfigDocument::new()).await.unwrap_err(),
         CoreError::ConfigStoreNotReady
     ));
     match engine.run().await {
@@ -935,9 +1108,13 @@ async fn failed_startup_validation_leaves_registry_unfrozen() {
 #[tokio::test]
 async fn engine_freezes_empty_registry_and_allows_reload() {
     let log = log();
+    let (carrier, authority_slot) = ConfigSourceCarrier::new("source", &log);
     let engine = builder()
         .register(ProbeExtension::new("solo", "solo", &log))
         .unwrap()
+        .register(carrier)
+        .unwrap()
+        .with_config_source_coordinator("source")
         .build()
         .unwrap();
     let engine = with_backend(engine);
@@ -946,9 +1123,14 @@ async fn engine_freezes_empty_registry_and_allows_reload() {
     let root = engine.root_scope();
     assert!(root.config_store().is_startup_frozen());
     assert!(root.config_store().restart_required_paths().is_empty());
+    let authority = authority_slot
+        .lock()
+        .expect("authority slot poisoned")
+        .clone()
+        .expect("selected coordinator received the source authority");
     let mut desired = ConfigDocument::new();
     desired.insert("value".to_string(), serde_json::json!(1));
-    let outcome = root.config_store().propose_reload(&root, desired).await.unwrap();
+    let outcome = authority.propose_reload(&root, desired).await.unwrap();
     assert_eq!(outcome.status, ConfigReloadStatus::Applied);
     assert_eq!(outcome.version, 2);
     engine.shutdown().await.unwrap();

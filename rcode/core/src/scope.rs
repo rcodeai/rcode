@@ -1,7 +1,7 @@
 //! Hierarchical `Scope` tree: typed services, local/inherited state, and cancellation.
 //!
 //! Spec: CORE-API-03, CORE-INV-03, CORE-INV-04, CTR-INV-01, CTR-INV-03
-use crate::config::{ConfigDocument, ConfigSnapshot, ConfigStore};
+use crate::config::{ConfigDocument, ConfigSnapshot, ConfigSourceAuthority, ConfigStore};
 use crate::error::{CoreError, CoreResult};
 use crate::events::EventBus;
 use crate::hooks::HookRegistry;
@@ -24,16 +24,13 @@ fn next_scope_id() -> ScopeId { ScopeId(NEXT_SCOPE_ID.fetch_add(1, Ordering::Rel
 fn state_type_mismatch<T>(name: &'static str) -> CoreError {
     CoreError::StateTypeMismatch { key: name.to_string(), expected: type_name::<T>() }
 }
-struct StateEntry {
-    value: Box<dyn Any + Send + Sync>,
-}
 /// One immutable tree node; children keep their ancestors alive for inherited lookups.
 struct ScopeNode {
     id: ScopeId,
     parent: Option<Arc<ScopeNode>>,
     lineage: Arc<[ScopeId]>,
     services: Mutex<HashMap<TypeId, Box<dyn Any + Send + Sync>>>,
-    state: Mutex<HashMap<&'static str, StateEntry>>,
+    state: Mutex<HashMap<&'static str, Box<dyn Any + Send + Sync>>>,
     event_bus: EventBus,
     hooks: HookRegistry,
     config_store: ConfigStore,
@@ -43,25 +40,28 @@ struct ScopeNode {
 }
 /// Cheap-to-clone execution handle into a hierarchical microkernel scope (`CORE-API-03`).
 #[derive(Clone)]
-pub struct Scope {
-    node: Arc<ScopeNode>,
-}
+pub struct Scope { node: Arc<ScopeNode> }
 impl Scope {
     /// Standalone root scope with fresh primitives, usable without an `Engine` (`CTR-INV-07`).
     /// Its `ConfigStore` starts startup-open; standalone users must call
-    /// `config_store().freeze_startup()` after installing and declaring startup configuration
-    /// to enable `propose_reload`.
+    /// `config_store().freeze_startup()` after startup setup. Use
+    /// `new_root_with_config_source` to obtain the paired authority for configuration writes.
     pub fn new_root(initial_config: ConfigDocument) -> Self {
+        Self::root_with_store(ConfigStore::new(initial_config))
+    }
+    /// Standalone root plus the private source authority bound to its fresh store (`CORE-API-03`, `CORE-API-07`).
+    pub fn new_root_with_config_source(initial_config: ConfigDocument) -> (Self, ConfigSourceAuthority) {
+        let (store, authority) = ConfigStore::new_with_source_authority(initial_config);
+        (Self::root_with_store(store), authority)
+    }
+    fn root_with_store(config_store: ConfigStore) -> Self {
         let id = next_scope_id();
-        Self {
-            node: Arc::new(ScopeNode {
-                id, parent: None, lineage: Arc::from([id]),
-                services: Mutex::new(HashMap::new()), state: Mutex::new(HashMap::new()),
-                event_bus: EventBus::new(), hooks: HookRegistry::new(),
-                config_store: ConfigStore::new(initial_config),
-                pinned_config: None, token: CancellationToken::new(), shutdown: CancellationToken::new(),
-            }),
-        }
+        Self { node: Arc::new(ScopeNode {
+            id, parent: None, lineage: Arc::from([id]),
+            services: Mutex::new(HashMap::new()), state: Mutex::new(HashMap::new()),
+            event_bus: EventBus::new(), hooks: HookRegistry::new(), config_store,
+            pinned_config: None, token: CancellationToken::new(), shutdown: CancellationToken::new(),
+        }) }
     }
     fn fork_inner(&self, pinned_config: Option<Arc<ConfigSnapshot>>) -> Self {
         let parent = Arc::clone(&self.node);
@@ -69,15 +69,14 @@ impl Scope {
         let mut lineage = Vec::with_capacity(parent.lineage.len() + 1);
         lineage.extend_from_slice(&parent.lineage);
         lineage.push(id);
-        Self {
-            node: Arc::new(ScopeNode {
-                id, parent: Some(Arc::clone(&self.node)), lineage: Arc::from(lineage),
-                services: Mutex::new(HashMap::new()), state: Mutex::new(HashMap::new()),
-                event_bus: parent.event_bus.clone(), hooks: parent.hooks.clone(),
-                config_store: parent.config_store.clone(),
-                pinned_config, token: parent.token.child_token(), shutdown: parent.shutdown.clone(),
-            }),
-        }
+        let node = ScopeNode {
+            id, parent: Some(Arc::clone(&self.node)), lineage: Arc::from(lineage),
+            services: Mutex::new(HashMap::new()), state: Mutex::new(HashMap::new()),
+            event_bus: parent.event_bus.clone(), hooks: parent.hooks.clone(),
+            config_store: parent.config_store.clone(), pinned_config,
+            token: parent.token.child_token(), shutdown: parent.shutdown.clone(),
+        };
+        Self { node: Arc::new(node) }
     }
     /// Forks a child with an independent local state map and a derived child token.
     pub fn fork(&self) -> Scope { self.fork_inner(None) }
@@ -92,8 +91,7 @@ impl Scope {
     pub fn config_store(&self) -> &ConfigStore { &self.node.config_store }
     /// Pinned snapshot if this scope or an ancestor pinned one, else the latest active snapshot.
     pub fn config(&self) -> Arc<ConfigSnapshot> {
-        self.ancestors()
-            .find_map(|node| node.pinned_config.as_ref().map(Arc::clone))
+        self.ancestors().find_map(|node| node.pinned_config.as_ref().map(Arc::clone))
             .unwrap_or_else(|| self.node.config_store.current())
     }
     /// Hierarchical cancellation token (`CTR-INV-01`).
@@ -117,10 +115,7 @@ impl Scope {
     /// Registers a typed read-only capability; `T` may be `?Sized`, so `dyn Trait` works too.
     ///
     /// Slots are keyed by `TypeId::of::<Arc<T>>()`; children shadow ancestors (`CTR-API-01`).
-    pub fn register_service<T: ?Sized + Send + Sync + 'static>(
-        &self,
-        service: Arc<T>,
-    ) -> CoreResult<()> {
+    pub fn register_service<T: ?Sized + Send + Sync + 'static>(&self, service: Arc<T>) -> CoreResult<()> {
         let mut services = lock_or_recover(&self.node.services);
         let key = TypeId::of::<Arc<T>>();
         if services.contains_key(&key) {
@@ -142,9 +137,7 @@ impl Scope {
         T: ?Sized + Send + Sync + 'static,
         F: FnOnce() -> Arc<T>,
     {
-        if let Some(service) = self.find_service::<T>() {
-            return service;
-        }
+        if let Some(service) = self.find_service::<T>() { return service; }
         let created = init();
         let mut services = lock_or_recover(&self.node.services);
         match services.entry(TypeId::of::<Arc<T>>()) {
@@ -164,23 +157,18 @@ impl Scope {
         self.find_service::<T>().ok_or_else(|| CoreError::ServiceMissing(type_name::<T>()))
     }
     pub fn set_local<T: Send + Sync + 'static>(&self, key: &StateKey<T>, value: T) {
-        lock_or_recover(&self.node.state)
-            .insert(key.name(), StateEntry { value: Box::new(value) });
+        lock_or_recover(&self.node.state).insert(key.name(), Box::new(value));
     }
     pub fn get_local<T: Clone + Send + Sync + 'static>(
-        &self,
-        key: &StateKey<T>,
+        &self, key: &StateKey<T>,
     ) -> CoreResult<Option<T>> {
         read_state::<T>(&self.node, key.name())
     }
     pub fn get_inherited<T: Clone + Send + Sync + 'static>(
-        &self,
-        key: &StateKey<T>,
+        &self, key: &StateKey<T>,
     ) -> CoreResult<Option<T>> {
         for node in self.ancestors() {
-            if let Some(value) = read_state::<T>(node, key.name())? {
-                return Ok(Some(value));
-            }
+            if let Some(value) = read_state::<T>(node, key.name())? { return Ok(Some(value)); }
         }
         Ok(None)
     }
@@ -191,45 +179,30 @@ impl Scope {
         F: FnOnce(&mut T) -> R,
     {
         let mut state = lock_or_recover(&self.node.state);
-        let entry = match state.get_mut(key.name()) {
-            None => return Ok(None),
-            Some(entry) => entry,
-        };
-        entry
-            .value
-            .downcast_mut::<T>()
-            .map(|value| Some(update(value)))
+        let Some(value) = state.get_mut(key.name()) else { return Ok(None); };
+        value.downcast_mut::<T>().map(|value| Some(update(value)))
             .ok_or_else(|| state_type_mismatch::<T>(key.name()))
     }
     pub fn remove_local<T: Send + Sync + 'static>(
-        &self,
-        key: &StateKey<T>,
+        &self, key: &StateKey<T>,
     ) -> CoreResult<Option<T>> {
         let mut state = lock_or_recover(&self.node.state);
         match state.entry(key.name()) {
             Entry::Vacant(_) => Ok(None),
-            Entry::Occupied(entry) if entry.get().value.downcast_ref::<T>().is_none() => {
+            Entry::Occupied(entry) if entry.get().downcast_ref::<T>().is_none() => {
                 Err(state_type_mismatch::<T>(key.name()))
             }
             Entry::Occupied(entry) => {
-                Ok(entry.remove().value.downcast::<T>().ok().map(|value| *value))
+                Ok(entry.remove().downcast::<T>().ok().map(|value| *value))
             }
         }
     }
 }
 fn read_state<T: Clone + Send + Sync + 'static>(
-    node: &ScopeNode,
-    name: &'static str,
+    node: &ScopeNode, name: &'static str,
 ) -> CoreResult<Option<T>> {
     let state = lock_or_recover(&node.state);
-    let entry = match state.get(name) {
-        None => return Ok(None),
-        Some(entry) => entry,
-    };
-    entry
-        .value
-        .downcast_ref::<T>()
-        .cloned()
-        .map(Some)
+    let Some(value) = state.get(name) else { return Ok(None); };
+    value.downcast_ref::<T>().cloned().map(Some)
         .ok_or_else(|| state_type_mismatch::<T>(name))
 }

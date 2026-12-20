@@ -2,7 +2,7 @@
 //!
 //! The loader is schema-agnostic (`CFG-EXC-01`): it discovers a TOML file through fixed
 //! external selectors, merges preset defaults, preset overrides, and configured environment
-//! overrides, installs the initial snapshot through `ConfigStore::replace_initial`, and
+//! overrides, installs the initial snapshot through `ConfigSourceAuthority::replace_initial`, and
 //! drives native filesystem, `SIGHUP`, and programmatic reloads through the core two-phase
 //! transaction (`CFG-API-01..07`, `CFG-EXC-02..04`, `CTR-INV-04`, `CTR-INV-06`, `CTR-INV-07`).
 //! Configuration is startup-derived and never checkpointed; `StopIngress` seals watcher,
@@ -32,8 +32,8 @@ mod tests;
 use async_trait::async_trait;
 use rcode_core::{
     CheckpointParticipation, ConfigDocument, ConfigPath, ConfigReloadFailedEvent,
-    ConfigReloadOutcome, ConfigReloader, ConfigResolutionContext, ConfigValidationPayload,
-    CoreError, CoreResult, Extension, ConfigReloadStatus,
+    ConfigReloadOutcome, ConfigReloader, ConfigResolutionContext, ConfigSourceAuthority,
+    ConfigValidationPayload, CoreError, CoreResult, Extension, ConfigReloadStatus,
     HookOutcome, PathExpansion, PathResolver, QuiescePhase, Scope, HOOK_CONFIG_VALIDATE,
     TOPIC_CONFIG_RELOAD_FAILED,
 };
@@ -43,13 +43,11 @@ use rcode_config_contract::{
 };
 use overrides::Overrides;
 use rcode_config_contract::{BindingRegistry, OwnerRegistration, CONFIG_CONTRACT_PRESENTATION};
-use rcode_command_contract::reload_command_spec;
 use rcode_protocol::{
-    operation_message_kinds, topics, ActivityStatus, CommandContext, CommandFeedback,
-    CommandInvocation, CommandKind, CommandOutput, CommandRegistry, CommandSpec, CommandTerminal,
-    OperationContext, OperationIdIssuer, OperationMessage, OperationReloader, OperationResult,
-    OperationSource, ReloadTerminalStatus, SafeReloadFailure, SessionId, SharedCommand,
-    StatusBarItemProvider, StatusBarRegistry,
+    operation_message_kinds, topics, ActivityStatus, OperationContext, OperationIdIssuer,
+    OperationMessage, OperationReloader, OperationResult, OperationSource,
+    ReloadTerminalStatus, SafeReloadFailure, SessionId, StatusBarItemProvider,
+    StatusBarRegistry,
 };
 use serde::{Deserialize, Serialize};
 use std::io::Write;
@@ -278,6 +276,9 @@ struct LoaderState {
     /// Root scope captured during `init` so the registered `ConfigReloader` service can
     /// run the same two-phase transaction as watcher/SIGHUP reloads (`CFG-API-03`).
     scope: Option<Scope>,
+    /// Private source/editor submission authority bound once before initialization
+    /// (`CORE-API-07`, `CFG-API-10`).
+    source_authority: Option<ConfigSourceAuthority>,
     /// Immutable home facts sampled once during `init` and shared with validation/reloads.
     resolution_context: Option<Arc<ConfigResolutionContext>>,
     /// Resolved active file; fixed for the process lifetime of the extension.
@@ -507,6 +508,9 @@ fn extension_override_failure(
         CoreError::Config(reason) if reason.contains("invalid extension override path") => {
             "an extension override field path is invalid"
         }
+        CoreError::Config(reason) if reason.contains("restart-required") => {
+            "extension overrides cannot modify restart-required configuration fields after startup"
+        }
         CoreError::Config(reason) if reason.contains("invalid extension override") => {
             "an extension override is invalid"
         }
@@ -611,33 +615,79 @@ fn safe_reload_failure(error: &CoreError) -> SafeReloadFailure {
         _ => SafeReloadFailure::Other,
     }
 }
+struct PreparedOverrideOutcome {
+    changed: bool,
+    restart_rejected: bool,
+}
+
 fn apply_prepared_overrides(
     overrides: &mut Overrides,
     prepared: &PreparedSources,
     phase: &'static str,
-) -> CoreResult<bool> {
+    restart_paths: Option<&[ConfigPath]>,
+) -> CoreResult<PreparedOverrideOutcome> {
     let original = overrides.clone();
-    for (owner, ops) in prepared.take::<Vec<OverrideOp>>() {
-        overrides.apply(&owner, ops).map_err(|error| {
-            CoreError::Config(extension_override_failure(phase, &owner, &error))
-        })?;
+    let mut restart_rejected = false;
+    let staged = prepared.take::<Vec<OverrideOp>>();
+    match restart_paths {
+        None => {
+            for (owner, ops) in staged {
+                overrides.apply(&owner, ops).map_err(|error| {
+                    CoreError::Config(extension_override_failure(phase, &owner, &error))
+                })?;
+            }
+        }
+        Some(restart_paths) => {
+            // Compare each owner's final raw restart subtrees only after all of its staged
+            // batches for this pass are applied, in their original order (`CFG-API-10`).
+            let mut grouped: Vec<(String, Vec<Vec<OverrideOp>>)> = Vec::new();
+            for (owner, ops) in staged {
+                if let Some((_, batches)) = grouped
+                    .iter_mut()
+                    .find(|(staged_owner, _)| *staged_owner == owner)
+                {
+                    batches.push(ops);
+                } else {
+                    grouped.push((owner, vec![ops]));
+                }
+            }
+            for (owner, batches) in grouped {
+                let accepted = overrides
+                    .apply_repeat_batches(&owner, &batches, restart_paths)
+                    .map_err(|error| {
+                        CoreError::Config(extension_override_failure(phase, &owner, &error))
+                    })?;
+                if !accepted {
+                    restart_rejected = true;
+                }
+            }
+        }
     }
-    Ok(*overrides != original)
+    Ok(PreparedOverrideOutcome {
+        changed: *overrides != original,
+        restart_rejected,
+    })
 }
 
 async fn collect_extension_overrides(
     scope: &Scope,
     inputs: SourceInputs,
     mut overrides: Overrides,
-) -> CoreResult<Overrides> {
+    restart_paths: &[ConfigPath],
+) -> CoreResult<(Overrides, bool)> {
     let Some(source_pass) = scope.service::<SourcePass>() else {
-        return Ok(overrides);
+        return Ok((overrides, false));
     };
     let prepared = source_pass.collect(scope, inputs).await.map_err(|error| {
         CoreError::Config(extension_override_failure("reload", "source pass", &error))
     })?;
-    apply_prepared_overrides(&mut overrides, &prepared, "reload")?;
-    Ok(overrides)
+    let outcome = apply_prepared_overrides(
+        &mut overrides,
+        &prepared,
+        "reload",
+        Some(restart_paths),
+    )?;
+    Ok((overrides, outcome.restart_rejected))
 }
 
 async fn publish_operation_message(scope: &Scope, message: OperationMessage) {
@@ -771,6 +821,7 @@ impl LoaderCore {
             command_runner: Arc::new(ShellCommandRunner),
             state: Arc::new(Mutex::new(LoaderState {
                 scope: None,
+                source_authority: None,
                 resolution_context: None,
                 path: None,
                 active_selected_path: None,
@@ -840,6 +891,25 @@ impl LoaderCore {
     fn resolution_context(&self) -> CoreResult<Arc<ConfigResolutionContext>> {
         lock(&self.state).resolution_context.clone().ok_or_else(|| {
             CoreError::Config(format!("'{NAMESPACE}' has not been initialized"))
+        })
+    }
+    /// Stores the composition-private source authority exactly once before initialization.
+    fn bind_source_authority(&self, authority: ConfigSourceAuthority) -> CoreResult<()> {
+        let mut state = lock(&self.state);
+        if state.source_authority.is_some() {
+            return Err(CoreError::Config(
+                "configuration source authority is already bound".to_string(),
+            ));
+        }
+        state.source_authority = Some(authority);
+        Ok(())
+    }
+    /// Returns the bound source authority for source and trusted editor proposals.
+    fn source_authority(&self) -> CoreResult<ConfigSourceAuthority> {
+        lock(&self.state).source_authority.clone().ok_or_else(|| {
+            CoreError::Config(
+                "configuration source authority is unavailable".to_string(),
+            )
         })
     }
     fn accepted_lower_sources(&self) -> Option<Arc<LowerSources>> {
@@ -1025,8 +1095,13 @@ impl LoaderCore {
             CoreError::Config("'config_loader' startup source inputs were already consumed".to_string())
         })?;
         let mut extension_overrides = Overrides::default();
-        let extension_writes =
-            apply_prepared_overrides(&mut extension_overrides, &prepared, "startup")?;
+        let startup_overrides = apply_prepared_overrides(
+            &mut extension_overrides,
+            &prepared,
+            "startup",
+            None,
+        )?;
+        let extension_writes = startup_overrides.changed;
         let StartupSourceCapture {
             context,
             path_selection,
@@ -1070,7 +1145,7 @@ impl LoaderCore {
             .map_err(|error| startup_field_error(&error))?;
         lock(&self.state).settings = effective_settings;
 
-        scope.config_store().replace_initial(merged)?;
+        self.source_authority()?.replace_initial(scope, merged)?;
         let snapshot = scope.config_store().current();
         {
             let mut state = lock(&self.state);
@@ -1320,6 +1395,7 @@ impl LoaderCore {
             extension_overrides.merge().map_err(|_| {
                 CoreError::Config("invalid extension override layer".to_string())
             })?;
+        provenance.record_extension_conflicts(&extension_conflicts);
         if !extension_document.is_empty() || !extension_conflicts.is_empty() {
             provenance.mark_extension_override_present();
         }
@@ -1431,7 +1507,11 @@ impl LoaderCore {
         candidate: ConfigDocument,
         provenance: provenance::CandidateProvenance,
         reusable: Option<&command_cache::CommandResolutionCache>,
-    ) -> CoreResult<(ConfigReloadOutcome, command_cache::CommandResolutionCache)> {
+    ) -> CoreResult<(
+        ConfigReloadOutcome,
+        Vec<ConfigPath>,
+        command_cache::CommandResolutionCache,
+    )> {
         self.propose_candidate(scope, candidate, provenance, reusable)
             .await
             .map_err(CandidateProposalError::into_core_error)
@@ -1444,7 +1524,11 @@ impl LoaderCore {
         provenance: provenance::CandidateProvenance,
         reusable: Option<&command_cache::CommandResolutionCache>,
     ) -> Result<
-        (ConfigReloadOutcome, command_cache::CommandResolutionCache),
+        (
+            ConfigReloadOutcome,
+            Vec<ConfigPath>,
+            command_cache::CommandResolutionCache,
+        ),
         CandidateProposalError,
     > {
         let command_resolution_cache = command_cache::resolve_command_values(
@@ -1454,11 +1538,11 @@ impl LoaderCore {
         )
         .await
         .map_err(CandidateProposalError::CommandResolution)?;
-        let outcome = self
-            .propose_attested(scope, candidate, provenance)
+        let (outcome, reverted_paths) = self
+            .propose_attested_with_reverted_paths(scope, candidate, provenance)
             .await
             .map_err(CandidateProposalError::Proposal)?;
-        Ok((outcome, command_resolution_cache))
+        Ok((outcome, reverted_paths, command_resolution_cache))
     }
 
     /// Resolves sources and commits them through Core while retaining their raw provenance.
@@ -1601,22 +1685,29 @@ impl LoaderCore {
         };
         let mut inputs = SourceInputs::default();
         inputs.insert(Arc::clone(&lower_sources.lower_config))?;
-        let next_overrides =
-            match collect_extension_overrides(scope, inputs, accepted_overrides).await {
-                Ok(overrides) => overrides,
-                Err(error) => {
-                    set_terminal_failure(&mut terminal_failure, SafeReloadFailure::Source);
-                    let reason = match error {
-                        CoreError::Config(reason) => reason,
-                        _ => "reload extension owner override source failed: preparation failed"
-                            .to_string(),
-                    };
-                    drop(transaction);
-                    tracing::warn!("configuration reload failed during extension source preparation");
-                    self.publish_failure(scope).await;
-                    return Err(CoreError::ConfigReloadRejected { reason });
-                }
-            };
+        let restart_paths = scope.config_store().restart_required_paths();
+        let (next_overrides, restart_rejected) = match collect_extension_overrides(
+            scope,
+            inputs,
+            accepted_overrides,
+            &restart_paths,
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(error) => {
+                set_terminal_failure(&mut terminal_failure, SafeReloadFailure::Source);
+                let reason = match error {
+                    CoreError::Config(reason) => reason,
+                    _ => "reload extension owner override source failed: preparation failed"
+                        .to_string(),
+                };
+                drop(transaction);
+                tracing::warn!("configuration reload failed during extension source preparation");
+                self.publish_failure(scope).await;
+                return Err(CoreError::ConfigReloadRejected { reason });
+            }
+        };
         let sources = match self.build_candidate_from_lower_sources(
             &lower_sources,
             desired_path.as_ref(),
@@ -1639,7 +1730,7 @@ impl LoaderCore {
         };
         let extension_conflicts = sources.extension_conflicts;
         let candidate_provenance = sources.provenance;
-        let (outcome, command_resolution_cache) = match self
+        let (outcome, reverted_paths, command_resolution_cache) = match self
             .propose_candidate(scope, sources.document, candidate_provenance, None)
             .await
         {
@@ -1647,6 +1738,7 @@ impl LoaderCore {
             Err(CandidateProposalError::CommandResolution(_)) => {
                 set_terminal_failure(&mut terminal_failure, SafeReloadFailure::Source);
                 let reason = "configuration command resolution failed".to_string();
+                drop(transaction);
                 if !extension_conflicts.is_empty() {
                     override_warning::publish(scope, extension_conflicts).await;
                 }
@@ -1665,10 +1757,10 @@ impl LoaderCore {
             }
         };
         let command_resolution_cache =
-            command_cache::CommandResolutionCache::preserve_pending(
+            command_cache::CommandResolutionCache::preserve_reverted(
                 active_command_cache.as_ref(),
                 command_resolution_cache,
-                &outcome.pending_paths,
+                &reverted_paths,
             );
         self.record_accepted_source(
             scope,
@@ -1683,6 +1775,9 @@ impl LoaderCore {
         drop(transaction);
         if !extension_conflicts.is_empty() {
             override_warning::publish(scope, extension_conflicts).await;
+        }
+        if restart_rejected {
+            override_warning::publish_restart_rejected(scope).await;
         }
         tracing::debug!(
             version = outcome.version,
@@ -2000,7 +2095,6 @@ impl ConfigReloader for LoaderCore {
 
 struct OperationReloadService {
     core: Arc<LoaderCore>,
-    scope: Scope,
 }
 
 #[async_trait]
@@ -2010,7 +2104,7 @@ impl OperationReloader for OperationReloadService {
         operation: OperationContext,
     ) -> CoreResult<OperationResult<ConfigReloadOutcome>> {
         let core = Arc::clone(&self.core);
-        let scope = self.scope.clone();
+        let scope = lock(&core.state).scope.clone();
 
         tokio::spawn(async move {
             let operation_id = operation.operation_id().clone();
@@ -2059,21 +2153,23 @@ impl OperationReloader for OperationReloadService {
             let (activity_status, content) = reload_result_feedback(&result);
             let _ = operation.notify_reload_terminal(terminal_status, version);
             if let Some(completion) = operation.take_completion() {
-                // CFG-API-03, PROTO-API-12: keep the operation-message kind explicit.
-                let (message, event) = completion.into_message_and_event(
-                    "config.reload".to_string(),
-                    activity_status,
-                    None,
-                    operation_message_kinds::CONFIG_RELOAD,
-                    content,
-                );
-                publish_operation_message(&scope, message).await;
-                if let Err(_error) = scope
-                    .event_bus()
-                    .publish(&topics::ACTIVITY_COMPLETED, &scope, EVENT_SOURCE, None, event)
-                    .await
-                {
-                    tracing::warn!("failed to publish configuration reload activity completion");
+                if let Some(scope) = scope {
+                    // CFG-API-03, PROTO-API-12: keep the operation-message kind explicit.
+                    let (message, event) = completion.into_message_and_event(
+                        "config.reload".to_string(),
+                        activity_status,
+                        None,
+                        operation_message_kinds::CONFIG_RELOAD,
+                        content,
+                    );
+                    publish_operation_message(&scope, message).await;
+                    if let Err(_error) = scope
+                        .event_bus()
+                        .publish(&topics::ACTIVITY_COMPLETED, &scope, EVENT_SOURCE, None, event)
+                        .await
+                    {
+                        tracing::warn!("failed to publish configuration reload activity completion");
+                    }
                 }
             }
 
@@ -2088,83 +2184,6 @@ impl OperationReloader for OperationReloadService {
             message: "configuration reload task failed".to_string(),
         })?
     }
-}
-
-struct ReloadCommand {
-    spec: CommandSpec,
-}
-
-impl ReloadCommand {
-    fn new() -> Self {
-        Self {
-            spec: reload_command_spec(),
-        }
-    }
-}
-
-#[async_trait]
-impl SharedCommand for ReloadCommand {
-    fn spec(&self) -> &CommandSpec {
-        &self.spec
-    }
-
-    fn kind(&self, _invocation: &CommandInvocation) -> CommandKind {
-        CommandKind::Action
-    }
-
-    fn feedback(&self) -> CommandFeedback {
-        CommandFeedback::OperationMessage
-    }
-
-    fn terminal(&self, _: &CommandInvocation) -> CommandTerminal {
-        CommandTerminal::Reload
-    }
-
-    async fn execute(
-        &self,
-        scope: &Scope,
-        operation: Option<OperationContext>,
-        _ctx: &CommandContext,
-        _invocation: &CommandInvocation,
-    ) -> CoreResult<CommandOutput> {
-        let operation = operation.ok_or_else(|| {
-            CoreError::Config("reload command requires an operation context".to_string())
-        })?;
-        let reloader = scope.service::<dyn OperationReloader>().ok_or(
-            CoreError::ServiceMissing(std::any::type_name::<dyn OperationReloader>()),
-        )?;
-        let result = reloader.reload_operation(operation).await?;
-        Ok(CommandOutput {
-            content: format_reload_outcome(&result.outcome),
-            is_error: false,
-            extra: serde_json::Map::new(),
-            presentation: None,
-        })
-    }
-}
-
-fn format_reload_outcome(outcome: &ConfigReloadOutcome) -> String {
-    let status = match outcome.status {
-        ConfigReloadStatus::Applied => "Applied",
-        ConfigReloadStatus::Partial => "Partial",
-        ConfigReloadStatus::Unchanged => "Unchanged",
-    };
-    let mut text = format!("config reloaded: {status} (version {})", outcome.version);
-    if !outcome.pending_paths.is_empty() {
-        text.push_str("; pending restart-required paths: ");
-        for (path_index, path) in outcome.pending_paths.iter().enumerate() {
-            if path_index > 0 {
-                text.push_str(", ");
-            }
-            for (segment_index, segment) in path.segments().iter().enumerate() {
-                if segment_index > 0 {
-                    text.push('.');
-                }
-                text.push_str(segment);
-            }
-        }
-    }
-    text
 }
 
 struct ConfigVersionProvider;
@@ -2201,6 +2220,11 @@ impl Extension for ConfigLoaderExtension {
     // Spec: CFG-API-07, CFG-DEC-07
     fn checkpoint_participation(&self) -> CheckpointParticipation {
         CheckpointParticipation::Stateless
+    }
+
+    // Spec: CORE-API-02, CFG-API-10
+    fn bind_config_source(&self, authority: ConfigSourceAuthority) -> CoreResult<()> {
+        self.core.bind_source_authority(authority)
     }
 
     /// `StopIngress` seals watcher/SIGHUP/debounce ingress without waiting on admitted
@@ -2262,16 +2286,8 @@ impl Extension for ConfigLoaderExtension {
         let operation_service: Arc<dyn OperationReloader> =
             Arc::new(OperationReloadService {
                 core: Arc::clone(&self.core),
-                scope: scope.clone(),
             });
         if let Err(error) = scope.register_service::<dyn OperationReloader>(operation_service) {
-            self.core.shutdown_cleanup();
-            return Err(error);
-        }
-        let registry = scope.get_or_init_service(|| {
-            Arc::new(CommandRegistry::default())
-        });
-        if let Err(error) = registry.register(Arc::new(ReloadCommand::new())) {
             self.core.shutdown_cleanup();
             return Err(error);
         }

@@ -140,21 +140,16 @@ async fn generated_registry_discovers_config_and_checkpoint_with_generic_command
         CommandHistory::Process
     );
 
-    for (input, message, field) in [
+    for (input, field, expected_default) in [
         (
             "/config show checkpoint.retention",
-            "This setting is registered, but its configuration evidence is withheld. Try /config show without a path to inspect other safe settings.",
-            "checkpoint.retention",
+            "retention",
+            "3",
         ),
         (
             "/config show checkpoint.directory",
-            "This setting is registered, but its configuration evidence is withheld. Try /config show without a path to inspect other safe settings.",
-            "checkpoint.directory",
-        ),
-        (
-            "/config show checkpoint.unverified",
-            "No safe setting is registered for that path. Use /config show without a path to browse registered settings.",
-            "checkpoint.unverified",
+            "directory",
+            ".rcode/local/checkpoints",
         ),
     ] {
         let prepared = commands
@@ -164,6 +159,7 @@ async fn generated_registry_discovers_config_and_checkpoint_with_generic_command
             .execute_caller(
                 &root,
                 &mut CommandCaller::default(),
+                None,
                 &CommandContext::default(),
                 prepared,
             )
@@ -171,24 +167,76 @@ async fn generated_registry_discovers_config_and_checkpoint_with_generic_command
             .expect("execute discovered config path projection");
         let content = &result.output.content;
         assert!(
-            result.output.is_error,
-            "{input} must fail closed without Loader's exact source evidence: {content}"
+            !result.output.is_error,
+            "{input} should show its owner-attested default without Loader evidence: {content}"
+        );
+        assert_eq!(
+            result
+                .output
+                .presentation
+                .as_ref()
+                .map(|presentation| presentation.target),
+            Some(rcode_protocol::PresentationTarget::Popup),
+            "{input} should render as a popup: {content}"
         );
         assert!(
-            content.contains(message),
-            "{input} should return the path-specific private response: {content}"
+            content.contains(&format!("{field} = <withheld>")),
+            "{input} should withhold the effective value: {content}"
         );
         assert!(
-            content.contains(&format!("Field: {field}")),
-            "{input} should identify the exact requested field: {content}"
+            content.contains("(default: "),
+            "{input} should show the owner-attested default: {content}"
         );
         assert!(
-            !content.contains("3")
-                && !content.contains(checkpoint_directory.to_string_lossy().as_ref())
-                && !content.contains(".rcode/local/checkpoints"),
-            "{input} disclosed a checkpoint value or root without Loader evidence: {content}"
+            content.contains(expected_default),
+            "{input} should show its built-in default without Loader evidence: {content}"
+        );
+        assert!(
+            content.contains("; apply: <withheld>; source: <withheld>)"),
+            "{input} should withhold apply and source evidence: {content}"
+        );
+        assert!(
+            !content.contains("retention = 1")
+                && !content.contains(checkpoint_directory.to_string_lossy().as_ref()),
+            "{input} disclosed an effective checkpoint value without Loader evidence: {content}"
         );
     }
+
+    let input = "/config show checkpoint.unverified";
+    let prepared = commands
+        .prepare(input)
+        .expect("prepare a syntactically valid config path");
+    let result = commands
+        .execute_caller(
+            &root,
+            &mut CommandCaller::default(),
+            None,
+            &CommandContext::default(),
+            prepared,
+        )
+        .await
+        .expect("execute discovered config path projection");
+    let content = &result.output.content;
+    assert!(
+        result.output.is_error,
+        "{input} must fail closed for an unregistered path: {content}"
+    );
+    assert!(
+        content.contains(
+            "No safe setting is registered for that path. Use /config show without a path to browse registered settings."
+        ),
+        "{input} should return the path-specific private response: {content}"
+    );
+    assert!(
+        content.contains("Field: checkpoint.unverified"),
+        "{input} should identify the exact requested field: {content}"
+    );
+    assert!(
+        !content.contains("3")
+            && !content.contains(checkpoint_directory.to_string_lossy().as_ref())
+            && !content.contains(".rcode/local/checkpoints"),
+        "{input} disclosed a checkpoint value or root without Loader evidence: {content}"
+    );
 
     engine.shutdown().await.expect("shut down isolated composition");
 }

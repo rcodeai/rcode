@@ -12,21 +12,23 @@ use crate::{
 use rcode_core::{
     CheckpointBackend, CheckpointData, CheckpointParticipation, CheckpointStaging,
     ConfigDocument, ConfigPath, ConfigReloadOutcome, ConfigReloadStatus, ConfigReloadedEvent,
-    ConfigValidationPayload, ConfigReloader, CoreError, CoreResult, EngineBuilder, Extension,
-    HookOutcome, InMemoryCheckpointBackend, QuiescePhase, Scope, ScopeFilter,
-    HOOK_CONFIG_VALIDATE, TOPIC_CONFIG_RELOADED, TOPIC_CONFIG_RESTART_REQUIRED,
+    ConfigSourceAuthority, ConfigValidationPayload, ConfigReloader, CoreError, CoreResult,
+    EngineBuilder, Extension, HookOutcome, InMemoryCheckpointBackend, QuiescePhase, Scope,
+    ScopeFilter, HOOK_CONFIG_VALIDATE, TOPIC_CONFIG_RELOADED, TOPIC_CONFIG_RESTART_REQUIRED,
 };
 use rcode_protocol::{
     topics, ActivityStatus, AgentId, AgentMetrics, CallerCommand, CallerCommandResult,
     CommandAlternative, CommandArgCardinality, CommandArgKind, CommandArgSpec,
     CommandCandidateSource, CommandCaller, CommandConfirmation, CommandContext, CommandGrammar,
-    CommandInputSource, CommandInvocation, CommandKind, CommandOutput, CommandRegistry,
-    CommandSpec, ContextMode, DialogMessage, FinishReason, FrontendPresentationEvent,
-    LlmEventStream, LlmProvider, LlmRequest, LlmResponse, LlmResponseChunkEvent,
-    LlmResponseCompletedEvent, LiveSessionStatus, MetricsReader, ModelCatalogUpdatedEvent,
-    ModelCatalogProducer, ModelCatalogSnapshot, ModelCatalogStatus, ProviderModelCatalog,
-    ProviderModelInfo, ModelFieldPatch, OperationContext, OperationId, OperationIdIssuer,
-    OperationReloader, OperationResult, PluginProviderOwner, Presentation, ProviderRegistry, SessionCloseOutcome,
+    CommandInputSource, CommandInvocation, CommandKind, CommandOutput, CommandRawSyntaxSource,
+    CommandRawSyntaxSpec, CommandRegistry, CommandSpec, CommandTerminal, ContextMode,
+    DialogMessage, FinishReason, FrontendPresentationEvent, LlmEventStream, LlmProvider,
+    LlmRequest, LlmResponse, LlmResponseChunkEvent, LlmResponseCompletedEvent, LiveSessionStatus,
+    MetricsReader, ModelCatalogUpdatedEvent, ModelCatalogProducer, ModelCatalogSnapshot,
+    ModelCatalogStatus, ProviderModelCatalog, ProviderModelInfo, ModelFieldPatch,
+    OperationContext, OperationId, OperationIdIssuer, OperationReloader, OperationResult,
+    PluginProviderOwner, Presentation, ProviderRegistry, RawSyntax, RawSyntaxEntry,
+    SessionCloseOutcome,
     SessionClosedEvent, SessionController, SessionCreatedEvent, SessionDeleteOutcome,
     SessionDeleteStatus, SessionDeletedEvent, SessionId, SessionMeta, SessionMetadataUpdatedEvent,
     SessionModelConfig, SessionModelPatch, SharedCommand, StatusBarItemProvider, StatusBarRegistry,
@@ -1379,6 +1381,7 @@ impl CallerFixtureCommand {
                     },
                     cardinality: CommandArgCardinality::Required,
                     candidate_source: None,
+                    raw_syntax: None,
                 }],
                 options: Vec::new(),
                 input_policy: None,
@@ -1392,6 +1395,7 @@ impl CallerFixtureCommand {
                 candidate_source: Some(CommandCandidateSource::Context {
                     key: "caller.items".to_string(),
                 }),
+                raw_syntax: None,
             }],
             options: Vec::new(),
             input_policy: None,
@@ -1471,6 +1475,7 @@ impl CallerCommand for CallerFixtureCommand {
         &self,
         scope: &Scope,
         caller: &mut CommandCaller,
+        _operation: Option<OperationContext>,
         _context: &CommandContext,
         invocation: &CommandInvocation,
     ) -> CoreResult<CallerCommandResult> {
@@ -1548,6 +1553,232 @@ impl CallerCommand for CallerFixtureCommand {
                 ),
             }),
         }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ObservedCallerOperation {
+    operation_id: Option<String>,
+    source_id: Option<String>,
+    completion_owner: bool,
+}
+
+struct CallerReloadFixtureCommand {
+    scope: Scope,
+    spec: CommandSpec,
+    calls: Arc<Mutex<Vec<String>>>,
+    operations: Arc<Mutex<Vec<ObservedCallerOperation>>>,
+}
+
+impl CallerReloadFixtureCommand {
+    fn new(
+        scope: &Scope,
+        calls: Arc<Mutex<Vec<String>>>,
+        operations: Arc<Mutex<Vec<ObservedCallerOperation>>>,
+    ) -> Self {
+        let actions = ["plain", "reload", "reload-fail", "reload-handler-error"];
+        let alternatives = actions
+            .into_iter()
+            .map(|action| CommandAlternative {
+                arguments: vec![CommandArgSpec {
+                    name: "action".to_string(),
+                    kind: CommandArgKind::Literal {
+                        value: action.to_string(),
+                        description: format!("Run the {action} caller reload fixture action"),
+                    },
+                    cardinality: CommandArgCardinality::Required,
+                    candidate_source: None,
+                    raw_syntax: None,
+                }],
+                options: Vec::new(),
+                input_policy: None,
+            })
+            .collect();
+        Self {
+            scope: scope.clone(),
+            spec: CommandSpec {
+                name: "/probe-reload".to_string(),
+                aliases: Vec::new(),
+                usage: "/probe-reload <action>".to_string(),
+                summary: "private caller reload fixture".to_string(),
+                grammar: CommandGrammar { alternatives },
+                input_policy: Default::default(),
+            },
+            calls,
+            operations,
+        }
+    }
+
+    fn action(invocation: &CommandInvocation) -> &str {
+        invocation
+            .arguments
+            .first()
+            .expect("caller reload fixture action argument")
+            .value
+            .as_str()
+    }
+}
+
+#[async_trait::async_trait]
+impl CallerCommand for CallerReloadFixtureCommand {
+    fn spec(&self) -> &CommandSpec {
+        &self.spec
+    }
+
+    fn terminal(&self, invocation: &CommandInvocation) -> CommandTerminal {
+        match Self::action(invocation) {
+            "reload" | "reload-fail" | "reload-handler-error" => CommandTerminal::Reload,
+            _ => CommandTerminal::None,
+        }
+    }
+
+    async fn execute(
+        &self,
+        _scope: &Scope,
+        _caller: &mut CommandCaller,
+        operation: Option<OperationContext>,
+        _context: &CommandContext,
+        invocation: &CommandInvocation,
+    ) -> CoreResult<CallerCommandResult> {
+        let action = Self::action(invocation).to_string();
+        lock_or_recover(&self.calls).push(action.clone());
+        lock_or_recover(&self.operations).push(ObservedCallerOperation {
+            operation_id: operation
+                .as_ref()
+                .map(|operation| operation.operation_id().as_str().to_string()),
+            source_id: operation
+                .as_ref()
+                .map(|operation| operation.source().to_string()),
+            completion_owner: operation
+                .as_ref()
+                .is_some_and(|operation| operation.is_completion_owner()),
+        });
+        match action.as_str() {
+            "plain" => Ok(CallerCommandResult {
+                operation_id: None,
+                output: CommandOutput::presented(Presentation::message("plain-safe"), false),
+            }),
+            "reload" | "reload-fail" | "reload-handler-error" => {
+                let operation = operation.ok_or_else(|| {
+                    CoreError::Config("caller reload requires a root operation context".to_string())
+                })?;
+                let operation_id = operation.operation_id().clone();
+                let (status, output) = if action == "reload" {
+                    (
+                        ActivityStatus::Succeeded,
+                        CommandOutput::presented(Presentation::message("reload-safe"), false),
+                    )
+                } else {
+                    (
+                        ActivityStatus::Failed,
+                        CommandOutput::presented(Presentation::message("Reload failed."), true),
+                    )
+                };
+                complete_mock_operation(&self.scope, operation, "config.reload", status, None).await?;
+                if action == "reload-handler-error" {
+                    Err(CoreError::Config(
+                        "simulated caller reload handler error".to_string(),
+                    ))
+                } else {
+                    Ok(CallerCommandResult {
+                        operation_id: Some(operation_id),
+                        output,
+                    })
+                }
+            }
+            _ => Err(CoreError::Config(
+                "unexpected caller reload fixture action".to_string(),
+            )),
+        }
+    }
+}
+
+struct RpcRawSyntaxCommand {
+    spec: CommandSpec,
+}
+
+impl RpcRawSyntaxCommand {
+    fn new() -> Self {
+        Self {
+            spec: CommandSpec {
+                name: "/probe-raw".to_string(),
+                aliases: Vec::new(),
+                usage: "/probe-raw <path> <value>".to_string(),
+                summary: "raw syntax completion fixture".to_string(),
+                grammar: CommandGrammar {
+                    alternatives: vec![CommandAlternative {
+                        arguments: vec![
+                            CommandArgSpec {
+                                name: "path".to_string(),
+                                kind: CommandArgKind::Token,
+                                cardinality: CommandArgCardinality::Required,
+                                candidate_source: Some(CommandCandidateSource::Context {
+                                    key: "test.paths".to_string(),
+                                }),
+                                raw_syntax: None,
+                            },
+                            CommandArgSpec {
+                                name: "value".to_string(),
+                                kind: CommandArgKind::RawRemainder,
+                                cardinality: CommandArgCardinality::Required,
+                                candidate_source: None,
+                                raw_syntax: Some(CommandRawSyntaxSpec {
+                                    source_key: "test.values".to_string(),
+                                    key_argument: "path".to_string(),
+                                }),
+                            },
+                        ],
+                        options: Vec::new(),
+                        input_policy: None,
+                    }],
+                },
+                input_policy: Default::default(),
+            },
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl CallerCommand for RpcRawSyntaxCommand {
+    fn spec(&self) -> &CommandSpec {
+        &self.spec
+    }
+
+    async fn input_sources(&self, _scope: &Scope) -> Vec<CommandInputSource> {
+        vec![CommandInputSource {
+            key: "test.paths",
+            candidates: vec![SegmentedCandidate {
+                value: "theme.color".to_string(),
+                boundaries: Vec::new(),
+                label: "theme.color".to_string(),
+                description: "A raw syntax fixture path".to_string(),
+            }],
+            list_separator: None,
+        }]
+    }
+
+    async fn raw_syntax_sources(&self, _scope: &Scope) -> Vec<CommandRawSyntaxSource> {
+        vec![CommandRawSyntaxSource {
+            key: "test.values",
+            entries: vec![RawSyntaxEntry {
+                key: "theme.color".to_string(),
+                syntax: RawSyntax::String,
+            }],
+        }]
+    }
+
+    async fn execute(
+        &self,
+        _scope: &Scope,
+        _caller: &mut CommandCaller,
+        _operation: Option<OperationContext>,
+        _context: &CommandContext,
+        _invocation: &CommandInvocation,
+    ) -> CoreResult<CallerCommandResult> {
+        Ok(CallerCommandResult {
+            operation_id: None,
+            output: CommandOutput::presented(Presentation::message("raw-safe"), false),
+        })
     }
 }
 
@@ -3004,6 +3235,7 @@ async fn command_rpc_classifies_queries_and_actions_from_parsed_arguments() {
                                     kind: CommandArgKind::SessionId,
                                     cardinality: CommandArgCardinality::Required,
                                     candidate_source: Some(CommandCandidateSource::Sessions),
+                                    raw_syntax: None,
                                 },
                                 CommandArgSpec {
                                     name: "confirmation".to_string(),
@@ -3013,6 +3245,7 @@ async fn command_rpc_classifies_queries_and_actions_from_parsed_arguments() {
                                     },
                                     cardinality: CommandArgCardinality::Required,
                                     candidate_source: None,
+                                    raw_syntax: None,
                                 },
                             ],
                             options: Vec::new(),
@@ -3027,6 +3260,7 @@ async fn command_rpc_classifies_queries_and_actions_from_parsed_arguments() {
                                 },
                                 cardinality: CommandArgCardinality::Required,
                                 candidate_source: None,
+                                raw_syntax: None,
                             }],
                             options: Vec::new(),
                             input_policy: None,
@@ -3254,6 +3488,7 @@ async fn idless_ordinary_action_command_runs_once_without_response() {
                             kind: CommandArgKind::SessionId,
                             cardinality: CommandArgCardinality::Required,
                             candidate_source: Some(CommandCandidateSource::Sessions),
+                            raw_syntax: None,
                         }],
                         options: Vec::new(),
                         input_policy: None,
@@ -3358,6 +3593,7 @@ async fn accepted_streams_share_command_discovery_completion_help_and_execution(
                             },
                             cardinality: CommandArgCardinality::Required,
                             candidate_source: None,
+                            raw_syntax: None,
                         }],
                         options: Vec::new(),
                         input_policy: None,
@@ -3883,6 +4119,375 @@ async fn caller_commands_are_private_and_keep_confirmation_per_connection() {
         .expect("third accepted connection shutdown");
 }
 
+async fn read_caller_reload_activity(
+    extension: &Arc<FrontendDaemonExtension>,
+    scope: &Scope,
+    client: &mut DuplexJsonClient,
+    mut notifications: Vec<Value>,
+) -> Value {
+    extension
+        .quiesce(scope, QuiescePhase::DrainObservers)
+        .await
+        .expect("drain caller reload observations");
+    while notifications
+        .iter()
+        .all(|frame| frame["method"] != "activity.completed")
+    {
+        assert!(
+            notifications.len() < 2,
+            "caller reload produced unrelated notifications: {notifications:?}"
+        );
+        notifications.push(client.read_next_frame().await);
+    }
+    let activities = notifications
+        .iter()
+        .filter(|frame| frame["method"] == "activity.completed")
+        .collect::<Vec<_>>();
+    assert_eq!(
+        activities.len(),
+        1,
+        "the root owner publishes exactly one completion: {notifications:?}"
+    );
+    assert!(
+        notifications
+            .iter()
+            .all(|frame| frame["method"] != "operation.message"),
+        "the daemon must not synthesize an operation message: {notifications:?}"
+    );
+    activities[0].clone()
+}
+
+// Spec: DMN-ACC-14 / PROTO-API-08 / PROTO-API-12 / CCM-API-01.
+#[tokio::test]
+async fn caller_reload_preflight_rejects_missing_reloader_without_admission() {
+    let config = DaemonConfig {
+        transport: DaemonTransport::StdioNdjson,
+        ..DaemonConfig::default()
+    };
+    let scope = Scope::new_root(document(&config));
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let operations = Arc::new(Mutex::new(Vec::new()));
+    let registry = Arc::new(CommandRegistry::new());
+    registry
+        .register_caller(Arc::new(CallerReloadFixtureCommand::new(
+            &scope,
+            Arc::clone(&calls),
+            Arc::clone(&operations),
+        )))
+        .expect("register caller reload fixture");
+    scope
+        .register_service::<CommandRegistry>(registry)
+        .expect("register caller reload registry");
+    let extension = Arc::new(FrontendDaemonExtension::new());
+    initialize_daemon(&extension, &scope).await;
+    let (mut client, serve_task) = injected_stdio_client(&extension, &scope).await;
+
+    let reload_id = client
+        .send_request("command.execute", json!({ "input": "/probe-reload reload" }))
+        .await;
+    let (reload, reload_notifications) = client.read_until_response(reload_id).await;
+    assert_fixed_error(&reload, -32000, "Operation failed");
+    assert!(reload.get("result").is_none());
+    assert!(reload_notifications.is_empty());
+    assert!(lock_or_recover(&calls).is_empty());
+    assert!(lock_or_recover(&operations).is_empty());
+
+    let plain_id = client
+        .send_request("command.execute", json!({ "input": "/probe-reload plain" }))
+        .await;
+    let (plain, plain_notifications) = client.read_until_response(plain_id).await;
+    assert_eq!(plain["result"]["content"], json!("plain-safe"));
+    assert!(plain["result"].get("operation_id").is_none());
+    assert!(plain_notifications.is_empty());
+    assert_eq!(lock_or_recover(&calls).as_slice(), &["plain".to_string()]);
+    assert_eq!(
+        lock_or_recover(&operations).as_slice(),
+        &[ObservedCallerOperation {
+            operation_id: None,
+            source_id: None,
+            completion_owner: false,
+        }]
+    );
+
+    scope.request_shutdown();
+    finish_run(serve_task)
+        .await
+        .expect("stdio connection shutdown");
+}
+
+// Spec: DMN-ACC-14 / PROTO-API-08 / PROTO-API-12 / CCM-API-01.
+#[tokio::test]
+async fn caller_reload_issues_connection_root_and_preserves_admitted_failure_ids() {
+    let config = DaemonConfig {
+        transport: DaemonTransport::StdioNdjson,
+        ..DaemonConfig::default()
+    };
+    let scope = Scope::new_root(document(&config));
+    let reloader = Arc::new(MockReloader::new(&scope));
+    scope
+        .register_service::<dyn OperationReloader>(reloader.clone())
+        .expect("register operation reloader");
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let operations = Arc::new(Mutex::new(Vec::new()));
+    let registry = Arc::new(CommandRegistry::new());
+    registry
+        .register_caller(Arc::new(CallerReloadFixtureCommand::new(
+            &scope,
+            Arc::clone(&calls),
+            Arc::clone(&operations),
+        )))
+        .expect("register caller reload fixture");
+    scope
+        .register_service::<CommandRegistry>(registry)
+        .expect("register caller reload registry");
+    let extension = Arc::new(FrontendDaemonExtension::new());
+    initialize_daemon(&extension, &scope).await;
+    let (mut client, serve_task) = injected_stdio_client(&extension, &scope).await;
+
+    let (subscription, subscription_notifications) = client
+        .subscribe_global_events(&["activity.completed", "operation.message"])
+        .await;
+    assert!(subscription_notifications.is_empty());
+    let source_id = subscription["result"]["source_id"]
+        .as_str()
+        .expect("global operation.message subscription source_id")
+        .to_string();
+
+    let plain_id = client
+        .send_request("command.execute", json!({ "input": "/probe-reload plain" }))
+        .await;
+    let (plain, plain_notifications) = client.read_until_response(plain_id).await;
+    assert_eq!(plain["result"]["content"], json!("plain-safe"));
+    assert!(plain["result"].get("operation_id").is_none());
+    assert!(plain_notifications.is_empty());
+    assert_eq!(
+        lock_or_recover(&operations).as_slice(),
+        &[ObservedCallerOperation {
+            operation_id: None,
+            source_id: None,
+            completion_owner: false,
+        }]
+    );
+
+    let reload_id = client
+        .send_request("command.execute", json!({ "input": "/probe-reload reload" }))
+        .await;
+    let (reload, reload_notifications) = client.read_until_response(reload_id).await;
+    let reload_operation = assert_operation_envelope(&reload).to_string();
+    assert_eq!(reload["result"]["outcome"]["content"], json!("reload-safe"));
+    assert_eq!(reload["result"]["outcome"]["is_error"], json!(false));
+    assert_eq!(
+        lock_or_recover(&operations)[1],
+        ObservedCallerOperation {
+            operation_id: Some(reload_operation.clone()),
+            source_id: Some(source_id.clone()),
+            completion_owner: true,
+        }
+    );
+    let reload_activity =
+        read_caller_reload_activity(&extension, &scope, &mut client, reload_notifications).await;
+    assert_eq!(
+        reload_activity["params"]["operation_id"],
+        json!(reload_operation)
+    );
+    assert_eq!(reload_activity["params"]["status"], json!("succeeded"));
+    assert_eq!(reloader.calls.load(Ordering::SeqCst), 0);
+
+    let failed_id = client
+        .send_request(
+            "command.execute",
+            json!({ "input": "/probe-reload reload-fail" }),
+        )
+        .await;
+    let (failed, failed_notifications) = client.read_until_response(failed_id).await;
+    assert_eq!(failed["error"]["code"], json!(-32000));
+    assert_eq!(failed["error"]["message"], json!("Operation failed"));
+    let failed_data = failed["error"]["data"]
+        .as_object()
+        .expect("admitted caller reload failure carries correlation");
+    assert_eq!(failed_data.len(), 1);
+    let failed_operation = failed_data["operation_id"]
+        .as_str()
+        .expect("admitted caller reload failure operation_id")
+        .to_string();
+    assert_ne!(reload_operation, failed_operation);
+    assert!(failed.get("result").is_none());
+    assert_eq!(
+        lock_or_recover(&operations)[2],
+        ObservedCallerOperation {
+            operation_id: Some(failed_operation.clone()),
+            source_id: Some(source_id.clone()),
+            completion_owner: true,
+        }
+    );
+    let failed_activity =
+        read_caller_reload_activity(&extension, &scope, &mut client, failed_notifications).await;
+    assert_eq!(
+        failed_activity["params"]["operation_id"],
+        json!(failed_operation)
+    );
+    assert_eq!(failed_activity["params"]["status"], json!("failed"));
+    assert_eq!(reloader.calls.load(Ordering::SeqCst), 0);
+
+    let handler_error_id = client
+        .send_request(
+            "command.execute",
+            json!({ "input": "/probe-reload reload-handler-error" }),
+        )
+        .await;
+    let (handler_error, handler_error_notifications) =
+        client.read_until_response(handler_error_id).await;
+    assert_eq!(handler_error["error"]["code"], json!(-32000));
+    assert_eq!(
+        handler_error["error"]["message"],
+        json!("Operation failed")
+    );
+    let error_data = handler_error["error"]["data"]
+        .as_object()
+        .expect("admitted caller reload failure carries correlation");
+    assert_eq!(error_data.len(), 1);
+    let handler_error_operation = error_data["operation_id"]
+        .as_str()
+        .expect("admitted caller reload failure operation_id")
+        .to_string();
+    assert_ne!(reload_operation, handler_error_operation);
+    assert_ne!(failed_operation, handler_error_operation);
+    assert!(handler_error.get("result").is_none());
+    assert_eq!(
+        lock_or_recover(&operations)[3],
+        ObservedCallerOperation {
+            operation_id: Some(handler_error_operation.clone()),
+            source_id: Some(source_id),
+            completion_owner: true,
+        }
+    );
+    let handler_error_activity = read_caller_reload_activity(
+        &extension,
+        &scope,
+        &mut client,
+        handler_error_notifications,
+    )
+    .await;
+    assert_eq!(
+        handler_error_activity["params"]["operation_id"],
+        json!(handler_error_operation)
+    );
+    assert_eq!(handler_error_activity["params"]["status"], json!("failed"));
+    assert_eq!(reloader.calls.load(Ordering::SeqCst), 0);
+
+    let direct_id = client.send_request("config.reload", json!({})).await;
+    let (direct, direct_notifications) = client.read_until_response(direct_id).await;
+    let direct_operation = assert_operation_envelope(&direct).to_string();
+    assert_ne!(reload_operation, direct_operation);
+    assert_ne!(failed_operation, direct_operation);
+    assert_ne!(handler_error_operation, direct_operation);
+    assert_eq!(direct["result"]["outcome"]["status"], json!("Applied"));
+    assert_eq!(direct["result"]["outcome"]["version"], json!(11));
+    assert_eq!(reloader.calls.load(Ordering::SeqCst), 1);
+    let direct_activity = read_caller_reload_activity(
+        &extension,
+        &scope,
+        &mut client,
+        direct_notifications,
+    )
+    .await;
+    assert_eq!(
+        direct_activity["params"]["operation_id"],
+        json!(direct_operation)
+    );
+    assert_eq!(direct_activity["params"]["status"], json!("succeeded"));
+    assert_eq!(
+        lock_or_recover(&calls).as_slice(),
+        &[
+            "plain".to_string(),
+            "reload".to_string(),
+            "reload-fail".to_string(),
+            "reload-handler-error".to_string(),
+        ]
+    );
+
+    scope.request_shutdown();
+    finish_run(serve_task)
+        .await
+        .expect("stdio connection shutdown");
+}
+
+// Spec: DMN-ACC-14 / PROTO-API-08.
+#[tokio::test]
+async fn command_complete_passes_raw_syntax_cursor_offsets_through() {
+    let config = DaemonConfig {
+        transport: DaemonTransport::StdioNdjson,
+        ..DaemonConfig::default()
+    };
+    let scope = Scope::new_root(document(&config));
+    let registry = Arc::new(CommandRegistry::new());
+    registry
+        .register_caller(Arc::new(RpcRawSyntaxCommand::new()))
+        .expect("register raw syntax fixture");
+    scope
+        .register_service::<CommandRegistry>(registry)
+        .expect("register raw syntax registry");
+    let extension = Arc::new(FrontendDaemonExtension::new());
+    initialize_daemon(&extension, &scope).await;
+    let (mut client, serve_task) = injected_stdio_client(&extension, &scope).await;
+
+    let list_id = client.send_request("command.list", json!({})).await;
+    let (list, list_notifications) = client.read_until_response(list_id).await;
+    assert!(list_notifications.is_empty());
+    let raw_spec = list["result"]
+        .as_array()
+        .expect("command list descriptors")
+        .iter()
+        .find(|spec| spec["name"] == json!("/probe-raw"))
+        .expect("raw syntax descriptor");
+    let arguments = &raw_spec["grammar"]["alternatives"][0]["arguments"];
+    assert!(arguments[0].get("raw_syntax").is_none());
+    assert_eq!(
+        arguments[1]["raw_syntax"],
+        json!({ "source_key": "test.values", "key_argument": "path" })
+    );
+
+    let path_id = client
+        .send_request("command.complete", json!({ "input": "/probe-raw theme" }))
+        .await;
+    let (path, path_notifications) = client.read_until_response(path_id).await;
+    assert!(path_notifications.is_empty());
+    let path_candidate = path["result"]["candidates"]
+        .as_array()
+        .expect("path completion candidates")
+        .iter()
+        .find(|candidate| candidate["insert_text"] == json!("theme.color"))
+        .expect("path completion candidate");
+    assert!(
+        path_candidate.get("cursor_offset").is_none(),
+        "ordinary segmented candidates omit cursor_offset: {path_candidate}"
+    );
+
+    let input = "/probe-raw theme.color \"";
+    let raw_id = client
+        .send_request("command.complete", json!({ "input": input }))
+        .await;
+    let (raw, raw_notifications) = client.read_until_response(raw_id).await;
+    assert!(raw_notifications.is_empty());
+    let raw_candidate = raw["result"]["candidates"]
+        .as_array()
+        .expect("raw syntax completion candidates")
+        .iter()
+        .find(|candidate| candidate["insert_text"] == json!("\"\""))
+        .expect("raw paired-quote candidate");
+    assert_eq!(raw_candidate["cursor_offset"], json!(1));
+    assert_eq!(raw_candidate["label"], json!("\"\""));
+    assert_eq!(
+        raw["result"]["replace_range"],
+        json!([input.len() - 1, input.len()])
+    );
+
+    scope.request_shutdown();
+    finish_run(serve_task)
+        .await
+        .expect("stdio connection shutdown");
+}
+
 #[tokio::test]
 async fn admitted_caller_confirmation_survives_stop_ingress() {
     let config = DaemonConfig {
@@ -4280,7 +4885,7 @@ async fn scheduled_turn_ids_follow_hot_reload_and_reject_invalid_updates() {
         }],
         ..DaemonConfig::default()
     };
-    let scope = Scope::new_root(document(&config));
+    let (scope, authority) = Scope::new_root_with_config_source(document(&config));
     let mut submitted = scope
         .event_bus()
         .subscribe(&topics::SESSION_TURN_SUBMITTED, ScopeFilter::All)
@@ -4300,8 +4905,7 @@ async fn scheduled_turn_ids_follow_hot_reload_and_reject_invalid_updates() {
     let first_turn = generated_turn_uuid(&first.payload.turn_id);
 
     config.schedules[0].prompt = "second prompt".to_string();
-    let outcome = scope
-        .config_store()
+    let outcome = authority
         .propose_reload(&scope, document(&config))
         .await
         .expect("valid daemon reload");
@@ -4332,8 +4936,7 @@ async fn scheduled_turn_ids_follow_hot_reload_and_reject_invalid_updates() {
 
     let mut invalid = config.clone();
     invalid.schedules[0].interval_secs = 0;
-    let rejection = scope
-        .config_store()
+    let rejection = authority
         .propose_reload(&scope, document(&invalid))
         .await
         .expect_err("invalid interval must be rejected");
@@ -4485,7 +5088,7 @@ async fn rate_limit_is_per_connection_and_hot_reloaded() {
         max_request_burst: 1,
         schedules: Vec::new(),
     };
-    let scope = Scope::new_root(document(&config));
+    let (scope, authority) = Scope::new_root_with_config_source(document(&config));
     scope
         .register_service::<dyn SessionController>(Arc::new(MockController::new(&scope)))
         .expect("register session controller");
@@ -4532,8 +5135,7 @@ async fn rate_limit_is_per_connection_and_hot_reloaded() {
         max_request_burst: 2,
         ..config.clone()
     };
-    let outcome = scope
-        .config_store()
+    let outcome = authority
         .propose_reload(&scope, document(&reloaded))
         .await
         .expect("valid rate reload");
@@ -4573,8 +5175,7 @@ async fn rate_limit_is_per_connection_and_hot_reloaded() {
 
     let mut invalid = reloaded.clone();
     invalid.max_request_burst = 0;
-    let rejection = scope
-        .config_store()
+    let rejection = authority
         .propose_reload(&scope, document(&invalid))
         .await
         .expect_err("zero burst must be rejected");
@@ -4597,17 +5198,18 @@ async fn start_rate_test_daemon(
 ) -> (
     Arc<FrontendDaemonExtension>,
     Scope,
+    ConfigSourceAuthority,
     tokio::task::JoinHandle<CoreResult<()>>,
     SocketAddr,
 ) {
-    let scope = Scope::new_root(document(config));
+    let (scope, authority) = Scope::new_root_with_config_source(document(config));
     let extension = Arc::new(FrontendDaemonExtension::new());
     let test_clock: Arc<dyn MonotonicClock> = clock;
     extension.set_clock_for_test(test_clock);
     initialize_daemon(&extension, &scope).await;
     let addr = tcp_endpoint(extension.as_ref());
     let run_task = spawn_run(&extension, &scope);
-    (extension, scope, run_task, addr)
+    (extension, scope, authority, run_task, addr)
 }
 
 async fn assert_admitted(client: &mut TcpJsonClient, count: usize) {
@@ -4647,7 +5249,7 @@ async fn fresh_connection_starts_with_a_full_effective_burst() {
         schedules: Vec::new(),
     };
     let clock = Arc::new(TestClock::default());
-    let (_extension, scope, run_task, addr) =
+    let (_extension, scope, _authority, run_task, addr) =
         start_rate_test_daemon(&config, Arc::clone(&clock)).await;
     let mut client = tcp_client(addr).await;
     assert_admitted(&mut client, 10).await;
@@ -4672,7 +5274,7 @@ async fn commit_boundary_accrues_the_previous_rate_before_the_effective_rate() {
         schedules: Vec::new(),
     };
     let clock = Arc::new(TestClock::default());
-    let (extension, scope, run_task, addr) =
+    let (extension, scope, authority, run_task, addr) =
         start_rate_test_daemon(&config, Arc::clone(&clock)).await;
     let mut client = tcp_client(addr).await;
 
@@ -4682,8 +5284,7 @@ async fn commit_boundary_accrues_the_previous_rate_before_the_effective_rate() {
         max_requests_per_second: 20,
         ..config.clone()
     };
-    let outcome = scope
-        .config_store()
+    let outcome = authority
         .propose_reload(&scope, document(&reloaded))
         .await
         .expect("valid rate reload");
@@ -4715,7 +5316,7 @@ async fn burst_shrink_clamps_without_replenishing_accumulated_tokens() {
         schedules: Vec::new(),
     };
     let clock = Arc::new(TestClock::default());
-    let (extension, scope, run_task, addr) =
+    let (extension, scope, authority, run_task, addr) =
         start_rate_test_daemon(&config, Arc::clone(&clock)).await;
     let mut client = tcp_client(addr).await;
 
@@ -4724,8 +5325,7 @@ async fn burst_shrink_clamps_without_replenishing_accumulated_tokens() {
         max_request_burst: 4,
         ..config.clone()
     };
-    let outcome = scope
-        .config_store()
+    let outcome = authority
         .propose_reload(&scope, document(&reloaded))
         .await
         .expect("valid burst reload");
@@ -4742,8 +5342,7 @@ async fn burst_shrink_clamps_without_replenishing_accumulated_tokens() {
         max_request_burst: 20,
         ..config.clone()
     };
-    let outcome = scope
-        .config_store()
+    let outcome = authority
         .propose_reload(&scope, document(&grown))
         .await
         .expect("valid burst growth");
@@ -4775,7 +5374,7 @@ async fn idle_connection_receives_every_commit_boundary_without_coalescing() {
         schedules: Vec::new(),
     };
     let clock = Arc::new(TestClock::default());
-    let (extension, scope, run_task, addr) =
+    let (extension, scope, authority, run_task, addr) =
         start_rate_test_daemon(&config, Arc::clone(&clock)).await;
     let mut client = tcp_client(addr).await;
 
@@ -4784,8 +5383,7 @@ async fn idle_connection_receives_every_commit_boundary_without_coalescing() {
 
     clock.advance(Duration::from_millis(100));
     reloaded.max_requests_per_second = 20;
-    let outcome = scope
-        .config_store()
+    let outcome = authority
         .propose_reload(&scope, document(&reloaded))
         .await
         .expect("first rate reload");
@@ -4795,8 +5393,7 @@ async fn idle_connection_receives_every_commit_boundary_without_coalescing() {
 
     clock.advance(Duration::from_millis(100));
     reloaded.max_requests_per_second = 30;
-    let outcome = scope
-        .config_store()
+    let outcome = authority
         .propose_reload(&scope, document(&reloaded))
         .await
         .expect("second rate reload");
@@ -4824,7 +5421,7 @@ async fn pending_transport_change_does_not_replenish_or_invoke_the_observer() {
         schedules: Vec::new(),
     };
     let clock = Arc::new(TestClock::default());
-    let (extension, scope, run_task, addr) =
+    let (extension, scope, authority, run_task, addr) =
         start_rate_test_daemon(&config, Arc::clone(&clock)).await;
     let mut client = tcp_client(addr).await;
 
@@ -4834,8 +5431,7 @@ async fn pending_transport_change_does_not_replenish_or_invoke_the_observer() {
         transport: DaemonTransport::TcpLoopback { port: 1 },
         ..config.clone()
     };
-    let outcome = scope
-        .config_store()
+    let outcome = authority
         .propose_reload(&scope, document(&pending))
         .await
         .expect("a schema-valid transport change is pending");
@@ -4998,7 +5594,7 @@ async fn admit_gate_charges_pre_commit_requests_against_the_old_bucket() {
         schedules: Vec::new(),
     };
     let clock = Arc::new(TestClock::default());
-    let (extension, scope, run_task, addr) =
+    let (extension, scope, authority, run_task, addr) =
         start_rate_test_daemon(&config, Arc::clone(&clock)).await;
     let mut client = tcp_client(addr).await;
 
@@ -5022,8 +5618,7 @@ async fn admit_gate_charges_pre_commit_requests_against_the_old_bucket() {
     };
     let reload_scope = scope.clone();
     let reload_task = tokio::spawn(async move {
-        reload_scope
-            .config_store()
+        authority
             .propose_reload(&reload_scope, document(&reloaded))
             .await
     });
@@ -5072,7 +5667,7 @@ async fn stop_ingress_discards_confirmed_delete_parked_before_token_debit() {
         max_request_burst: 100,
         schedules: Vec::new(),
     };
-    let scope = Scope::new_root(document(&config));
+    let (scope, authority) = Scope::new_root_with_config_source(document(&config));
     let admission_entered = Arc::new(Semaphore::new(0));
     let admission_release = Arc::new(Semaphore::new(0));
     let admission_completed = Arc::new(Semaphore::new(0));
@@ -5141,8 +5736,7 @@ async fn stop_ingress_discards_confirmed_delete_parked_before_token_debit() {
             .build()
             .expect("build config reload runtime");
         let outcome = runtime.block_on(async move {
-            reload_scope
-                .config_store()
+            authority
                 .propose_reload(&reload_scope, document(&reloaded))
                 .await
         });
@@ -5276,7 +5870,7 @@ async fn max_connections_shrink_grandfathers_existing_connections_and_recovers()
         max_request_burst: 1000,
         schedules: Vec::new(),
     };
-    let scope = Scope::new_root(document(&config));
+    let (scope, authority) = Scope::new_root_with_config_source(document(&config));
     let controller = Arc::new(MockController::new(&scope));
     controller.configure_turn_fixture(2, false);
     scope
@@ -5304,8 +5898,7 @@ async fn max_connections_shrink_grandfathers_existing_connections_and_recovers()
         max_connections: 2,
         ..config.clone()
     };
-    let outcome = scope
-        .config_store()
+    let outcome = authority
         .propose_reload(&scope, document(&shrunk))
         .await
         .expect("a lower max_connections is a valid hot reload");
@@ -12069,6 +12662,7 @@ impl RpcModelCompletionCommand {
                             candidate_source: Some(CommandCandidateSource::Context {
                                 key: "model.specs".to_string(),
                             }),
+                            raw_syntax: None,
                         }],
                         options: Vec::new(),
                         input_policy: None,
@@ -13201,7 +13795,7 @@ async fn schema_equivalent_transport_change_applies_without_rebinding() {
         schedules: Vec::new(),
         ..DaemonConfig::default()
     };
-    let scope = Scope::new_root(document(&config));
+    let (scope, authority) = Scope::new_root_with_config_source(document(&config));
     let extension = Arc::new(FrontendDaemonExtension::new());
     initialize_daemon(&extension, &scope).await;
     assert_eq!(
@@ -13240,8 +13834,7 @@ async fn schema_equivalent_transport_change_applies_without_rebinding() {
             }
         }
     }));
-    let outcome = scope
-        .config_store()
+    let outcome = authority
         .propose_reload(&scope, candidate)
         .await
         .expect("schema-equivalent transport change must apply");
@@ -13279,7 +13872,7 @@ async fn normalized_transport_difference_stays_pending_and_keeps_the_listener() 
         schedules: Vec::new(),
         ..DaemonConfig::default()
     };
-    let scope = Scope::new_root(document(&config));
+    let (scope, authority) = Scope::new_root_with_config_source(document(&config));
     let extension = Arc::new(FrontendDaemonExtension::new());
     initialize_daemon(&extension, &scope).await;
     let bound = extension.bound_endpoint().expect("bound endpoint");
@@ -13300,8 +13893,7 @@ async fn normalized_transport_difference_stays_pending_and_keeps_the_listener() 
         transport: DaemonTransport::TcpLoopback { port: 1 },
         ..config.clone()
     };
-    let outcome = scope
-        .config_store()
+    let outcome = authority
         .propose_reload(&scope, document(&desired))
         .await
         .expect("a schema-valid transport change is pending, not rejected");
@@ -13332,8 +13924,7 @@ async fn normalized_transport_difference_stays_pending_and_keeps_the_listener() 
         "a pending transport must not disturb existing connections"
     );
 
-    let outcome = scope
-        .config_store()
+    let outcome = authority
         .propose_reload(&scope, document(&config))
         .await
         .expect("reverting the transport clears pending");
@@ -13370,7 +13961,7 @@ async fn daemon_section_add_remove_uses_defaults_while_transport_is_pending() {
         schedules: Vec::new(),
         ..DaemonConfig::default()
     };
-    let scope = Scope::new_root(document(&active));
+    let (scope, authority) = Scope::new_root_with_config_source(document(&active));
     let extension = Arc::new(FrontendDaemonExtension::new());
     initialize_daemon(&extension, &scope).await;
     let bound = extension.bound_endpoint().expect("bound endpoint");
@@ -13379,8 +13970,7 @@ async fn daemon_section_add_remove_uses_defaults_while_transport_is_pending() {
         transport: DaemonTransport::TcpLoopback { port: 1 },
         ..active.clone()
     };
-    let pending = scope
-        .config_store()
+    let pending = authority
         .propose_reload(&scope, document(&desired))
         .await
         .expect("a transport change must remain restart-pending");
@@ -13390,8 +13980,7 @@ async fn daemon_section_add_remove_uses_defaults_while_transport_is_pending() {
     let removed = root_document(json!({
         "frontend": { "top_status_bar": ["{session}"] }
     }));
-    let removed = scope
-        .config_store()
+    let removed = authority
         .propose_reload(&scope, removed)
         .await
         .expect("removing the daemon table must default omitted fields");
@@ -13407,8 +13996,7 @@ async fn daemon_section_add_remove_uses_defaults_while_transport_is_pending() {
     let added = root_document(json!({
         "frontend": { "daemon": { "max_connections": 8 } }
     }));
-    let added = scope
-        .config_store()
+    let added = authority
         .propose_reload(&scope, added)
         .await
         .expect("a partial daemon table must use defaults while transport is pending");
@@ -13430,8 +14018,7 @@ async fn daemon_section_add_remove_uses_defaults_while_transport_is_pending() {
             }
         }
     }));
-    let applied = scope
-        .config_store()
+    let applied = authority
         .propose_reload(&scope, applied)
         .await
         .expect("matching active transport clears pending");
@@ -13456,7 +14043,7 @@ async fn post_init_keeps_the_latest_committed_hot_configuration() {
         max_frame_bytes: 4096,
         ..DaemonConfig::default()
     };
-    let scope = Scope::new_root(document(&initial));
+    let (scope, authority) = Scope::new_root_with_config_source(document(&initial));
     let extension = FrontendDaemonExtension::new();
     extension.init(&scope).await.expect("init daemon");
     validate_daemon_startup(&scope).await;
@@ -13469,8 +14056,7 @@ async fn post_init_keeps_the_latest_committed_hot_configuration() {
         max_connections: 9,
         ..initial
     };
-    let outcome = scope
-        .config_store()
+    let outcome = authority
         .propose_reload(&scope, document(&desired))
         .await
         .expect("commit a hot setting before activation");
@@ -13501,7 +14087,7 @@ async fn unix_transport_lexical_equivalence_applies_and_aliases_stay_pending() {
         schedules: Vec::new(),
         ..DaemonConfig::default()
     };
-    let scope = Scope::new_root(document(&config));
+    let (scope, authority) = Scope::new_root_with_config_source(document(&config));
     let extension = Arc::new(FrontendDaemonExtension::new());
     initialize_daemon(&extension, &scope).await;
     assert_eq!(
@@ -13524,8 +14110,7 @@ async fn unix_transport_lexical_equivalence_applies_and_aliases_stay_pending() {
         .as_object_mut()
         .expect("transport object")
         .insert("path".to_string(), json!(lexical_equivalent.to_string_lossy()));
-    let outcome = scope
-        .config_store()
+    let outcome = authority
         .propose_reload(&scope, candidate)
         .await
         .expect("a lexically equal Unix path must apply");
@@ -13550,8 +14135,7 @@ async fn unix_transport_lexical_equivalence_applies_and_aliases_stay_pending() {
         .as_object_mut()
         .expect("transport object")
         .insert("path".to_string(), json!(alias.to_string_lossy()));
-    let outcome = scope
-        .config_store()
+    let outcome = authority
         .propose_reload(&scope, candidate)
         .await
         .expect("a schema-valid alias transport is pending, not rejected");
@@ -13577,8 +14161,7 @@ async fn unix_transport_lexical_equivalence_applies_and_aliases_stay_pending() {
         .as_object_mut()
         .expect("transport object")
         .insert("path".to_string(), json!(other.to_string_lossy()));
-    let outcome = scope
-        .config_store()
+    let outcome = authority
         .propose_reload(&scope, candidate)
         .await
         .expect("another schema-valid path stays pending, not rejected");
@@ -13601,8 +14184,7 @@ async fn unix_transport_lexical_equivalence_applies_and_aliases_stay_pending() {
         .as_object_mut()
         .expect("transport object")
         .insert("path".to_string(), json!(lexical_equivalent.to_string_lossy()));
-    let outcome = scope
-        .config_store()
+    let outcome = authority
         .propose_reload(&scope, revert)
         .await
         .expect("reverting to the active raw spelling clears pending");
@@ -13748,22 +14330,68 @@ async fn assert_init_error(config: DaemonConfig, expected_field: &str) {
     .await;
 }
 
+const STARTUP_SOURCE_COORDINATOR: &str = "frontend_daemon_test_startup_source";
+
+struct StartupSourceCoordinator {
+    authority: Arc<Mutex<Option<ConfigSourceAuthority>>>,
+}
+
+impl StartupSourceCoordinator {
+    fn new() -> (Self, Arc<Mutex<Option<ConfigSourceAuthority>>>) {
+        let authority = Arc::new(Mutex::new(None));
+        (
+            Self {
+                authority: Arc::clone(&authority),
+            },
+            authority,
+        )
+    }
+}
+
+#[async_trait::async_trait]
+impl Extension for StartupSourceCoordinator {
+    fn name(&self) -> &str {
+        STARTUP_SOURCE_COORDINATOR
+    }
+
+    fn checkpoint_participation(&self) -> CheckpointParticipation {
+        CheckpointParticipation::Stateless
+    }
+
+    fn bind_config_source(&self, authority: ConfigSourceAuthority) -> CoreResult<()> {
+        let mut slot = lock_or_recover(&self.authority);
+        if slot.is_some() {
+            return Err(CoreError::Config(
+                "configuration source authority was already bound".to_string(),
+            ));
+        }
+        *slot = Some(authority);
+        Ok(())
+    }
+}
+
 async fn assert_startup_error(
     extension: Arc<FrontendDaemonExtension>,
     initial: ConfigDocument,
     expected_field: &str,
 ) {
     let extension_registration: Arc<dyn Extension> = extension.clone();
+    let (coordinator, authority_slot) = StartupSourceCoordinator::new();
     let engine = EngineBuilder::new()
         .register_arc(extension_registration)
         .expect("register daemon extension")
+        .register(coordinator)
+        .expect("register startup source coordinator")
+        .with_config_source_coordinator(STARTUP_SOURCE_COORDINATOR)
         .with_root_checkpoint_participation(CheckpointParticipation::Stateless)
         .build()
         .expect("build validation engine");
     let scope = engine.root_scope();
-    scope
-        .config_store()
-        .replace_initial(initial)
+    let authority = lock_or_recover(&authority_slot)
+        .take()
+        .expect("startup source coordinator received the configuration source authority");
+    authority
+        .replace_initial(&scope, initial)
         .expect("install initial candidate");
     let error = engine
         .init()
@@ -13893,7 +14521,7 @@ async fn stop_ingress_stops_scheduled_triggers_and_a_reload_cannot_reopen_admiss
             enabled: true,
         }],
     };
-    let scope = Scope::new_root(document(&config));
+    let (scope, authority) = Scope::new_root_with_config_source(document(&config));
     let mut submitted = scope
         .event_bus()
         .subscribe(&topics::SESSION_TURN_SUBMITTED, ScopeFilter::All)
@@ -13918,8 +14546,7 @@ async fn stop_ingress_stops_scheduled_triggers_and_a_reload_cannot_reopen_admiss
     // reloaded `schedules` list can never publish (`DMN-API-05`). The timeout is only a
     // failure guard for the positive drain completion, not evidence of absence.
     config.schedules[0].prompt = "after seal".to_string();
-    let outcome = scope
-        .config_store()
+    let outcome = authority
         .propose_reload(&scope, document(&config))
         .await
         .expect("valid daemon reload");
@@ -14504,6 +15131,10 @@ impl Extension for StopIngressProbe {
         self.inner.checkpoint_participation()
     }
 
+    fn bind_config_source(&self, authority: ConfigSourceAuthority) -> CoreResult<()> {
+        self.inner.bind_config_source(authority)
+    }
+
     async fn init(&self, scope: &Scope) -> CoreResult<()> {
         self.inner.init(scope).await
     }
@@ -14679,6 +15310,7 @@ async fn dmn_acc_12_real_composition_drain_window_helper() {
         .expect("register the real agent runtime")
         .register_arc(daemon_extension)
         .expect("register the real frontend daemon")
+        .with_config_source_coordinator("config_loader")
         .with_root_checkpoint_participation(CheckpointParticipation::Stateless)
         .build()
         .expect("build the real composition");
@@ -14977,7 +15609,7 @@ async fn unix_socket_directory_shaped_paths_are_rejected_before_commit() {
         max_frame_bytes: 4096,
         ..DaemonConfig::default()
     };
-    let scope = Scope::new_root(document(&config));
+    let (scope, authority) = Scope::new_root_with_config_source(document(&config));
     let extension = FrontendDaemonExtension::new();
     initialize_daemon(&extension, &scope).await;
     let endpoint = extension.bound_endpoint();
@@ -14988,8 +15620,7 @@ async fn unix_socket_directory_shaped_paths_are_rejected_before_commit() {
     ];
 
     for invalid_path in invalid_paths {
-        let error = scope
-            .config_store()
+        let error = authority
             .propose_reload(
                 &scope,
                 raw_daemon_document(json!({
@@ -15048,14 +15679,13 @@ async fn invalid_byte_size_reload_is_rejected_without_changing_the_active_snapsh
         schedules: Vec::new(),
         ..DaemonConfig::default()
     };
-    let scope = Scope::new_root(document(&config));
+    let (scope, authority) = Scope::new_root_with_config_source(document(&config));
     let extension = Arc::new(FrontendDaemonExtension::new());
     initialize_daemon(&extension, &scope).await;
 
     let mut invalid = serde_json::to_value(config).expect("serialize daemon config");
     invalid["max_frame_bytes"] = json!("1.5KB");
-    let error = scope
-        .config_store()
+    let error = authority
         .propose_reload(&scope, raw_daemon_document(invalid))
         .await
         .expect_err("invalid units must be rejected");
@@ -15081,15 +15711,14 @@ async fn invalid_daemon_settings_reload_preserves_effective_and_runtime_state() 
         schedules: Vec::new(),
         ..DaemonConfig::default()
     };
-    let scope = Scope::new_root(document(&config));
+    let (scope, authority) = Scope::new_root_with_config_source(document(&config));
     let extension = Arc::new(FrontendDaemonExtension::new());
     initialize_daemon(&extension, &scope).await;
     let endpoint = extension.bound_endpoint();
 
     let mut invalid = serde_json::to_value(config).expect("serialize daemon config");
     invalid["max_connections"] = json!(0);
-    let error = scope
-        .config_store()
+    let error = authority
         .propose_reload(&scope, raw_daemon_document(invalid))
         .await
         .expect_err("invalid daemon limits must reject the candidate");

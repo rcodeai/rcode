@@ -17,32 +17,77 @@ pub(crate) struct Overrides {
 
 impl Overrides {
     pub(crate) fn apply(&mut self, owner: &str, ops: Vec<OverrideOp>) -> CoreResult<()> {
-        let mut candidate = self.owners.get(owner).cloned().unwrap_or_default();
+        let candidate = self.build_candidate(owner, std::slice::from_ref(&ops))?;
+        self.commit_candidate(owner, candidate);
+        Ok(())
+    }
 
-        for op in ops {
-            match op {
-                OverrideOp::Set(path, value) => {
-                    validate_path(&path)?;
-                    validate_selector_path(&path, Some(&value))?;
-                    validate_override_value(&value)?;
-                    set_value_at(&mut candidate, path.segments(), value)?;
+    /// Applies all staged batches for one owner during a full reload pass. When the owner's
+    /// final raw restart subtrees differ from its accepted contribution, the owner's entire
+    /// contribution is discarded for this pass and its prior contribution is kept.
+    pub(crate) fn apply_repeat_batches(
+        &mut self,
+        owner: &str,
+        batches: &[Vec<OverrideOp>],
+        restart_paths: &[ConfigPath],
+    ) -> CoreResult<bool> {
+        let candidate = self.build_candidate(owner, batches)?;
+        if contribution_changes_restart(self.owners.get(owner), &candidate, restart_paths) {
+            return Ok(false);
+        }
+        self.commit_candidate(owner, candidate);
+        Ok(true)
+    }
+
+    /// Applies one runtime batch atomically; a change at a frozen restart path rejects the
+    /// batch without changing the accepted contribution.
+    pub(crate) fn apply_runtime(
+        &mut self,
+        owner: &str,
+        ops: Vec<OverrideOp>,
+        restart_paths: &[ConfigPath],
+    ) -> CoreResult<()> {
+        let candidate = self.build_candidate(owner, std::slice::from_ref(&ops))?;
+        if contribution_changes_restart(self.owners.get(owner), &candidate, restart_paths) {
+            return Err(restart_override_error());
+        }
+        self.commit_candidate(owner, candidate);
+        Ok(())
+    }
+
+    fn build_candidate(
+        &self,
+        owner: &str,
+        batches: &[Vec<OverrideOp>],
+    ) -> CoreResult<ConfigDocument> {
+        let mut candidate = self.owners.get(owner).cloned().unwrap_or_default();
+        for ops in batches {
+            for op in ops {
+                match op {
+                    OverrideOp::Set(path, value) => {
+                        validate_path(path)?;
+                        validate_selector_path(path, Some(value))?;
+                        validate_override_value(value)?;
+                        set_value_at(&mut candidate, path.segments(), value.clone())?;
+                    }
+                    OverrideOp::Remove(path) => {
+                        validate_path(path)?;
+                        validate_selector_path(path, None)?;
+                        remove_value_at(&mut candidate, path.segments())?;
+                    }
+                    OverrideOp::Clear => candidate.clear(),
                 }
-                OverrideOp::Remove(path) => {
-                    validate_path(&path)?;
-                    validate_selector_path(&path, None)?;
-                    remove_value_at(&mut candidate, path.segments())?;
-                }
-                OverrideOp::Clear => candidate.clear(),
             }
         }
+        Ok(candidate)
+    }
 
-
+    fn commit_candidate(&mut self, owner: &str, candidate: ConfigDocument) {
         if candidate.is_empty() {
             self.owners.remove(owner);
         } else {
             self.owners.insert(owner.to_owned(), candidate);
         }
-        Ok(())
     }
 
     pub(crate) fn merge(&self) -> CoreResult<(ConfigDocument, Vec<String>)> {
@@ -56,6 +101,61 @@ impl Overrides {
         let document = merge_maps(&sources, &mut Vec::new(), &mut conflicts)?;
         Ok((document, conflicts.into_iter().collect()))
     }
+}
+
+#[derive(PartialEq)]
+enum RestartSubtree<'a> {
+    Absent,
+    Blocked { depth: usize, value: &'a Value },
+    Value(&'a Value),
+}
+
+fn contribution_changes_restart(
+    accepted: Option<&ConfigDocument>,
+    candidate: &ConfigDocument,
+    restart_paths: &[ConfigPath],
+) -> bool {
+    restart_paths.iter().any(|path| {
+        let segments = path.segments();
+        let before = restart_subtree_at_path(accepted, segments);
+        let after = restart_subtree_at_path(Some(candidate), segments);
+        before != after
+    })
+}
+
+fn restart_subtree_at_path<'a>(
+    document: Option<&'a ConfigDocument>,
+    segments: &[String],
+) -> RestartSubtree<'a> {
+    let Some(document) = document else {
+        return RestartSubtree::Absent;
+    };
+    let Some((first, rest)) = segments.split_first() else {
+        return RestartSubtree::Absent;
+    };
+    let Some(mut value) = document.get(first) else {
+        return RestartSubtree::Absent;
+    };
+    for (index, segment) in rest.iter().enumerate() {
+        let Some(object) = value.as_object() else {
+            return RestartSubtree::Blocked {
+                depth: index + 1,
+                value,
+            };
+        };
+        let Some(next) = object.get(segment) else {
+            return RestartSubtree::Absent;
+        };
+        value = next;
+    }
+    RestartSubtree::Value(value)
+}
+
+fn restart_override_error() -> CoreError {
+    CoreError::Config(
+        "extension overrides cannot modify restart-required configuration fields after startup"
+            .to_owned(),
+    )
 }
 
 fn validate_path(path: &ConfigPath) -> CoreResult<()> {
@@ -676,5 +776,232 @@ mod tests {
             .apply("transient", vec![OverrideOp::Remove(transient)])
             .expect("remove the over-limit intermediate path");
         assert_eq!(overrides.merge().expect("final staged layer fits"), at_limit);
+    }
+
+    #[test]
+    fn runtime_restart_changes_reject_atomically_and_preserve_contribution() {
+        let restart = path(&["demo", "restart"]);
+        let mut overrides = Overrides::default();
+        overrides
+            .apply(
+                "owner",
+                vec![
+                    set(&["demo", "restart"], json!("active")),
+                    set(&["demo", "hot"], json!("before")),
+                ],
+            )
+            .expect("accept initial owner contribution");
+        let before = overrides.merge().expect("merge initial contribution");
+        let paths = [restart.clone()];
+
+        assert!(overrides
+            .apply_runtime(
+                "owner",
+                vec![set(&["demo", "restart"], json!("pending"))],
+                &paths,
+            )
+            .is_err());
+        assert!(overrides
+            .apply_runtime(
+                "owner",
+                vec![OverrideOp::Remove(restart.clone())],
+                &paths,
+            )
+            .is_err());
+        assert!(overrides
+            .apply_runtime("owner", vec![OverrideOp::Clear], &paths)
+            .is_err());
+        assert!(overrides
+            .apply_runtime("owner", vec![set(&["demo"], json!("leaf"))], &paths)
+            .is_err());
+        assert_eq!(overrides.merge().expect("rejected batches change nothing"), before);
+
+        overrides
+            .apply_runtime("owner", vec![set(&["demo", "hot"], json!("after"))], &paths)
+            .expect("hot runtime change remains admissible");
+        let merged = overrides.merge().expect("merge hot contribution").0;
+        assert_eq!(merged["demo"]["hot"], json!("after"));
+        assert_eq!(merged["demo"]["restart"], json!("active"));
+    }
+
+    #[test]
+    fn repeat_preparation_discards_only_violating_owner_after_final_comparison() {
+        let restart = path(&["demo", "restart"]);
+        let paths = [restart.clone()];
+        let mut overrides = Overrides::default();
+        overrides
+            .apply(
+                "recovering_owner",
+                vec![
+                    set(&["demo", "restart"], json!("active")),
+                    set(&["demo", "hot"], json!("before")),
+                ],
+            )
+            .expect("accept recovering owner");
+        overrides
+            .apply(
+                "violating_owner",
+                vec![
+                    set(&["demo", "conflict"], json!("left")),
+                    set(&["demo", "other_restart"], json!("kept")),
+                ],
+            )
+            .expect("accept violating owner baseline");
+
+        assert!(overrides
+            .apply_repeat_batches(
+                "recovering_owner",
+                &[
+                    vec![set(&["demo", "restart"], json!("temporary"))],
+                    vec![
+                        set(&["demo", "restart"], json!("active")),
+                        set(&["demo", "hot"], json!("after")),
+                    ],
+                ],
+                &paths,
+            )
+            .expect("final raw restart subtree matches accepted contribution"));
+        assert!(!overrides
+            .apply_repeat_batches(
+                "violating_owner",
+                &[vec![
+                    set(&["demo", "conflict"], json!("changed")),
+                    set(&["demo", "restart"], json!("pending")),
+                ]],
+                &[restart],
+            )
+            .expect("restart violation discards only this pass contribution"));
+
+        let document = overrides.merge().expect("merge accepted contributions").0;
+        assert_eq!(document["demo"]["hot"], json!("after"));
+        assert_eq!(document["demo"]["conflict"], json!("left"));
+        assert_eq!(document["demo"]["other_restart"], json!("kept"));
+        assert_eq!(
+            document["demo"]["restart"],
+            json!("active"),
+            "discarding violating owner must not mask another owner's restart field"
+        );
+    }
+
+    #[test]
+    fn restart_comparison_allows_unrelated_sibling_changes_and_rejects_subtree_removal() {
+        let restart = path(&["demo", "restart"]);
+        let mut overrides = Overrides::default();
+        overrides
+            .apply(
+                "owner",
+                vec![set(
+                    &["demo"],
+                    json!({"restart": "active", "sibling": "old"}),
+                )],
+            )
+            .expect("accept object contribution");
+
+        assert!(overrides
+            .apply_repeat_batches(
+                "owner",
+                &[vec![set(
+                    &["demo"],
+                    json!({"restart": "active", "sibling": "new"}),
+                )]],
+                &[restart.clone()],
+            )
+            .expect("unrelated sibling can change when restart subtree is unchanged"));
+        assert_eq!(
+            overrides.merge().expect("merge refreshed sibling").0["demo"]["sibling"],
+            json!("new")
+        );
+
+        assert!(!overrides
+            .apply_repeat_batches(
+                "owner",
+                &[vec![set(
+                    &["demo"],
+                    json!({"sibling": "replacement"}),
+                )]],
+                &[restart],
+            )
+            .expect("ancestor replacement removing restart subtree is a violation"));
+        assert_eq!(
+            overrides.merge().expect("retain prior contribution").0["demo"]["restart"],
+            json!("active")
+        );
+    }
+
+    #[test]
+    fn restart_comparison_distinguishes_absent_from_blocked_ancestors_and_changed_blockers() {
+        let restart = path(&["demo", "restart"]);
+        let paths = [restart];
+        let mut overrides = Overrides::default();
+        overrides
+            .apply("blocked_owner", vec![set(&["demo"], json!("scalar"))])
+            .expect("accept blocked ancestor contribution");
+        overrides
+            .apply("absent_owner", vec![set(&["other"], json!("kept"))])
+            .expect("accept contribution without restart path or ancestor");
+        let baseline = overrides.merge().expect("merge baseline").0;
+
+        for change in [
+            set(&["demo"], json!("changed-blocker")),
+            set(&["demo"], json!(["array-blocker"])),
+            set(&["demo"], json!({"sibling": "removed-blocker"})),
+            OverrideOp::Remove(path(&["demo"])),
+            OverrideOp::Clear,
+        ] {
+            assert!(
+                overrides
+                    .apply_runtime("blocked_owner", vec![change], &paths)
+                    .is_err(),
+                "runtime change must not bypass a changed or removed blocked ancestor"
+            );
+            assert_eq!(
+                overrides.merge().expect("rejected runtime keeps baseline").0,
+                baseline
+            );
+        }
+        assert!(overrides
+            .apply_runtime(
+                "absent_owner",
+                vec![set(&["demo"], json!("introduced-blocker"))],
+                &paths,
+            )
+            .is_err());
+        assert_eq!(
+            overrides.merge().expect("rejected runtime keeps absent owner").0,
+            baseline
+        );
+
+        assert!(overrides
+            .apply_runtime(
+                "absent_owner",
+                vec![set(&["other"], json!("updated"))],
+                &paths,
+            )
+            .is_ok());
+        let (updated, _) = overrides
+            .merge()
+            .expect("merge absent-owner hot update");
+        assert_eq!(updated["other"], json!("updated"));
+        assert_eq!(updated["demo"], json!("scalar"));
+
+        assert!(!overrides
+            .apply_repeat_batches(
+                "blocked_owner",
+                &[vec![set(&["demo"], json!(["repeat-array"]))]],
+                &paths,
+            )
+            .expect("repeat changed blocker is a restart violation"));
+        assert!(!overrides
+            .apply_repeat_batches(
+                "absent_owner",
+                &[vec![set(&["demo"], json!("repeat-scalar"))]],
+                &paths,
+            )
+            .expect("repeat absent-to-blocked ancestor change is a restart violation"));
+        let (retained, _) = overrides
+            .merge()
+            .expect("violating repeats keep prior contributions");
+        assert_eq!(retained["demo"], json!("scalar"));
+        assert_eq!(retained["other"], json!("updated"));
     }
 }

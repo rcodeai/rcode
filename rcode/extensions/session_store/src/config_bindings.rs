@@ -6,10 +6,10 @@ use super::{
 use rcode_config_contract::{
     ApplyTiming, BindingGraph, BindingGraphError, BindingRegistry, Candidate, ConfigPresentationPayload,
     DeclaredInputs, Disclosure, DisclosurePolicy, FactDeclaration, FactKey, FieldAbsent,
-    FieldDeclaration, FieldKey, FieldNull, FieldPath, InputDeclaration, OwnerDeclaration,
-    OwnerRegistration, PartialSection, PersistenceSensitivity, PresentationBatch,
-    PresentationDeclaration, PresentationKey, PresentationRow, RestartDeclaration,
-    SafeDisplayValue, SectionAbsent, SectionNull, SourceFlags, UnknownFields,
+    FieldDeclaration, FieldKey, FieldNull, FieldPath, InputDeclaration, InputSyntax,
+    OwnerDeclaration, OwnerRegistration, PartialSection, PersistenceSensitivity,
+    PresentationBatch, PresentationDeclaration, PresentationKey, PresentationRow,
+    RestartDeclaration, SafeDisplayValue, SectionAbsent, SectionNull, SourceFlags, UnknownFields,
 };
 use rcode_core::{ConfigResolutionContext, ConfigSnapshot, CoreError, CoreResult, HookOutcome, Scope};
 use serde::de::DeserializeOwned;
@@ -99,24 +99,30 @@ impl OwnerBindings {
             compute_fsync,
         ))?;
 
-        registration.register_presentation(PresentationDeclaration::new(
-            BACKEND_PRESENTATION,
-            "select memory or jsonl session storage",
-            [BACKEND_VALUE.id()],
-            [BACKEND_FIELD],
-        ))?;
+        registration.register_presentation(
+            PresentationDeclaration::new(
+                BACKEND_PRESENTATION,
+                "select memory or jsonl session storage",
+                [BACKEND_VALUE.id()],
+                [BACKEND_FIELD],
+            )
+            .with_syntax(InputSyntax::Enum(&["memory", "jsonl"])),
+        )?;
         registration.register_presentation(PresentationDeclaration::new(
             MAX_MESSAGES_PRESENTATION,
             "limit retained messages in each agent history",
             [MAX_MESSAGES_VALUE.id(), MAX_MESSAGES_DEFAULT.id()],
             [MAX_MESSAGES_FIELD],
         ))?;
-        registration.register_presentation(PresentationDeclaration::new(
-            FSYNC_PRESENTATION,
-            "sync jsonl appends and prompt-cache metadata writes",
-            [FSYNC_VALUE.id()],
-            [FSYNC_FIELD],
-        ))?;
+        registration.register_presentation(
+            PresentationDeclaration::new(
+                FSYNC_PRESENTATION,
+                "sync jsonl appends and prompt-cache metadata writes",
+                [FSYNC_VALUE.id()],
+                [FSYNC_FIELD],
+            )
+            .with_syntax(InputSyntax::Bool),
+        )?;
 
         Ok(Self { registry, registration })
     }
@@ -163,6 +169,25 @@ impl OwnerBindings {
 
     fn project_item(&self, payload: &mut ConfigPresentationPayload) -> CoreResult<()> {
         let key = *payload.request().metadata.key();
+        if payload.is_default_only() {
+            if key == MAX_MESSAGES_PRESENTATION {
+                let Some(default) = payload.evaluation(
+                    &self.registration,
+                    &MAX_MESSAGES_PRESENTATION,
+                    &MAX_MESSAGES_DEFAULT,
+                )? else {
+                    return Ok(());
+                };
+                payload.push(
+                    &self.registration,
+                    PresentationRow::default_only(
+                        MAX_MESSAGES_PRESENTATION,
+                        Some(project_limit(*default)),
+                    ),
+                )?;
+            }
+            return Ok(());
+        }
         if key == BACKEND_PRESENTATION {
             let Some(value) = payload.evaluation(
                 &self.registration,
@@ -175,14 +200,13 @@ impl OwnerBindings {
                 StoreBackend::Memory => "memory",
                 StoreBackend::Jsonl => "jsonl",
             };
-            let row = PresentationRow {
-                key: BACKEND_PRESENTATION,
-                default: Disclosure::Known(None),
-                effective: Disclosure::Known(SafeDisplayValue::from_owner_projection(text)),
-                apply: Disclosure::Known(ApplyTiming::Restart),
-                pending: payload.evidence().pending(),
-                source: source_for(payload, &BACKEND_FIELD)?,
-            };
+            let row = PresentationRow::new(
+                BACKEND_PRESENTATION,
+                Disclosure::Known(None),
+                Disclosure::Known(SafeDisplayValue::string(text)),
+                Disclosure::Known(ApplyTiming::Restart),
+                source_for(payload, &BACKEND_FIELD)?,
+            );
             payload.push(&self.registration, row)?;
         } else if key == MAX_MESSAGES_PRESENTATION {
             let Some(value) = payload.evaluation(
@@ -199,16 +223,13 @@ impl OwnerBindings {
             )? else {
                 return Ok(());
             };
-            let row = PresentationRow {
-                key: MAX_MESSAGES_PRESENTATION,
-                default: Disclosure::Known(Some(SafeDisplayValue::from_owner_projection(
-                    display_limit(*default),
-                ))),
-                effective: Disclosure::Known(SafeDisplayValue::from_owner_projection(display_limit(*value))),
-                apply: Disclosure::Known(ApplyTiming::NextUse),
-                pending: payload.evidence().pending(),
-                source: source_for(payload, &MAX_MESSAGES_FIELD)?,
-            };
+            let row = PresentationRow::new(
+                MAX_MESSAGES_PRESENTATION,
+                Disclosure::Known(Some(project_limit(*default))),
+                Disclosure::Known(project_limit(*value)),
+                Disclosure::Known(ApplyTiming::NextUse),
+                source_for(payload, &MAX_MESSAGES_FIELD)?,
+            );
             payload.push(&self.registration, row)?;
         } else if key == FSYNC_PRESENTATION {
             let Some(value) = payload.evaluation(
@@ -218,14 +239,13 @@ impl OwnerBindings {
             )? else {
                 return Ok(());
             };
-            let row = PresentationRow {
-                key: FSYNC_PRESENTATION,
-                default: Disclosure::Known(None),
-                effective: Disclosure::Known(SafeDisplayValue::from_owner_projection(value.to_string())),
-                apply: Disclosure::Known(ApplyTiming::NextUse),
-                pending: payload.evidence().pending(),
-                source: source_for(payload, &FSYNC_FIELD)?,
-            };
+            let row = PresentationRow::new(
+                FSYNC_PRESENTATION,
+                Disclosure::Known(None),
+                Disclosure::Known(SafeDisplayValue::boolean(*value)),
+                Disclosure::Known(ApplyTiming::NextUse),
+                source_for(payload, &FSYNC_FIELD)?,
+            );
             payload.push(&self.registration, row)?;
         }
         Ok(())
@@ -273,7 +293,8 @@ fn owner_declaration() -> OwnerDeclaration {
                 }),
                 DisclosurePolicy::Withhold,
                 PersistenceSensitivity::Sensitive,
-            ),
+            )
+            .with_protected_name(),
             FieldDeclaration::new(
                 MAX_MESSAGES_FIELD,
                 MAX_MESSAGES_PATH,
@@ -381,6 +402,9 @@ fn source_for(
     Ok(payload.evidence().source(field))
 }
 
-fn display_limit(value: Option<usize>) -> String {
-    value.map_or_else(|| "unlimited".to_string(), |limit| limit.to_string())
+fn project_limit(value: Option<usize>) -> SafeDisplayValue {
+    match value {
+        Some(limit) => SafeDisplayValue::integer(limit as u64),
+        None => SafeDisplayValue::absent(),
+    }
 }

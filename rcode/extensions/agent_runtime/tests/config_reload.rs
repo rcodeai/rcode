@@ -94,8 +94,7 @@ async fn reload_applies_to_new_turns_without_mutating_the_pinned_turn() {
         let mut reloaded = config.clone();
         reloaded.default_model = "model-b".to_string();
         let outcome = harness
-            .root
-            .config_store()
+            .config_source
             .propose_reload(&harness.root, config_document(&reloaded))
             .await
             .expect("valid reload must commit");
@@ -152,16 +151,19 @@ async fn invalid_reload_is_rejected_and_the_active_snapshot_is_unchanged() {
         let mut invalid = config.clone();
         invalid.max_tool_iterations = 0;
         let error = harness
-            .root
-            .config_store()
+            .config_source
             .propose_reload(&harness.root, config_document(&invalid))
             .await
             .expect_err("max_tool_iterations = 0 must be rejected");
         match error {
             CoreError::ConfigReloadRejected { reason } => {
                 assert!(
-                    reason.contains("max_tool_iterations"),
-                    "unexpected rejection reason: {reason}"
+                    !reason.is_empty(),
+                    "rejection reason must not be empty"
+                );
+                assert!(
+                    !reason.contains('0'),
+                    "rejection reason must not leak raw values: {reason}"
                 );
             }
             other => panic!("unexpected error: {other:?}"),
@@ -174,8 +176,7 @@ async fn invalid_reload_is_rejected_and_the_active_snapshot_is_unchanged() {
             serde_json::json!("not-an-object"),
         );
         let error = harness
-            .root
-            .config_store()
+            .config_source
             .propose_reload(&harness.root, malformed)
             .await
             .expect_err("malformed section must be rejected");
@@ -208,16 +209,21 @@ async fn zero_mailbox_capacity_reload_is_rejected_without_changing_the_active_sn
         let mut invalid = config.clone();
         invalid.mailbox_capacity = 0;
         let error = harness
-            .root
-            .config_store()
+            .config_source
             .propose_reload(&harness.root, config_document(&invalid))
             .await
             .expect_err("mailbox_capacity = 0 must be rejected on reload");
         match error {
-            CoreError::ConfigReloadRejected { reason } => assert!(
-                reason.contains("mailbox_capacity"),
-                "unexpected rejection reason: {reason}"
-            ),
+            CoreError::ConfigReloadRejected { reason } => {
+                assert!(
+                    !reason.is_empty(),
+                    "rejection reason must not be empty"
+                );
+                assert!(
+                    !reason.contains('0'),
+                    "rejection reason must not leak raw values: {reason}"
+                );
+            }
             other => panic!("unexpected error: {other:?}"),
         }
         assert_eq!(harness.root.config().version(), active_version);
@@ -248,16 +254,21 @@ async fn unknown_fields_in_reload_are_rejected_without_changing_active_snapshot(
             }),
         );
         let error = harness
-            .root
-            .config_store()
+            .config_source
             .propose_reload(&harness.root, invalid)
             .await
             .expect_err("unknown agent runtime fields must be rejected on reload");
         match error {
-            CoreError::ConfigReloadRejected { reason } => assert!(
-                reason.contains("unknown_field"),
-                "unexpected rejection reason: {reason}"
-            ),
+            CoreError::ConfigReloadRejected { reason } => {
+                assert!(
+                    !reason.is_empty(),
+                    "rejection reason must not be empty"
+                );
+                assert!(
+                    !reason.contains("unknown_field") && !reason.contains("oops"),
+                    "rejection reason must not leak raw keys or values: {reason}"
+                );
+            }
             other => panic!("unexpected error: {other:?}"),
         }
         assert_eq!(harness.root.config().version(), active_version);
@@ -279,8 +290,7 @@ async fn fallback_models_validation_accepts_valid_and_rejects_invalid_specs() {
         let mut valid = config.clone();
         valid.fallback_models = vec!["anthropic/claude-3-7-sonnet:medium".to_string()];
         let applied = harness
-            .root
-            .config_store()
+            .config_source
             .propose_reload(&harness.root, config_document(&valid))
             .await
             .expect("valid fallback model specs must be accepted");
@@ -296,8 +306,7 @@ async fn fallback_models_validation_accepts_valid_and_rejects_invalid_specs() {
         let mut invalid = valid.clone();
         invalid.fallback_models = vec!["openai/gpt-4o".to_string()];
         let error = harness
-            .root
-            .config_store()
+            .config_source
             .propose_reload(&harness.root, config_document(&invalid))
             .await
             .expect_err("invalid fallback model specs must be rejected");
@@ -350,8 +359,7 @@ async fn subagent_role_configuration_is_validated_on_reload() {
             }),
         );
         let applied = harness
-            .root
-            .config_store()
+            .config_source
             .propose_reload(&harness.root, valid)
             .await
             .expect("valid subagent role configuration must be accepted");
@@ -411,8 +419,7 @@ async fn subagent_role_configuration_is_validated_on_reload() {
         ];
         for (name, role, case) in invalid_roles {
             let error = harness
-                .root
-                .config_store()
+                .config_source
                 .propose_reload(&harness.root, role_document(name, role))
                 .await
                 .expect_err("invalid subagent role configuration must be rejected");
