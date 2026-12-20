@@ -5,9 +5,9 @@ description: Official extension crates and the custom extension workflow.
 
 # Extending rcode
 
-`rcode` supports custom tools, hooks, providers, and configuration namespaces without modifying `rcode/core/`, `rcode/contracts/protocol/`, or `rcode/extensions/`. Official extensions live under `rcode/extensions/` and export `create_extension` through `[package.metadata.rcode]`.
+`rcode` supports custom tools, hooks, providers, and configuration namespaces without modifying `rcode/core/`, `rcode/contracts/protocol/`, or `rcode/extensions/`. Official extensions live under `rcode/extensions/` and export `create_extension` through `[package.metadata.rcode]`; user-authored and external extensions follow the same rules. An extension's directory, package prefix, and authorship grant no runtime authority or priority (`CTR-INV-11`).
 
-`rcode-build` inspects active direct Cargo dependencies that declare `[package.metadata.rcode]` and generates deterministic static registration code at build time. `BuildOptions.excluded_packages` omits packages by exact Cargo package name, not by dependency alias or Rust crate identifier (`BLD-API-02`). Extensions are linked at compile time; discovery uses neither `dlopen` nor a scripting runtime.
+`rcode-build` inspects active direct normal Cargo dependencies that declare `[package.metadata.rcode]` and generates deterministic static registration code at build time. Dev and build dependencies are not discovered; optional and feature/target selection are honored. `BuildOptions.excluded_packages` omits packages by exact Cargo package name, not by dependency alias or Rust crate identifier (`BLD-API-02`). Extensions are linked at compile time; discovery uses neither `dlopen` nor a scripting runtime. Discovery is build-time registration only: it does not select an extension for a role or authorize registering a checkpoint backend.
 
 ## Official extensions
 
@@ -27,7 +27,7 @@ description: Official extension crates and the custom extension workflow.
 
 The named tools, commands, and adapters column lists built-ins and provider adapters from the project overview; `—` means none are named there.
 
-The table lists 11 official first-party extension crates. The chatbot and daemon presets discover both `rcode-checkpoint-support` and `rcode-config-command`; they inject the `chatbot` or `daemon` checkpoint namespace before initialization. Minimal excludes the exact Cargo package name `rcode-checkpoint-support` with `BuildOptions.excluded_packages` and registers that extension manually (`CSP-API-01`, `PRE-INV-02`, `BLD-API-02`).
+The table lists 11 official first-party extension crates. Every `Engine` composition explicitly selects exactly one checkpoint backend, independent of extension origin and of checkpoint participation (`CTR-INV-08`, `CTR-INV-11`); only the selected provider may register the backend on its behalf, discovery alone is not authorization, and ordinary extensions must not install or replace it. The chatbot and daemon presets discover both `rcode-checkpoint-support` and `rcode-config-command` and inject the `chatbot` or `daemon` checkpoint namespace before initialization. Minimal excludes the exact Cargo package name `rcode-checkpoint-support` with `BuildOptions.excluded_packages` and registers that extension explicitly with the `minimal` namespace (`CSP-API-01`, `PRE-INV-02`, `BLD-API-02`).
 
 `rcode-config-command` is optional and does not depend on a frontend or configuration loader. The standard chatbot and daemon include it. The CLI, daemon, and Loader do not link its implementation crate; they use the shared root `CommandRegistry` and caller route. Without this extension, a custom composition has no `/config` handler or frontend fallback. With the extension but no Loader, `/config show` can return only owner-attested built-in defaults; status, editing, and saving are unavailable (`CCM-API-01`, `PROTO-API-08`).
 
@@ -47,7 +47,7 @@ The table lists 11 official first-party extension crates. The chatbot and daemon
    pub fn create_extension() -> CoreResult<Arc<dyn Extension>>
    ```
 
-4. From `rcode/`, copy a standalone preset, such as `presets/minimal/` (see the [minimal template guide](/presets/minimal)) or `presets/chatbot/`, to `presets/my_preset/`. Add the extension crate under `[dependencies]` in `presets/my_preset/Cargo.toml`. `rcode-build` discovers and links it automatically.
+4. From `rcode/`, copy a standalone preset, such as `presets/minimal/` (see the [minimal template guide](/presets/minimal)) or `presets/chatbot/`, to `presets/my_preset/`. Add the extension crate as a normal dependency under `[dependencies]` in `presets/my_preset/Cargo.toml`. `rcode-build` discovers and links it automatically; discovery registers it but does not select a checkpoint backend.
 
 ## Extension-provided configuration overrides
 

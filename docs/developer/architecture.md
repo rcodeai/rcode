@@ -13,7 +13,7 @@ description: The rcode microkernel, extension composition, layout, and specifica
 rcode/presets/{minimal,chatbot,daemon}   (standalone binaries; build.rs -> rcode-build)
         │
         ├──▶ rcode/extensions/checkpoint_support
-        │       (chatbot/daemon auto-discover; minimal excludes it and registers it manually)
+        │       (composition-selected backend; chatbot/daemon discover; minimal excludes it and registers it explicitly)
         ├──▶ rcode/extensions/config_command (optional shared caller-bound `/config`)
         ├──▶ rcode/extensions/*          (other official extensions; auto-discovered)
         ├──▶ rcode/user_extensions/*     (custom extensions; auto-discovered)
@@ -27,8 +27,8 @@ rcode/presets/{minimal,chatbot,daemon}   (standalone binaries; build.rs -> rcode
 
 - **`rcode/core/` (`rcode-core`)**: Engine lifecycle, `Scope` hierarchy, typed `Services`, `HookRegistry`, `EventBus`, `ConfigStore`, and checkpoint orchestration.
 - **`rcode/contracts/protocol/` (`rcode-protocol`)**: Shared zero-I/O agent DTOs, service traits (`SessionStore`, `LlmProvider`, `Tool`, `ToolExecutor`, `SubagentSpawner`), typed hooks, and event topics.
-- **`rcode/build_support/` (`rcode-build`)**: Build-script crate. It discovers active direct dependencies with `[package.metadata.rcode]`; `BuildOptions.excluded_packages` can omit exact Cargo package names from generated registration (`BLD-API-02`).
-- **`rcode/extensions/checkpoint_support/` (`rcode-checkpoint-support`)**: Shared file-backed checkpoint extension. Chatbot and daemon discover it and provide their `CheckpointNamespace` before initialization; minimal excludes package name `rcode-checkpoint-support` from discovery and explicitly registers it with `minimal` (`CSP-API-01`, `PRE-INV-02`).
+- **`rcode/build_support/` (`rcode-build`)**: Build-script crate. It discovers active direct normal dependencies that declare `[package.metadata.rcode]` (dev and build dependencies are not discovered; optional and feature/target selection are honored); `BuildOptions.excluded_packages` can omit exact Cargo package names from generated registration (`BLD-API-02`). Discovery is registration only and does not select an extension for a role.
+- **`rcode/extensions/checkpoint_support/` (`rcode-checkpoint-support`)**: Shared file-backed checkpoint extension. Every composition explicitly selects exactly one checkpoint backend independent of extension origin and checkpoint participation; only the selected provider may register it, discovery alone is not authorization, and ordinary extensions must not install or replace it (`CTR-INV-08`, `CTR-INV-11`). Chatbot and daemon discover it and provide their `CheckpointNamespace` before initialization; minimal excludes package name `rcode-checkpoint-support` from discovery and explicitly registers it with `minimal` (`CSP-API-01`, `PRE-INV-02`).
 - **`rcode/extensions/config_command/` (`rcode-config-command`)**: Optional discoverable extension that registers the shared caller-bound `/config` command. It does not require the Loader or a frontend (`CCM-API-01`).
 
 ## Project layout

@@ -5,7 +5,7 @@ description: Use rcode-minimal as a clean starting point for a custom binary.
 
 # `rcode-minimal`
 
-`rcode-minimal` is a bare starting point for composing a custom `rcode` binary. Its application composition is limited to `rcode-core` and `rcode-checkpoint-support`; `BuildOptions.excluded_packages` excludes the exact Cargo package name `rcode-checkpoint-support` from auto-discovery so the entry point can register it with the `minimal` namespace. It has no configuration loader, `rcode-config-command` extension, TOML or environment configuration layer, built-in CLI, daemon, or agent runtime.
+`rcode-minimal` is a bare starting point for composing a custom `rcode` binary. Its application composition is limited to `rcode-core` and `rcode-checkpoint-support`; `BuildOptions.excluded_packages` excludes the exact Cargo package name `rcode-checkpoint-support` from auto-discovery so the entry point can register it with the `minimal` namespace. This explicit registration is the composition's checkpoint backend selection: discovery alone does not authorize registering a backend, and the same role-based rules apply to official, user-authored, and external backend extensions (`CTR-INV-08`, `CTR-INV-11`). It has no configuration loader, `rcode-config-command` extension, TOML or environment configuration layer, built-in CLI, daemon, or agent runtime.
 
 Because there is no configuration loader, this preset does not read the default `~/.rcode/shared/config.toml`, any other TOML file, or rcode configuration environment variables. Checkpoint settings use the built-in defaults below; they cannot be overridden through a TOML file or environment configuration layer in the unmodified preset.
 
@@ -22,7 +22,7 @@ On startup, the preset restores the latest complete checkpoint generation before
 
 ## Use it as a custom binary template
 
-Copy [`rcode/presets/minimal/`](https://github.com/rcodeai/rcode/tree/main/rcode/presets/minimal/) into your project, then add the extension crates you want under `[dependencies]` in the copied `Cargo.toml`. The template's build script discovers compatible extension dependencies at build time, so adding one does not require editing `src/main.rs` just to register it.
+Copy [`rcode/presets/minimal/`](https://github.com/rcodeai/rcode/tree/main/rcode/presets/minimal/) into your project, then add the extension crates you want as normal dependencies under `[dependencies]` in the copied `Cargo.toml`. The template's build script discovers active direct normal extension dependencies that declare `[package.metadata.rcode]` at build time, so adding one does not require editing `src/main.rs` just to register it. Discovery registers an extension but does not select a checkpoint backend; a custom composition must still explicitly select exactly one backend.
 
 The shared `/config` command is optional: include `rcode-config-command` in a custom composition to register it. It can show owner-attested built-in defaults without a configuration loader, but status, editing, and saving require the Loader; without the command extension there is no `/config` fallback. Choose only the other extensions your binary needs. The unmodified `rcode-minimal` itself still has no built-in agent, terminal interface, daemon, or TOML/environment configuration loading.
 
