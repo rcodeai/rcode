@@ -45,7 +45,7 @@ The standard presets handle signals as follows:
 | `SIGTERM` (Unix) | Starts graceful shutdown. | Starts graceful shutdown. | Starts graceful shutdown. |
 | `SIGHUP` (Unix) | Requests a configuration reload. | Requests a configuration reload. | No built-in configuration-reload handler. |
 
-For chatbot and daemon, `SIGHUP` is a reload request, not the normal shutdown signal. A reload with invalid TOML or invalid settings is rejected, leaving the active configuration in place. Some settings are restart-required and do not take effect until the next start; see the [configuration overview](/configuration/).
+For chatbot and daemon, `SIGHUP` is a reload request, not the normal shutdown signal. You can also request an explicit reload with `/config reload` in the chatbot (or through daemon `command.execute`) or the daemon's direct `config.reload` JSON-RPC method; `/config reload` is the shared action and `/reload` is not an alias or command. A reload with invalid TOML or invalid settings is rejected, leaving the active configuration in place. Some settings are restart-required and do not take effect until the next start; see the [configuration overview](/configuration/).
 
 The minimal preset does not include the configuration loader, so `SIGHUP` does not reload its configuration. See the [minimal template guide](/presets/minimal) for what the preset includes and how to compose additional functionality.
 

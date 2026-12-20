@@ -17,7 +17,7 @@ A clean natural or graceful shutdown commits one checkpoint generation, and star
 
 ## Adding extensions
 
-Add an auto-discoverable extension crate under `[dependencies]` in `Cargo.toml`. `rcode-build` discovers it when generating the registry, so composing extensions does not require Rust source edits in `src/main.rs`. Add `rcode-config-command` if the composition needs the shared `/config` command; it can show owner-attested defaults without a Loader, while other `/config` operations require `rcode-config-loader`. If the optional command extension is absent, the frontend does not synthesize `/config`.
+Add an auto-discoverable extension crate under `[dependencies]` in `Cargo.toml`. `rcode-build` discovers it when generating the registry, so composing extensions does not require Rust source edits in `src/main.rs`. Add `rcode-config-command` if the composition needs the shared `/config` command; it can show owner-attested defaults without a Loader, while status, editing, saving, and reload require `rcode-config-loader`. If the optional command extension is absent, the frontend does not synthesize `/config`. When adding `rcode-config-loader`, explicitly select that trusted registered instance with `EngineBuilder::with_config_source_coordinator("config_loader")` before build; only that selected coordinator receives the private configuration source authority for startup replacement and full source-mode reload proposals. All public whole-document `ConfigStore` write entry points are removed, even for hot settings, with no compatibility shim or hot-only fallback. Extension contributions likewise cannot change restart-required configuration.
 
 ## Build and test
 

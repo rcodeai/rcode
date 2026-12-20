@@ -7,7 +7,7 @@ description: How rcode finds, merges, and reloads configuration.
 
 `rcode-chatbot` and `rcode-daemon` load the default `~/.rcode/shared/config.toml` or a higher-priority selected file, together with structured `RCODE__*` environment overrides and owner-scoped extension overrides through `rcode-config-loader`. `rcode-minimal` does not include the config loader, so it does not read a TOML file or these rcode configuration overrides.
 
-The `/config` command comes from the separate optional `rcode-config-command` extension, not from the Loader. The standard chatbot and daemon include both; without the command extension a custom composition has no `/config` command, while with the extension but without Loader only owner-attested built-in defaults can be shown. See the [preset comparison](/presets/) for composition details (`CCM-API-01`).
+The `/config` command comes from the separate optional `rcode-config-command` extension, not from the Loader. The standard chatbot and daemon include both; without the command extension a custom composition has no `/config` command, while with the extension but without Loader only owner-attested built-in defaults can be shown and status, editing, saving, and reload are unavailable. `/config` supports inspection, value-free status, temporary edits, save confirmation, and `/config reload`; `/reload` is not an alias or command. See the [preset comparison](/presets/) for composition details (`CCM-API-01`).
 
 This page explains where configuration comes from and how changes take effect. Each configuration section is documented below on its own page or linked section (`vault` is documented in the chatbot and daemon preset guides).
 
@@ -32,7 +32,7 @@ From lowest to highest priority, the layers are:
 
 For the same setting, a higher-priority layer wins. Nested tables merge by key, so overriding one nested value does not discard its sibling values. Arrays and scalar values are replaced as a whole. A per-session runtime override applies only to that session and only to settings that support it.
 
-Within the combined extension layer, identical leaves coalesce and arrays are atomic. Disagreeing contributions omit only the conflicting field, allowing lower layers to supply that field while nonconflicting siblings remain eligible; the Loader reports conflicts with one `config.extension.conflict` kind. See [extension override behavior](/configuration/config-loader#extension-provided-configuration) and the [operation-message report](/configuration/frontend#operation-message-notifications).
+Within the combined extension layer, identical leaves coalesce and arrays are atomic. Disagreeing contributions omit only the conflicting field, allowing lower layers to supply that field while nonconflicting siblings remain eligible; the Loader reports conflicts with one `config.extension.conflict` kind. Extension contributions cannot change restart-required configuration: a runtime batch that would change such a field is rejected without partial installation, and repeat preparation discards only the offending owner's contribution for that pass (retaining its prior accepted contribution) and reports one internal background `config.extension.restart_rejected` warning. Only the explicitly selected configuration source coordinator (the Loader in the standard presets) can write configuration, using its privately bound authority for startup replacement and full source-mode proposals that recompute pending restart paths. All public whole-document `ConfigStore` write entry points are removed, including for hot settings and startup; there is no direct write path, compatibility shim, or hot-only fallback. See [extension override behavior](/configuration/config-loader#extension-provided-configuration) and the [operation-message report](/configuration/frontend#operation-message-notifications).
 
 The `rcode-chatbot` and `rcode-daemon` presets seed these values through `PresetDefaults`:
 
@@ -87,7 +87,7 @@ These sections support partial TOML tables: include only the values you want to 
 
 ## Reloading and restart requirements
 
-When file watching is enabled, changes to the selected TOML file can reload automatically. You can also request a reload with `SIGHUP` on supported Unix systems, `/reload` in the chatbot CLI, or the daemon's `config.reload` request. Disabling file watching does not remove these manual reload options.
+When file watching is enabled, changes to the selected TOML file can reload automatically. You can also request a reload with `SIGHUP` on supported Unix systems, `/config reload` in the chatbot CLI, or the daemon's direct `config.reload` JSON-RPC request. `/config reload` is the shared explicit reload action; `/reload` is not an alias or command, and the daemon's direct `config.reload` RPC remains unchanged. Disabling file watching does not remove these manual reload options.
 
 A reload candidate that fails to parse or validate is rejected, leaving the last valid configuration active. Reloadable settings generally affect new work; an in-progress turn or operation may finish with the settings it already captured.
 

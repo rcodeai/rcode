@@ -26,7 +26,7 @@ The encrypted database protects a database copy that is separated from its key. 
 
 ## Configuration and checkpoints
 
-Before initialization, the preset registers one `PresetDefaults` service containing only `session_store.backend = "jsonl"` and `session_store.fsync_on_append = true`. It omits `data_dir`, allowing user TOML and `RCODE__*` environment overrides to take precedence.
+Before initialization, the preset registers one `PresetDefaults` service containing only `session_store.backend = "jsonl"` and `session_store.fsync_on_append = true`. It omits `data_dir`, allowing user TOML and `RCODE__*` environment overrides to take precedence. The preset also explicitly selects the discovered `config_loader` instance as the configuration source coordinator with `EngineBuilder::with_config_source_coordinator("config_loader")`; only that instance receives the private store-bound source authority for startup replacement and full source-mode reloads. All public whole-document `ConfigStore` write entry points are removed, even for hot settings, with no compatibility shim or hot-only fallback; extension contributions also cannot change restart-required configuration.
 
 `rcode-checkpoint-support` is auto-discovered. Before engine initialization, the preset provides `CheckpointNamespace::new("chatbot")`; the extension activates its file backend with that namespace. It uses `checkpoint.directory` when configured, or defaults to `~/.rcode/local/checkpoints/chatbot` with retention of three generations. The root declares `CheckpointParticipation::Stateless`; startup restores the newest complete generation before the CLI admits input. A missing checkpoint backend is a startup error (`CoreError::ServiceMissing`).
 
@@ -45,14 +45,18 @@ The chatbot's interactive CLI accepts these commands in both Plain and optional 
 /config set <path> <raw TOML>
 /config unset <path>
 /config save [confirm]
+/config reload
 ```
 
-`/config` is shorthand for `/config show`. For example, where the selected composition accepts the setting:
+`/config` is shorthand for `/config show`. `/config reload` is the shared explicit reload action (the daemon's direct `config.reload` RPC remains separate and unchanged); `/reload` is not an alias or command. For example, where the selected composition accepts the setting:
 
 ```text
 /config show llm_providers.providers.openai.kind
+/config show agent_runtime
+/config show agent_runtime.
 /config set llm_providers.providers.openai.kind "openai"
 /config unset llm_providers.providers.openai.kind
+/config reload
 ```
 
 Each path is one shell-like argument. The loader parses it as one complete TOML dotted-key expression; quote keys containing dots or spaces using TOML key syntax, and preserve those quotes inside the argument. For example, the outer single quotes keep the inner TOML quotes in this path:
@@ -61,19 +65,34 @@ Each path is one shell-like argument. The loader parses it as one complete TOML 
 /config show 'providers."a.b"'
 ```
 
-That path has two segments, `providers` and `a.b`. A shown value is returned only when an owner has explicitly approved that exact path for safe presentation; `/config show` is not a raw configuration dump. `/config status` reports value-free source, pending-restart, and save-state information.
+That path has two segments, `providers` and `a.b`. `/config show [path]` filters verified registered keys by complete decoded path-segment prefix, including the exact key and all registered descendants, and accepts one optional trailing separator outside quotes for inspection only; `/config show agent_runtime.` therefore selects the same prefix as `/config show agent_runtime`, while `set` and `unset` never expand prefixes. Show output groups rows by TOML parent section with escaped keys and effective values on assignment lines. In the TUI, headings use muted blue-gray, keys use lavender, values are subdued, and annotations are gray `(default: …; apply: …; source: …)`, adding `pending` (the accepted desired value for an admitted restart difference) and `origin` (the next lower supplying layer's value, omitting implicit built-in defaults and absent layers) only when applicable. Withheld and absent states stay withheld or absent rather than being replaced by an invented effective value. Protected rows are listed separately with safe static names, and protected values or opaque subtrees are masked with fixed `<hidden>` markers.
 
-For `set`, everything after the path is one raw TOML value expression, passed through unchanged. String literals need TOML quotes, as in the example above; numbers, arrays, and inline tables can also be supplied. The loader parses the expression and rejects newly supplied executable `!command` values. Accepted edits form a process-wide temporary overlay above environment values. It survives reloads until explicitly unset or the process exits. `unset` removes only the selected overlay entry and reveals the current lower-priority source; it does not delete a TOML key.
+A shown value is returned only when an owner has explicitly approved that exact path for safe presentation; `/config show` is not a raw configuration dump. Credentials, provider headers, unknown or dynamic fields, executable `!command` expressions and their results, and rows with hidden or unproven source evidence are withheld; unknown or unsafe paths return fixed value-free feedback. `/config status` is value-free: it lists only authorized public names and their visible counts for pending restart-required settings, unsaved overlay entries, and saved-but-masked entries, with a fixed notice independent of hidden membership. Its source-participation hint is generic (`none`, `present`, or `unknown`) and includes no source name, path, environment variable name, or value; unknown provenance is reported as `unknown`, not `none`.
 
-`/config save` writes the complete accepted overlay batch to the active selected TOML file only. It does not create a missing file, choose a fallback destination, or reload the running configuration. A warning-free plan saves immediately. If the plan needs confirmation, the first command shows a fixed, value-free warning and retains that exact plan; `/config save confirm` consumes the one-shot confirmation for that plan without replanning. Warnings can cover a value masked by a higher-priority source, possible loss of comments/formatting inside a replaced value, target-file metadata changes, a sensitive or credential value that would be written as plaintext, or a value whose setting is unknown. The preview does not reveal values or paths. Confirmation authorizes persistence of the explicitly entered raw values only. A masked saved entry remains in the live overlay and is counted as saved-but-masked in status.
+For example, an illustrative sectioned show result with annotations is:
+
+```text
+[agent_runtime]
+default_provider = "openai"  (default: "openai"; apply: next turn; source: file)
+max_retries = 3              (default: 5; apply: restart; source: environment; origin: 5)
+[protected]
+config_loader.env_prefix = <hidden>
+llm_providers.providers = <hidden>
+```
+
+For `set`, everything after the path is one raw TOML value expression, passed through unchanged. String literals need TOML quotes, as in the example above; numbers, arrays, and inline tables can also be supplied. The loader parses the expression and rejects newly supplied executable `!command` values. `set` completion offers only owner-approved static syntax hints for the decoded path: `true`/`false`, paired quotes with the cursor placed inside, explicitly allowed quoted enum choices, and paired brackets with matching array element suggestions. Candidates may set a relative `cursor_offset` to place the cursor inside empty pairs, preserve surrounding quotes, spaces, suffix text, and quoted commas, and never disclose actual configured values, dynamic state, or inferred schemas. Accepted edits form a process-wide temporary overlay above environment values. It survives reloads until explicitly unset or the process exits. `unset` removes only the selected overlay entry and reveals the current lower-priority source; it does not delete a TOML key.
+
+`/config save` writes the complete accepted overlay batch to the active selected TOML file only. It does not create a missing file, choose a fallback destination, or reload the running configuration. A warning-free plan saves immediately. If the plan needs confirmation, the first command shows a fixed, value-free warning and retains that exact plan; `/config save confirm` consumes the one-shot confirmation for that plan without replanning. Warnings can cover a value masked by a higher-priority source, possible loss of comments/formatting inside a replaced value, target-file metadata changes, a sensitive or credential value that would be written as plaintext, or a value whose setting is unknown. The preview lists every staged field path and identifies the masked subset, but never reveals configuration values, raw errors, or capability tokens. Confirmation authorizes persistence of the explicitly entered raw values only. A masked saved entry remains in the live overlay and is counted as saved-but-masked in status.
 
 Save conflicts if the active file's bytes have changed since the loader accepted them, even after confirmation. The save uses optimistic checks rather than cross-process compare-and-swap: another writer can still change the file after the final check and before atomic replacement. Saving does not change the effective configuration; use normal reload behavior to apply file edits.
 
-When available, reload notices may include a generic, value-free hint only when status proves an applicable preset-initial override, environment override, or temporary overlay is active. The hint includes no source name, path, or value; no hint is shown when there is no override or provenance is unavailable or unknown.
+When available, reload notices may include a generic, value-free hint only when status proves an applicable preset-initial override, environment override, extension override, or temporary overlay is active. The hint includes no source name, path, or value; no hint is shown when there is no override or provenance is unavailable or unknown.
 
-With `rcode-config-command` present but no configuration loader, `/config show` can display only built-in defaults explicitly attested by their owners. Status, editing, and saving are unavailable; there is no raw-snapshot fallback. If a custom composition omits `rcode-config-command`, `/config` is absent rather than synthesized by the CLI or daemon. The standard chatbot and daemon include both the command extension and Loader; `/config` is their shared command, not a CLI-only facility.
+With `rcode-config-command` present but no configuration loader, `/config show` can display only built-in defaults explicitly attested by their owners. Status, editing, saving, and reload are unavailable; there is no raw-snapshot fallback. If a custom composition omits `rcode-config-command`, `/config` is absent rather than synthesized by the CLI or daemon. The standard chatbot and daemon include both the command extension and Loader; `/config` is their shared command, not a CLI-only facility.
 
-The CLI keeps submitted `/config` input—including malformed or ambiguous command prefixes—out of its own echo, history, logs, generic output hooks, and events. This boundary does not hide the live draft while it is being typed and does not protect terminal-emulator, shell, or operating-system input/history.
+The CLI keeps submitted `/config` input—including malformed or ambiguous command prefixes—out of its own echo, history, logs, generic output hooks, and events. This boundary does not hide the live draft while it is being typed and does not protect terminal-emulator, shell, or operating-system input/history. `/config reload` is eligible for persistent history without echo, matching the shared input policy.
+
+The Loader's extension warnings are global `operation.message` notifications: `config.extension.conflict` reports conflicting extension fields with sorted public conflict paths only, and `config.extension.restart_rejected` is an internal background warning after a successful pass with rejected restart-violating extension contributions, with no operation ID, paths, values, owner IDs, or raw errors. Startup conflict publication is deferred until `run`; later subscribers receive no replay. The Loader also ignores extension contributions that attempt to change restart-required configuration: runtime batches are rejected, and repeat preparation discards only the violating owner's contribution for that pass while retaining its prior accepted contribution.
 
 ## Operation message IDs
 
@@ -95,6 +114,7 @@ model.catalog.refresh
 vault.key_file_fallback
 vault.key_migrated
 config.extension.conflict
+config.extension.restart_rejected
 ```
 
 ## Build
