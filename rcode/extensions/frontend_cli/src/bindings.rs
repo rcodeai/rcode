@@ -69,6 +69,11 @@ const LOCAL_STATE_DIR_DEFAULT: FactKey<PathBuf> =
 const LOCAL_STATE_DIR_FINAL: FactKey<PathBuf> =
     FactKey::new("frontend.cli.local_state_dir.final");
 
+const HISTORY_FILE_PRESENTATION: PresentationKey =
+    PresentationKey::new("frontend.cli.history_file", PATH_HISTORY_FILE);
+const LOCAL_STATE_DIR_PRESENTATION: PresentationKey =
+    PresentationKey::new("frontend.cli.local_state_dir", PATH_LOCAL_STATE_DIR);
+
 const FIELD_SYNTAX_HIGHLIGHTING: FieldKey =
     FieldKey::new("frontend.cli.enable_syntax_highlighting");
 const PATH_SYNTAX_HIGHLIGHTING: FieldPath =
@@ -394,7 +399,6 @@ impl CliBindings {
 
 fn cli_declaration() -> OwnerDeclaration {
     let safe = DisclosurePolicy::OwnerSafeProjection;
-    let hidden = DisclosurePolicy::Withhold;
     let ordinary = PersistenceSensitivity::Ordinary;
     let sensitive = PersistenceSensitivity::Sensitive;
     let fields = vec![
@@ -413,20 +417,18 @@ fn cli_declaration() -> OwnerDeclaration {
             HISTORY_FILE_DEFAULT.id(),
             HISTORY_FILE_FINAL.id(),
             FieldNull::ExplicitNone,
-            hidden,
+            safe,
             sensitive,
-        )
-        .with_protected_name(),
+        ),
         declared_field(
             FIELD_LOCAL_STATE_DIR,
             PATH_LOCAL_STATE_DIR,
             LOCAL_STATE_DIR_DEFAULT.id(),
             LOCAL_STATE_DIR_FINAL.id(),
             FieldNull::Reject,
-            hidden,
+            safe,
             sensitive,
-        )
-        .with_protected_name(),
+        ),
         declared_field(
             FIELD_SYNTAX_HIGHLIGHTING,
             PATH_SYNTAX_HIGHLIGHTING,
@@ -1424,6 +1426,24 @@ fn register_cli_presentations(owner: &OwnerRegistration) -> CoreResult<()> {
         DIVIDER_COLOR_FINAL,
         FIELD_DIVIDER_COLOR
     );
+    register_presentation!(
+        owner,
+        HISTORY_FILE_PRESENTATION,
+        "set the file used to persist CLI input history",
+        InputSyntax::String,
+        HISTORY_FILE_DEFAULT,
+        HISTORY_FILE_FINAL,
+        FIELD_HISTORY_FILE
+    );
+    register_presentation!(
+        owner,
+        LOCAL_STATE_DIR_PRESENTATION,
+        "set the directory for frontend-local CLI state",
+        InputSyntax::String,
+        LOCAL_STATE_DIR_DEFAULT,
+        LOCAL_STATE_DIR_FINAL,
+        FIELD_LOCAL_STATE_DIR
+    );
     #[cfg(feature = "tui")]
     {
         register_presentation!(
@@ -1634,6 +1654,15 @@ fn render_string(value: &String) -> SafeDisplayValue {
 fn render_bool(value: &bool) -> SafeDisplayValue {
     SafeDisplayValue::boolean(*value)
 }
+fn render_path(value: &PathBuf) -> SafeDisplayValue {
+    SafeDisplayValue::string(value.to_string_lossy().into_owned())
+}
+fn render_optional_path(value: &Option<PathBuf>) -> SafeDisplayValue {
+    value
+        .as_ref()
+        .map(render_path)
+        .unwrap_or_else(SafeDisplayValue::absent)
+}
 
 fn render_string_array(value: &Vec<String>) -> SafeDisplayValue {
     SafeDisplayValue::array(
@@ -1797,6 +1826,26 @@ fn present_cli_config(
             PATH_DIVIDER_COLOR,
             render_string,
         )?;
+    } else if key == HISTORY_FILE_PRESENTATION {
+        register_presentation_row(
+            payload,
+            owner,
+            key,
+            &HISTORY_FILE_DEFAULT,
+            &HISTORY_FILE_FINAL,
+            PATH_HISTORY_FILE,
+            render_optional_path,
+        )?;
+    } else if key == LOCAL_STATE_DIR_PRESENTATION {
+        register_presentation_row(
+            payload,
+            owner,
+            key,
+            &LOCAL_STATE_DIR_DEFAULT,
+            &LOCAL_STATE_DIR_FINAL,
+            PATH_LOCAL_STATE_DIR,
+            render_path,
+        )?;
     } else {
         #[cfg(feature = "tui")]
         present_keybindings(payload, owner, key)?;
@@ -1836,7 +1885,7 @@ mod tests {
     use rcode_config_contract::{
         EvidenceSet, FieldSourceEvidence, PendingObservation, PresentationBatch,
         PresentationEvidence, PresentationInput, PresentationRequest, PresentationView,
-        ProtectedEntry, SourceFlags,
+        SourceFlags,
     };
     use serde_json::json;
 
@@ -2241,14 +2290,10 @@ mod tests {
             Some(InputSyntax::Enum(&["global", "normal", "all", "none"]))
         );
         let protected = graph.select_protected_entries(&[]);
-        assert!(protected.contains(&ProtectedEntry {
-            path: PATH_HISTORY_FILE.to_core_path().expect("history path"),
-            subtree: false,
-        }));
-        assert!(protected.contains(&ProtectedEntry {
-            path: PATH_LOCAL_STATE_DIR.to_core_path().expect("local state path"),
-            subtree: false,
-        }));
+        assert!(
+            protected.is_empty(),
+            "history_file and local_state_dir are owner-projected public paths"
+        );
 
         let snapshot = scope_with_frontend(json!({
             "cli": { "notification_grouping": "none" }
@@ -2316,6 +2361,248 @@ mod tests {
         ));
         assert!(matches!(&row.pending, Disclosure::Known(None)));
         assert!(matches!(&row.source, Disclosure::Known(source) if source.file));
+    }
+
+    #[tokio::test]
+    async fn history_and_local_state_paths_project_owner_safe_optional_defaults() {
+        let owner_scope = Scope::new_root(ConfigDocument::new());
+        let bindings = CliBindings::register(&owner_scope, &test_context())
+            .expect("CLI bindings register");
+        let graph = bindings.verify().expect("owner graph verifies");
+        let history_metadata = graph
+            .presentation_metadata_iter()
+            .find(|metadata| metadata.key() == &HISTORY_FILE_PRESENTATION)
+            .expect("history_file presentation is registered")
+            .clone();
+        let local_state_metadata = graph
+            .presentation_metadata_iter()
+            .find(|metadata| metadata.key() == &LOCAL_STATE_DIR_PRESENTATION)
+            .expect("local_state_dir presentation is registered")
+            .clone();
+        assert_eq!(
+            history_metadata.description(),
+            "set the file used to persist CLI input history"
+        );
+        assert_eq!(
+            local_state_metadata.description(),
+            "set the directory for frontend-local CLI state"
+        );
+        assert_eq!(history_metadata.syntax(), Some(InputSyntax::String));
+        assert_eq!(local_state_metadata.syntax(), Some(InputSyntax::String));
+        assert!(history_metadata.restart_paths().is_empty());
+        assert!(local_state_metadata.restart_paths().is_empty());
+        assert_eq!(history_metadata.field_closure().len(), 1);
+        assert_eq!(
+            history_metadata.field_closure()[0].path().segments(),
+            PATH_HISTORY_FILE.segments()
+        );
+        assert_eq!(local_state_metadata.field_closure().len(), 1);
+        assert_eq!(
+            local_state_metadata.field_closure()[0].path().segments(),
+            PATH_LOCAL_STATE_DIR.segments()
+        );
+        assert_eq!(
+            bindings
+                .registry
+                .persistence_sensitivity(
+                    &PATH_HISTORY_FILE.to_core_path().expect("history file path")
+                )
+                .expect("history sensitivity"),
+            Some(PersistenceSensitivity::Sensitive)
+        );
+        assert_eq!(
+            bindings
+                .registry
+                .persistence_sensitivity(
+                    &PATH_LOCAL_STATE_DIR
+                        .to_core_path()
+                        .expect("local state path")
+                )
+                .expect("local state sensitivity"),
+            Some(PersistenceSensitivity::Sensitive)
+        );
+
+        let snapshot = scope_with_frontend(json!({
+            "cli": {
+                "history_file": "~/state/history",
+                "local_state_dir": "/explicit/local"
+            }
+        }))
+        .config();
+        let mut entries = Vec::new();
+        for metadata in [history_metadata.clone(), local_state_metadata.clone()] {
+            let field_sources = metadata
+                .field_closure()
+                .iter()
+                .map(|field| FieldSourceEvidence {
+                    path: *field.path(),
+                    source: SourceFlags {
+                        file: true,
+                        ..SourceFlags::default()
+                    },
+                })
+                .collect::<Vec<_>>();
+            let evidence = PresentationEvidence::from_exact_view(
+                Arc::clone(&snapshot),
+                EvidenceSet::new(
+                    field_sources,
+                    Some(PendingObservation::from_core_admission(
+                        Arc::clone(&snapshot),
+                        Vec::new(),
+                    )),
+                ),
+            );
+            let input = PresentationInput::from_selected_view(
+                PresentationView::Effective,
+                Arc::clone(&snapshot),
+                evidence,
+            );
+            entries.push((
+                PresentationRequest {
+                    view: PresentationView::Effective,
+                    metadata,
+                },
+                input,
+            ));
+        }
+        let rows = PresentationBatch::new(entries, graph.clone())
+            .expect("path presentation requests bind")
+            .dispatch(&owner_scope)
+            .await
+            .expect("path presentations project");
+        let history_row = rows
+            .iter()
+            .find(|row| row.key == HISTORY_FILE_PRESENTATION)
+            .expect("history_file row");
+        assert!(matches!(
+            &history_row.default,
+            Disclosure::Known(Some(value)) if value.as_str() == "absent"
+        ));
+        assert!(matches!(
+            &history_row.effective,
+            Disclosure::Known(value)
+                if value.as_str() == "\"/home/cli-bindings-test/state/history\""
+        ));
+        assert_eq!(history_row.apply, Disclosure::Known(ApplyTiming::Immediate));
+        assert_eq!(history_row.pending, Disclosure::Known(None));
+        assert!(matches!(
+            &history_row.source,
+            Disclosure::Known(source) if source.file
+        ));
+        let local_state_row = rows
+            .iter()
+            .find(|row| row.key == LOCAL_STATE_DIR_PRESENTATION)
+            .expect("local_state_dir row");
+        assert!(matches!(
+            &local_state_row.default,
+            Disclosure::Known(Some(value)) if value.as_str() == "\"~/.rcode/local\""
+        ));
+        assert!(matches!(
+            &local_state_row.effective,
+            Disclosure::Known(value) if value.as_str() == "\"/explicit/local\""
+        ));
+        assert_eq!(
+            local_state_row.apply,
+            Disclosure::Known(ApplyTiming::Immediate)
+        );
+        assert_eq!(local_state_row.pending, Disclosure::Known(None));
+
+        let optional_snapshot = scope_with_frontend(json!({
+            "cli": { "history_file": null }
+        }))
+        .config();
+        let mut optional_entries = Vec::new();
+        for metadata in [history_metadata.clone(), local_state_metadata.clone()] {
+            let field_sources = metadata
+                .field_closure()
+                .iter()
+                .map(|field| FieldSourceEvidence {
+                    path: *field.path(),
+                    source: SourceFlags {
+                        built_in_default: true,
+                        ..SourceFlags::default()
+                    },
+                })
+                .collect::<Vec<_>>();
+            let evidence = PresentationEvidence::from_exact_view(
+                Arc::clone(&optional_snapshot),
+                EvidenceSet::new(
+                    field_sources,
+                    Some(PendingObservation::from_core_admission(
+                        Arc::clone(&optional_snapshot),
+                        Vec::new(),
+                    )),
+                ),
+            );
+            let input = PresentationInput::from_selected_view(
+                PresentationView::Effective,
+                Arc::clone(&optional_snapshot),
+                evidence,
+            );
+            optional_entries.push((
+                PresentationRequest {
+                    view: PresentationView::Effective,
+                    metadata,
+                },
+                input,
+            ));
+        }
+        let optional_rows = PresentationBatch::new(optional_entries, graph.clone())
+            .expect("optional path presentation requests bind")
+            .dispatch(&owner_scope)
+            .await
+            .expect("optional path presentations project");
+        let optional_history = optional_rows
+            .iter()
+            .find(|row| row.key == HISTORY_FILE_PRESENTATION)
+            .expect("optional history_file row");
+        assert!(matches!(
+            &optional_history.effective,
+            Disclosure::Known(value) if value.as_str() == "absent"
+        ));
+        let default_local_state = optional_rows
+            .iter()
+            .find(|row| row.key == LOCAL_STATE_DIR_PRESENTATION)
+            .expect("default local_state_dir row");
+        assert!(matches!(
+            &default_local_state.default,
+            Disclosure::Known(Some(value)) if value.as_str() == "\"~/.rcode/local\""
+        ));
+        assert!(matches!(
+            &default_local_state.effective,
+            Disclosure::Known(value)
+                if value.as_str() == "\"/home/cli-bindings-test/.rcode/local\""
+        ));
+
+        let default_only_snapshot = owner_scope.config();
+        let default_only_entries = [history_metadata, local_state_metadata]
+            .into_iter()
+            .map(|metadata| {
+                let input = PresentationInput::from_selected_view(
+                    PresentationView::Effective,
+                    Arc::clone(&default_only_snapshot),
+                    PresentationEvidence::unknown(),
+                );
+                (
+                    PresentationRequest {
+                        view: PresentationView::Effective,
+                        metadata,
+                    },
+                    input,
+                )
+            })
+            .collect::<Vec<_>>();
+        let default_only_rows = PresentationBatch::new(default_only_entries, graph)
+            .expect("default-only path presentation requests bind")
+            .dispatch(&owner_scope)
+            .await
+            .expect("default-only path presentations project");
+        assert_eq!(default_only_rows.len(), 2);
+        for row in &default_only_rows {
+            assert!(matches!(&row.default, Disclosure::Known(Some(_))));
+            assert_eq!(row.effective, Disclosure::Withheld);
+            assert_eq!(row.source, Disclosure::Withheld);
+        }
     }
 
 }

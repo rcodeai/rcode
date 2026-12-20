@@ -6,8 +6,9 @@ use crate::config::{AgentRuntimeConfig, SubagentRoleConfig, SECTION};
 use rcode_config_contract::{
     ApplyTiming, BindingGraph, BindingGraphError, BindingRegistry, ConfigPresentationPayload,
     Disclosure, DisclosurePolicy, FactDeclaration, FactKey, FieldAbsent, FieldDeclaration,
-    FieldKey, FieldNull, FieldPath, InputSyntax, OwnerDeclaration, OwnerRegistration,
-    PartialSection, PersistenceSensitivity, PresentationBatch, PresentationDeclaration,
+    FieldKey, FieldNull, FieldPath, InputSyntax, MemberSelection, OwnerDeclaration,
+    OwnerRegistration, PartialSection, PersistenceSensitivity, PresentationBatch,
+    PresentationDeclaration,
     PresentationKey, PresentationRow, SafeDisplayValue, SectionAbsent, SectionNull, UnknownFields,
     CONFIG_CONTRACT_PRESENTATION,
 };
@@ -138,10 +139,9 @@ define_field!(
     BTreeMap::new(),
     FieldNull::Reject,
     ApplyTiming::NextTurn,
-    DisclosurePolicy::Withhold,
+    DisclosurePolicy::OwnerSafeProjection,
     PersistenceSensitivity::Sensitive,
-    decode_json,
-    omit
+    decode_json, "configure named subagent roles and their prompts"
 );
 define_field!(
     system_prompt,
@@ -150,10 +150,9 @@ define_field!(
     None,
     FieldNull::ExplicitNone,
     ApplyTiming::NextTurn,
-    DisclosurePolicy::Withhold,
+    DisclosurePolicy::OwnerSafeProjection,
     PersistenceSensitivity::Sensitive,
-    decode_json,
-    omit
+    decode_json, "set the system instruction sent with model requests"
 );
 define_field!(
     temperature,
@@ -299,6 +298,24 @@ define_field!(
     decode_json, "limit unread messages buffered for each agent"
 );
 
+const SUBAGENT_ROLES_MEMBER_SCHEMA: MemberSelection =
+    MemberSelection::Map(&MemberSelection::Fields(&[
+        ("description", MemberSelection::Scalar),
+        ("model", MemberSelection::Scalar),
+        (
+            "fallback_models",
+            MemberSelection::Array(&MemberSelection::Scalar),
+        ),
+        ("system_prompt", MemberSelection::Scalar),
+        (
+            "allowed_tools",
+            MemberSelection::Array(&MemberSelection::Scalar),
+        ),
+        ("max_iterations", MemberSelection::Scalar),
+        ("temperature", MemberSelection::Scalar),
+        ("max_tokens", MemberSelection::Scalar),
+    ]));
+
 fn raw_value<'a>(document: &'a ConfigDocument, path: &FieldPath) -> CoreResult<Option<&'a Value>> {
     let [section, field] = path.segments() else {
         return Err(CoreError::Config("agent_runtime field path is invalid".to_string()));
@@ -372,8 +389,8 @@ fn owner_declaration() -> OwnerDeclaration {
             declare_field!(default_provider),
             declare_field!(default_model),
             declare_field!(fallback_models),
-            declare_field!(subagent_roles).with_protected_name(),
-            declare_field!(system_prompt).with_protected_name(),
+            declare_field!(subagent_roles),
+            declare_field!(system_prompt),
             declare_field!(temperature),
             declare_field!(max_tokens),
             declare_field!(request_timeout_ms),
@@ -419,6 +436,17 @@ macro_rules! register_presentation {
             [$field::FINAL.id(), $field::DEFAULT.id()],
             [$field::KEY],
         ))?
+    };
+    ($owner:expr, $field:ident, member_schema: $schema:expr) => {
+        $owner.register_presentation(
+            PresentationDeclaration::new(
+                $field::PRESENTATION,
+                $field::DESCRIPTION,
+                [$field::FINAL.id(), $field::DEFAULT.id()],
+                [$field::KEY],
+            )
+            .with_member_schema($schema),
+        )?
     };
     ($owner:expr, $field:ident, $syntax:expr) => {
         $owner.register_presentation(
@@ -510,6 +538,8 @@ pub(crate) fn register(scope: &Scope) -> CoreResult<Arc<AgentRuntimeBindings>> {
     register_presentation!(owner, default_provider, InputSyntax::String);
     register_presentation!(owner, default_model, InputSyntax::String);
     register_presentation!(owner, fallback_models, InputSyntax::StringArray);
+    register_presentation!(owner, subagent_roles, member_schema: SUBAGENT_ROLES_MEMBER_SCHEMA);
+    register_presentation!(owner, system_prompt, InputSyntax::String);
     register_presentation!(owner, temperature);
     register_presentation!(owner, max_tokens);
     register_presentation!(owner, request_timeout_ms);
@@ -583,6 +613,8 @@ fn project_owner_payload(
         project_default_if_requested!(payload, owner, key, default_provider);
         project_default_if_requested!(payload, owner, key, default_model);
         project_default_if_requested!(payload, owner, key, fallback_models);
+        project_default_if_requested!(payload, owner, key, subagent_roles);
+        project_default_if_requested!(payload, owner, key, system_prompt);
         project_default_if_requested!(payload, owner, key, temperature);
         project_default_if_requested!(payload, owner, key, max_tokens);
         project_default_if_requested!(payload, owner, key, request_timeout_ms);
@@ -601,6 +633,8 @@ fn project_owner_payload(
     project_if_requested!(payload, owner, key, default_provider);
     project_if_requested!(payload, owner, key, default_model);
     project_if_requested!(payload, owner, key, fallback_models);
+    project_if_requested!(payload, owner, key, subagent_roles);
+    project_if_requested!(payload, owner, key, system_prompt);
     project_if_requested!(payload, owner, key, temperature);
     project_if_requested!(payload, owner, key, max_tokens);
     project_if_requested!(payload, owner, key, request_timeout_ms);
@@ -646,6 +680,84 @@ impl PresentationProjection for Vec<String> {
     fn default_value(value: &Self) -> Option<SafeDisplayValue> {
         Some(Self::effective(value))
     }
+}
+
+impl PresentationProjection for Option<String> {
+    fn effective(value: &Self) -> SafeDisplayValue {
+        match value {
+            Some(value) => SafeDisplayValue::string(value.clone()),
+            None => SafeDisplayValue::absent(),
+        }
+    }
+
+    fn default_value(value: &Self) -> Option<SafeDisplayValue> {
+        value
+            .as_ref()
+            .map(|value| SafeDisplayValue::string(value.clone()))
+    }
+}
+
+impl PresentationProjection for BTreeMap<String, SubagentRoleConfig> {
+    fn effective(value: &Self) -> SafeDisplayValue {
+        SafeDisplayValue::inline_table(
+            value
+                .iter()
+                .map(|(name, role)| (name.clone(), project_role(role)))
+                .collect(),
+        )
+    }
+
+    fn default_value(value: &Self) -> Option<SafeDisplayValue> {
+        Some(Self::effective(value))
+    }
+}
+
+fn project_role(role: &SubagentRoleConfig) -> SafeDisplayValue {
+    let allowed_tools = match &role.allowed_tools {
+        Some(tools) => SafeDisplayValue::array(
+            tools
+                .iter()
+                .map(|tool| SafeDisplayValue::string(tool.clone()))
+                .collect(),
+        ),
+        None => SafeDisplayValue::absent(),
+    };
+    SafeDisplayValue::inline_table(vec![
+        (
+            "description".to_string(),
+            SafeDisplayValue::string(role.description.clone()),
+        ),
+        (
+            "model".to_string(),
+            <Option<String> as PresentationProjection>::effective(&role.model),
+        ),
+        (
+            "fallback_models".to_string(),
+            SafeDisplayValue::array(
+                role.fallback_models
+                    .iter()
+                    .map(|model| SafeDisplayValue::string(model.clone()))
+                    .collect(),
+            ),
+        ),
+        (
+            "system_prompt".to_string(),
+            <Option<String> as PresentationProjection>::effective(&role.system_prompt),
+        ),
+        ("allowed_tools".to_string(), allowed_tools),
+        (
+            "max_iterations".to_string(),
+            <Option<u32> as PresentationProjection>::effective(&role.max_iterations),
+        ),
+        (
+            "temperature".to_string(),
+            <Option<f32> as PresentationProjection>::effective(&role.temperature),
+        ),
+        (
+            "max_tokens".to_string(),
+            <Option<u32> as PresentationProjection>::effective(&role.max_tokens),
+        ),
+    ])
 }
 
 impl PresentationProjection for bool {
@@ -876,29 +988,40 @@ mod tests {
     fn protected_prompt_and_roles_use_public_names() {
         let (bindings, _) = register_bindings(ConfigDocument::new());
         let graph = bindings.registry.verify().expect("verified owner graph");
-        let entries = graph.protected_entries();
-        assert_eq!(entries.len(), 2);
-        let roles = rcode_config_contract::ProtectedEntry {
-            path: ConfigPath::new(["agent_runtime", "subagent_roles"])
-                .expect("role collection path"),
-            subtree: false,
-        };
-        let prompt = rcode_config_contract::ProtectedEntry {
-            path: ConfigPath::new(["agent_runtime", "system_prompt"])
-                .expect("system prompt path"),
-            subtree: false,
-        };
-        assert!(entries.contains(&roles));
-        assert!(entries.contains(&prompt));
-        assert_eq!(
-            graph.select_protected_entries(&["agent_runtime".to_string()]).len(),
-            2
-        );
-        for protected in ["agent_runtime.subagent_roles", "agent_runtime.system_prompt"] {
-            assert!(graph
-                .select_presentation_metadata(&["agent_runtime".to_string()])
+        assert!(graph.protected_entries().is_empty());
+        assert!(graph
+            .select_protected_entries(&["agent_runtime".to_string()])
+            .is_empty());
+        let metadata = graph.select_presentation_metadata(&["agent_runtime".to_string()]);
+        let dynamic_role_path = ConfigPath::new([
+            "agent_runtime",
+            "subagent_roles",
+            "worker",
+            "system_prompt",
+        ])
+        .expect("candidate role path");
+        assert!(!graph.is_authorized_public_path(&dynamic_role_path));
+        for (name, field) in [
+            ("agent_runtime.subagent_roles", "subagent_roles"),
+            ("agent_runtime.system_prompt", "system_prompt"),
+        ] {
+            let selected = metadata
                 .iter()
-                .all(|metadata| metadata.key().name() != protected));
+                .find(|metadata| metadata.key().name() == name)
+                .expect("public view metadata");
+            assert_eq!(
+                selected.key().path().segments(),
+                [SECTION, field].as_slice()
+            );
+            let path = ConfigPath::new([SECTION, field]).expect("field path");
+            assert!(graph.is_authorized_public_path(&path));
+            assert_eq!(
+                bindings
+                    .registry
+                    .persistence_sensitivity(&path)
+                    .expect("persistence sensitivity metadata"),
+                Some(super::PersistenceSensitivity::Sensitive)
+            );
         }
     }
 
@@ -929,6 +1052,11 @@ mod tests {
             Some(rcode_config_contract::InputSyntax::StringArray)
         ));
         assert!(matches!(
+            syntax("agent_runtime.system_prompt"),
+            Some(rcode_config_contract::InputSyntax::String)
+        ));
+        assert!(syntax("agent_runtime.subagent_roles").is_none());
+        assert!(matches!(
             syntax("agent_runtime.stream_responses"),
             Some(rcode_config_contract::InputSyntax::Bool)
         ));
@@ -940,6 +1068,24 @@ mod tests {
         assert!(syntax("agent_runtime.request_timeout_ms").is_none());
     }
 
+    #[test]
+    fn subagent_role_presentation_declares_known_member_schema() {
+        let (bindings, _) = register_bindings(ConfigDocument::new());
+        let metadata = bindings
+            .registry
+            .presentation_metadata()
+            .expect("verified presentation metadata");
+        let roles = metadata
+            .iter()
+            .find(|item| item.key().name() == "agent_runtime.subagent_roles")
+            .expect("role presentation metadata");
+        assert_eq!(
+            roles.member_schema(),
+            Some(&super::SUBAGENT_ROLES_MEMBER_SCHEMA)
+        );
+        assert!(roles.member_selection().is_none());
+    }
+
     #[tokio::test]
     async fn pinned_presentation_uses_typed_effective_projections() {
         let mut document = ConfigDocument::new();
@@ -948,6 +1094,22 @@ mod tests {
             json!({
                 "default_provider": "openai",
                 "fallback_models": ["backup-model"],
+                "system_prompt": "Main prompt \"quoted\"\nline",
+                "subagent_roles": {
+                    "worker": {
+                        "description": "Worker role",
+                        "model": "openai/gpt-4o:high",
+                        "fallback_models": ["openai/gpt-4o:default"],
+                        "system_prompt": "Worker prompt",
+                        "allowed_tools": ["read", "edit"],
+                        "max_iterations": 5,
+                        "temperature": 0.25,
+                        "max_tokens": 512
+                    },
+                    "alpha": {
+                        "description": "Alpha role"
+                    }
+                },
                 "temperature": 0.5,
                 "max_tokens": null,
                 "stream_responses": false,
@@ -964,6 +1126,8 @@ mod tests {
         let names = [
             "agent_runtime.default_provider",
             "agent_runtime.fallback_models",
+            "agent_runtime.system_prompt",
+            "agent_runtime.subagent_roles",
             "agent_runtime.temperature",
             "agent_runtime.max_tokens",
             "agent_runtime.stream_responses",
@@ -1034,6 +1198,78 @@ mod tests {
             )]))
         );
         assert_eq!(
+            row("agent_runtime.system_prompt").effective,
+            Disclosure::Known(SafeDisplayValue::string(
+                "Main prompt \"quoted\"\nline"
+            ))
+        );
+        let alpha_role = SafeDisplayValue::inline_table(vec![
+            (
+                "description".to_string(),
+                SafeDisplayValue::string("Alpha role"),
+            ),
+            ("model".to_string(), SafeDisplayValue::absent()),
+            (
+                "fallback_models".to_string(),
+                SafeDisplayValue::array(Vec::new()),
+            ),
+            ("system_prompt".to_string(), SafeDisplayValue::absent()),
+            ("allowed_tools".to_string(), SafeDisplayValue::absent()),
+            ("max_iterations".to_string(), SafeDisplayValue::absent()),
+            ("temperature".to_string(), SafeDisplayValue::absent()),
+            ("max_tokens".to_string(), SafeDisplayValue::absent()),
+        ]);
+        let worker_role = SafeDisplayValue::inline_table(vec![
+            (
+                "description".to_string(),
+                SafeDisplayValue::string("Worker role"),
+            ),
+            (
+                "model".to_string(),
+                SafeDisplayValue::string("openai/gpt-4o:high"),
+            ),
+            (
+                "fallback_models".to_string(),
+                SafeDisplayValue::array(vec![SafeDisplayValue::string(
+                    "openai/gpt-4o:default",
+                )]),
+            ),
+            (
+                "system_prompt".to_string(),
+                SafeDisplayValue::string("Worker prompt"),
+            ),
+            (
+                "allowed_tools".to_string(),
+                SafeDisplayValue::array(vec![
+                    SafeDisplayValue::string("read"),
+                    SafeDisplayValue::string("edit"),
+                ]),
+            ),
+            (
+                "max_iterations".to_string(),
+                SafeDisplayValue::integer(5u32),
+            ),
+            ("temperature".to_string(), SafeDisplayValue::float(0.25)),
+            (
+                "max_tokens".to_string(),
+                SafeDisplayValue::integer(512u32),
+            ),
+        ]);
+        let roles = SafeDisplayValue::inline_table(vec![
+            ("alpha".to_string(), alpha_role),
+            ("worker".to_string(), worker_role),
+        ]);
+        let rendered = roles.as_str();
+        assert!(
+            rendered.find("alpha = ").expect("alpha identifier")
+                < rendered.find("worker = ").expect("worker identifier")
+        );
+        assert!(rendered.contains("\"Worker prompt\""));
+        assert_eq!(
+            row("agent_runtime.subagent_roles").effective,
+            Disclosure::Known(roles)
+        );
+        assert_eq!(
             row("agent_runtime.temperature").effective,
             Disclosure::Known(SafeDisplayValue::float(0.5))
         );
@@ -1074,6 +1310,8 @@ mod tests {
         let names = [
             "agent_runtime.default_provider",
             "agent_runtime.fallback_models",
+            "agent_runtime.system_prompt",
+            "agent_runtime.subagent_roles",
             "agent_runtime.temperature",
             "agent_runtime.request_timeout_ms",
             "agent_runtime.stream_responses",
@@ -1123,6 +1361,14 @@ mod tests {
             Disclosure::Known(Some(SafeDisplayValue::array(Vec::new())))
         );
         assert_eq!(
+            row("agent_runtime.system_prompt").default,
+            Disclosure::Known(None)
+        );
+        assert_eq!(
+            row("agent_runtime.subagent_roles").default,
+            Disclosure::Known(Some(SafeDisplayValue::inline_table(Vec::new())))
+        );
+        assert_eq!(
             row("agent_runtime.temperature").default,
             Disclosure::Known(None)
         );
@@ -1151,5 +1397,81 @@ mod tests {
             assert_eq!(row.origin, Disclosure::Withheld);
             assert_eq!(row.source, Disclosure::Withheld);
         }
+    }
+
+    #[tokio::test]
+    async fn unknown_subagent_role_member_fails_closed() {
+        let mut document = ConfigDocument::new();
+        document.insert(
+            SECTION.to_string(),
+            json!({
+                "system_prompt": "visible prompt",
+                "subagent_roles": {
+                    "worker": {
+                        "description": "Worker role",
+                        "unexpected_member": "hidden"
+                    }
+                }
+            }),
+        );
+        let scope = Scope::new_root(document);
+        let bindings = register(&scope).expect("register agent runtime CQC owner");
+        let snapshot = scope.config();
+        let metadata = bindings
+            .registry
+            .presentation_metadata()
+            .expect("verified presentation metadata");
+        let names = [
+            "agent_runtime.system_prompt",
+            "agent_runtime.subagent_roles",
+        ];
+        let entries = names
+            .iter()
+            .copied()
+            .map(|name| {
+                let metadata = metadata
+                    .iter()
+                    .find(|metadata| metadata.key().name() == name)
+                    .expect("selected metadata")
+                    .clone();
+                let fields: Vec<FieldSourceEvidence> = metadata
+                    .field_closure()
+                    .iter()
+                    .map(|field| FieldSourceEvidence {
+                        path: *field.path(),
+                        source: SourceFlags {
+                            file: true,
+                            ..SourceFlags::default()
+                        },
+                    })
+                    .collect();
+                let evidence = PresentationEvidence::from_exact_view(
+                    snapshot.clone(),
+                    EvidenceSet::new(
+                        fields,
+                        Some(PendingObservation::from_exact_pin(
+                            snapshot.clone(),
+                            Vec::new(),
+                        )),
+                    ),
+                );
+                (
+                    PresentationRequest {
+                        view: PresentationView::Pinned,
+                        metadata,
+                    },
+                    PresentationInput::from_selected_view(
+                        PresentationView::Pinned,
+                        snapshot.clone(),
+                        evidence,
+                    ),
+                )
+            })
+            .collect();
+        let result = PresentationBatch::new(entries, bindings.registry.verify().unwrap())
+            .expect("pinned batch")
+            .dispatch(&scope)
+            .await;
+        assert!(result.is_err());
     }
 }

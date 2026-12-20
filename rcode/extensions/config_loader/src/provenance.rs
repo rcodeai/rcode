@@ -2,8 +2,9 @@ mod lineage;
 
 use super::{LoaderCore, NAMESPACE};
 use rcode_config_contract::{
-    AuxiliaryInput, FieldPath, FieldSourceEvidence, OverrideHint, PresentationMetadata,
-    SourceFlags,
+    AuxiliaryInput, FieldPath, FieldSourceEvidence, MemberSelection, OverrideHint,
+    PresentationMetadata, PresentationProjection, PresentationView, ProtectedPath,
+    ProtectedPathSegment, SourceFlags,
 };
 use rcode_core::{
     ConfigDocument, ConfigPath, ConfigSnapshot, ConfigStore, CoreResult, Scope,
@@ -12,7 +13,7 @@ use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use lineage::LayerRecord;
+use lineage::{LayerMode, LayerRecord};
 
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -57,6 +58,12 @@ impl SourceLayer {
 #[derive(Clone)]
 struct SourceNode {
     flags: SourceFlags,
+    /// Layers that replaced this node's structure as a whole (environment assignment at this
+    /// path or a non-object/object collision), used only by selected-member proofs.
+    structural: SourceFlags,
+    /// Whether this node is an explicit JSON null, projected as a nullable terminal by member
+    /// selections instead of a shape mismatch.
+    null: bool,
     kind: SourceKind,
 }
 
@@ -69,16 +76,26 @@ enum SourceKind {
 
 impl SourceNode {
     fn empty_object() -> Self {
-        Self { flags: SourceFlags::default(), kind: SourceKind::Object(BTreeMap::new()) }
+        Self {
+            flags: SourceFlags::default(),
+            structural: SourceFlags::default(),
+            null: false,
+            kind: SourceKind::Object(BTreeMap::new()),
+        }
     }
 
     fn from_value(value: &Value, layer: SourceLayer) -> Self {
         match value {
-            Value::Object(object) if object.is_empty() => {
-                Self { flags: layer.flags(), kind: SourceKind::Object(BTreeMap::new()) }
-            }
+            Value::Object(object) if object.is_empty() => Self {
+                flags: layer.flags(),
+                structural: SourceFlags::default(),
+                null: false,
+                kind: SourceKind::Object(BTreeMap::new()),
+            },
             Value::Object(object) => Self {
                 flags: SourceFlags::default(),
+                structural: SourceFlags::default(),
+                null: false,
                 kind: SourceKind::Object(
                     object
                         .iter()
@@ -88,12 +105,25 @@ impl SourceNode {
             },
             Value::Array(array) => Self {
                 flags: layer.flags(),
+                structural: SourceFlags::default(),
+                null: false,
                 kind: SourceKind::Array(
                     array.iter().map(|value| Self::from_value(value, layer)).collect(),
                 ),
             },
-            _ => Self { flags: layer.flags(), kind: SourceKind::Scalar },
+            _ => Self {
+                flags: layer.flags(),
+                structural: SourceFlags::default(),
+                null: value.is_null(),
+                kind: SourceKind::Scalar,
+            },
         }
+    }
+
+    fn from_value_replacing(value: &Value, layer: SourceLayer) -> Self {
+        let mut node = Self::from_value(value, layer);
+        node.structural = layer.flags();
+        node
     }
 
     fn aggregate_flags(&self) -> SourceFlags {
@@ -212,33 +242,7 @@ impl CandidateProvenance {
         let mut assignments = environment_assignments(variables, prefix);
         assignments.sort();
         assignments.dedup();
-        for path in assignments {
-            for length in 1..path.len() {
-                let ancestor = &path[..length];
-                let blocked = match lookup(&self.root, ancestor) {
-                    Lookup::Blocked => true,
-                    Lookup::Found(node) => !matches!(&node.kind, SourceKind::Object(_)),
-                    Lookup::Missing => false,
-                };
-                if blocked {
-                    if let Some(value) = value_at_path(document, ancestor) {
-                        set_path(
-                            &mut self.root,
-                            ancestor,
-                            SourceNode::from_value(value, SourceLayer::Environment),
-                        );
-                    }
-                    break;
-                }
-            }
-            if let Some(value) = value_at_path(document, &path) {
-                set_path(
-                    &mut self.root,
-                    &path,
-                    SourceNode::from_value(value, SourceLayer::Environment),
-                );
-            }
-        }
+        apply_environment_source_tree(&mut self.root, document, &assignments);
     }
 
     /// Mirrors `write_selected_path` after the write without retaining the selected path text.
@@ -274,7 +278,12 @@ impl CandidateProvenance {
             children.insert("path".to_string(), SourceNode::from_value(path_value, layer));
             self.root.insert(
                 "config_loader".to_string(),
-                SourceNode { flags: SourceFlags::default(), kind: SourceKind::Object(children) },
+                SourceNode {
+                    flags: SourceFlags::default(),
+                    structural: SourceFlags::default(),
+                    null: false,
+                    kind: SourceKind::Object(children),
+                },
             );
             return;
         };
@@ -391,6 +400,23 @@ impl CandidateProvenance {
         }
     }
 
+    /// Selection-scoped source proof: only selected member paths/ancestors participate.
+    pub(super) fn selected_source_for_segments(
+        &self,
+        path: &[String],
+        selection: &MemberSelection,
+    ) -> Option<MemberProof> {
+        if !self.complete || !self.conflicts_complete {
+            return None;
+        }
+        prove_selection(
+            &self.root,
+            path,
+            selection,
+            &[&self.tainted, &self.withheld, &self.conflicts],
+        )
+    }
+
     fn path_is_unsafe(&self, path: &[String]) -> bool {
         if !self.conflicts_complete {
             return true;
@@ -458,11 +484,95 @@ impl CandidateProvenance {
                 || flags.temporary_overlay,
         )
     }
+
+    /// Whether a snapshot-derived inventory name may be shown without exposing tainted or
+    /// environment-derived structure (`CQC-API-02`, `CFG-EXC-06`).
+    #[cfg(test)]
+    fn inventory_path_allowed(&self, path: &[String]) -> bool {
+        if !self.complete || !self.conflicts_complete {
+            return false;
+        }
+        for unsafe_path in self
+            .tainted
+            .iter()
+            .chain(&self.withheld)
+            .chain(&self.conflicts)
+        {
+            if path.starts_with(unsafe_path) {
+                return false;
+            }
+        }
+        self.environment_path_allowed(path)
+    }
+
+    #[cfg(test)]
+    fn inventory_protected_path_allowed(&self, path: &ProtectedPath) -> bool {
+        if !self.inventory_unsafe_path_allowed(path) {
+            return false;
+        }
+        let keys: Vec<String> = path.keys().map(str::to_owned).collect();
+        Self::environment_path_allowed_in(&self.layers, &keys)
+    }
+
+    fn inventory_unsafe_path_allowed(&self, path: &ProtectedPath) -> bool {
+        if !self.complete || !self.conflicts_complete {
+            return false;
+        }
+        for unsafe_path in self
+            .tainted
+            .iter()
+            .chain(&self.withheld)
+            .chain(&self.conflicts)
+        {
+            if protected_path_starts_with(path, unsafe_path) {
+                return false;
+            }
+        }
+        true
+    }
+
+    #[cfg(test)]
+    fn environment_path_allowed(&self, keys: &[String]) -> bool {
+        Self::environment_path_allowed_in(&self.layers, keys)
+    }
+
+    fn environment_path_allowed_in(layers: &[LayerRecord], keys: &[String]) -> bool {
+        for record in layers {
+            let LayerMode::Environment { assignments } = &record.mode else {
+                continue;
+            };
+            for assignment in assignments.iter() {
+                if keys.starts_with(assignment) {
+                    return false;
+                }
+                if assignment.starts_with(keys)
+                    && !Self::path_exists_in_non_environment_layer_in(layers, keys)
+                {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    fn path_exists_in_non_environment_layer_in(
+        layers: &[LayerRecord],
+        path: &[String],
+    ) -> bool {
+        layers.iter().any(|record| {
+            !matches!(record.mode, LayerMode::Environment { .. })
+                && document_has_path(&record.document, path)
+        })
+    }
 }
 
 #[derive(Clone)]
 struct DesiredProof {
+    /// Resolved accepted desired document used for the pending auxiliary view.
     document: Arc<ConfigDocument>,
+    /// Pre-command-resolution desired document retained to compare raw saved sources
+    /// without re-executing commands.
+    raw_document: Arc<ConfigDocument>,
     provenance: CandidateProvenance,
     pending_paths: Vec<ConfigPath>,
 }
@@ -507,6 +617,44 @@ impl SnapshotProof {
         same_pending_paths(&self.pending_paths, admitted)
     }
 
+    /// Proves a snapshot-derived inventory name against the effective source basis,
+    /// using retained layers for restart-reverted paths and withholding when unavailable.
+    fn inventory_path_allowed(&self, path: &ProtectedPath) -> bool {
+        let provenance = &self.provenance;
+        if !provenance.inventory_unsafe_path_allowed(path) {
+            return false;
+        }
+        let keys: Vec<String> = path.keys().map(str::to_owned).collect();
+        let mut chosen: Option<&RetainedLineage> = None;
+        let mut ancestors: Vec<&RetainedLineage> = Vec::new();
+        for retained in &self.retained {
+            if keys.starts_with(&retained.path) {
+                if chosen.map_or(true, |previous| retained.path.len() >= previous.path.len()) {
+                    chosen = Some(retained);
+                }
+            } else if retained.path.starts_with(&keys) {
+                ancestors.push(retained);
+            }
+        }
+        if let Some(retained) = chosen {
+            return retained.layers.as_deref().is_some_and(|layers| {
+                CandidateProvenance::environment_path_allowed_in(layers, &keys)
+            });
+        }
+        if !CandidateProvenance::environment_path_allowed_in(&provenance.layers, &keys) {
+            return false;
+        }
+        for retained in ancestors {
+            let Some(layers) = retained.layers.as_deref() else {
+                return false;
+            };
+            if !CandidateProvenance::environment_path_allowed_in(layers, &keys) {
+                return false;
+            }
+        }
+        true
+    }
+
     fn basis_layers_for(&self, segments: &[String]) -> Option<&[LayerRecord]> {
         let mut chosen: Option<&RetainedLineage> = None;
         for retained in &self.retained {
@@ -516,6 +664,31 @@ impl SnapshotProof {
                         chosen = Some(retained);
                     }
                 } else {
+                    return None;
+                }
+            }
+        }
+        match chosen {
+            Some(retained) => retained.layers.as_deref(),
+            None => Some(&self.provenance.layers),
+        }
+    }
+
+    /// Selection-scoped retained basis: unselected pending descendants do not participate.
+    fn basis_layers_for_selection(
+        &self,
+        segments: &[String],
+        selection: &MemberSelection,
+    ) -> Option<&[LayerRecord]> {
+        let mut chosen: Option<&RetainedLineage> = None;
+        for retained in &self.retained {
+            if segments.starts_with(&retained.path) {
+                if chosen.map_or(true, |previous| retained.path.len() >= previous.path.len()) {
+                    chosen = Some(retained);
+                }
+            } else if retained.path.starts_with(segments) {
+                let relative = &retained.path[segments.len()..];
+                if selection_intersects_descendant(selection, relative) {
                     return None;
                 }
             }
@@ -614,6 +787,10 @@ impl AcceptedProof {
         self.proof.pending_matches(pending_paths)
     }
 
+    pub(super) fn inventory_path_allowed(&self, path: &ProtectedPath) -> bool {
+        self.proof.inventory_path_allowed(path)
+    }
+
     /// Returns complete closure source evidence for the effective view. Pending differences
     /// are auxiliary evidence and never withhold this view.
     pub(super) fn evidence_for(
@@ -626,14 +803,17 @@ impl AcceptedProof {
             return None;
         }
         let proof = &self.proof;
-        proof
-            .provenance
-            .source_for_segments(&field_segments(&metadata.key().path()))?;
         let mut evidence = Vec::with_capacity(metadata.field_closure().len());
+        let mut has_target = false;
         for field in metadata.field_closure() {
-            let path = field_segments(field.path());
-            let source = proof.provenance.source_for_segments(&path)?;
+            let source = field_source_for(&proof.provenance, metadata, field.path())?;
+            if same_field_segments(field.path(), &metadata.key().path()) {
+                has_target = true;
+            }
             evidence.push(FieldSourceEvidence { path: *field.path(), source });
+        }
+        if !has_target {
+            field_source_for(&proof.provenance, metadata, &metadata.key().path())?;
         }
         Some(evidence)
     }
@@ -669,18 +849,21 @@ impl AcceptedProof {
         if !same_pending_paths(&desired.pending_paths, pending_paths) {
             return None;
         }
-        let key_path = field_segments(&metadata.key().path());
-        desired.provenance.source_for_segments(&key_path)?;
+        field_source_for(&desired.provenance, metadata, &metadata.key().path())?;
         let mut field_sources = Vec::with_capacity(metadata.field_closure().len());
         for field in metadata.field_closure() {
-            let path = field_segments(field.path());
-            let source = desired.provenance.source_for_segments(&path)?;
+            let source = field_source_for(&desired.provenance, metadata, field.path())?;
             field_sources.push(FieldSourceEvidence { path: *field.path(), source });
         }
         let mut document = (*desired.document).clone();
         lineage::sanitize_tainted_document(&mut document, &desired.provenance.tainted);
         let snapshot = ConfigStore::new(document).current();
-        Some(AuxiliaryInput::from_field_sources(snapshot, field_sources))
+        Some(member_auxiliary_input(
+            snapshot,
+            metadata,
+            PresentationProjection::Pending,
+            field_sources,
+        ))
     }
 
     /// Builds the next-lower supplying layer auxiliary view for one selected key.
@@ -698,39 +881,67 @@ impl AcceptedProof {
         }
         let proof = &self.proof;
         let key_path = field_segments(&metadata.key().path());
-        proof.provenance.source_for_segments(&key_path)?;
+        let key_source = field_source_for(&proof.provenance, metadata, &metadata.key().path())?;
         for field in metadata.field_closure() {
-            let path = field_segments(field.path());
-            proof.provenance.source_for_segments(&path)?;
+            field_source_for(&proof.provenance, metadata, field.path())?;
         }
         for retained in &proof.retained {
             if key_path.starts_with(&retained.path) {
                 continue;
             }
-            if metadata
-                .field_closure()
-                .iter()
-                .any(|field| paths_intersect(&field_segments(field.path()), &retained.path))
-            {
+            if field_closure_intersects_retained(metadata, &retained.path) {
                 return None;
             }
         }
-        let flags = match lookup(&proof.provenance.root, &key_path) {
-            Lookup::Found(node) => node.aggregate_flags(),
-            Lookup::Missing => return Some(AuxiliaryInput::Absent),
-            Lookup::Blocked => return None,
-        };
-        let winner = match highest_layer(flags) {
+        let winner = match highest_layer(key_source) {
             Ok(Some(layer)) => layer,
             Ok(None) => return Some(AuxiliaryInput::Absent),
             Err(()) => return None,
         };
-        let layers = proof.basis_layers_for(&key_path)?;
+        let layers = match metadata.member_selection() {
+            Some(selection) => proof.basis_layers_for_selection(&key_path, selection)?,
+            None => proof.basis_layers_for(&key_path)?,
+        };
         let mut replay = lineage::replay_lower(layers, winner);
+        let lower_tainted = lineage::collect_taint(&replay.document);
+        if let Some(selection) = metadata.member_selection() {
+            let lower_proof = replay.selected_proof(&key_path, selection, &lower_tainted)?;
+            if !lower_proof.present {
+                return Some(AuxiliaryInput::Absent);
+            }
+            for field in metadata.field_closure() {
+                if same_field_segments(field.path(), &metadata.key().path()) {
+                    continue;
+                }
+                let path = field_segments(field.path());
+                if lower_tainted
+                    .iter()
+                    .any(|tainted| paths_intersect(tainted, &path))
+                {
+                    return None;
+                }
+            }
+            let mut field_sources = Vec::with_capacity(metadata.field_closure().len());
+            for field in metadata.field_closure() {
+                let source = if same_field_segments(field.path(), &metadata.key().path()) {
+                    lower_proof.flags
+                } else {
+                    replay.field_source(field)?.source
+                };
+                field_sources.push(FieldSourceEvidence { path: *field.path(), source });
+            }
+            lineage::sanitize_lower_document(&mut replay.document, &lower_tainted);
+            let snapshot = ConfigStore::new(replay.document).current();
+            return Some(member_auxiliary_input(
+                snapshot,
+                metadata,
+                PresentationProjection::Origin,
+                field_sources,
+            ));
+        }
         if lineage::value_at_path(&replay.document, &key_path).is_none() {
             return Some(AuxiliaryInput::Absent);
         }
-        let lower_tainted = lineage::collect_taint(&replay.document);
         if lower_tainted
             .iter()
             .any(|tainted| paths_intersect(tainted, &key_path))
@@ -843,10 +1054,11 @@ impl LoaderCore {
         let mut desired = None;
         if desired_pending_matches {
             if let Some(old_desired) = old_proof.desired.as_ref() {
-                if final_document == old_desired.document.as_ref() {
+                if final_document == old_desired.raw_document.as_ref() {
                     if let Some(desired_provenance) = desired_provenance {
                         desired = Some(DesiredProof {
-                            document: Arc::new(final_document.clone()),
+                            document: Arc::clone(&old_desired.document),
+                            raw_document: Arc::new(final_document.clone()),
                             provenance: desired_provenance,
                             pending_paths: admitted_pending,
                         });
@@ -895,9 +1107,24 @@ impl LoaderCore {
 
     /// Associates source evidence with the authority receipt and forwards its exact pre-reversion
     /// comparator-difference paths to command-cache/runtime callers.
+    #[cfg(test)]
     pub(super) async fn propose_attested_with_reverted_paths(
         &self,
         scope: &Scope,
+        candidate: ConfigDocument,
+        provenance: CandidateProvenance,
+    ) -> CoreResult<(rcode_core::ConfigReloadOutcome, Vec<ConfigPath>)> {
+        let raw_candidate = candidate.clone();
+        self.propose_attested_with_raw_and_resolved(scope, raw_candidate, candidate, provenance)
+            .await
+    }
+
+    /// Associates a resolved candidate with its pre-command-resolution raw document so save
+    /// refresh can prove pending equivalence without re-executing commands.
+    pub(super) async fn propose_attested_with_raw_and_resolved(
+        &self,
+        scope: &Scope,
+        raw_candidate: ConfigDocument,
         candidate: ConfigDocument,
         mut provenance: CandidateProvenance,
     ) -> CoreResult<(rcode_core::ConfigReloadOutcome, Vec<ConfigPath>)> {
@@ -905,6 +1132,7 @@ impl LoaderCore {
         let store = scope.config_store();
         let active_snapshot = store.current();
         let desired_document = Arc::new(candidate.clone());
+        let desired_raw_document = Arc::new(raw_candidate);
         let result = authority
             .propose_reload_with_snapshot(scope, candidate)
             .await;
@@ -916,6 +1144,7 @@ impl LoaderCore {
             } else {
                 Some(DesiredProof {
                     document: Arc::clone(&desired_document),
+                    raw_document: Arc::clone(&desired_raw_document),
                     provenance: provenance.clone(),
                     pending_paths: outcome.pending_paths.clone(),
                 })
@@ -1052,6 +1281,72 @@ fn field_segments(field: &FieldPath) -> Vec<String> {
         .collect()
 }
 
+fn same_field_segments(left: &FieldPath, right: &FieldPath) -> bool {
+    left.segments() == right.segments()
+}
+
+fn field_source_for(
+    provenance: &CandidateProvenance,
+    metadata: &PresentationMetadata,
+    path: &FieldPath,
+) -> Option<SourceFlags> {
+    let segments = field_segments(path);
+    if same_field_segments(path, &metadata.key().path()) {
+        if let Some(selection) = metadata.member_selection() {
+            return provenance
+                .selected_source_for_segments(&segments, selection)
+                .map(|proof| proof.flags);
+        }
+    }
+    provenance.source_for_segments(&segments)
+}
+
+fn member_auxiliary_input(
+    snapshot: Arc<ConfigSnapshot>,
+    metadata: &PresentationMetadata,
+    projection: PresentationProjection,
+    field_sources: Vec<FieldSourceEvidence>,
+) -> AuxiliaryInput {
+    if metadata.member_selection().is_some() {
+        AuxiliaryInput::from_member_sources(
+            snapshot,
+            metadata,
+            PresentationView::Effective,
+            projection,
+            field_sources,
+        )
+    } else {
+        AuxiliaryInput::from_field_sources(snapshot, field_sources)
+    }
+}
+
+fn field_closure_intersects_retained(
+    metadata: &PresentationMetadata,
+    retained_path: &[String],
+) -> bool {
+    let key = metadata.key().path();
+    for field in metadata.field_closure() {
+        let path = field_segments(field.path());
+        if same_field_segments(field.path(), &key) {
+            if let Some(selection) = metadata.member_selection() {
+                if retained_path.starts_with(&path) {
+                    let relative = &retained_path[path.len()..];
+                    if selection_intersects_descendant(selection, relative) {
+                        return true;
+                    }
+                } else if paths_intersect(&path, retained_path) {
+                    return true;
+                }
+                continue;
+            }
+        }
+        if paths_intersect(&path, retained_path) {
+            return true;
+        }
+    }
+    false
+}
+
 fn same_pending_paths(left: &[ConfigPath], right: &[ConfigPath]) -> bool {
     left.len() == right.len()
         && left.iter().all(|accepted| {
@@ -1108,7 +1403,7 @@ fn merge_object(
                     };
                     merge_object(target, value.as_object().expect("checked object value"), layer);
                 } else {
-                    *existing = SourceNode::from_value(value, layer);
+                    *existing = SourceNode::from_value_replacing(value, layer);
                 }
             }
             None => {
@@ -1171,6 +1466,40 @@ fn value_at_path<'a>(document: &'a ConfigDocument, path: &[String]) -> Option<&'
         value = value.as_object()?.get(segment)?;
     }
     Some(value)
+}
+
+fn document_has_path(document: &ConfigDocument, path: &[String]) -> bool {
+    let Some((first, rest)) = path.split_first() else {
+        return true;
+    };
+    let Some(mut value) = document.get(first) else {
+        return false;
+    };
+    for segment in rest {
+        let Some(object) = value.as_object() else {
+            return false;
+        };
+        let Some(next) = object.get(segment) else {
+            return false;
+        };
+        value = next;
+    }
+    true
+}
+
+fn protected_path_starts_with(path: &ProtectedPath, unsafe_path: &[String]) -> bool {
+    let mut segments = path.segments().iter();
+    for unsafe_segment in unsafe_path {
+        let Some(segment) = segments.next() else {
+            return false;
+        };
+        match segment {
+            ProtectedPathSegment::Key(key) if key == unsafe_segment => {}
+            ProtectedPathSegment::Array if unsafe_segment.parse::<usize>().is_ok() => {}
+            _ => return false,
+        }
+    }
+    true
 }
 
 fn set_path(root: &mut BTreeMap<String, SourceNode>, path: &[String], value: SourceNode) {
@@ -1266,17 +1595,351 @@ fn has_any_flag(flags: SourceFlags) -> bool {
         || flags.agent_override
 }
 
+fn apply_environment_source_tree(
+    root: &mut BTreeMap<String, SourceNode>,
+    document: &ConfigDocument,
+    assignments: &[Vec<String>],
+) {
+    for path in assignments {
+        for length in 1..path.len() {
+            let ancestor = &path[..length];
+            let blocked = match lookup(root, ancestor) {
+                Lookup::Blocked => true,
+                Lookup::Found(node) => !matches!(&node.kind, SourceKind::Object(_)),
+                Lookup::Missing => false,
+            };
+            if blocked {
+                if let Some(value) = value_at_path(document, ancestor) {
+                    set_path(
+                        root,
+                        ancestor,
+                        SourceNode::from_value_replacing(value, SourceLayer::Environment),
+                    );
+                }
+                break;
+            }
+        }
+        if let Some(value) = value_at_path(document, path) {
+            set_path(
+                root,
+                path,
+                SourceNode::from_value_replacing(value, SourceLayer::Environment),
+            );
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct MemberProof {
+    pub(super) flags: SourceFlags,
+    pub(super) present: bool,
+}
+
+#[derive(Clone, Debug)]
+struct DynamicSelectionScope {
+    path: Vec<String>,
+    present_keys: BTreeSet<String>,
+}
+
+struct SelectedNodeProof {
+    flags: SourceFlags,
+    members: BTreeSet<Vec<String>>,
+    terminals: BTreeSet<Vec<String>>,
+    dynamic_scopes: Vec<DynamicSelectionScope>,
+}
+
+fn locate_selected_root<'a>(
+    root: &'a BTreeMap<String, SourceNode>,
+    path: &[String],
+) -> Result<(Option<&'a SourceNode>, SourceFlags), ()> {
+    if path.is_empty() {
+        return Err(());
+    }
+    let mut ancestors = SourceFlags::default();
+    let mut current = root;
+    for (index, segment) in path.iter().enumerate() {
+        let Some(node) = current.get(segment) else {
+            return Ok((None, ancestors));
+        };
+        if index + 1 == path.len() {
+            return Ok((Some(node), ancestors));
+        }
+        combine_flags(&mut ancestors, node.flags);
+        combine_flags(&mut ancestors, node.structural);
+        match &node.kind {
+            SourceKind::Object(children) => current = children,
+            _ => return Err(()),
+        }
+    }
+    Err(())
+}
+
+fn traverse_selected(
+    node: &SourceNode,
+    selection: &MemberSelection,
+    path: &mut Vec<String>,
+    proof: &mut SelectedNodeProof,
+) -> Result<bool, ()> {
+    if selection.is_hidden() {
+        return Ok(false);
+    }
+    combine_flags(&mut proof.flags, node.flags);
+    combine_flags(&mut proof.flags, node.structural);
+    if node.null {
+        proof.members.insert(path.clone());
+        proof.terminals.insert(path.clone());
+        return Ok(true);
+    }
+    match (selection, &node.kind) {
+        (MemberSelection::Hidden, _) => Ok(false),
+        (MemberSelection::Scalar, SourceKind::Scalar) => {
+            proof.members.insert(path.clone());
+            proof.terminals.insert(path.clone());
+            Ok(true)
+        }
+        (MemberSelection::Scalar, _) => Err(()),
+        (MemberSelection::Fields(entries), SourceKind::Object(children)) => {
+            let mut present = false;
+            for (name, child_selection) in *entries {
+                if child_selection.is_hidden() {
+                    continue;
+                }
+                path.push((*name).to_string());
+                proof.members.insert(path.clone());
+                if let Some(child) = children.get(*name) {
+                    traverse_selected(child, child_selection, path, proof)?;
+                    present = true;
+                } else {
+                    collect_static_selection_paths(
+                        child_selection,
+                        path,
+                        &mut proof.members,
+                        &mut proof.terminals,
+                        &mut proof.dynamic_scopes,
+                    );
+                }
+                path.pop();
+            }
+            Ok(present)
+        }
+        (MemberSelection::Fields(_), _) => Err(()),
+        (MemberSelection::Map(inner), SourceKind::Object(children)) => {
+            let mut present_keys = BTreeSet::new();
+            for (key, child) in children {
+                present_keys.insert(key.clone());
+                path.push(key.clone());
+                proof.members.insert(path.clone());
+                traverse_selected(child, inner, path, proof)?;
+                path.pop();
+            }
+            proof.dynamic_scopes.push(DynamicSelectionScope {
+                path: path.clone(),
+                present_keys,
+            });
+            Ok(true)
+        }
+        (MemberSelection::Map(_), _) => Err(()),
+        (MemberSelection::Array(inner), SourceKind::Array(items)) => {
+            let mut present_keys = BTreeSet::new();
+            for (index, item) in items.iter().enumerate() {
+                let key = index.to_string();
+                present_keys.insert(key.clone());
+                path.push(key);
+                proof.members.insert(path.clone());
+                traverse_selected(item, inner, path, proof)?;
+                path.pop();
+            }
+            proof.dynamic_scopes.push(DynamicSelectionScope {
+                path: path.clone(),
+                present_keys,
+            });
+            Ok(true)
+        }
+        (MemberSelection::Array(_), _) => Err(()),
+    }
+}
+
+fn collect_static_selection_paths(
+    selection: &MemberSelection,
+    path: &mut Vec<String>,
+    members: &mut BTreeSet<Vec<String>>,
+    terminals: &mut BTreeSet<Vec<String>>,
+    dynamic: &mut Vec<DynamicSelectionScope>,
+) {
+    match selection {
+        MemberSelection::Hidden => {}
+        MemberSelection::Scalar => {
+            members.insert(path.clone());
+            terminals.insert(path.clone());
+        }
+        MemberSelection::Fields(entries) => {
+            for (name, child_selection) in *entries {
+                if child_selection.is_hidden() {
+                    continue;
+                }
+                path.push((*name).to_string());
+                members.insert(path.clone());
+                collect_static_selection_paths(child_selection, path, members, terminals, dynamic);
+                path.pop();
+            }
+        }
+        MemberSelection::Map(inner) | MemberSelection::Array(inner) => {
+            if inner.is_hidden() {
+                return;
+            }
+            dynamic.push(DynamicSelectionScope {
+                path: path.clone(),
+                present_keys: BTreeSet::new(),
+            });
+        }
+    }
+}
+
+fn selection_paths_unsafe(
+    field_path: &[String],
+    members: &BTreeSet<Vec<String>>,
+    terminals: &BTreeSet<Vec<String>>,
+    dynamic_scopes: &[DynamicSelectionScope],
+    unsafe_sets: &[&BTreeSet<Vec<String>>],
+) -> bool {
+    for set in unsafe_sets {
+        for unsafe_path in set.iter() {
+            if field_path.starts_with(unsafe_path) {
+                return true;
+            }
+            if members.iter().any(|member| member.starts_with(unsafe_path)) {
+                return true;
+            }
+            if terminals.iter().any(|terminal| unsafe_path.starts_with(terminal)) {
+                return true;
+            }
+            for scope in dynamic_scopes {
+                if unsafe_path.starts_with(&scope.path) {
+                    if unsafe_path.len() == scope.path.len() {
+                        return true;
+                    }
+                    let next = &unsafe_path[scope.path.len()];
+                    if !scope.present_keys.contains(next) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn prove_selection(
+    root: &BTreeMap<String, SourceNode>,
+    field_path: &[String],
+    selection: &MemberSelection,
+    unsafe_sets: &[&BTreeSet<Vec<String>>],
+) -> Option<MemberProof> {
+    if selection.is_hidden() {
+        return Some(MemberProof {
+            flags: SourceLayer::BuiltInDefault.flags(),
+            present: false,
+        });
+    }
+    let (node, ancestor_flags) = locate_selected_root(root, field_path).ok()?;
+    let Some(node) = node else {
+        let mut members = BTreeSet::new();
+        let mut terminals = BTreeSet::new();
+        let mut dynamic_scopes = Vec::new();
+        collect_static_selection_paths(
+            selection,
+            &mut field_path.to_vec(),
+            &mut members,
+            &mut terminals,
+            &mut dynamic_scopes,
+        );
+        if selection_paths_unsafe(
+            field_path,
+            &members,
+            &terminals,
+            &dynamic_scopes,
+            unsafe_sets,
+        ) {
+            return None;
+        }
+        let flags = if has_any_flag(ancestor_flags) {
+            ancestor_flags
+        } else {
+            SourceLayer::BuiltInDefault.flags()
+        };
+        return Some(MemberProof { flags, present: false });
+    };
+    let mut proof = SelectedNodeProof {
+        flags: ancestor_flags,
+        members: BTreeSet::new(),
+        terminals: BTreeSet::new(),
+        dynamic_scopes: Vec::new(),
+    };
+    let mut path = field_path.to_vec();
+    let present = traverse_selected(node, selection, &mut path, &mut proof).ok()?;
+    if selection_paths_unsafe(
+        field_path,
+        &proof.members,
+        &proof.terminals,
+        &proof.dynamic_scopes,
+        unsafe_sets,
+    ) {
+        return None;
+    }
+    let flags = if has_any_flag(proof.flags) {
+        proof.flags
+    } else {
+        SourceLayer::BuiltInDefault.flags()
+    };
+    Some(MemberProof { flags, present })
+}
+
+fn selection_intersects_descendant(
+    selection: &MemberSelection,
+    relative: &[String],
+) -> bool {
+    match selection {
+        MemberSelection::Hidden => false,
+        MemberSelection::Scalar => false,
+        MemberSelection::Fields(entries) => {
+            let Some((first, rest)) = relative.split_first() else {
+                return true;
+            };
+            let child = entries
+                .iter()
+                .find_map(|(name, child)| (*name == first.as_str()).then_some(child));
+            let Some(child_selection) = child else {
+                return false;
+            };
+            if child_selection.is_hidden() {
+                return false;
+            }
+            rest.is_empty() || selection_intersects_descendant(child_selection, rest)
+        }
+        MemberSelection::Map(inner) | MemberSelection::Array(inner) => {
+            let Some((_, rest)) = relative.split_first() else {
+                return true;
+            };
+            if inner.is_hidden() {
+                return false;
+            }
+            rest.is_empty() || selection_intersects_descendant(inner, rest)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        CandidateProvenance, LoaderCore, Lookup, SnapshotParticipation, SnapshotProof, SourceLayer,
-        SourceNode,
+        AcceptedProof, CandidateProvenance, LoaderCore, Lookup, RetainedLineage,
+        SnapshotParticipation, SnapshotProof, SourceLayer, SourceNode,
     };
     use rcode_config_contract::{
         ApplyTiming, AuxiliaryInput, BindingRegistry, DisclosurePolicy, FactDeclaration, FactKey,
-        FieldAbsent, FieldDeclaration, FieldKey, FieldNull, OwnerDeclaration, PartialSection,
-        PersistenceSensitivity, PresentationDeclaration, PresentationKey, PresentationMetadata,
-        RestartDeclaration, SectionAbsent, SectionNull, UnknownFields,
+        FieldAbsent, FieldDeclaration, FieldKey, FieldNull, MemberSelection, OwnerDeclaration,
+        PartialSection, PersistenceSensitivity, PresentationDeclaration, PresentationKey,
+        PresentationMetadata, ProtectedPath, ProtectedPathSegment, RestartDeclaration,
+        SectionAbsent, SectionNull, UnknownFields,
     };
     use rcode_core::{
         ConfigDocument, ConfigPath, ConfigResolutionContext, ConfigSnapshot, ConfigStore,
@@ -1321,6 +1984,18 @@ mod tests {
     ) -> CoreResult<u32> {
         Ok(7)
     }
+
+    const SELECTED_SCALAR: MemberSelection = MemberSelection::Scalar;
+    const SELECTED_ONLY: MemberSelection =
+        MemberSelection::Fields(&[("selected", SELECTED_SCALAR)]);
+    const NESTED_SHOWN: MemberSelection = MemberSelection::Array(&SELECTED_SCALAR);
+    const NESTED_ENTRY: MemberSelection =
+        MemberSelection::Fields(&[("shown", NESTED_SHOWN)]);
+    const NESTED_SELECTION: MemberSelection = MemberSelection::Map(&NESTED_ENTRY);
+    const PROMPT_CACHE_SELECTION: MemberSelection = MemberSelection::Fields(&[(
+        "prompt_cache",
+        MemberSelection::Fields(&[("explicit_writes", SELECTED_SCALAR)]),
+    )]);
 
     fn single_field_metadata(
         field_key: &'static str,
@@ -1388,6 +2063,80 @@ mod tests {
                     && metadata.key().path().segments() == segments
             })
             .expect("presentation metadata")
+            .clone();
+        metadata
+    }
+
+    fn member_metadata(
+        field_key: &'static str,
+        presentation_name: &'static str,
+        fact_name: &'static str,
+        segments: &'static [&'static str],
+        selection: MemberSelection,
+        restart: bool,
+    ) -> PresentationMetadata {
+        let path = rcode_config_contract::FieldPath::new(segments);
+        let field_key = FieldKey::new(field_key);
+        let fact_key = FactKey::<u32>::new(fact_name);
+        let registry = BindingRegistry::new();
+        let owner = registry.register_owner(OwnerDeclaration::new(
+            "demo",
+            "demo",
+            "demo.validate",
+            SectionAbsent::Reject,
+            SectionNull::Reject,
+            PartialSection::RequireComplete,
+            UnknownFields::Reject,
+            vec![FieldDeclaration::new(
+                field_key,
+                path,
+                fact_key.id(),
+                None,
+                FieldAbsent::Required,
+                FieldNull::Reject,
+                if restart {
+                    ApplyTiming::Restart
+                } else {
+                    ApplyTiming::Immediate
+                },
+                restart.then(|| RestartDeclaration {
+                    path,
+                    comparator_id: "provenance_test.exact",
+                    comparator: exact_restart,
+                }),
+                DisclosurePolicy::OwnerSafeProjection,
+                PersistenceSensitivity::Ordinary,
+            )],
+        ));
+        owner
+            .register_fact(FactDeclaration::new(
+                fact_key,
+                ConfigResolutionContext::new(None),
+                [],
+                [],
+                constant_fact,
+            ))
+            .expect("register member test fact");
+        let key = PresentationKey::new(presentation_name, path);
+        owner
+            .register_presentation(
+                PresentationDeclaration::new(
+                    key,
+                    "focused member provenance test field",
+                    [],
+                    [field_key],
+                )
+                .with_member_selection(selection),
+            )
+            .expect("register member test presentation");
+        let graph = registry.verify().expect("verify member test graph");
+        let metadata = graph
+            .presentation_metadata_iter()
+            .find(|metadata| {
+                metadata.key().name() == presentation_name
+                    && metadata.key().path().segments() == segments
+            })
+            .expect("member presentation metadata")
             .clone();
         metadata
     }
@@ -2625,5 +3374,717 @@ mod tests {
         let same_bytes = ConfigStore::new(document).current();
         assert!(!Arc::ptr_eq(&selected, &same_bytes));
         assert!(captured.evidence_for(&same_bytes, &metadata, &[]).is_none());
+    }
+
+    #[test]
+    fn selected_member_ignores_unselected_tainted_siblings_and_their_sources() {
+        let defaults = document(json!({
+            "demo": {
+                "value": {
+                    "selected": "default",
+                    "excluded_default": "default-only"
+                }
+            }
+        }));
+        let file = document(json!({"demo": {"value": {"selected": "file"}}}));
+        let overlay = document(json!({
+            "demo": {"value": {"excluded_taint": "!secret"}}
+        }));
+        let mut merged = ConfigDocument::new();
+        crate::merge::merge_document(&mut merged, defaults.clone());
+        crate::merge::merge_document(&mut merged, file.clone());
+        crate::merge::merge_document(&mut merged, overlay.clone());
+        let mut provenance = CandidateProvenance::default();
+        provenance.merge_layer(&defaults, SourceLayer::PresetDefault);
+        provenance.merge_layer(&file, SourceLayer::File);
+        provenance.merge_layer(&overlay, SourceLayer::TemporaryOverlay);
+        provenance.mark_commands(&merged);
+        provenance.matches_document(&merged);
+
+        let selection =
+            SELECTED_ONLY;
+        let path = vec!["demo".to_string(), "value".to_string()];
+        assert!(
+            source(&provenance, &["demo", "value"]).is_none(),
+            "whole-field taint proof is unchanged"
+        );
+        let selected = provenance
+            .selected_source_for_segments(&path, &selection)
+            .expect("selected member proof excludes unselected taint");
+        assert!(selected.flags.file);
+        assert!(!selected.flags.preset_default);
+        assert!(!selected.flags.temporary_overlay);
+        assert!(selected.present);
+
+        let nested = document(json!({
+            "demo": {
+                "nested": {
+                    "entries": {
+                        "one": {"shown": ["a"], "hidden": "!secret"},
+                        "two": {"shown": [], "hidden": "!other"}
+                    }
+                }
+            }
+        }));
+        let mut nested_provenance = CandidateProvenance::default();
+        nested_provenance.merge_layer(&nested, SourceLayer::File);
+        nested_provenance.mark_commands(&nested);
+        nested_provenance.matches_document(&nested);
+        let nested_path = vec![
+            "demo".to_string(),
+            "nested".to_string(),
+            "entries".to_string(),
+        ];
+        let nested_proof = nested_provenance
+            .selected_source_for_segments(&nested_path, &NESTED_SELECTION)
+            .expect("nested selected map/array excludes sibling taint");
+        assert!(nested_proof.flags.file);
+        assert!(nested_proof.present);
+
+        let selected_taint = document(json!({
+            "demo": {
+                "nested": {
+                    "entries": {
+                        "one": {"shown": ["!secret"], "hidden": "safe"}
+                    }
+                }
+            }
+        }));
+        let mut selected_taint_provenance = CandidateProvenance::default();
+        selected_taint_provenance.merge_layer(&selected_taint, SourceLayer::File);
+        selected_taint_provenance.mark_commands(&selected_taint);
+        selected_taint_provenance.matches_document(&selected_taint);
+        assert!(
+            selected_taint_provenance
+                .selected_source_for_segments(&nested_path, &NESTED_SELECTION)
+                .is_none(),
+            "taint inside a selected array item is withheld"
+        );
+
+        let wrong_shape = document(json!({
+            "demo": {
+                "nested": {
+                    "entries": {
+                        "one": {"shown": "not-an-array", "hidden": "safe"}
+                    }
+                }
+            }
+        }));
+        let mut wrong_shape_provenance = CandidateProvenance::default();
+        wrong_shape_provenance.merge_layer(&wrong_shape, SourceLayer::File);
+        wrong_shape_provenance.matches_document(&wrong_shape);
+        assert!(
+            wrong_shape_provenance
+                .selected_source_for_segments(&nested_path, &NESTED_SELECTION)
+                .is_none(),
+            "wrong non-null selected container shape is withheld"
+        );
+
+        let null_doc = document(json!({"demo": {"value": null}}));
+        let mut null_provenance = CandidateProvenance::default();
+        null_provenance.merge_layer(&null_doc, SourceLayer::File);
+        null_provenance.mark_commands(&null_doc);
+        null_provenance.matches_document(&null_doc);
+        let null_proof = null_provenance
+            .selected_source_for_segments(&path, &selection)
+            .expect("explicit null is a nullable selected terminal");
+        assert!(null_proof.flags.file);
+        assert!(null_proof.present);
+    }
+
+    #[test]
+    fn inventory_names_withhold_tainted_and_environment_derived_paths() {
+        let path = |segments: &[&str]| {
+            segments.iter().map(|segment| segment.to_string()).collect::<Vec<_>>()
+        };
+        let file = document(json!({
+            "unknown_root": {
+                "file_child": "safe",
+                "cmd": "!secret"
+            }
+        }));
+        let mut provenance = CandidateProvenance::default();
+        provenance.merge_layer(&file, SourceLayer::File);
+        provenance.mark_commands(&file);
+        provenance.matches_document(&file);
+        assert!(provenance.inventory_path_allowed(&path(&["unknown_root"])));
+        assert!(provenance
+            .inventory_path_allowed(&path(&["unknown_root", "file_child"])));
+        assert!(!provenance.inventory_path_allowed(&path(&["unknown_root", "cmd"])));
+
+        let array_file = document(json!({
+            "unknown_root": {
+                "items": [{"cmd": "!secret"}]
+            }
+        }));
+        let mut array_provenance = CandidateProvenance::default();
+        array_provenance.merge_layer(&array_file, SourceLayer::File);
+        array_provenance.mark_commands(&array_file);
+        array_provenance.matches_document(&array_file);
+        let array_path = ProtectedPath::new([
+            ProtectedPathSegment::Key("unknown_root".to_string()),
+            ProtectedPathSegment::Key("items".to_string()),
+            ProtectedPathSegment::Array,
+            ProtectedPathSegment::Key("cmd".to_string()),
+        ]);
+        assert!(!array_provenance.inventory_protected_path_allowed(&array_path));
+
+        let env_doc = document(json!({
+            "unknown_root": {
+                "file_child": "safe",
+                "env_table": {"secret_inside": "value"}
+            }
+        }));
+        provenance.apply_environment(
+            &[(
+                "RCODE__UNKNOWN_ROOT__ENV_TABLE".to_string(),
+                "{\"secret_inside\":\"value\"}".to_string(),
+            )],
+            "RCODE__",
+            &env_doc,
+        );
+        assert!(!provenance
+            .inventory_path_allowed(&path(&["unknown_root", "env_table"])));
+        assert!(!provenance.inventory_path_allowed(&path(&[
+            "unknown_root",
+            "env_table",
+            "secret_inside"
+        ])));
+        assert!(provenance
+            .inventory_path_allowed(&path(&["unknown_root", "file_child"])));
+
+        let mut env_only = CandidateProvenance::default();
+        let env_only_doc = document(json!({"env_root": {"child": "x"}}));
+        env_only.apply_environment(
+            &[("RCODE__ENV_ROOT__CHILD".to_string(), "\"x\"".to_string())],
+            "RCODE__",
+            &env_only_doc,
+        );
+        env_only.matches_document(&env_only_doc);
+        assert!(!env_only.inventory_path_allowed(&path(&["env_root"])));
+        assert!(!env_only.inventory_path_allowed(&path(&["env_root", "child"])));
+    }
+
+    #[test]
+    fn restart_reverted_inventory_uses_retained_effective_source_basis() {
+        let protected_path = |segments: &[&str]| {
+            ProtectedPath::new(
+                segments
+                    .iter()
+                    .map(|segment| ProtectedPathSegment::Key((*segment).to_string())),
+            )
+        };
+        let active_document = document(json!({
+            "unknown_root": {"env_table": {"secret_inside": "value"}}
+        }));
+        let mut active = CandidateProvenance::default();
+        active.apply_environment(
+            &[(
+                "RCODE__UNKNOWN_ROOT__ENV_TABLE".to_string(),
+                "{\"secret_inside\":\"value\"}".to_string(),
+            )],
+            "RCODE__",
+            &active_document,
+        );
+        active.matches_document(&active_document);
+        let retained_layers = active.layers.clone();
+
+        let selected_document = document(json!({
+            "unknown_root": {
+                "file_child": "safe",
+                "env_table": {"secret_inside": "value"}
+            }
+        }));
+        let new_file = document(json!({"unknown_root": {"file_child": "safe"}}));
+        let mut candidate = CandidateProvenance::default();
+        candidate.merge_layer(&new_file, SourceLayer::File);
+        let reverted = ConfigPath::new(vec![
+            "unknown_root".to_string(),
+            "env_table".to_string(),
+        ])
+        .unwrap();
+        candidate.retain_pending_sources(&active, std::slice::from_ref(&reverted));
+        candidate.matches_document(&selected_document);
+
+        let selected = ConfigStore::new(selected_document).current();
+        let proof = AcceptedProof {
+            proof: SnapshotProof {
+                snapshot: Arc::clone(&selected),
+                provenance: candidate,
+                desired: None,
+                pending_paths: Vec::new(),
+                reverted_paths: vec![reverted],
+                retained: vec![RetainedLineage {
+                    path: vec!["unknown_root".to_string(), "env_table".to_string()],
+                    layers: Some(retained_layers),
+                }],
+            },
+        };
+        assert!(!proof.inventory_path_allowed(&protected_path(&[
+            "unknown_root",
+            "env_table",
+            "secret_inside"
+        ])));
+        assert!(!proof
+            .inventory_path_allowed(&protected_path(&["unknown_root", "env_table"])));
+        assert!(proof.inventory_path_allowed(&protected_path(&["unknown_root", "file_child"])));
+
+        let mut unavailable = AcceptedProof {
+            proof: proof.proof.clone(),
+        };
+        unavailable.proof.retained = vec![RetainedLineage {
+            path: vec!["unknown_root".to_string(), "env_table".to_string()],
+            layers: None,
+        }];
+        assert!(!unavailable.inventory_path_allowed(&protected_path(&[
+            "unknown_root",
+            "env_table",
+            "secret_inside"
+        ])));
+    }
+
+    #[test]
+    fn hidden_member_selection_contributes_no_taint_or_presence() {
+        let raw = document(json!({
+            "demo": {
+                "value": {
+                    "public": "safe",
+                    "secret": "!secret",
+                    "hidden_map": {"entry": "!secret"},
+                    "hidden_array": ["!secret"]
+                }
+            }
+        }));
+        let mut provenance = CandidateProvenance::default();
+        provenance.merge_layer(&raw, SourceLayer::File);
+        provenance.mark_commands(&raw);
+        provenance.matches_document(&raw);
+        let selection = MemberSelection::Fields(&[
+            ("public", MemberSelection::Scalar),
+            ("secret", MemberSelection::Hidden),
+            ("hidden_map", MemberSelection::Map(&MemberSelection::Hidden)),
+            ("hidden_array", MemberSelection::Array(&MemberSelection::Hidden)),
+        ]);
+        let path = vec!["demo".to_string(), "value".to_string()];
+        let proof = provenance
+            .selected_source_for_segments(&path, &selection)
+            .expect("hidden taint is excluded from selected evidence");
+        assert!(proof.flags.file);
+        assert!(!proof.flags.temporary_overlay);
+        assert!(proof.present);
+
+        let hidden_only =
+            provenance
+                .selected_source_for_segments(&path, &MemberSelection::Hidden)
+                .expect("root hidden terminal has source-free evidence");
+        assert!(!hidden_only.flags.file);
+        assert!(!hidden_only.flags.temporary_overlay);
+        assert!(!hidden_only.present);
+    }
+
+    #[tokio::test]
+    async fn selected_member_effective_and_pending_scope_taint_proof() {
+        let resolved = document(json!({
+            "demo": {"value": {"selected": "active", "excluded": "hidden-output"}}
+        }));
+        let raw = document(json!({
+            "demo": {"value": {"selected": "active", "excluded": "!hidden"}}
+        }));
+        let (scope, authority) = Scope::new_root_with_config_source(resolved.clone());
+        let restart_path =
+            ConfigPath::new(vec!["demo".to_owned(), "value".to_owned()]).unwrap();
+        scope
+            .config_store()
+            .declare_restart_required(restart_path)
+            .expect("declare restart path");
+        scope
+            .config_store()
+            .freeze_startup()
+            .expect("freeze test config store");
+        let mut active = CandidateProvenance::default();
+        active.merge_layer(&raw, SourceLayer::File);
+        active.mark_commands(&raw);
+        active.matches_document(&resolved);
+        let core = LoaderCore::new();
+        bind_authority(&core, authority);
+        install_proof(&core, &scope, active);
+        let metadata = member_metadata(
+            "value",
+            "demo.value",
+            "demo.value",
+            &["demo", "value"],
+            SELECTED_ONLY,
+            true,
+        );
+        let selected = scope.config_store().current();
+        let evidence = core
+            .evidence_for(&selected, &metadata, &[])
+            .expect("effective selected proof ignores excluded taint");
+        assert!(evidence[0].source.file);
+
+        let desired_raw = document(json!({
+            "demo": {"value": {"selected": "pending", "excluded": "!hidden"}}
+        }));
+        let desired_resolved = document(json!({
+            "demo": {"value": {"selected": "pending", "excluded": "computed"}}
+        }));
+        let mut desired_provenance = CandidateProvenance::default();
+        desired_provenance.merge_layer(&desired_raw, SourceLayer::TemporaryOverlay);
+        desired_provenance.mark_commands(&desired_raw);
+        desired_provenance.matches_document(&desired_resolved);
+        let outcome = core
+            .propose_attested(&scope, desired_resolved, desired_provenance)
+            .await
+            .expect("pending proposal succeeds");
+        assert_eq!(outcome.status, rcode_core::ConfigReloadStatus::Partial);
+        let current = scope.config_store().current();
+        let pending = core
+            .pending_auxiliary(&current, &metadata, &outcome.pending_paths)
+            .expect("pending selected proof ignores excluded taint");
+        let AuxiliaryInput::Proven { snapshot, .. } = pending else {
+            panic!("pending selected view must be proven");
+        };
+        assert_eq!(snapshot.document()["demo"]["value"]["selected"], "pending");
+
+        let tainted_raw = document(json!({
+            "demo": {"value": {"selected": "!command", "excluded": "safe"}}
+        }));
+        let tainted_resolved = document(json!({
+            "demo": {"value": {"selected": "computed", "excluded": "safe"}}
+        }));
+        let mut tainted_provenance = CandidateProvenance::default();
+        tainted_provenance.merge_layer(&tainted_raw, SourceLayer::TemporaryOverlay);
+        tainted_provenance.mark_commands(&tainted_raw);
+        tainted_provenance.matches_document(&tainted_resolved);
+        let outcome = core
+            .propose_attested(&scope, tainted_resolved, tainted_provenance)
+            .await
+            .expect("tainted pending proposal succeeds");
+        let current = scope.config_store().current();
+        assert!(
+            core.pending_auxiliary(&current, &metadata, &outcome.pending_paths)
+                .is_none(),
+            "taint in a selected pending member is withheld"
+        );
+        assert!(
+            core.evidence_for(&current, &metadata, &outcome.pending_paths)
+                .is_some(),
+            "effective proof stays independent of pending taint"
+        );
+    }
+
+    #[tokio::test]
+    async fn selected_member_origin_ignores_unselected_lower_taint_but_withholds_selected_taint() {
+        let defaults_raw = document(json!({
+            "demo": {
+                "value": {"selected": "lower-default", "excluded": "!lower-secret"}
+            }
+        }));
+        let file_raw = document(json!({
+            "demo": {"value": {"selected": "file-selected"}}
+        }));
+        let mut merged_raw = ConfigDocument::new();
+        crate::merge::merge_document(&mut merged_raw, defaults_raw.clone());
+        crate::merge::merge_document(&mut merged_raw, file_raw.clone());
+        let resolved = document(json!({
+            "demo": {
+                "value": {"selected": "file-selected", "excluded": "lower-output"}
+            }
+        }));
+        let mut provenance = CandidateProvenance::default();
+        provenance.merge_layer(&defaults_raw, SourceLayer::PresetDefault);
+        provenance.merge_layer(&file_raw, SourceLayer::File);
+        provenance.mark_commands(&merged_raw);
+        provenance.matches_document(&resolved);
+        let (scope, authority) = Scope::new_root_with_config_source(resolved);
+        scope
+            .config_store()
+            .freeze_startup()
+            .expect("freeze test config store");
+        let core = LoaderCore::new();
+        bind_authority(&core, authority);
+        install_proof(&core, &scope, provenance);
+        let metadata = member_metadata(
+            "value",
+            "demo.value",
+            "demo.value",
+            &["demo", "value"],
+            SELECTED_ONLY,
+            false,
+        );
+        let selected = scope.config_store().current();
+        let evidence = core
+            .evidence_for(&selected, &metadata, &[])
+            .expect("selected effective proof excludes lower excluded source");
+        assert!(evidence[0].source.file);
+        assert!(!evidence[0].source.preset_default);
+        let origin = core
+            .origin_auxiliary(&selected, &metadata)
+            .expect("lower selected supplier ignores excluded taint");
+        let AuxiliaryInput::Proven { snapshot, .. } = origin else {
+            panic!("lower selected value must be proven");
+        };
+        assert_eq!(
+            snapshot.document()["demo"]["value"]["selected"],
+            "lower-default"
+        );
+        assert!(snapshot.document()["demo"]["value"]["excluded"].is_null());
+
+        let tainted_defaults = document(json!({
+            "demo": {
+                "value": {"selected": "!lower-secret", "excluded": "safe"}
+            }
+        }));
+        let tainted_file = document(json!({
+            "demo": {"value": {"selected": "file-selected"}}
+        }));
+        let mut tainted_merged = ConfigDocument::new();
+        crate::merge::merge_document(&mut tainted_merged, tainted_defaults.clone());
+        crate::merge::merge_document(&mut tainted_merged, tainted_file.clone());
+        let resolved = document(json!({
+            "demo": {"value": {"selected": "file-selected", "excluded": "safe"}}
+        }));
+        let mut tainted_provenance = CandidateProvenance::default();
+        tainted_provenance.merge_layer(&tainted_defaults, SourceLayer::PresetDefault);
+        tainted_provenance.merge_layer(&tainted_file, SourceLayer::File);
+        tainted_provenance.mark_commands(&tainted_merged);
+        tainted_provenance.matches_document(&resolved);
+        let (scope, authority) = Scope::new_root_with_config_source(resolved);
+        scope
+            .config_store()
+            .freeze_startup()
+            .expect("freeze test config store");
+        let core = LoaderCore::new();
+        bind_authority(&core, authority);
+        install_proof(&core, &scope, tainted_provenance);
+        let selected = scope.config_store().current();
+        assert!(
+            core.origin_auxiliary(&selected, &metadata).is_none(),
+            "tainted selected lower supplier is never skipped"
+        );
+    }
+
+    #[test]
+    fn missing_selected_container_withholds_descendant_conflicts_only() {
+        let document = document(json!({
+            "llm_providers": {"providers": {"one": {"model": "m"}}}
+        }));
+        let provider_path = vec![
+            "llm_providers".to_string(),
+            "providers".to_string(),
+            "one".to_string(),
+        ];
+        let mut conflicted = CandidateProvenance::default();
+        conflicted.merge_layer(&document, SourceLayer::File);
+        conflicted.record_extension_conflicts(&[
+            "llm_providers.providers.one.prompt_cache.explicit_writes".to_string(),
+        ]);
+        conflicted.matches_document(&document);
+        assert!(
+            conflicted
+                .selected_source_for_segments(&provider_path, &PROMPT_CACHE_SELECTION)
+                .is_none(),
+            "a conflict on an omitted selected branch must not read as a safe default"
+        );
+
+        let mut excluded_conflict = CandidateProvenance::default();
+        excluded_conflict.merge_layer(&document, SourceLayer::File);
+        excluded_conflict.record_extension_conflicts(&[
+            "llm_providers.providers.one.prompt_cache.scope".to_string(),
+        ]);
+        excluded_conflict.matches_document(&document);
+        let proof = excluded_conflict
+            .selected_source_for_segments(&provider_path, &PROMPT_CACHE_SELECTION)
+            .expect("conflict on an excluded sibling does not affect selected proof");
+        assert!(!proof.present);
+    }
+
+    #[tokio::test]
+    async fn save_refresh_keeps_pending_with_unrelated_unresolved_command() {
+        let initial = document(json!({
+            "demo": {
+                "restart": "active",
+                "provider": {"api_key": "resolved-existing"}
+            }
+        }));
+        let (scope, authority) = Scope::new_root_with_config_source(initial.clone());
+        let restart_path =
+            ConfigPath::new(vec!["demo".to_owned(), "restart".to_owned()]).unwrap();
+        scope
+            .config_store()
+            .declare_restart_required(restart_path)
+            .expect("declare restart path");
+        scope
+            .config_store()
+            .freeze_startup()
+            .expect("freeze test config store");
+        let mut active = CandidateProvenance::default();
+        active.merge_layer(&initial, SourceLayer::File);
+        active.matches_document(&initial);
+        let core = LoaderCore::new();
+        bind_authority(&core, authority);
+        install_proof(&core, &scope, active);
+
+        infer_save_raw_desired_unresolved_command(&core, &scope).await;
+    }
+
+    async fn infer_save_raw_desired_unresolved_command(core: &LoaderCore, scope: &Scope) {
+        let raw_desired = document(json!({
+            "demo": {
+                "restart": "pending",
+                "provider": {"api_key": "!unrelated-provider-command"}
+            }
+        }));
+        let resolved_desired = document(json!({
+            "demo": {
+                "restart": "pending",
+                "provider": {"api_key": "resolved-existing"}
+            }
+        }));
+        let mut desired_provenance = CandidateProvenance::default();
+        desired_provenance.merge_layer(&raw_desired, SourceLayer::File);
+        desired_provenance.mark_commands(&raw_desired);
+        desired_provenance.matches_document(&raw_desired);
+        let outcome = core
+            .propose_attested_with_raw_and_resolved(
+                scope,
+                raw_desired.clone(),
+                resolved_desired.clone(),
+                desired_provenance,
+            )
+            .await
+            .expect("pending proposal with unrelated command succeeds")
+            .0;
+        assert_eq!(outcome.status, rcode_core::ConfigReloadStatus::Partial);
+        let selected = scope.config_store().current();
+
+        let mut final_provenance = CandidateProvenance::default();
+        final_provenance.merge_layer(&raw_desired, SourceLayer::File);
+        final_provenance.mark_commands(&raw_desired);
+        final_provenance.matches_document(&raw_desired);
+        core.update_proof_after_save(&selected, &raw_desired, final_provenance);
+
+        let metadata = single_field_metadata(
+            "restart",
+            "demo.restart",
+            "demo.restart",
+            &["demo", "restart"],
+            true,
+        );
+        let pending = core
+            .pending_auxiliary(&selected, &metadata, &outcome.pending_paths)
+            .expect("unrelated raw command must not discard proven pending");
+        let AuxiliaryInput::Proven { snapshot, .. } = pending else {
+            panic!("pending desired remains proven after save");
+        };
+        assert_eq!(snapshot.document()["demo"]["restart"], "pending");
+    }
+
+    #[tokio::test]
+    async fn origin_selected_path_skips_null_preset_initial_and_uses_preset_defaults() {
+        let defaults = document(json!({
+            "config_loader": {"path": "preset-defaults.toml"},
+            "demo": {"value": "default"}
+        }));
+        let preset_initial = document(json!({"config_loader": {"path": null}}));
+        let selected_path_document = document(json!({
+            "config_loader": {"path": "preset-defaults.toml"},
+            "demo": {"value": "default"}
+        }));
+        let overlay = document(json!({"config_loader": {"path": "overlay.toml"}}));
+        let mut merged = defaults.clone();
+        crate::merge::merge_document(&mut merged, preset_initial.clone());
+        crate::merge::merge_document(&mut merged, selected_path_document.clone());
+        crate::merge::merge_document(&mut merged, overlay.clone());
+        let mut provenance = CandidateProvenance::default();
+        provenance.merge_layer(&defaults, SourceLayer::PresetDefault);
+        provenance.merge_layer(&preset_initial, SourceLayer::PresetOverride);
+        provenance.set_selected_path_source(&selected_path_document, SourceLayer::PresetDefault);
+        provenance.merge_layer(&overlay, SourceLayer::TemporaryOverlay);
+        provenance.matches_document(&merged);
+        let (scope, authority) = Scope::new_root_with_config_source(merged);
+        scope
+            .config_store()
+            .freeze_startup()
+            .expect("freeze test config store");
+        let core = LoaderCore::new();
+        bind_authority(&core, authority);
+        install_proof(&core, &scope, provenance);
+        let registry = BindingRegistry::new();
+        crate::bindings::register(&registry, &ConfigResolutionContext::new(None))
+            .expect("register config loader owner bindings");
+        let graph = registry.verify().expect("verify config loader graph");
+        let metadata = graph
+            .presentation_metadata_iter()
+            .find(|metadata| metadata.key().name() == "config_loader.path")
+            .expect("config_loader.path metadata")
+            .clone();
+        let selected = scope.config_store().current();
+        let origin = core
+            .origin_auxiliary(&selected, &metadata)
+            .expect("lower origin remains proven");
+        let AuxiliaryInput::Proven { snapshot, .. } = origin else {
+            panic!("lower selected path must be proven");
+        };
+        assert_eq!(
+            snapshot.document()["config_loader"]["path"],
+            "preset-defaults.toml"
+        );
+    }
+
+    #[tokio::test]
+    async fn selected_member_ancestor_replacement_supplies_structure_source_and_lower_origin() {
+        let defaults = document(json!({
+            "demo": {
+                "value": {"selected": "lower-selected", "excluded": "lower-excluded"}
+            }
+        }));
+        let variables = vec![(
+            "RCODE__DEMO__VALUE".to_string(),
+            "{\"excluded\":\"env-excluded\"}".to_string(),
+        )];
+        let mut merged = defaults.clone();
+        let _ = crate::merge::apply_env_overrides_with_assignments(
+            &mut merged,
+            &variables,
+            "RCODE__",
+        );
+        let mut provenance = CandidateProvenance::default();
+        provenance.merge_layer(&defaults, SourceLayer::PresetDefault);
+        provenance.apply_environment(&variables, "RCODE__", &merged);
+        provenance.mark_commands(&merged);
+        provenance.matches_document(&merged);
+        let (scope, authority) = Scope::new_root_with_config_source(merged);
+        scope
+            .config_store()
+            .freeze_startup()
+            .expect("freeze test config store");
+        let core = LoaderCore::new();
+        bind_authority(&core, authority);
+        install_proof(&core, &scope, provenance);
+        let metadata = member_metadata(
+            "value",
+            "demo.value",
+            "demo.value",
+            &["demo", "value"],
+            SELECTED_ONLY,
+            false,
+        );
+        let selected = scope.config_store().current();
+        let evidence = core
+            .evidence_for(&selected, &metadata, &[])
+            .expect("ancestor replacement source is proven for the selected field");
+        assert!(evidence[0].source.environment_override);
+        assert!(!evidence[0].source.preset_default);
+        let origin = core
+            .origin_auxiliary(&selected, &metadata)
+            .expect("lower selected supplier below ancestor replacement is proven");
+        let AuxiliaryInput::Proven { snapshot, .. } = origin else {
+            panic!("lower selected value must be proven");
+        };
+        assert_eq!(
+            snapshot.document()["demo"]["value"]["selected"],
+            "lower-selected"
+        );
     }
 }

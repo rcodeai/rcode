@@ -3,7 +3,8 @@ use rcode_config_contract::{
     parse_editor_path, parse_editor_show_path, BindingRegistry, ConfigEditor, Disclosure,
     DisplayRole, EditorError, EditorStatus, Inspection, InspectionUnavailable,
     PresentationBatch, PresentationEvidence, PresentationInput, PresentationRequest,
-    PresentationRow, PresentationView, ProtectedEntry, SafeDisplayValue, SaveWarning,
+    PresentationRow, PresentationView, ProtectedEntry, ProtectedPathSegment, SafeDisplayValue,
+    SaveWarning,
     SourceFlags,
 };
 use rcode_core::{ConfigPath, Scope};
@@ -35,6 +36,8 @@ const INVALID_CONFIRMATION: &str =
 const STATUS_PUBLIC_PATHS_NOTICE: &str = "Only authorized public paths are listed.";
 const HIDDEN_VALUE: &str = "<hidden>";
 const WITHHELD_VALUE: &str = "<withheld>";
+const TABLE_MARKER: &str = "<table>";
+const TABLE_ARRAY_MARKER: &str = "<array of tables>";
 
 #[derive(Clone, Copy)]
 enum Role {
@@ -341,6 +344,7 @@ fn render_show(
         return no_safe_output(path_supplied);
     }
     let mut rendered = Rendered::popup();
+    rendered.presentation.quote_blocks = true;
     if !rows.is_empty() {
         push_role(
             &mut rendered.presentation,
@@ -388,11 +392,17 @@ fn render_row_groups(
             push_section_header(presentation, parent.iter().copied());
             push_static(presentation, "\n");
         }
+        let mut previous_had_sections = false;
         for (index, row) in group.into_iter().enumerate() {
             if index > 0 {
-                push_static(presentation, "\n");
+                if previous_had_sections {
+                    push_static(presentation, "\n\n");
+                } else {
+                    push_static(presentation, "\n");
+                }
             }
             render_assignment(presentation, row, include_effective);
+            previous_had_sections = render_quoted_sections(presentation, row, include_effective);
         }
         first_group = false;
     }
@@ -409,7 +419,7 @@ fn render_assignment(
     push_role(presentation, &key_text, Role::Key);
     push_role(presentation, " = ", Role::Delimiter);
     match &row.effective {
-        Disclosure::Known(value) => push_value(presentation, value),
+        Disclosure::Known(value) => push_projected_value(presentation, value),
         Disclosure::Withheld => push_role(presentation, WITHHELD_VALUE, Role::Marker),
     }
     push_role(presentation, " ", Role::Delimiter);
@@ -434,12 +444,12 @@ fn render_annotation(
         if let Disclosure::Known(Some(pending)) = &row.pending {
             push_role(presentation, "; ", Role::Annotation);
             push_role(presentation, "pending: ", Role::Annotation);
-            push_value(presentation, pending);
+            push_projected_value(presentation, pending);
         }
         if let Disclosure::Known(Some(origin)) = &row.origin {
             push_role(presentation, "; ", Role::Annotation);
             push_role(presentation, "origin: ", Role::Annotation);
-            push_value(presentation, origin);
+            push_projected_value(presentation, origin);
         }
     }
     push_role(presentation, ")", Role::Annotation);
@@ -447,9 +457,235 @@ fn render_annotation(
 
 fn render_default(presentation: &mut Presentation, default: &Disclosure<Option<SafeDisplayValue>>) {
     match default {
-        Disclosure::Known(Some(value)) => push_value(presentation, value),
+        Disclosure::Known(Some(value)) => push_projected_value(presentation, value),
         Disclosure::Known(None) => push_role(presentation, "none", Role::Marker),
         Disclosure::Withheld => push_role(presentation, WITHHELD_VALUE, Role::Marker),
+    }
+}
+
+fn render_quoted_sections(
+    presentation: &mut Presentation,
+    row: &PresentationRow,
+    include_effective: bool,
+) -> bool {
+    let mut views: Vec<(String, String, &SafeDisplayValue)> = Vec::new();
+    if let Disclosure::Known(value) = &row.effective {
+        if has_quoted_sections(value) {
+            views.push((
+                view_label("effective", Some(&row.source)),
+                nested_view_label("effective", Some(&row.source)),
+                value,
+            ));
+        }
+    }
+    if let Disclosure::Known(Some(value)) = &row.default {
+        if has_quoted_sections(value) {
+            views.push((
+                view_label("default", None),
+                nested_view_label("default", None),
+                value,
+            ));
+        }
+    }
+    if include_effective {
+        if let Disclosure::Known(Some(value)) = &row.pending {
+            if has_quoted_sections(value) {
+                views.push((
+                    view_label("pending", Some(&row.pending_source)),
+                    nested_view_label("pending", Some(&row.pending_source)),
+                    value,
+                ));
+            }
+        }
+        if let Disclosure::Known(Some(value)) = &row.origin {
+            if has_quoted_sections(value) {
+                views.push((
+                    view_label("origin", Some(&row.origin_source)),
+                    nested_view_label("origin", Some(&row.origin_source)),
+                    value,
+                ));
+            }
+        }
+    }
+    if views.is_empty() {
+        return false;
+    }
+    push_static(presentation, "\n\n");
+    let base_path: Vec<String> = row
+        .key
+        .path()
+        .segments()
+        .iter()
+        .map(|segment| (*segment).to_string())
+        .collect();
+    let mut emitted = false;
+    for (label, nested_label, value) in views {
+        let mut path = base_path.clone();
+        render_view_value(
+            presentation,
+            &mut path,
+            &label,
+            &nested_label,
+            value,
+            1,
+            &mut emitted,
+        );
+    }
+    true
+}
+
+fn view_label(view: &str, source: Option<&Disclosure<SourceFlags>>) -> String {
+    match source {
+        Some(Disclosure::Known(flags)) => format!("({view}: {})", source_flags_text(*flags)),
+        _ => format!("({view})"),
+    }
+}
+
+fn nested_view_label(view: &str, source: Option<&Disclosure<SourceFlags>>) -> String {
+    match source {
+        Some(Disclosure::Known(flags)) if single_contributing_layer(*flags) => {
+            format!("({view}: {})", source_flags_text(*flags))
+        }
+        _ => format!("({view})"),
+    }
+}
+
+fn single_contributing_layer(flags: SourceFlags) -> bool {
+    [
+        flags.built_in_default,
+        flags.preset_default,
+        flags.file,
+        flags.preset_override,
+        flags.environment_override,
+        flags.extension_override,
+        flags.temporary_overlay,
+        flags.session_override,
+        flags.agent_override,
+    ]
+    .into_iter()
+    .filter(|present| *present)
+    .count()
+        == 1
+}
+
+fn has_quoted_sections(value: &SafeDisplayValue) -> bool {
+    value.table_entries().is_some() || is_table_array(value)
+}
+
+fn is_table_array(value: &SafeDisplayValue) -> bool {
+    value.table_entries().is_none()
+        && value.array_items().is_some_and(|items| {
+            !items.is_empty() && items.iter().all(|item| item.table_entries().is_some())
+        })
+}
+
+fn push_projected_value(presentation: &mut Presentation, value: &SafeDisplayValue) {
+    if value.table_entries().is_some() {
+        push_role(presentation, TABLE_MARKER, Role::Marker);
+    } else if is_table_array(value) {
+        push_role(presentation, TABLE_ARRAY_MARKER, Role::Marker);
+    } else {
+        push_value(presentation, value);
+    }
+}
+
+fn render_view_value(
+    presentation: &mut Presentation,
+    path: &mut Vec<String>,
+    label: &str,
+    nested_label: &str,
+    value: &SafeDisplayValue,
+    depth: usize,
+    emitted: &mut bool,
+) {
+    if let Some(entries) = value.table_entries() {
+        emit_section_gap(presentation, emitted, depth);
+        push_quoted_section_header(presentation, depth, false, path, label);
+        render_table_entries(presentation, path, nested_label, entries, depth, emitted);
+        return;
+    }
+    let Some(items) = value.array_items() else {
+        return;
+    };
+    if !is_table_array(value) {
+        return;
+    }
+    for item in items {
+        let Some(entries) = item.table_entries() else {
+            continue;
+        };
+        emit_section_gap(presentation, emitted, depth);
+        push_quoted_section_header(presentation, depth, true, path, label);
+        render_table_entries(presentation, path, nested_label, entries, depth, emitted);
+    }
+}
+
+fn render_table_entries(
+    presentation: &mut Presentation,
+    path: &mut Vec<String>,
+    nested_label: &str,
+    entries: &[(String, SafeDisplayValue)],
+    depth: usize,
+    emitted: &mut bool,
+) {
+    let mut children: Vec<(&str, &SafeDisplayValue)> = Vec::new();
+    for (key, child) in entries {
+        push_static(presentation, "\n");
+        push_quote_prefix(presentation, depth);
+        let key_text = display_path([key.as_str()]);
+        push_role(presentation, &key_text, Role::Key);
+        push_role(presentation, " = ", Role::Delimiter);
+        push_projected_value(presentation, child);
+        if has_quoted_sections(child) {
+            children.push((key.as_str(), child));
+        }
+    }
+    for (key, child) in children {
+        path.push(key.to_string());
+        render_view_value(
+            presentation,
+            path,
+            nested_label,
+            nested_label,
+            child,
+            depth + 1,
+            emitted,
+        );
+        path.pop();
+    }
+}
+
+fn emit_section_gap(presentation: &mut Presentation, emitted: &mut bool, depth: usize) {
+    if *emitted {
+        push_static(presentation, "\n");
+        push_quote_prefix(presentation, depth.saturating_sub(1));
+        push_static(presentation, "\n");
+    }
+    *emitted = true;
+}
+
+fn push_quoted_section_header(
+    presentation: &mut Presentation,
+    depth: usize,
+    table_array: bool,
+    path: &[String],
+    label: &str,
+) {
+    push_quote_prefix(presentation, depth);
+    let joined = display_path(path.iter().map(String::as_str));
+    let header = if table_array {
+        format!("[[{joined}]]")
+    } else {
+        format!("[{joined}]")
+    };
+    push_role(presentation, &header, Role::Heading);
+    push_static(presentation, " ");
+    push_role(presentation, label, Role::Annotation);
+}
+
+fn push_quote_prefix(presentation: &mut Presentation, depth: usize) {
+    for _ in 0..depth {
+        push_static(presentation, "> ");
     }
 }
 
@@ -504,16 +740,18 @@ fn display_role(role: DisplayRole) -> Role {
 }
 
 fn render_protected_groups(presentation: &mut Presentation, protected: &[ProtectedEntry]) {
-    let mut leaves: BTreeMap<&[String], Vec<&str>> = BTreeMap::new();
-    let mut subtrees: Vec<&[String]> = Vec::new();
+    let mut leaves: BTreeMap<&[ProtectedPathSegment], Vec<&str>> = BTreeMap::new();
+    let mut subtrees: Vec<&[ProtectedPathSegment]> = Vec::new();
     for entry in protected {
         let segments = entry.path.segments();
         if entry.subtree {
             if !segments.is_empty() {
                 subtrees.push(segments);
             }
-        } else if let Some((key, parent)) = segments.split_last() {
+        } else if let Some((ProtectedPathSegment::Key(key), parent)) = segments.split_last() {
             leaves.entry(parent).or_default().push(key.as_str());
+        } else if !segments.is_empty() {
+            subtrees.push(segments);
         }
     }
     subtrees.sort();
@@ -538,7 +776,7 @@ fn render_protected_groups(presentation: &mut Presentation, protected: &[Protect
         if started {
             push_static(presentation, "\n\n");
         }
-        push_section_header(presentation, parent.iter());
+        push_protected_section_header(presentation, parent);
         push_static(presentation, "\n");
         started = true;
         for (index, &key) in keys.iter().enumerate() {
@@ -552,10 +790,46 @@ fn render_protected_groups(presentation: &mut Presentation, protected: &[Protect
         if started {
             push_static(presentation, "\n\n");
         }
-        push_section_header(presentation, subtree.iter());
+        push_protected_section_header(presentation, subtree);
         push_static(presentation, "\n");
         push_role(presentation, HIDDEN_VALUE, Role::Marker);
         started = true;
+    }
+}
+
+fn push_protected_section_header(presentation: &mut Presentation, segments: &[ProtectedPathSegment]) {
+    let Some(last_array) = segments
+        .iter()
+        .rposition(|segment| matches!(segment, ProtectedPathSegment::Array))
+    else {
+        let header = format!(
+            "[{}]",
+            display_path(segments.iter().filter_map(protected_key))
+        );
+        push_role(presentation, &header, Role::Heading);
+        return;
+    };
+    let keys_before: Vec<&str> = segments[..last_array]
+        .iter()
+        .filter_map(protected_key)
+        .collect();
+    let keys_after: Vec<&str> = segments[last_array + 1..]
+        .iter()
+        .filter_map(protected_key)
+        .collect();
+    let header = if keys_after.is_empty() {
+        format!("[[{}]]", display_path(keys_before))
+    } else {
+        let keys: Vec<&str> = keys_before.into_iter().chain(keys_after).collect();
+        format!("[{}]", display_path(keys))
+    };
+    push_role(presentation, &header, Role::Heading);
+}
+
+fn protected_key(segment: &ProtectedPathSegment) -> Option<&str> {
+    match segment {
+        ProtectedPathSegment::Key(key) => Some(key.as_str()),
+        ProtectedPathSegment::Array => None,
     }
 }
 
@@ -917,6 +1191,8 @@ mod tests {
             apply: Disclosure::Known(ApplyTiming::Immediate),
             pending: Disclosure::Known(None),
             origin: Disclosure::Known(None),
+            pending_source: Disclosure::Withheld,
+            origin_source: Disclosure::Withheld,
             source: Disclosure::Known(SourceFlags {
                 built_in_default: true,
                 ..SourceFlags::default()
@@ -973,6 +1249,7 @@ mod tests {
             inspection.presentation.target,
             rcode_protocol::PresentationTarget::Popup
         );
+        assert!(inspection.presentation.quote_blocks);
         let template = &inspection.presentation.template;
         assert!(template.contains("{#58A6FF}{bold}"));
         assert!(template.contains("{#C4A7FF}{bold}"));
@@ -1009,23 +1286,30 @@ mod tests {
             status.presentation.target,
             rcode_protocol::PresentationTarget::Popup
         );
+        assert!(!status.presentation.quote_blocks);
     }
 
     #[test]
     fn protected_rows_are_separate_and_mask_values_and_subtrees() {
         let protected = vec![
-            ProtectedEntry {
-                path: ConfigPath::new(["agent", "system_prompt"]).unwrap(),
-                subtree: false,
-            },
-            ProtectedEntry {
-                path: ConfigPath::new(["agent", "token"]).unwrap(),
-                subtree: false,
-            },
-            ProtectedEntry {
-                path: ConfigPath::new(["providers"]).unwrap(),
-                subtree: true,
-            },
+            ProtectedEntry::new(
+                [
+                    ProtectedPathSegment::Key("agent".to_string()),
+                    ProtectedPathSegment::Key("system_prompt".to_string()),
+                ],
+                false,
+            ),
+            ProtectedEntry::new(
+                [
+                    ProtectedPathSegment::Key("agent".to_string()),
+                    ProtectedPathSegment::Key("token".to_string()),
+                ],
+                false,
+            ),
+            ProtectedEntry::new(
+                [ProtectedPathSegment::Key("providers".to_string())],
+                true,
+            ),
         ];
         let rendered = render_show(&[], &protected, false, false);
         let text = rendered.presentation.plain_text();
@@ -1034,6 +1318,60 @@ mod tests {
             "Protected settings:\n\n[agent]\nsystem_prompt = <hidden>\ntoken = <hidden>\n\n[providers]\n<hidden>"
         );
         assert!(!text.contains("\n\n\n"));
+        assert!(!text.contains("<withheld>"));
+    }
+
+    #[test]
+    fn protected_paths_escape_keys_keep_array_boundaries_and_mask_values() {
+        let protected = vec![
+            ProtectedEntry::new(
+                [ProtectedPathSegment::Key("root_secret".to_string())],
+                false,
+            ),
+            ProtectedEntry::new(
+                [
+                    ProtectedPathSegment::Key("providers".to_string()),
+                    ProtectedPathSegment::Key("a.b".to_string()),
+                ],
+                false,
+            ),
+            ProtectedEntry::new(
+                [
+                    ProtectedPathSegment::Key("frontend".to_string()),
+                    ProtectedPathSegment::Key("daemon".to_string()),
+                    ProtectedPathSegment::Key("schedules".to_string()),
+                    ProtectedPathSegment::Array,
+                    ProtectedPathSegment::Key("extra".to_string()),
+                ],
+                false,
+            ),
+            ProtectedEntry::new(
+                [
+                    ProtectedPathSegment::Key("vault".to_string()),
+                    ProtectedPathSegment::Key("secret".to_string()),
+                ],
+                true,
+            ),
+        ];
+        let rendered = render_show(&[], &protected, false, false);
+        assert!(rendered.presentation.quote_blocks);
+        let text = rendered.presentation.plain_text();
+        assert_eq!(
+            text,
+            r#"Protected settings:
+
+root_secret = <hidden>
+
+[[frontend.daemon.schedules]]
+extra = <hidden>
+
+[providers]
+"a.b" = <hidden>
+
+[vault.secret]
+<hidden>"#
+        );
+        assert!(!text.contains('0'));
         assert!(!text.contains("<withheld>"));
     }
 
@@ -1053,6 +1391,7 @@ mod tests {
             preview.presentation.target,
             rcode_protocol::PresentationTarget::Popup
         );
+        assert!(!preview.presentation.quote_blocks);
     }
 
     #[test]
@@ -1126,5 +1465,475 @@ mod tests {
         let conflict_text = conflict.presentation.plain_text();
         assert!(conflict_text.contains("Source category: active TOML file"));
         assert!(conflict_text.contains("fresh preview"));
+    }
+
+    #[test]
+    fn tables_and_table_arrays_render_quoted_sections_with_proven_view_sources() {
+        let mut table_row = row("unused");
+        let nested = SafeDisplayValue::inline_table(vec![
+            ("size".to_string(), SafeDisplayValue::integer(2)),
+            (
+                "flags".to_string(),
+                SafeDisplayValue::array(vec![
+                    SafeDisplayValue::boolean(true),
+                    SafeDisplayValue::string("x"),
+                ]),
+            ),
+        ]);
+        let servers = SafeDisplayValue::array(vec![
+            SafeDisplayValue::inline_table(vec![(
+                "host".to_string(),
+                SafeDisplayValue::string("a"),
+            )]),
+            SafeDisplayValue::inline_table(vec![(
+                "host".to_string(),
+                SafeDisplayValue::string("b"),
+            )]),
+        ]);
+        table_row.default = Disclosure::Known(Some(SafeDisplayValue::inline_table(vec![(
+            "color".to_string(),
+            SafeDisplayValue::string("blue"),
+        )])));
+        table_row.effective = Disclosure::Known(SafeDisplayValue::inline_table(vec![
+            ("color".to_string(), SafeDisplayValue::string("red")),
+            ("nested".to_string(), nested),
+            (
+                "items".to_string(),
+                SafeDisplayValue::array(vec![
+                    SafeDisplayValue::string("a"),
+                    SafeDisplayValue::integer(1),
+                ]),
+            ),
+            ("servers".to_string(), servers),
+        ]));
+        table_row.pending = Disclosure::Known(Some(SafeDisplayValue::inline_table(vec![(
+            "color".to_string(),
+            SafeDisplayValue::string("green"),
+        )])));
+        table_row.pending_source = Disclosure::Known(SourceFlags {
+            temporary_overlay: true,
+            ..SourceFlags::default()
+        });
+        table_row.origin = Disclosure::Known(Some(SafeDisplayValue::inline_table(vec![(
+            "color".to_string(),
+            SafeDisplayValue::string("black"),
+        )])));
+        table_row.origin_source = Disclosure::Known(SourceFlags {
+            file: true,
+            ..SourceFlags::default()
+        });
+        table_row.source = Disclosure::Known(SourceFlags {
+            file: true,
+            environment_override: true,
+            ..SourceFlags::default()
+        });
+
+        let rendered = render_show(&[table_row], &[], true, false);
+        assert!(rendered.presentation.quote_blocks);
+        assert_eq!(
+            rendered.presentation.plain_text(),
+            r#"Safe configuration settings:
+
+[frontend]
+"theme.{red}" = <table> (default: <table>; apply: immediate; source: file, environment override; pending: <table>; origin: <table>)
+
+> [frontend."theme.{red}"] (effective: file, environment override)
+> color = "red"
+> nested = <table>
+> items = ["a", 1]
+> servers = <array of tables>
+> 
+> > [frontend."theme.{red}".nested] (effective)
+> > size = 2
+> > flags = [true, "x"]
+> 
+> > [[frontend."theme.{red}".servers]] (effective)
+> > host = "a"
+> 
+> > [[frontend."theme.{red}".servers]] (effective)
+> > host = "b"
+
+> [frontend."theme.{red}"] (default)
+> color = "blue"
+
+> [frontend."theme.{red}"] (pending: temporary overlay)
+> color = "green"
+
+> [frontend."theme.{red}"] (origin: file)
+> color = "black""#
+        );
+        let template = &rendered.presentation.template;
+        assert!(template.contains("{#6FCF97}"));
+        assert!(template.contains("{#FFB86C}"));
+        assert!(template.contains("{#B77CFF}"));
+        assert!(template.contains("{#C4A7FF}{bold}"));
+        assert!(template.contains("{{red}}"));
+    }
+
+    #[test]
+    fn nested_map_tables_and_table_arrays_increment_quote_depth() {
+        let mut table_row = row("unused");
+        table_row.key = PresentationKey::new(
+            "providers",
+            FieldPath::new(&["llm_providers", "providers"]),
+        );
+        table_row.default = Disclosure::Known(None);
+        table_row.effective = Disclosure::Known(SafeDisplayValue::inline_table(vec![(
+            "preset-primary".to_string(),
+            SafeDisplayValue::inline_table(vec![
+                (
+                    "kind".to_string(),
+                    SafeDisplayValue::string("openai_compat"),
+                ),
+                (
+                    "prompt_cache".to_string(),
+                    SafeDisplayValue::inline_table(vec![(
+                        "explicit_writes".to_string(),
+                        SafeDisplayValue::boolean(true),
+                    )]),
+                ),
+                (
+                    "models".to_string(),
+                    SafeDisplayValue::array(vec![SafeDisplayValue::inline_table(vec![(
+                        "id".to_string(),
+                        SafeDisplayValue::string("gpt-4o-mini"),
+                    )])]),
+                ),
+            ]),
+        )]));
+        table_row.source = Disclosure::Known(SourceFlags {
+            file: true,
+            ..SourceFlags::default()
+        });
+
+        let rendered = render_show(&[table_row], &[], true, false);
+        assert_eq!(
+            rendered.presentation.plain_text(),
+            r#"Safe configuration settings:
+
+[llm_providers]
+providers = <table> (default: none; apply: immediate; source: file)
+
+> [llm_providers.providers] (effective: file)
+> preset-primary = <table>
+> 
+> > [llm_providers.providers.preset-primary] (effective: file)
+> > kind = "openai_compat"
+> > prompt_cache = <table>
+> > models = <array of tables>
+> > 
+> > > [llm_providers.providers.preset-primary.prompt_cache] (effective: file)
+> > > explicit_writes = true
+> > 
+> > > [[llm_providers.providers.preset-primary.models]] (effective: file)
+> > > id = "gpt-4o-mini""#
+        );
+    }
+
+    #[test]
+    fn quoted_section_gaps_keep_only_shared_ancestor_quotes() {
+        let mut table_row = row("unused");
+        table_row.key = PresentationKey::new("root", FieldPath::new(&["section", "root"]));
+        table_row.default = Disclosure::Known(None);
+        table_row.effective = Disclosure::Known(SafeDisplayValue::inline_table(vec![
+            (
+                "alpha".to_string(),
+                SafeDisplayValue::inline_table(vec![
+                    (
+                        "one".to_string(),
+                        SafeDisplayValue::inline_table(vec![(
+                            "deep".to_string(),
+                            SafeDisplayValue::inline_table(vec![(
+                                "value".to_string(),
+                                SafeDisplayValue::integer(1),
+                            )]),
+                        )]),
+                    ),
+                    (
+                        "two".to_string(),
+                        SafeDisplayValue::inline_table(vec![(
+                            "value".to_string(),
+                            SafeDisplayValue::integer(2),
+                        )]),
+                    ),
+                ]),
+            ),
+            (
+                "beta".to_string(),
+                SafeDisplayValue::inline_table(vec![(
+                    "value".to_string(),
+                    SafeDisplayValue::integer(3),
+                )]),
+            ),
+        ]));
+        table_row.source = Disclosure::Known(SourceFlags {
+            file: true,
+            ..SourceFlags::default()
+        });
+        let rendered = render_show(&[table_row], &[], true, false);
+        assert_eq!(
+            rendered.presentation.plain_text(),
+            r#"Safe configuration settings:
+
+[section]
+root = <table> (default: none; apply: immediate; source: file)
+
+> [section.root] (effective: file)
+> alpha = <table>
+> beta = <table>
+> 
+> > [section.root.alpha] (effective: file)
+> > one = <table>
+> > two = <table>
+> > 
+> > > [section.root.alpha.one] (effective: file)
+> > > deep = <table>
+> > > 
+> > > > [section.root.alpha.one.deep] (effective: file)
+> > > > value = 1
+> > 
+> > > [section.root.alpha.two] (effective: file)
+> > > value = 2
+> 
+> > [section.root.beta] (effective: file)
+> > value = 3"#
+        );
+
+        let mut array_row = row("unused");
+        array_row.key = PresentationKey::new("root", FieldPath::new(&["section", "root"]));
+        array_row.default = Disclosure::Known(None);
+        array_row.effective = Disclosure::Known(SafeDisplayValue::array(vec![
+            SafeDisplayValue::inline_table(vec![(
+                "id".to_string(),
+                SafeDisplayValue::string("a"),
+            )]),
+            SafeDisplayValue::inline_table(vec![(
+                "id".to_string(),
+                SafeDisplayValue::string("b"),
+            )]),
+        ]));
+        array_row.source = Disclosure::Known(SourceFlags {
+            file: true,
+            ..SourceFlags::default()
+        });
+        let rendered = render_show(&[array_row], &[], true, false);
+        assert_eq!(
+            rendered.presentation.plain_text(),
+            r#"Safe configuration settings:
+
+[section]
+root = <array of tables> (default: none; apply: immediate; source: file)
+
+> [[section.root]] (effective: file)
+> id = "a"
+
+> [[section.root]] (effective: file)
+> id = "b""#
+        );
+
+        let mut array_child_row = row("unused");
+        array_child_row.key = PresentationKey::new("root", FieldPath::new(&["section", "root"]));
+        array_child_row.default = Disclosure::Known(None);
+        array_child_row.effective = Disclosure::Known(SafeDisplayValue::inline_table(vec![(
+            "servers".to_string(),
+            SafeDisplayValue::array(vec![
+                SafeDisplayValue::inline_table(vec![(
+                    "config".to_string(),
+                    SafeDisplayValue::inline_table(vec![(
+                        "value".to_string(),
+                        SafeDisplayValue::integer(1),
+                    )]),
+                )]),
+                SafeDisplayValue::inline_table(vec![(
+                    "id".to_string(),
+                    SafeDisplayValue::string("b"),
+                )]),
+            ]),
+        )]));
+        array_child_row.source = Disclosure::Known(SourceFlags {
+            file: true,
+            ..SourceFlags::default()
+        });
+        let rendered = render_show(&[array_child_row], &[], true, false);
+        assert_eq!(
+            rendered.presentation.plain_text(),
+            r#"Safe configuration settings:
+
+[section]
+root = <table> (default: none; apply: immediate; source: file)
+
+> [section.root] (effective: file)
+> servers = <array of tables>
+> 
+> > [[section.root.servers]] (effective: file)
+> > config = <table>
+> > 
+> > > [section.root.servers.config] (effective: file)
+> > > value = 1
+> 
+> > [[section.root.servers]] (effective: file)
+> > id = "b""#
+        );
+    }
+
+    #[test]
+    fn empty_collections_and_missing_views_do_not_invent_elements() {
+        let mut empty_table = row("unused");
+        empty_table.default = Disclosure::Known(None);
+        empty_table.effective = Disclosure::Known(SafeDisplayValue::inline_table(Vec::new()));
+        empty_table.source = Disclosure::Known(SourceFlags {
+            file: true,
+            ..SourceFlags::default()
+        });
+        let rendered = render_show(&[empty_table], &[], true, false);
+        assert_eq!(
+            rendered.presentation.plain_text(),
+            r#"Safe configuration settings:
+
+[frontend]
+"theme.{red}" = <table> (default: none; apply: immediate; source: file)
+
+> [frontend."theme.{red}"] (effective: file)"#
+        );
+
+        let mut empty_array = row("unused");
+        empty_array.default =
+            Disclosure::Known(Some(SafeDisplayValue::array(Vec::new())));
+        empty_array.effective =
+            Disclosure::Known(SafeDisplayValue::array(Vec::new()));
+        let rendered = render_show(&[empty_array], &[], true, false);
+        let text = rendered.presentation.plain_text();
+        assert_eq!(
+            text,
+            r#"Safe configuration settings:
+
+[frontend]
+"theme.{red}" = [] (default: []; apply: immediate; source: built-in default)"#
+        );
+        assert!(!text.contains("> "));
+
+        let mut default_only = row("unused");
+        default_only.effective = Disclosure::Withheld;
+        default_only.apply = Disclosure::Withheld;
+        default_only.source = Disclosure::Withheld;
+        default_only.default = Disclosure::Known(Some(SafeDisplayValue::inline_table(vec![(
+            "a".to_string(),
+            SafeDisplayValue::inline_table(vec![(
+                "b".to_string(),
+                SafeDisplayValue::string("x"),
+            )]),
+        )])));
+        let rendered = render_show(&[default_only], &[], false, false);
+        assert_eq!(
+            rendered.presentation.plain_text(),
+            r#"Safe configuration settings:
+
+[frontend]
+"theme.{red}" = <withheld> (default: <table>; apply: <withheld>; source: <withheld>)
+
+> [frontend."theme.{red}"] (default)
+> a = <table>
+> 
+> > [frontend."theme.{red}".a] (default)
+> > b = "x""#
+        );
+    }
+
+    #[test]
+    fn single_layer_view_sources_propagate_to_nested_headings() {
+        let mut table_row = row("unused");
+        table_row.default = Disclosure::Known(None);
+        table_row.effective = Disclosure::Known(SafeDisplayValue::inline_table(vec![(
+            "child".to_string(),
+            SafeDisplayValue::inline_table(vec![(
+                "a".to_string(),
+                SafeDisplayValue::string("x"),
+            )]),
+        )]));
+        table_row.source = Disclosure::Known(SourceFlags {
+            file: true,
+            ..SourceFlags::default()
+        });
+        table_row.pending = Disclosure::Known(Some(SafeDisplayValue::inline_table(vec![(
+            "child".to_string(),
+            SafeDisplayValue::inline_table(vec![(
+                "a".to_string(),
+                SafeDisplayValue::string("y"),
+            )]),
+        )])));
+        table_row.pending_source = Disclosure::Known(SourceFlags {
+            temporary_overlay: true,
+            ..SourceFlags::default()
+        });
+        table_row.origin = Disclosure::Known(Some(SafeDisplayValue::inline_table(vec![(
+            "child".to_string(),
+            SafeDisplayValue::inline_table(vec![(
+                "a".to_string(),
+                SafeDisplayValue::string("z"),
+            )]),
+        )])));
+        table_row.origin_source = Disclosure::Known(SourceFlags {
+            file: true,
+            ..SourceFlags::default()
+        });
+
+        let rendered = render_show(&[table_row], &[], true, false);
+        assert_eq!(
+            rendered.presentation.plain_text(),
+            r#"Safe configuration settings:
+
+[frontend]
+"theme.{red}" = <table> (default: none; apply: immediate; source: file; pending: <table>; origin: <table>)
+
+> [frontend."theme.{red}"] (effective: file)
+> child = <table>
+> 
+> > [frontend."theme.{red}".child] (effective: file)
+> > a = "x"
+
+> [frontend."theme.{red}"] (pending: temporary overlay)
+> child = <table>
+> 
+> > [frontend."theme.{red}".child] (pending: temporary overlay)
+> > a = "y"
+
+> [frontend."theme.{red}"] (origin: file)
+> child = <table>
+> 
+> > [frontend."theme.{red}".child] (origin: file)
+> > a = "z""#
+        );
+    }
+
+    #[test]
+    fn quoted_sections_escape_paths_and_never_inherit_mixed_source_flags() {
+        let mut table_row = row("unused");
+        table_row.effective = Disclosure::Known(SafeDisplayValue::inline_table(vec![(
+            "line\n\u{001b}[2J".to_string(),
+            SafeDisplayValue::inline_table(vec![(
+                "key.with.dot".to_string(),
+                SafeDisplayValue::string("{bold}\u{001b}[31m\u{2028}"),
+            )]),
+        )]));
+        table_row.source = Disclosure::Known(SourceFlags {
+            file: true,
+            environment_override: true,
+            ..SourceFlags::default()
+        });
+        let rendered = render_show(&[table_row], &[], true, false);
+        let text = rendered.presentation.plain_text();
+        assert!(!text.contains('\u{001b}'));
+        assert!(!text.contains('\u{2028}'));
+        assert!(text.contains("> \"line\\n\\u001B[2J\" = <table>"));
+        assert!(text.contains(
+            "> > [frontend.\"theme.{red}\".\"line\\n\\u001B[2J\"] (effective)"
+        ));
+        assert!(text.contains(
+            "> > \"key.with.dot\" = \"{bold}\\u001B[31m\\u2028\""
+        ));
+        assert!(!text.contains(
+            "> > [frontend.\"theme.{red}\".\"line\\n\\u001B[2J\"] (effective:"
+        ));
+        assert!(rendered.presentation.template.contains("{{bold}}"));
     }
 }

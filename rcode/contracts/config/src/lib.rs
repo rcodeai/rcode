@@ -7,6 +7,7 @@
 #[cfg(feature = "editor")]
 mod editor;
 mod graph;
+mod inventory;
 mod lower;
 mod overrides;
 mod presentation;
@@ -14,6 +15,7 @@ mod presentation;
 #[cfg(feature = "editor")]
 pub use editor::*;
 pub use graph::*;
+pub use inventory::*;
 pub use lower::*;
 pub use overrides::*;
 pub use presentation::*;

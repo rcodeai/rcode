@@ -1531,6 +1531,7 @@ impl LoaderCore {
         ),
         CandidateProposalError,
     > {
+        let raw_candidate = candidate.clone();
         let command_resolution_cache = command_cache::resolve_command_values(
             &mut candidate,
             self.command_runner.as_ref(),
@@ -1539,7 +1540,12 @@ impl LoaderCore {
         .await
         .map_err(CandidateProposalError::CommandResolution)?;
         let (outcome, reverted_paths) = self
-            .propose_attested_with_reverted_paths(scope, candidate, provenance)
+            .propose_attested_with_raw_and_resolved(
+                scope,
+                raw_candidate,
+                candidate,
+                provenance,
+            )
             .await
             .map_err(CandidateProposalError::Proposal)?;
         Ok((outcome, reverted_paths, command_resolution_cache))

@@ -1,4 +1,5 @@
 //! Owner-static typed configuration graph and exact metadata queries (`CQC-API-01..02`).
+use crate::inventory::{ProtectedEntry, ProtectedPath};
 use rcode_core::{
     ConfigComparator, ConfigDocument, ConfigPath, ConfigResolutionContext, ConfigSnapshot,
     CoreError, CoreResult,
@@ -192,6 +193,14 @@ impl FieldDeclaration {
         self.protected_subtree = true;
         self
     }
+
+    pub(crate) fn is_protected_name(&self) -> bool {
+        self.protected_name
+    }
+
+    pub(crate) fn is_protected_subtree(&self) -> bool {
+        self.protected_subtree
+    }
 }
 
 /// Owner-static policy and exact field declarations (`CQC-API-01`).
@@ -364,6 +373,35 @@ impl PresentationKey {
     pub const fn path(self) -> FieldPath { self.path }
 }
 
+/// Static closed member projection tree for one exact owned raw field (`CQC-API-02`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MemberSelection {
+    /// Selects one scalar/null terminal value.
+    Scalar,
+    /// Selects literal object members by exact name, each with its own closed subtree.
+    Fields(&'static [(&'static str, MemberSelection)]),
+    /// Selects every map entry value with one static child subtree; dynamic keys are data only.
+    Map(&'static MemberSelection),
+    /// Selects every array item with one static child subtree, preserving item order.
+    Array(&'static MemberSelection),
+    /// Masks an arbitrary member value or subtree without reading or tainting it.
+    Hidden,
+}
+
+impl MemberSelection {
+    /// Returns whether this selection wholly masks its value without reading or inspecting it (`CQC-API-02`).
+    ///
+    /// Only `Hidden` and recursively wholly masked `Map`/`Array` selections are hidden; `Fields`
+    /// always classifies named members rather than masking the whole table.
+    pub fn is_hidden(&self) -> bool {
+        match self {
+            Self::Hidden => true,
+            Self::Map(child) | Self::Array(child) => child.is_hidden(),
+            Self::Scalar | Self::Fields(_) => false,
+        }
+    }
+}
+
 /// Static input syntax hint for safe completion (`CQC-API-02`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InputSyntax {
@@ -375,13 +413,6 @@ pub enum InputSyntax {
     EnumArray(&'static [&'static str]),
 }
 
-/// Constant verified protected inventory entry (`CQC-API-02`).
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct ProtectedEntry {
-    pub path: ConfigPath,
-    pub subtree: bool,
-}
-
 /// Owner-static description and roots for one safe presentation row (`CQC-API-02`).
 #[derive(Clone, Debug)]
 pub struct PresentationDeclaration {
@@ -390,6 +421,8 @@ pub struct PresentationDeclaration {
     pub fact_roots: Vec<FactId>,
     pub field_roots: Vec<FieldKey>,
     syntax: Option<InputSyntax>,
+    member_selection: Option<MemberSelection>,
+    member_schema: Option<MemberSelection>,
 }
 
 impl PresentationDeclaration {
@@ -405,12 +438,30 @@ impl PresentationDeclaration {
             fact_roots: fact_roots.into_iter().collect(),
             field_roots: field_roots.into_iter().collect(),
             syntax: None,
+            member_selection: None,
+            member_schema: None,
         }
     }
 
     /// Attaches a static input syntax hint to this presentation (`CQC-API-02`).
     pub fn with_syntax(mut self, syntax: InputSyntax) -> Self {
         self.syntax = Some(syntax);
+        self
+    }
+
+    /// Declares a closed member projection for this exact owned field (`CQC-API-02`).
+    ///
+    /// A member-selected presentation must have no fact roots and may not evaluate full-field facts.
+    pub fn with_member_selection(mut self, selection: MemberSelection) -> Self {
+        self.member_selection = Some(selection);
+        self
+    }
+
+    /// Declares the known typed member schema for an ordinary pre-existing owner composite (`CQC-API-02`).
+    ///
+    /// Schema metadata classifies known members in the name-only inventory; it never hides a member.
+    pub fn with_member_schema(mut self, schema: MemberSelection) -> Self {
+        self.member_schema = Some(schema);
         self
     }
 }
@@ -437,6 +488,8 @@ pub struct PresentationMetadata {
     field_closure: Vec<DeclaredField>,
     restart_paths: Vec<FieldPath>,
     syntax: Option<InputSyntax>,
+    member_selection: Option<MemberSelection>,
+    member_schema: Option<MemberSelection>,
 }
 
 impl PresentationMetadata {
@@ -451,6 +504,12 @@ impl PresentationMetadata {
 
     /// Returns the optional static input syntax hint (`CQC-API-02`).
     pub const fn syntax(&self) -> Option<InputSyntax> { self.syntax }
+
+    /// Returns the verified closed member selection for this exact field, when any (`CQC-API-02`).
+    pub fn member_selection(&self) -> Option<&MemberSelection> { self.member_selection.as_ref() }
+
+    /// Returns the verified known member schema for an ordinary presentation, when any (`CQC-API-02`).
+    pub fn member_schema(&self) -> Option<&MemberSelection> { self.member_schema.as_ref() }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -678,23 +737,17 @@ pub type FinalizedBindings = BindingGraph;
 
 impl BindingGraph {
     fn field_path_is_protected(&self, path: FieldPath) -> bool {
-        let segments = path.segments();
-        self.inner.protected_entries.iter().any(|entry| {
-            let entry_segments = entry.path.segments();
-            if entry.subtree {
-                segments.len() >= entry_segments.len()
-                    && entry_segments
-                        .iter()
-                        .zip(segments.iter())
-                        .all(|(entry_segment, segment)| entry_segment.as_str() == *segment)
+        self.inner.fields_by_path.values().any(|field| {
+            if field.protected_subtree {
+                path.segments().starts_with(field.path.segments())
             } else {
-                segments.len() == entry_segments.len()
-                    && entry_segments
-                        .iter()
-                        .zip(segments.iter())
-                        .all(|(entry_segment, segment)| entry_segment.as_str() == *segment)
+                field.protected_name && field.path == path
             }
         })
+    }
+
+    pub(crate) fn declared_fields(&self) -> impl Iterator<Item = &FieldDeclaration> {
+        self.inner.fields_by_path.values()
     }
 
     fn presentation_is_public(&self, presentation: &VerifiedPresentation) -> bool {
@@ -760,16 +813,7 @@ impl BindingGraph {
         self.inner
             .protected_entries
             .iter()
-            .filter(|entry| {
-                selector.is_empty()
-                    || (entry.path.segments().len() >= selector.len()
-                        && entry
-                            .path
-                            .segments()
-                            .iter()
-                            .zip(selector)
-                            .all(|(segment, selected)| segment.as_str() == selected.as_str()))
-            })
+            .filter(|entry| entry.path.matches_selector(selector))
             .cloned()
             .collect()
     }
@@ -780,7 +824,7 @@ impl BindingGraph {
             .inner
             .protected_entries
             .iter()
-            .any(|entry| entry.path.segments() == path.segments())
+            .any(|entry| entry.path.matches_core_path(path))
         {
             return true;
         }
@@ -1114,6 +1158,8 @@ fn verify_owners(
                 field_closure: field_closure.into_iter().collect(),
                 restart_paths: restart_paths.into_iter().collect(),
                 syntax: declaration.syntax,
+                member_selection: declaration.member_selection,
+                member_schema: declaration.member_schema,
             };
             presentations.insert(declaration.key, VerifiedPresentation { owner_index, metadata, fact_roots });
         }
@@ -1122,23 +1168,31 @@ fn verify_owners(
     let mut protected_entries: Vec<ProtectedEntry> = fields_by_path
         .values()
         .filter(|field| field.protected_name || field.protected_subtree)
-        .filter_map(|field| {
-            field.path.to_core_path().ok().map(|path| ProtectedEntry {
-                path,
-                subtree: field.protected_subtree,
-            })
+        .map(|field| ProtectedEntry {
+            path: ProtectedPath::from_field_path(field.path),
+            subtree: field.protected_subtree,
         })
         .collect();
+    for presentation in presentations.values() {
+        if let Some(selection) = presentation.metadata.member_selection() {
+            crate::inventory::static_hidden_entries(
+                *selection,
+                presentation.metadata.key().path(),
+                &mut protected_entries,
+            );
+        }
+    }
     protected_entries.sort();
-    let markers: Vec<ConfigPath> = protected_entries
+    protected_entries.dedup();
+    let markers: Vec<ProtectedPath> = protected_entries
         .iter()
         .filter(|entry| entry.subtree)
         .map(|entry| entry.path.clone())
         .collect();
     protected_entries.retain(|entry| {
         !markers.iter().any(|marker| {
-            marker.segments() != entry.path.segments()
-                && entry.path.segments().starts_with(marker.segments())
+            entry.path.segments().starts_with(marker.segments())
+                && (marker != &entry.path || !entry.subtree)
         })
     });
 
@@ -1211,7 +1265,12 @@ fn validate_owners(owners: &[OwnerRecord], issues: &mut BTreeSet<GraphIssue>) {
             }
             let mut seen_fields = BTreeSet::new();
             for field in &fact.raw_fields {
-                if !seen_fields.insert(*field) || !declaration.fields.iter().any(|declared| declared.key == *field) {
+                let declared = declaration.fields.iter().find(|declared| declared.key == *field);
+                if !seen_fields.insert(*field) || declared.is_none() {
+                    issue(issues, BindingGraphErrorKind::InvalidDeclaration, [declaration.owner.to_string(), fact.id.as_str().to_string(), field.name().to_string()]);
+                } else if declared.is_some_and(|declared| {
+                    presentation_only_public_descendant(owners, declared)
+                }) {
                     issue(issues, BindingGraphErrorKind::InvalidDeclaration, [declaration.owner.to_string(), fact.id.as_str().to_string(), field.name().to_string()]);
                 }
             }
@@ -1241,7 +1300,7 @@ fn validate_owners(owners: &[OwnerRecord], issues: &mut BTreeSet<GraphIssue>) {
                 issue(issues, BindingGraphErrorKind::InvalidDeclaration, [declaration.owner.to_string(), key_id.clone()]);
             }
             presentation_names.entry(key.name()).or_default().push(key_id.clone());
-            presentation_paths.entry(key.path()).or_default().push(key_id);
+            presentation_paths.entry(key.path()).or_default().push(key_id.clone());
             let mut seen_facts = BTreeSet::new();
             for fact in &presentation.fact_roots {
                 if fact.as_str().is_empty() || !seen_facts.insert(*fact) {
@@ -1250,8 +1309,49 @@ fn validate_owners(owners: &[OwnerRecord], issues: &mut BTreeSet<GraphIssue>) {
             }
             let mut seen_fields = BTreeSet::new();
             for field in &presentation.field_roots {
-                if !seen_fields.insert(*field) || !declaration.fields.iter().any(|declared| declared.key == *field) {
+                let declared = declaration.fields.iter().find(|declared| declared.key == *field);
+                if !seen_fields.insert(*field) || declared.is_none() {
                     issue(issues, BindingGraphErrorKind::InvalidDeclaration, [declaration.owner.to_string(), key.name().to_string(), field.name().to_string()]);
+                } else if declared.is_some_and(|declared| {
+                    presentation_only_public_descendant(owners, declared)
+                        && !(key.path() == declared.path && presentation.member_selection.is_some())
+                }) {
+                    issue(issues, BindingGraphErrorKind::InvalidDeclaration, [declaration.owner.to_string(), key.name().to_string(), field.name().to_string()]);
+                }
+            }
+            if let Some(selection) = presentation.member_selection {
+                let target_key = declaration
+                    .fields
+                    .iter()
+                    .find(|field| field.path == key.path())
+                    .map(|field| field.key);
+                let invalid_roots = !presentation.fact_roots.is_empty()
+                    || presentation
+                        .field_roots
+                        .iter()
+                        .any(|field| Some(*field) != target_key);
+                if invalid_roots || !member_selection_is_valid(selection) {
+                    issue(
+                        issues,
+                        BindingGraphErrorKind::InvalidDeclaration,
+                        [declaration.owner.to_string(), key_id.clone()],
+                    );
+                }
+            }
+            if presentation.member_selection.is_some() && presentation.member_schema.is_some() {
+                issue(
+                    issues,
+                    BindingGraphErrorKind::InvalidDeclaration,
+                    [declaration.owner.to_string(), key_id.clone()],
+                );
+            }
+            if let Some(schema) = presentation.member_schema {
+                if !member_selection_is_valid(schema) || member_selection_contains_hidden(schema) {
+                    issue(
+                        issues,
+                        BindingGraphErrorKind::InvalidDeclaration,
+                        [declaration.owner.to_string(), key_id.clone()],
+                    );
                 }
             }
         }
@@ -1377,6 +1477,15 @@ fn validate_presentation_authority(
                     pending.extend(producer.inputs.iter().map(|edge| edge.key));
                 }
             }
+            let target_path = key.path();
+            let target_segments = target_path.segments();
+            let target_field = owner
+                .declaration
+                .fields
+                .iter()
+                .find(|field| field.path == target_path);
+            let target_is_protected = field_path_is_independently_protected(owners, target_path);
+            let check_item_protection = presentation.member_selection.is_none();
             for (field_owner, field_key) in field_closure {
                 if let Some(field) = owners[field_owner].declaration.fields.iter()
                     .find(|field| field.key == field_key)
@@ -1387,6 +1496,100 @@ fn validate_presentation_authority(
                             BindingGraphErrorKind::InvalidDeclaration,
                             [owner.declaration.owner.to_string(), key.name().to_string(), field.path.display_id()],
                         );
+                    }
+                    if check_item_protection
+                        && !(field_owner == owner_index
+                            && field.path == target_path
+                            && target_is_protected)
+                    {
+                        if let Some(overlap) =
+                            field_path_overlaps_independently_protected(owners, field.path)
+                        {
+                            issue(
+                                issues,
+                                BindingGraphErrorKind::InvalidDeclaration,
+                                [
+                                    owner.declaration.owner.to_string(),
+                                    key.name().to_string(),
+                                    field.path.display_id(),
+                                    overlap.display_id(),
+                                ],
+                            );
+                        }
+                    }
+                }
+            }
+            let member_only_target = target_field.is_some_and(|target| {
+                member_only_presentation_target(presentation, target)
+            });
+            for (candidate_index, candidate_owner) in owners.iter().enumerate() {
+                for field in &candidate_owner.declaration.fields {
+                    let field_segments = field.path.segments();
+                    if field.disclosure == DisclosurePolicy::Withhold
+                        && field_segments.len() < target_segments.len()
+                        && target_segments.starts_with(field_segments)
+                    {
+                        let allowed =
+                            candidate_index == owner_index && member_only_target;
+                        if !allowed {
+                            issue(
+                                issues,
+                                BindingGraphErrorKind::InvalidDeclaration,
+                                [
+                                    owner.declaration.owner.to_string(),
+                                    key.name().to_string(),
+                                    field.path.display_id(),
+                                ],
+                            );
+                        }
+                    }
+                    if field.path == key.path() {
+                        continue;
+                    }
+                    if let Some(selection) = presentation.member_selection {
+                        if field_segments.len() < target_segments.len()
+                            && target_segments.starts_with(field_segments)
+                        {
+                            if candidate_index != owner_index
+                                || (field_is_independently_hidden(field)
+                                    && field.disclosure != DisclosurePolicy::Withhold)
+                            {
+                                issue(
+                                    issues,
+                                    BindingGraphErrorKind::InvalidDeclaration,
+                                    [
+                                        owner.declaration.owner.to_string(),
+                                        key.name().to_string(),
+                                        field.path.display_id(),
+                                    ],
+                                );
+                            }
+                        } else if field_segments.len() > target_segments.len()
+                            && field_segments.starts_with(target_segments)
+                        {
+                            let relative = &field_segments[target_segments.len()..];
+                            let reaches = member_selection_reaches(selection, relative);
+                            let hidden_collision = member_selection_hidden_reaches(selection, relative);
+                            let omitted_public = candidate_index == owner_index
+                                && !field_is_independently_hidden(field)
+                                && !reaches;
+                            if (reaches
+                                && (candidate_index != owner_index
+                                    || field_is_independently_hidden(field)
+                                    || hidden_collision))
+                                || omitted_public
+                            {
+                                issue(
+                                    issues,
+                                    BindingGraphErrorKind::InvalidDeclaration,
+                                    [
+                                        owner.declaration.owner.to_string(),
+                                        key.name().to_string(),
+                                        field.path.display_id(),
+                                    ],
+                                );
+                            }
+                        }
                     }
                 }
             }
@@ -1521,6 +1724,7 @@ mod tests {
     const TYPE_CONSUMER: FactKey<usize> = FactKey::new("test.type_consumer");
     const VALUE_FIELD: FieldKey = FieldKey::new("value");
     const VALUE_PATH: FieldPath = FieldPath::new(&["test", "value"]);
+    const PROTECTED_RAW_FIELD: FieldKey = FieldKey::new("secret");
 
     fn owner(name: &'static str, namespace: &'static str, fields: Vec<FieldDeclaration>) -> OwnerDeclaration {
         OwnerDeclaration::new(
@@ -1573,6 +1777,13 @@ mod tests {
     }
     fn pure_compute(_: &Candidate<'_>, _: &DeclaredInputs<'_>) -> CoreResult<usize> {
         Ok(1)
+    }
+
+    fn protected_raw_compute(
+        candidate: &Candidate<'_>,
+        _: &DeclaredInputs<'_>,
+    ) -> CoreResult<usize> {
+        candidate.with_raw_field(&PROTECTED_RAW_FIELD, |_, _| Ok(7))
     }
 
     fn authority_compute(_: &Candidate<'_>, _: &DeclaredInputs<'_>) -> CoreResult<usize> {
@@ -2502,11 +2713,16 @@ mod tests {
         let graph = registry.verify().unwrap();
         let expected_protected = vec![
             ProtectedEntry {
-                path: ConfigPath::new(["providers"]).unwrap(),
+                path: ProtectedPath::new([
+                    crate::inventory::ProtectedPathSegment::Key("providers".to_string()),
+                ]),
                 subtree: true,
             },
             ProtectedEntry {
-                path: ConfigPath::new(["visibility", "secret"]).unwrap(),
+                path: ProtectedPath::new([
+                    crate::inventory::ProtectedPathSegment::Key("visibility".to_string()),
+                    crate::inventory::ProtectedPathSegment::Key("secret".to_string()),
+                ]),
                 subtree: false,
             },
         ];
@@ -2562,6 +2778,1313 @@ mod tests {
             &ConfigPath::new(["visibility", "unregistered"]).unwrap()
         ));
     }
+
+    #[test]
+    fn member_selection_metadata_is_closed_and_rejects_ambiguous_or_rooted_declarations() {
+        const FIELD: FieldKey = FieldKey::new("providers");
+        const PATH: FieldPath = FieldPath::new(&["members", "providers"]);
+        const FACT: FactKey<usize> = FactKey::new("test.members.providers");
+        const KEY: PresentationKey = PresentationKey::new("members.providers", PATH);
+        const SELECTION: MemberSelection = MemberSelection::Fields(&[
+            ("kind", MemberSelection::Scalar),
+            (
+                "nested",
+                MemberSelection::Fields(&[("enabled", MemberSelection::Scalar)]),
+            ),
+            (
+                "items",
+                MemberSelection::Array(&MemberSelection::Fields(&[(
+                    "id",
+                    MemberSelection::Scalar,
+                )])),
+            ),
+            ("labels", MemberSelection::Map(&MemberSelection::Scalar)),
+        ]);
+
+        let registry = BindingRegistry::new();
+        let registration = registry.register_owner(owner(
+            "members",
+            "members",
+            vec![declared_field(
+                FIELD,
+                PATH,
+                FACT.id(),
+                DisclosurePolicy::OwnerSafeProjection,
+            )],
+        ));
+        registration
+            .register_fact(FactDeclaration::new(
+                FACT,
+                ConfigResolutionContext::new(None),
+                [],
+                [],
+                pure_compute,
+            ))
+            .unwrap();
+        registration
+            .register_presentation(
+                PresentationDeclaration::new(KEY, "show selected provider members", [], [])
+                    .with_member_selection(SELECTION),
+            )
+            .unwrap();
+        let graph = registry.verify().unwrap();
+        let metadata = graph.presentation_metadata(&KEY).unwrap();
+        assert_eq!(metadata.member_selection(), Some(&SELECTION));
+        assert!(metadata.fact_closure().is_empty());
+        assert_eq!(metadata.field_closure().len(), 1);
+        assert_eq!(metadata.field_closure()[0].key(), &FIELD);
+        assert_eq!(metadata.field_closure()[0].path(), &PATH);
+
+        let invalid_declarations = [
+            PresentationDeclaration::new(KEY, "rooted member projection", [FACT.id()], [])
+                .with_member_selection(SELECTION),
+            PresentationDeclaration::new(KEY, "ambiguous member projection", [], [])
+                .with_member_selection(MemberSelection::Fields(&[
+                    ("a", MemberSelection::Scalar),
+                    ("a", MemberSelection::Scalar),
+                ])),
+            PresentationDeclaration::new(KEY, "empty member projection", [], [])
+                .with_member_selection(MemberSelection::Fields(&[])),
+            PresentationDeclaration::new(KEY, "empty member name", [], [])
+                .with_member_selection(MemberSelection::Fields(&[(
+                    "",
+                    MemberSelection::Scalar,
+                )])),
+            PresentationDeclaration::new(KEY, "nested ambiguous member projection", [], [])
+                .with_member_selection(MemberSelection::Map(&MemberSelection::Fields(&[
+                    ("x", MemberSelection::Scalar),
+                    ("x", MemberSelection::Scalar),
+                ]))),
+        ];
+        for declaration in invalid_declarations {
+            let registry = BindingRegistry::new();
+            let registration = registry.register_owner(owner(
+                "members",
+                "members",
+                vec![declared_field(
+                    FIELD,
+                    PATH,
+                    FACT.id(),
+                    DisclosurePolicy::OwnerSafeProjection,
+                )],
+            ));
+            registration
+                .register_fact(FactDeclaration::new(
+                    FACT,
+                    ConfigResolutionContext::new(None),
+                    [],
+                    [],
+                    pure_compute,
+                ))
+                .unwrap();
+            registration.register_presentation(declaration).unwrap();
+            let error = registry.verify().err().unwrap();
+            assert_eq!(error.kind(), BindingGraphErrorKind::InvalidDeclaration);
+            assert!(error.ids().contains(&"members".to_string()));
+            assert!(error
+                .ids()
+                .contains(&"members.providers@members.providers".to_string()));
+        }
+    }
+
+    #[test]
+    fn member_selection_rejects_crossing_hidden_declared_fields_but_allows_excluded_siblings() {
+        const TARGET_FIELD: FieldKey = FieldKey::new("providers");
+        const TARGET_PATH: FieldPath = FieldPath::new(&["members", "providers"]);
+        const TARGET_FACT: FactKey<usize> = FactKey::new("test.members.providers");
+        const HIDDEN_FIELD: FieldKey = FieldKey::new("token");
+        const HIDDEN_PATH: FieldPath =
+            FieldPath::new(&["members", "providers", "secret", "token"]);
+        const HIDDEN_FACT: FactKey<usize> = FactKey::new("test.members.secret.token");
+        const KEY: PresentationKey = PresentationKey::new("members.providers", TARGET_PATH);
+
+        let verify = |selection: MemberSelection, hidden_protected: bool| {
+            let registry = BindingRegistry::new();
+            let target = registry.register_owner(owner(
+                "members",
+                "members",
+                vec![declared_field(
+                    TARGET_FIELD,
+                    TARGET_PATH,
+                    TARGET_FACT.id(),
+                    DisclosurePolicy::OwnerSafeProjection,
+                )],
+            ));
+            let mut hidden_field = declared_field(
+                HIDDEN_FIELD,
+                HIDDEN_PATH,
+                HIDDEN_FACT.id(),
+                if hidden_protected {
+                    DisclosurePolicy::OwnerSafeProjection
+                } else {
+                    DisclosurePolicy::Withhold
+                },
+            );
+            if hidden_protected {
+                hidden_field = hidden_field.with_protected_name();
+            }
+            let hidden = registry.register_owner(OwnerDeclaration::new(
+                "hidden",
+                "members.providers.secret",
+                "validate.hidden",
+                SectionAbsent::Reject,
+                SectionNull::Reject,
+                PartialSection::RequireComplete,
+                UnknownFields::Reject,
+                vec![hidden_field],
+            ));
+            target
+                .register_fact(FactDeclaration::new(
+                    TARGET_FACT,
+                    ConfigResolutionContext::new(None),
+                    [],
+                    [],
+                    pure_compute,
+                ))
+                .unwrap();
+            hidden
+                .register_fact(FactDeclaration::new(
+                    HIDDEN_FACT,
+                    ConfigResolutionContext::new(None),
+                    [],
+                    [],
+                    pure_compute,
+                ))
+                .unwrap();
+            target
+                .register_presentation(
+                    PresentationDeclaration::new(KEY, "show selected provider members", [], [])
+                        .with_member_selection(selection),
+                )
+                .unwrap();
+            registry.verify()
+        };
+
+        let crossing = MemberSelection::Map(&MemberSelection::Fields(&[(
+            "token",
+            MemberSelection::Scalar,
+        )]));
+        let error = verify(crossing, false).err().unwrap();
+        assert_eq!(error.kind(), BindingGraphErrorKind::InvalidDeclaration);
+        assert!(error
+            .ids()
+            .contains(&"members.providers.secret.token".to_string()));
+
+        let error = verify(crossing, true).err().unwrap();
+        assert_eq!(error.kind(), BindingGraphErrorKind::InvalidDeclaration);
+        assert!(error
+            .ids()
+            .contains(&"members.providers.secret.token".to_string()));
+
+        let excluded =
+            MemberSelection::Fields(&[("public", MemberSelection::Scalar)]);
+        assert!(verify(excluded, false).is_ok());
+    }
+
+    #[test]
+    fn withheld_parent_allows_member_only_public_descendant_without_raw_fact_access() {
+        const SECTION_FIELD: FieldKey = FieldKey::new("section");
+        const SECTION_PATH: FieldPath = FieldPath::new(&["runtime"]);
+        const CONFIG_FACT: FactKey<usize> = FactKey::new("test.runtime.config");
+        const PROVIDERS_FIELD: FieldKey = FieldKey::new("providers");
+        const PROVIDERS_PATH: FieldPath = FieldPath::new(&["runtime", "providers"]);
+        const KEY: PresentationKey = PresentationKey::new("runtime.providers", PROVIDERS_PATH);
+        const RAW_FACT: FactKey<usize> = FactKey::new("test.runtime.raw");
+
+        let verify = |member_selected: bool, raw_providers_fact: bool| {
+            let registry = BindingRegistry::new();
+            let registration = registry.register_owner(owner(
+                "runtime",
+                "runtime",
+                vec![
+                    declared_field(
+                        SECTION_FIELD,
+                        SECTION_PATH,
+                        CONFIG_FACT.id(),
+                        DisclosurePolicy::Withhold,
+                    ),
+                    declared_field(
+                        PROVIDERS_FIELD,
+                        PROVIDERS_PATH,
+                        CONFIG_FACT.id(),
+                        DisclosurePolicy::OwnerSafeProjection,
+                    ),
+                ],
+            ));
+            registration
+                .register_fact(FactDeclaration::new(
+                    CONFIG_FACT,
+                    ConfigResolutionContext::new(None),
+                    [SECTION_FIELD],
+                    [],
+                    pure_compute,
+                ))
+                .unwrap();
+            if raw_providers_fact {
+                registration
+                    .register_fact(FactDeclaration::new(
+                        RAW_FACT,
+                        ConfigResolutionContext::new(None),
+                        [PROVIDERS_FIELD],
+                        [],
+                        pure_compute,
+                    ))
+                    .unwrap();
+            }
+            let declaration =
+                PresentationDeclaration::new(KEY, "show runtime providers", [], []);
+            registration
+                .register_presentation(if member_selected {
+                    declaration.with_member_selection(MemberSelection::Fields(&[(
+                        "public",
+                        MemberSelection::Scalar,
+                    )]))
+                } else {
+                    declaration
+                })
+                .unwrap();
+            registry.verify()
+        };
+
+        let graph = verify(true, false).unwrap();
+        assert!(graph.presentation_metadata(&KEY).is_some());
+
+        let error = verify(false, false).err().unwrap();
+        assert_eq!(error.kind(), BindingGraphErrorKind::InvalidDeclaration);
+        assert!(error.ids().contains(&"runtime".to_string()));
+
+        let error = verify(true, true).err().unwrap();
+        assert_eq!(error.kind(), BindingGraphErrorKind::InvalidDeclaration);
+        assert!(error.ids().contains(&"test.runtime.raw".to_string()));
+    }
+
+    #[test]
+    fn member_selection_rejects_direct_cross_owner_reads_for_public_foreign_fields() {
+        const A_FACT: FactKey<usize> = FactKey::new("test.cross.a");
+        const B_FACT: FactKey<usize> = FactKey::new("test.cross.b");
+
+        let verify_ancestor = || {
+            const A_FIELD: FieldKey = FieldKey::new("data");
+            const A_PATH: FieldPath = FieldPath::new(&["shared", "data"]);
+            const B_FIELD: FieldKey = FieldKey::new("child");
+            const B_PATH: FieldPath = FieldPath::new(&["shared", "data", "child"]);
+            const KEY: PresentationKey = PresentationKey::new("shared.data.child", B_PATH);
+            let registry = BindingRegistry::new();
+            let first = registry.register_owner(owner(
+                "first",
+                "shared",
+                vec![declared_field(
+                    A_FIELD,
+                    A_PATH,
+                    A_FACT.id(),
+                    DisclosurePolicy::OwnerSafeProjection,
+                )],
+            ));
+            first
+                .register_fact(FactDeclaration::new(
+                    A_FACT,
+                    ConfigResolutionContext::new(None),
+                    [],
+                    [],
+                    pure_compute,
+                ))
+                .unwrap();
+            let second = registry.register_owner(owner(
+                "second",
+                "shared.data",
+                vec![declared_field(
+                    B_FIELD,
+                    B_PATH,
+                    B_FACT.id(),
+                    DisclosurePolicy::OwnerSafeProjection,
+                )],
+            ));
+            second
+                .register_fact(FactDeclaration::new(
+                    B_FACT,
+                    ConfigResolutionContext::new(None),
+                    [],
+                    [],
+                    pure_compute,
+                ))
+                .unwrap();
+            second
+                .register_presentation(
+                    PresentationDeclaration::new(KEY, "show child", [], [])
+                        .with_member_selection(MemberSelection::Fields(&[(
+                            "public",
+                            MemberSelection::Scalar,
+                        )])),
+                )
+                .unwrap();
+            registry.verify()
+        };
+        let error = verify_ancestor().err().unwrap();
+        assert_eq!(error.kind(), BindingGraphErrorKind::InvalidDeclaration);
+        assert!(error.ids().contains(&"shared.data".to_string()));
+
+        let verify_descendant = |selection: MemberSelection| {
+            const A_FIELD: FieldKey = FieldKey::new("secret");
+            const A_PATH: FieldPath = FieldPath::new(&["foreign", "box", "secret"]);
+            const B_FIELD: FieldKey = FieldKey::new("box");
+            const B_PATH: FieldPath = FieldPath::new(&["foreign", "box"]);
+            const KEY: PresentationKey = PresentationKey::new("foreign.box", B_PATH);
+            let registry = BindingRegistry::new();
+            let first = registry.register_owner(owner(
+                "first",
+                "foreign",
+                vec![declared_field(
+                    A_FIELD,
+                    A_PATH,
+                    A_FACT.id(),
+                    DisclosurePolicy::OwnerSafeProjection,
+                )],
+            ));
+            first
+                .register_fact(FactDeclaration::new(
+                    A_FACT,
+                    ConfigResolutionContext::new(None),
+                    [],
+                    [],
+                    pure_compute,
+                ))
+                .unwrap();
+            let second = registry.register_owner(owner(
+                "second",
+                "foreign.box",
+                vec![declared_field(
+                    B_FIELD,
+                    B_PATH,
+                    B_FACT.id(),
+                    DisclosurePolicy::OwnerSafeProjection,
+                )],
+            ));
+            second
+                .register_fact(FactDeclaration::new(
+                    B_FACT,
+                    ConfigResolutionContext::new(None),
+                    [],
+                    [],
+                    pure_compute,
+                ))
+                .unwrap();
+            second
+                .register_presentation(
+                    PresentationDeclaration::new(KEY, "show box", [], [])
+                        .with_member_selection(selection),
+                )
+                .unwrap();
+            registry.verify()
+        };
+
+        let crossing = MemberSelection::Fields(&[("secret", MemberSelection::Scalar)]);
+        let error = verify_descendant(crossing).err().unwrap();
+        assert_eq!(error.kind(), BindingGraphErrorKind::InvalidDeclaration);
+        assert!(error.ids().contains(&"foreign.box.secret".to_string()));
+
+        let excluded = MemberSelection::Fields(&[("public", MemberSelection::Scalar)]);
+        assert!(verify_descendant(excluded).is_ok());
+    }
+
+    #[test]
+    fn protected_name_inventory_lists_hidden_and_unknown_names_without_values_or_indices() {
+        use crate::inventory::ProtectedPathSegment::{Array, Key};
+        use rcode_core::ConfigValue;
+
+        const DOC_FIELD: FieldKey = FieldKey::new("doc");
+        const DOC_PATH: FieldPath = FieldPath::new(&["inventory", "doc"]);
+        const DOC_FACT: FactKey<usize> = FactKey::new("test.inventory.doc");
+        const ROLES_FIELD: FieldKey = FieldKey::new("roles");
+        const ROLES_PATH: FieldPath = FieldPath::new(&["inventory", "roles"]);
+        const ROLES_FACT: FactKey<usize> = FactKey::new("test.inventory.roles");
+        const INTERNAL_FIELD: FieldKey = FieldKey::new("internal");
+        const INTERNAL_PATH: FieldPath = FieldPath::new(&["inventory", "internal"]);
+        const INTERNAL_FACT: FactKey<usize> = FactKey::new("test.inventory.internal");
+        const LEGACY_FIELD: FieldKey = FieldKey::new("legacy_token");
+        const LEGACY_PATH: FieldPath = FieldPath::new(&["inventory", "legacy_token"]);
+        const LEGACY_FACT: FactKey<usize> = FactKey::new("test.inventory.legacy");
+        const OPAQUE_FIELD: FieldKey = FieldKey::new("opaque");
+        const OPAQUE_PATH: FieldPath = FieldPath::new(&["inventory", "opaque"]);
+        const OPAQUE_FACT: FactKey<usize> = FactKey::new("test.inventory.opaque");
+        const DOC_SELECTION: MemberSelection = MemberSelection::Fields(&[
+            ("public", MemberSelection::Scalar),
+            ("secret", MemberSelection::Hidden),
+            (
+                "nested",
+                MemberSelection::Fields(&[
+                    ("visible", MemberSelection::Scalar),
+                    ("hidden_absent", MemberSelection::Hidden),
+                ]),
+            ),
+            (
+                "items",
+                MemberSelection::Array(&MemberSelection::Fields(&[
+                    ("id", MemberSelection::Scalar),
+                    ("secret", MemberSelection::Hidden),
+                ])),
+            ),
+            (
+                "providers",
+                MemberSelection::Map(&MemberSelection::Fields(&[
+                    ("kind", MemberSelection::Scalar),
+                    ("api_key", MemberSelection::Hidden),
+                    (
+                        "prompt_cache",
+                        MemberSelection::Fields(&[
+                            ("scope", MemberSelection::Hidden),
+                            ("explicit_writes", MemberSelection::Scalar),
+                        ]),
+                    ),
+                ])),
+            ),
+            ("hidden_bytes", MemberSelection::Hidden),
+        ]);
+        const ROLES_SCHEMA: MemberSelection = MemberSelection::Fields(&[(
+            "worker",
+            MemberSelection::Fields(&[("model", MemberSelection::Scalar)]),
+        )]);
+
+        let registry = BindingRegistry::new();
+        let registration = registry.register_owner(owner(
+            "inventory",
+            "inventory",
+            vec![
+                declared_field(
+                    DOC_FIELD,
+                    DOC_PATH,
+                    DOC_FACT.id(),
+                    DisclosurePolicy::OwnerSafeProjection,
+                ),
+                declared_field(
+                    ROLES_FIELD,
+                    ROLES_PATH,
+                    ROLES_FACT.id(),
+                    DisclosurePolicy::OwnerSafeProjection,
+                ),
+                declared_field(
+                    INTERNAL_FIELD,
+                    INTERNAL_PATH,
+                    INTERNAL_FACT.id(),
+                    DisclosurePolicy::Withhold,
+                ),
+                declared_field(
+                    LEGACY_FIELD,
+                    LEGACY_PATH,
+                    LEGACY_FACT.id(),
+                    DisclosurePolicy::OwnerSafeProjection,
+                )
+                .with_protected_name(),
+                declared_field(
+                    OPAQUE_FIELD,
+                    OPAQUE_PATH,
+                    OPAQUE_FACT.id(),
+                    DisclosurePolicy::OwnerSafeProjection,
+                )
+                .with_protected_subtree(),
+            ],
+        ));
+        let compute: Compute<usize> = pure_compute;
+        for fact in [
+            DOC_FACT,
+            ROLES_FACT,
+            INTERNAL_FACT,
+            LEGACY_FACT,
+            OPAQUE_FACT,
+        ] {
+            registration
+                .register_fact(FactDeclaration::new(
+                    fact,
+                    ConfigResolutionContext::new(None),
+                    [],
+                    [],
+                    compute,
+                ))
+                .unwrap();
+        }
+        registration
+            .register_presentation(
+                PresentationDeclaration::new(
+                    PresentationKey::new("inventory.doc", DOC_PATH),
+                    "show selected doc members",
+                    [],
+                    [],
+                )
+                .with_member_selection(DOC_SELECTION),
+            )
+            .unwrap();
+        registration
+            .register_presentation(
+                PresentationDeclaration::new(
+                    PresentationKey::new("inventory.roles", ROLES_PATH),
+                    "show roles with known members",
+                    [ROLES_FACT.id()],
+                    [ROLES_FIELD],
+                )
+                .with_member_schema(ROLES_SCHEMA),
+            )
+            .unwrap();
+        registration
+            .register_presentation(PresentationDeclaration::new(
+                PresentationKey::new("inventory.legacy", LEGACY_PATH),
+                "show protected legacy name",
+                [LEGACY_FACT.id()],
+                [LEGACY_FIELD],
+            ))
+            .unwrap();
+        let graph = registry.verify().unwrap();
+
+        let map = |entries: Vec<(&str, ConfigValue)>| -> ConfigDocument {
+            let mut object = ConfigDocument::new();
+            for (key, value) in entries {
+                object.insert(key.to_string(), value);
+            }
+            object
+        };
+        let document = map(vec![
+            (
+                "inventory",
+                ConfigValue::Object(map(vec![
+                    (
+                        "doc",
+                        ConfigValue::Object(map(vec![
+                            ("public", ConfigValue::String("ok".to_string())),
+                            ("secret", ConfigValue::String("SECRET-SENTINEL".to_string())),
+                            (
+                                "nested",
+                                ConfigValue::Object(map(vec![
+                                    ("visible", ConfigValue::String("visible".to_string())),
+                                    (
+                                        "weird",
+                                        ConfigValue::String("UNKNOWN-NESTED".to_string()),
+                                    ),
+                                ])),
+                            ),
+                            (
+                                "items",
+                                ConfigValue::Array(vec![
+                                    ConfigValue::Object(map(vec![
+                                        ("id", ConfigValue::String("a".to_string())),
+                                        (
+                                            "extra_item",
+                                            ConfigValue::String("UNKNOWN-ITEM".to_string()),
+                                        ),
+                                    ])),
+                                    ConfigValue::Object(map(vec![(
+                                        "id",
+                                        ConfigValue::String("b".to_string()),
+                                    )])),
+                                ]),
+                            ),
+                            (
+                                "providers",
+                                ConfigValue::Object(map(vec![
+                                    (
+                                        "alpha",
+                                        ConfigValue::Object(map(vec![
+                                            ("kind", ConfigValue::String("x".to_string())),
+                                            (
+                                                "custom",
+                                                ConfigValue::String("UNKNOWN-PROVIDER".to_string()),
+                                            ),
+                                        ])),
+                                    ),
+                                    ("beta", ConfigValue::Object(map(vec![]))),
+                                ])),
+                            ),
+                            (
+                                "hidden_bytes",
+                                ConfigValue::Object(map(vec![(
+                                    "nested",
+                                    ConfigValue::String("SECRET-NESTED".to_string()),
+                                )])),
+                            ),
+                            (
+                                "unknown_under_doc",
+                                ConfigValue::Object(map(vec![(
+                                    "deep",
+                                    ConfigValue::String("UNKNOWN-DEEP".to_string()),
+                                )])),
+                            ),
+                        ])),
+                    ),
+                    (
+                        "roles",
+                        ConfigValue::Object(map(vec![(
+                            "worker",
+                            ConfigValue::Object(map(vec![
+                                ("model", ConfigValue::String("gpt".to_string())),
+                                (
+                                    "unknown_role_field",
+                                    ConfigValue::String("ROLE-SECRET".to_string()),
+                                ),
+                            ])),
+                        )])),
+                    ),
+                    (
+                        "internal",
+                        ConfigValue::Object(map(vec![(
+                            "dependency",
+                            ConfigValue::String("INTERNAL-SECRET".to_string()),
+                        )])),
+                    ),
+                    (
+                        "legacy_token",
+                        ConfigValue::String("LEGACY-SECRET".to_string()),
+                    ),
+                    (
+                        "opaque",
+                        ConfigValue::Object(map(vec![(
+                            "nested",
+                            ConfigValue::String("OPAQUE-SECRET".to_string()),
+                        )])),
+                    ),
+                ])),
+            ),
+            (
+                "unknown_section",
+                ConfigValue::Object(map(vec![
+                    (
+                        "secret",
+                        ConfigValue::String("TOP-SECRET".to_string()),
+                    ),
+                    (
+                        "nested",
+                        ConfigValue::Object(map(vec![(
+                            "deeper",
+                            ConfigValue::String("DEEPER-SECRET".to_string()),
+                        )])),
+                    ),
+                    (
+                        "items",
+                        ConfigValue::Array(vec![ConfigValue::Object(map(vec![(
+                            "array_secret",
+                            ConfigValue::String("UNKNOWN-ARRAY-SECRET".to_string()),
+                        )]))]),
+                    ),
+                ])),
+            ),
+        ]);
+
+        let entries = graph.inventory_entries(Some(&document));
+        let key = |value: &str| Key(value.to_string());
+        let has = |segments: Vec<crate::inventory::ProtectedPathSegment>| {
+            entries.contains(&ProtectedEntry::new(segments, false))
+        };
+        assert!(has(vec![key("inventory"), key("doc"), key("secret")]));
+        assert!(has(vec![
+            key("inventory"),
+            key("doc"),
+            key("nested"),
+            key("hidden_absent"),
+        ]));
+        assert!(has(vec![
+            key("inventory"),
+            key("doc"),
+            key("nested"),
+            key("weird"),
+        ]));
+        assert!(has(vec![key("inventory"), key("doc"), key("hidden_bytes")]));
+        assert!(!has(vec![
+            key("inventory"),
+            key("doc"),
+            key("hidden_bytes"),
+            key("nested"),
+        ]));
+        assert!(has(vec![
+            key("inventory"),
+            key("doc"),
+            key("items"),
+            Array,
+            key("secret"),
+        ]));
+        assert!(has(vec![
+            key("inventory"),
+            key("doc"),
+            key("items"),
+            Array,
+            key("extra_item"),
+        ]));
+        assert!(has(vec![
+            key("inventory"),
+            key("doc"),
+            key("providers"),
+            key("alpha"),
+            key("api_key"),
+        ]));
+        assert!(has(vec![
+            key("inventory"),
+            key("doc"),
+            key("providers"),
+            key("alpha"),
+            key("prompt_cache"),
+            key("scope"),
+        ]));
+        assert!(has(vec![
+            key("inventory"),
+            key("doc"),
+            key("providers"),
+            key("beta"),
+            key("api_key"),
+        ]));
+        assert!(has(vec![
+            key("inventory"),
+            key("doc"),
+            key("providers"),
+            key("beta"),
+            key("prompt_cache"),
+            key("scope"),
+        ]));
+        assert!(has(vec![
+            key("inventory"),
+            key("doc"),
+            key("providers"),
+            key("alpha"),
+            key("custom"),
+        ]));
+        assert!(has(vec![key("inventory"), key("doc"), key("unknown_under_doc")]));
+        assert!(has(vec![
+            key("inventory"),
+            key("doc"),
+            key("unknown_under_doc"),
+            key("deep"),
+        ]));
+        assert!(has(vec![key("unknown_section")]));
+        assert!(has(vec![key("unknown_section"), key("secret")]));
+        assert!(has(vec![key("unknown_section"), key("nested")]));
+        assert!(has(vec![
+            key("unknown_section"),
+            key("nested"),
+            key("deeper"),
+        ]));
+        assert!(has(vec![key("unknown_section"), key("items")]));
+        assert!(has(vec![
+            key("unknown_section"),
+            key("items"),
+            Array,
+            key("array_secret"),
+        ]));
+        assert!(has(vec![
+            key("inventory"),
+            key("roles"),
+            key("worker"),
+            key("unknown_role_field"),
+        ]));
+        assert!(!has(vec![
+            key("inventory"),
+            key("roles"),
+            key("worker"),
+            key("model"),
+        ]));
+        assert!(has(vec![key("inventory"), key("legacy_token")]));
+        assert!(entries.contains(&ProtectedEntry::new(
+            vec![key("inventory"), key("opaque")],
+            true,
+        )));
+        assert!(entries.iter().all(|entry| {
+            let keys: Vec<_> = entry.path.keys().collect();
+            entry.subtree == (keys == vec!["inventory", "opaque"])
+        }));
+        assert!(!entries.iter().any(|entry| {
+            entry
+                .path
+                .keys()
+                .collect::<Vec<_>>()
+                .starts_with(&["inventory", "opaque", "nested"])
+        }));
+        assert!(!entries.iter().any(|entry| {
+            entry
+                .path
+                .keys()
+                .collect::<Vec<_>>()
+                .starts_with(&["inventory", "internal"])
+        }));
+        assert!(entries.iter().all(|entry| {
+            entry
+                .path
+                .segments()
+                .iter()
+                .all(|segment| match segment {
+                    Array => true,
+                    Key(name) => name.as_str() != "0" && name.as_str() != "1",
+                })
+        }));
+        let array_secret_count = entries
+            .iter()
+            .filter(|entry| {
+                entry.path.keys().collect::<Vec<_>>()
+                    == vec!["inventory", "doc", "items", "secret"]
+            })
+            .count();
+        assert_eq!(array_secret_count, 1);
+        let debug = format!("{entries:?}");
+        for sentinel in [
+            "SECRET-SENTINEL",
+            "SECRET-NESTED",
+            "UNKNOWN-NESTED",
+            "UNKNOWN-ITEM",
+            "UNKNOWN-PROVIDER",
+            "UNKNOWN-DEEP",
+            "ROLE-SECRET",
+            "INTERNAL-SECRET",
+            "LEGACY-SECRET",
+            "OPAQUE-SECRET",
+            "TOP-SECRET",
+            "DEEPER-SECRET",
+            "UNKNOWN-ARRAY-SECRET",
+        ] {
+            assert!(!debug.contains(sentinel));
+        }
+
+        let static_entries = graph.inventory_entries(None);
+        let has_static = |segments: Vec<crate::inventory::ProtectedPathSegment>| {
+            static_entries.contains(&ProtectedEntry::new(segments, false))
+        };
+        assert!(has_static(vec![key("inventory"), key("doc"), key("secret")]));
+        assert!(has_static(vec![
+            key("inventory"),
+            key("doc"),
+            key("nested"),
+            key("hidden_absent"),
+        ]));
+        assert!(has_static(vec![key("inventory"), key("doc"), key("hidden_bytes")]));
+        assert!(has_static(vec![key("inventory"), key("legacy_token")]));
+        assert!(static_entries.contains(&ProtectedEntry::new(
+            vec![key("inventory"), key("opaque")],
+            true,
+        )));
+        assert!(!has_static(vec![
+            key("inventory"),
+            key("doc"),
+            key("providers"),
+            key("alpha"),
+            key("api_key"),
+        ]));
+        assert!(!has_static(vec![key("unknown_section")]));
+
+        let alpha_selector = vec![
+            "inventory".to_string(),
+            "doc".to_string(),
+            "providers".to_string(),
+            "alpha".to_string(),
+        ];
+        let selected_alpha = graph.select_inventory(Some(&document), &alpha_selector);
+        assert!(!selected_alpha.is_empty());
+        assert!(selected_alpha.iter().all(|entry| {
+            entry
+                .path
+                .keys()
+                .take(alpha_selector.len())
+                .eq(alpha_selector.iter().map(String::as_str))
+        }));
+        let array_selector = ["inventory", "doc", "items", "extra_item"]
+            .map(|segment| segment.to_string());
+        let selected_array = graph.select_inventory(Some(&document), &array_selector);
+        assert!(selected_array.iter().any(|entry| {
+            entry.path.segments().contains(&Array)
+                && entry.path.keys().last() == Some("extra_item")
+        }));
+    }
+
+    #[test]
+    fn member_schema_and_hidden_collision_validation_rejects_ambiguous_ownership() {
+        const TARGET_FIELD: FieldKey = FieldKey::new("providers");
+        const TARGET_PATH: FieldPath = FieldPath::new(&["members", "providers"]);
+        const TARGET_FACT: FactKey<usize> = FactKey::new("test.members.providers");
+        const CHILD_FIELD: FieldKey = FieldKey::new("secret");
+        const CHILD_PATH: FieldPath = FieldPath::new(&["members", "providers", "secret"]);
+        const CHILD_FACT: FactKey<usize> = FactKey::new("test.members.providers.secret");
+        const KEY: PresentationKey = PresentationKey::new("members.providers", TARGET_PATH);
+
+        let verify = |fields: Vec<FieldDeclaration>, declaration: PresentationDeclaration| {
+            let has_child = fields.iter().any(|field| field.key == CHILD_FIELD);
+            let registry = BindingRegistry::new();
+            let registration =
+                registry.register_owner(owner("members", "members", fields));
+            registration
+                .register_fact(FactDeclaration::new(
+                    TARGET_FACT,
+                    ConfigResolutionContext::new(None),
+                    [],
+                    [],
+                    pure_compute,
+                ))
+                .unwrap();
+            if has_child {
+                registration
+                    .register_fact(FactDeclaration::new(
+                        CHILD_FACT,
+                        ConfigResolutionContext::new(None),
+                        [],
+                        [],
+                        pure_compute,
+                    ))
+                    .unwrap();
+            }
+            registration.register_presentation(declaration).unwrap();
+            registry.verify()
+        };
+        let target_field = || {
+            declared_field(
+                TARGET_FIELD,
+                TARGET_PATH,
+                TARGET_FACT.id(),
+                DisclosurePolicy::OwnerSafeProjection,
+            )
+        };
+        let child_field = || {
+            declared_field(
+                CHILD_FIELD,
+                CHILD_PATH,
+                CHILD_FACT.id(),
+                DisclosurePolicy::OwnerSafeProjection,
+            )
+        };
+
+        let error = verify(
+            vec![target_field(), child_field()],
+            PresentationDeclaration::new(KEY, "both selection and schema", [], [])
+                .with_member_selection(MemberSelection::Fields(&[(
+                    "secret",
+                    MemberSelection::Scalar,
+                )]))
+                .with_member_schema(MemberSelection::Fields(&[(
+                    "secret",
+                    MemberSelection::Scalar,
+                )])),
+        )
+        .err()
+        .unwrap();
+        assert_eq!(error.kind(), BindingGraphErrorKind::InvalidDeclaration);
+        assert!(error
+            .ids()
+            .contains(&"members.providers@members.providers".to_string()));
+
+        let error = verify(
+            vec![target_field(), child_field()],
+            PresentationDeclaration::new(KEY, "schema with hidden member", [], [])
+                .with_member_schema(MemberSelection::Fields(&[(
+                    "secret",
+                    MemberSelection::Hidden,
+                )])),
+        )
+        .err()
+        .unwrap();
+        assert_eq!(error.kind(), BindingGraphErrorKind::InvalidDeclaration);
+        assert!(error
+            .ids()
+            .contains(&"members.providers@members.providers".to_string()));
+
+        let error = verify(
+            vec![target_field(), child_field()],
+            PresentationDeclaration::new(KEY, "hidden collides with declared child", [], [])
+                .with_member_selection(MemberSelection::Fields(&[(
+                    "secret",
+                    MemberSelection::Hidden,
+                )])),
+        )
+        .err()
+        .unwrap();
+        assert_eq!(error.kind(), BindingGraphErrorKind::InvalidDeclaration);
+        assert!(error
+            .ids()
+            .contains(&"members.providers.secret".to_string()));
+
+        let error = verify(
+            vec![target_field(), child_field()],
+            PresentationDeclaration::new(KEY, "public child omitted from selection", [], [])
+                .with_member_selection(MemberSelection::Fields(&[(
+                    "public",
+                    MemberSelection::Scalar,
+                )])),
+        )
+        .err()
+        .unwrap();
+        assert_eq!(error.kind(), BindingGraphErrorKind::InvalidDeclaration);
+        assert!(error
+            .ids()
+            .contains(&"members.providers.secret".to_string()));
+    }
+
+    #[test]
+    fn ordinary_presentation_rejects_direct_and_transitive_protected_raw_closures() {
+        const PUBLIC_FIELD: FieldKey = FieldKey::new("public");
+        const PUBLIC_PATH: FieldPath = FieldPath::new(&["guard", "public"]);
+        const PUBLIC_FACT: FactKey<usize> = FactKey::new("test.guard.public");
+        const SECRET_FIELD: FieldKey = PROTECTED_RAW_FIELD;
+        const SECRET_PATH: FieldPath = FieldPath::new(&["guard", "secret"]);
+        const SECRET_FACT: FactKey<usize> = FactKey::new("test.guard.secret");
+        const TRANSITIVE_FACT: FactKey<usize> = FactKey::new("test.guard.transitive");
+        const KEY: PresentationKey = PresentationKey::new("guard.public", PUBLIC_PATH);
+
+        let build = |transitive: bool, include_presentation: bool| {
+            let registry = BindingRegistry::new();
+            let registration = registry.register_owner(owner(
+                "guard",
+                "guard",
+                vec![
+                    declared_field(
+                        PUBLIC_FIELD,
+                        PUBLIC_PATH,
+                        PUBLIC_FACT.id(),
+                        DisclosurePolicy::OwnerSafeProjection,
+                    ),
+                    declared_field(
+                        SECRET_FIELD,
+                        SECRET_PATH,
+                        SECRET_FACT.id(),
+                        DisclosurePolicy::OwnerSafeProjection,
+                    )
+                    .with_protected_name(),
+                ],
+            ));
+            registration
+                .register_fact(FactDeclaration::new(
+                    PUBLIC_FACT,
+                    ConfigResolutionContext::new(None),
+                    [SECRET_FIELD],
+                    [],
+                    protected_raw_compute,
+                ))
+                .unwrap();
+            registration
+                .register_fact(FactDeclaration::new(
+                    SECRET_FACT,
+                    ConfigResolutionContext::new(None),
+                    [],
+                    [],
+                    pure_compute,
+                ))
+                .unwrap();
+            if transitive {
+                registration
+                    .register_fact(FactDeclaration::new(
+                        TRANSITIVE_FACT,
+                        ConfigResolutionContext::new(None),
+                        [],
+                        [InputDeclaration::required(PUBLIC_FACT)],
+                        pure_compute,
+                    ))
+                    .unwrap();
+            }
+            if include_presentation {
+                registration
+                    .register_presentation(PresentationDeclaration::new(
+                        KEY,
+                        "show guarded public field",
+                        [if transitive {
+                            TRANSITIVE_FACT.id()
+                        } else {
+                            PUBLIC_FACT.id()
+                        }],
+                        [PUBLIC_FIELD],
+                    ))
+                    .unwrap();
+            }
+            (registration, registry.verify())
+        };
+
+        let (_, direct) = build(false, true);
+        let error = direct.err().unwrap();
+        assert_eq!(error.kind(), BindingGraphErrorKind::InvalidDeclaration);
+        assert!(error.ids().contains(&"guard.secret".to_string()));
+
+        let (_, transitive) = build(true, true);
+        let error = transitive.err().unwrap();
+        assert_eq!(error.kind(), BindingGraphErrorKind::InvalidDeclaration);
+        assert!(error.ids().contains(&"guard.secret".to_string()));
+
+        let (registration, verified) = build(false, false);
+        let graph = verified.unwrap();
+        let snapshot =
+            rcode_core::ConfigStore::new(ConfigDocument::new()).current();
+        let value = registration
+            .evaluation(&graph, snapshot)
+            .unwrap()
+            .get(&PUBLIC_FACT)
+            .unwrap();
+        assert_eq!(*value, 7);
+    }
+
+    #[test]
+    fn ordinary_presentation_rejects_whole_parent_reads_over_protected_children() {
+        const TARGET_FIELD: FieldKey = FieldKey::new("public");
+        const TARGET_PATH: FieldPath = FieldPath::new(&["guard", "public"]);
+        const TARGET_FACT: FactKey<usize> = FactKey::new("test.guard.public");
+        const PARENT_FIELD: FieldKey = FieldKey::new("section");
+        const PARENT_PATH: FieldPath = FieldPath::new(&["guard", "section"]);
+        const PARENT_FACT: FactKey<usize> = FactKey::new("test.guard.section");
+        const PROTECTED_FIELD: FieldKey = FieldKey::new("secret");
+        const PROTECTED_PATH: FieldPath =
+            FieldPath::new(&["guard", "section", "secret"]);
+        const PROTECTED_FACT: FactKey<usize> = FactKey::new("test.guard.secret");
+        const KEY: PresentationKey = PresentationKey::new("guard.public", TARGET_PATH);
+        const PARENT_KEY: PresentationKey =
+            PresentationKey::new("guard.section", PARENT_PATH);
+
+        let verify = |protected_subtree: bool, read_parent: bool| {
+            let registry = BindingRegistry::new();
+            let protected = declared_field(
+                PROTECTED_FIELD,
+                PROTECTED_PATH,
+                PROTECTED_FACT.id(),
+                DisclosurePolicy::OwnerSafeProjection,
+            );
+            let protected = if protected_subtree {
+                protected.with_protected_subtree()
+            } else {
+                protected.with_protected_name()
+            };
+            let registration = registry.register_owner(owner(
+                "guard",
+                "guard",
+                vec![
+                    declared_field(
+                        TARGET_FIELD,
+                        TARGET_PATH,
+                        TARGET_FACT.id(),
+                        DisclosurePolicy::OwnerSafeProjection,
+                    ),
+                    declared_field(
+                        PARENT_FIELD,
+                        PARENT_PATH,
+                        PARENT_FACT.id(),
+                        DisclosurePolicy::OwnerSafeProjection,
+                    ),
+                    protected,
+                ],
+            ));
+            registration
+                .register_fact(FactDeclaration::new(
+                    TARGET_FACT,
+                    ConfigResolutionContext::new(None),
+                    [],
+                    [],
+                    pure_compute,
+                ))
+                .unwrap();
+            registration
+                .register_fact(FactDeclaration::new(
+                    PARENT_FACT,
+                    ConfigResolutionContext::new(None),
+                    [PARENT_FIELD],
+                    [],
+                    pure_compute,
+                ))
+                .unwrap();
+            registration
+                .register_fact(FactDeclaration::new(
+                    PROTECTED_FACT,
+                    ConfigResolutionContext::new(None),
+                    [],
+                    [],
+                    pure_compute,
+                ))
+                .unwrap();
+            registration
+                .register_presentation(PresentationDeclaration::new(
+                    KEY,
+                    "show guarded public field",
+                    [if read_parent {
+                        PARENT_FACT.id()
+                    } else {
+                        TARGET_FACT.id()
+                    }],
+                    [TARGET_FIELD],
+                ))
+                .unwrap();
+            registry.verify()
+        };
+
+        for protected_subtree in [false, true] {
+            let error = verify(protected_subtree, true).err().unwrap();
+            assert_eq!(error.kind(), BindingGraphErrorKind::InvalidDeclaration);
+            assert!(error.ids().contains(&"guard.section".to_string()));
+            assert!(error
+                .ids()
+                .contains(&"guard.section.secret".to_string()));
+            assert!(verify(protected_subtree, false).is_ok());
+        }
+
+        let verify_member = |protected_subtree: bool| {
+            let registry = BindingRegistry::new();
+            let protected = declared_field(
+                PROTECTED_FIELD,
+                PROTECTED_PATH,
+                PROTECTED_FACT.id(),
+                DisclosurePolicy::OwnerSafeProjection,
+            );
+            let protected = if protected_subtree {
+                protected.with_protected_subtree()
+            } else {
+                protected.with_protected_name()
+            };
+            let registration = registry.register_owner(owner(
+                "guard",
+                "guard",
+                vec![
+                    declared_field(
+                        PARENT_FIELD,
+                        PARENT_PATH,
+                        PARENT_FACT.id(),
+                        DisclosurePolicy::OwnerSafeProjection,
+                    ),
+                    protected,
+                ],
+            ));
+            registration
+                .register_fact(FactDeclaration::new(
+                    PARENT_FACT,
+                    ConfigResolutionContext::new(None),
+                    [],
+                    [],
+                    pure_compute,
+                ))
+                .unwrap();
+            registration
+                .register_fact(FactDeclaration::new(
+                    PROTECTED_FACT,
+                    ConfigResolutionContext::new(None),
+                    [],
+                    [],
+                    pure_compute,
+                ))
+                .unwrap();
+            registration
+                .register_presentation(
+                    PresentationDeclaration::new(PARENT_KEY, "show selected members", [], [])
+                        .with_member_selection(MemberSelection::Fields(&[(
+                            "public",
+                            MemberSelection::Scalar,
+                        )])),
+                )
+                .unwrap();
+            registry.verify()
+        };
+        assert!(verify_member(false).is_ok());
+        assert!(verify_member(true).is_ok());
+    }
+
+    #[test]
+    fn member_selection_is_hidden_masks_only_hidden_and_recursive_collections() {
+        const HIDDEN: MemberSelection = MemberSelection::Hidden;
+        const MASKED_MAP: MemberSelection = MemberSelection::Map(&MemberSelection::Hidden);
+        const MASKED_ARRAY: MemberSelection =
+            MemberSelection::Array(&MemberSelection::Map(&MemberSelection::Hidden));
+        const FIELDS_WITH_HIDDEN: MemberSelection =
+            MemberSelection::Fields(&[("secret", MemberSelection::Hidden)]);
+        const MAP_OF_FIELDS: MemberSelection =
+            MemberSelection::Map(&MemberSelection::Fields(&[(
+                "secret",
+                MemberSelection::Hidden,
+            )]));
+
+        assert!(HIDDEN.is_hidden());
+        assert!(MASKED_MAP.is_hidden());
+        assert!(MASKED_ARRAY.is_hidden());
+        assert!(!MemberSelection::Scalar.is_hidden());
+        assert!(!FIELDS_WITH_HIDDEN.is_hidden());
+        assert!(!MAP_OF_FIELDS.is_hidden());
+    }
 }
 
 
@@ -2598,6 +4121,145 @@ fn presentation_description_is_valid(description: &str) -> bool {
         && !description.chars().any(|character| {
             character.is_control() || matches!(character, '\u{2028}' | '\u{2029}')
         })
+}
+
+fn member_selection_is_valid(selection: MemberSelection) -> bool {
+    match selection {
+        MemberSelection::Scalar | MemberSelection::Hidden => true,
+        MemberSelection::Fields(fields) => {
+            !fields.is_empty()
+                && fields.iter().enumerate().all(|(index, (name, child))| {
+                    !name.is_empty()
+                        && !fields[..index]
+                            .iter()
+                            .any(|(earlier, _)| earlier == name)
+                        && member_selection_is_valid(*child)
+                })
+        }
+        MemberSelection::Map(child) | MemberSelection::Array(child) => {
+            member_selection_is_valid(*child)
+        }
+    }
+}
+
+fn member_selection_contains_hidden(selection: MemberSelection) -> bool {
+    match selection {
+        MemberSelection::Hidden => true,
+        MemberSelection::Scalar => false,
+        MemberSelection::Fields(fields) => fields
+            .iter()
+            .any(|(_, child)| member_selection_contains_hidden(*child)),
+        MemberSelection::Map(child) | MemberSelection::Array(child) => {
+            member_selection_contains_hidden(*child)
+        }
+    }
+}
+
+fn member_selection_reaches(selection: MemberSelection, segments: &[&str]) -> bool {
+    match selection {
+        MemberSelection::Scalar | MemberSelection::Hidden => true,
+        MemberSelection::Fields(fields) => {
+            if segments.is_empty() {
+                return true;
+            }
+            fields.iter().any(|(name, child)| {
+                *name == segments[0] && member_selection_reaches(*child, &segments[1..])
+            })
+        }
+        MemberSelection::Map(child) | MemberSelection::Array(child) => {
+            if segments.is_empty() {
+                return true;
+            }
+            member_selection_reaches(*child, &segments[1..])
+        }
+    }
+}
+
+fn member_selection_hidden_reaches(selection: MemberSelection, segments: &[&str]) -> bool {
+    match selection {
+        MemberSelection::Hidden => true,
+        MemberSelection::Scalar => false,
+        MemberSelection::Fields(fields) => {
+            if segments.is_empty() {
+                return false;
+            }
+            fields.iter().any(|(name, child)| {
+                *name == segments[0]
+                    && member_selection_hidden_reaches(*child, &segments[1..])
+            })
+        }
+        MemberSelection::Map(child) | MemberSelection::Array(child) => {
+            if segments.is_empty() {
+                return false;
+            }
+            member_selection_hidden_reaches(*child, &segments[1..])
+        }
+    }
+}
+
+fn field_is_independently_hidden(field: &FieldDeclaration) -> bool {
+    field.disclosure == DisclosurePolicy::Withhold
+        || field.protected_name
+        || field.protected_subtree
+}
+
+fn field_path_is_independently_protected(owners: &[OwnerRecord], path: FieldPath) -> bool {
+    let segments = path.segments();
+    owners.iter().any(|owner| {
+        owner.declaration.fields.iter().any(|field| {
+            (field.protected_subtree && segments.starts_with(field.path.segments()))
+                || (field.protected_name && field.path == path)
+        })
+    })
+}
+
+fn field_path_overlaps_independently_protected(
+    owners: &[OwnerRecord],
+    path: FieldPath,
+) -> Option<FieldPath> {
+    let segments = path.segments();
+    for owner in owners {
+        for field in &owner.declaration.fields {
+            if !field_is_independently_hidden(field) {
+                continue;
+            }
+            let protected_segments = field.path.segments();
+            if segments.starts_with(protected_segments)
+                || protected_segments.starts_with(segments)
+            {
+                return Some(field.path);
+            }
+        }
+    }
+    None
+}
+
+fn field_has_withheld_ancestor(owners: &[OwnerRecord], field: &FieldDeclaration) -> bool {
+    let segments = field.path.segments();
+    owners.iter().any(|owner| {
+        owner.declaration.fields.iter().any(|candidate| {
+            candidate.disclosure == DisclosurePolicy::Withhold
+                && candidate.path.segments().len() < segments.len()
+                && segments.starts_with(candidate.path.segments())
+        })
+    })
+}
+
+fn presentation_only_public_descendant(
+    owners: &[OwnerRecord],
+    field: &FieldDeclaration,
+) -> bool {
+    field.disclosure != DisclosurePolicy::Withhold && field_has_withheld_ancestor(owners, field)
+}
+
+fn member_only_presentation_target(
+    presentation: &PresentationDeclaration,
+    target: &FieldDeclaration,
+) -> bool {
+    presentation.member_selection.is_some()
+        && !field_is_independently_hidden(target)
+        && presentation.fact_roots.is_empty()
+        && presentation.field_roots.iter().all(|root| *root == target.key)
 }
 
 fn input_syntax_is_valid(syntax: InputSyntax) -> bool {

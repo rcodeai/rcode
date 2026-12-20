@@ -38,6 +38,8 @@ const MAX_MESSAGES_DEFAULT: FactKey<Option<usize>> =
 const FSYNC_VALUE: FactKey<bool> = FactKey::new("session_store.fsync_on_append.final");
 
 const BACKEND_PRESENTATION: PresentationKey = PresentationKey::new("session_store.backend", BACKEND_PATH);
+const DATA_DIR_PRESENTATION: PresentationKey =
+    PresentationKey::new("session_store.data_dir", DATA_DIR_PATH);
 const MAX_MESSAGES_PRESENTATION: PresentationKey =
     PresentationKey::new("session_store.max_messages_per_context", MAX_MESSAGES_PATH);
 const FSYNC_PRESENTATION: PresentationKey = PresentationKey::new("session_store.fsync_on_append", FSYNC_PATH);
@@ -108,6 +110,15 @@ impl OwnerBindings {
             )
             .with_syntax(InputSyntax::Enum(&["memory", "jsonl"])),
         )?;
+        registration.register_presentation(
+            PresentationDeclaration::new(
+                DATA_DIR_PRESENTATION,
+                "set the base directory for JSONL session files",
+                [DATA_DIR_VALUE.id(), DATA_DIR_DEFAULT.id()],
+                [DATA_DIR_FIELD],
+            )
+            .with_syntax(InputSyntax::String),
+        )?;
         registration.register_presentation(PresentationDeclaration::new(
             MAX_MESSAGES_PRESENTATION,
             "limit retained messages in each agent history",
@@ -170,7 +181,22 @@ impl OwnerBindings {
     fn project_item(&self, payload: &mut ConfigPresentationPayload) -> CoreResult<()> {
         let key = *payload.request().metadata.key();
         if payload.is_default_only() {
-            if key == MAX_MESSAGES_PRESENTATION {
+            if key == DATA_DIR_PRESENTATION {
+                let Some(default) = payload.evaluation(
+                    &self.registration,
+                    &DATA_DIR_PRESENTATION,
+                    &DATA_DIR_DEFAULT,
+                )? else {
+                    return Ok(());
+                };
+                payload.push(
+                    &self.registration,
+                    PresentationRow::default_only(
+                        DATA_DIR_PRESENTATION,
+                        Some(project_data_dir(default.as_ref())),
+                    ),
+                )?;
+            } else if key == MAX_MESSAGES_PRESENTATION {
                 let Some(default) = payload.evaluation(
                     &self.registration,
                     &MAX_MESSAGES_PRESENTATION,
@@ -206,6 +232,29 @@ impl OwnerBindings {
                 Disclosure::Known(SafeDisplayValue::string(text)),
                 Disclosure::Known(ApplyTiming::Restart),
                 source_for(payload, &BACKEND_FIELD)?,
+            );
+            payload.push(&self.registration, row)?;
+        } else if key == DATA_DIR_PRESENTATION {
+            let Some(value) = payload.evaluation(
+                &self.registration,
+                &DATA_DIR_PRESENTATION,
+                &DATA_DIR_VALUE,
+            )? else {
+                return Ok(());
+            };
+            let Some(default) = payload.evaluation(
+                &self.registration,
+                &DATA_DIR_PRESENTATION,
+                &DATA_DIR_DEFAULT,
+            )? else {
+                return Ok(());
+            };
+            let row = PresentationRow::new(
+                DATA_DIR_PRESENTATION,
+                Disclosure::Known(Some(project_data_dir(default.as_ref()))),
+                Disclosure::Known(project_data_dir(value.as_ref())),
+                Disclosure::Known(ApplyTiming::Restart),
+                source_for(payload, &DATA_DIR_FIELD)?,
             );
             payload.push(&self.registration, row)?;
         } else if key == MAX_MESSAGES_PRESENTATION {
@@ -291,10 +340,9 @@ fn owner_declaration() -> OwnerDeclaration {
                     comparator_id: DATA_DIR_COMPARATOR_ID,
                     comparator: data_dir_comparator,
                 }),
-                DisclosurePolicy::Withhold,
+                DisclosurePolicy::OwnerSafeProjection,
                 PersistenceSensitivity::Sensitive,
-            )
-            .with_protected_name(),
+            ),
             FieldDeclaration::new(
                 MAX_MESSAGES_FIELD,
                 MAX_MESSAGES_PATH,
@@ -405,6 +453,13 @@ fn source_for(
 fn project_limit(value: Option<usize>) -> SafeDisplayValue {
     match value {
         Some(limit) => SafeDisplayValue::integer(limit as u64),
+        None => SafeDisplayValue::absent(),
+    }
+}
+
+fn project_data_dir(value: &Option<PathBuf>) -> SafeDisplayValue {
+    match value {
+        Some(path) => SafeDisplayValue::string(path.to_string_lossy().into_owned()),
         None => SafeDisplayValue::absent(),
     }
 }

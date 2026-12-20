@@ -6,8 +6,8 @@ use super::{
 use rcode_config_contract::{
     ApplyTiming, BindingGraph, BindingGraphError, BindingRegistry, Candidate, Compute,
     ConfigPresentationPayload, DeclaredInputs, Disclosure, DisclosurePolicy, FactDeclaration,
-    FactKey, FieldAbsent, FieldDeclaration, FieldKey, FieldNull, FieldPath, OwnerDeclaration,
-    OwnerRegistration, PartialSection, PersistenceSensitivity, PresentationBatch,
+    FactKey, FieldAbsent, FieldDeclaration, FieldKey, FieldNull, FieldPath, MemberSelection,
+    OwnerDeclaration, OwnerRegistration, PartialSection, PersistenceSensitivity, PresentationBatch,
     PresentationDeclaration,
     PresentationKey, PresentationRow, SafeDisplayValue, SectionAbsent, SectionNull, UnknownFields,
     CONFIG_CONTRACT_PRESENTATION,
@@ -79,6 +79,30 @@ const MAX_REQUESTS_PER_SECOND_PRESENTATION: PresentationKey = PresentationKey::n
 );
 const MAX_REQUEST_BURST_PRESENTATION: PresentationKey =
     PresentationKey::new("frontend.daemon.max_request_burst", MAX_REQUEST_BURST_PATH);
+const TRANSPORT_PRESENTATION: PresentationKey =
+    PresentationKey::new("frontend.daemon.transport", TRANSPORT_PATH);
+const SCHEDULES_PRESENTATION: PresentationKey =
+    PresentationKey::new("frontend.daemon.schedules", SCHEDULES_PATH);
+
+#[cfg(unix)]
+const TRANSPORT_MEMBER_SCHEMA: MemberSelection = MemberSelection::Fields(&[
+    ("type", MemberSelection::Scalar),
+    ("path", MemberSelection::Scalar),
+    ("port", MemberSelection::Scalar),
+]);
+#[cfg(not(unix))]
+const TRANSPORT_MEMBER_SCHEMA: MemberSelection = MemberSelection::Fields(&[
+    ("type", MemberSelection::Scalar),
+    ("port", MemberSelection::Scalar),
+]);
+const SCHEDULES_MEMBER_SCHEMA: MemberSelection =
+    MemberSelection::Array(&MemberSelection::Fields(&[
+        ("id", MemberSelection::Scalar),
+        ("session_id", MemberSelection::Scalar),
+        ("interval_secs", MemberSelection::Scalar),
+        ("prompt", MemberSelection::Scalar),
+        ("enabled", MemberSelection::Scalar),
+    ]));
 
 #[derive(Clone)]
 pub(crate) struct DaemonConfigBindings {
@@ -114,10 +138,9 @@ impl DaemonConfigBindings {
                         comparator_id: TRANSPORT_COMPARATOR_ID,
                         comparator: super::transport_comparator,
                     }),
-                    DisclosurePolicy::Withhold,
+                    DisclosurePolicy::OwnerSafeProjection,
                     PersistenceSensitivity::Sensitive,
-                )
-                .with_protected_name(),
+                ),
                 field_declaration(
                     MAX_CONNECTIONS_FIELD,
                     MAX_CONNECTIONS_PATH,
@@ -170,10 +193,9 @@ impl DaemonConfigBindings {
                     FieldAbsent::DefaultFact,
                     APPLY_SCHEDULES,
                     None,
-                    DisclosurePolicy::Withhold,
+                    DisclosurePolicy::OwnerSafeProjection,
                     PersistenceSensitivity::Sensitive,
-                )
-                .with_protected_name(),
+                ),
             ],
         ));
 
@@ -271,6 +293,20 @@ impl DaemonConfigBindings {
         )?;
 
         for declaration in [
+            PresentationDeclaration::new(
+                TRANSPORT_PRESENTATION,
+                "configure the daemon transport endpoint",
+                [TRANSPORT_FINAL.id(), TRANSPORT_DEFAULT.id()],
+                [TRANSPORT_FIELD],
+            )
+            .with_member_schema(TRANSPORT_MEMBER_SCHEMA),
+            PresentationDeclaration::new(
+                SCHEDULES_PRESENTATION,
+                "configure periodic daemon session triggers",
+                [SCHEDULES_FINAL.id(), SCHEDULES_DEFAULT.id()],
+                [SCHEDULES_FIELD],
+            )
+            .with_member_schema(SCHEDULES_MEMBER_SCHEMA),
             PresentationDeclaration::new(
                 MAX_CONNECTIONS_PRESENTATION,
                 "limit simultaneous daemon client connections",
@@ -582,6 +618,26 @@ fn present_daemon_config(
 ) -> CoreResult<()> {
     let key = *payload.request().metadata.key();
     match key.name() {
+        "frontend.daemon.transport" => push_scalar(
+            owner,
+            payload,
+            TRANSPORT_PRESENTATION,
+            TRANSPORT_FINAL,
+            TRANSPORT_DEFAULT,
+            TRANSPORT_FIELD,
+            APPLY_TRANSPORT,
+            project_transport,
+        )?,
+        "frontend.daemon.schedules" => push_scalar(
+            owner,
+            payload,
+            SCHEDULES_PRESENTATION,
+            SCHEDULES_FINAL,
+            SCHEDULES_DEFAULT,
+            SCHEDULES_FIELD,
+            APPLY_SCHEDULES,
+            project_schedules,
+        )?,
         "frontend.daemon.max_connections" => push_scalar(
             owner,
             payload,
@@ -678,4 +734,96 @@ fn project_usize(value: &usize) -> SafeDisplayValue {
 
 fn project_u32(value: &u32) -> SafeDisplayValue {
     SafeDisplayValue::integer(u64::from(*value))
+}
+
+fn project_transport(value: &DaemonTransport) -> SafeDisplayValue {
+    let mut entries = vec![("type".to_string(), SafeDisplayValue::string(match value {
+        DaemonTransport::StdioNdjson => "stdio_ndjson",
+        #[cfg(unix)]
+        DaemonTransport::UnixSocket { .. } => "unix_socket",
+        DaemonTransport::TcpLoopback { .. } => "tcp_loopback",
+    }))];
+    match value {
+        DaemonTransport::StdioNdjson => {}
+        #[cfg(unix)]
+        DaemonTransport::UnixSocket { path } => {
+            entries.push((
+                "path".to_string(),
+                SafeDisplayValue::string(path.to_string_lossy().into_owned()),
+            ));
+        }
+        DaemonTransport::TcpLoopback { port } => {
+            entries.push((
+                "port".to_string(),
+                SafeDisplayValue::integer(u64::from(*port)),
+            ));
+        }
+    }
+    SafeDisplayValue::inline_table(entries)
+}
+
+fn project_schedules(value: &Vec<ScheduledTrigger>) -> SafeDisplayValue {
+    SafeDisplayValue::array(
+        value
+            .iter()
+            .map(|trigger| {
+                SafeDisplayValue::inline_table(vec![
+                    (
+                        "id".to_string(),
+                        SafeDisplayValue::string(trigger.id.clone()),
+                    ),
+                    (
+                        "session_id".to_string(),
+                        SafeDisplayValue::string(trigger.session_id.clone()),
+                    ),
+                    (
+                        "interval_secs".to_string(),
+                        SafeDisplayValue::integer(trigger.interval_secs),
+                    ),
+                    (
+                        "prompt".to_string(),
+                        SafeDisplayValue::string(trigger.prompt.clone()),
+                    ),
+                    (
+                        "enabled".to_string(),
+                        SafeDisplayValue::boolean(trigger.enabled),
+                    ),
+                ])
+            })
+            .collect(),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        DaemonConfigBindings, SCHEDULES_MEMBER_SCHEMA, TRANSPORT_MEMBER_SCHEMA,
+    };
+    use rcode_config_contract::BindingRegistry;
+    use rcode_core::{ConfigDocument, ConfigResolutionContext, Scope};
+
+    #[test]
+    fn transport_and_schedules_declare_known_member_schemas() {
+        let scope = Scope::new_root(ConfigDocument::new());
+        let context = ConfigResolutionContext::new(None);
+        DaemonConfigBindings::register(&scope, &context).expect("register daemon bindings");
+        let registry = scope
+            .service::<BindingRegistry>()
+            .expect("daemon binding registry");
+        let metadata = registry
+            .presentation_metadata()
+            .expect("verified daemon presentation metadata");
+        let find = |name: &str| {
+            metadata
+                .iter()
+                .find(|item| item.key().name() == name)
+                .expect("daemon presentation metadata")
+        };
+        let transport = find("frontend.daemon.transport");
+        assert_eq!(transport.member_schema(), Some(&TRANSPORT_MEMBER_SCHEMA));
+        assert!(transport.member_selection().is_none());
+        let schedules = find("frontend.daemon.schedules");
+        assert_eq!(schedules.member_schema(), Some(&SCHEDULES_MEMBER_SCHEMA));
+        assert!(schedules.member_selection().is_none());
+    }
 }

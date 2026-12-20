@@ -5,10 +5,11 @@
 //! sources or executes commands.
 
 use super::{
-    has_any_flag, lookup, mark_command_values, merge_object, remove_path, set_path,
-    FieldSourceEvidence, Lookup, SourceFlags, SourceKind, SourceLayer, SourceNode, NAMESPACE,
+    apply_environment_source_tree, has_any_flag, lookup, mark_command_values, merge_object,
+    prove_selection, remove_path, set_path, FieldSourceEvidence, Lookup, MemberProof, SourceFlags,
+    SourceLayer, SourceNode, NAMESPACE,
 };
-use rcode_config_contract::DeclaredField;
+use rcode_config_contract::{DeclaredField, MemberSelection};
 use rcode_core::ConfigDocument;
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -75,19 +76,34 @@ impl LowerReplay {
     ) -> Option<Vec<FieldSourceEvidence>> {
         let mut evidence = Vec::with_capacity(fields.len());
         for field in fields {
-            let segments: Vec<String> = field
-                .path()
-                .segments()
-                .iter()
-                .map(|segment| (*segment).to_string())
-                .collect();
-            let source = self.source_for_segments(&segments)?;
-            evidence.push(FieldSourceEvidence {
-                path: *field.path(),
-                source,
-            });
+            evidence.push(self.field_source(field)?);
         }
         Some(evidence)
+    }
+
+    /// Builds one field's source evidence from the reconstructed replay tree.
+    pub(super) fn field_source(&self, field: &DeclaredField) -> Option<FieldSourceEvidence> {
+        let segments: Vec<String> = field
+            .path()
+            .segments()
+            .iter()
+            .map(|segment| (*segment).to_string())
+            .collect();
+        let source = self.source_for_segments(&segments)?;
+        Some(FieldSourceEvidence {
+            path: *field.path(),
+            source,
+        })
+    }
+
+    /// Selection-scoped lower proof: excluded siblings and their taint do not participate.
+    pub(super) fn selected_proof(
+        &self,
+        path: &[String],
+        selection: &MemberSelection,
+        tainted: &BTreeSet<Vec<String>>,
+    ) -> Option<MemberProof> {
+        prove_selection(&self.root, path, selection, &[tainted])
     }
 
     fn source_for_segments(&self, segments: &[String]) -> Option<SourceFlags> {
@@ -107,11 +123,10 @@ impl LowerReplay {
 
 /// Replays strictly lower layers and reconstructs their source tree with exact assembly semantics.
 pub(super) fn replay_lower(layers: &[LayerRecord], cutoff: SourceLayer) -> LowerReplay {
-    let mut records: Vec<&LayerRecord> = layers
+    let records: Vec<&LayerRecord> = layers
         .iter()
         .filter(|record| record.layer.rank() < cutoff.rank())
         .collect();
-    records.sort_by_key(|record| record.layer.rank());
     let mut document = ConfigDocument::new();
     let mut root = BTreeMap::new();
     for record in records {
@@ -126,44 +141,20 @@ pub(super) fn replay_lower(layers: &[LayerRecord], cutoff: SourceLayer) -> Lower
                         set_value_replacing(&mut document, assignment, value);
                     }
                 }
-                for path in assignments.iter() {
-                    for length in 1..path.len() {
-                        let ancestor = &path[..length];
-                        let blocked = match lookup(&root, ancestor) {
-                            Lookup::Blocked => true,
-                            Lookup::Found(node) => {
-                                !matches!(&node.kind, SourceKind::Object(_))
-                            }
-                            Lookup::Missing => false,
-                        };
-                        if blocked {
-                            if let Some(value) = value_at_path(&document, ancestor) {
-                                set_path(
-                                    &mut root,
-                                    ancestor,
-                                    SourceNode::from_value(value, SourceLayer::Environment),
-                                );
-                            }
-                            break;
-                        }
-                    }
-                    if let Some(value) = value_at_path(&document, path) {
-                        set_path(
-                            &mut root,
-                            path,
-                            SourceNode::from_value(value, SourceLayer::Environment),
-                        );
-                    }
-                }
+                apply_environment_source_tree(&mut root, &document, assignments.as_ref());
             }
             LayerMode::SelectedPath { present } => {
-                let value = if *present {
-                    value_at_path(&record.document, &selectors_path())
+                if *present {
+                    if let Some(value) = value_at_path(&record.document, &selectors_path())
+                        .filter(|value| !value.is_null())
+                    {
+                        write_selected_path_value(&mut document, Some(value));
+                        sync_selected_path_source(&mut root, &document, record.layer);
+                    }
                 } else {
-                    None
-                };
-                write_selected_path_value(&mut document, value);
-                sync_selected_path_source(&mut root, &document, record.layer);
+                    write_selected_path_value(&mut document, None);
+                    sync_selected_path_source(&mut root, &document, record.layer);
+                }
             }
         }
     }

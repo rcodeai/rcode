@@ -46,6 +46,8 @@ const WATCH_ENABLED_PRESENTATION: PresentationKey =
     PresentationKey::new("config_loader.watch_enabled", WATCH_ENABLED_CONFIG_PATH);
 const DEBOUNCE_MS_PRESENTATION: PresentationKey =
     PresentationKey::new("config_loader.debounce_ms", DEBOUNCE_MS_CONFIG_PATH);
+const ENV_PREFIX_PRESENTATION: PresentationKey =
+    PresentationKey::new("config_loader.env_prefix", ENV_PREFIX_CONFIG_PATH);
 
 pub(super) fn register(
     registry: &BindingRegistry,
@@ -109,10 +111,9 @@ pub(super) fn register(
                 FieldNull::Reject,
                 ApplyTiming::OwnerDefined("next loader source build"),
                 None,
-                DisclosurePolicy::Withhold,
+                DisclosurePolicy::OwnerSafeProjection,
                 PersistenceSensitivity::Ordinary,
-            )
-            .with_protected_name(),
+            ),
         ],
     ));
 
@@ -197,6 +198,15 @@ pub(super) fn register(
         [DEBOUNCE_MS_DEFAULT.id(), DEBOUNCE_MS_VALUE.id()],
         [DEBOUNCE_MS_FIELD],
     ))?;
+    owner.register_presentation(
+        PresentationDeclaration::new(
+            ENV_PREFIX_PRESENTATION,
+            "set the environment variable prefix for configuration overrides",
+            [ENV_PREFIX_DEFAULT.id(), ENV_PREFIX_VALUE.id()],
+            [ENV_PREFIX_FIELD],
+        )
+        .with_syntax(InputSyntax::String),
+    )?;
 
     Ok(owner)
 }
@@ -349,6 +359,18 @@ fn present_payload(
                     PresentationRow::default_only(key, Some(SafeDisplayValue::integer(*default))),
                 )?;
             }
+            key if key == ENV_PREFIX_PRESENTATION => {
+                let Some(default) = payload.evaluation(owner, &key, &ENV_PREFIX_DEFAULT)? else {
+                    return Ok(());
+                };
+                payload.push(
+                    owner,
+                    PresentationRow::default_only(
+                        key,
+                        Some(SafeDisplayValue::string(default.as_str())),
+                    ),
+                )?;
+            }
             _ => {}
         }
         return Ok(());
@@ -357,6 +379,7 @@ fn present_payload(
         key if key == PATH_PRESENTATION => present_path(owner, payload)?,
         key if key == WATCH_ENABLED_PRESENTATION => present_watch_enabled(owner, payload)?,
         key if key == DEBOUNCE_MS_PRESENTATION => present_debounce_ms(owner, payload)?,
+        key if key == ENV_PREFIX_PRESENTATION => present_env_prefix(owner, payload)?,
         _ => {}
     }
     Ok(())
@@ -452,6 +475,36 @@ fn present_debounce_ms(
             Disclosure::Known(Some(SafeDisplayValue::integer(*default))),
             Disclosure::Known(SafeDisplayValue::integer(*effective)),
             Disclosure::Known(ApplyTiming::Immediate),
+            Disclosure::Known(source),
+        ),
+    )
+}
+
+
+fn present_env_prefix(
+    owner: &OwnerRegistration,
+    payload: &mut ConfigPresentationPayload,
+) -> CoreResult<()> {
+    let Some(default) =
+        payload.evaluation(owner, &ENV_PREFIX_PRESENTATION, &ENV_PREFIX_DEFAULT)?
+    else {
+        return Ok(());
+    };
+    let Some(effective) =
+        payload.evaluation(owner, &ENV_PREFIX_PRESENTATION, &ENV_PREFIX_VALUE)?
+    else {
+        return Ok(());
+    };
+    let Some(source) = evidence(payload, ENV_PREFIX_CONFIG_PATH) else {
+        return Ok(());
+    };
+    payload.push(
+        owner,
+        PresentationRow::new(
+            ENV_PREFIX_PRESENTATION,
+            Disclosure::Known(Some(SafeDisplayValue::string(default.as_str()))),
+            Disclosure::Known(SafeDisplayValue::string(effective.as_str())),
+            Disclosure::Known(ApplyTiming::OwnerDefined("next loader source build")),
             Disclosure::Known(source),
         ),
     )

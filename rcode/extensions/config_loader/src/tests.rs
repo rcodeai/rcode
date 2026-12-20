@@ -23,10 +23,10 @@ use rcode_config_contract::{
     ApplyTiming, BindingRegistry, Candidate, ConfigEditor, ConfigOverrides,
     ConfigPresentationPayload, DeclaredInputs, Disclosure, DisclosurePolicy, EditorError,
     FieldAbsent, FieldDeclaration, FieldKey, FieldNull, FieldPath, FactDeclaration, FactKey,
-    OwnerDeclaration, OwnerRegistration, OverrideOp, PartialSection, PersistenceSensitivity,
-    PresentationBatch, PresentationDeclaration, PresentationKey, PresentationRow,
-    SafeDisplayValue, SaveConfirmation, SaveOutcome, SaveWarning, SectionAbsent, SectionNull,
-    UnknownFields, CONFIG_CONTRACT_PRESENTATION,
+    InputSyntax, OwnerDeclaration, OwnerRegistration, OverrideOp, PartialSection,
+    PersistenceSensitivity, PresentationBatch, PresentationDeclaration, PresentationKey,
+    PresentationRow, SafeDisplayValue, SaveConfirmation, SaveOutcome, SaveWarning,
+    SectionAbsent, SectionNull, UnknownFields, CONFIG_CONTRACT_PRESENTATION,
 };
 use rcode_protocol::{
     ActivityStatus, OperationContext, OperationId, OperationIdIssuer, OperationReloader,
@@ -1133,6 +1133,27 @@ async fn configured_path_and_custom_environment_prefix_are_used() {
         .expect("deserialize loader settings")
         .expect("loader settings present");
     assert_eq!(loader.env_prefix, "MYAPP__");
+    let inspection = editor(&harness)
+        .inspect(Some("config_loader.env_prefix".to_string()))
+        .await
+        .expect("public env_prefix inspection");
+    assert_eq!(inspection.rows.len(), 1);
+    let row = &inspection.rows[0];
+    assert_eq!(row.key.name(), "config_loader.env_prefix");
+    assert_eq!(
+        row.default,
+        Disclosure::Known(Some(SafeDisplayValue::string("RCODE__")))
+    );
+    assert_eq!(
+        row.effective,
+        Disclosure::Known(SafeDisplayValue::string("MYAPP__"))
+    );
+    assert_eq!(
+        row.apply,
+        Disclosure::Known(ApplyTiming::OwnerDefined("next loader source build"))
+    );
+    assert_eq!(row.pending, Disclosure::Known(None));
+    assert!(matches!(&row.source, Disclosure::Known(_)));
 }
 
 #[tokio::test]
@@ -1175,6 +1196,21 @@ async fn empty_environment_prefix_disables_merging_and_excludes_secrets() {
         .expect("deserialize loader settings")
         .expect("loader settings present");
     assert!(loader.env_prefix.is_empty());
+    let inspection = editor(&harness)
+        .inspect(Some("config_loader.env_prefix".to_string()))
+        .await
+        .expect("empty env_prefix inspection");
+    assert_eq!(inspection.rows.len(), 1);
+    let row = &inspection.rows[0];
+    assert_eq!(
+        row.default,
+        Disclosure::Known(Some(SafeDisplayValue::string("RCODE__")))
+    );
+    assert_eq!(
+        row.effective,
+        Disclosure::Known(SafeDisplayValue::string(""))
+    );
+    assert_eq!(row.pending, Disclosure::Known(None));
 }
 
 #[tokio::test]
@@ -7199,6 +7235,7 @@ async fn complete_path_returns_only_safe_exact_static_owner_names() {
                 candidate.path,
                 candidate.key.name().to_string(),
                 candidate.description,
+                candidate.syntax,
             )
         })
         .collect::<Vec<_>>();
@@ -7208,16 +7245,25 @@ async fn complete_path_returns_only_safe_exact_static_owner_names() {
             ConfigPath::new(["config_loader", "debounce_ms"]).unwrap(),
             "config_loader.debounce_ms".to_string(),
             "coalesce file-change events before reloading",
+            None,
+        ),
+        (
+            ConfigPath::new(["config_loader", "env_prefix"]).unwrap(),
+            "config_loader.env_prefix".to_string(),
+            "set the environment variable prefix for configuration overrides",
+            Some(InputSyntax::String),
         ),
         (
             ConfigPath::new(["config_loader", "path"]).unwrap(),
             "config_loader.path".to_string(),
             "select the TOML configuration file",
+            Some(InputSyntax::String),
         ),
         (
             ConfigPath::new(["config_loader", "watch_enabled"]).unwrap(),
             "config_loader.watch_enabled".to_string(),
             "reload configuration automatically when the file changes",
+            Some(InputSyntax::Bool),
         ),
     ];
     assert_eq!(actual, expected);

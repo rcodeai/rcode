@@ -52,7 +52,6 @@ impl LoaderCore {
 
         let graph = verified_graph(scope)?;
         let metadata = graph.select_presentation_metadata(&selector);
-        let protected = graph.select_protected_entries(&selector);
 
         let selected = store.current();
         let (identity_matches, pending_paths) = store
@@ -63,32 +62,50 @@ impl LoaderCore {
                 )
             })
             .map_err(map_read_error)?;
-
         let accepted = if identity_matches {
             capture_matching_proof(self, &selected, &pending_paths)
         } else {
             None
         };
+        let protected = graph.select_inventory_filtered(
+            accepted.as_ref().map(|_| selected.document()),
+            &selector,
+            |path| {
+                accepted
+                    .as_ref()
+                    .is_some_and(|proof| proof.inventory_path_allowed(path))
+            },
+        );
 
         let selected_count = metadata.len();
+        let view = PresentationView::Effective;
         let mut entries = Vec::with_capacity(metadata.len());
         for metadata in metadata {
             let evidence = match accepted.as_ref().and_then(|proof| {
                 proof.evidence_for(&selected, &metadata, &pending_paths)
             }) {
-                Some(fields) => PresentationEvidence::from_exact_view(
-                    Arc::clone(&selected),
-                    EvidenceSet::new(
-                        fields,
-                        Some(PendingObservation::from_core_admission(
+                Some(fields) => {
+                    let pending = Some(PendingObservation::from_core_admission(
+                        Arc::clone(&selected),
+                        pending_paths.clone(),
+                    ));
+                    if metadata.member_selection().is_some() {
+                        PresentationEvidence::from_member_selection(
                             Arc::clone(&selected),
-                            pending_paths.clone(),
-                        )),
-                    ),
-                ),
+                            &metadata,
+                            view,
+                            fields,
+                            pending,
+                        )
+                    } else {
+                        PresentationEvidence::from_exact_view(
+                            Arc::clone(&selected),
+                            EvidenceSet::new(fields, pending),
+                        )
+                    }
+                }
                 None => PresentationEvidence::unknown(),
             };
-            let view = PresentationView::Effective;
             let input =
                 PresentationInput::from_selected_view(view, Arc::clone(&selected), evidence);
             let input = if let Some(proof) = accepted.as_ref() {
@@ -348,6 +365,218 @@ mod tests {
             Some(InspectionUnavailable::Withheld)
         ));
     }
+    #[tokio::test]
+    async fn inspect_inventory_uses_admitted_snapshot_names_and_selector() {
+        use rcode_config_contract::ProtectedPathSegment::Key;
+
+        let core = LoaderCore::new();
+        let initial = serde_json::json!({
+            "config_loader": {
+                "path": "active.toml",
+                "mystery": "SECRET-VALUE"
+            },
+            "unknown_root": {
+                "secret": "SECRET-CHILD",
+                "nested": {
+                    "deeper": "SECRET-DEEPER"
+                },
+                "items": [
+                    {"array_secret": "SECRET-ITEM"}
+                ]
+            }
+        })
+        .as_object()
+        .expect("configuration is an object")
+        .clone();
+        let scope = Scope::new_root(initial.clone());
+        let registry = Arc::new(BindingRegistry::new());
+        super::super::bindings::register(&registry, &ConfigResolutionContext::new(None))
+            .expect("register config presentations");
+        scope
+            .register_service::<BindingRegistry>(registry)
+            .expect("register binding registry");
+        scope
+            .hooks()
+            .register(&CONFIG_CONTRACT_PRESENTATION, 0, |_scope, _batch| {
+                Box::pin(async { Ok(HookOutcome::Continue) })
+            })
+            .expect("register presentation hook");
+        scope
+            .config_store()
+            .freeze_startup()
+            .expect("freeze test config store");
+        let selected = scope.config_store().current();
+        let mut provenance = CandidateProvenance::default();
+        provenance.merge_layer(&initial, SourceLayer::File);
+        provenance.matches_document(&initial);
+        let participation =
+            SnapshotParticipation::from_provenance(Arc::clone(&selected), &provenance);
+        {
+            let mut state = super::super::lock(&core.state);
+            state.scope = Some(scope.clone());
+            state.proof = Some(SnapshotProof::new(Arc::clone(&selected), provenance));
+            state.participation = Some(participation);
+        }
+
+        let inspection = core
+            .inspect_editor(&scope, None)
+            .await
+            .expect("inspect admitted inventory");
+        let segments = |entry: &rcode_config_contract::ProtectedEntry| {
+            entry.path.segments().to_vec()
+        };
+        assert!(inspection.protected.iter().any(|entry| {
+            segments(entry)
+                == vec![
+                    Key("config_loader".to_string()),
+                    Key("mystery".to_string()),
+                ]
+        }));
+        assert!(inspection.protected.iter().any(|entry| {
+            segments(entry) == vec![Key("unknown_root".to_string())]
+        }));
+        for expected in [
+            vec![Key("unknown_root".to_string()), Key("secret".to_string())],
+            vec![Key("unknown_root".to_string()), Key("nested".to_string())],
+            vec![
+                Key("unknown_root".to_string()),
+                Key("nested".to_string()),
+                Key("deeper".to_string()),
+            ],
+            vec![Key("unknown_root".to_string()), Key("items".to_string())],
+            vec![
+                Key("unknown_root".to_string()),
+                Key("items".to_string()),
+                rcode_config_contract::ProtectedPathSegment::Array,
+                Key("array_secret".to_string()),
+            ],
+        ] {
+            assert!(inspection.protected.iter().any(|entry| {
+                segments(entry) == expected
+            }));
+        }
+        let debug = format!("{:?}", inspection.protected);
+        assert!(!debug.contains("SECRET-VALUE"));
+        assert!(!debug.contains("SECRET-CHILD"));
+        assert!(!debug.contains("SECRET-DEEPER"));
+        assert!(!debug.contains("SECRET-ITEM"));
+
+        let filtered = core
+            .inspect_editor(&scope, Some("config_loader.path".to_string()))
+            .await
+            .expect("inspect filtered inventory");
+        assert!(filtered.protected.iter().all(|entry| {
+            entry
+                .path
+                .keys()
+                .collect::<Vec<_>>()
+                .starts_with(&["config_loader", "path"])
+        }));
+        assert!(!filtered.protected.iter().any(|entry| {
+            segments(entry)
+                == vec![
+                    Key("config_loader".to_string()),
+                    Key("mystery".to_string()),
+                ]
+                || segments(entry).first() == Some(&Key("unknown_root".to_string()))
+        }));
+    }
+
+    #[tokio::test]
+    async fn inspect_inventory_requires_accepted_proof_for_snapshot_names() {
+        use rcode_config_contract::{
+            ApplyTiming, DisclosurePolicy, FactDeclaration, FactKey, FieldAbsent,
+            FieldDeclaration, FieldKey, FieldNull, FieldPath, OwnerDeclaration, PartialSection,
+            PersistenceSensitivity, ProtectedPathSegment::Key, SectionAbsent, SectionNull,
+            UnknownFields,
+        };
+        fn constant_fact(
+            _: &rcode_config_contract::Candidate<'_>,
+            _: &rcode_config_contract::DeclaredInputs<'_>,
+        ) -> rcode_core::CoreResult<u32> {
+            Ok(7)
+        }
+
+        let core = LoaderCore::new();
+        let initial = serde_json::json!({
+            "demo": {"secret": "STATIC-SECRET", "public": "visible"},
+            "unknown_root": {"snapshot_secret": "DYNAMIC-SECRET"}
+        })
+        .as_object()
+        .expect("configuration is an object")
+        .clone();
+        let scope = Scope::new_root(initial);
+        let registry = Arc::new(BindingRegistry::new());
+        let field_key = FieldKey::new("secret");
+        let fact_key = FactKey::<u32>::new("demo.secret.fact");
+        let owner = registry.register_owner(OwnerDeclaration::new(
+            "demo",
+            "demo",
+            "demo.validate",
+            SectionAbsent::Reject,
+            SectionNull::Reject,
+            PartialSection::RequireComplete,
+            UnknownFields::Reject,
+            vec![FieldDeclaration::new(
+                field_key,
+                FieldPath::new(&["demo", "secret"]),
+                fact_key.id(),
+                None,
+                FieldAbsent::Required,
+                FieldNull::Reject,
+                ApplyTiming::Immediate,
+                None,
+                DisclosurePolicy::OwnerSafeProjection,
+                PersistenceSensitivity::Ordinary,
+            )
+            .with_protected_name()],
+        ));
+        owner
+            .register_fact(FactDeclaration::new(
+                fact_key,
+                ConfigResolutionContext::new(None),
+                [field_key],
+                [],
+                constant_fact,
+            ))
+            .expect("register static protected fact");
+        scope
+            .register_service::<BindingRegistry>(registry)
+            .expect("register test binding registry");
+        scope
+            .hooks()
+            .register(&CONFIG_CONTRACT_PRESENTATION, 0, |_scope, _batch| {
+                Box::pin(async { Ok(HookOutcome::Continue) })
+            })
+            .expect("register presentation hook");
+        scope
+            .config_store()
+            .freeze_startup()
+            .expect("freeze test config store");
+
+        let inspection = core
+            .inspect_editor(&scope, None)
+            .await
+            .expect("inspect inventory without accepted proof");
+        let segments = |entry: &rcode_config_contract::ProtectedEntry| {
+            entry.path.segments().to_vec()
+        };
+        assert!(
+            inspection.protected.iter().any(|entry| {
+                segments(entry)
+                    == vec![Key("demo".to_string()), Key("secret".to_string())]
+            }),
+            "static protected labels remain visible"
+        );
+        assert!(
+            inspection
+                .protected
+                .iter()
+                .all(|entry| entry.path.keys().next() != Some("unknown_root")),
+            "snapshot-derived names are withheld without an exact accepted proof"
+        );
+    }
+
     #[tokio::test]
     async fn admitted_pending_paths_keep_effective_evidence_on_same_snapshot() {
         let core = LoaderCore::new();

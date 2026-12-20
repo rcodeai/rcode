@@ -12,10 +12,10 @@
 
 use super::*;
 use rcode_config_contract::{
-    ApplyTiming, BindingGraph, BindingRegistry, Disclosure, EvidenceSet, FieldSourceEvidence,
-    InputSyntax, PendingObservation, PersistenceSensitivity, PresentationBatch,
-    PresentationEvidence, PresentationInput, PresentationMetadata, PresentationRequest,
-    PresentationView, ProtectedEntry, SourceFlags,
+    ApplyTiming, AuxiliaryInput, AuxiliaryRole, BindingGraph, BindingRegistry, Disclosure,
+    EvidenceSet, FieldSourceEvidence, InputSyntax, PendingObservation, PersistenceSensitivity,
+    PresentationBatch, PresentationEvidence, PresentationInput, PresentationMetadata,
+    PresentationRequest, PresentationView, SourceFlags,
 };
 use crate::checkpoint::SessionStoreCheckpointParticipant;
 use crate::common::{recovery_binds_history, recovery_is_monotonic_progress};
@@ -2247,6 +2247,7 @@ async fn config_contract_preserves_required_defaults_safe_evidence_and_restart_c
         names,
         [
             "session_store.backend",
+            "session_store.data_dir",
             "session_store.fsync_on_append",
             "session_store.max_messages_per_context",
         ]
@@ -2265,6 +2266,10 @@ async fn config_contract_preserves_required_defaults_safe_evidence_and_restart_c
         Some(InputSyntax::Enum(&["memory", "jsonl"]))
     );
     assert_eq!(
+        syntax_for("session_store.data_dir"),
+        Some(InputSyntax::String)
+    );
+    assert_eq!(
         syntax_for("session_store.fsync_on_append"),
         Some(InputSyntax::Bool)
     );
@@ -2272,9 +2277,10 @@ async fn config_contract_preserves_required_defaults_safe_evidence_and_restart_c
 
     let backend_path = ConfigPath::new([CONFIG_NAMESPACE, "backend"]).expect("backend path");
     let data_dir_path = ConfigPath::new([CONFIG_NAMESPACE, "data_dir"]).expect("data_dir path");
-    assert!(graph
-        .select_protected_entries(&[])
-        .contains(&ProtectedEntry { path: data_dir_path.clone(), subtree: false }));
+    assert!(
+        graph.select_protected_entries(&[]).is_empty(),
+        "data_dir is an owner-projected public path"
+    );
     let backend_restart = graph
         .restart_declaration_for_path(&backend_path)
         .expect("backend restart comparator");
@@ -2442,6 +2448,44 @@ async fn config_contract_preserves_required_defaults_safe_evidence_and_restart_c
     assert_eq!(backend_row.pending, Disclosure::Known(None));
     assert_eq!(
         backend_row.source,
+        Disclosure::Known(SourceFlags {
+            file: true,
+            ..SourceFlags::default()
+        })
+    );
+
+    let data_dir_metadata = metadata
+        .iter()
+        .find(|item| item.key().name() == "session_store.data_dir")
+        .expect("safe data_dir presentation")
+        .clone();
+    assert_eq!(data_dir_metadata.field_closure().len(), 1);
+    assert_eq!(
+        data_dir_metadata.field_closure()[0].path().segments(),
+        &[CONFIG_NAMESPACE, "data_dir"]
+    );
+    assert_eq!(data_dir_metadata.restart_paths().len(), 1);
+    assert_eq!(
+        data_dir_metadata.restart_paths()[0].segments(),
+        &[CONFIG_NAMESPACE, "data_dir"]
+    );
+    let data_dir_rows = make_presentation_batch(scope, &graph, data_dir_metadata, true)
+        .dispatch(scope)
+        .await
+        .expect("data_dir presentation");
+    let data_dir_row = data_dir_rows.first().expect("data_dir row");
+    assert!(matches!(
+        &data_dir_row.default,
+        Disclosure::Known(Some(value)) if value.as_str() == "absent"
+    ));
+    assert!(matches!(
+        &data_dir_row.effective,
+        Disclosure::Known(value) if value.as_str() == "absent"
+    ));
+    assert_eq!(data_dir_row.apply, Disclosure::Known(ApplyTiming::Restart));
+    assert_eq!(data_dir_row.pending, Disclosure::Known(None));
+    assert_eq!(
+        data_dir_row.source,
         Disclosure::Known(SourceFlags {
             file: true,
             ..SourceFlags::default()
@@ -4842,6 +4886,72 @@ async fn config_validation_requires_section_and_fields_and_defers_topology_chang
     assert_eq!(outcome.version, 1);
     assert_eq!(outcome.pending_paths, vec![data_dir_path()]);
     assert_eq!(scope.config_store().pending_restart_paths(), vec![data_dir_path()]);
+
+    let registry = scope
+        .require_service::<BindingRegistry>()
+        .expect("shared binding registry");
+    let graph = registry.verify().expect("verified owner graph");
+    let data_dir_metadata = registry
+        .presentation_metadata()
+        .expect("safe presentation metadata")
+        .into_iter()
+        .find(|item| item.key().name() == "session_store.data_dir")
+        .expect("data_dir presentation");
+    let selected_snapshot = scope.config();
+    let desired_snapshot = Scope::new_root(document(&moved)).config();
+    let field_sources = data_dir_metadata
+        .field_closure()
+        .iter()
+        .map(|field| FieldSourceEvidence {
+            path: *field.path(),
+            source: SourceFlags {
+                file: true,
+                ..SourceFlags::default()
+            },
+        })
+        .collect::<Vec<_>>();
+    let evidence = PresentationEvidence::from_exact_view(
+        Arc::clone(&selected_snapshot),
+        EvidenceSet::new(
+            field_sources.clone(),
+            Some(PendingObservation::from_core_admission(
+                Arc::clone(&selected_snapshot),
+                vec![data_dir_path()],
+            )),
+        ),
+    );
+    let input = PresentationInput::from_selected_view(
+        PresentationView::Effective,
+        Arc::clone(&selected_snapshot),
+        evidence,
+    )
+    .with_auxiliary(
+        AuxiliaryRole::Pending,
+        AuxiliaryInput::from_field_sources(Arc::clone(&desired_snapshot), field_sources),
+    );
+    let request = PresentationRequest {
+        view: PresentationView::Effective,
+        metadata: data_dir_metadata,
+    };
+    let rows = PresentationBatch::new(vec![(request, input)], graph)
+        .expect("pending data_dir presentation binds")
+        .dispatch(&scope)
+        .await
+        .expect("pending data_dir presentation projects");
+    let row = rows.first().expect("pending data_dir row");
+    assert!(matches!(
+        &row.default,
+        Disclosure::Known(Some(value)) if value.as_str() == "absent"
+    ));
+    assert!(matches!(
+        &row.effective,
+        Disclosure::Known(value) if value.as_str() == "absent"
+    ));
+    assert_eq!(row.apply, Disclosure::Known(ApplyTiming::Restart));
+    assert!(matches!(
+        &row.pending,
+        Disclosure::Known(Some(value)) if value.as_str() == "\"deferred-data-dir\""
+    ));
 
     // Effective active values still use the original Memory backend and no data_dir.
     let active = scope

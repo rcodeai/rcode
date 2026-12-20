@@ -841,6 +841,7 @@ fn show_without_loader_selects_prefix_defaults_and_protected_rows() {
     assert_eq!(raw_keys, vec!["demo.greeting"]);
 
     let all = block_on(presentation::show(&scope, None));
+    assert!(all.presentation.quote_blocks);
     let text = all.presentation.plain_text();
     assert!(text.starts_with("Safe configuration settings:\n\n[demo]\n"));
     assert!(text.contains(
