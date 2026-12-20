@@ -154,15 +154,6 @@ struct ResponseRedirectProvenance {
 }
 
 
-/// Explicit private adapter opt-in; operation labels never select this policy.
-///
-/// Spec: LLM-API-03, LLM-ACC-03
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum DiagnosticPolicy {
-    StatusOnly,
-    OpenaiResponses,
-}
-
 /// Redirect behavior selected from the final request body, never from operation names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RedirectMode {
@@ -249,7 +240,6 @@ pub(crate) struct WireClient {
     api_key: Option<ApiKeySource>,
     auth: AuthStyle,
     headers: HeaderMap,
-    diagnostic_policy: DiagnosticPolicy,
     default_timeout_ms: Option<u64>,
     default_max_retries: Option<u32>,
     env: Arc<dyn EnvSource>,
@@ -271,7 +261,12 @@ impl fmt::Debug for WireClient {
 }
 impl WireClient {
 
-    #[cfg(any(feature = "anthropic", feature = "openai-compat", test))]
+    #[cfg(any(
+        feature = "openai",
+        feature = "anthropic",
+        feature = "openai-compat",
+        test
+    ))]
     /// Builds one provider endpoint, merging provider defaults with configured extra headers.
     pub(crate) fn new(
         client: ObservedHttpClient,
@@ -280,29 +275,6 @@ impl WireClient {
         path: &[&str],
         default_headers: &[(&str, &str)],
         auth: AuthStyle,
-        env: Arc<dyn EnvSource>,
-    ) -> CoreResult<Self> {
-        Self::with_diagnostic_policy(
-            client,
-            provider_id,
-            settings,
-            path,
-            default_headers,
-            auth,
-            DiagnosticPolicy::StatusOnly,
-            env,
-        )
-    }
-
-    /// Builds an endpoint with an explicit adapter-specific diagnostic policy.
-    pub(crate) fn with_diagnostic_policy(
-        client: ObservedHttpClient,
-        provider_id: String,
-        settings: ProviderSettings,
-        path: &[&str],
-        default_headers: &[(&str, &str)],
-        auth: AuthStyle,
-        diagnostic_policy: DiagnosticPolicy,
         env: Arc<dyn EnvSource>,
     ) -> CoreResult<Self> {
         let (endpoint, base_route_is_canonical) =
@@ -354,7 +326,6 @@ impl WireClient {
             headers,
             default_timeout_ms: settings.default_timeout_ms,
             default_max_retries: settings.default_max_retries,
-            diagnostic_policy,
             env,
             prompt_cache: None,
         })
@@ -1094,17 +1065,13 @@ impl WireClient {
             || status.is_server_error();
         let error = self.status_error(status, operation, None, None);
         let diagnostic_response = if allow_diagnostics
-            && matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
+            && (status.is_client_error() || status.is_server_error())
         {
             Some(DiagnosticResponse {
                 status,
                 response,
                 operation,
-                credential: if self.diagnostic_policy == DiagnosticPolicy::OpenaiResponses {
-                    credential.and_then(|credential| credential.credential.clone())
-                } else {
-                    None
-                },
+                credential: credential.and_then(|credential| credential.credential.clone()),
             })
         } else {
             None
@@ -1254,16 +1221,12 @@ impl WireClient {
         {
             return Ok(None);
         }
-        let policy = self.diagnostic_policy;
         let endpoint = &self.endpoint;
         let headers = &self.headers;
         let auth = self.auth;
         let env_name = self.api_key.as_ref().and_then(ApiKeySource::env_name);
-        let response_header_values = if policy == DiagnosticPolicy::OpenaiResponses {
-            diagnostic_response_header_values(response.headers(), scope, deadline)
-        } else {
-            None
-        };
+        let response_header_values =
+            diagnostic_response_header_values(response.headers(), scope, deadline);
         if scope.cancellation().is_cancelled() {
             return Err(CoreError::Cancelled);
         }
@@ -1306,7 +1269,6 @@ impl WireClient {
                         return error_body_diagnostics(
                             status,
                             &body,
-                            policy,
                             request,
                             request_body,
                             credential,
@@ -1400,10 +1362,79 @@ fn error_body_hint(status: StatusCode, error: &Value) -> Option<&'static str> {
     }
 }
 
+fn upstream_error_message(value: &Value) -> Option<&str> {
+    let error = value.get("error");
+    [
+        error.and_then(|error| error.get("message")),
+        value.get("message"),
+        value.get("detail"),
+        error,
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(|value| value.as_str())
+    .find(|message| !message.trim().is_empty())
+}
+
+fn fallback_diagnostics(hint: Option<&'static str>) -> Option<ErrorBodyDiagnostics> {
+    hint.map(|hint| ErrorBodyDiagnostics {
+        hint: Some(hint),
+        detail: None,
+    })
+}
+
+struct DiagnosticRedactor<'a> {
+    request: &'a LlmRequest,
+    request_body: &'a Value,
+    upstream_body: &'a Value,
+    credential: Option<&'a SecretString>,
+    env_name: Option<&'a str>,
+    headers: &'a HeaderMap,
+    response_header_values: Option<&'a [String]>,
+    auth: AuthStyle,
+    endpoint: &'a Url,
+    scope: &'a Scope,
+    deadline: tokio::time::Instant,
+}
+
+impl DiagnosticRedactor<'_> {
+    fn redact(&self, value: &str) -> CoreResult<Option<String>> {
+        match redaction::redact_openai_error_message(
+            value,
+            self.request,
+            self.request_body,
+            self.upstream_body,
+            self.credential,
+            self.env_name,
+            self.headers,
+            self.response_header_values,
+            self.auth,
+            self.endpoint,
+            self.scope,
+            self.deadline,
+        ) {
+            Ok(redacted) => Ok(redacted),
+            Err(redaction::RedactionFailure::Cancelled) => Err(CoreError::Cancelled),
+            Err(redaction::RedactionFailure::Incomplete) => Ok(None),
+        }
+    }
+
+    // Allowlisted values are echoed only when a full redaction pass leaves them intact;
+    // otherwise they collide with a sensitive source and must be omitted.
+    fn safe_allowlisted(&self, value: Option<&'static str>) -> CoreResult<Option<&'static str>> {
+        let Some(value) = value else {
+            return Ok(None);
+        };
+        Ok(match self.redact(value)? {
+            Some(redacted) if redacted == value => Some(value),
+            Some(_) | None => None,
+        })
+    }
+}
+
 fn error_body_diagnostics(
     status: StatusCode,
     body: &[u8],
-    policy: DiagnosticPolicy,
     request: &LlmRequest,
     request_body: &Value,
     credential: Option<&SecretString>,
@@ -1421,7 +1452,10 @@ fn error_body_diagnostics(
     if tokio::time::Instant::now() >= deadline {
         return Ok(None);
     }
-    let value: Value = match serde_json::from_slice(body) {
+    let Ok(text) = std::str::from_utf8(body) else {
+        return Ok(None);
+    };
+    let value: Value = match serde_json::from_str(text) {
         Ok(value) => value,
         Err(_) => return Ok(None),
     };
@@ -1431,71 +1465,76 @@ fn error_body_diagnostics(
     if tokio::time::Instant::now() >= deadline {
         return Ok(None);
     }
-    let Some(error) = value.get("error") else {
-        return Ok(None);
+    let error = value.get("error");
+    let hint = error.and_then(|error| error_body_hint(status, error));
+    let code = error
+        .and_then(|error| error.get("code"))
+        .and_then(Value::as_str)
+        .and_then(|value| status_compatible_diagnostic_value(status, value));
+    let error_type = error
+        .and_then(|error| error.get("type"))
+        .and_then(Value::as_str)
+        .and_then(|value| status_compatible_diagnostic_value(status, value));
+    let redactor = DiagnosticRedactor {
+        request,
+        request_body,
+        upstream_body: &value,
+        credential,
+        env_name,
+        headers,
+        response_header_values,
+        auth,
+        endpoint,
+        scope,
+        deadline,
     };
-    let hint = error_body_hint(status, error);
-    let detail = if policy == DiagnosticPolicy::OpenaiResponses {
-        error.as_object().and_then(|error| {
-            let upstream_message = error.get("message").and_then(Value::as_str);
-            let (message, include_other_fields) = match upstream_message {
-                Some(message) if !message.trim().is_empty() => {
-                    match redaction::redact_openai_error_message(
-                        message,
-                        request,
-                        request_body,
-                        &value,
-                        credential,
-                        env_name,
-                        headers,
-                        response_header_values,
-                        auth,
-                        endpoint,
-                        scope,
-                        deadline,
-                    ) {
-                        Ok(Some(message)) => (Some(message), true),
-                        Ok(None) | Err(redaction::RedactionFailure::Incomplete) => (None, false),
-                        Err(redaction::RedactionFailure::Cancelled) => (None, false),
-                    }
-                }
-                _ => (None, true),
-            };
-            if scope.cancellation().is_cancelled() || !include_other_fields {
-                return None;
-            }
-            let code = error
-                .get("code")
-                .and_then(Value::as_str)
-                .and_then(|value| status_compatible_diagnostic_value(status, value));
-            let error_type = error
-                .get("type")
-                .and_then(Value::as_str)
-                .and_then(|value| status_compatible_diagnostic_value(status, value));
-            if message.is_none() && code.is_none() && error_type.is_none() {
-                None
-            } else {
-                Some(UpstreamErrorDetail {
-                    message,
-                    code,
-                    error_type,
-                })
-            }
-        })
-    } else {
-        None
-    };
+    if let Some(message) = upstream_error_message(&value) {
+        let message = match redactor.redact(message)? {
+            Some(message) => message,
+            None => return Ok(fallback_diagnostics(hint)),
+        };
+        if scope.cancellation().is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Ok(fallback_diagnostics(hint));
+        }
+        let code = redactor.safe_allowlisted(code)?;
+        let error_type = redactor.safe_allowlisted(error_type)?;
+        if scope.cancellation().is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Ok(fallback_diagnostics(hint));
+        }
+        return Ok(Some(ErrorBodyDiagnostics {
+            hint,
+            detail: Some(UpstreamErrorDetail {
+                message: Some(message),
+                code,
+                error_type,
+            }),
+        }));
+    }
+    let code = redactor.safe_allowlisted(code)?;
+    let error_type = redactor.safe_allowlisted(error_type)?;
     if scope.cancellation().is_cancelled() {
         return Err(CoreError::Cancelled);
     }
     if tokio::time::Instant::now() >= deadline {
-        return if policy == DiagnosticPolicy::OpenaiResponses {
-            Ok(Some(ErrorBodyDiagnostics { hint, detail: None }))
-        } else {
-            Ok(None)
-        };
+        return Ok(fallback_diagnostics(hint));
     }
-    Ok(Some(ErrorBodyDiagnostics { hint, detail }))
+    if code.is_none() && error_type.is_none() {
+        return Ok(fallback_diagnostics(hint));
+    }
+    Ok(Some(ErrorBodyDiagnostics {
+        hint,
+        detail: Some(UpstreamErrorDetail {
+            message: None,
+            code,
+            error_type,
+        }),
+    }))
 }
 
 fn diagnostic_response_header_values(
@@ -2848,7 +2887,7 @@ mod prompt_cache_tests {
         let env = Arc::new(RotatingEnv {
             reads: AtomicUsize::new(0),
         });
-        let wire = WireClient::with_diagnostic_policy(
+        let wire = WireClient::new(
             ObservedHttpClient::build(crate::USER_AGENT).expect("build test HTTP client"),
             "openai".to_string(),
             ProviderSettings {
@@ -2860,7 +2899,6 @@ mod prompt_cache_tests {
             &["responses"],
             &[],
             AuthStyle::Bearer,
-            DiagnosticPolicy::OpenaiResponses,
             env.clone(),
         )
         .expect("build diagnostic wire client");
@@ -3434,7 +3472,7 @@ mod model_listing_tests {
             stream.write_all(body).await.expect("write error body");
             stream.shutdown().await.expect("close error response");
         });
-        let wire = WireClient::with_diagnostic_policy(
+        let wire = WireClient::new(
             ObservedHttpClient::build(crate::USER_AGENT).expect("build test HTTP client"),
             "openai".to_string(),
             ProviderSettings {
@@ -3447,7 +3485,6 @@ mod model_listing_tests {
             &["responses"],
             &[],
             AuthStyle::Bearer,
-            DiagnosticPolicy::OpenaiResponses,
             Arc::new(TestEnv),
         )
         .expect("build Responses listing wire client");

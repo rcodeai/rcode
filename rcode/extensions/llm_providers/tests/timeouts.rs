@@ -14,7 +14,7 @@ use common::{MapEnv, MockServer, Reply};
 use futures_util::StreamExt;
 use rcode_core::{ConfigDocument, CoreError, Scope};
 use rcode_llm_providers::{ApiKeySource, EnvSource, OpenAiCompatProvider, ProviderSettings};
-use rcode_protocol::{LlmEventStream, LlmProvider, LlmRequest, LlmStreamEvent};
+use rcode_protocol::{DialogMessage, LlmEventStream, LlmProvider, LlmRequest, LlmStreamEvent};
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -138,7 +138,7 @@ fn canary_response_headers() -> Vec<(String, String)> {
     vec![
         (
             "x-error-code".to_string(),
-            "model_access_denied".to_string(),
+            "response-header-error-code".to_string(),
         ),
         (
             "x-upstream-diagnostic".to_string(),
@@ -191,10 +191,36 @@ fn assert_503(error: CoreError) {
     }
 }
 
-fn assert_failure_diagnostic(error: CoreError, status: u16, hint: Option<&str>) {
+fn allowed_status_value(status: u16, value: Option<&str>) -> Option<&str> {
+    value.filter(|value| {
+        matches!(
+            (status, *value),
+            (401, "invalid_api_key" | "authentication_error")
+                | (
+                    403,
+                    "model_not_found"
+                        | "model_access_denied"
+                        | "permission_denied"
+                        | "permission_error"
+                )
+        )
+    })
+}
+
+fn assert_failure_diagnostic(
+    error: CoreError,
+    status: u16,
+    hint: Option<&str>,
+    upstream_message: Option<&str>,
+    code: Option<&str>,
+    error_type: Option<&str>,
+) {
     let reason = match status {
+        400 => "Bad Request",
         401 => "Unauthorized",
         403 => "Forbidden",
+        500 => "Internal Server Error",
+        503 => "Service Unavailable",
         other => panic!("unexpected diagnostic status {other}"),
     };
     let mut expected = format!(
@@ -203,6 +229,18 @@ fn assert_failure_diagnostic(error: CoreError, status: u16, hint: Option<&str>) 
     if let Some(hint) = hint {
         expected.push_str("; ");
         expected.push_str(hint);
+    }
+    if let Some(upstream_message) = upstream_message {
+        expected.push_str("; upstream message: ");
+        expected.push_str(upstream_message);
+    }
+    if let Some(code) = code {
+        expected.push_str("; upstream code: ");
+        expected.push_str(code);
+    }
+    if let Some(error_type) = error_type {
+        expected.push_str("; upstream type: ");
+        expected.push_str(error_type);
     }
     let message = match &error {
         CoreError::External { message, .. } => message,
@@ -216,7 +254,6 @@ fn assert_failure_diagnostic(error: CoreError, status: u16, hint: Option<&str>) 
         DIAGNOSTIC_URL_CANARY,
         CONFIGURED_HEADER_CANARY,
         RESPONSE_HEADER_CANARY,
-        UPSTREAM_MESSAGE_CANARY,
         "sk-loopback",
     ] {
         assert!(!display.contains(canary), "diagnostic leaked {canary}: {display}");
@@ -901,16 +938,134 @@ async fn http_failure_diagnostics_add_only_approved_hints_for_generic_chat() {
             }
         };
 
-        assert_failure_diagnostic(error, status, Some(hint));
+        assert_failure_diagnostic(
+            error,
+            status,
+            Some(hint),
+            Some(UPSTREAM_MESSAGE_CANARY),
+            allowed_status_value(status, code),
+            allowed_status_value(status, error_type),
+        );
         assert_diagnostic_requests(&server, 1);
     }
+}
+
+#[tokio::test]
+async fn http_failure_diagnostics_gate_code_and_type_echoes() {
+    let access_denied_hint = "upstream reports access to the requested model was denied";
+
+    // Safe allowlisted code/type-only bodies remain available without a message.
+    let safe_server = MockServer::start(vec![Reply::json_with_headers(
+        403,
+        json!({"error": {"code": "model_access_denied", "type": "permission_error"}}),
+        canary_response_headers(),
+    )])
+    .await;
+    let safe_provider = build_diagnostic_provider(&safe_server, None, Some(0));
+    let scope = scope();
+    let req = request(Some(0), Some(0));
+    let error = match safe_provider.complete(&scope, &req).await {
+        Ok(_) => panic!("HTTP failure must prevent completion"),
+        Err(error) => error,
+    };
+    assert_failure_diagnostic(
+        error,
+        403,
+        Some(access_denied_hint),
+        None,
+        Some("model_access_denied"),
+        Some("permission_error"),
+    );
+
+    let build_collision_provider = |server: &MockServer| {
+        let env: Arc<dyn EnvSource> = Arc::new(MapEnv::new(&[(KEY_ENV, "model_access_denied")]));
+        let mut extra_headers = HashMap::new();
+        extra_headers.insert(
+            "x-configured-diagnostic".to_string(),
+            "permission_error".to_string(),
+        );
+        OpenAiCompatProvider::new(
+            "openai_compat",
+            ProviderSettings {
+                base_url: format!("{}/v1", server.base_url()),
+                chat_protocol: Some("generic".to_string()),
+                thinking_source: rcode_llm_providers::ThinkingSource::LiveFirst,
+                native_context_scope: None,
+                api_key: Some(ApiKeySource::Env(KEY_ENV.to_string())),
+                default_timeout_ms: None,
+                default_max_retries: Some(0),
+                extra_headers,
+            },
+            env,
+        )
+        .expect("build collision diagnostic provider")
+    };
+
+    // A response header value equal to one allowlisted field suppresses only that field.
+    let header_server = MockServer::start(vec![Reply::json_with_headers(
+        403,
+        json!({"error": {"code": "model_access_denied", "type": "permission_error"}}),
+        vec![(
+            "x-request-id".to_string(),
+            "model_access_denied".to_string(),
+        )],
+    )])
+    .await;
+    let header_provider = build_diagnostic_provider(&header_server, None, Some(0));
+    let error = match header_provider.complete(&scope, &req).await {
+        Ok(_) => panic!("HTTP failure must prevent completion"),
+        Err(error) => error,
+    };
+    assert_failure_diagnostic(
+        error,
+        403,
+        Some(access_denied_hint),
+        None,
+        None,
+        Some("permission_error"),
+    );
+
+    // Even when approval hints remain local, a code/type equal to a credential or
+    // request header value must not be echoed.
+    let collision_server = MockServer::start(vec![Reply::json_with_headers(
+        403,
+        json!({"error": {"message": "Safe diagnostic message.", "code": "model_access_denied", "type": "permission_error"}}),
+        Vec::new(),
+    )])
+    .await;
+    let collision_provider = build_collision_provider(&collision_server);
+    let error = match collision_provider.complete(&scope, &req).await {
+        Ok(_) => panic!("HTTP failure must prevent completion"),
+        Err(error) => error,
+    };
+    assert_failure_diagnostic(
+        error,
+        403,
+        Some(access_denied_hint),
+        Some("Safe diagnostic message."),
+        None,
+        None,
+    );
+
+    // Code/type-only responses are gated too and still retain the local hint.
+    let code_only_server = MockServer::start(vec![Reply::json_with_headers(
+        403,
+        json!({"error": {"code": "model_access_denied", "type": "permission_error"}}),
+        Vec::new(),
+    )])
+    .await;
+    let code_only_provider = build_collision_provider(&code_only_server);
+    let error = match code_only_provider.complete(&scope, &req).await {
+        Ok(_) => panic!("HTTP failure must prevent completion"),
+        Err(error) => error,
+    };
+    assert_failure_diagnostic(error, 403, Some(access_denied_hint), None, None, None);
 }
 
 #[tokio::test]
 async fn http_failure_diagnostics_fall_back_for_untrusted_or_oversized_bodies() {
     let oversized_padding = "x".repeat(9 * 1024);
     let bodies = vec![
-        diagnostic_body(Some("unrecognized_code"), None).to_string(),
         format!(
             "{{\"error\":{{\"code\":\"model_access_denied\",\"message\":\"{UPSTREAM_MESSAGE_CANARY}\","
         ),
@@ -935,7 +1090,7 @@ async fn http_failure_diagnostics_fall_back_for_untrusted_or_oversized_bodies() 
             Err(error) => error,
         };
 
-        assert_failure_diagnostic(error, 403, None);
+        assert_failure_diagnostic(error, 403, None, None, None, None);
         assert_diagnostic_requests(&server, 1);
     }
 }
@@ -970,14 +1125,29 @@ async fn assert_stalled_diagnostic_body_falls_back(timeout_ms: Option<u64>) {
         result = &mut future => (None, Some(result)),
         result = headers_received => (Some(result), None),
     };
-    keep_runtime_runnable.abort();
-    let _ = keep_runtime_runnable.await;
     if let Some(result) = early_result {
+        keep_runtime_runnable.abort();
+        let _ = keep_runtime_runnable.await;
         panic!("stalled error body returned before response headers: {result:?}");
     }
     headers_result
         .expect("wait for staged response headers")
         .expect("mock server sent response headers and body prefix");
+
+    // Let the provider consume the already-written status response before advancing virtual
+    // time; the runtime stays runnable so paused time cannot auto-advance, and enough turns
+    // pass Tokio's event interval so loopback readiness is delivered to the request future.
+    for _ in 0..256 {
+        tokio::select! {
+            biased;
+            result = &mut future => {
+                panic!("stalled diagnostic response resolved before deadline advance: {result:?}")
+            }
+            _ = tokio::task::yield_now() => {}
+        }
+    }
+    keep_runtime_runnable.abort();
+    let _ = keep_runtime_runnable.await;
 
     // The operation deadline must win when configured (< the 100ms probe cap); without an
     // operation deadline, advance just past the probe cap to verify status-only fallback.
@@ -992,7 +1162,7 @@ async fn assert_stalled_diagnostic_body_falls_back(timeout_ms: Option<u64>) {
         Err(error) => error,
     };
 
-    assert_failure_diagnostic(error, 403, None);
+    assert_failure_diagnostic(error, 403, None, None, None, None);
     assert_diagnostic_requests(&server, 1);
     drop(gate_tx);
 }
@@ -1043,4 +1213,272 @@ async fn http_failure_diagnostics_probe_propagates_scope_cancellation() {
     assert!(matches!(error, CoreError::Cancelled));
     assert_diagnostic_requests(&server, 1);
     drop(gate_tx);
+}
+
+async fn chat_http_failure(
+    provider: &OpenAiCompatProvider,
+    scope: &Scope,
+    req: &LlmRequest,
+    streaming: bool,
+) -> CoreError {
+    if streaming {
+        match provider.stream(scope, req).await {
+            Ok(_) => panic!("HTTP failure must prevent opening a stream"),
+            Err(error) => error,
+        }
+    } else {
+        match provider.complete(scope, req).await {
+            Ok(_) => panic!("HTTP failure must prevent completion"),
+            Err(error) => error,
+        }
+    }
+}
+
+#[tokio::test]
+async fn http_failure_diagnostics_recognize_ordered_message_envelopes_for_chat() {
+    let cases = vec![
+        (
+            500u16,
+            json!({"error": {"message": "nested-error-message"}}),
+            None,
+            None,
+            None,
+            "nested-error-message",
+        ),
+        (
+            500,
+            json!({"error": {"message": "   "}, "message": "top-level-message"}),
+            None,
+            None,
+            None,
+            "top-level-message",
+        ),
+        (
+            500,
+            json!({"error": {"message": 7}, "message": "  ", "detail": "detail-message"}),
+            None,
+            None,
+            None,
+            "detail-message",
+        ),
+        (
+            500,
+            json!({"message": 9, "error": "error-string-message"}),
+            None,
+            None,
+            None,
+            "error-string-message",
+        ),
+        (
+            500,
+            json!({"error": {"message": "first-nested"}, "message": "second-top"}),
+            None,
+            None,
+            None,
+            "first-nested",
+        ),
+        (
+            500,
+            json!({"error": null, "detail": "second-detail", "message": ""}),
+            None,
+            None,
+            None,
+            "second-detail",
+        ),
+        (
+            500,
+            json!({"error": {
+                "message": "status-incompatible-code-message",
+                "code": "invalid_api_key",
+                "type": "authentication_error",
+            }}),
+            None,
+            None,
+            None,
+            "status-incompatible-code-message",
+        ),
+        (
+            403,
+            json!({"error": {
+                "message": "unrecognized-code-message",
+                "code": "unrecognized_code",
+                "type": "unrecognized_type",
+            }}),
+            None,
+            None,
+            None,
+            "unrecognized-code-message",
+        ),
+    ];
+
+    for streaming in [false, true] {
+        for (status, body, hint, code, error_type, expected_message) in &cases {
+            let server =
+                MockServer::start(vec![Reply::json_with_headers(*status, body.clone(), Vec::new())])
+                    .await;
+            let provider = build_diagnostic_provider(&server, None, None);
+            let scope = scope();
+            let req = request(Some(0), Some(0));
+            let error = chat_http_failure(&provider, &scope, &req, streaming).await;
+            assert_failure_diagnostic(
+                error,
+                *status,
+                *hint,
+                Some(*expected_message),
+                *code,
+                *error_type,
+            );
+            assert_diagnostic_requests(&server, 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn http_failure_diagnostics_use_only_the_final_retry_response() {
+    let discarded = "discarded-retry-message-canary";
+    let final_message = "final-retry-message";
+    for streaming in [false, true] {
+        let server = MockServer::start(vec![
+            Reply::json_with_headers(
+                500,
+                json!({"error": {"message": discarded}}),
+                Vec::new(),
+            ),
+            Reply::json_with_headers(
+                503,
+                json!({"error": {"message": final_message}}),
+                Vec::new(),
+            ),
+        ])
+        .await;
+        let provider = build_diagnostic_provider(&server, None, Some(2));
+        let scope = scope();
+        let req = request(Some(0), Some(1));
+        let error = chat_http_failure(&provider, &scope, &req, streaming).await;
+        assert_failure_diagnostic(
+            error,
+            503,
+            None,
+            Some(final_message),
+            None,
+            None,
+        );
+        assert_diagnostic_requests(&server, 2);
+        assert_eq!(server.request_count(), 2);
+    }
+}
+
+#[tokio::test]
+async fn http_failure_diagnostics_redact_safe_long_context_for_chat() {
+    const PROMPT_ECHO_CANARY: &str = "long-context-echo-7f3a9c";
+    let long_context = format!(
+        "Ordinary request preamble. {} Context tail identifier: {PROMPT_ECHO_CANARY} end.",
+        "Long non-sensitive context prose for diagnostic verification. ".repeat(220)
+    );
+    assert!(long_context.len() > 8 * 1024);
+    let safe_tail = "final-safe-long-context-tail";
+    let safe_context = "Non-sensitive diagnostic context retained verbatim. ".repeat(12);
+    let message = format!(
+        "Safe long-context diagnostic begins. key=sk-loopback; base64=c2stbG9vcGJhY2s=; percent=%73%6b%2d%6c%6f%6f%70%62%61%63%6b; hex=736b2d6c6f6f706261636b; header={CONFIGURED_HEADER_CANARY}; response-header={RESPONSE_HEADER_CANARY}; endpoint={DIAGNOSTIC_URL_CANARY}; prompt echo {PROMPT_ECHO_CANARY}; body request id body-request-id-canary; ANSI \u{001b}[31mANSI text\u{001b}[0m; bidi \u{202e}bidi control\u{202e}; line\nbreak {safe_context}{safe_tail}"
+    );
+    let response_body = json!({"error": {
+        "message": message,
+        "request_id": "body-request-id-canary",
+    }});
+    assert!(
+        serde_json::to_vec(&response_body)
+            .expect("serialize bounded diagnostic fixture")
+            .len()
+            <= 8 * 1024
+    );
+
+    for streaming in [false, true] {
+        let server = MockServer::start(vec![Reply::json_with_headers(
+            500,
+            response_body.clone(),
+            canary_response_headers(),
+        )])
+        .await;
+        let provider = build_diagnostic_provider(&server, None, None);
+        let scope = scope();
+        let mut req = request(Some(0), Some(0));
+        req.messages = vec![DialogMessage::user(long_context.clone(), 1)];
+        let error = chat_http_failure(&provider, &scope, &req, streaming).await;
+        let text = error.to_string();
+
+        assert!(text.contains("HTTP 500"));
+        assert!(text.contains("upstream message: "));
+        for redacted in [
+            "sk-loopback",
+            "c2stbG9vcGJhY2s=",
+            "%73%6b%2d%6c%6f%6f%70%62%61%63%6b",
+            "736b2d6c6f6f706261636b",
+            CONFIGURED_HEADER_CANARY,
+            RESPONSE_HEADER_CANARY,
+            DIAGNOSTIC_URL_CANARY,
+            PROMPT_ECHO_CANARY,
+            "body-request-id-canary",
+        ] {
+            assert!(
+                !text.contains(redacted),
+                "streaming {streaming}: leaked {redacted}: {text}"
+            );
+        }
+        for retained in [
+            "Safe long-context diagnostic begins.",
+            "key=[REDACTED]",
+            "base64=[REDACTED]",
+            "percent=[REDACTED]",
+            "hex=[REDACTED]",
+            "header=[REDACTED]",
+            "response-header=[REDACTED]",
+            "endpoint=[REDACTED]",
+            "prompt echo [REDACTED]",
+            "body request id [REDACTED]",
+            "ANSI text",
+            "bidi control",
+            "line\\nbreak",
+            safe_tail,
+        ] {
+            assert!(
+                text.contains(retained),
+                "streaming {streaming}: missing {retained}: {text}"
+            );
+        }
+        assert!(!text.contains('\u{001b}'));
+        assert!(!text.contains('\u{202e}'));
+        assert!(!text.contains('\n'));
+        assert!(!text.contains('\r'));
+        assert_diagnostic_requests(&server, 1);
+    }
+}
+
+#[tokio::test]
+async fn http_failure_diagnostics_fail_closed_for_unredactable_chat_message() {
+    let unsafe_message = "api_key=unexpected value with words";
+    for streaming in [false, true] {
+        let server = MockServer::start(vec![Reply::json_with_headers(
+            403,
+            json!({"error": {
+                "message": unsafe_message,
+                "code": "model_access_denied",
+                "type": "permission_error",
+            }}),
+            Vec::new(),
+        )])
+        .await;
+        let provider = build_diagnostic_provider(&server, None, None);
+        let scope = scope();
+        let req = request(Some(0), Some(0));
+        let error = chat_http_failure(&provider, &scope, &req, streaming).await;
+        assert_failure_diagnostic(
+            error,
+            403,
+            Some("upstream reports access to the requested model was denied"),
+            None,
+            None,
+            None,
+        );
+        assert_diagnostic_requests(&server, 1);
+    }
 }

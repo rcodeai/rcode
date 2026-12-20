@@ -3269,7 +3269,7 @@ async fn openai_responses_http_auth_diagnostics_ignore_unrecognized_fields_and_f
 }
 
 #[tokio::test]
-async fn other_responses_modes_keep_status_and_fixed_hint_behavior() {
+async fn responses_http_failures_include_safe_details_across_modes() {
     // Spec: LLM-API-03, LLM-ACC-03
     let message = "The upstream rejected this account configuration.";
     let cases = [
@@ -3300,7 +3300,7 @@ async fn other_responses_modes_keep_status_and_fixed_hint_behavior() {
     ];
 
     for (dialect, status, code, error_type, hint, streaming) in cases {
-        let provider_id = "responses-status-only";
+        let provider_id = "responses-diagnostic";
         let server = MockServer::start(vec![Reply::json_with_headers(
             status,
             json!({"error": {
@@ -3333,15 +3333,154 @@ async fn other_responses_modes_keep_status_and_fixed_hint_behavior() {
         .to_string();
 
         assert!(error.contains(&format!("HTTP {status}")));
+        assert!(error.contains(&format!("upstream message: {message}")));
         if let Some(hint) = hint {
             assert!(error.contains(hint));
         } else {
             assert!(!error.contains("upstream reports"));
         }
-        assert!(!error.contains(message));
+        let allowlisted = matches!(status, 401 | 403);
+        if allowlisted {
+            assert!(error.contains(&format!("upstream code: {code}")));
+            assert!(error.contains(&format!("upstream type: {error_type}")));
+        } else {
+            assert!(!error.contains("upstream code:"));
+            assert!(!error.contains("upstream type:"));
+        }
+        assert!(!error.contains("other-mode-request-id"));
+        assert_eq!(server.requests().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn deepseek_responses_http_failures_use_final_retry_detail_and_fail_closed() {
+    let discarded = "discarded-deepseek-retry-message";
+    let final_message = "final-deepseek-safe-message";
+    for streaming in [false, true] {
+        let server = MockServer::start(vec![
+            Reply::json_with_headers(
+                500,
+                json!({"error": {"message": discarded}}),
+                Vec::new(),
+            ),
+            Reply::json_with_headers(
+                403,
+                json!({"error": {
+                    "message": final_message,
+                    "code": "model_access_denied",
+                    "type": "permission_error",
+                    "request_id": "deepseek-body-request-id",
+                }}),
+                Vec::new(),
+            ),
+        ])
+        .await;
+        let provider_id = "deepseek-diagnostic";
+        let adapter = provider(&server, provider_id, ResponsesDialect::Deepseek);
+        let scope = Scope::new_root(ConfigDocument::new());
+        let mut req = request(
+            provider_id,
+            vec![DialogMessage::user("Read the file", 1)],
+            tools(),
+        );
+        req.max_retries = Some(1);
+        let error = if streaming {
+            match adapter.stream(&scope, &req).await {
+                Ok(_) => panic!("HTTP failure must prevent opening a stream"),
+                Err(error) => error,
+            }
+        } else {
+            match adapter.complete(&scope, &req).await {
+                Ok(_) => panic!("HTTP failure must prevent completion"),
+                Err(error) => error,
+            }
+        };
+        let error = error.to_string();
+
+        assert!(error.contains("HTTP 403"));
+        assert!(error.contains("upstream reports access to the requested model was denied"));
+        assert!(error.contains(&format!("upstream message: {final_message}")));
+        assert!(!error.contains(discarded));
+        assert!(error.contains("upstream code: model_access_denied"));
+        assert!(error.contains("upstream type: permission_error"));
+        assert!(!error.contains("deepseek-body-request-id"));
+        assert_eq!(server.requests().len(), 2);
+
+        let unsafe_message = "api_key=unexpected value with words";
+        let unsafe_server = MockServer::start(vec![Reply::json_with_headers(
+            403,
+            json!({"error": {
+                "message": unsafe_message,
+                "code": "model_access_denied",
+                "type": "permission_error",
+            }}),
+            Vec::new(),
+        )])
+        .await;
+        let unsafe_adapter =
+            provider(&unsafe_server, provider_id, ResponsesDialect::Deepseek);
+        let mut req = request(
+            provider_id,
+            vec![DialogMessage::user("Read the file", 1)],
+            tools(),
+        );
+        req.max_retries = Some(0);
+        let error = if streaming {
+            match unsafe_adapter.stream(&scope, &req).await {
+                Ok(_) => panic!("HTTP failure must prevent opening a stream"),
+                Err(error) => error,
+            }
+        } else {
+            match unsafe_adapter.complete(&scope, &req).await {
+                Ok(_) => panic!("HTTP failure must prevent completion"),
+                Err(error) => error,
+            }
+        };
+        let error = error.to_string();
+        assert!(error.contains("HTTP 403"));
+        assert!(error.contains("upstream reports access to the requested model was denied"));
+        assert!(!error.contains("upstream message:"));
         assert!(!error.contains("upstream code:"));
         assert!(!error.contains("upstream type:"));
-        assert!(!error.contains("other-mode-request-id"));
+        assert!(!error.contains("api_key"));
+        assert_eq!(unsafe_server.requests().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn deepseek_responses_http_failures_recognize_top_level_detail_envelope() {
+    let detail = "deepseek-top-level-detail-envelope";
+    for streaming in [false, true] {
+        let server = MockServer::start(vec![Reply::json_with_headers(
+            500,
+            json!({"detail": detail}),
+            Vec::new(),
+        )])
+        .await;
+        let provider_id = "deepseek-detail-diagnostic";
+        let adapter = provider(&server, provider_id, ResponsesDialect::Deepseek);
+        let scope = Scope::new_root(ConfigDocument::new());
+        let req = request(
+            provider_id,
+            vec![DialogMessage::user("Read the file", 1)],
+            tools(),
+        );
+        let error = if streaming {
+            match adapter.stream(&scope, &req).await {
+                Ok(_) => panic!("HTTP failure must prevent opening a stream"),
+                Err(error) => error,
+            }
+        } else {
+            match adapter.complete(&scope, &req).await {
+                Ok(_) => panic!("HTTP failure must prevent completion"),
+                Err(error) => error,
+            }
+        };
+        let error = error.to_string();
+        assert!(error.contains("HTTP 500"));
+        assert!(error.contains(&format!("upstream message: {detail}")));
+        assert!(!error.contains("upstream code:"));
+        assert!(!error.contains("upstream type:"));
         assert_eq!(server.requests().len(), 1);
     }
 }

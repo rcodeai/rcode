@@ -2358,3 +2358,43 @@ async fn prompt_cache_chat_keeps_native_continuation_validation() {
     assert_eq!(server.request_count(), 0);
     extension.shutdown(&scope).await.expect("shutdown extension");
 }
+
+#[tokio::test]
+async fn chat_http_failures_include_safe_details_for_all_chat_protocols() {
+    for chat_protocol in [None, Some("deepseek"), Some("kimi")] {
+        for streaming in [false, true] {
+            let server = MockServer::start(vec![Reply::json_with_headers(
+                400,
+                json!({
+                    "message": "Chat protocol safe detail.",
+                    "detail": "second detail must not be used",
+                }),
+                Vec::new(),
+            )])
+            .await;
+            let env = env();
+            let provider = provider_with_chat(&server, &env, chat_protocol, None);
+            let scope = Scope::new_root(ConfigDocument::new());
+            let error = if streaming {
+                match provider.stream(&scope, &request(0)).await {
+                    Ok(_) => panic!("HTTP failure must prevent opening a stream"),
+                    Err(error) => error,
+                }
+            } else {
+                match provider.complete(&scope, &request(0)).await {
+                    Ok(_) => panic!("HTTP failure must prevent completion"),
+                    Err(error) => error,
+                }
+            };
+            let text = error.to_string();
+            assert!(text.contains("HTTP 400"), "protocol {chat_protocol:?}: {text}");
+            assert!(text.contains("for Chat Completions"), "protocol {chat_protocol:?}: {text}");
+            assert!(
+                text.contains("upstream message: Chat protocol safe detail."),
+                "protocol {chat_protocol:?}, streaming {streaming}: {text}"
+            );
+            assert!(!text.contains("second detail must not be used"));
+            assert_eq!(server.request_count(), 1);
+        }
+    }
+}

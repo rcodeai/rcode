@@ -3192,3 +3192,221 @@ async fn prompt_cache_anthropic_redirect_keeps_normal_response_and_usage() {
     assert_eq!(automatic_target.request_count(), 0);
     extension.shutdown(&scope).await.expect("shutdown extension");
 }
+
+async fn anthropic_http_failure(
+    provider: &AnthropicProvider,
+    scope: &Scope,
+    req: &LlmRequest,
+    streaming: bool,
+) -> CoreError {
+    if streaming {
+        match provider.stream(scope, req).await {
+            Ok(_) => panic!("HTTP failure must prevent opening a stream"),
+            Err(error) => error,
+        }
+    } else {
+        match provider.complete(scope, req).await {
+            Ok(_) => panic!("HTTP failure must prevent completion"),
+            Err(error) => error,
+        }
+    }
+}
+
+#[tokio::test]
+async fn anthropic_http_failure_diagnostics_include_safe_details_complete_and_stream() {
+    let safe_tail = "final safe Anthropic diagnostic tail";
+    let safe_context = "Additional non-sensitive Anthropic diagnostic context. ".repeat(6);
+    let message = format!("Safe Anthropic explanation begins. {safe_context}{safe_tail}");
+    assert!(message.len() > 256);
+    let cases = [
+        (
+            401u16,
+            "authentication_error",
+            Some("upstream reports invalid or missing credentials"),
+            true,
+        ),
+        (
+            403u16,
+            "permission_error",
+            Some("upstream reports insufficient permissions"),
+            true,
+        ),
+        (400u16, "invalid_request_error", None, false),
+    ];
+
+    for streaming in [false, true] {
+        for (status, error_type, hint, allowlisted_type) in cases {
+            let server = MockServer::start(vec![Reply::json_with_headers(
+                status,
+                json!({
+                    "type": "error",
+                    "error": {
+                        "type": error_type,
+                        "message": message,
+                        "request_id": "anthropic-body-request-id",
+                    },
+                }),
+                Vec::new(),
+            )])
+            .await;
+            let provider = provider(&server, &env());
+            let scope = Scope::new_root(ConfigDocument::new());
+            let req = request(0);
+            let error = anthropic_http_failure(&provider, &scope, &req, streaming).await;
+            let text = error.to_string();
+
+            assert!(text.contains(&format!("HTTP {status}")));
+            assert!(text.contains("for Messages"));
+            assert!(text.contains(&format!("upstream message: {message}")));
+            if let Some(hint) = hint {
+                assert!(text.contains(hint));
+            } else {
+                assert!(!text.contains("upstream reports"));
+            }
+            if allowlisted_type {
+                assert!(text.contains(&format!("upstream type: {error_type}")));
+            } else {
+                assert!(!text.contains("upstream type:"));
+            }
+            assert!(!text.contains("upstream code:"));
+            assert!(!text.contains("anthropic-body-request-id"));
+            assert_eq!(server.request_count(), 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn anthropic_http_failure_diagnostics_redact_safe_long_context_and_fail_closed() {
+    const PROMPT_ECHO_CANARY: &str = "anthropic-long-context-echo-91be42";
+    const CONFIGURED_HEADER_CANARY: &str = "anthropic-configured-header-canary";
+    const RESPONSE_HEADER_CANARY: &str = "anthropic-response-header-canary";
+    const BODY_REQUEST_ID_CANARY: &str = "anthropic-body-request-id-canary";
+    const ENDPOINT_PATH_CANARY: &str = "anthropic-endpoint-path-canary";
+    const ENDPOINT_QUERY_NAME_CANARY: &str = "anthropic-query-name-canary";
+    const ENDPOINT_QUERY_VALUE_CANARY: &str = "anthropic-query-value-canary";
+    let long_context = format!(
+        "Ordinary request preamble. {} Context tail identifier: {PROMPT_ECHO_CANARY} end.",
+        "Long non-sensitive Anthropic context prose for diagnostic verification. ".repeat(160)
+    );
+    assert!(long_context.len() > 8 * 1024);
+    let safe_tail = "final-safe-anthropic-long-context-tail";
+    let safe_context = "Non-sensitive Anthropic context retained verbatim. ".repeat(10);
+    let message = format!(
+        "Safe Anthropic long-context diagnostic begins. key=sk-ant-loopback; base64=c2stYW50LWxvb3BiYWNr; percent=%73%6b%2d%61%6e%74%2d%6c%6f%6f%70%62%61%63%6b; hex=736b2d616e742d6c6f6f706261636b; header={CONFIGURED_HEADER_CANARY}; response-header={RESPONSE_HEADER_CANARY}; endpoint={ENDPOINT_PATH_CANARY}; query={ENDPOINT_QUERY_NAME_CANARY}={ENDPOINT_QUERY_VALUE_CANARY}; prompt echo {PROMPT_ECHO_CANARY}; body request id {BODY_REQUEST_ID_CANARY}; ANSI \u{001b}[31mANSI text\u{001b}[0m; bidi \u{202e}bidi control\u{202e}; line\nbreak {safe_context}{safe_tail}"
+    );
+    let response_body = json!({
+        "type": "error",
+        "error": {
+            "type": "permission_error",
+            "message": message,
+            "request_id": BODY_REQUEST_ID_CANARY,
+        },
+    });
+    assert!(
+        serde_json::to_vec(&response_body)
+            .expect("serialize bounded Anthropic diagnostic fixture")
+            .len()
+            <= 8 * 1024
+    );
+
+    for streaming in [false, true] {
+        let server = MockServer::start(vec![Reply::json_with_headers(
+            403,
+            response_body.clone(),
+            vec![("x-request-id".to_string(), RESPONSE_HEADER_CANARY.to_string())],
+        )])
+        .await;
+        let mut provider_settings = settings(&format!(
+            "{}/{ENDPOINT_PATH_CANARY}/v1?{ENDPOINT_QUERY_NAME_CANARY}={ENDPOINT_QUERY_VALUE_CANARY}",
+            server.base_url()
+        ));
+        provider_settings.extra_headers.insert(
+            "x-configured-diagnostic".to_string(),
+            CONFIGURED_HEADER_CANARY.to_string(),
+        );
+        let provider = AnthropicProvider::new("anthropic", provider_settings, env())
+            .expect("build diagnostic Anthropic provider");
+        let scope = Scope::new_root(ConfigDocument::new());
+        let mut req = request(0);
+        req.messages = vec![DialogMessage::user(long_context.clone(), 1)];
+        let error = anthropic_http_failure(&provider, &scope, &req, streaming).await;
+        let text = error.to_string();
+
+        assert!(text.contains("HTTP 403"));
+        assert!(text.contains("upstream reports insufficient permissions"));
+        assert!(text.contains("upstream type: permission_error"));
+        assert!(text.contains("upstream message: "));
+        for redacted in [
+            "sk-ant-loopback",
+            "c2stYW50LWxvb3BiYWNr",
+            "%73%6b%2d%61%6e%74%2d%6c%6f%6f%70%62%61%63%6b",
+            "736b2d616e742d6c6f6f706261636b",
+            CONFIGURED_HEADER_CANARY,
+            RESPONSE_HEADER_CANARY,
+            ENDPOINT_PATH_CANARY,
+            ENDPOINT_QUERY_NAME_CANARY,
+            ENDPOINT_QUERY_VALUE_CANARY,
+            PROMPT_ECHO_CANARY,
+            BODY_REQUEST_ID_CANARY,
+        ] {
+            assert!(
+                !text.contains(redacted),
+                "streaming {streaming}: leaked {redacted}: {text}"
+            );
+        }
+        for retained in [
+            "Safe Anthropic long-context diagnostic begins.",
+            "key=[REDACTED]",
+            "base64=[REDACTED]",
+            "percent=[REDACTED]",
+            "hex=[REDACTED]",
+            "header=[REDACTED]",
+            "response-header=[REDACTED]",
+            "endpoint=[REDACTED]",
+            "query=[REDACTED]",
+            "prompt echo [REDACTED]",
+            "body request id [REDACTED]",
+            "ANSI text",
+            "bidi control",
+            "line\\nbreak",
+            safe_tail,
+        ] {
+            assert!(
+                text.contains(retained),
+                "streaming {streaming}: missing {retained}: {text}"
+            );
+        }
+        assert!(!text.contains('\u{001b}'));
+        assert!(!text.contains('\u{202e}'));
+        assert!(!text.contains('\n'));
+        assert!(!text.contains('\r'));
+        assert_eq!(server.request_count(), 1);
+    }
+
+    let unsafe_message = "api_key=unexpected value with words";
+    for streaming in [false, true] {
+        let server = MockServer::start(vec![Reply::json_with_headers(
+            401,
+            json!({
+                "type": "error",
+                "error": {
+                    "type": "authentication_error",
+                    "message": unsafe_message,
+                },
+            }),
+            Vec::new(),
+        )])
+        .await;
+        let provider = provider(&server, &env());
+        let scope = Scope::new_root(ConfigDocument::new());
+        let req = request(0);
+        let error = anthropic_http_failure(&provider, &scope, &req, streaming).await;
+        let text = error.to_string();
+        assert!(text.contains("HTTP 401"));
+        assert!(text.contains("upstream reports invalid or missing credentials"));
+        assert!(!text.contains("upstream message:"));
+        assert!(!text.contains("upstream type:"));
+        assert!(!text.contains("api_key"));
+        assert_eq!(server.request_count(), 1);
+    }
+}

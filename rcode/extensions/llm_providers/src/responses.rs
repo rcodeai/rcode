@@ -13,7 +13,7 @@ use crate::schema::{
 };
 use crate::sse::{stream_response, Assembled, AssembledDelta, SseAssembler, SseEvent};
 use crate::transport::{
-    AuthStyle, BuiltinModelDiscovery, DiagnosticPolicy, DispatchCredential, DiscoveryCredential,
+    AuthStyle, BuiltinModelDiscovery, DispatchCredential, DiscoveryCredential,
     ObservedHttpClient, RedirectMode, WireClient, parse_openai_model_list,
 };
 use crate::{external, now_ms, ThinkingSource};
@@ -101,18 +101,13 @@ impl ResponsesProvider {
             settings.native_context_scope.clone(),
             native_key,
         )?;
-        let diagnostic_policy = match dialect {
-            ResponsesDialect::Openai => DiagnosticPolicy::OpenaiResponses,
-            ResponsesDialect::Deepseek => DiagnosticPolicy::StatusOnly,
-        };
-        let wire = WireClient::with_diagnostic_policy(
+        let wire = WireClient::new(
             client,
             provider_id,
             settings,
             &["responses"],
             &[],
             AuthStyle::Bearer,
-            diagnostic_policy,
             env,
         )?;
         let control_endpoint = match dialect {
@@ -1412,7 +1407,7 @@ fn parse_terminal_response(
 fn test_dispatch_credential(provider_id: &str) -> DispatchCredential {
     let client = ObservedHttpClient::build(crate::USER_AGENT)
         .expect("build test HTTP client");
-    WireClient::with_diagnostic_policy(
+    WireClient::new(
         client,
         provider_id.to_string(),
         ProviderSettings {
@@ -1422,7 +1417,6 @@ fn test_dispatch_credential(provider_id: &str) -> DispatchCredential {
         &["responses"],
         &[],
         AuthStyle::Bearer,
-        DiagnosticPolicy::StatusOnly,
         Arc::new(crate::config::SystemEnv),
     )
     .expect("build test Responses wire")
@@ -3072,22 +3066,17 @@ mod prompt_cache_tests {
             scope: "cache-test-account".to_string(),
             explicit_writes,
         });
-        let diagnostic_policy = match dialect {
-            ResponsesDialect::Openai => DiagnosticPolicy::OpenaiResponses,
-            ResponsesDialect::Deepseek => DiagnosticPolicy::StatusOnly,
-        };
         let control_endpoint = match dialect {
             ResponsesDialect::Openai => Some(("api.openai.com", "/v1/responses")),
             ResponsesDialect::Deepseek => None,
         };
-        let wire = WireClient::with_diagnostic_policy(
+        let wire = WireClient::new(
             client,
             PROVIDER_ID.to_string(),
             settings,
             &["responses"],
             &[],
             AuthStyle::Bearer,
-            diagnostic_policy,
             Arc::new(crate::config::SystemEnv),
         )
         .expect("build test Responses wire")
