@@ -17,6 +17,7 @@ use rcode_config_contract::{
     PresentationInput, PresentationMetadata, PresentationRequest, PresentationView, SourceFlags,
 };
 use crate::checkpoint::SessionStoreCheckpointParticipant;
+use crate::common::{recovery_binds_history, recovery_is_monotonic_progress};
 use crate::home::HomeReader;
 use crate::jsonl::{JsonlSessionStore, ListingGate, TransactionGate};
 use crate::memory::MemorySessionStore;
@@ -29,16 +30,21 @@ use rcode_core::{
     TOPIC_CONFIG_RESTART_REQUIRED,
 };
 use rcode_protocol::{
-    project_turn_status_value, AgentId, ChildConversation, ContextMode, DialogMessage,
-    ModelFieldPatch, ModelSpec, NativeContinuationDialect, OperationContext, OperationResult,
+    agent_history_binding_bytes, project_turn_status_value, AgentArtifactSnapshot, AgentId,
+    AgentHistoryBinding, AgentLaunchKind, AgentMailboxSnapshot, AgentModelSettings, AgentRecovery,
+    AgentRecoveryCeiling, AgentRecoveryPhase, AgentRecoverySettings, AgentRetryBlockReason,
+    AgentRetryState, ArtifactEntry, ChildConversation, ContextMode, DialogMessage,
+    FiniteTemperature, ModelFieldPatch, ModelSpec, NativeContinuationDialect, OperationContext, OperationResult,
     ProviderContinuation, Role, SessionCloseOutcome, SessionController, SessionDeleteOutcome,
     SessionId, SessionMeta, SessionModelConfig, SessionModelPatch, SessionStore,
     StoreDeleteOutcome, StoreModelPatchOutcome, ThinkingDisplay, TokenMeasurements, ToolCallRequest,
-    ToolCallResult, TurnCancelOutcome, TurnCompletionStatus, TurnCompletedEvent, TurnId,
-    TurnMetricsRecord, TurnMetricsSummary, TurnMetricsTotals, TurnStreamOutputMetrics,
+    ToolCallResult, TurnCancelOutcome, TurnCompletionStatus, TurnCompletedEvent,
+    TurnDisplayAnchor, TurnDisplayAnchorKind, TurnId, TurnInterval, TurnMetricsRecord,
+    TurnMetricsSummary, TurnMetricsTotals, TurnStreamOutputMetrics, AGENT_RECOVERY_VERSION,
     PROVIDER_CONTINUATION_KEY, THINKING_DISPLAY_KEY, TOOL_RESULT_IS_ERROR_KEY,
     TOOL_RESULT_OUTCOME_KEY, TOOL_RESULT_OUTCOME_UNKNOWN,
 };
+use sha2::{Digest, Sha256};
 use rcode_protocol::prompt_cache::{
     PromptCacheBinding, PromptCacheStrategy, SessionPromptCache, MAX_PROMPT_CACHE_BYTES,
 };
@@ -433,6 +439,7 @@ fn turn_metrics_record(
         completed_at_ms: 100,
         duration_ms: 25,
         totals,
+        intervals: Vec::new(),
     }
 }
 
@@ -2359,7 +2366,7 @@ async fn jsonl_prompt_cache_is_ignored_by_checkpoint_capture_and_restore() {
         .expect("capture ignores corrupted cache sidecar");
     assert_eq!(std::fs::read(&cache_path).expect("reread corrupted sidecar"), malformed);
     let prepared = participant
-        .prepare_restore(&harness.scope, 2, &payload)
+        .prepare_restore(&harness.scope, SESSION_STORE_CHECKPOINT_SCHEMA_VERSION, &payload)
         .await
         .expect("restore preflight ignores corrupted cache sidecar");
     participant
@@ -2922,6 +2929,110 @@ async fn jsonl_turn_journal_round_trips_and_is_deleted_with_session() {
         })
     );
     lease.release().await.expect("release recreated lease");
+}
+
+#[tokio::test]
+async fn jsonl_turn_journal_persists_ordered_intervals_without_second_journal() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let config = jsonl_config(temp.path());
+    let harness = setup(config.clone()).await;
+    let session = SessionId::new("jsonl-turn-intervals");
+    harness
+        .store
+        .create_session(rich_meta(&session, 100))
+        .await
+        .expect("create interval metrics session");
+    let root_agent = AgentId::new("interval-root");
+    let lease = harness.store.lease_session(&session).await.expect("interval metrics lease");
+    let mut record = turn_metrics_record("interval-record", None, &root_agent);
+    record.intervals = vec![
+        TurnInterval {
+            record_id: "interval-record".to_string(),
+            index: 0,
+            tool_execution_id: Some("tool-exec-1".to_string()),
+            duration_ms: 7,
+            completed_at_ms: 90,
+            totals: TurnMetricsTotals {
+                completed_responses: 1,
+                tool_successes: 1,
+                ..TurnMetricsTotals::default()
+            },
+        },
+        TurnInterval {
+            record_id: "interval-record".to_string(),
+            index: 1,
+            tool_execution_id: None,
+            duration_ms: 18,
+            completed_at_ms: 100,
+            totals: TurnMetricsTotals::default(),
+        },
+    ];
+    assert!(lease.record_turn_metrics(&record).await.expect("record interval metrics"));
+
+    let mut out_of_order = record.clone();
+    out_of_order.intervals.swap(0, 1);
+    assert!(
+        lease.record_turn_metrics(&out_of_order).await.is_err(),
+        "intervals must remain in contiguous zero-based order"
+    );
+    let mut wrong_identity = record.clone();
+    wrong_identity.record_id = "another-record".to_string();
+    assert!(
+        lease.record_turn_metrics(&wrong_identity).await.is_err(),
+        "intervals must bind their enclosing execution record ID"
+    );
+    lease.release().await.expect("release interval metrics lease");
+
+    let session_dir = temp.path().join("sessions").join(session.0.as_str());
+    let journal_path = session_dir.join("turns.jsonl");
+    let journal = std::fs::read_to_string(&journal_path).expect("read interval journal");
+    assert_eq!(journal.lines().count(), 1, "rejected intervals are never appended");
+    let mut entries = std::fs::read_dir(&session_dir)
+        .expect("read session directory")
+        .map(|entry| {
+            entry
+                .expect("read session directory entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .filter(|name| name.as_str() != "agents")
+        .collect::<Vec<_>>();
+    entries.sort();
+    assert_eq!(
+        entries,
+        vec!["meta.json".to_string(), "turns.jsonl".to_string()],
+        "intervals are stored only in the sole execution journal"
+    );
+    drop(harness);
+
+    let reopened = setup(config).await;
+    let lease = reopened.store.lease_session(&session).await.expect("reopen interval lease");
+    let summary = lease
+        .summarize_turn_metrics()
+        .await
+        .expect("summarize reopened interval metrics")
+        .expect("official store supports turn metrics");
+    let stored = summary.last_root_turn.expect("reopened root turn");
+    assert_eq!(stored.intervals, record.intervals);
+
+    let page = lease
+        .load_turn_metrics_page(None, 64)
+        .await
+        .expect("read reopened interval page")
+        .expect("official store supports metrics pages");
+    assert_eq!(page.records.len(), 1);
+    assert_eq!(page.records[0].record.intervals, record.intervals);
+    assert_eq!(page.records[0].total_tokens, Some(14));
+
+    let exact = lease
+        .load_turn_metrics_by_record_ids(&["interval-record".to_string()])
+        .await
+        .expect("read reopened exact interval metrics")
+        .expect("official store supports exact metric batches");
+    assert_eq!(exact.len(), 1);
+    assert_eq!(exact[0].record.intervals, record.intervals);
+    lease.release().await.expect("release reopened interval lease");
 }
 
 #[tokio::test]
@@ -6882,6 +6993,786 @@ async fn jsonl_session_directory_survives_metadata_and_model_updates() {
         reopened.store.load_session(&session).await.expect("load reopened metadata"),
         expected
     );
+}
+
+fn recovery_history_digest(messages: &[DialogMessage]) -> String {
+    let bytes = agent_history_binding_bytes(messages).expect("history binding preimage");
+    let digest = Sha256::digest(&bytes);
+    let mut hex = String::with_capacity(64);
+    for byte in digest.iter().copied() {
+        use std::fmt::Write;
+        write!(&mut hex, "{byte:02x}").expect("format digest");
+    }
+    hex
+}
+
+fn recovery_history() -> Vec<DialogMessage> {
+    vec![DialogMessage::user("recovered input", 1)]
+}
+
+fn recovery_anchor(session_id: &SessionId, agent_id: &AgentId) -> TurnDisplayAnchor {
+    TurnDisplayAnchor {
+        session_id: session_id.clone(),
+        agent_id: agent_id.clone(),
+        turn_id: TurnId::new("recovery-turn"),
+        record_id: "recovery-record".to_string(),
+        root_record_id: "recovery-record".to_string(),
+        parent_record_id: None,
+        parent_agent_id: None,
+        kind: TurnDisplayAnchorKind::ExecutionInput,
+        root_reply_ordinal: None,
+    }
+}
+
+fn sample_recovery(
+    session_id: &SessionId,
+    agent_id: &AgentId,
+    retry_eligible: bool,
+) -> AgentRecovery {
+    let history = recovery_history();
+    AgentRecovery {
+        version: AGENT_RECOVERY_VERSION,
+        session_id: session_id.clone(),
+        agent_id: agent_id.clone(),
+        launch_kind: AgentLaunchKind::Root,
+        parent_agent_id: None,
+        depth: 0,
+        context_mode: ContextMode::Isolated,
+        role: None,
+        settings: AgentRecoverySettings {
+            system_prompt: Some("resume this conversation".to_string()),
+            models: AgentModelSettings {
+                candidates: vec![
+                    test_model("recovery/primary:default"),
+                    test_model("recovery/fallback:default"),
+                ],
+            },
+            temperature: Some(FiniteTemperature::from_f32(0.75).expect("finite temperature")),
+            max_tokens: Some(1024),
+            request_timeout_ms: 45_000,
+            max_retries: 2,
+            tool_batch_timeout_ms: 30_000,
+        },
+        ceiling: AgentRecoveryCeiling {
+            allowed_tools: Some(vec!["read_file".to_string()]),
+            max_iterations: 4,
+            timeout_ms: Some(1_000),
+            workspace_policy: None,
+        },
+        mailbox: AgentMailboxSnapshot { capacity: 4, unread: Vec::new() },
+        shared_artifacts: AgentArtifactSnapshot {
+            revision: 2,
+            entries: vec![ArtifactEntry {
+                key: "shared-notes".to_string(),
+                author: agent_id.clone(),
+                content: "durable shared content".to_string(),
+                created_at_ms: 10,
+            }],
+        },
+        latest_request_anchor: retry_eligible
+            .then(|| recovery_anchor(session_id, agent_id)),
+        history_binding: AgentHistoryBinding::new(
+            history.len() as u64,
+            recovery_history_digest(&history),
+        )
+        .expect("valid history binding"),
+        phase: if retry_eligible {
+            AgentRecoveryPhase::Prepared
+        } else {
+            AgentRecoveryPhase::Idle
+        },
+        retry: AgentRetryState {
+            remaining_budget: if retry_eligible { 1 } else { 0 },
+            remaining_iterations: 4,
+            eligible: retry_eligible,
+            block_reason: if retry_eligible {
+                None
+            } else {
+                Some(AgentRetryBlockReason::BudgetExhausted)
+            },
+            provenance: None,
+        },
+        terminal_outcome: None,
+    }
+}
+
+#[test]
+fn recovery_helpers_bind_history_and_reject_shared_artifact_rollback() {
+    let session = SessionId::new("recovery-helper-session");
+    let agent = AgentId::new("recovery-helper-agent");
+    let record = sample_recovery(&session, &agent, true);
+    let history = recovery_history();
+    assert!(recovery_binds_history(&record, &history));
+    assert!(!recovery_binds_history(&record, &[]));
+
+    let messages = vec![DialogMessage::user("bound", 1)];
+    let mut bound = record.clone();
+    bound.history_binding =
+        AgentHistoryBinding::new(1, recovery_history_digest(&messages)).expect("bound history");
+    assert!(recovery_binds_history(&bound, &messages));
+    assert!(!recovery_binds_history(&bound, &[]));
+
+    let mut progressed = record.clone();
+    progressed.shared_artifacts.revision = 3;
+    progressed.shared_artifacts.entries.push(ArtifactEntry {
+        key: "shared-notes".to_string(),
+        author: agent.clone(),
+        content: "next version".to_string(),
+        created_at_ms: 30,
+    });
+    assert!(recovery_is_monotonic_progress(&record, &progressed));
+
+    let mut rollback = record.clone();
+    rollback.shared_artifacts.revision = 1;
+    assert!(!recovery_is_monotonic_progress(&record, &rollback));
+
+    let mut conflicting = record.clone();
+    conflicting.shared_artifacts.entries[0].content = "rewritten".to_string();
+    assert!(
+        !recovery_is_monotonic_progress(&record, &conflicting),
+        "same revision with changed entries is not monotonic progress"
+    );
+}
+
+#[tokio::test]
+async fn memory_recovery_records_are_validated_replaced_and_session_isolated() {
+    let harness = setup(memory_config()).await;
+    let session = SessionId::new("memory-recovery-session");
+    harness
+        .store
+        .create_session(rich_meta(&session, 100))
+        .await
+        .expect("create recovery session");
+    let agent = AgentId::new("memory-recovery-agent");
+    let sibling = AgentId::new("memory-recovery-sibling");
+    let target = AgentId::new("memory-recovery-target");
+    let lease = harness.store.lease_session(&session).await.expect("recovery lease");
+
+    assert_eq!(
+        lease.load_agent_recovery(&agent).await.expect("missing recovery"),
+        None
+    );
+    assert!(matches!(
+        lease.load_agent_recovery(&AgentId::new("../escape")).await,
+        Err(CoreError::Config(_))
+    ));
+    assert!(matches!(
+        lease
+            .store_agent_recovery(&AgentId::new("../escape"), &sample_recovery(&session, &agent, false))
+            .await,
+        Err(CoreError::Config(_))
+    ));
+
+    let record = sample_recovery(&session, &agent, true);
+    assert!(lease
+        .store_agent_recovery(&agent, &record)
+        .await
+        .expect("store recovery"));
+    assert_eq!(
+        lease.load_agent_recovery(&agent).await.expect("load recovery"),
+        Some(record.clone())
+    );
+
+    let wrong_session = sample_recovery(&SessionId::new("other-session"), &agent, true);
+    assert!(
+        lease.store_agent_recovery(&agent, &wrong_session).await.is_err(),
+        "wrong session identity must be rejected"
+    );
+    let wrong_agent = sample_recovery(&session, &target, true);
+    assert!(
+        lease.store_agent_recovery(&agent, &wrong_agent).await.is_err(),
+        "wrong agent identity must be rejected"
+    );
+    let mut invalid = record.clone();
+    invalid.version = AGENT_RECOVERY_VERSION + 1;
+    assert!(lease.store_agent_recovery(&agent, &invalid).await.is_err());
+    assert_eq!(
+        lease.load_agent_recovery(&agent).await.expect("unchanged after rejected stores"),
+        Some(record.clone())
+    );
+
+    let sibling_record = sample_recovery(&session, &sibling, false);
+    let (first, second) = tokio::join!(
+        lease.store_agent_recovery(&agent, &record),
+        lease.store_agent_recovery(&sibling, &sibling_record),
+    );
+    assert!(first.expect("concurrent agent recovery store"));
+    assert!(second.expect("concurrent sibling recovery store"));
+    assert_eq!(
+        lease.load_agent_recovery(&sibling).await.expect("load sibling recovery"),
+        Some(sibling_record.clone())
+    );
+
+    let mut replaced = record.clone();
+    replaced.settings.system_prompt = Some("updated recovery settings".to_string());
+    replaced.shared_artifacts.revision = 3;
+    replaced.shared_artifacts.entries.push(ArtifactEntry {
+        key: "shared-notes".to_string(),
+        author: agent.clone(),
+        content: "newer shared content".to_string(),
+        created_at_ms: 20,
+    });
+    assert!(lease
+        .store_agent_recovery(&agent, &replaced)
+        .await
+        .expect("replace recovery"));
+    assert_eq!(
+        lease.load_agent_recovery(&agent).await.expect("load replaced recovery"),
+        Some(replaced.clone())
+    );
+
+    lease
+        .fork_messages(&agent, &target)
+        .await
+        .expect("fork messages");
+    assert_eq!(
+        lease.load_agent_recovery(&target).await.expect("target recovery"),
+        None,
+        "forking never copies recovery records"
+    );
+
+    lease.release().await.expect("release recovery lease");
+    assert!(lease.load_agent_recovery(&agent).await.is_err());
+    assert!(lease.store_agent_recovery(&agent, &record).await.is_err());
+
+    assert_eq!(
+        harness.store.delete_session(&session).await.expect("delete recovery session"),
+        StoreDeleteOutcome::Deleted
+    );
+    harness
+        .store
+        .create_session(rich_meta(&session, 200))
+        .await
+        .expect("recreate recovery session");
+    let recreated = harness.store.lease_session(&session).await.expect("recreated lease");
+    assert_eq!(
+        recreated.load_agent_recovery(&agent).await.expect("deleted recovery"),
+        None,
+        "deletion removes recovery records with the session"
+    );
+    recreated.release().await.expect("release recreated lease");
+}
+
+#[tokio::test]
+async fn jsonl_recovery_records_are_atomic_validated_and_survive_reopen() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let config = SessionStoreConfig { fsync_on_append: true, ..jsonl_config(temp.path()) };
+    let harness = setup(config.clone()).await;
+    let session = SessionId::new("jsonl-recovery-session");
+    harness
+        .store
+        .create_session(rich_meta(&session, 100))
+        .await
+        .expect("create recovery session");
+    let agent = AgentId::new("jsonl-recovery-agent");
+    let sibling = AgentId::new("jsonl-recovery-sibling");
+    let target = AgentId::new("jsonl-recovery-target");
+    let recovery_path = temp
+        .path()
+        .join("sessions")
+        .join(&session.0)
+        .join("agents")
+        .join(format!("{}.recovery.json", agent.0));
+    let history_pending_path = temp
+        .path()
+        .join("sessions")
+        .join(&session.0)
+        .join("agents")
+        .join(format!("{}.jsonl.pending", agent.0));
+    let lease = harness.store.lease_session(&session).await.expect("recovery lease");
+
+    assert_eq!(lease.load_agent_recovery(&agent).await.expect("missing recovery"), None);
+    assert!(matches!(
+        lease.load_agent_recovery(&AgentId::new("../escape")).await,
+        Err(CoreError::Config(_))
+    ));
+    assert!(matches!(
+        lease
+            .store_agent_recovery(&AgentId::new("../escape"), &sample_recovery(&session, &agent, false))
+            .await,
+        Err(CoreError::Config(_))
+    ));
+
+    let record = sample_recovery(&session, &agent, true);
+    assert!(lease
+        .store_agent_recovery(&agent, &record)
+        .await
+        .expect("store JSONL recovery"));
+    let stored_bytes = std::fs::read(&recovery_path).expect("read recovery sidecar");
+    assert_eq!(
+        crate::jsonl::decode_agent_recovery_record(&stored_bytes)
+            .expect("decode recovery sidecar"),
+        record
+    );
+    let stored_sidecar: Value =
+        serde_json::from_slice(&stored_bytes).expect("decode typed recovery sidecar");
+    assert_eq!(stored_sidecar["durability"], serde_json::json!("verified"));
+    assert!(
+        !recovery_path
+            .parent()
+            .expect("agents directory")
+            .read_dir()
+            .expect("list agents directory")
+            .filter_map(Result::ok)
+            .any(|entry| entry.file_name().to_string_lossy().contains(".tmp.")),
+        "atomic recovery replacement leaves no staging file"
+    );
+    assert_eq!(
+        lease.load_agent_recovery(&agent).await.expect("load JSONL recovery"),
+        Some(record.clone())
+    );
+
+    assert!(lease
+        .store_agent_recovery(&agent, &sample_recovery(&session, &target, true))
+        .await
+        .is_err());
+    assert_eq!(
+        std::fs::read(&recovery_path).expect("read unchanged sidecar after rejected identity"),
+        stored_bytes
+    );
+
+    std::fs::write(&recovery_path, b"{\"not\":\"valid\"").expect("write corrupt recovery");
+    assert!(lease.load_agent_recovery(&agent).await.is_err());
+    assert!(lease
+        .store_agent_recovery(&agent, &record)
+        .await
+        .expect("replace corrupt recovery"));
+    assert_eq!(
+        std::fs::read(&recovery_path).expect("read replaced sidecar"),
+        stored_bytes
+    );
+
+    std::fs::write(
+        &recovery_path,
+        serde_json::to_vec(&sample_recovery(&session, &sibling, true)).expect("encode wrong identity"),
+    )
+    .expect("write wrong identity recovery");
+    assert!(lease.load_agent_recovery(&agent).await.is_err());
+    assert!(lease
+        .store_agent_recovery(&agent, &record)
+        .await
+        .expect("replace wrong-identity recovery"));
+
+    std::fs::write(&history_pending_path, b"").expect("create pending marker");
+    assert!(lease.load_agent_recovery(&agent).await.is_err());
+    assert!(lease
+        .store_agent_recovery(&agent, &sample_recovery(&session, &agent, false))
+        .await
+        .is_err());
+    assert_eq!(
+        std::fs::read(&recovery_path).expect("read sidecar blocked by pending marker"),
+        stored_bytes
+    );
+    std::fs::remove_file(&history_pending_path).expect("remove pending marker");
+    assert_eq!(
+        lease.load_agent_recovery(&agent).await.expect("load after marker cleanup"),
+        Some(record.clone())
+    );
+
+    let sibling_record = sample_recovery(&session, &sibling, false);
+    let (first, second) = tokio::join!(
+        lease.store_agent_recovery(&agent, &record),
+        lease.store_agent_recovery(&sibling, &sibling_record),
+    );
+    assert!(first.expect("concurrent JSONL agent recovery store"));
+    assert!(second.expect("concurrent JSONL sibling recovery store"));
+    assert_eq!(
+        lease.load_agent_recovery(&sibling).await.expect("load JSONL sibling recovery"),
+        Some(sibling_record)
+    );
+
+    lease
+        .fork_messages(&agent, &target)
+        .await
+        .expect("fork messages");
+    assert_eq!(
+        lease.load_agent_recovery(&target).await.expect("target recovery"),
+        None,
+        "forking never copies recovery records"
+    );
+
+    lease.release().await.expect("release recovery lease");
+    assert!(lease.load_agent_recovery(&agent).await.is_err());
+    assert!(lease.store_agent_recovery(&agent, &record).await.is_err());
+    drop(harness);
+
+    let reopened = setup(config).await;
+    let lease = reopened.store.lease_session(&session).await.expect("reopened recovery lease");
+    let reopened_record = lease
+        .load_agent_recovery(&agent)
+        .await
+        .expect("load reopened recovery")
+        .expect("recovery record is preserved");
+    if cfg!(unix) {
+        assert_eq!(reopened_record, record);
+    } else {
+        let mut expected = record;
+        expected.invalidate_retry_freshness();
+        assert_eq!(
+            reopened_record, expected,
+            "platforms without durable replacement ordering disable cross-process crash retry"
+        );
+    }
+    lease.release().await.expect("release reopened lease");
+
+    assert_eq!(
+        reopened.store.delete_session(&session).await.expect("delete recovery session"),
+        StoreDeleteOutcome::Deleted
+    );
+    assert!(!recovery_path.exists(), "deletion removes recovery sidecars");
+    reopened
+        .store
+        .create_session(rich_meta(&session, 200))
+        .await
+        .expect("recreate recovery session");
+    let recreated = reopened.store.lease_session(&session).await.expect("recreated lease");
+    assert_eq!(
+        recreated.load_agent_recovery(&agent).await.expect("deleted recovery"),
+        None,
+        "deletion removes recovery records with the session"
+    );
+    recreated.release().await.expect("release recreated lease");
+}
+
+#[tokio::test]
+async fn jsonl_weak_durability_recovery_blocks_preexisting_crash_retry() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let config = jsonl_config(temp.path());
+    let harness = setup(config.clone()).await;
+    let session = SessionId::new("jsonl-weak-recovery-session");
+    harness
+        .store
+        .create_session(rich_meta(&session, 100))
+        .await
+        .expect("create recovery session");
+    let agent = AgentId::new("jsonl-weak-recovery-agent");
+    let record = sample_recovery(&session, &agent, true);
+    assert!(record.retry.eligible);
+    let lease = harness.store.lease_session(&session).await.expect("weak recovery lease");
+    assert!(lease
+        .store_agent_recovery(&agent, &record)
+        .await
+        .expect("store weak recovery"));
+    assert_eq!(
+        lease.load_agent_recovery(&agent).await.expect("in-process weak recovery"),
+        Some(record.clone()),
+        "a record written by this store instance remains an in-process barrier"
+    );
+    let stored_sidecar: Value = serde_json::from_slice(
+        &std::fs::read(
+            temp.path()
+                .join("sessions")
+                .join(&session.0)
+                .join("agents")
+                .join(format!("{}.recovery.json", agent.0)),
+        )
+        .expect("read weak recovery sidecar"),
+    )
+    .expect("decode weak recovery sidecar");
+    assert_eq!(stored_sidecar["durability"], serde_json::json!("unverified"));
+    lease.release().await.expect("release weak recovery lease");
+    drop(harness);
+
+    let reopened = setup(config.clone()).await;
+    let lease = reopened.store.lease_session(&session).await.expect("reopened weak recovery lease");
+    let loaded = lease
+        .load_agent_recovery(&agent)
+        .await
+        .expect("load weak pre-existing recovery")
+        .expect("record is preserved");
+    assert!(!loaded.retry.eligible, "weak pre-existing freshness must be invalidated");
+    assert_eq!(loaded.retry.block_reason, Some(AgentRetryBlockReason::UnverifiedFreshness));
+    assert_eq!(loaded.settings, record.settings);
+    assert_eq!(loaded.mailbox, record.mailbox);
+    assert_eq!(loaded.shared_artifacts, record.shared_artifacts);
+    assert_eq!(loaded.history_binding, record.history_binding);
+    lease.release().await.expect("release reopened weak recovery lease");
+    drop(reopened);
+
+    let strong = SessionStoreConfig { fsync_on_append: true, ..config };
+    let switched = setup(strong).await;
+    let lease = switched
+        .store
+        .lease_session(&session)
+        .await
+        .expect("switched strong recovery lease");
+    let loaded = lease
+        .load_agent_recovery(&agent)
+        .await
+        .expect("load weak record after strong switch")
+        .expect("record is preserved");
+    assert!(
+        !loaded.retry.eligible,
+        "switching to strong durability must not re-authorize a weak record"
+    );
+    assert_eq!(loaded.retry.block_reason, Some(AgentRetryBlockReason::UnverifiedFreshness));
+    assert_eq!(loaded.settings, record.settings);
+    assert_eq!(loaded.history_binding, record.history_binding);
+    lease.release().await.expect("release switched strong recovery lease");
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn jsonl_weak_config_syncs_required_history_before_recovery_barrier() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let session = SessionId::new("jsonl-weak-history-sync");
+    let agent = AgentId::new("jsonl-weak-history-sync-agent");
+    let mut store = Arc::new(direct_jsonl_store(temp.path()).await);
+    store
+        .create_session(rich_meta(&session, 100))
+        .await
+        .expect("create history sync session");
+    let lease = store.lease_session(&session).await.expect("history lease");
+    let message = recovery_history()
+        .into_iter()
+        .next()
+        .expect("recovery history message");
+    lease
+        .append_message(&agent, message)
+        .await
+        .expect("append weak history");
+    lease.release().await.expect("release history lease");
+    drop(lease);
+
+    let gate = Arc::new(TransactionGate::new());
+    gate.fail_next_directory_sync();
+    attach_test_gate(&mut store, &gate);
+    let lease = store.lease_session(&session).await.expect("barrier lease");
+    let record = sample_recovery(&session, &agent, true);
+    assert!(
+        lease.store_agent_recovery(&agent, &record).await.is_err(),
+        "weak config must still synchronize the required history directory"
+    );
+    let recovery_path = temp
+        .path()
+        .join("sessions")
+        .join(&session.0)
+        .join("agents")
+        .join(format!("{}.recovery.json", agent.0));
+    assert!(
+        !recovery_path.exists(),
+        "failed required-history sync must not publish a recovery barrier"
+    );
+    lease.release().await.expect("release barrier lease");
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn jsonl_weak_config_syncs_recovery_barrier_without_history() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let session = SessionId::new("jsonl-weak-barrier-sync");
+    let agent = AgentId::new("jsonl-weak-barrier-sync-agent");
+    let mut store = Arc::new(direct_jsonl_store(temp.path()).await);
+    store
+        .create_session(rich_meta(&session, 100))
+        .await
+        .expect("create barrier sync session");
+    let gate = Arc::new(TransactionGate::new());
+    gate.fail_next_directory_sync();
+    attach_test_gate(&mut store, &gate);
+    let lease = store.lease_session(&session).await.expect("barrier lease");
+    let record = sample_recovery(&session, &agent, true);
+    assert!(
+        lease.store_agent_recovery(&agent, &record).await.is_err(),
+        "weak config must still synchronize recovery replacement directory metadata"
+    );
+    lease.release().await.expect("release barrier lease");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn jsonl_recovery_sidecar_metadata_is_explicit_and_fail_closed() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let session = SessionId::new("jsonl-recovery-metadata");
+    let agent = AgentId::new("jsonl-recovery-metadata-agent");
+    let record = sample_recovery(&session, &agent, true);
+    let recovery_path = temp
+        .path()
+        .join("sessions")
+        .join(&session.0)
+        .join("agents")
+        .join(format!("{}.recovery.json", agent.0));
+
+    {
+        let store = Arc::new(direct_jsonl_store_with_fsync(temp.path()).await);
+        store
+            .create_session(rich_meta(&session, 100))
+            .await
+            .expect("create metadata session");
+        let lease = store.lease_session(&session).await.expect("metadata lease");
+        let message = recovery_history()
+            .into_iter()
+            .next()
+            .expect("recovery history message");
+        lease
+            .append_message(&agent, message)
+            .await
+            .expect("append metadata history");
+        assert!(lease
+            .store_agent_recovery(&agent, &record)
+            .await
+            .expect("store verified recovery metadata"));
+        lease.release().await.expect("release metadata lease");
+    }
+
+    let stored = std::fs::read(&recovery_path).expect("read verified sidecar");
+    let stored_value: Value = serde_json::from_slice(&stored).expect("decode verified sidecar");
+    assert_eq!(stored_value["durability"], serde_json::json!("verified"));
+    assert_eq!(
+        crate::jsonl::decode_agent_recovery_record(&stored).expect("decode verified record"),
+        record
+    );
+
+    let reopened = Arc::new(direct_jsonl_store_with_fsync(temp.path()).await);
+    let load = || {
+        let reopened = Arc::clone(&reopened);
+        let session = session.clone();
+        let agent = agent.clone();
+        async move {
+            let lease = reopened
+                .lease_session(&session)
+                .await
+                .expect("metadata reload lease");
+            let loaded = lease.load_agent_recovery(&agent).await;
+            lease.release().await.expect("release metadata reload lease");
+            loaded
+        }
+    };
+
+    let mut with_newline = stored.clone();
+    with_newline.push(b'\n');
+    std::fs::write(&recovery_path, &with_newline).expect("write newline sidecar");
+    assert_eq!(
+        load().await.expect("load newline sidecar"),
+        Some(record.clone()),
+        "trailing whitespace cannot change retry eligibility"
+    );
+
+    let legacy = serde_json::to_vec(&record).expect("encode legacy record");
+    std::fs::write(&recovery_path, &legacy).expect("write legacy sidecar");
+    let mut legacy_with_newline = legacy;
+    legacy_with_newline.push(b'\n');
+    std::fs::write(&recovery_path, &legacy_with_newline).expect("write newline legacy sidecar");
+    let loaded = load()
+        .await
+        .expect("legacy record decodes")
+        .expect("legacy record is preserved");
+    assert!(!loaded.retry.eligible, "legacy sidecars must fail closed");
+    assert_eq!(loaded.retry.block_reason, Some(AgentRetryBlockReason::UnverifiedFreshness));
+
+    let mut missing_durability = stored_value.clone();
+    missing_durability
+        .as_object_mut()
+        .expect("typed sidecar object")
+        .remove("durability");
+    std::fs::write(
+        &recovery_path,
+        serde_json::to_vec(&missing_durability).expect("encode missing durability sidecar"),
+    )
+    .expect("write missing durability sidecar");
+    let loaded = load()
+        .await
+        .expect("missing durability decodes")
+        .expect("missing durability record is preserved");
+    assert!(
+        !loaded.retry.eligible,
+        "typed sidecars without durability metadata must fail closed"
+    );
+    assert_eq!(loaded.retry.block_reason, Some(AgentRetryBlockReason::UnverifiedFreshness));
+
+    let mut unverified = stored_value.clone();
+    unverified["durability"] = serde_json::json!("unverified");
+    let mut unverified_with_newline =
+        serde_json::to_vec(&unverified).expect("encode unverified durability sidecar");
+    unverified_with_newline.push(b'\n');
+    std::fs::write(&recovery_path, &unverified_with_newline)
+        .expect("write newline unverified durability sidecar");
+    let loaded = load()
+        .await
+        .expect("unverified durability decodes")
+        .expect("unverified durability record is preserved");
+    assert!(
+        !loaded.retry.eligible,
+        "trailing whitespace cannot upgrade unverified durability metadata"
+    );
+    assert_eq!(loaded.retry.block_reason, Some(AgentRetryBlockReason::UnverifiedFreshness));
+
+    let mut unknown_durability = stored_value;
+    unknown_durability["durability"] = serde_json::json!("unknown");
+    std::fs::write(
+        &recovery_path,
+        serde_json::to_vec(&unknown_durability).expect("encode unknown durability sidecar"),
+    )
+    .expect("write unknown durability sidecar");
+    assert!(
+        load().await.is_err(),
+        "unknown durability metadata must fail closed as malformed"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn jsonl_unverified_replacement_disables_cross_process_retry_but_keeps_in_process_retry() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let session = SessionId::new("jsonl-unverified-replacement");
+    let agent = AgentId::new("jsonl-unverified-replacement-agent");
+    let record = sample_recovery(&session, &agent, true);
+    {
+        let store = Arc::new(direct_jsonl_store_with_fsync(temp.path()).await);
+        store
+            .create_session(rich_meta(&session, 100))
+            .await
+            .expect("create unverified replacement session");
+        let lease = store
+            .lease_session(&session)
+            .await
+            .expect("initial unverified replacement lease");
+        let message = recovery_history()
+            .into_iter()
+            .next()
+            .expect("recovery history message");
+        lease
+            .append_message(&agent, message)
+            .await
+            .expect("append strongly synced history");
+        assert!(lease
+            .store_agent_recovery(&agent, &record)
+            .await
+            .expect("store strongly synced recovery"));
+        lease.release().await.expect("release initial unverified replacement lease");
+    }
+
+    let mut reopened = direct_jsonl_store_with_fsync(temp.path()).await;
+    reopened.set_recovery_replacement_durable_for_test(false);
+    let reopened = Arc::new(reopened);
+    let lease = reopened
+        .lease_session(&session)
+        .await
+        .expect("reopened unverified replacement lease");
+    let loaded = lease
+        .load_agent_recovery(&agent)
+        .await
+        .expect("load unverified replacement record")
+        .expect("record is preserved");
+    assert!(
+        !loaded.retry.eligible,
+        "unverified replacement ordering must disable cross-process crash retry"
+    );
+    assert_eq!(loaded.retry.block_reason, Some(AgentRetryBlockReason::UnverifiedFreshness));
+    assert_eq!(loaded.settings, record.settings);
+    assert_eq!(loaded.history_binding, record.history_binding);
+
+    let next = sample_recovery(&session, &agent, true);
+    assert!(lease
+        .store_agent_recovery(&agent, &next)
+        .await
+        .expect("store in-process recovery"));
+    assert_eq!(
+        lease.load_agent_recovery(&agent).await.expect("load in-process recovery"),
+        Some(next),
+        "same-process safe retry remains available"
+    );
+    lease.release().await.expect("release reopened unverified replacement lease");
 }
 #[tokio::test]
 async fn jsonl_backend_opens_only_after_validation_and_post_init() {

@@ -2,9 +2,11 @@
 
 use rcode_core::{CoreError, CoreResult};
 use rcode_protocol::{
-    session_metadata_keys, ChildConversation, DialogMessage, ModelFieldPatch, ModelSpec, Role,
-    SessionId, SessionMeta, SessionModelPatch,
+    agent_history_binding_bytes, session_metadata_keys, validate_agent_recovery_record, AgentId,
+    AgentRecovery, ChildConversation, DialogMessage, ModelFieldPatch, ModelSpec, Role, SessionId,
+    SessionMeta, SessionModelPatch,
 };
+use sha2::{Digest, Sha256};
 
 
 /// Stable error for message operations on a session that was never created (or was deleted).
@@ -26,6 +28,53 @@ pub(crate) fn duplicate_session(session_id: &SessionId) -> CoreError {
 /// Stable error for malformed or unencodable persisted data.
 pub(crate) fn data_error(message: impl Into<String>) -> CoreError {
     CoreError::External { extension: "session_store".to_string(), message: message.into() }
+}
+
+/// Validates one per-agent recovery record for the bound session and requested agent
+/// (`PROTO-API-06`, `STR-API-03`). Validation is structural only; phases never grant authority.
+pub(crate) fn validate_recovery_record(
+    session_id: &SessionId,
+    agent_id: &AgentId,
+    recovery: &AgentRecovery,
+) -> CoreResult<()> {
+    validate_agent_recovery_record(recovery, session_id, agent_id)
+        .map_err(|_| data_error("invalid agent recovery record"))
+}
+
+/// Restored process-local or weak-durability recovery preserves settings, inbox and artifact
+/// references while clearing retry freshness (`STR-API-03`).
+pub(crate) fn invalidate_restored_recovery(recovery: AgentRecovery) -> AgentRecovery {
+    recovery.with_invalidated_retry_freshness()
+}
+
+/// Reports whether `record` exactly binds the supplied committed agent history
+/// (`PROTO-API-06`).
+pub(crate) fn recovery_binds_history(record: &AgentRecovery, messages: &[DialogMessage]) -> bool {
+    let Ok(bytes) = agent_history_binding_bytes(messages) else {
+        return false;
+    };
+    let digest = Sha256::digest(&bytes);
+    let mut hex = String::with_capacity(64);
+    for byte in digest.iter().copied() {
+        use std::fmt::Write;
+        if write!(&mut hex, "{byte:02x}").is_err() {
+            return false;
+        }
+    }
+    record.history_binding.matches_history(messages, &hex)
+}
+
+/// Reports whether `current` is valid monotonic non-rollback progress from `captured` for the
+/// same session and agent (`STR-API-06`).
+pub(crate) fn recovery_is_monotonic_progress(
+    captured: &AgentRecovery,
+    current: &AgentRecovery,
+) -> bool {
+    captured.validate().is_ok()
+        && current.validate().is_ok()
+        && captured.session_id == current.session_id
+        && captured.agent_id == current.agent_id
+        && current.validate_progress_from(captured).is_ok()
 }
 /// Compares the immutable identity fields of a child registration.
 ///

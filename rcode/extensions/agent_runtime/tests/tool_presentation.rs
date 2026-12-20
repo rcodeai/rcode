@@ -11,11 +11,11 @@ use common::{
 use async_trait::async_trait;
 use futures_util::FutureExt;
 use rcode_agent_runtime::AgentRuntimeConfig;
-use rcode_core::{BoxFuture, CoreError, CoreResult, HookOutcome, Scope};
+use rcode_core::{BoxFuture, CoreError, CoreResult, HookOutcome, Scope, ScopeId};
 use rcode_protocol::{
-    hooks, keys, topics, AgentContextState, AgentId, ContextMode, DialogMessage, LlmRequest,
-    LlmRequestHookPayload, LlmResponse, LlmResponseHookPayload, Role, SessionStore,
-    SubagentSpawner, ToolCallRequest, ToolCallResult, ToolExecutor, ToolPresentation,
+    hooks, keys, topics, AgentContextState, AgentId, ChildConversation, ContextMode, DialogMessage,
+    LlmRequest, LlmRequestHookPayload, LlmResponse, LlmResponseHookPayload, Role, SessionStore,
+    SubagentResume, SubagentSpec, SubagentSpawner, ToolCallRequest, ToolCallResult, ToolExecutor, ToolPresentation,
     ToolPresentationHandle, ToolPresentationHints, ToolPresentationMode,
     ToolPresentationStatus, ToolReference, TurnCompletionStatus, TurnId, TOOL_PRESENTATION_KEY,
 };
@@ -171,8 +171,8 @@ impl ToolExecutor for SpawnAwareExecutor {
             let presentation = presentations[0].clone();
             presentation.configure(ToolPresentationHints {
                 mode: ToolPresentationMode::Reference,
-                title: Some("Spawn subagent".to_string()),
-                summary: Some("Child subagent execution".to_string()),
+                title: None,
+                summary: None,
             });
             let spawner = scope.require_service::<dyn SubagentSpawner>()?;
             let forged = ToolPresentationHandle::new(presentation.snapshot());
@@ -1170,6 +1170,338 @@ async fn nested_launch_carries_parent_identity_and_reference_during_child_execut
             .messages
             .iter()
             .any(|message| message.content == "executed:echo"));
+        harness.stop().await;
+    })
+    .await;
+}
+
+enum PresentedRequest {
+    Spawn(SubagentSpec),
+    Resume(SubagentResume),
+}
+
+struct PresentedSpawnExecutor {
+    request: PresentedRequest,
+    parent_scope_id: Mutex<Option<ScopeId>>,
+    configured_snapshot: Mutex<Option<ToolPresentation>>,
+}
+
+#[async_trait]
+impl ToolExecutor for PresentedSpawnExecutor {
+    async fn execute_batch(
+        &self,
+        _scope: &Scope,
+        _batch_id: String,
+        _calls: Vec<ToolCallRequest>,
+    ) -> CoreResult<Vec<ToolCallResult>> {
+        Err(CoreError::Config(
+            "presented spawn executor requires presented dispatch".to_string(),
+        ))
+    }
+
+    async fn execute_batch_presented(
+        &self,
+        scope: &Scope,
+        _batch_id: String,
+        calls: Vec<ToolCallRequest>,
+        presentations: Vec<ToolPresentationHandle>,
+    ) -> CoreResult<Vec<ToolCallResult>> {
+        if let (Some(call), Some(presentation)) = (calls.first(), presentations.first()) {
+            if call.name == "spawn_subagent" {
+                let presentation = presentation.clone();
+                presentation.configure(ToolPresentationHints {
+                    mode: ToolPresentationMode::Reference,
+                    title: None,
+                    summary: None,
+                });
+                *self.parent_scope_id.lock().unwrap() = Some(scope.id());
+                *self.configured_snapshot.lock().unwrap() = Some(presentation.snapshot());
+                let spawner = scope.require_service::<dyn SubagentSpawner>()?;
+                match &self.request {
+                    PresentedRequest::Spawn(spec) => {
+                        spawner
+                            .run_subagent_presented(scope, None, spec.clone(), presentation)
+                            .await?;
+                    }
+                    PresentedRequest::Resume(resume) => {
+                        spawner
+                            .resume_subagent_presented(scope, None, resume.clone(), presentation)
+                            .await?;
+                    }
+                }
+            }
+        }
+        Ok(common::ok_results(&calls))
+    }
+}
+
+fn parent_title_responder(
+    child_entered: Gate,
+    release_child: Gate,
+    child_id: Arc<Mutex<Option<AgentId>>>,
+) -> Respond {
+    Arc::new(
+        move |scope: Scope, request: LlmRequest, _index: usize| -> BoxFuture<
+            'static,
+            CoreResult<LlmResponse>,
+        > {
+            let child_entered = child_entered.clone();
+            let release_child = release_child.clone();
+            let child_id = Arc::clone(&child_id);
+            Box::pin(async move {
+                let context = agent_context(&scope);
+                if context.depth == 0 {
+                    if last_role(&request) == Some(Role::Tool) {
+                        Ok(common::text_response("parent done"))
+                    } else {
+                        Ok(common::tool_response(
+                            "delegate",
+                            vec![common::tool_call("launch-1", "spawn_subagent", &[])],
+                        ))
+                    }
+                } else {
+                    *child_id.lock().unwrap() = Some(context.agent_id.clone());
+                    child_entered.open();
+                    release_child.wait().await;
+                    Ok(common::text_response("child done"))
+                }
+            })
+        },
+    )
+}
+
+#[tokio::test]
+async fn presented_new_child_registers_title_and_publishes_running_update() {
+    within(async {
+        let config = AgentRuntimeConfig {
+            default_provider: "fake".to_string(),
+            stream_responses: false,
+            ..AgentRuntimeConfig::default()
+        };
+        let child_entered = Gate::new();
+        let release_child = Gate::new();
+        let child_id = Arc::new(Mutex::new(None::<AgentId>));
+        let provider = FakeProvider::new(
+            "fake",
+            parent_title_responder(
+                child_entered.clone(),
+                release_child.clone(),
+                Arc::clone(&child_id),
+            ),
+        );
+        let store = MemoryStore::new();
+        let mut spec = subagent_spec("new child task", ContextMode::Isolated);
+        spec.name = Some("Child One".to_string());
+        let executor = Arc::new(PresentedSpawnExecutor {
+            request: PresentedRequest::Spawn(spec),
+            parent_scope_id: Mutex::new(None),
+            configured_snapshot: Mutex::new(None),
+        });
+        let harness = Harness::start(&config, {
+            let provider = Arc::clone(&provider);
+            let store = Arc::clone(&store);
+            let executor = Arc::clone(&executor);
+            move |root, providers, _tools| {
+                providers.declare_provider(as_provider(provider));
+                root.register_service::<dyn SessionStore>(as_store(store))
+                    .unwrap();
+                let executor: Arc<dyn ToolExecutor> = executor;
+                root.register_service::<dyn ToolExecutor>(executor).unwrap();
+            }
+        })
+        .await;
+        let session = harness.create_session().await;
+        let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+        let mut updates = harness.observe(&topics::TOOL_PRESENTATION_UPDATED);
+        harness.submit(&session.session_id, "launch-new", "start").await;
+        child_entered.wait().await;
+        let actual_child_id = child_id
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("child context captured");
+        let update = tokio::time::timeout(Duration::from_secs(3), updates.recv())
+            .await
+            .expect("new child title update must be published while running")
+            .expect("presentation update channel");
+        let parent_scope_id = executor
+            .parent_scope_id
+            .lock()
+            .unwrap()
+            .expect("parent launch scope id");
+        let configured = executor
+            .configured_snapshot
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("configured presentation");
+        assert_eq!(update.scope_id, parent_scope_id);
+        let snapshot = &*update.payload;
+        assert_eq!(snapshot.execution_id, configured.execution_id);
+        assert_eq!(snapshot.call_id, "launch-1");
+        assert_eq!(snapshot.status, ToolPresentationStatus::Running);
+        assert_eq!(snapshot.mode, ToolPresentationMode::Reference);
+        assert_eq!(snapshot.title, "Child One");
+        assert_eq!(snapshot.summary, "running");
+        assert_eq!(
+            snapshot.references,
+            vec![ToolReference::Subagent {
+                child_agent_id: actual_child_id.clone()
+            }]
+        );
+        assert!(snapshot.revision > configured.revision);
+        assert!(
+            updates.recv().now_or_never().is_none(),
+            "new child must not publish duplicate title updates"
+        );
+
+        let page = harness
+            .controller
+            .list_tool_presentations(&session.session_id, None, 50)
+            .await
+            .expect("live tool presentations")
+            .expect("tool presentations are supported");
+        assert_eq!(page.items.len(), 1);
+        let live = &page.items[0];
+        assert_eq!(live.execution_id, snapshot.execution_id);
+        assert_eq!(live.title, "Child One");
+        assert_eq!(live.mode, ToolPresentationMode::Reference);
+        assert_eq!(live.summary, "running");
+        assert_eq!(live.references, snapshot.references);
+        assert_eq!(live.revision, snapshot.revision);
+        let registration = store
+            .child_conversation(&session.session_id, &actual_child_id)
+            .expect("registered child conversation");
+        assert_eq!(registration.title.as_deref(), Some("Child One"));
+
+        release_child.open();
+        let done =
+            Harness::next_completion(&mut completed, &TurnId::new("launch-new")).await;
+        assert_eq!(done.status, TurnCompletionStatus::Completed);
+        harness.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn presented_resume_uses_registered_title_and_publishes_running_update() {
+    within(async {
+        let config = AgentRuntimeConfig {
+            default_provider: "fake".to_string(),
+            stream_responses: false,
+            ..AgentRuntimeConfig::default()
+        };
+        let child_entered = Gate::new();
+        let release_child = Gate::new();
+        let child_id = Arc::new(Mutex::new(None::<AgentId>));
+        let provider = FakeProvider::new(
+            "fake",
+            parent_title_responder(
+                child_entered.clone(),
+                release_child.clone(),
+                Arc::clone(&child_id),
+            ),
+        );
+        let store = MemoryStore::new();
+        let existing_child = AgentId::new("existing-child");
+        let executor = Arc::new(PresentedSpawnExecutor {
+            request: PresentedRequest::Resume(SubagentResume {
+                agent_id: existing_child.clone(),
+                task: Some("resumed child task".to_string()),
+                allow_builtin: false,
+                allow_custom: false,
+            }),
+            parent_scope_id: Mutex::new(None),
+            configured_snapshot: Mutex::new(None),
+        });
+        let harness = Harness::start(&config, {
+            let provider = Arc::clone(&provider);
+            let store = Arc::clone(&store);
+            let executor = Arc::clone(&executor);
+            move |root, providers, _tools| {
+                providers.declare_provider(as_provider(provider));
+                root.register_service::<dyn SessionStore>(as_store(store))
+                    .unwrap();
+                let executor: Arc<dyn ToolExecutor> = executor;
+                root.register_service::<dyn ToolExecutor>(executor).unwrap();
+            }
+        })
+        .await;
+        let session = harness.create_session().await;
+        let root_agent = AgentId::new(format!("{}.agent-0", session.session_id.0));
+        store.seed_child_conversation(
+            &session.session_id,
+            ChildConversation {
+                child_agent_id: existing_child.clone(),
+                parent_agent_id: root_agent.clone(),
+                role: None,
+                title: Some("Original child name".to_string()),
+                context_mode: ContextMode::Isolated,
+                created_at: Some(1),
+                resumed_at: None,
+            },
+        );
+        store.seed_direct_child_recovery(
+            &session.session_id,
+            &existing_child,
+            &root_agent,
+            None,
+            ContextMode::Isolated,
+        );
+        let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+        let mut updates = harness.observe(&topics::TOOL_PRESENTATION_UPDATED);
+        harness.submit(&session.session_id, "launch-resume", "start").await;
+        child_entered.wait().await;
+        let actual_child_id = child_id
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("resumed child context captured");
+        assert_eq!(actual_child_id, existing_child);
+        let update = tokio::time::timeout(Duration::from_secs(3), updates.recv())
+            .await
+            .expect("resume title update must be published while running")
+            .expect("presentation update channel");
+        let parent_scope_id = executor
+            .parent_scope_id
+            .lock()
+            .unwrap()
+            .expect("parent launch scope id");
+        let configured = executor
+            .configured_snapshot
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("configured presentation");
+        assert_eq!(update.scope_id, parent_scope_id);
+        let snapshot = &*update.payload;
+        assert_eq!(snapshot.execution_id, configured.execution_id);
+        assert_eq!(snapshot.call_id, "launch-1");
+        assert_eq!(snapshot.status, ToolPresentationStatus::Running);
+        assert_eq!(snapshot.mode, ToolPresentationMode::Reference);
+        assert_eq!(snapshot.title, "Original child name");
+        assert_eq!(snapshot.summary, "running");
+        assert_eq!(
+            snapshot.references,
+            vec![ToolReference::Subagent {
+                child_agent_id: existing_child.clone()
+            }]
+        );
+        assert!(snapshot.revision > configured.revision);
+        assert!(
+            updates.recv().now_or_never().is_none(),
+            "resume must not publish duplicate title updates"
+        );
+        let registration = store
+            .child_conversation(&session.session_id, &existing_child)
+            .expect("resumed child registration");
+        assert_eq!(registration.title.as_deref(), Some("Original child name"));
+        assert!(registration.resumed_at.is_some());
+
+        release_child.open();
+        let done =
+            Harness::next_completion(&mut completed, &TurnId::new("launch-resume")).await;
+        assert_eq!(done.status, TurnCompletionStatus::Completed);
         harness.stop().await;
     })
     .await;

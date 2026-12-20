@@ -54,6 +54,8 @@ const TRIM_BATCH_LINES: usize = 512;
 const MAX_INPUT_LINES: usize = 6;
 const SUBAGENT_COMPLETION_KEY: &str = "subagent_id"; // CLI-API-06
 const MAX_SUBAGENT_NOTICE_ROWS: usize = 4;
+const TOOL_SPINNER_FRAMES: [&str; 10] =
+    ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
 static NEXT_TRANSCRIPT_GENERATION: AtomicU64 = AtomicU64::new(1);
 
@@ -375,13 +377,159 @@ fn format_turn_footer(
     Some(sanitized)
 }
 
+fn format_answer_footer(
+    metrics: &TurnMetricsView,
+    templates: &[String],
+) -> Option<StyledText> {
+    if metrics.record.intervals.is_empty() {
+        return format_turn_footer(metrics, templates);
+    }
+    if metrics.record.validate_intervals().is_err() {
+        return None;
+    }
+    let last = metrics.record.intervals.last()?;
+    if last.tool_execution_id.is_some() {
+        return None;
+    }
+    let interval = metrics.select_interval(Some(last.index))?;
+    format_turn_footer(&interval, templates)
+}
+
+fn live_tool_interval_metrics(presentation: &ToolPresentation) -> Option<TurnMetricsView> {
+    let interval = presentation.turn_interval.as_ref()?;
+    if presentation.status == ToolPresentationStatus::Running
+        || presentation.execution_id.is_empty()
+        || interval.record_id.is_empty()
+        || interval.tool_execution_id.as_deref()
+            != Some(presentation.execution_id.as_str())
+    {
+        return None;
+    }
+    Some(interval.to_view(&presentation.agent_id, &presentation.turn_id, None))
+}
+
+enum ToolIntervalMetrics {
+    Matched(TurnMetricsView),
+    Invalid,
+    Absent,
+}
+
+fn supplemental_tool_interval_metrics(
+    existing: &ToolPresentation,
+    incoming: &ToolPresentation,
+) -> Option<TurnMetricsView> {
+    if existing.status == ToolPresentationStatus::Running
+        || existing.status != incoming.status
+        || incoming.revision < existing.revision
+        || existing.session_id != incoming.session_id
+        || existing.agent_id != incoming.agent_id
+        || existing.turn_id != incoming.turn_id
+        || existing.execution_id != incoming.execution_id
+        || existing.call_id != incoming.call_id
+        || existing.name != incoming.name
+        || existing.is_root != incoming.is_root
+        || existing.parent_execution_id != incoming.parent_execution_id
+    {
+        return None;
+    }
+    if incoming.execution_id.is_empty() || incoming.call_id.is_empty() || incoming.name.is_empty() {
+        return None;
+    }
+    if incoming.is_root {
+        if incoming.parent_execution_id.is_some() {
+            return None;
+        }
+    } else if let Some(parent) = incoming.parent_execution_id.as_deref() {
+        if parent.is_empty() || parent == incoming.execution_id {
+            return None;
+        }
+    }
+    live_tool_interval_metrics(incoming)
+}
+
+fn interval_metrics_for_tool(
+    metrics: &[TurnMetricsView],
+    session_id: &SessionId,
+    presentation: &ToolPresentation,
+) -> ToolIntervalMetrics {
+    if presentation.execution_id.is_empty() || presentation.session_id != *session_id {
+        return ToolIntervalMetrics::Absent;
+    }
+    let mut matched = None;
+    let mut invalid = false;
+    for metric in metrics {
+        let record = &metric.record;
+        if record.agent_id != presentation.agent_id
+            || record.turn_id != presentation.turn_id
+            || record.parent_record_id.is_some() != !presentation.is_root
+        {
+            continue;
+        }
+        let mentions_tool = record.intervals.iter().any(|interval| {
+            interval.tool_execution_id.as_deref() == Some(presentation.execution_id.as_str())
+        });
+        if !mentions_tool {
+            continue;
+        }
+        if record.record_id.is_empty() || record.validate_intervals().is_err() {
+            invalid = true;
+            continue;
+        }
+        let Some(interval) = record.intervals.iter().find(|interval| {
+            interval.tool_execution_id.as_deref() == Some(presentation.execution_id.as_str())
+        }) else {
+            continue;
+        };
+        let Some(view) = metric.select_interval(Some(interval.index)) else {
+            invalid = true;
+            continue;
+        };
+        if matched.is_some() {
+            return ToolIntervalMetrics::Invalid;
+        }
+        matched = Some(view);
+    }
+    match matched {
+        Some(view) if !invalid => ToolIntervalMetrics::Matched(view),
+        Some(_) => ToolIntervalMetrics::Invalid,
+        None if invalid => ToolIntervalMetrics::Invalid,
+        None => ToolIntervalMetrics::Absent,
+    }
+}
+
 fn reproject_turn_footers(streams: &mut TranscriptStreams, templates: &[String]) {
     for answer in streams.answer_blocks.values_mut() {
         answer.footer = answer
             .metrics
             .as_ref()
+            .and_then(|metrics| format_answer_footer(metrics, templates));
+    }
+    for state in streams.tool_executions.values_mut() {
+        state.footer = state
+            .metrics
+            .as_ref()
             .and_then(|metrics| format_turn_footer(metrics, templates));
     }
+}
+
+fn emit_footer(
+    visual_lines: &mut VisualBuffer,
+    footer: &StyledText,
+    block: u64,
+    source_line: usize,
+    width: usize,
+    last_is_layout: &mut bool,
+) {
+    let wrapped = wrap_str_words(&footer.text, width);
+    if wrapped.is_empty() {
+        return;
+    }
+    visual_lines.emit_layout_blank(last_is_layout);
+    for text in wrapped {
+        visual_lines.push_source(block, source_line, || styled_text_line(footer, text));
+        *last_is_layout = false;
+    }
+    visual_lines.emit_layout_blank(last_is_layout);
 }
 
 fn append_turn_footer(
@@ -399,16 +547,14 @@ fn append_turn_footer(
     else {
         return;
     };
-    let wrapped = wrap_str_words(&footer.text, width);
-    if wrapped.is_empty() {
-        return;
-    }
-    visual_lines.emit_layout_blank(last_is_layout);
-    for text in wrapped {
-        visual_lines.push_source(block, source_line, || styled_text_line(footer, text));
-        *last_is_layout = false;
-    }
-    visual_lines.emit_layout_blank(last_is_layout);
+    emit_footer(
+        visual_lines,
+        footer,
+        block,
+        source_line,
+        width,
+        last_is_layout,
+    );
 }
 
 fn valid_final_anchor_shape(anchor: &TurnDisplayAnchor) -> bool {
@@ -520,7 +666,7 @@ fn mark_final_reply_in(
     answer.footer = answer
         .metrics
         .as_ref()
-        .and_then(|metrics| format_turn_footer(metrics, templates));
+        .and_then(|metrics| format_answer_footer(metrics, templates));
     true
 }
 
@@ -544,9 +690,12 @@ fn hydrate_metrics_in(
     metrics: &[TurnMetricsView],
     templates: &[String],
 ) {
+    let retained_blocks = lines
+        .iter()
+        .filter_map(|line| line.block)
+        .collect::<HashSet<_>>();
     for (block, answer) in &mut streams.answer_blocks {
-        let retained = lines.iter().any(|line| line.block == Some(*block));
-        if !retained || !answer.source_complete {
+        if !retained_blocks.contains(block) || !answer.source_complete {
             answer.source_complete = false;
             answer.anchor = None;
             answer.metrics = None;
@@ -564,15 +713,92 @@ fn hydrate_metrics_in(
         answer.footer = answer
             .metrics
             .as_ref()
+            .and_then(|metric| format_answer_footer(metric, templates));
+    }
+    for state in streams.tool_executions.values_mut() {
+        if !retained_blocks.contains(&state.block) {
+            continue;
+        }
+        match interval_metrics_for_tool(metrics, session_id, &state.presentation) {
+            ToolIntervalMetrics::Matched(metrics) => state.metrics = Some(metrics),
+            ToolIntervalMetrics::Invalid => state.metrics = None,
+            ToolIntervalMetrics::Absent => {}
+        }
+        state.footer = state
+            .metrics
+            .as_ref()
             .and_then(|metric| format_turn_footer(metric, templates));
     }
 }
 
-fn retained_answer_record_ids(
+fn hydrate_tool_intervals_in(
+    lines: &[TuiLine],
+    streams: &mut TranscriptStreams,
+    session_id: &SessionId,
+    presentations: &[ToolPresentation],
+    templates: &[String],
+) -> bool {
+    let retained_blocks = lines
+        .iter()
+        .filter_map(|line| line.block)
+        .collect::<HashSet<_>>();
+    let mut changed = false;
+    for presentation in presentations {
+        if presentation.session_id != *session_id || presentation.turn_interval.is_none() {
+            continue;
+        }
+        let Some(state) = streams.tool_executions.get_mut(&presentation.execution_id) else {
+            continue;
+        };
+        if !retained_blocks.contains(&state.block) || state.metrics.is_some() {
+            continue;
+        }
+        let Some(metrics) = supplemental_tool_interval_metrics(&state.presentation, presentation)
+        else {
+            continue;
+        };
+        state.metrics = Some(metrics);
+        state.footer = state
+            .metrics
+            .as_ref()
+            .and_then(|metrics| format_turn_footer(metrics, templates));
+        changed = true;
+    }
+    changed
+}
+
+fn retained_replay_record_ids(
     lines: &[TuiLine],
     streams: &TranscriptStreams,
     session_id: &SessionId,
+    messages: &[rcode_protocol::DialogMessage],
 ) -> Vec<String> {
+    let roots = root_input_anchors(session_id, messages);
+    let mut tool_records_by_turn: HashMap<(String, String), Vec<String>> = HashMap::new();
+    for message in messages {
+        if message.role != rcode_protocol::Role::User {
+            continue;
+        }
+        let Some(anchor) = message.turn_display_anchor() else {
+            continue;
+        };
+        if roots.get(&anchor.record_id) != Some(&anchor)
+            || !valid_root_input_anchor(&anchor, session_id)
+        {
+            continue;
+        }
+        let record_ids = tool_records_by_turn
+            .entry((anchor.agent_id.0.clone(), anchor.turn_id.0.clone()))
+            .or_insert_with(Vec::new);
+        if !record_ids.contains(&anchor.record_id) {
+            record_ids.push(anchor.record_id.clone());
+        }
+    }
+    let tool_by_block = streams
+        .tool_executions
+        .values()
+        .map(|state| (state.block, state))
+        .collect::<HashMap<_, _>>();
     let ordered = streams.display_order.get_or_init(|| {
         if lines.windows(2).all(|pair| pair[0].display_order <= pair[1].display_order) {
             Vec::new()
@@ -583,7 +809,7 @@ fn retained_answer_record_ids(
         }
     });
     let mut seen_blocks = HashSet::new();
-    let mut seen_records = HashSet::new();
+    let mut seen_records: HashSet<String> = HashSet::new();
     let mut record_ids = Vec::new();
     for position in 0..lines.len() {
         let line = &lines[ordered.get(position).copied().unwrap_or(position)];
@@ -593,18 +819,37 @@ fn retained_answer_record_ids(
         if !seen_blocks.insert(block) {
             continue;
         }
-        let Some(anchor) = streams
+        if let Some(anchor) = streams
             .answer_blocks
             .get(&block)
             .and_then(|answer| answer.anchor.as_ref())
-        else {
-            continue;
-        };
-        if !valid_final_anchor_shape(anchor) || anchor.session_id != *session_id {
+        {
+            if valid_final_anchor_shape(anchor)
+                && anchor.session_id == *session_id
+                && seen_records.insert(anchor.record_id.clone())
+            {
+                record_ids.push(anchor.record_id.clone());
+            }
             continue;
         }
-        if seen_records.insert(anchor.record_id.clone()) {
-            record_ids.push(anchor.record_id.clone());
+        let Some(state) = tool_by_block.get(&block) else {
+            continue;
+        };
+        let presentation = &state.presentation;
+        if !presentation.is_root || presentation.session_id != *session_id {
+            continue;
+        }
+        let Some(candidates) = tool_records_by_turn.get(&(
+            presentation.agent_id.0.clone(),
+            presentation.turn_id.0.clone(),
+        )) else {
+            continue;
+        };
+        for record_id in candidates {
+            let record_id = record_id.as_str().to_string();
+            if seen_records.insert(record_id.clone()) {
+                record_ids.push(record_id);
+            }
         }
     }
     record_ids
@@ -1959,6 +2204,9 @@ struct StreamCursor {
 struct ToolExecutionState {
     presentation: ToolPresentation,
     block: u64,
+    live: bool,
+    metrics: Option<TurnMetricsView>,
+    footer: Option<StyledText>,
 }
 
 #[derive(Default)]
@@ -2636,17 +2884,95 @@ fn finish_turn_transcript(
     streams.finish_turn(lines, turn, highlight);
 }
 
+fn tool_state_style(status: ToolPresentationStatus) -> Style {
+    let color = match status {
+        ToolPresentationStatus::Running => Color::Cyan,
+        ToolPresentationStatus::Succeeded => Color::Green,
+        ToolPresentationStatus::Failed => Color::Red,
+        ToolPresentationStatus::Cancelled => Color::Gray,
+        ToolPresentationStatus::OutcomeUnknown => Color::Yellow,
+    };
+    Style::default().fg(color)
+}
+
+fn tool_status_marker(status: ToolPresentationStatus, frame: usize) -> &'static str {
+    match status {
+        ToolPresentationStatus::Running => {
+            TOOL_SPINNER_FRAMES[frame % TOOL_SPINNER_FRAMES.len()]
+        }
+        ToolPresentationStatus::Succeeded => "✓",
+        ToolPresentationStatus::Failed => "✗",
+        ToolPresentationStatus::Cancelled => "⊘",
+        ToolPresentationStatus::OutcomeUnknown => "?",
+    }
+}
+
+fn tool_header_styled(presentation: &ToolPresentation, frame: usize) -> StyledText {
+    let state_style = tool_state_style(presentation.status);
+    let separator_style = Style::default().fg(Color::DarkGray);
+    let subdued_style = Style::default()
+        .fg(Color::DarkGray)
+        .add_modifier(Modifier::DIM);
+    let mut rendered = StyledText::default();
+    let (title, name) = crate::display::tool_header_names(presentation);
+    let identity_style = state_style.add_modifier(Modifier::BOLD);
+    rendered.push(
+        tool_status_marker(presentation.status, frame),
+        state_style,
+    );
+    rendered.push(" ", Style::default());
+    rendered.push(&title, identity_style);
+    if let Some(name) = name.as_deref() {
+        rendered.push(" · ", separator_style);
+        rendered.push(name, identity_style);
+    }
+    rendered.push(" · ", separator_style);
+    rendered.push(
+        crate::display::tool_status_label(presentation.status),
+        identity_style,
+    );
+    if let Some(summary) = crate::display::tool_display_summary(presentation) {
+        rendered.push(" · ", separator_style);
+        rendered.push(&summary, Style::default());
+    }
+    if let Some(duration_ms) = presentation.duration_ms {
+        rendered.push(" · ", separator_style);
+        rendered.push(&format!("{duration_ms} ms"), subdued_style);
+    }
+    if presentation.truncated && presentation.mode != ToolPresentationMode::Reference {
+        rendered.push(" · ", separator_style);
+        rendered.push("truncated", subdued_style);
+    }
+    rendered.width = str_display_width(&rendered.text);
+    rendered
+}
+
+fn paint_live_tool_spinner(line: &mut Line<'static>, frame: &str) -> bool {
+    let Some(first) = line.spans.first_mut() else {
+        return false;
+    };
+    let mut chars = first.content.chars();
+    let Some(glyph) = chars.next() else {
+        return false;
+    };
+    if !TOOL_SPINNER_FRAMES
+        .iter()
+        .any(|frame| frame.chars().next() == Some(glyph))
+    {
+        return false;
+    }
+    let rest = chars.as_str().to_string();
+    first.content = format!("{frame}{rest}").into();
+    true
+}
+
 fn tool_presentation_block_lines(
     presentation: &ToolPresentation,
     show_tool_output: bool,
 ) -> Vec<(String, LineKind)> {
     let failed = presentation.status == ToolPresentationStatus::Failed;
-    let header_kind = if failed { LineKind::Error } else { LineKind::Text };
     let body_kind = if failed { LineKind::Error } else { LineKind::Text };
-    let mut rendered = vec![(
-        crate::display::tool_presentation_header(presentation),
-        header_kind,
-    )];
+    let mut rendered = Vec::new();
     match presentation.mode {
         ToolPresentationMode::Reference => {
             for child in crate::display::tool_reference_ids(presentation) {
@@ -2698,27 +3024,58 @@ fn make_tool_block_lines(
     display_order: (u64, u8),
 ) -> Vec<TuiLine> {
     let turn = Some(Arc::new(presentation.turn_id.clone()));
-    tool_presentation_block_lines(presentation, show_tool_output)
+    let header_kind = if presentation.status == ToolPresentationStatus::Failed {
+        LineKind::Error
+    } else {
+        LineKind::Text
+    };
+    let header = tool_header_styled(presentation, 0);
+    let mut lines = vec![make_formatted_tool_line(
+        header,
+        header_kind,
+        turn.clone(),
+        block,
+        0,
+        display_order,
+    )];
+    for (index, (text, kind)) in tool_presentation_block_lines(presentation, show_tool_output)
         .into_iter()
         .enumerate()
-        .map(|(source_line, (text, kind))| {
-            let style = kind.style();
-            let styled = styled_plain_text(&text, style);
-            let line_text = styled.text.clone();
-            let mut line = TuiLine::source(
-                line_text.clone(),
-                kind,
-                turn.clone(),
-                block,
-                source_line,
-                display_order,
-                false,
-            );
-            line.formatted_range = Some(0..line_text.len());
-            line.formatted = Some(Arc::new(styled));
-            line
-        })
-        .collect()
+    {
+        let styled = styled_plain_text(&text, kind.style());
+        lines.push(make_formatted_tool_line(
+            styled,
+            kind,
+            turn.clone(),
+            block,
+            index + 1,
+            display_order,
+        ));
+    }
+    lines
+}
+
+fn make_formatted_tool_line(
+    styled: StyledText,
+    kind: LineKind,
+    turn: Option<Arc<TurnId>>,
+    block: u64,
+    source_line: usize,
+    display_order: (u64, u8),
+) -> TuiLine {
+    let line_text = styled.text.clone();
+    let mut line = TuiLine::source(
+        line_text.clone(),
+        kind,
+        turn,
+        block,
+        source_line,
+        display_order,
+        false,
+    );
+    line.formatted_range = Some(0..line_text.len());
+    line.formatted = Some(Arc::new(styled));
+    line
 }
 
 fn replace_tool_block_lines(
@@ -2768,15 +3125,37 @@ fn merge_tool_presentation_in(
     presentation: &ToolPresentation,
     show_tool_output: bool,
     root_only: bool,
+    live: bool,
+    templates: &[String],
 ) -> bool {
     if presentation.execution_id.is_empty() || (root_only && !presentation.is_root) {
         return false;
     }
     if let Some(state) = streams.tool_executions.get_mut(&presentation.execution_id) {
         if !state.presentation.accepts(presentation) {
+            if state.metrics.is_none() {
+                if let Some(metrics) =
+                    supplemental_tool_interval_metrics(&state.presentation, presentation)
+                {
+                    state.metrics = Some(metrics);
+                    state.footer = state
+                        .metrics
+                        .as_ref()
+                        .and_then(|metrics| format_turn_footer(metrics, templates));
+                    return true;
+                }
+            }
             return false;
         }
         state.presentation = presentation.clone();
+        state.live |= live;
+        if let Some(metrics) = live_tool_interval_metrics(presentation) {
+            state.metrics = Some(metrics);
+        }
+        state.footer = state
+            .metrics
+            .as_ref()
+            .and_then(|metrics| format_turn_footer(metrics, templates));
         let block = state.block;
         let display_order = tool_block_display_order(lines, block);
         let replacement = make_tool_block_lines(
@@ -2795,12 +3174,19 @@ fn merge_tool_presentation_in(
         }
         return true;
     }
+    let metrics = live_tool_interval_metrics(presentation);
+    let footer = metrics
+        .as_ref()
+        .and_then(|metrics| format_turn_footer(metrics, templates));
     let block = append_new_tool_block(lines, streams, presentation, show_tool_output);
     streams.tool_executions.insert(
         presentation.execution_id.clone(),
         ToolExecutionState {
             presentation: presentation.clone(),
             block,
+            live,
+            metrics,
+            footer,
         },
     );
     true
@@ -3030,7 +3416,10 @@ fn unique_root_final_anchors(
     let mut candidates = Vec::new();
     let mut counts = HashMap::<String, usize>::new();
     for (index, message) in messages.iter().enumerate() {
-        if message.role != rcode_protocol::Role::Assistant {
+        if message.role != rcode_protocol::Role::Assistant
+            || !message.tool_calls.is_empty()
+            || message.content.is_empty()
+        {
             continue;
         }
         let Some(anchor) = message.turn_display_anchor() else {
@@ -3070,6 +3459,7 @@ fn append_dialog_message(
     tool_presentation: Option<ToolPresentation>,
     show_tool_output: bool,
     root_only_tools: bool,
+    templates: &[String],
 ) {
     match message.role {
         rcode_protocol::Role::User => {
@@ -3140,6 +3530,8 @@ fn append_dialog_message(
                     &presentation,
                     show_tool_output,
                     root_only_tools,
+                    false,
+                    templates,
                 ) {
                     finish_transcript_block(lines, streams, highlight);
                 }
@@ -3202,6 +3594,7 @@ fn merge_transcript_prefix(
     mut prefix_lines: Vec<TuiLine>,
     mut prefix_streams: TranscriptStreams,
     show_tool_output: bool,
+    templates: &[String],
 ) {
     if prefix_lines.is_empty() {
         return;
@@ -3266,15 +3659,24 @@ fn merge_transcript_prefix(
                 execution_id.clone(),
                 state.block,
                 state.presentation.clone(),
+                state.live,
+                state.metrics.clone(),
             )
         })
         .collect::<Vec<_>>();
-    for (execution_id, tail_block, tail_presentation) in tail_tools {
+    for (execution_id, tail_block, tail_presentation, tail_live, tail_metrics) in tail_tools {
         let Some(prefix_state) = prefix_streams.tool_executions.get_mut(&execution_id) else {
             continue;
         };
+        if prefix_state.metrics.is_none() && tail_metrics.is_some() {
+            prefix_state.metrics = tail_metrics.clone();
+        }
         if prefix_state.presentation.accepts(&tail_presentation) {
             prefix_state.presentation = tail_presentation;
+            prefix_state.live |= tail_live;
+            if tail_metrics.is_some() {
+                prefix_state.metrics = tail_metrics;
+            }
             let block = prefix_state.block;
             let display_order = tool_block_display_order(&prefix_lines, block);
             let replacement = make_tool_block_lines(
@@ -3285,6 +3687,10 @@ fn merge_transcript_prefix(
             );
             replace_tool_block_lines(&mut prefix_lines, block, replacement);
         }
+        prefix_state.footer = prefix_state
+            .metrics
+            .as_ref()
+            .and_then(|metrics| format_turn_footer(metrics, templates));
         remove_tail_block(
             lines,
             streams,
@@ -3359,6 +3765,7 @@ fn seed_transcript_history(
     messages: &[rcode_protocol::DialogMessage],
     highlight: bool,
     show_tool_output: bool,
+    templates: &[String],
 ) {
     seed_transcript_history_with_child_agent(
         lines,
@@ -3371,6 +3778,7 @@ fn seed_transcript_history(
         highlight,
         None,
         show_tool_output,
+        templates,
     );
 }
 
@@ -3385,6 +3793,7 @@ fn seed_transcript_history_with_child_agent(
     highlight: bool,
     child_agent_id: Option<&AgentId>,
     show_tool_output: bool,
+    templates: &[String],
 ) {
     if *history_seeded {
         return;
@@ -3397,12 +3806,15 @@ fn seed_transcript_history_with_child_agent(
         for (message_index, message) in messages.iter().enumerate() {
             let final_anchor = root_finals.get(&message_index).cloned().or_else(|| {
                 child_agent_id.and_then(|child_agent_id| {
-                    message
-                        .turn_display_anchor()
-                        .filter(|anchor| {
-                            anchor.agent_id == *child_agent_id
-                                && valid_child_final_anchor(anchor, session_id)
-                        })
+                    (message.role == rcode_protocol::Role::Assistant
+                        && message.tool_calls.is_empty()
+                        && !message.content.is_empty())
+                    .then(|| message.turn_display_anchor())
+                    .flatten()
+                    .filter(|anchor| {
+                        anchor.agent_id == *child_agent_id
+                            && valid_child_final_anchor(anchor, session_id)
+                    })
                 })
             });
             let tool_presentation = (message.role == rcode_protocol::Role::Tool)
@@ -3419,6 +3831,7 @@ fn seed_transcript_history_with_child_agent(
                 tool_presentation,
                 show_tool_output,
                 child_agent_id.is_none(),
+                templates,
             );
         }
         finish_transcript_block(lines, streams, highlight);
@@ -3438,6 +3851,7 @@ fn seed_transcript_history_with_child_agent(
             highlight,
             child_agent_id,
             show_tool_output,
+            templates,
         );
         merge_transcript_prefix(
             lines,
@@ -3445,6 +3859,7 @@ fn seed_transcript_history_with_child_agent(
             prefix_lines,
             prefix_streams,
             show_tool_output,
+            templates,
         );
     }
     let trimmed = trim_transcript_lines(lines, streams, None);
@@ -3524,12 +3939,7 @@ fn tool_overlay_header(overlay: &ToolOverlay) -> Option<StyledText> {
     match overlay {
         ToolOverlay::List { .. } => None,
         ToolOverlay::Detail { presentation, .. } => {
-            let header = styled_overlay_lines(vec![(
-                crate::display::tool_presentation_header(presentation),
-                Style::default()
-                    .fg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD),
-            )]);
+            let header = tool_header_styled(presentation, 0);
             (!header.text.is_empty()).then_some(header)
         }
     }
@@ -3730,6 +4140,8 @@ struct TuiModel {
     hidden_notifications: Vec<String>,
     notification_grouping: NotificationGrouping,
     filter_anchor: Option<transcript_reading::TranscriptAnchor>,
+    tool_spinner_frame: usize,
+    tool_spinner_visible: bool,
 }
 
 impl TuiModel {
@@ -3797,6 +4209,8 @@ impl TuiModel {
             hidden_notifications: config.hidden_notifications.clone(),
             notification_grouping: config.notification_grouping,
             filter_anchor: None,
+            tool_spinner_frame: 0,
+            tool_spinner_visible: false,
         };
         model.set_config(config, shared, false);
         model.refresh_status_bars();
@@ -3881,6 +4295,9 @@ impl TuiModel {
         reproject_turn_footers(&mut self.global_transcript.streams, &self.turn_footer);
         for transcript in self.session_transcripts.values_mut() {
             reproject_turn_footers(&mut transcript.streams, &self.turn_footer);
+        }
+        if let Some(inspection) = self.subagent_inspection.as_mut() {
+            reproject_turn_footers(&mut inspection.transcript.streams, &self.turn_footer);
         }
         self.projection.invalidate();
     }
@@ -4573,6 +4990,8 @@ impl TuiModel {
                 presentation,
                 show_tool_output,
                 true,
+                true,
+                &self.turn_footer,
             );
             if changed {
                 self.projection.invalidate();
@@ -4589,6 +5008,8 @@ impl TuiModel {
                 presentation,
                 show_tool_output,
                 true,
+                true,
+                &self.turn_footer,
             )
         } else {
             false
@@ -4816,6 +5237,7 @@ impl TuiModel {
                 messages,
                 self.highlight,
                 show_tool_output,
+                &self.turn_footer,
             );
             if !was_seeded || self.lines.len() != previous_len {
                 self.projection.invalidate();
@@ -4832,6 +5254,7 @@ impl TuiModel {
                 messages,
                 self.highlight,
                 show_tool_output,
+                &self.turn_footer,
             );
         }
     }
@@ -4843,6 +5266,7 @@ impl TuiModel {
     ) -> Vec<String> {
         let prompt = Arc::clone(&self.prompt_text);
         let show_tool_output = self.show_tool_output;
+        let root_messages = &replay.root_messages;
         if self.focused_session_id.as_deref() == Some(session_id.0.as_str()) {
             let previous_len = self.lines.len();
             let was_seeded = self.current_history_seeded;
@@ -4853,14 +5277,20 @@ impl TuiModel {
                 &mut self.current_history_seeded,
                 &prompt,
                 session_id,
-                &replay.root_messages,
+                root_messages,
                 self.highlight,
                 show_tool_output,
+                &self.turn_footer,
             );
             if !was_seeded || self.lines.len() != previous_len {
                 self.projection.invalidate();
             }
-            retained_answer_record_ids(&self.lines, &self.streams, session_id)
+            retained_replay_record_ids(
+                &self.lines,
+                &self.streams,
+                session_id,
+                root_messages,
+            )
         } else {
             let transcript = self.session_transcripts.entry(session_id.0.clone()).or_default();
             seed_transcript_history(
@@ -4870,11 +5300,17 @@ impl TuiModel {
                 &mut transcript.history_seeded,
                 &prompt,
                 session_id,
-                &replay.root_messages,
+                root_messages,
                 self.highlight,
                 show_tool_output,
+                &self.turn_footer,
             );
-            retained_answer_record_ids(&transcript.lines, &transcript.streams, session_id)
+            retained_replay_record_ids(
+                &transcript.lines,
+                &transcript.streams,
+                session_id,
+                root_messages,
+            )
         }
     }
 
@@ -4942,6 +5378,32 @@ impl TuiModel {
                 &mut transcript.streams,
                 session_id,
                 &metrics,
+                &self.turn_footer,
+            );
+        }
+    }
+
+    fn hydrate_tool_interval_presentations(
+        &mut self,
+        session_id: &SessionId,
+        presentations: &[ToolPresentation],
+    ) {
+        if self.focused_session_id.as_deref() == Some(session_id.0.as_str()) {
+            if hydrate_tool_intervals_in(
+                &self.lines,
+                &mut self.streams,
+                session_id,
+                presentations,
+                &self.turn_footer,
+            ) {
+                self.projection.invalidate();
+            }
+        } else if let Some(transcript) = self.session_transcripts.get_mut(&session_id.0) {
+            hydrate_tool_intervals_in(
+                &transcript.lines,
+                &mut transcript.streams,
+                session_id,
+                presentations,
                 &self.turn_footer,
             );
         }
@@ -6026,8 +6488,10 @@ impl TuiModel {
 
     fn render(&mut self, frame: &mut Frame) {
         let area = frame.area();
+        self.tool_spinner_visible = false;
         self.viewport_width = usize::from(area.width);
         if area.width == 0 || area.height == 0 {
+            self.tool_spinner_frame = 0;
             return;
         }
 
@@ -6094,6 +6558,9 @@ impl TuiModel {
         }
         self.render_divider(frame, bottom_divider_area);
         self.render_status_items(frame, status_area, &self.rendered_status);
+        if !self.tool_spinner_visible {
+            self.tool_spinner_frame = 0;
+        }
     }
 
     /// Wrapping and scrolling use the visible projection; retained thinking shares the bound.
@@ -6125,7 +6592,19 @@ impl TuiModel {
         let mut last_is_layout = false;
         let mut active_notification_group = None;
         let mut active_notification_block = None;
+        let mut pending_tool_footer: Option<(u64, usize)> = None;
         let mut has_visible_content = false;
+        let tool_footers = self
+            .streams
+            .tool_executions
+            .values()
+            .filter_map(|state| {
+                state
+                    .footer
+                    .as_ref()
+                    .map(|footer| (state.block, footer))
+            })
+            .collect::<HashMap<u64, &StyledText>>();
         let ordered = self.streams.display_order.get_or_init(|| {
             if self.lines.windows(2).all(|pair| pair[0].display_order <= pair[1].display_order) {
                 Vec::new()
@@ -6137,6 +6616,21 @@ impl TuiModel {
         });
         for index in 0..self.lines.len() {
             let line = &self.lines[ordered.get(index).copied().unwrap_or(index)];
+            if let Some((tool_block, source_line)) = pending_tool_footer {
+                if line.block != Some(tool_block) {
+                    if let Some(footer) = tool_footers.get(&tool_block) {
+                        emit_footer(
+                            &mut visual_lines,
+                            footer,
+                            tool_block,
+                            source_line,
+                            width,
+                            &mut last_is_layout,
+                        );
+                    }
+                    pending_tool_footer = None;
+                }
+            }
             if line.notification_kind.is_some_and(|kind| {
                 notification_is_hidden(&self.hidden_notifications, kind)
             }) {
@@ -6329,6 +6823,21 @@ impl TuiModel {
             if (line.kind == LineKind::Thinking || line.answer) && visible_text {
                 visual_lines.emit_layout_blank(&mut last_is_layout);
             }
+            if tool_footers.contains_key(&block) {
+                pending_tool_footer = Some((block, line.source_line));
+            }
+        }
+        if let Some((tool_block, source_line)) = pending_tool_footer {
+            if let Some(footer) = tool_footers.get(&tool_block) {
+                emit_footer(
+                    &mut visual_lines,
+                    footer,
+                    tool_block,
+                    source_line,
+                    width,
+                    &mut last_is_layout,
+                );
+            }
         }
         if active_notification_group.is_some() {
             visual_lines.emit_layout_blank(&mut last_is_layout);
@@ -6509,6 +7018,7 @@ impl TuiModel {
         }
     }
     fn render_subagent_feedback(&mut self, frame: &mut Frame, area: ratatui::layout::Rect) {
+        self.tool_spinner_visible = false;
         if area.width == 0 || area.height == 0 {
             if let Some(feedback) = self.private_feedback.as_mut() {
                 feedback.height = 0;
@@ -6585,10 +7095,15 @@ impl TuiModel {
                 area.width,
                 transcript_height as u16,
             );
-            self.subagent_inspection
+            let spinner_frame = self.tool_spinner_frame;
+            let inspector = self
+                .subagent_inspection
                 .as_mut()
-                .expect("subagent inspector is present")
-                .render_transcript(frame, transcript_area);
+                .expect("subagent inspector is present");
+            inspector.transcript.tool_spinner_frame = spinner_frame;
+            inspector.render_transcript(frame, transcript_area);
+            let visible = inspector.transcript.tool_spinner_visible;
+            self.tool_spinner_visible = visible;
         }
         if notice_height > 0 {
             let notice_area = ratatui::layout::Rect::new(
@@ -7113,6 +7628,19 @@ impl<B: Backend + Send> Surface for TuiSurface<B> {
         true
     }
 
+    fn tool_animation_active(&self) -> bool {
+        self.model.tool_spinner_visible
+    }
+
+    fn tick_tool_animation(&mut self) -> CoreResult<()> {
+        if !self.model.tool_spinner_visible {
+            return Ok(());
+        }
+        self.model.tool_spinner_frame =
+            (self.model.tool_spinner_frame + 1) % TOOL_SPINNER_FRAMES.len();
+        self.draw()
+    }
+
     fn isolates_session_transcripts(&self) -> bool {
         true
     }
@@ -7336,6 +7864,16 @@ impl<B: Backend + Send> Surface for TuiSurface<B> {
         metrics: Vec<TurnMetricsView>,
     ) -> CoreResult<()> {
         self.model.hydrate_turn_footer_metrics(session_id, metrics);
+        self.draw()
+    }
+
+    async fn hydrate_tool_interval_presentations(
+        &mut self,
+        session_id: &SessionId,
+        presentations: &[ToolPresentation],
+    ) -> CoreResult<()> {
+        self.model
+            .hydrate_tool_interval_presentations(session_id, presentations);
         self.draw()
     }
 
@@ -7760,6 +8298,7 @@ mod tests {
                 completed_at_ms: 1_700_000_000_000,
                 duration_ms: 1_000,
                 totals,
+                intervals: Vec::new(),
             },
             total_tokens: None,
         }
@@ -7778,6 +8317,60 @@ mod tests {
             overflowed: false,
         });
         metrics
+    }
+
+    fn interval_totals(output_tokens: u64) -> rcode_protocol::TurnMetricsTotals {
+        let mut totals = rcode_protocol::TurnMetricsTotals {
+            completed_responses: 1,
+            ..Default::default()
+        };
+        totals.output_tokens = rcode_protocol::TurnMetricCount {
+            known_sum: output_tokens,
+            reported_responses: 1,
+            overflowed: false,
+        };
+        totals
+    }
+
+    fn turn_interval(
+        record_id: &str,
+        index: u32,
+        tool_execution_id: Option<&str>,
+        output_tokens: u64,
+        duration_ms: u64,
+    ) -> rcode_protocol::TurnInterval {
+        rcode_protocol::TurnInterval {
+            record_id: record_id.to_string(),
+            index,
+            tool_execution_id: tool_execution_id.map(str::to_string),
+            duration_ms,
+            completed_at_ms: 1_700_000_000_000 + u64::from(index),
+            totals: interval_totals(output_tokens),
+        }
+    }
+
+    fn interval_metrics(
+        record_id: &str,
+        parent_record_id: Option<&str>,
+        agent_id: &AgentId,
+        turn_id: &TurnId,
+        intervals: Vec<rcode_protocol::TurnInterval>,
+        whole_output_tokens: u64,
+    ) -> TurnMetricsView {
+        TurnMetricsView {
+            record: rcode_protocol::TurnMetricsRecord {
+                record_id: record_id.to_string(),
+                parent_record_id: parent_record_id.map(str::to_string),
+                agent_id: agent_id.clone(),
+                turn_id: turn_id.clone(),
+                status: rcode_protocol::TurnCompletionStatus::Completed,
+                completed_at_ms: 1_700_000_000_000,
+                duration_ms: 1_000,
+                totals: interval_totals(whole_output_tokens),
+                intervals,
+            },
+            total_tokens: None,
+        }
     }
 
     fn tool_presentation_snapshot(
@@ -7807,15 +8400,52 @@ mod tests {
             parent_execution_id: None,
             content: content.map(str::to_string),
             duration_ms: None,
+            turn_interval: None,
         }
     }
 
+
+    fn footer_tool_presentation(
+        session_id: &SessionId,
+        agent_id: &AgentId,
+        turn_id: &TurnId,
+        execution_id: &str,
+        call_id: &str,
+        title: &str,
+        name: &str,
+        status: ToolPresentationStatus,
+        revision: u64,
+    ) -> ToolPresentation {
+        let mut presentation = tool_presentation_snapshot(
+            session_id,
+            execution_id,
+            call_id,
+            revision,
+            ToolPresentationMode::Collapsible,
+            status,
+            None,
+        );
+        presentation.agent_id = agent_id.clone();
+        presentation.turn_id = turn_id.clone();
+        presentation.title = title.to_string();
+        presentation.name = name.to_string();
+        presentation.summary = crate::display::tool_status_label(status).to_string();
+        presentation
+    }
 
     fn test_surface_with_templates(
         config: &CliConfig,
         shared: &SharedFrontendTemplates,
     ) -> TuiSurface<TestBackend> {
-        let terminal = Terminal::new(TestBackend::new(40, 12)).expect("test terminal");
+        test_surface_sized(config, shared, 40, 12)
+    }
+    fn test_surface_sized(
+        config: &CliConfig,
+        shared: &SharedFrontendTemplates,
+        width: u16,
+        height: u16,
+    ) -> TuiSurface<TestBackend> {
+        let terminal = Terminal::new(TestBackend::new(width, height)).expect("test terminal");
         let (_sender, keys) = mpsc::unbounded_channel();
         TuiSurface {
             terminal,
@@ -7826,6 +8456,12 @@ mod tests {
             mouse_capture_enabled: false,
             _guard: None,
         }
+    }
+    fn surface_rows(surface: &TuiSurface<TestBackend>) -> Vec<String> {
+        let buffer = surface.terminal.backend().buffer();
+        (0..buffer.area.height)
+            .map(|row| buffer_row_text(buffer, row).trim_end().to_string())
+            .collect()
     }
     fn assert_visible_tail_after(rows: &[String], text: &str) {
         let row = rows
@@ -8104,6 +8740,13 @@ mod tests {
         width: u16,
         height: u16,
     ) -> Vec<String> {
+        let buffer = render_transcript_buffer(model, width, height);
+        (0..buffer.area.height)
+            .map(|row| buffer_row_text(&buffer, row).trim_end().to_string())
+            .collect()
+    }
+
+    fn render_transcript_buffer(model: &mut TuiModel, width: u16, height: u16) -> Buffer {
         let backend = TestBackend::new(width, height);
         let mut terminal = Terminal::new(backend).expect("transcript test terminal");
         terminal
@@ -8113,10 +8756,7 @@ mod tests {
                 model.render_transcript(frame, area)
             })
             .expect("renders transcript to the test backend");
-        let buffer = terminal.backend().buffer();
-        (0..buffer.area.height)
-            .map(|row| buffer_row_text(buffer, row).trim_end().to_string())
-            .collect()
+        terminal.backend().buffer().clone()
     }
 
     fn manual_transcript_anchor(model: &TuiModel) -> (u64, usize, usize) {
@@ -9910,6 +10550,695 @@ mod tests {
     }
 
     #[test]
+    fn batch_and_final_interval_footers_render_once_in_request_order() {
+        let config = CliConfig::default();
+        let mut shared = SharedFrontendTemplates::default();
+        shared.top_status_bar.clear();
+        shared.status_bar.clear();
+        shared.turn_footer = vec!["out {turn_output_tokens}".to_string()];
+        let session_id = SessionId::new("batch-footer-session");
+        let agent_id = AgentId::new("batch-footer-agent");
+        let turn_id = TurnId::new("batch-footer-turn");
+        let mut model = TuiModel::new_with_templates(&config, &shared);
+        model.focus_session(Some(&session_id));
+        let checking_origin =
+            identified_answer_origin(&session_id, &agent_id, &turn_id, scope_id(), 1);
+        model
+            .write_answer(
+                &checking_origin,
+                Some(&session_id),
+                "text before calls",
+                true,
+            )
+            .expect("retains the intermediate assistant text");
+        model.finish_answer_stream(&checking_origin, Some(&session_id));
+
+        let first = footer_tool_presentation(
+            &session_id,
+            &agent_id,
+            &turn_id,
+            "exec-1",
+            "call-1",
+            "Tool one",
+            "tool-one",
+            ToolPresentationStatus::Running,
+            1,
+        );
+        let second = footer_tool_presentation(
+            &session_id,
+            &agent_id,
+            &turn_id,
+            "exec-2",
+            "call-2",
+            "Tool two",
+            "tool-two",
+            ToolPresentationStatus::Running,
+            1,
+        );
+        assert!(model.write_tool_presentation(Some(&session_id), &first, true));
+        assert!(model.write_tool_presentation(Some(&session_id), &second, true));
+
+        let mut second_done = second.clone();
+        second_done.revision = 2;
+        second_done.status = ToolPresentationStatus::Succeeded;
+        second_done.summary = "succeeded".to_string();
+        second_done.turn_interval = Some(turn_interval(
+            "root-record",
+            0,
+            Some("exec-2"),
+            11,
+            500,
+        ));
+        assert!(model.write_tool_presentation(Some(&session_id), &second_done, true));
+        let mut first_done = first.clone();
+        first_done.revision = 2;
+        first_done.status = ToolPresentationStatus::Succeeded;
+        first_done.summary = "succeeded".to_string();
+        assert!(model.write_tool_presentation(Some(&session_id), &first_done, true));
+
+        let third = footer_tool_presentation(
+            &session_id,
+            &agent_id,
+            &turn_id,
+            "exec-3",
+            "call-3",
+            "Tool three",
+            "tool-three",
+            ToolPresentationStatus::Running,
+            1,
+        );
+        let fourth = footer_tool_presentation(
+            &session_id,
+            &agent_id,
+            &turn_id,
+            "exec-4",
+            "call-4",
+            "Tool four",
+            "tool-four",
+            ToolPresentationStatus::Running,
+            1,
+        );
+        assert!(model.write_tool_presentation(Some(&session_id), &third, true));
+        assert!(model.write_tool_presentation(Some(&session_id), &fourth, true));
+        let mut fourth_done = fourth.clone();
+        fourth_done.revision = 2;
+        fourth_done.status = ToolPresentationStatus::Succeeded;
+        fourth_done.summary = "succeeded".to_string();
+        fourth_done.turn_interval = Some(turn_interval(
+            "root-record",
+            1,
+            Some("exec-4"),
+            22,
+            600,
+        ));
+        assert!(model.write_tool_presentation(Some(&session_id), &fourth_done, true));
+        let mut third_done = third.clone();
+        third_done.revision = 2;
+        third_done.status = ToolPresentationStatus::Succeeded;
+        third_done.summary = "succeeded".to_string();
+        assert!(model.write_tool_presentation(Some(&session_id), &third_done, true));
+
+        let origin = answer_origin(&session_id, &agent_id, &turn_id, scope_id());
+        let (generation, block) = model
+            .write_answer(&origin, Some(&session_id), "final answer", false)
+            .expect("retains the final answer block");
+        let anchor = root_anchor(
+            &session_id,
+            &agent_id,
+            &turn_id,
+            "root-record",
+            TurnDisplayAnchorKind::FinalReply,
+        );
+        assert!(model.mark_final_reply(
+            &session_id,
+            generation,
+            block,
+            anchor,
+            "final answer",
+        ));
+        model.finish_session_block(Some(&session_id));
+        model.hydrate_turn_footer_metrics(
+            &session_id,
+            vec![interval_metrics(
+                "root-record",
+                None,
+                &agent_id,
+                &turn_id,
+                vec![
+                    turn_interval("root-record", 0, Some("exec-2"), 11, 500),
+                    turn_interval("root-record", 1, Some("exec-4"), 22, 600),
+                    turn_interval("root-record", 2, None, 33, 300),
+                ],
+                99,
+            )],
+        );
+
+        assert_eq!(
+            transcript_text(&model, 80),
+            vec![
+                "text before calls",
+                "",
+                "✓ Tool one · tool-one · succeeded",
+                "",
+                "✓ Tool two · tool-two · succeeded",
+                "",
+                "out 11",
+                "",
+                "✓ Tool three · tool-three · succeeded",
+                "",
+                "✓ Tool four · tool-four · succeeded",
+                "",
+                "out 22",
+                "",
+                "final answer",
+                "",
+                "out 33",
+                "",
+            ]
+        );
+        let mut reloaded_shared = shared.clone();
+        reloaded_shared.turn_footer = vec!["Output {turn_output_tokens}".to_string()];
+        model.set_config(&config, &reloaded_shared, false);
+        let reloaded = transcript_text(&model, 80);
+        assert!(reloaded.iter().any(|line| line == "Output 11"));
+        assert!(reloaded.iter().any(|line| line == "Output 22"));
+        assert!(reloaded.iter().any(|line| line == "Output 33"));
+        assert!(!reloaded.iter().any(|line| line == "out 11"));
+        reloaded_shared.turn_footer.clear();
+        model.set_config(&config, &reloaded_shared, false);
+        let disabled = transcript_text(&model, 80);
+        assert!(!disabled.iter().any(|line| line.starts_with("Output ")));
+        assert!(!disabled.iter().any(|line| line.starts_with("out ")));
+    }
+
+    #[test]
+    fn failed_resume_subagent_header_is_not_duplicated() {
+        let config = CliConfig::default();
+        let mut shared = SharedFrontendTemplates::default();
+        shared.top_status_bar.clear();
+        shared.status_bar.clear();
+        shared.turn_footer = vec!["out {turn_output_tokens}".to_string()];
+        let session_id = SessionId::new("failed-header-session");
+        let agent_id = AgentId::new("failed-header-agent");
+        let turn_id = TurnId::new("failed-header-turn");
+        let mut model = TuiModel::new_with_templates(&config, &shared);
+        model.focus_session(Some(&session_id));
+        let mut failed = footer_tool_presentation(
+            &session_id,
+            &agent_id,
+            &turn_id,
+            "exec-failed",
+            "call-failed",
+            "resume_subagent",
+            "resume_subagent",
+            ToolPresentationStatus::Failed,
+            1,
+        );
+        failed.duration_ms = Some(52);
+        failed.turn_interval = Some(turn_interval(
+            "root-record",
+            0,
+            Some("exec-failed"),
+            7,
+            900,
+        ));
+        assert!(model.write_tool_presentation(Some(&session_id), &failed, true));
+        let rows = transcript_text(&model, 80);
+        assert_eq!(
+            rows.iter()
+                .filter(|line| line.as_str() == "✗ resume_subagent · failed · 52 ms")
+                .count(),
+            1
+        );
+        assert!(rows.iter().any(|line| line == "out 7"));
+    }
+
+    #[test]
+    fn history_first_root_tool_merges_only_exact_supplemental_interval() {
+        let config = CliConfig::default();
+        let mut shared = SharedFrontendTemplates::default();
+        shared.top_status_bar.clear();
+        shared.status_bar.clear();
+        shared.turn_footer = vec!["out {turn_output_tokens}".to_string()];
+        let session_id = SessionId::new("history-tool-session");
+        let agent_id = AgentId::new("history-tool-agent");
+        let turn_id = TurnId::new("history-tool-turn");
+        let mut model = TuiModel::new_with_templates(&config, &shared);
+        model.focus_session(Some(&session_id));
+        let persisted = footer_tool_presentation(
+            &session_id,
+            &agent_id,
+            &turn_id,
+            "exec-history",
+            "call-history",
+            "Persisted tool",
+            "tool-history",
+            ToolPresentationStatus::Succeeded,
+            1,
+        );
+        let mut message = rcode_protocol::DialogMessage {
+            role: rcode_protocol::Role::Tool,
+            content: "persisted result".to_string(),
+            tool_calls: Vec::new(),
+            tool_call_id: Some("call-history".to_string()),
+            timestamp_ms: 1,
+            extra: serde_json::Map::new(),
+        };
+        persisted.write_metadata(&mut message);
+        model.seed_session_history(&session_id, &[message]);
+        let before = transcript_text(&model, 80);
+        assert_eq!(
+            before
+                .iter()
+                .filter(|line| !line.is_empty())
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            vec!["✓ Persisted tool · tool-history · succeeded"]
+        );
+
+        let mut live = persisted.clone();
+        live.title = "Live overwrite".to_string();
+        live.duration_ms = Some(9);
+        live.turn_interval = Some(turn_interval(
+            "root-record",
+            0,
+            Some("exec-history"),
+            17,
+            400,
+        ));
+        let mut wrong_execution = live.clone();
+        wrong_execution.turn_interval = Some(turn_interval(
+            "root-record",
+            0,
+            Some("exec-other"),
+            99,
+            400,
+        ));
+        assert!(!model.write_tool_presentation(Some(&session_id), &wrong_execution, true));
+        let mut wrong_agent = live.clone();
+        wrong_agent.agent_id = AgentId::new("other-agent");
+        assert!(!model.write_tool_presentation(Some(&session_id), &wrong_agent, true));
+        let mut wrong_status = live.clone();
+        wrong_status.status = ToolPresentationStatus::Failed;
+        wrong_status.summary = "failed".to_string();
+        assert!(!model.write_tool_presentation(Some(&session_id), &wrong_status, true));
+        let mut stale = live.clone();
+        stale.revision = 0;
+        assert!(!model.write_tool_presentation(Some(&session_id), &stale, true));
+        let mut wrong_parent = live.clone();
+        wrong_parent.parent_execution_id = Some("other-parent".to_string());
+        assert!(!model.write_tool_presentation(Some(&session_id), &wrong_parent, true));
+        assert!(!transcript_text(&model, 80)
+            .iter()
+            .any(|line| line == "out 17" || line == "out 99"));
+
+        assert!(model.write_tool_presentation(Some(&session_id), &live, true));
+        let rows = transcript_text(&model, 80);
+        let nonempty = rows
+            .iter()
+            .filter(|line| !line.is_empty())
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            nonempty,
+            vec!["✓ Persisted tool · tool-history · succeeded", "out 17"]
+        );
+        assert!(!rows.iter().any(|line| line.contains("Live overwrite")));
+        assert_eq!(
+            rows.iter()
+                .filter(|line| line.as_str() == "✓ Persisted tool · tool-history · succeeded")
+                .count(),
+            1
+        );
+        assert_eq!(
+            rows.iter().filter(|line| line.as_str() == "out 17").count(),
+            1
+        );
+    }
+
+    #[test]
+    fn hydrate_tool_interval_presentations_only_updates_retained_tool_blocks() {
+        let config = CliConfig::default();
+        let mut shared = SharedFrontendTemplates::default();
+        shared.top_status_bar.clear();
+        shared.status_bar.clear();
+        shared.turn_footer = vec!["out {turn_output_tokens}".to_string()];
+        let session_id = SessionId::new("hydrate-active-tool-session");
+        let agent_id = AgentId::new("hydrate-active-tool-agent");
+        let turn_id = TurnId::new("hydrate-active-tool-turn");
+        let mut model = TuiModel::new_with_templates(&config, &shared);
+        model.focus_session(Some(&session_id));
+        let persisted = footer_tool_presentation(
+            &session_id,
+            &agent_id,
+            &turn_id,
+            "exec-active",
+            "call-active",
+            "Persisted tool",
+            "tool-active",
+            ToolPresentationStatus::Succeeded,
+            1,
+        );
+        let mut message = rcode_protocol::DialogMessage {
+            role: rcode_protocol::Role::Tool,
+            content: "persisted result".to_string(),
+            tool_calls: Vec::new(),
+            tool_call_id: Some("call-active".to_string()),
+            timestamp_ms: 1,
+            extra: serde_json::Map::new(),
+        };
+        persisted.write_metadata(&mut message);
+        model.seed_session_history(&session_id, &[message]);
+        let mut active = persisted.clone();
+        active.title = "Active overwrite".to_string();
+        active.turn_interval = Some(turn_interval(
+            "root-record",
+            0,
+            Some("exec-active"),
+            23,
+            400,
+        ));
+        let mut unretained = footer_tool_presentation(
+            &session_id,
+            &agent_id,
+            &turn_id,
+            "exec-unretained",
+            "call-unretained",
+            "Unretained tool",
+            "tool-unretained",
+            ToolPresentationStatus::Succeeded,
+            1,
+        );
+        unretained.turn_interval = Some(turn_interval(
+            "root-record",
+            0,
+            Some("exec-unretained"),
+            99,
+            400,
+        ));
+        let mut mismatched = persisted.clone();
+        mismatched.agent_id = AgentId::new("other-agent");
+        mismatched.turn_interval = Some(turn_interval(
+            "root-record",
+            0,
+            Some("exec-active"),
+            77,
+            400,
+        ));
+        model.hydrate_tool_interval_presentations(
+            &session_id,
+            &[active, unretained, mismatched],
+        );
+        let rows = transcript_text(&model, 80);
+        let nonempty = rows
+            .iter()
+            .filter(|line| !line.is_empty())
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            nonempty,
+            vec!["✓ Persisted tool · tool-active · succeeded", "out 23"]
+        );
+        assert!(!rows.iter().any(|line| {
+            line.contains("Active overwrite")
+                || line.contains("Unretained tool")
+                || line == "out 99"
+                || line == "out 77"
+        }));
+        assert_eq!(
+            rows.iter()
+                .filter(|line| line.as_str() == "✓ Persisted tool · tool-active · succeeded")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn replay_interval_footers_match_exact_tool_executions_and_skip_tool_call_text() {
+        let config = CliConfig::default();
+        let mut shared = SharedFrontendTemplates::default();
+        shared.top_status_bar.clear();
+        shared.status_bar.clear();
+        shared.turn_footer = vec!["out {turn_output_tokens}".to_string()];
+        let session_id = SessionId::new("replay-interval-session");
+        let agent_id = AgentId::new("replay-interval-agent");
+        let turn_id = TurnId::new("replay-interval-turn");
+        let root_input = root_anchor(
+            &session_id,
+            &agent_id,
+            &turn_id,
+            "root-record",
+            TurnDisplayAnchorKind::ExecutionInput,
+        );
+        let root_final = root_anchor(
+            &session_id,
+            &agent_id,
+            &turn_id,
+            "root-record",
+            TurnDisplayAnchorKind::FinalReply,
+        );
+        let mut checking = replay_message(
+            rcode_protocol::Role::Assistant,
+            "checking before calls",
+            Some(root_final.clone()),
+        );
+        checking.tool_calls = vec![
+            rcode_protocol::ToolCallRequest {
+                id: "call-1".to_string(),
+                name: "tool-one".to_string(),
+                arguments: serde_json::Map::new(),
+            },
+            rcode_protocol::ToolCallRequest {
+                id: "call-2".to_string(),
+                name: "tool-two".to_string(),
+                arguments: serde_json::Map::new(),
+            },
+        ];
+        let mut tool_one_message = rcode_protocol::DialogMessage {
+            role: rcode_protocol::Role::Tool,
+            content: "one".to_string(),
+            tool_calls: Vec::new(),
+            tool_call_id: Some("call-1".to_string()),
+            timestamp_ms: 1,
+            extra: serde_json::Map::new(),
+        };
+        let tool_one = footer_tool_presentation(
+            &session_id,
+            &agent_id,
+            &turn_id,
+            "exec-1",
+            "call-1",
+            "Tool one",
+            "tool-one",
+            ToolPresentationStatus::Succeeded,
+            1,
+        );
+        tool_one.write_metadata(&mut tool_one_message);
+        let mut tool_two_message = rcode_protocol::DialogMessage {
+            role: rcode_protocol::Role::Tool,
+            content: "two".to_string(),
+            tool_calls: Vec::new(),
+            tool_call_id: Some("call-2".to_string()),
+            timestamp_ms: 1,
+            extra: serde_json::Map::new(),
+        };
+        let tool_two = footer_tool_presentation(
+            &session_id,
+            &agent_id,
+            &turn_id,
+            "exec-2",
+            "call-2",
+            "Tool two",
+            "tool-two",
+            ToolPresentationStatus::Succeeded,
+            1,
+        );
+        tool_two.write_metadata(&mut tool_two_message);
+
+        let mut model = TuiModel::new_with_templates(&config, &shared);
+        model.focus_session(Some(&session_id));
+        let retained_ids = model.seed_session_replay(
+            &session_id,
+            SessionReplay {
+                root_messages: vec![
+                    replay_message(rcode_protocol::Role::User, "prompt", Some(root_input)),
+                    checking,
+                    tool_one_message,
+                    tool_two_message,
+                    replay_message(
+                        rcode_protocol::Role::Assistant,
+                        "final answer",
+                        Some(root_final),
+                    ),
+                ],
+                child_replies: Vec::new(),
+            },
+        );
+        assert_eq!(retained_ids, vec!["root-record"]);
+        assert!(!transcript_text(&model, 80)
+            .iter()
+            .any(|line| line == "out 11" || line == "out 22"));
+
+        let mut foreign = interval_metrics(
+            "root-record",
+            None,
+            &AgentId::new("foreign-agent"),
+            &turn_id,
+            vec![
+                turn_interval("root-record", 0, Some("exec-2"), 11, 500),
+                turn_interval("root-record", 1, None, 22, 300),
+            ],
+            99,
+        );
+        model.hydrate_turn_footer_metrics(&session_id, vec![foreign.clone()]);
+        assert!(!transcript_text(&model, 80)
+            .iter()
+            .any(|line| line == "out 11" || line == "out 22"));
+
+        foreign.record.agent_id = agent_id.clone();
+        model.hydrate_turn_footer_metrics(&session_id, vec![foreign.clone()]);
+        let projected = transcript_text(&model, 80);
+        let nonempty = projected
+            .iter()
+            .filter(|line| !line.is_empty())
+            .cloned()
+            .collect::<Vec<_>>();
+        let nonempty_rows = nonempty.iter().map(String::as_str).collect::<Vec<_>>();
+        assert_eq!(nonempty_rows.len(), 7);
+        assert!(nonempty_rows[0].contains("prompt"));
+        assert_eq!(
+            nonempty_rows[1..].to_vec(),
+            vec![
+                "checking before calls",
+                "✓ Tool one · tool-one · succeeded",
+                "✓ Tool two · tool-two · succeeded",
+                "out 11",
+                "final answer",
+                "out 22",
+            ]
+        );
+        assert!(!projected.iter().any(|line| line == "out 99"));
+        for footer in ["out 11", "out 22"] {
+            let row = projected
+                .iter()
+                .position(|line| line == footer)
+                .expect("projected footer row");
+            assert_eq!(projected[row - 1], "");
+            assert_eq!(projected[row + 1], "");
+        }
+
+        let mut no_final_interval = foreign.clone();
+        no_final_interval.record.intervals.pop();
+        model.hydrate_turn_footer_metrics(&session_id, vec![no_final_interval]);
+        let no_final = transcript_text(&model, 80);
+        assert!(no_final.iter().any(|line| line == "final answer"));
+        assert!(no_final.iter().any(|line| line == "out 11"));
+        assert!(!no_final.iter().any(|line| line == "out 22"));
+
+        model.hydrate_turn_footer_metrics(&session_id, vec![foreign.clone()]);
+        let mut malformed = foreign;
+        malformed.record.intervals[0].index = 9;
+        model.hydrate_turn_footer_metrics(&session_id, vec![malformed]);
+        let cleared = transcript_text(&model, 80);
+        assert!(cleared.iter().any(|line| line == "final answer"));
+        assert!(!cleared.iter().any(|line| {
+            line == "out 11" || line == "out 22" || line == "out 99"
+        }));
+    }
+
+    #[test]
+    fn replay_retains_tool_execution_record_ids_without_final_anchor() {
+        let config = CliConfig::default();
+        let mut shared = SharedFrontendTemplates::default();
+        shared.top_status_bar.clear();
+        shared.status_bar.clear();
+        shared.turn_footer = vec!["out {turn_output_tokens}".to_string()];
+        let session_id = SessionId::new("tool-only-replay-session");
+        let agent_id = AgentId::new("tool-only-replay-agent");
+        let turn_id = TurnId::new("tool-only-replay-turn");
+        let input = root_anchor(
+            &session_id,
+            &agent_id,
+            &turn_id,
+            "tool-only-record",
+            TurnDisplayAnchorKind::ExecutionInput,
+        );
+        let mut tool_message = rcode_protocol::DialogMessage {
+            role: rcode_protocol::Role::Tool,
+            content: "result".to_string(),
+            tool_calls: Vec::new(),
+            tool_call_id: Some("call-only".to_string()),
+            timestamp_ms: 1,
+            extra: serde_json::Map::new(),
+        };
+        let tool = footer_tool_presentation(
+            &session_id,
+            &agent_id,
+            &turn_id,
+            "exec-only",
+            "call-only",
+            "Tool only",
+            "tool-only",
+            ToolPresentationStatus::Succeeded,
+            1,
+        );
+        tool.write_metadata(&mut tool_message);
+        let replay = SessionReplay {
+            root_messages: vec![
+                replay_message(rcode_protocol::Role::User, "prompt", Some(input)),
+                tool_message.clone(),
+            ],
+            child_replies: Vec::new(),
+        };
+        let mut model = TuiModel::new_with_templates(&config, &shared);
+        model.focus_session(Some(&session_id));
+        let retained_ids = model.seed_session_replay(&session_id, replay.clone());
+        assert_eq!(retained_ids, vec!["tool-only-record"]);
+        model.hydrate_turn_footer_metrics(
+            &session_id,
+            vec![interval_metrics(
+                "tool-only-record",
+                None,
+                &agent_id,
+                &turn_id,
+                vec![turn_interval(
+                    "tool-only-record",
+                    0,
+                    Some("exec-only"),
+                    17,
+                    400,
+                )],
+                99,
+            )],
+        );
+        let projected = transcript_text(&model, 80);
+        let nonempty = projected
+            .iter()
+            .filter(|line| !line.is_empty())
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        assert_eq!(nonempty.len(), 3);
+        assert!(nonempty[0].contains("prompt"));
+        assert_eq!(nonempty[1], "✓ Tool only · tool-only · succeeded");
+        assert_eq!(nonempty[2], "out 17");
+        assert!(!nonempty.contains(&"out 99"));
+
+        let mut without_input = TuiModel::new_with_templates(&config, &shared);
+        without_input.focus_session(Some(&session_id));
+        let retained_without_anchor = without_input.seed_session_replay(
+            &session_id,
+            SessionReplay {
+                root_messages: vec![tool_message],
+                child_replies: Vec::new(),
+            },
+        );
+        assert!(retained_without_anchor.is_empty());
+        assert!(!transcript_text(&without_input, 80)
+            .iter()
+            .any(|line| line == "out 17"));
+    }
+
+    #[test]
     fn visible_answer_tail_persists_after_stream_close_without_source_rows() {
         let config = CliConfig::default();
         let mut shared = SharedFrontendTemplates::default();
@@ -10600,7 +11929,7 @@ mod tests {
 
         assert!(model.write_tool_presentation(Some(&session), &presentation, true));
         let hidden = transcript_text(&model, 80).join("\n");
-        assert!(hidden.contains("[tool] Read file"));
+        assert!(hidden.contains("⠋ Read file · read_file · running"));
         assert!(!hidden.contains("**raw tool output**"));
 
         config.show_tool_output = true;
@@ -10635,7 +11964,7 @@ mod tests {
 
         assert!(model.write_tool_presentation(Some(&session), &presentation, true));
         let visible = transcript_text(&model, 80).join("\n");
-        assert!(visible.contains("[tool] Read file · failed"));
+        assert!(visible.contains("✗ Read file · read_file · failed"));
         assert!(!visible.contains("secret failed body"));
         assert!(!visible.contains("second line"));
     }
@@ -10685,7 +12014,7 @@ mod tests {
         assert_eq!(
             transcript_text(&model, 80)
                 .iter()
-                .filter(|line| line.starts_with("[tool]"))
+                .filter(|line| line.starts_with("✓ Read file"))
                 .count(),
             1
         );
@@ -10698,7 +12027,7 @@ mod tests {
         assert!(!model.write_tool_presentation(Some(&session), &stale, true));
         let rows = transcript_text(&model, 80);
         let visible = rows.join("\n");
-        assert_eq!(rows.iter().filter(|line| line.starts_with("[tool]")).count(), 1);
+        assert_eq!(rows.iter().filter(|line| line.starts_with("✓ Read file")).count(), 1);
         assert_eq!(
             rows.iter().filter(|line| line.contains("final live result")).count(),
             1
@@ -10709,6 +12038,349 @@ mod tests {
         assert!(!transcript_text(&model, 80).join("\n").contains("child-only body"));
     }
 
+    #[test]
+    fn tool_headers_style_terminal_states_and_keep_metadata_neutral() {
+        let config = CliConfig::default();
+        let session = SessionId::new("tool-style");
+        let mut model = TuiModel::new(&config);
+        model.focus_session(Some(&session));
+        let cases = [
+            ("running", ToolPresentationStatus::Running, "⠋", Color::Cyan, "running"),
+            ("success", ToolPresentationStatus::Succeeded, "✓", Color::Green, "succeeded"),
+            ("failure", ToolPresentationStatus::Failed, "✗", Color::Red, "failed"),
+            ("cancel", ToolPresentationStatus::Cancelled, "⊘", Color::Gray, "cancelled"),
+            (
+                "unknown",
+                ToolPresentationStatus::OutcomeUnknown,
+                "?",
+                Color::Yellow,
+                "outcome unknown",
+            ),
+        ];
+        for (name, status, ..) in cases {
+            let mut presentation = tool_presentation_snapshot(
+                &session,
+                &format!("execution-style-{name}"),
+                &format!("call-style-{name}"),
+                1,
+                ToolPresentationMode::Collapsible,
+                status,
+                None,
+            );
+            presentation.duration_ms = Some(12);
+            assert!(model.write_tool_presentation(Some(&session), &presentation, true));
+        }
+        let buffer = render_transcript_buffer(&mut model, 80, 16);
+        for (name, _, marker, color, status) in cases {
+            let row = (0..buffer.area.height)
+                .find(|&row| {
+                    let text = buffer_row_text(&buffer, row);
+                    text.starts_with(marker) && text.contains("Read file")
+                })
+                .unwrap_or_else(|| panic!("missing tool header for {name}"));
+            let text = buffer_row_text(&buffer, row);
+            assert!(
+                text.starts_with(&format!(
+                    "{marker} Read file · read_file · {status} · read a file · 12 ms"
+                )),
+                "{name} header: {text:?}"
+            );
+            let cell_col = |needle: &str| {
+                text[..text.find(needle).expect("header contains segment")]
+                    .chars()
+                    .count() as u16
+            };
+            let marker_cell = buffer.cell((0, row)).expect("marker cell");
+            assert_eq!(marker_cell.symbol(), marker);
+            assert_eq!(marker_cell.fg, color);
+            let title_cell = buffer.cell((2, row)).expect("title cell");
+            assert_eq!(title_cell.fg, color);
+            assert!(title_cell.modifier.contains(Modifier::BOLD));
+            let status_cell = buffer.cell((cell_col(status), row)).expect("status cell");
+            assert_eq!(status_cell.fg, color);
+            assert!(status_cell.modifier.contains(Modifier::BOLD));
+            let summary_cell = buffer
+                .cell((cell_col("read a file"), row))
+                .expect("summary cell");
+            assert_eq!(summary_cell.fg, Color::Reset);
+            assert!(!summary_cell.modifier.contains(Modifier::BOLD));
+            assert!(!summary_cell.modifier.contains(Modifier::DIM));
+            let duration_cell = buffer.cell((cell_col("12 ms"), row)).expect("duration cell");
+            assert_eq!(duration_cell.fg, Color::DarkGray);
+            assert!(duration_cell.modifier.contains(Modifier::DIM));
+        }
+    }
+
+    #[test]
+    fn tool_headers_show_distinct_title_then_actual_name_and_skip_duplicates() {
+        let config = CliConfig::default();
+        let session = SessionId::new("tool-header-names");
+        let mut model = TuiModel::new(&config);
+        model.focus_session(Some(&session));
+
+        let mut named = tool_presentation_snapshot(
+            &session,
+            "execution-named",
+            "call-named",
+            1,
+            ToolPresentationMode::Reference,
+            ToolPresentationStatus::Running,
+            None,
+        );
+        named.name = "spawn_subagent".to_string();
+        named.title = "Review API".to_string();
+        named.summary = "named child summary".to_string();
+        assert!(model.write_tool_presentation(Some(&session), &named, true));
+
+        let mut unnamed = tool_presentation_snapshot(
+            &session,
+            "execution-unnamed",
+            "call-unnamed",
+            1,
+            ToolPresentationMode::Collapsible,
+            ToolPresentationStatus::Running,
+            None,
+        );
+        unnamed.name = "spawn_subagent".to_string();
+        unnamed.title = String::new();
+        unnamed.summary = "unnamed child summary".to_string();
+        assert!(model.write_tool_presentation(Some(&session), &unnamed, true));
+
+        let mut duplicate = tool_presentation_snapshot(
+            &session,
+            "execution-duplicate",
+            "call-duplicate",
+            1,
+            ToolPresentationMode::Collapsible,
+            ToolPresentationStatus::Succeeded,
+            None,
+        );
+        duplicate.name = "read_file".to_string();
+        duplicate.title = "read_file".to_string();
+        duplicate.summary = "duplicate summary".to_string();
+        assert!(model.write_tool_presentation(Some(&session), &duplicate, true));
+
+        let buffer = render_transcript_buffer(&mut model, 100, 20);
+        let row_text = |needle: &str| {
+            let row = (0..buffer.area.height)
+                .find(|&row| buffer_row_text(&buffer, row).contains(needle))
+                .unwrap_or_else(|| panic!("missing rendered row containing {needle}"));
+            (row, buffer_row_text(&buffer, row))
+        };
+        let (named_row, named_text) = row_text("named child summary");
+        assert!(
+            named_text.starts_with("⠋ Review API · spawn_subagent · running · named child summary"),
+            "named running header: {named_text:?}"
+        );
+        assert_eq!(named_text.matches("spawn_subagent").count(), 1);
+        let cell_col = |text: &str, needle: &str| {
+            text[..text.find(needle).expect("header segment")]
+                .chars()
+                .count() as u16
+        };
+        let marker_cell = buffer.cell((0, named_row)).expect("marker cell");
+        assert_eq!(marker_cell.symbol(), "⠋");
+        assert_eq!(marker_cell.fg, Color::Cyan);
+        let title_cell = buffer.cell((2, named_row)).expect("title cell");
+        assert_eq!(title_cell.fg, Color::Cyan);
+        assert!(title_cell.modifier.contains(Modifier::BOLD));
+        let name_cell = buffer
+            .cell((cell_col(&named_text, "spawn_subagent"), named_row))
+            .expect("tool name cell");
+        assert_eq!(name_cell.fg, Color::Cyan);
+        assert!(name_cell.modifier.contains(Modifier::BOLD));
+
+        let (_, unnamed_text) = row_text("unnamed child summary");
+        assert!(
+            unnamed_text.starts_with("⠋ spawn_subagent · running · unnamed child summary"),
+            "unnamed running header: {unnamed_text:?}"
+        );
+        assert_eq!(unnamed_text.matches("spawn_subagent").count(), 1);
+
+        let (_, duplicate_text) = row_text("duplicate summary");
+        assert!(
+            duplicate_text.starts_with("✓ read_file · succeeded · duplicate summary"),
+            "duplicate name header: {duplicate_text:?}"
+        );
+        assert_eq!(duplicate_text.matches("read_file").count(), 1);
+    }
+
+    #[tokio::test]
+    async fn live_tool_spinner_advances_single_cell_frames_without_reparse() {
+        let config = CliConfig::default();
+        let shared = SharedFrontendTemplates::default();
+        let session = SessionId::new("tool-frames");
+        let mut surface = test_surface_sized(&config, &shared, 80, 12);
+        surface.model.focus_session(Some(&session));
+        let mut presentation = tool_presentation_snapshot(
+            &session,
+            "execution-frames",
+            "call-frames",
+            1,
+            ToolPresentationMode::Collapsible,
+            ToolPresentationStatus::Running,
+            None,
+        );
+        presentation.duration_ms = Some(5);
+        surface
+            .write_tool_presentation(Some(&session), &presentation, true)
+            .await
+            .expect("writes running tool");
+        assert!(surface.tool_animation_active());
+        let initial_rows = surface_rows(&surface);
+        let initial_header = initial_rows
+            .iter()
+            .find(|row| row.contains("Read file"))
+            .expect("running tool header is visible")
+            .clone();
+        assert!(initial_header.starts_with("⠋ Read file · read_file · running · read a file · 5 ms"));
+        let suffix: String = initial_header.chars().skip(1).collect();
+        let cached_text = surface
+            .model
+            .lines
+            .iter()
+            .find(|line| line.text.contains("Read file"))
+            .expect("cached tool header")
+            .text
+            .clone();
+        let line_count = surface.model.lines.len();
+        let generation = surface.model.transcript_generation;
+        for step in 1..=TOOL_SPINNER_FRAMES.len() {
+            surface.tick_tool_animation().expect("tick paints one frame");
+            let rows = surface_rows(&surface);
+            let expected_frame = TOOL_SPINNER_FRAMES[step % TOOL_SPINNER_FRAMES.len()];
+            assert_eq!(rows.len(), initial_rows.len());
+            for (before, after) in initial_rows.iter().zip(rows.iter()) {
+                if before.contains("Read file") {
+                    assert_eq!(after.chars().next(), expected_frame.chars().next());
+                    assert_eq!(after.chars().skip(1).collect::<String>(), suffix);
+                    assert_eq!(after.chars().count(), before.chars().count());
+                } else {
+                    assert_eq!(after, before);
+                }
+            }
+            assert!(surface.tool_animation_active());
+        }
+        let cached_after = surface
+            .model
+            .lines
+            .iter()
+            .find(|line| line.text.contains("Read file"))
+            .expect("cached tool header")
+            .text
+            .clone();
+        assert_eq!(cached_after, cached_text);
+        assert_eq!(surface.model.lines.len(), line_count);
+        assert_eq!(surface.model.transcript_generation, generation);
+
+        presentation.revision = 2;
+        presentation.status = ToolPresentationStatus::Succeeded;
+        surface
+            .write_tool_presentation(Some(&session), &presentation, true)
+            .await
+            .expect("writes terminal tool state");
+        assert!(!surface.tool_animation_active());
+        let terminal_rows = surface_rows(&surface);
+        assert!(terminal_rows
+            .iter()
+            .any(|row| row.starts_with("✓ Read file · read_file · succeeded · read a file · 5 ms")));
+        surface.tick_tool_animation().expect("inactive tick is a no-op");
+        assert_eq!(surface_rows(&surface), terminal_rows);
+    }
+
+    #[test]
+    fn replay_running_tool_marker_is_static() {
+        let config = CliConfig::default();
+        let shared = SharedFrontendTemplates::default();
+        let session = SessionId::new("tool-replay-static");
+        let mut surface = test_surface_sized(&config, &shared, 80, 12);
+        surface.model.focus_session(Some(&session));
+        let presentation = tool_presentation_snapshot(
+            &session,
+            "execution-replay-static",
+            "call-replay-static",
+            1,
+            ToolPresentationMode::Collapsible,
+            ToolPresentationStatus::Running,
+            None,
+        );
+        let mut message = rcode_protocol::DialogMessage {
+            role: rcode_protocol::Role::Tool,
+            content: String::new(),
+            tool_calls: Vec::new(),
+            tool_call_id: Some("call-replay-static".to_string()),
+            timestamp_ms: 1,
+            extra: serde_json::Map::new(),
+        };
+        presentation.write_metadata(&mut message);
+        surface.model.seed_session_history(&session, &[message]);
+        surface.draw().expect("draws replayed tool");
+        assert!(!surface.tool_animation_active());
+        let rows = surface_rows(&surface);
+        assert!(rows
+            .iter()
+            .any(|row| row.starts_with("⠋ Read file · read_file · running")));
+        surface
+            .model
+            .tool_spinner_frame = 4;
+        surface.draw().expect("redraws replayed tool");
+        assert_eq!(surface_rows(&surface), rows);
+        assert!(!surface.tool_animation_active());
+    }
+
+    #[tokio::test]
+    async fn tool_spinner_animation_tracks_visible_live_markers() {
+        let config = CliConfig::default();
+        let shared = SharedFrontendTemplates::default();
+        let focused = SessionId::new("tool-visible-focused");
+        let parked = SessionId::new("tool-visible-parked");
+        let mut surface = test_surface_sized(&config, &shared, 80, 8);
+        surface.model.focus_session(Some(&focused));
+        let presentation = tool_presentation_snapshot(
+            &parked,
+            "execution-visible",
+            "call-visible",
+            1,
+            ToolPresentationMode::Collapsible,
+            ToolPresentationStatus::Running,
+            None,
+        );
+        surface
+            .write_tool_presentation(Some(&parked), &presentation, true)
+            .await
+            .expect("parks running tool");
+        assert!(!surface.tool_animation_active());
+        let parked_rows = surface_rows(&surface);
+        surface.tick_tool_animation().expect("inactive tick is a no-op");
+        assert_eq!(surface_rows(&surface), parked_rows);
+
+        surface.model.focus_session(Some(&parked));
+        surface.draw().expect("focuses parked transcript");
+        assert!(surface.tool_animation_active());
+
+        for index in 0..12 {
+            surface.model.push(
+                OutputKind::Content,
+                &format!("later line {index}\n"),
+                false,
+            );
+        }
+        surface.draw().expect("draws scrolled transcript tail");
+        assert!(!surface.tool_animation_active());
+
+        assert!(surface.model.scroll_transcript(ScrollMotion::First));
+        surface.draw().expect("draws scrolled transcript top");
+        assert!(surface.tool_animation_active());
+
+        surface
+            .write_private("private notice")
+            .await
+            .expect("opens private overlay");
+        assert!(!surface.tool_animation_active());
+        surface.model.private_feedback = None;
+        surface.draw().expect("restores transcript view");
+        assert!(surface.tool_animation_active());
+    }
 
     #[test]
     fn multiline_emphasis_reparses_only_its_logical_block() {
@@ -11710,7 +13382,7 @@ mod tests {
         assert_eq!(
             source
                 .iter()
-                .filter(|line| line.starts_with("[tool] Read file"))
+                .filter(|line| line.contains("Read file ·"))
                 .count(),
             2
         );
@@ -11727,7 +13399,7 @@ mod tests {
         assert_eq!(
             updated
                 .iter()
-                .filter(|line| line.starts_with("[tool] Read file"))
+                .filter(|line| line.contains("Read file ·"))
                 .count(),
             2
         );
@@ -11799,7 +13471,7 @@ mod tests {
         assert!(!transcript_text(&model, 80).join("\n").contains("parked session output"));
         model.focus_session(Some(&session));
         let visible = transcript_text(&model, 80).join("\n");
-        assert!(visible.contains("[tool] Read file"));
+        assert!(visible.contains("✓ Read file · read_file · succeeded"));
         assert!(visible.contains("parked session output"));
     }
 

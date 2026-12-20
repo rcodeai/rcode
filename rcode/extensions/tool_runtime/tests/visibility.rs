@@ -27,9 +27,10 @@ use std::sync::{Arc, Mutex};
 use tempfile::TempDir;
 use tokio::sync::{Barrier, Notify};
 
-const BUILTIN_NAMES: [&str; 5] = [
+const BUILTIN_NAMES: [&str; 6] = [
     "execute_command",
     "read_file",
+    "resume_subagent",
     "spawn_custom_subagent",
     "spawn_subagent",
     "write_file",
@@ -144,6 +145,8 @@ async fn init_reserves_names_and_post_init_binds_a_spawner_registered_after_init
     assert!(registry.get("spawn_subagent").is_some());
     assert!(registry.is_registered("spawn_custom_subagent"));
     assert!(registry.get("spawn_custom_subagent").is_none());
+    assert!(registry.is_registered("resume_subagent"));
+    assert!(registry.get("resume_subagent").is_some());
     let role_schema = registry
         .get("spawn_subagent")
         .expect("subagent tool")
@@ -166,6 +169,7 @@ async fn init_reserves_names_and_post_init_binds_a_spawner_registered_after_init
         vec![
             "execute_command".to_string(),
             "read_file".to_string(),
+            "resume_subagent".to_string(),
             "spawn_subagent".to_string(),
             "write_file".to_string()
         ]
@@ -207,6 +211,9 @@ async fn missing_spawner_stays_reservation_only_across_reloads_and_late_registra
     assert!(registry.is_reserved("spawn_custom_subagent"));
     assert!(!registry.is_registered("spawn_custom_subagent"));
     assert!(registry.get("spawn_custom_subagent").is_none());
+    assert!(registry.is_reserved("resume_subagent"));
+    assert!(!registry.is_registered("resume_subagent"));
+    assert!(registry.get("resume_subagent").is_none());
 
     let mut run = PinnedRun::start(&extension, &root);
 
@@ -220,6 +227,9 @@ async fn missing_spawner_stays_reservation_only_across_reloads_and_late_registra
     assert!(registry.is_reserved("spawn_subagent"));
     assert!(!registry.is_registered("spawn_subagent"));
     assert!(!visible_builtin_definitions(&registry).contains(&"spawn_subagent".to_string()));
+    assert!(registry.is_reserved("resume_subagent"));
+    assert!(!registry.is_registered("resume_subagent"));
+    assert!(registry.get("resume_subagent").is_none());
 
     // A spawner registered after the barrier still cannot revive the reservation-only name.
     register_spawner(&root, Arc::new(SpawnerMock::default()));
@@ -238,6 +248,11 @@ async fn missing_spawner_stays_reservation_only_across_reloads_and_late_registra
     assert!(registry.is_reserved("spawn_custom_subagent"));
     assert!(!registry.is_registered("spawn_custom_subagent"));
     assert!(registry.get("spawn_custom_subagent").is_none());
+    assert!(registry.is_reserved("resume_subagent"));
+    assert!(!registry.is_registered("resume_subagent"));
+    assert!(registry.get("resume_subagent").is_none());
+    assert!(!registered_builtins(&registry).contains(&"resume_subagent".to_string()));
+    assert!(!visible_builtin_definitions(&registry).contains(&"resume_subagent".to_string()));
 
     let caller = caller(&root);
     let results = execute(
@@ -247,6 +262,14 @@ async fn missing_spawner_stays_reservation_only_across_reloads_and_late_registra
     .await;
     assert!(results[0].is_error);
     assert!(results[0].output.contains("unknown tool 'spawn_subagent'"));
+
+    let results = execute(
+        &caller,
+        vec![call("2", "resume_subagent", json!({ "agent_id": "child-1" }))],
+    )
+    .await;
+    assert!(results[0].is_error);
+    assert!(results[0].output.contains("unknown tool 'resume_subagent'"));
 
     run.stop().await;
 }
@@ -343,6 +366,7 @@ async fn disabled_builtins_stay_reserved_hidden_and_toggle_without_rebinding() {
         ("2", "execute_command"),
         ("3", "spawn_subagent"),
         ("4", "spawn_custom_subagent"),
+        ("5", "resume_subagent"),
     ] {
         let results = execute(&caller, vec![call(id, name, json!({}) )]).await;
         assert!(results[0].is_error, "{name} must not be callable while hidden");
@@ -449,13 +473,14 @@ async fn disabled_builtins_stay_reserved_hidden_and_toggle_without_rebinding() {
         }),
     )))
     .await;
-    assert_eq!(registered_builtins(&registry).len(), 4);
+    assert_eq!(registered_builtins(&registry).len(), 5);
 
     assert_eq!(
         registered_builtins(&registry),
         vec![
             "execute_command".to_string(),
             "read_file".to_string(),
+            "resume_subagent".to_string(),
             "spawn_subagent".to_string(),
             "write_file".to_string()
         ]
@@ -1093,6 +1118,7 @@ async fn partial_reload_with_pending_unrelated_field_applies_hot_tool_flags() {
 
     let old_group = vec![
         "read_file".to_string(),
+        "resume_subagent".to_string(),
         "spawn_subagent".to_string(),
         "write_file".to_string(),
     ];
@@ -1169,6 +1195,7 @@ async fn concurrent_readers_observe_complete_old_or_new_visibility_groups() {
 
     let old_group = vec![
         "read_file".to_string(),
+        "resume_subagent".to_string(),
         "spawn_subagent".to_string(),
         "write_file".to_string(),
     ];

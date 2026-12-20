@@ -20,6 +20,8 @@ Before initialization, the preset registers one `PresetDefaults` service contain
 
 Checkpoint preparation has a 30,000 ms timeout, separate from the 5,000 ms ordinary run-task drain timeout. Graceful `/exit`, EOF, `SIGTERM`, or an unhandled `SIGINT` completes checkpoint preparation and commit before ordinary shutdown.
 
+Restoring a checkpoint never automatically retries interrupted turns or resumes children. In both CLI modes, `/retry` explicitly retries the latest eligible interrupted request of the focused live session when it is live and idle, without adding a new user message or creating, attaching, or queueing work. Child conversations continue only through the model's `resume_subagent` tool under its original launch-kind switch. See the [lifecycle guide](../../../docs/guide/lifecycle.md), [chatbot preset guide](../../../docs/presets/chatbot.md), and [tool runtime documentation](../../../docs/configuration/tool-runtime.md#resuming-a-child).
+
 ## Interactive Configuration
 
 The chatbot's interactive CLI accepts these commands in both Plain and optional TUI mode:

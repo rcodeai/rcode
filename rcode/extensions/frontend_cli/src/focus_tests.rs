@@ -224,6 +224,8 @@ struct TestController {
     replay_error: bool,
     exact_metric_error: bool,
     exact_metrics_supported: bool,
+    tool_presentations: Mutex<Option<Vec<ToolPresentation>>>,
+    tool_presentation_reads: Mutex<Vec<(SessionId, Option<String>, usize)>>,
 }
 #[async_trait]
 impl SessionController for TestController {
@@ -725,6 +727,27 @@ impl SessionController for TestController {
         Ok(self.replay.lock().expect("replay lock").clone())
     }
 
+    async fn list_tool_presentations(
+        &self,
+        session_id: &SessionId,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> CoreResult<Option<rcode_protocol::ToolPresentationPage>> {
+        self.tool_presentation_reads
+            .lock()
+            .expect("tool presentation reads lock")
+            .push((session_id.clone(), cursor.map(str::to_string), limit));
+        Ok(self
+            .tool_presentations
+            .lock()
+            .expect("tool presentations lock")
+            .clone()
+            .map(|items| rcode_protocol::ToolPresentationPage {
+                items,
+                next_cursor: None,
+            }))
+    }
+
     async fn load_turn_metrics_by_record_ids(
         &self,
         session_id: &SessionId,
@@ -837,6 +860,7 @@ struct SurfaceLog {
     seeded: Vec<(SessionId, Vec<DialogMessage>)>,
     replayed: Vec<(SessionId, SessionReplay)>,
     hydrated_metrics: Vec<(SessionId, Vec<TurnMetricsView>)>,
+    hydrated_tool_intervals: Vec<(SessionId, Vec<ToolPresentation>)>,
     forgotten: Vec<SessionId>,
     session_transcripts: HashMap<SessionId, Vec<String>>,
     writes: Vec<String>,
@@ -977,6 +1001,19 @@ impl Surface for TestSurface {
             .expect("surface lock")
             .hydrated_metrics
             .push((session_id.clone(), metrics));
+        Ok(())
+    }
+
+    async fn hydrate_tool_interval_presentations(
+        &mut self,
+        session_id: &SessionId,
+        presentations: &[ToolPresentation],
+    ) -> CoreResult<()> {
+        self.log
+            .lock()
+            .expect("surface lock")
+            .hydrated_tool_intervals
+            .push((session_id.clone(), presentations.to_vec()));
         Ok(())
     }
 
@@ -1181,6 +1218,8 @@ fn replay_controller(
         replay_error: false,
         exact_metric_error: false,
         exact_metrics_supported: true,
+        tool_presentations: Mutex::new(None),
+        tool_presentation_reads: Mutex::new(Vec::new()),
     })
 }
 
@@ -1221,6 +1260,7 @@ fn replay_metrics(
             completed_at_ms: 42,
             duration_ms: 12,
             totals: TurnMetricsTotals::default(),
+            intervals: Vec::new(),
         },
         total_tokens: Some(5),
     }
@@ -1362,6 +1402,8 @@ impl Harness {
             replay_error: false,
             exact_metric_error: false,
             exact_metrics_supported: true,
+            tool_presentations: Mutex::new(None),
+            tool_presentation_reads: Mutex::new(Vec::new()),
         });
         let controller_service: Arc<dyn SessionController> = controller.clone();
         scope.register_service::<dyn SessionController>(controller_service).expect("controller registers");
@@ -1903,6 +1945,84 @@ async fn replay_loads_once_and_hydrates_only_the_surface_retained_records() {
         "only root history seeds the parent transcript; child replies remain separate",
     );
     assert_eq!(log.hydrated_metrics, vec![(session, vec![retained_metrics])]);
+}
+
+#[tokio::test]
+async fn active_replay_hydrates_only_projected_live_tool_intervals() {
+    let scope = Scope::new_root(ConfigDocument::new());
+    let session = SessionId::new("active-replay-session");
+    let session_scope = scope.fork();
+    let replay = SessionReplay {
+        root_messages: vec![DialogMessage::user("root history", 1)],
+        child_replies: Vec::new(),
+    };
+    let controller = replay_controller(&scope, Some(replay), Vec::new());
+    let active_row = rcode_protocol::ToolPresentation {
+        session_id: session.clone(),
+        agent_id: AgentId::new("agent-0"),
+        turn_id: TurnId::new("turn-1"),
+        execution_id: "exec-active".to_string(),
+        call_id: "call-active".to_string(),
+        name: "tool".to_string(),
+        title: "Active tool".to_string(),
+        summary: "succeeded".to_string(),
+        is_root: true,
+        truncated: false,
+        revision: 1,
+        mode: rcode_protocol::ToolPresentationMode::Collapsible,
+        status: rcode_protocol::ToolPresentationStatus::Succeeded,
+        references: Vec::new(),
+        parent_execution_id: None,
+        content: None,
+        duration_ms: None,
+        turn_interval: Some(rcode_protocol::TurnInterval {
+            record_id: "root-record".to_string(),
+            index: 0,
+            tool_execution_id: Some("exec-active".to_string()),
+            duration_ms: 500,
+            completed_at_ms: 1,
+            totals: TurnMetricsTotals::default(),
+        }),
+    };
+    let mut inactive_row = active_row.clone();
+    inactive_row.execution_id = "exec-inactive".to_string();
+    inactive_row.call_id = "call-inactive".to_string();
+    inactive_row.turn_interval = None;
+    *controller
+        .tool_presentations
+        .lock()
+        .expect("tool presentations lock") = Some(vec![active_row.clone(), inactive_row]);
+    let log = Arc::new(Mutex::new(SurfaceLog::default()));
+    let mut ui = replay_ui(
+        &scope,
+        Arc::clone(&controller),
+        &session,
+        Arc::clone(&log),
+        true,
+        Some(Vec::new()),
+    );
+    ui.live_session_scopes.insert(
+        session.clone(),
+        LiveSessionScope::new(session_scope.id(), 0),
+    );
+    ui.seed_session_history(&session)
+        .await
+        .expect("active replay seeds");
+
+    assert_eq!(
+        controller
+            .tool_presentation_reads
+            .lock()
+            .expect("tool presentation reads lock")
+            .as_slice(),
+        &[(session.clone(), None, TOOL_PRESENTATION_PAGE_MAX_LIMIT)]
+    );
+    let log = log.lock().expect("surface lock");
+    assert!(log.hydrated_metrics.is_empty());
+    assert_eq!(
+        log.hydrated_tool_intervals,
+        vec![(session, vec![active_row])]
+    );
 }
 
 #[tokio::test]
@@ -3629,6 +3749,7 @@ async fn first_external_attach_answer_and_terminal_bind_before_status_event() {
             completed_at_ms: 42,
             duration_ms: 12,
             totals: TurnMetricsTotals::default(),
+            intervals: Vec::new(),
         },
         total_tokens: Some(5),
     };
@@ -5060,6 +5181,43 @@ async fn malformed_ambiguous_and_unarmed_caller_rejections_are_private() {
         .lock()
         .expect("confirmation observations lock")
         .is_empty());
+}
+
+#[tokio::test]
+async fn retry_rejections_are_private_and_do_not_echo() {
+    let scope = Scope::new_root(ConfigDocument::new());
+    let log = Arc::new(Mutex::new(SurfaceLog::default()));
+    let mut ui = generic_confirmation_ui(&scope, Arc::clone(&log));
+    ui.refresh_command_view().expect("command view refreshes");
+
+    ui.handle_input(InputEvent::Line("/retry".to_string()))
+        .await
+        .expect("no-focus rejection is handled");
+    ui.handle_input(InputEvent::Line("/retry extra".to_string()))
+        .await
+        .expect("malformed rejection is handled");
+
+    let log = log.lock().expect("surface lock");
+    assert!(
+        log.echoed_submissions.is_empty(),
+        "/retry must not echo: {:?}",
+        log.echoed_submissions
+    );
+    assert!(
+        log.timeline.iter().all(|entry| !entry.starts_with("write:")),
+        "rejections must not mutate the transcript: {:?}",
+        log.timeline
+    );
+    assert_eq!(log.presentation_targets.len(), 2, "{:?}", log.presentation_targets);
+    assert!(log
+        .presentation_targets
+        .iter()
+        .all(|target| *target == PresentationTarget::Popup));
+    assert!(log
+        .writes
+        .iter()
+        .any(|write| write.contains("no focused session")));
+    assert!(log.writes.iter().any(|write| write.contains("/retry")));
 }
 
 #[tokio::test]

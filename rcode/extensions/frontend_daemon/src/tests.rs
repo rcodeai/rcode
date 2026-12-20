@@ -35,7 +35,7 @@ use rcode_protocol::{
     ToolFeedback, ToolCallStartedEvent, ToolOutputChunkEvent, ToolPresentation,
     ToolPresentationMode, ToolPresentationStatus, ToolReference, TurnCancelOutcome,
     TurnCompletedEvent,
-    TurnCompletionStatus, TurnId, TurnMetricCount, TurnMetricsPage, TurnMetricsRecord,
+    TurnCompletionStatus, TurnId, TurnInterval, TurnMetricCount, TurnMetricsPage, TurnMetricsRecord,
     TurnMetricsTotals, TurnMetricsView, TurnStartedEvent, TurnRequestOutputMetrics,
     TurnStreamOutputMetrics, SubagentMessage, SubagentSummary, SubagentView,
 };
@@ -692,6 +692,8 @@ struct MockController {
     live_scopes: Mutex<BTreeMap<String, Scope>>,
     closed: Mutex<Vec<(String, String)>>,
     cancelled: Mutex<Vec<(String, Option<String>)>>,
+    retried: Mutex<Vec<(String, String, String)>>,
+    retry_rejection: Mutex<Option<CoreError>>,
     delete_call_count: AtomicU64,
     turn_fixture: Mutex<(usize, bool)>,
     turn_gate: Mutex<Option<(Arc<Semaphore>, Arc<Semaphore>)>>,
@@ -707,6 +709,8 @@ impl MockController {
             live_scopes: Mutex::new(BTreeMap::new()),
             closed: Mutex::new(Vec::new()),
             cancelled: Mutex::new(Vec::new()),
+            retried: Mutex::new(Vec::new()),
+            retry_rejection: Mutex::new(None),
             delete_call_count: AtomicU64::new(0),
             turn_fixture: Mutex::new((1, false)),
             turn_gate: Mutex::new(None),
@@ -724,6 +728,12 @@ impl MockController {
 
     fn closed_sessions(&self) -> Vec<(String, String)> {
         lock_or_recover(&self.closed).clone()
+    }
+    fn retries(&self) -> Vec<(String, String, String)> {
+        lock_or_recover(&self.retried).clone()
+    }
+    fn reject_next_retry(&self, error: CoreError) {
+        *lock_or_recover(&self.retry_rejection) = Some(error);
     }
     fn delete_call_count(&self) -> u64 {
         self.delete_call_count.load(Ordering::SeqCst)
@@ -1171,6 +1181,59 @@ impl SessionController for MockController {
             entered.add_permits(1);
             release.acquire().await.expect("turn gate open").forget();
         }
+        let operation_id = operation.operation_id().clone();
+        let (chunks, call_events) = *lock_or_recover(&self.turn_fixture);
+        let (root_metrics, child_metrics) = lock_or_recover(&self.turn_metrics).clone();
+        let completed = publish_mock_turn_events(
+            &session_scope,
+            session_id,
+            &turn_id,
+            &operation_id,
+            chunks,
+            call_events,
+            root_metrics,
+            child_metrics,
+        )
+        .await?;
+        complete_mock_operation(
+            &session_scope,
+            operation,
+            "turn.submit",
+            ActivityStatus::Succeeded,
+            Some(session_id.clone()),
+        )
+        .await?;
+        Ok(operation_result(operation_id, completed))
+    }
+
+    async fn retry_turn(
+        &self,
+        operation: OperationContext,
+        session_id: &SessionId,
+        turn_id: TurnId,
+        source_frontend: String,
+    ) -> CoreResult<OperationResult<TurnCompletedEvent>> {
+        lock_or_recover(&self.retried).push((
+            session_id.0.clone(),
+            turn_id.0.clone(),
+            source_frontend,
+        ));
+        let session_scope = self.session_scope(session_id);
+        let rejection = lock_or_recover(&self.retry_rejection).take();
+        if let Some(error) = rejection {
+            let scope = session_scope.as_ref().unwrap_or(&self.scope);
+            complete_mock_operation(
+                scope,
+                operation,
+                "turn.submit",
+                ActivityStatus::Failed,
+                Some(session_id.clone()),
+            )
+            .await?;
+            return Err(error);
+        }
+        let session_scope = session_scope
+            .ok_or_else(|| CoreError::Config(format!("unknown session: {}", session_id.0)))?;
         let operation_id = operation.operation_id().clone();
         let (chunks, call_events) = *lock_or_recover(&self.turn_fixture);
         let (root_metrics, child_metrics) = lock_or_recover(&self.turn_metrics).clone();
@@ -1981,6 +2044,13 @@ where
                 "turn.submit",
                 json!({ "session_id": session_id, "input": input }),
             )
+            .await;
+        self.read_until_response(id).await
+    }
+
+    async fn retry_turn(&mut self, session_id: &str) -> (Value, Vec<Value>) {
+        let id = self
+            .send_request("turn.retry", json!({ "session_id": session_id }))
             .await;
         self.read_until_response(id).await
     }
@@ -6209,6 +6279,7 @@ struct ApiTestControllerCalls {
     summary_calls: Vec<String>,
     turn_metrics_page_calls: Vec<(String, Option<String>, usize)>,
     turn_metrics_record_calls: Vec<(String, Vec<String>)>,
+    turn_status_calls: Vec<(String, String, Option<u32>)>,
     subagent_list_calls: Vec<String>,
     subagent_view_calls: Vec<(String, String)>,
     tool_list_calls: Vec<(String, Option<String>, usize)>,
@@ -6227,6 +6298,7 @@ struct ApiTestController {
     status_read_gate: Mutex<Option<(usize, Arc<TestDispatchGate>)>>,
     metrics_page_gate: Mutex<Option<Arc<TestDispatchGate>>>,
     metrics_record_gate: Mutex<Option<Arc<TestDispatchGate>>>,
+    turn_status_override: Mutex<Option<Option<TurnMetricsView>>>,
     subagents: Mutex<BTreeMap<String, Option<Vec<SubagentSummary>>>>,
     subagent_views: Mutex<BTreeMap<(String, String), Option<SubagentView>>>,
     fail_subagent_list: AtomicBool,
@@ -6252,6 +6324,7 @@ impl ApiTestController {
             status_read_gate: Mutex::new(None),
             metrics_page_gate: Mutex::new(None),
             metrics_record_gate: Mutex::new(None),
+            turn_status_override: Mutex::new(None),
             subagents: Mutex::new(BTreeMap::new()),
             subagent_views: Mutex::new(BTreeMap::new()),
             fail_subagent_list: AtomicBool::new(false),
@@ -6330,6 +6403,9 @@ impl ApiTestController {
     }
     fn gate_turn_metrics_record_read(&self, gate: Arc<TestDispatchGate>) {
         *lock_or_recover(&self.metrics_record_gate) = Some(gate);
+    }
+    fn set_turn_status_override(&self, result: Option<TurnMetricsView>) {
+        *lock_or_recover(&self.turn_status_override) = Some(result);
     }
     fn set_subagents(&self, session_id: &str, children: Option<Vec<SubagentSummary>>) {
         lock_or_recover(&self.subagents).insert(session_id.to_string(), children);
@@ -6876,6 +6952,41 @@ impl SessionController for ApiTestController {
                 .collect(),
         ))
     }
+
+    async fn load_turn_status(
+        &self,
+        session_id: &SessionId,
+        record_id: &str,
+        interval_index: Option<u32>,
+    ) -> CoreResult<Option<TurnMetricsView>> {
+        lock_or_recover(&self.calls).turn_status_calls.push((
+            session_id.0.clone(),
+            record_id.to_string(),
+            interval_index,
+        ));
+        let override_result = lock_or_recover(&self.turn_status_override).clone();
+        if let Some(result) = override_result {
+            return Ok(result);
+        }
+        let record_ids = [record_id.to_string()];
+        let Some(views) = self
+            .load_turn_metrics_by_record_ids(session_id, &record_ids)
+            .await?
+        else {
+            return Ok(None);
+        };
+        if views.len() != 1 {
+            return Ok(None);
+        }
+        let view = views
+            .into_iter()
+            .next()
+            .expect("exactly one matching metrics view");
+        if view.record.record_id != record_id {
+            return Ok(None);
+        }
+        Ok(view.select_interval(interval_index))
+    }
 }
 
 fn api_test_config() -> DaemonConfig {
@@ -6932,6 +7043,12 @@ fn api_turn_metrics_record(
         reported_responses: 1,
         overflowed: false,
     };
+    // Deliberately distinct from input minus cache-read so footer tests prove direct field use.
+    totals.uncached_input_tokens = TurnMetricCount {
+        known_sum: 8,
+        reported_responses: 2,
+        overflowed: false,
+    };
     TurnMetricsRecord {
         record_id: record_id.to_string(),
         parent_record_id: parent_record_id.map(str::to_string),
@@ -6941,6 +7058,7 @@ fn api_turn_metrics_record(
         completed_at_ms: 1_764_806_400_000,
         duration_ms: 120,
         totals,
+        intervals: Vec::new(),
     }
 }
 fn api_measured_turn_metrics_record(
@@ -6958,6 +7076,32 @@ fn api_measured_turn_metrics_record(
         overflowed: false,
     });
     record
+}
+
+fn api_exact_count(known_sum: u64, reported_responses: u64) -> TurnMetricCount {
+    TurnMetricCount {
+        known_sum,
+        reported_responses,
+        overflowed: false,
+    }
+}
+
+fn api_turn_interval(
+    record_id: &str,
+    index: u32,
+    tool_execution_id: Option<&str>,
+    duration_ms: u64,
+    completed_at_ms: u64,
+    totals: TurnMetricsTotals,
+) -> TurnInterval {
+    TurnInterval {
+        record_id: record_id.to_string(),
+        index,
+        tool_execution_id: tool_execution_id.map(str::to_string),
+        duration_ms,
+        completed_at_ms,
+        totals,
+    }
 }
 
 async fn publish_scoped_status(source: &Scope, session_id: &str, key: Option<&str>) {
@@ -8167,7 +8311,7 @@ async fn turn_metrics_list_is_available_over_injected_stdio() {
     assert_eq!(
         footer["result"]["template"],
         json!([
-            "in {turn_input_tokens}",
+            "in {turn_uncached_input_tokens}",
             "out {turn_output_tokens}",
             "cached {turn_cache_read_input_tokens}",
             "{turn_duration_seconds} s",
@@ -8177,7 +8321,7 @@ async fn turn_metrics_list_is_available_over_injected_stdio() {
     assert_eq!(
         footer["result"]["values"],
         json!({
-            "turn_input_tokens": "12",
+            "turn_uncached_input_tokens": "8",
             "turn_output_tokens": "7",
             "turn_cache_read_input_tokens": "≥3",
             "turn_duration_seconds": "0.12",
@@ -8259,7 +8403,7 @@ async fn turn_metrics_list_is_available_over_unix_socket() {
     assert_eq!(
         footer["result"]["values"],
         json!({
-            "turn_input_tokens": "12",
+            "turn_uncached_input_tokens": "8",
             "turn_output_tokens": "7",
             "turn_cache_read_input_tokens": "≥3",
             "turn_duration_seconds": "0.12",
@@ -8289,21 +8433,67 @@ async fn turn_submit_returns_root_metrics_and_forwards_child_metrics() {
     assert!(create_notifications.is_empty());
     let root_agent_id = format!("agent-{session_id}");
     let child_agent_id = format!("subagent-{session_id}");
-    controller.configure_turn_metrics(
-        Some(TurnMetricsView::from(api_turn_metrics_record(
+    let mut root_record = api_turn_metrics_record(
+        "root-live-record",
+        None,
+        &root_agent_id,
+        "turn-root-live",
+        true,
+    );
+    root_record.intervals = vec![
+        api_turn_interval(
             "root-live-record",
+            0,
+            Some("tool-root-0"),
+            40,
+            1_000,
+            TurnMetricsTotals {
+                completed_responses: 1,
+                input_tokens: api_exact_count(5, 1),
+                output_tokens: api_exact_count(2, 1),
+                uncached_input_tokens: api_exact_count(4, 1),
+                ..TurnMetricsTotals::default()
+            },
+        ),
+        api_turn_interval(
+            "root-live-record",
+            1,
             None,
-            &root_agent_id,
-            "turn-root-live",
-            true,
-        ))),
-        Some(TurnMetricsView::from(api_turn_metrics_record(
-            "child-live-record",
-            Some("root-live-record"),
-            &child_agent_id,
-            "turn-child-live",
-            false,
-        ))),
+            20,
+            1_020,
+            TurnMetricsTotals {
+                completed_responses: 1,
+                input_tokens: api_exact_count(7, 1),
+                output_tokens: api_exact_count(5, 1),
+                uncached_input_tokens: api_exact_count(6, 1),
+                ..TurnMetricsTotals::default()
+            },
+        ),
+    ];
+    let mut child_record = api_turn_metrics_record(
+        "child-live-record",
+        Some("root-live-record"),
+        &child_agent_id,
+        "turn-child-live",
+        false,
+    );
+    child_record.intervals = vec![api_turn_interval(
+        "child-live-record",
+        0,
+        None,
+        30,
+        1_030,
+        TurnMetricsTotals {
+            completed_responses: 1,
+            input_tokens: api_exact_count(4, 1),
+            output_tokens: api_exact_count(1, 1),
+            uncached_input_tokens: api_exact_count(3, 1),
+            ..TurnMetricsTotals::default()
+        },
+    )];
+    controller.configure_turn_metrics(
+        Some(TurnMetricsView::from(root_record)),
+        Some(TurnMetricsView::from(child_record)),
     );
     let (subscribe, _) = client
         .subscribe_session_events(
@@ -8329,6 +8519,20 @@ async fn turn_submit_returns_root_metrics_and_forwards_child_metrics() {
         response["result"]["outcome"]["turn_metrics"]["total_tokens"],
         19
     );
+    let root_intervals = response["result"]["outcome"]["turn_metrics"]["intervals"]
+        .as_array()
+        .expect("root terminal metrics intervals");
+    assert_eq!(root_intervals.len(), 2);
+    assert_eq!(root_intervals[0]["record_id"], "root-live-record");
+    assert_eq!(root_intervals[0]["index"], 0);
+    assert_eq!(root_intervals[0]["tool_execution_id"], "tool-root-0");
+    assert_eq!(root_intervals[0]["duration_ms"], 40);
+    assert_eq!(root_intervals[0]["totals"]["input_tokens"]["known_sum"], 5);
+    assert_eq!(root_intervals[1]["record_id"], "root-live-record");
+    assert_eq!(root_intervals[1]["index"], 1);
+    assert!(root_intervals[1].get("tool_execution_id").is_none());
+    assert_eq!(root_intervals[1]["duration_ms"], 20);
+    assert_eq!(root_intervals[1]["totals"]["output_tokens"]["known_sum"], 5);
     assert!(response["result"]["outcome"]["total_usage"].is_object());
     let completed = turn_completed_outcome(&response);
     extension
@@ -8345,6 +8549,10 @@ async fn turn_submit_returns_root_metrics_and_forwards_child_metrics() {
     )
     .expect("terminal turn event");
     assert_correlated_turn_completed_notification(terminal, &completed, &operation_id);
+    assert_eq!(
+        terminal["params"]["turn_metrics"]["intervals"],
+        response["result"]["outcome"]["turn_metrics"]["intervals"]
+    );
     let child = notifications
         .iter()
         .find(|notification| {
@@ -8357,6 +8565,14 @@ async fn turn_submit_returns_root_metrics_and_forwards_child_metrics() {
         child["params"]["payload"]["turn_metrics"]["record_id"],
         "child-live-record"
     );
+    let child_intervals = child["params"]["payload"]["turn_metrics"]["intervals"]
+        .as_array()
+        .expect("child terminal metrics intervals");
+    assert_eq!(child_intervals.len(), 1);
+    assert_eq!(child_intervals[0]["record_id"], "child-live-record");
+    assert_eq!(child_intervals[0]["index"], 0);
+    assert_eq!(child_intervals[0]["duration_ms"], 30);
+    assert_eq!(child_intervals[0]["totals"]["input_tokens"]["known_sum"], 4);
     assert!(child["params"]["payload"]["turn_metrics"]
         .get("total_tokens")
         .is_none());
@@ -8370,6 +8586,242 @@ async fn turn_submit_returns_root_metrics_and_forwards_child_metrics() {
     scope.request_shutdown();
     finish_run(run_task).await.expect("daemon shutdown");
 }
+
+#[tokio::test]
+async fn turn_retry_calls_controller_directly_with_fresh_turn_and_shared_lifecycle() {
+    let config = api_test_config();
+    let scope = Scope::new_root(document(&config));
+    let controller = Arc::new(MockController::new(&scope));
+    controller.configure_turn_fixture(0, false);
+    scope
+        .register_service::<dyn SessionController>(controller.clone())
+        .expect("register session controller");
+    let extension = Arc::new(FrontendDaemonExtension::new());
+    initialize_daemon(&extension, &scope).await;
+    let (mut client, serve_task) = injected_stdio_client(&extension, &scope).await;
+
+    let (session_id, _, create_notifications) =
+        client.create_session_with_response("retry").await;
+    assert!(create_notifications.is_empty());
+    let (subscribe, _) = client
+        .subscribe_session_events(
+            &session_id,
+            &[
+                "activity.completed",
+                "session.turn.started",
+                "session.turn.completed",
+            ],
+        )
+        .await;
+    assert_eq!(subscribe["result"]["scope"], json!({ "session_id": session_id }));
+
+    let (retry, mut notifications) = client.retry_turn(&session_id).await;
+    let operation_id = assert_operation_envelope(&retry).to_string();
+    assert_eq!(
+        retry["result"]["outcome"]["operation_id"],
+        json!(operation_id)
+    );
+    assert_eq!(
+        retry["result"]["outcome"]["session_id"].as_str(),
+        Some(session_id.as_str())
+    );
+    assert_eq!(retry["result"]["outcome"]["status"], json!("completed"));
+    assert_eq!(
+        retry["result"]["outcome"]["final_content"].as_str(),
+        Some(format!("final-{session_id}").as_str())
+    );
+    let completed = turn_completed_outcome(&retry);
+    let turn_id = completed.turn_id.clone();
+    generated_turn_uuid(&turn_id);
+    assert_eq!(
+        controller.retries(),
+        vec![(
+            session_id.clone(),
+            turn_id.0.clone(),
+            "frontend_daemon".to_string()
+        )],
+        "turn.retry must dispatch once through SessionController::retry_turn"
+    );
+
+    extension
+        .quiesce(&scope, QuiescePhase::DrainObservers)
+        .await
+        .expect("drain retry observations");
+    while notifications.len() < 3 {
+        notifications.push(client.read_next_frame().await);
+    }
+    let terminal = find_session_notification(
+        &notifications,
+        "session.turn.completed",
+        &session_id,
+    )
+    .expect("retry terminal event is explicitly subscribed");
+    assert_correlated_turn_completed_notification(terminal, &completed, &operation_id);
+    let started = find_session_notification(
+        &notifications,
+        "session.turn.started",
+        &session_id,
+    )
+    .expect("retry started event is explicitly subscribed");
+    assert_correlated_turn_started_notification(
+        started,
+        &expected_turn_started_event(&completed),
+        &operation_id,
+    );
+    let activity = notifications
+        .iter()
+        .find(|notification| notification["method"].as_str() == Some("activity.completed"))
+        .expect("retry activity completion");
+    assert_eq!(activity["params"]["operation_id"], json!(operation_id));
+    assert_eq!(activity["params"]["kind"], json!("turn.submit"));
+    assert_eq!(activity["params"]["status"], json!("succeeded"));
+    assert!(activity["params"].get("session_id").is_none());
+
+    let (submit, _) = client.submit_turn(&session_id, "direct").await;
+    let submit_operation = assert_operation_envelope(&submit).to_string();
+    let submit_turn_id = turn_completed_outcome(&submit).turn_id;
+    assert_ne!(submit_operation, operation_id);
+    assert_ne!(submit_turn_id, turn_id);
+    let (second_retry, _) = client.retry_turn(&session_id).await;
+    let second_turn_id = turn_completed_outcome(&second_retry).turn_id;
+    assert_ne!(second_turn_id, turn_id, "each retry must use a fresh turn ID");
+    generated_turn_uuid(&second_turn_id);
+    assert_eq!(controller.retries().len(), 2);
+
+    scope.request_shutdown();
+    finish_run(serve_task).await.expect("stdio connection shutdown");
+}
+
+#[tokio::test]
+async fn turn_retry_rejects_non_session_params_before_admission() {
+    let config = api_test_config();
+    let scope = Scope::new_root(document(&config));
+    let controller = Arc::new(MockController::new(&scope));
+    scope
+        .register_service::<dyn SessionController>(controller.clone())
+        .expect("register session controller");
+    let extension = Arc::new(FrontendDaemonExtension::new());
+    initialize_daemon(&extension, &scope).await;
+    let (mut client, serve_task) = injected_stdio_client(&extension, &scope).await;
+    let (session_id, _, _) = client.create_session_with_response("strict-retry").await;
+
+    for (params, code, message) in [
+        (json!({}), -32602, "Invalid params"),
+        (json!(null), -32602, "Invalid params"),
+        (
+            json!({ "session_id": session_id.as_str(), "input": "duplicate" }),
+            -32602,
+            "Invalid params",
+        ),
+        (
+            json!({ "session_id": session_id.as_str(), "turn_id": "turn-x" }),
+            -32602,
+            "Invalid params",
+        ),
+        (
+            json!({ "input": "missing session" }),
+            -32602,
+            "Invalid params",
+        ),
+        (json!({ "session_id": 7 }), -32602, "Invalid params"),
+        (json!([]), -32600, "Invalid Request"),
+    ] {
+        let id = client.send_request("turn.retry", params.clone()).await;
+        let (response, notifications) = client.read_until_response(id).await;
+        assert_fixed_error(&response, code, message);
+        assert!(
+            notifications.is_empty(),
+            "rejected retry params must not publish events: {notifications:?}"
+        );
+        assert!(
+            controller.retries().is_empty(),
+            "rejected retry params must not reach the controller: {params}"
+        );
+    }
+    assert_eq!(
+        controller.sessions().len(),
+        1,
+        "rejected retries must not create sessions"
+    );
+
+    scope.request_shutdown();
+    finish_run(serve_task).await.expect("stdio connection shutdown");
+}
+
+#[tokio::test]
+async fn turn_retry_controller_rejection_is_correlated_without_turn_events() {
+    let config = api_test_config();
+    let scope = Scope::new_root(document(&config));
+    let controller = Arc::new(MockController::new(&scope));
+    scope
+        .register_service::<dyn SessionController>(controller.clone())
+        .expect("register session controller");
+    let extension = Arc::new(FrontendDaemonExtension::new());
+    initialize_daemon(&extension, &scope).await;
+    let (mut client, serve_task) = injected_stdio_client(&extension, &scope).await;
+    let (session_id, _, _) = client.create_session_with_response("rejected-retry").await;
+    let (subscribe, _) = client
+        .subscribe_session_events(
+            &session_id,
+            &[
+                "activity.completed",
+                "session.turn.started",
+                "session.turn.completed",
+            ],
+        )
+        .await;
+    assert_eq!(subscribe["result"]["scope"], json!({ "session_id": session_id }));
+    controller.reject_next_retry(CoreError::Config("session is not idle".to_string()));
+
+    let (rejected, mut notifications) = client.retry_turn(&session_id).await;
+    assert_eq!(rejected["error"]["code"], json!(-32000));
+    assert_eq!(rejected["error"]["message"], json!("Operation failed"));
+    let error_data = rejected["error"]["data"]
+        .as_object()
+        .expect("correlated action error data");
+    assert_eq!(error_data.len(), 1);
+    let operation_id = error_data["operation_id"]
+        .as_str()
+        .expect("correlated operation id")
+        .to_string();
+    assert!(!operation_id.is_empty());
+    assert!(
+        !rejected["error"]
+            .to_string()
+            .contains("session is not idle"),
+        "action errors must stay redacted"
+    );
+
+    let retries = controller.retries();
+    assert_eq!(retries.len(), 1);
+    assert_eq!(retries[0].0, session_id);
+    assert_eq!(retries[0].2, "frontend_daemon");
+    generated_turn_uuid(&TurnId::new(retries[0].1.clone()));
+    assert_eq!(controller.sessions().len(), 1, "retry rejection must not create sessions");
+
+    extension
+        .quiesce(&scope, QuiescePhase::DrainObservers)
+        .await
+        .expect("drain rejection observations");
+    while notifications.len() < 1 {
+        notifications.push(client.read_next_frame().await);
+    }
+    assert_eq!(
+        notifications.len(),
+        1,
+        "rejected retry must emit only its owner failure completion: {notifications:?}"
+    );
+    let activity = &notifications[0];
+    assert_eq!(activity["method"], json!("activity.completed"));
+    assert_eq!(activity["params"]["operation_id"], json!(operation_id));
+    assert_eq!(activity["params"]["kind"], json!("turn.submit"));
+    assert_eq!(activity["params"]["status"], json!("failed"));
+    assert!(activity["params"].get("session_id").is_none());
+
+    scope.request_shutdown();
+    finish_run(serve_task).await.expect("stdio connection shutdown");
+}
+
 #[tokio::test]
 async fn stored_session_discovery_and_attach_are_passive_and_narrow() {
     let config = api_test_config();
@@ -8556,6 +9008,7 @@ async fn standalone_frontend_status_templates_project_and_reject_invalid_shapes(
         &scope,
         &session,
         "standalone-record".to_string(),
+        None,
     )
     .await
     .expect("read standalone shared turn footer");
@@ -9202,31 +9655,132 @@ async fn status_turn_get_ignores_idless_and_validates_strict_params_before_reads
     let mut client = tcp_client(addr).await;
 
     let invalid = [
-        json!(null),
-        json!([]),
-        json!([session_id, "footer-input-record"]),
-        json!({}),
-        json!({ "session_id": session_id }),
-        json!({ "record_id": "footer-input-record" }),
-        json!({ "session_id": null, "record_id": "footer-input-record" }),
-        json!({ "session_id": session_id, "record_id": null }),
-        json!({ "session_id": session_id, "record_id": 5 }),
-        json!({
-            "session_id": session_id,
-            "record_id": "footer-input-record",
-            "unexpected": "private-param"
-        }),
+        (json!(null), -32602, "Invalid params"),
+        (json!([]), -32600, "Invalid Request"),
+        (
+            json!([session_id, "footer-input-record"]),
+            -32600,
+            "Invalid Request",
+        ),
+        (json!({}), -32602, "Invalid params"),
+        (
+            json!({ "session_id": session_id }),
+            -32602,
+            "Invalid params",
+        ),
+        (
+            json!({ "record_id": "footer-input-record" }),
+            -32602,
+            "Invalid params",
+        ),
+        (
+            json!({ "session_id": null, "record_id": "footer-input-record" }),
+            -32602,
+            "Invalid params",
+        ),
+        (
+            json!({ "session_id": session_id, "record_id": null }),
+            -32602,
+            "Invalid params",
+        ),
+        (
+            json!({ "session_id": session_id, "record_id": 5 }),
+            -32602,
+            "Invalid params",
+        ),
+        (
+            json!({
+                "session_id": session_id,
+                "record_id": "footer-input-record",
+                "interval_index": null
+            }),
+            -32602,
+            "Invalid params",
+        ),
+        (
+            json!({
+                "session_id": session_id,
+                "record_id": "footer-input-record",
+                "interval_index": -1
+            }),
+            -32602,
+            "Invalid params",
+        ),
+        (
+            json!({
+                "session_id": session_id,
+                "record_id": "footer-input-record",
+                "interval_index": 1.5
+            }),
+            -32602,
+            "Invalid params",
+        ),
+        (
+            json!({
+                "session_id": session_id,
+                "record_id": "footer-input-record",
+                "interval_index": "0"
+            }),
+            -32602,
+            "Invalid params",
+        ),
+        (
+            json!({
+                "session_id": session_id,
+                "record_id": "footer-input-record",
+                "interval_index": true
+            }),
+            -32602,
+            "Invalid params",
+        ),
+        (
+            json!({
+                "session_id": session_id,
+                "record_id": "footer-input-record",
+                "interval_index": []
+            }),
+            -32602,
+            "Invalid params",
+        ),
+        (
+            json!({
+                "session_id": session_id,
+                "record_id": "footer-input-record",
+                "interval_index": {}
+            }),
+            -32602,
+            "Invalid params",
+        ),
+        (
+            json!({
+                "session_id": session_id,
+                "record_id": "footer-input-record",
+                "interval_index": 4_294_967_296u64
+            }),
+            -32602,
+            "Invalid params",
+        ),
+        (
+            json!({
+                "session_id": session_id,
+                "record_id": "footer-input-record",
+                "unexpected": "private-param"
+            }),
+            -32602,
+            "Invalid params",
+        ),
     ];
-    for params in invalid {
+    for (params, code, message) in invalid {
         let id = client.send_request("status.turn.get", params).await;
         let (response, notifications) = client.read_until_response(id).await;
         assert!(notifications.is_empty());
-        assert_fixed_error(&response, -32602, "Invalid params");
+        assert_fixed_error(&response, code, message);
         assert!(!response.to_string().contains(session_id));
         assert!(!response.to_string().contains("private-param"));
     }
     assert!(controller.calls().live_status_calls.is_empty());
     assert!(controller.calls().turn_metrics_record_calls.is_empty());
+    assert!(controller.calls().turn_status_calls.is_empty());
 
     client
         .write_frame(&json!({
@@ -9238,8 +9792,20 @@ async fn status_turn_get_ignores_idless_and_validates_strict_params_before_reads
     let health_id = client.send_request("health", json!({})).await;
     let (health, notifications) = client.read_until_response(health_id).await;
     assert_eq!(health["result"]["status"], "ok");
-    assert!(notifications.is_empty());
+    assert_eq!(
+        notifications.len(),
+        1,
+        "malformed envelope must produce exactly one null-ID error response"
+    );
+    let malformed_envelope = &notifications[0];
+    assert_eq!(malformed_envelope["jsonrpc"], "2.0");
+    assert_eq!(malformed_envelope["id"], Value::Null);
+    assert!(malformed_envelope.get("method").is_none());
+    assert_fixed_error(malformed_envelope, -32600, "Invalid Request");
+    assert!(!malformed_envelope.to_string().contains(session_id));
+    assert!(!malformed_envelope.to_string().contains("malformed"));
     assert!(controller.calls().turn_metrics_record_calls.is_empty());
+    assert!(controller.calls().turn_status_calls.is_empty());
 
     let valid_id = client
         .send_request(
@@ -9259,12 +9825,15 @@ async fn status_turn_get_ignores_idless_and_validates_strict_params_before_reads
     assert_eq!(
         valid["result"]["values"],
         json!({
-            "turn_input_tokens": "12",
+            "turn_uncached_input_tokens": "8",
             "turn_output_tokens": "7",
             "turn_cache_read_input_tokens": "≥3",
             "turn_duration_seconds": "0.12"
         })
     );
+    assert!(valid["result"]["values"]
+        .get("turn_input_tokens")
+        .is_none());
     assert!(valid["result"]["values"]
         .get("turn_estimated_output_tokens_per_second")
         .is_none());
@@ -9276,6 +9845,14 @@ async fn status_turn_get_ignores_idless_and_validates_strict_params_before_reads
         vec![(
             session_id.to_string(),
             vec!["footer-input-record".to_string()]
+        )]
+    );
+    assert_eq!(
+        controller.calls().turn_status_calls,
+        vec![(
+            session_id.to_string(),
+            "footer-input-record".to_string(),
+            None
         )]
     );
 
@@ -9600,6 +10177,604 @@ async fn status_turn_get_rejects_oversized_serialized_results() {
             vec!["footer-oversized-record".to_string()]
         )]
     );
+
+    scope.request_shutdown();
+    finish_run(run_task).await.expect("daemon shutdown");
+}
+
+#[tokio::test]
+async fn status_turn_get_selects_latest_and_indexed_intervals_with_legacy_fallback() {
+    let config = api_test_config();
+    let template = json!([
+        "{turn_input_tokens}",
+        "{turn_uncached_input_tokens}",
+        "{turn_output_tokens}",
+        "{turn_total_tokens}",
+        "{turn_duration_ms}",
+        "{turn_completed_at_ms}",
+        "{turn_estimated_output_tokens_per_second}"
+    ]);
+    let scope = Scope::new_root(api_test_document(
+        &config,
+        json!({ "turn_footer": template.clone() }),
+    ));
+    let session_id = "footer-interval-session";
+    let session_scope = scope.fork();
+    let meta = session_meta(session_id);
+    let controller = Arc::new(ApiTestController::new(scope.id(), Vec::new()));
+    controller.add_live(
+        meta.clone(),
+        api_live_status(&meta, session_scope.id(), false, false, Some(0)),
+        None,
+    );
+
+    let mut record = api_turn_metrics_record(
+        "interval-record",
+        None,
+        "agent-root",
+        "turn-interval",
+        true,
+    );
+    record.duration_ms = 500;
+    record.completed_at_ms = 5_000;
+    record.totals = TurnMetricsTotals {
+        completed_responses: 2,
+        input_tokens: api_exact_count(300, 2),
+        output_tokens: api_exact_count(150, 2),
+        uncached_input_tokens: api_exact_count(250, 2),
+        request_output: Some(TurnRequestOutputMetrics {
+            output_tokens: 150,
+            duration_ns: 500_000_000,
+            reported_responses: 2,
+            overflowed: false,
+        }),
+        ..TurnMetricsTotals::default()
+    };
+    let first_totals = TurnMetricsTotals {
+        completed_responses: 1,
+        input_tokens: api_exact_count(10, 1),
+        output_tokens: api_exact_count(4, 1),
+        uncached_input_tokens: api_exact_count(8, 1),
+        request_output: Some(TurnRequestOutputMetrics {
+            output_tokens: 4,
+            duration_ns: 50_000_000,
+            reported_responses: 1,
+            overflowed: false,
+        }),
+        ..TurnMetricsTotals::default()
+    };
+    let latest_totals = TurnMetricsTotals {
+        completed_responses: 1,
+        input_tokens: api_exact_count(20, 1),
+        output_tokens: api_exact_count(6, 1),
+        uncached_input_tokens: api_exact_count(17, 1),
+        request_output: Some(TurnRequestOutputMetrics {
+            output_tokens: 6,
+            duration_ns: 30_000_000,
+            reported_responses: 1,
+            overflowed: false,
+        }),
+        ..TurnMetricsTotals::default()
+    };
+    record.intervals = vec![
+        api_turn_interval(
+            "interval-record",
+            0,
+            Some("tool-exec-0"),
+            120,
+            1_120,
+            first_totals,
+        ),
+        api_turn_interval("interval-record", 1, None, 80, 1_200, latest_totals),
+    ];
+    let mut legacy = api_turn_metrics_record(
+        "legacy-record",
+        None,
+        "agent-root",
+        "turn-legacy",
+        true,
+    );
+    legacy.duration_ms = 77;
+    legacy.completed_at_ms = 7_700;
+    legacy.totals = TurnMetricsTotals {
+        completed_responses: 1,
+        input_tokens: api_exact_count(30, 1),
+        output_tokens: api_exact_count(7, 1),
+        uncached_input_tokens: api_exact_count(11, 1),
+        ..TurnMetricsTotals::default()
+    };
+    controller.set_turn_metrics_records(session_id, Some(vec![record, legacy]));
+    scope
+        .register_service::<dyn SessionController>(controller.clone())
+        .expect("register session controller");
+    let extension = Arc::new(FrontendDaemonExtension::new());
+    initialize_daemon(&extension, &scope).await;
+    let addr = tcp_endpoint(extension.as_ref());
+    let run_task = spawn_run(&extension, &scope);
+    let mut client = tcp_client(addr).await;
+
+    let latest_id = client
+        .send_request(
+            "status.turn.get",
+            json!({
+                "session_id": session_id,
+                "record_id": "interval-record"
+            }),
+        )
+        .await;
+    let (latest, notifications) = client.read_until_response(latest_id).await;
+    assert!(notifications.is_empty());
+    assert_eq!(latest["result"]["template"], template);
+    assert_eq!(
+        latest["result"]["values"],
+        json!({
+            "turn_input_tokens": "20",
+            "turn_uncached_input_tokens": "17",
+            "turn_output_tokens": "6",
+            "turn_total_tokens": "26",
+            "turn_duration_ms": "80",
+            "turn_completed_at_ms": "1200",
+            "turn_estimated_output_tokens_per_second": "200.0"
+        })
+    );
+
+    let first_id = client
+        .send_request(
+            "status.turn.get",
+            json!({
+                "session_id": session_id,
+                "record_id": "interval-record",
+                "interval_index": 0
+            }),
+        )
+        .await;
+    let (first, notifications) = client.read_until_response(first_id).await;
+    assert!(notifications.is_empty());
+    assert_eq!(
+        first["result"]["values"],
+        json!({
+            "turn_input_tokens": "10",
+            "turn_uncached_input_tokens": "8",
+            "turn_output_tokens": "4",
+            "turn_total_tokens": "14",
+            "turn_duration_ms": "120",
+            "turn_completed_at_ms": "1120",
+            "turn_estimated_output_tokens_per_second": "80.0"
+        })
+    );
+
+    let explicit_latest_id = client
+        .send_request(
+            "status.turn.get",
+            json!({
+                "session_id": session_id,
+                "record_id": "interval-record",
+                "interval_index": 1
+            }),
+        )
+        .await;
+    let (explicit_latest, notifications) = client.read_until_response(explicit_latest_id).await;
+    assert!(notifications.is_empty());
+    assert_eq!(explicit_latest["result"]["values"], latest["result"]["values"]);
+
+    let missing_id = client
+        .send_request(
+            "status.turn.get",
+            json!({
+                "session_id": session_id,
+                "record_id": "interval-record",
+                "interval_index": 2
+            }),
+        )
+        .await;
+    let (missing, notifications) = client.read_until_response(missing_id).await;
+    assert!(notifications.is_empty());
+    assert_fixed_error(&missing, -32000, "Operation failed");
+    assert!(missing.get("result").is_none());
+    assert!(!missing.to_string().contains(session_id));
+    assert!(!missing.to_string().contains("interval-record"));
+
+    let max_index_id = client
+        .send_request(
+            "status.turn.get",
+            json!({
+                "session_id": session_id,
+                "record_id": "interval-record",
+                "interval_index": u32::MAX
+            }),
+        )
+        .await;
+    let (max_index, notifications) = client.read_until_response(max_index_id).await;
+    assert!(notifications.is_empty());
+    assert_fixed_error(&max_index, -32000, "Operation failed");
+
+    let legacy_id = client
+        .send_request(
+            "status.turn.get",
+            json!({
+                "session_id": session_id,
+                "record_id": "legacy-record"
+            }),
+        )
+        .await;
+    let (legacy, notifications) = client.read_until_response(legacy_id).await;
+    assert!(notifications.is_empty());
+    assert_eq!(
+        legacy["result"]["values"],
+        json!({
+            "turn_input_tokens": "30",
+            "turn_uncached_input_tokens": "11",
+            "turn_output_tokens": "7",
+            "turn_total_tokens": "37",
+            "turn_duration_ms": "77",
+            "turn_completed_at_ms": "7700"
+        })
+    );
+    assert!(legacy["result"]["values"]
+        .get("turn_estimated_output_tokens_per_second")
+        .is_none());
+
+    let legacy_selected_id = client
+        .send_request(
+            "status.turn.get",
+            json!({
+                "session_id": session_id,
+                "record_id": "legacy-record",
+                "interval_index": 0
+            }),
+        )
+        .await;
+    let (legacy_selected, notifications) = client.read_until_response(legacy_selected_id).await;
+    assert!(notifications.is_empty());
+    assert_fixed_error(&legacy_selected, -32000, "Operation failed");
+    assert!(!legacy_selected.to_string().contains(session_id));
+    assert!(!legacy_selected.to_string().contains("legacy-record"));
+
+    assert_eq!(
+        controller.calls().turn_status_calls,
+        vec![
+            (
+                session_id.to_string(),
+                "interval-record".to_string(),
+                None
+            ),
+            (
+                session_id.to_string(),
+                "interval-record".to_string(),
+                Some(0)
+            ),
+            (
+                session_id.to_string(),
+                "interval-record".to_string(),
+                Some(1)
+            ),
+            (
+                session_id.to_string(),
+                "interval-record".to_string(),
+                Some(2)
+            ),
+            (
+                session_id.to_string(),
+                "interval-record".to_string(),
+                Some(u32::MAX)
+            ),
+            (
+                session_id.to_string(),
+                "legacy-record".to_string(),
+                None
+            ),
+            (
+                session_id.to_string(),
+                "legacy-record".to_string(),
+                Some(0)
+            ),
+        ]
+    );
+
+    scope.request_shutdown();
+    finish_run(run_task).await.expect("daemon shutdown");
+}
+
+#[tokio::test]
+async fn status_turn_get_default_footer_uses_interval_uncached_and_omits_missing() {
+    let config = api_test_config();
+    let scope = Scope::new_root(api_test_document(&config, json!({})));
+    let session_id = "footer-default-uncached-session";
+    let session_scope = scope.fork();
+    let meta = session_meta(session_id);
+    let controller = Arc::new(ApiTestController::new(scope.id(), Vec::new()));
+    controller.add_live(
+        meta.clone(),
+        api_live_status(&meta, session_scope.id(), false, false, Some(0)),
+        None,
+    );
+
+    let mut selected = api_turn_metrics_record(
+        "selected-uncached-record",
+        None,
+        "agent-root",
+        "turn-selected",
+        true,
+    );
+    selected.duration_ms = 500;
+    selected.completed_at_ms = 5_000;
+    selected.totals = TurnMetricsTotals {
+        completed_responses: 2,
+        input_tokens: api_exact_count(100, 2),
+        output_tokens: api_exact_count(50, 2),
+        cache_read_input_tokens: api_exact_count(12, 2),
+        uncached_input_tokens: api_exact_count(88, 2),
+        request_output: Some(TurnRequestOutputMetrics {
+            output_tokens: 50,
+            duration_ns: 100_000_000,
+            reported_responses: 2,
+            overflowed: false,
+        }),
+        ..TurnMetricsTotals::default()
+    };
+    selected.intervals = vec![api_turn_interval(
+        "selected-uncached-record",
+        0,
+        None,
+        80,
+        1_200,
+        TurnMetricsTotals {
+            completed_responses: 1,
+            input_tokens: api_exact_count(20, 1),
+            output_tokens: api_exact_count(6, 1),
+            cache_read_input_tokens: api_exact_count(3, 1),
+            uncached_input_tokens: api_exact_count(17, 1),
+            request_output: Some(TurnRequestOutputMetrics {
+                output_tokens: 6,
+                duration_ns: 30_000_000,
+                reported_responses: 1,
+                overflowed: false,
+            }),
+            ..TurnMetricsTotals::default()
+        },
+    )];
+
+    let mut missing = api_turn_metrics_record(
+        "missing-uncached-record",
+        None,
+        "agent-root",
+        "turn-missing",
+        true,
+    );
+    missing.duration_ms = 400;
+    missing.completed_at_ms = 4_000;
+    missing.totals = TurnMetricsTotals {
+        completed_responses: 1,
+        input_tokens: api_exact_count(60, 1),
+        output_tokens: api_exact_count(20, 1),
+        cache_read_input_tokens: api_exact_count(6, 1),
+        uncached_input_tokens: api_exact_count(54, 1),
+        ..TurnMetricsTotals::default()
+    };
+    missing.intervals = vec![api_turn_interval(
+        "missing-uncached-record",
+        0,
+        None,
+        80,
+        1_200,
+        TurnMetricsTotals {
+            completed_responses: 1,
+            input_tokens: api_exact_count(20, 1),
+            output_tokens: api_exact_count(6, 1),
+            cache_read_input_tokens: api_exact_count(3, 1),
+            ..TurnMetricsTotals::default()
+        },
+    )];
+    controller.set_turn_metrics_records(session_id, Some(vec![selected, missing]));
+    scope
+        .register_service::<dyn SessionController>(controller.clone())
+        .expect("register session controller");
+    let extension = Arc::new(FrontendDaemonExtension::new());
+    initialize_daemon(&extension, &scope).await;
+    let addr = tcp_endpoint(extension.as_ref());
+    let run_task = spawn_run(&extension, &scope);
+    let mut client = tcp_client(addr).await;
+
+    let selected_id = client
+        .send_request(
+            "status.turn.get",
+            json!({
+                "session_id": session_id,
+                "record_id": "selected-uncached-record"
+            }),
+        )
+        .await;
+    let (selected_response, notifications) = client.read_until_response(selected_id).await;
+    assert!(notifications.is_empty());
+    assert_eq!(
+        selected_response["result"]["template"],
+        json!(rcode_protocol::DEFAULT_TURN_FOOTER_TEMPLATE)
+    );
+    assert_eq!(
+        selected_response["result"]["template"],
+        json!([
+            "in {turn_uncached_input_tokens}",
+            "out {turn_output_tokens}",
+            "cached {turn_cache_read_input_tokens}",
+            "{turn_duration_seconds} s",
+            "~{turn_estimated_output_tokens_per_second} tps"
+        ])
+    );
+    assert_eq!(
+        selected_response["result"]["values"],
+        json!({
+            "turn_uncached_input_tokens": "17",
+            "turn_output_tokens": "6",
+            "turn_cache_read_input_tokens": "3",
+            "turn_duration_seconds": "0.08",
+            "turn_estimated_output_tokens_per_second": "200.0"
+        })
+    );
+    assert!(selected_response["result"]["values"]
+        .get("turn_input_tokens")
+        .is_none());
+
+    let missing_id = client
+        .send_request(
+            "status.turn.get",
+            json!({
+                "session_id": session_id,
+                "record_id": "missing-uncached-record"
+            }),
+        )
+        .await;
+    let (missing_response, notifications) = client.read_until_response(missing_id).await;
+    assert!(notifications.is_empty());
+    assert_eq!(
+        missing_response["result"]["template"],
+        json!(rcode_protocol::DEFAULT_TURN_FOOTER_TEMPLATE)
+    );
+    assert_eq!(
+        missing_response["result"]["values"],
+        json!({
+            "turn_output_tokens": "6",
+            "turn_cache_read_input_tokens": "3",
+            "turn_duration_seconds": "0.08"
+        })
+    );
+    assert!(missing_response["result"]["values"]
+        .get("turn_uncached_input_tokens")
+        .is_none());
+    assert!(missing_response["result"]["values"]
+        .get("turn_input_tokens")
+        .is_none());
+
+    assert_eq!(
+        controller.calls().turn_status_calls,
+        vec![
+            (
+                session_id.to_string(),
+                "selected-uncached-record".to_string(),
+                None
+            ),
+            (
+                session_id.to_string(),
+                "missing-uncached-record".to_string(),
+                None
+            ),
+        ]
+    );
+
+    scope.request_shutdown();
+    finish_run(run_task).await.expect("daemon shutdown");
+}
+
+#[tokio::test]
+async fn status_turn_get_rejects_mismatched_and_unprojected_controller_results() {
+    let config = api_test_config();
+    let scope = Scope::new_root(document(&config));
+    let session_id = "footer-validation-session";
+    let session_scope = scope.fork();
+    let meta = session_meta(session_id);
+    let controller = Arc::new(ApiTestController::new(scope.id(), Vec::new()));
+    controller.add_live(
+        meta.clone(),
+        api_live_status(&meta, session_scope.id(), false, false, Some(0)),
+        None,
+    );
+    scope
+        .register_service::<dyn SessionController>(controller.clone())
+        .expect("register session controller");
+    let extension = Arc::new(FrontendDaemonExtension::new());
+    initialize_daemon(&extension, &scope).await;
+    let addr = tcp_endpoint(extension.as_ref());
+    let run_task = spawn_run(&extension, &scope);
+    let mut client = tcp_client(addr).await;
+    let requested = "exact-requested-record";
+
+    controller.set_turn_status_override(Some(TurnMetricsView::from(
+        api_turn_metrics_record("different-record", None, "agent-root", "turn-root", true),
+    )));
+    let mismatched_id = client
+        .send_request(
+            "status.turn.get",
+            json!({
+                "session_id": session_id,
+                "record_id": requested
+            }),
+        )
+        .await;
+    let (mismatched, notifications) = client.read_until_response(mismatched_id).await;
+    assert!(notifications.is_empty());
+    assert_fixed_error(&mismatched, -32000, "Operation failed");
+    assert!(mismatched.get("result").is_none());
+    assert!(!mismatched.to_string().contains(session_id));
+    assert!(!mismatched.to_string().contains(requested));
+    assert!(!mismatched.to_string().contains("different-record"));
+
+    let mut raw_record = api_turn_metrics_record(
+        requested,
+        None,
+        "agent-root",
+        "turn-root",
+        true,
+    );
+    raw_record.intervals = vec![api_turn_interval(
+        requested,
+        0,
+        None,
+        10,
+        20,
+        TurnMetricsTotals {
+            completed_responses: 1,
+            input_tokens: api_exact_count(5, 1),
+            output_tokens: api_exact_count(2, 1),
+            uncached_input_tokens: api_exact_count(4, 1),
+            ..TurnMetricsTotals::default()
+        },
+    )];
+    controller.set_turn_status_override(Some(TurnMetricsView::from(raw_record)));
+    let unprojected_id = client
+        .send_request(
+            "status.turn.get",
+            json!({
+                "session_id": session_id,
+                "record_id": requested,
+                "interval_index": 0
+            }),
+        )
+        .await;
+    let (unprojected, notifications) = client.read_until_response(unprojected_id).await;
+    assert!(notifications.is_empty());
+    assert_fixed_error(&unprojected, -32000, "Operation failed");
+    assert!(unprojected.get("result").is_none());
+    assert!(!unprojected.to_string().contains(session_id));
+    assert!(!unprojected.to_string().contains(requested));
+
+    controller.set_turn_status_override(None);
+    let absent_id = client
+        .send_request(
+            "status.turn.get",
+            json!({
+                "session_id": session_id,
+                "record_id": requested
+            }),
+        )
+        .await;
+    let (absent, notifications) = client.read_until_response(absent_id).await;
+    assert!(notifications.is_empty());
+    assert_fixed_error(&absent, -32000, "Operation failed");
+
+    assert_eq!(
+        controller.calls().live_status_calls.len(),
+        6,
+        "each read captures and rechecks the live scope"
+    );
+    assert_eq!(
+        controller.calls().turn_status_calls,
+        vec![
+            (session_id.to_string(), requested.to_string(), None),
+            (session_id.to_string(), requested.to_string(), Some(0)),
+            (session_id.to_string(), requested.to_string(), None),
+        ]
+    );
+    assert!(controller.calls().turn_metrics_record_calls.is_empty());
+    assert!(controller.calls().attach_calls.is_empty());
 
     scope.request_shutdown();
     finish_run(run_task).await.expect("daemon shutdown");
@@ -14596,6 +15771,7 @@ fn api_tool_presentation(
         parent_execution_id: None,
         content: Some(content.to_string()),
         duration_ms: None,
+        turn_interval: None,
     }
 }
 
@@ -14680,6 +15856,20 @@ async fn tool_presentation_subscriptions_are_explicit_root_fenced_and_unsubscrib
     completed.summary = "succeeded".to_string();
     completed.content = Some("final output".to_string());
     completed.duration_ms = Some(7);
+    completed.turn_interval = Some(TurnInterval {
+        record_id: "root-presentation-record".to_string(),
+        index: 1,
+        tool_execution_id: None,
+        duration_ms: 25,
+        completed_at_ms: 1_764_806_400_025,
+        totals: TurnMetricsTotals {
+            completed_responses: 1,
+            input_tokens: api_exact_count(5, 1),
+            output_tokens: api_exact_count(2, 1),
+            uncached_input_tokens: api_exact_count(4, 1),
+            ..TurnMetricsTotals::default()
+        },
+    });
 
     let mut child = started.clone();
     child.is_root = false;
@@ -14845,6 +16035,51 @@ async fn tool_presentation_subscriptions_are_explicit_root_fenced_and_unsubscrib
     assert_eq!(
         by_method.get("tool.presentation.completed"),
         Some(&serde_json::to_value(&completed).expect("serialize completed presentation"))
+    );
+    assert!(by_method["tool.presentation.started"]
+        .get("turn_interval")
+        .is_none());
+    assert!(by_method["tool.presentation.updated"]
+        .get("turn_interval")
+        .is_none());
+    assert_eq!(
+        by_method["tool.presentation.completed"]["turn_interval"],
+        json!({
+            "record_id": "root-presentation-record",
+            "index": 1,
+            "duration_ms": 25,
+            "completed_at_ms": 1_764_806_400_025u64,
+            "totals": {
+                "completed_responses": 1,
+                "tool_successes": 0,
+                "tool_failures": 0,
+                "input_tokens": {
+                    "known_sum": 5,
+                    "reported_responses": 1,
+                    "overflowed": false
+                },
+                "output_tokens": {
+                    "known_sum": 2,
+                    "reported_responses": 1,
+                    "overflowed": false
+                },
+                "cache_read_input_tokens": {
+                    "known_sum": 0,
+                    "reported_responses": 0,
+                    "overflowed": false
+                },
+                "cache_write_input_tokens": {
+                    "known_sum": 0,
+                    "reported_responses": 0,
+                    "overflowed": false
+                },
+                "uncached_input_tokens": {
+                    "known_sum": 4,
+                    "reported_responses": 1,
+                    "overflowed": false
+                }
+            }
+        })
     );
 
     let (unsubscribe, unsubscribe_notifications) = client

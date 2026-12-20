@@ -13,14 +13,19 @@ use rcode_core::{
     Extension, Scope,
 };
 use rcode_protocol::{
-    project_turn_status_value, AgentId, ChildConversation, ContextMode, DialogMessage,
+    agent_history_binding_bytes, project_turn_status_value, AgentArtifactSnapshot, AgentId,
+    AgentLaunchKind, AgentMailboxSnapshot, AgentModelSettings, AgentRecovery,
+    AgentRecoveryCeiling, AgentRecoveryPhase, AgentRecoverySettings, AgentRetryBlockReason,
+    AgentRetryState, ArtifactEntry, ChildConversation, ContextMode, DialogMessage,
+    FiniteTemperature, ModelSpec,
     OperationContext, OperationResult, Role, SessionCloseOutcome, SessionController,
     SessionDeleteOutcome, SessionId, SessionMeta, SessionModelPatch, SessionStore,
-    StoreModelPatchOutcome, TokenMeasurements, ToolCallRequest, ToolCallResult, TurnCancelOutcome,
-    TurnCompletionStatus, TurnCompletedEvent, TurnId, TurnMetricsRecord, TurnMetricsSummary,
-    TurnMetricsTotals, TurnStreamOutputMetrics,
+    StoreModelPatchOutcome, TokenMeasurements, ToolCallRequest, ToolCallResult,
+    TurnCancelOutcome, TurnCompletionStatus, TurnCompletedEvent, TurnDisplayAnchor,
+    TurnDisplayAnchorKind, TurnId, TurnInterval, TurnMetricsRecord, TurnMetricsSummary,
+    TurnMetricsTotals, TurnStreamOutputMetrics, AGENT_RECOVERY_VERSION,
 };
-use rcode_session_store::SessionStoreExtension;
+use rcode_session_store::{SessionStoreExtension, SESSION_STORE_CHECKPOINT_SCHEMA_VERSION};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -291,6 +296,7 @@ fn metrics_record(
         completed_at_ms,
         duration_ms: 10,
         totals,
+        intervals: Vec::new(),
     }
 }
 
@@ -390,6 +396,123 @@ async fn load_history(
     messages
 }
 
+fn history_binding(messages: &[DialogMessage]) -> rcode_protocol::AgentHistoryBinding {
+    let preimage = agent_history_binding_bytes(messages).expect("history binding preimage");
+    let digest = Sha256::digest(&preimage);
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write;
+        write!(&mut hex, "{byte:02x}").expect("hex write");
+    }
+    rcode_protocol::AgentHistoryBinding::new(messages.len() as u64, hex)
+        .expect("valid history binding")
+}
+
+fn agent_recovery(
+    session_id: &SessionId,
+    agent_id: &AgentId,
+    launch_kind: AgentLaunchKind,
+    parent_agent_id: Option<AgentId>,
+    depth: u32,
+    messages: &[DialogMessage],
+) -> AgentRecovery {
+    AgentRecovery {
+        version: AGENT_RECOVERY_VERSION,
+        session_id: session_id.clone(),
+        agent_id: agent_id.clone(),
+        launch_kind,
+        parent_agent_id,
+        depth,
+        context_mode: ContextMode::Isolated,
+        role: None,
+        settings: AgentRecoverySettings {
+            system_prompt: None,
+            models: AgentModelSettings {
+                candidates: vec![ModelSpec::parse("provider/model:default")
+                    .expect("canonical model specification")],
+            },
+            temperature: Some(FiniteTemperature::from_f32(0.5).expect("finite temperature")),
+            max_tokens: Some(512),
+            request_timeout_ms: 120_000,
+            max_retries: 2,
+            tool_batch_timeout_ms: 120_000,
+        },
+        ceiling: AgentRecoveryCeiling {
+            allowed_tools: None,
+            max_iterations: 1,
+            timeout_ms: None,
+            workspace_policy: None,
+        },
+        mailbox: AgentMailboxSnapshot::default(),
+        shared_artifacts: AgentArtifactSnapshot::default(),
+        latest_request_anchor: None,
+        history_binding: history_binding(messages),
+        phase: AgentRecoveryPhase::Idle,
+        retry: AgentRetryState {
+            remaining_budget: 2,
+            remaining_iterations: 1,
+            eligible: false,
+            block_reason: None,
+            provenance: None,
+        },
+        terminal_outcome: None,
+    }
+}
+
+async fn store_recovery(
+    store: &Arc<dyn SessionStore>,
+    session_id: &SessionId,
+    agent_id: &AgentId,
+    recovery: &AgentRecovery,
+) {
+    let lease = must_complete(store.lease_session(session_id))
+        .await
+        .expect("lease for recovery store");
+    assert!(
+        lease
+            .store_agent_recovery(agent_id, recovery)
+            .await
+            .expect("store agent recovery"),
+        "official stores support agent recovery"
+    );
+    must_complete(lease.release())
+        .await
+        .expect("release after recovery store");
+}
+
+async fn load_recovery(
+    store: &Arc<dyn SessionStore>,
+    session_id: &SessionId,
+    agent_id: &AgentId,
+) -> Option<AgentRecovery> {
+    let lease = must_complete(store.lease_session(session_id))
+        .await
+        .expect("lease for recovery load");
+    let recovery = lease
+        .load_agent_recovery(agent_id)
+        .await
+        .expect("load agent recovery");
+    must_complete(lease.release())
+        .await
+        .expect("release after recovery load");
+    recovery
+}
+
+/// Converts a current v3 payload fixture into its v2 shape by dropping v3-only recovery state.
+fn strip_v3_recovery_fields(payload: &mut Value) {
+    for snapshot in payload["sessions"].as_array_mut().expect("session array") {
+        let snapshot = snapshot.as_object_mut().expect("session object");
+        snapshot.remove("recovery_records");
+        if let Some(files) = snapshot.get_mut("files").and_then(Value::as_array_mut) {
+            files.retain(|file| {
+                !file["relative_path"]
+                    .as_str()
+                    .is_some_and(|path| path.ends_with(".recovery.json"))
+            });
+        }
+    }
+}
+
 async fn capture_payload(harness: &Harness) -> Vec<u8> {
     must_complete(participant(harness).capture(&harness.scope))
         .await
@@ -399,7 +522,11 @@ async fn capture_payload(harness: &Harness) -> Vec<u8> {
 async fn prepare_and_apply(harness: &Harness, payload: &[u8]) {
     let participant = participant(harness);
     let prepared = must_complete(
-        participant.prepare_restore(&harness.scope, 2, payload),
+        participant.prepare_restore(
+            &harness.scope,
+            SESSION_STORE_CHECKPOINT_SCHEMA_VERSION,
+            payload,
+        ),
     )
     .await
     .expect("prepare restore");
@@ -447,7 +574,15 @@ struct SessionView {
     turn_metrics: Vec<TurnMetricsRecord>,
     #[serde(default)]
     child_conversations: Vec<ChildConversation>,
+    #[serde(default)]
+    recovery_records: Vec<RecoveryRecordView>,
     files: Vec<FileView>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RecoveryRecordView {
+    agent_id: AgentId,
+    recovery: AgentRecovery,
 }
 
 #[derive(Debug, Deserialize)]
@@ -493,8 +628,23 @@ async fn assert_prepare_checkpoint_error(
     payload: &[u8],
     context: &str,
 ) {
+    assert_prepare_checkpoint_error_version(
+        harness,
+        SESSION_STORE_CHECKPOINT_SCHEMA_VERSION,
+        payload,
+        context,
+    )
+    .await;
+}
+
+async fn assert_prepare_checkpoint_error_version(
+    harness: &Harness,
+    schema_version: u32,
+    payload: &[u8],
+    context: &str,
+) {
     let result = must_complete(
-        participant(harness).prepare_restore(&harness.scope, 2, payload),
+        participant(harness).prepare_restore(&harness.scope, schema_version, payload),
     )
     .await;
     assert_checkpoint_error(result, context);
@@ -635,6 +785,28 @@ async fn memory_checkpoint_v2_round_trips_the_ordered_turn_journal() {
         reported_responses: 1,
         overflowed: false,
     });
+    records[0].intervals = vec![
+        TurnInterval {
+            record_id: "root-metrics".to_string(),
+            index: 0,
+            tool_execution_id: Some("tool-exec-root".to_string()),
+            duration_ms: 4,
+            completed_at_ms: 104,
+            totals: TurnMetricsTotals {
+                completed_responses: 1,
+                tool_successes: 1,
+                ..TurnMetricsTotals::default()
+            },
+        },
+        TurnInterval {
+            record_id: "root-metrics".to_string(),
+            index: 1,
+            tool_execution_id: None,
+            duration_ms: 6,
+            completed_at_ms: 110,
+            totals: TurnMetricsTotals::default(),
+        },
+    ];
     append_turn_metrics(&harness.store, &session, &records).await;
 
     let payload = capture_payload(&harness).await;
@@ -643,13 +815,17 @@ async fn memory_checkpoint_v2_round_trips_the_ordered_turn_journal() {
 
     let restored = setup(memory_document(None)).await;
     let prepared = must_complete(
-        participant(&restored).prepare_restore(&restored.scope, 2, &payload),
+        participant(&restored).prepare_restore(
+            &restored.scope,
+            SESSION_STORE_CHECKPOINT_SCHEMA_VERSION,
+            &payload,
+        ),
     )
     .await
-    .expect("prepare v2 journal restore");
+    .expect("prepare journal restore");
     must_complete(participant(&restored).apply_restore(&restored.scope, prepared))
         .await
-        .expect("apply v2 journal restore");
+        .expect("apply journal restore");
 
     let mut expected = TurnMetricsSummary {
         subagent_totals: Some(TurnMetricsTotals::default()),
@@ -680,6 +856,7 @@ async fn memory_checkpoint_v2_round_trips_the_ordered_turn_journal() {
         .expect("load restored metrics page")
         .expect("official store supports metrics pages");
     let legacy_view = page.records.first().expect("restored root metrics record");
+    assert_eq!(legacy_view.record.intervals, records[0].intervals);
     assert_eq!(legacy_view.record.totals.request_output, None);
     assert_eq!(
         project_turn_status_value(
@@ -690,6 +867,32 @@ async fn memory_checkpoint_v2_round_trips_the_ordered_turn_journal() {
         "legacy stream output does not produce an estimated rate after checkpoint restore"
     );
     must_complete(lease.release()).await.expect("release restored metrics lease");
+
+    let mut legacy_v2: Value = serde_json::from_slice(&payload).expect("v3 payload");
+    strip_v3_recovery_fields(&mut legacy_v2);
+    let legacy_v2 = serde_json::to_vec(&legacy_v2).expect("serialize legacy v2 payload");
+    let restored_v2 = setup(memory_document(None)).await;
+    let prepared = must_complete(
+        participant(&restored_v2).prepare_restore(&restored_v2.scope, 2, &legacy_v2),
+    )
+    .await
+    .expect("prepare legacy v2 journal restore");
+    must_complete(participant(&restored_v2).apply_restore(&restored_v2.scope, prepared))
+        .await
+        .expect("apply legacy v2 journal restore");
+    let lease = must_complete(restored_v2.store.lease_session(&session))
+        .await
+        .expect("lease legacy v2 restored metrics session");
+    assert_eq!(
+        lease
+            .summarize_turn_metrics()
+            .await
+            .expect("legacy v2 summary after restore"),
+        Some(expected)
+    );
+    must_complete(lease.release())
+        .await
+        .expect("release legacy v2 restored metrics lease");
 }
 
 #[tokio::test]
@@ -737,7 +940,8 @@ async fn memory_checkpoint_v2_round_trips_child_conversations_and_accepts_legacy
     );
     must_complete(lease.release()).await.expect("release restored child lease");
 
-    let mut legacy_v2: Value = serde_json::from_slice(&payload).expect("v2 payload");
+    let mut legacy_v2: Value = serde_json::from_slice(&payload).expect("v3 payload");
+    strip_v3_recovery_fields(&mut legacy_v2);
     for snapshot in legacy_v2["sessions"].as_array_mut().expect("session array") {
         snapshot
             .as_object_mut()
@@ -771,7 +975,8 @@ async fn memory_checkpoint_v2_round_trips_child_conversations_and_accepts_legacy
         None
     );
     must_complete(lease.release()).await.expect("release legacy v2 lease");
-    let mut legacy_title: Value = serde_json::from_slice(&payload).expect("v2 payload");
+    let mut legacy_title: Value = serde_json::from_slice(&payload).expect("v3 payload");
+    strip_v3_recovery_fields(&mut legacy_title);
     legacy_title["sessions"][0]["child_conversations"][0]
         .as_object_mut()
         .expect("child conversation object")
@@ -825,7 +1030,8 @@ async fn memory_legacy_v1_restore_has_no_recorded_turn_metrics() {
     )
     .await;
     let payload = capture_payload(&harness).await;
-    let mut legacy: Value = serde_json::from_slice(&payload).expect("v2 payload");
+    let mut legacy: Value = serde_json::from_slice(&payload).expect("v3 payload");
+    strip_v3_recovery_fields(&mut legacy);
     for snapshot in legacy["sessions"].as_array_mut().expect("session array") {
         let snapshot = snapshot.as_object_mut().expect("session object");
         snapshot.remove("turn_metrics");
@@ -949,7 +1155,11 @@ async fn memory_restore_rejects_invalid_payload_shapes_before_apply() {
     }]);
     let tampered = serde_json::to_vec(&with_files).expect("tampered payload");
     assert_checkpoint_error(
-        must_complete(participant(&harness).prepare_restore(&harness.scope, 2, &tampered)).await,
+        must_complete(
+            participant(&harness)
+                .prepare_restore(&harness.scope, SESSION_STORE_CHECKPOINT_SCHEMA_VERSION, &tampered),
+        )
+        .await,
         "Memory payload with fingerprints",
     );
 
@@ -961,7 +1171,11 @@ async fn memory_restore_rejects_invalid_payload_shapes_before_apply() {
     agents.push(first);
     let tampered = serde_json::to_vec(&duplicate_agents).expect("tampered payload");
     assert_checkpoint_error(
-        must_complete(participant(&harness).prepare_restore(&harness.scope, 2, &tampered)).await,
+        must_complete(
+            participant(&harness)
+                .prepare_restore(&harness.scope, SESSION_STORE_CHECKPOINT_SCHEMA_VERSION, &tampered),
+        )
+        .await,
         "duplicate agent histories",
     );
 
@@ -969,7 +1183,11 @@ async fn memory_restore_rejects_invalid_payload_shapes_before_apply() {
     unsafe_id["sessions"][0]["meta"]["session_id"] = json!("../escape");
     let tampered = serde_json::to_vec(&unsafe_id).expect("tampered payload");
     assert_checkpoint_error(
-        must_complete(participant(&harness).prepare_restore(&harness.scope, 2, &tampered)).await,
+        must_complete(
+            participant(&harness)
+                .prepare_restore(&harness.scope, SESSION_STORE_CHECKPOINT_SCHEMA_VERSION, &tampered),
+        )
+        .await,
         "unsafe payload session id",
     );
 
@@ -1022,7 +1240,7 @@ async fn restore_rejects_schema_and_backend_mismatches_before_apply() {
     let memory = setup(memory_document(None)).await;
     let memory_payload = capture_payload(&memory).await;
     assert_checkpoint_error(
-        must_complete(participant(&memory).prepare_restore(&memory.scope, 3, &memory_payload))
+        must_complete(participant(&memory).prepare_restore(&memory.scope, 4, &memory_payload))
             .await,
         "unsupported schema version",
     );
@@ -1036,7 +1254,11 @@ async fn restore_rejects_schema_and_backend_mismatches_before_apply() {
     let mut malformed = memory_payload;
     malformed[0] = b'[';
     assert_checkpoint_error(
-        must_complete(participant(&memory).prepare_restore(&memory.scope, 2, &malformed)).await,
+        must_complete(
+            participant(&memory)
+                .prepare_restore(&memory.scope, SESSION_STORE_CHECKPOINT_SCHEMA_VERSION, &malformed),
+        )
+        .await,
         "malformed payload",
     );
     assert!(must_complete(memory.store.list_sessions())
@@ -1524,7 +1746,7 @@ async fn jsonl_restore_preflight_accepts_exact_data_and_releases_leases() {
     let participant = participant(&jsonl.harness);
     let prepared = must_complete(participant.prepare_restore(
         &jsonl.harness.scope,
-        2,
+        SESSION_STORE_CHECKPOINT_SCHEMA_VERSION,
         &payload,
     ))
     .await
@@ -1594,7 +1816,7 @@ async fn jsonl_v2_fingerprints_the_turn_journal_and_rejects_byte_drift() {
     let participant = participant(&jsonl.harness);
     let prepared = must_complete(participant.prepare_restore(
         &jsonl.harness.scope,
-        2,
+        SESSION_STORE_CHECKPOINT_SCHEMA_VERSION,
         &payload,
     ))
     .await
@@ -1716,7 +1938,7 @@ async fn jsonl_checkpoint_captures_and_preflights_child_registry() {
     let participant = participant(&jsonl.harness);
     let prepared = must_complete(participant.prepare_restore(
         &jsonl.harness.scope,
-        2,
+        SESSION_STORE_CHECKPOINT_SCHEMA_VERSION,
         &payload,
     ))
     .await
@@ -1730,7 +1952,8 @@ async fn jsonl_checkpoint_captures_and_preflights_child_registry() {
         "JSONL restore never rewrites the child registry"
     );
 
-    let mut old_v2: Value = serde_json::from_slice(&payload).expect("v2 payload");
+    let mut old_v2: Value = serde_json::from_slice(&payload).expect("v3 payload");
+    strip_v3_recovery_fields(&mut old_v2);
     for snapshot in old_v2["sessions"].as_array_mut().expect("session array") {
         let snapshot = snapshot.as_object_mut().expect("session object");
         snapshot.remove("child_conversations");
@@ -1741,8 +1964,9 @@ async fn jsonl_checkpoint_captures_and_preflights_child_registry() {
             .retain(|file| file["relative_path"].as_str() != Some("children.jsonl"));
     }
     let old_v2 = serde_json::to_vec(&old_v2).expect("serialize old v2 payload");
-    assert_prepare_checkpoint_error(
+    assert_prepare_checkpoint_error_version(
         &jsonl.harness,
+        2,
         &old_v2,
         "old v2 payload treats untracked child registry as drift",
     )
@@ -1861,7 +2085,8 @@ async fn jsonl_legacy_v1_accepts_its_file_set_and_rejects_a_later_journal() {
         Arc::new(MockController::new(vec![meta])),
     );
     let payload = capture_payload(&jsonl.harness).await;
-    let mut legacy: Value = serde_json::from_slice(&payload).expect("v2 payload");
+    let mut legacy: Value = serde_json::from_slice(&payload).expect("v3 payload");
+    strip_v3_recovery_fields(&mut legacy);
     for snapshot in legacy["sessions"].as_array_mut().expect("session array") {
         let snapshot = snapshot.as_object_mut().expect("session object");
         snapshot.remove("turn_metrics");
@@ -2041,7 +2266,7 @@ async fn jsonl_apply_accepts_post_preflight_drift_without_overwriting_it() {
     let participant = participant(&jsonl.harness);
     let prepared = must_complete(participant.prepare_restore(
         &jsonl.harness.scope,
-        2,
+        SESSION_STORE_CHECKPOINT_SCHEMA_VERSION,
         &payload,
     ))
     .await
@@ -2084,7 +2309,7 @@ async fn jsonl_apply_accepts_post_preflight_delete_recreate_without_overwrite() 
     let participant = participant(&jsonl.harness);
     let prepared = must_complete(participant.prepare_restore(
         &jsonl.harness.scope,
-        2,
+        SESSION_STORE_CHECKPOINT_SCHEMA_VERSION,
         &payload,
     ))
     .await
@@ -2289,7 +2514,8 @@ async fn memory_checkpoint_rejects_legacy_model_metadata() {
         .await
         .expect("list before rejected restore");
 
-    let mut legacy_v2: Value = serde_json::from_slice(&baseline).expect("v2 checkpoint payload");
+    let mut legacy_v2: Value = serde_json::from_slice(&baseline).expect("v3 checkpoint payload");
+    strip_v3_recovery_fields(&mut legacy_v2);
     legacy_v2["sessions"][0]["meta"]["metadata"]["model"] =
         json!("legacy-provider/legacy-model");
     assert_checkpoint_error(
@@ -2384,4 +2610,691 @@ async fn jsonl_checkpoint_rejects_legacy_model_metadata_without_file_mutation() 
         metadata_before_capture,
         "rejected JSONL capture never rewrites persisted metadata"
     );
+}
+
+#[tokio::test]
+async fn memory_checkpoint_v3_round_trips_recovery_records_and_invalidates_freshness() {
+    let harness = setup(memory_document(None)).await;
+    let session = SessionId::new("memory-v3-recovery");
+    create_session(&harness.store, rich_meta(&session, 100)).await;
+    let root = AgentId::new(ROOT_AGENT);
+    let history = vec![
+        DialogMessage::system("system", 1),
+        user_message("user", 2),
+        assistant_message("assistant", 3),
+    ];
+    append_history(&harness.store, &session, &root, &history).await;
+    let mut record = agent_recovery(&session, &root, AgentLaunchKind::Root, None, 0, &history);
+    record.phase = AgentRecoveryPhase::Prepared;
+    record.latest_request_anchor = Some(TurnDisplayAnchor {
+        session_id: session.clone(),
+        agent_id: root.clone(),
+        turn_id: TurnId::new("turn-recovery-anchor"),
+        record_id: "root-record".to_string(),
+        root_record_id: "root-record".to_string(),
+        parent_record_id: None,
+        parent_agent_id: None,
+        kind: TurnDisplayAnchorKind::ExecutionInput,
+        root_reply_ordinal: None,
+    });
+    record.retry.eligible = true;
+    record.retry.block_reason = None;
+    store_recovery(&harness.store, &session, &root, &record).await;
+
+    let payload = capture_payload(&harness).await;
+    let view = payload_view(&payload);
+    assert_eq!(view.sessions[0].recovery_records.len(), 1);
+    assert_eq!(view.sessions[0].recovery_records[0].agent_id, root);
+    assert_eq!(view.sessions[0].recovery_records[0].recovery, record);
+
+    let baseline: Value = serde_json::from_slice(&payload).expect("v3 payload");
+    let mut bad_identity = baseline.clone();
+    bad_identity["sessions"][0]["recovery_records"][0]["agent_id"] = json!("other-agent");
+    assert_checkpoint_error(
+        must_complete(participant(&harness).prepare_restore(
+            &harness.scope,
+            SESSION_STORE_CHECKPOINT_SCHEMA_VERSION,
+            &serde_json::to_vec(&bad_identity).expect("bad identity payload"),
+        ))
+        .await,
+        "recovery record identity mismatch",
+    );
+    let mut duplicate = baseline.clone();
+    let records = duplicate["sessions"][0]["recovery_records"]
+        .as_array_mut()
+        .expect("recovery record array");
+    let first = records[0].clone();
+    records.push(first);
+    assert_checkpoint_error(
+        must_complete(participant(&harness).prepare_restore(
+            &harness.scope,
+            SESSION_STORE_CHECKPOINT_SCHEMA_VERSION,
+            &serde_json::to_vec(&duplicate).expect("duplicate recovery payload"),
+        ))
+        .await,
+        "duplicate recovery record",
+    );
+    let mut bad_version = baseline.clone();
+    bad_version["sessions"][0]["recovery_records"][0]["recovery"]["version"] = json!(99);
+    assert_checkpoint_error(
+        must_complete(participant(&harness).prepare_restore(
+            &harness.scope,
+            SESSION_STORE_CHECKPOINT_SCHEMA_VERSION,
+            &serde_json::to_vec(&bad_version).expect("bad version payload"),
+        ))
+        .await,
+        "unsupported recovery record version",
+    );
+
+    let restored = setup(memory_document(None)).await;
+    prepare_and_apply(&restored, &payload).await;
+    let loaded = load_recovery(&restored.store, &session, &root)
+        .await
+        .expect("restored recovery record");
+    assert!(!loaded.retry.eligible);
+    assert_eq!(
+        loaded.retry.block_reason,
+        Some(AgentRetryBlockReason::UnverifiedFreshness)
+    );
+    let mut expected = record;
+    expected.invalidate_retry_freshness();
+    assert_eq!(loaded, expected, "restore preserves state but invalidates retry freshness");
+}
+
+#[tokio::test]
+async fn memory_checkpoint_v3_rejects_conflicting_recovery_artifact_snapshots() {
+    let harness = setup(memory_document(None)).await;
+    let session = SessionId::new("memory-v3-artifacts");
+    create_session(&harness.store, rich_meta(&session, 100)).await;
+    let root = AgentId::new(ROOT_AGENT);
+    let sub = AgentId::new(SUB_AGENT);
+    let root_history = vec![user_message("root", 1)];
+    let sub_history = vec![user_message("sub", 2)];
+    append_history(&harness.store, &session, &root, &root_history).await;
+    append_history(&harness.store, &session, &sub, &sub_history).await;
+    let mut root_record =
+        agent_recovery(&session, &root, AgentLaunchKind::Root, None, 0, &root_history);
+    root_record.shared_artifacts = AgentArtifactSnapshot {
+        revision: 1,
+        entries: vec![ArtifactEntry {
+            key: "plan".to_string(),
+            author: root.clone(),
+            content: "root copy".to_string(),
+            created_at_ms: 10,
+        }],
+    };
+    let mut sub_record = agent_recovery(
+        &session,
+        &sub,
+        AgentLaunchKind::Direct,
+        Some(root.clone()),
+        1,
+        &sub_history,
+    );
+    sub_record.shared_artifacts = AgentArtifactSnapshot {
+        revision: 1,
+        entries: vec![ArtifactEntry {
+            key: "plan".to_string(),
+            author: root.clone(),
+            content: "conflicting copy".to_string(),
+            created_at_ms: 11,
+        }],
+    };
+    store_recovery(&harness.store, &session, &root, &root_record).await;
+    store_recovery(&harness.store, &session, &sub, &sub_record).await;
+    assert_checkpoint_error(
+        must_complete(participant(&harness).capture(&harness.scope)).await,
+        "conflicting shared artifact snapshots at one revision",
+    );
+
+    sub_record.shared_artifacts = root_record.shared_artifacts.clone();
+    store_recovery(&harness.store, &session, &sub, &sub_record).await;
+    let payload = capture_payload(&harness).await;
+    let mut tampered: Value = serde_json::from_slice(&payload).expect("v3 payload");
+    tampered["sessions"][0]["recovery_records"][1]["recovery"]["shared_artifacts"]["entries"][0]
+        ["content"] = json!("payload conflict");
+    assert_checkpoint_error(
+        must_complete(participant(&harness).prepare_restore(
+            &harness.scope,
+            SESSION_STORE_CHECKPOINT_SCHEMA_VERSION,
+            &serde_json::to_vec(&tampered).expect("artifact conflict payload"),
+        ))
+        .await,
+        "payload conflicting shared artifact snapshots",
+    );
+}
+
+#[tokio::test]
+async fn jsonl_checkpoint_v3_captures_recovery_and_accepts_verified_progress() {
+    let jsonl = setup_jsonl().await;
+    let session = SessionId::new("jsonl-v3-progress");
+    let meta = rich_meta(&session, 100);
+    create_session(&jsonl.harness.store, meta.clone()).await;
+    let root = AgentId::new(ROOT_AGENT);
+    let history = vec![
+        DialogMessage::system("system", 1),
+        user_message("user", 2),
+        assistant_message("assistant", 3),
+        tool_message(4),
+    ];
+    append_history(&jsonl.harness.store, &session, &root, &history).await;
+    let initial = agent_recovery(&session, &root, AgentLaunchKind::Root, None, 0, &history);
+    store_recovery(&jsonl.harness.store, &session, &root, &initial).await;
+    register_controller(&jsonl.harness, Arc::new(MockController::new(vec![meta])));
+
+    let payload = capture_payload(&jsonl.harness).await;
+    let view = payload_view(&payload);
+    let snapshot = &view.sessions[0];
+    assert_eq!(snapshot.recovery_records.len(), 1);
+    assert_eq!(snapshot.recovery_records[0].agent_id, root);
+    assert_eq!(snapshot.recovery_records[0].recovery, initial);
+    assert_eq!(
+        snapshot
+            .files
+            .iter()
+            .map(|file| file.relative_path.as_str())
+            .collect::<Vec<_>>(),
+        vec![
+            "agents/root-agent.jsonl",
+            "agents/root-agent.recovery.json",
+            "meta.json",
+        ]
+    );
+    for file in &snapshot.files {
+        assert_file_fingerprint(jsonl.data_dir(), &session, file);
+    }
+    let mut missing_recovery_fingerprint: Value =
+        serde_json::from_slice(&payload).expect("v3 payload");
+    missing_recovery_fingerprint["sessions"][0]["files"]
+        .as_array_mut()
+        .expect("file array")
+        .retain(|file| {
+            !file["relative_path"]
+                .as_str()
+                .is_some_and(|path| path.ends_with(".recovery.json"))
+        });
+    assert_checkpoint_error(
+        must_complete(participant(&jsonl.harness).prepare_restore(
+            &jsonl.harness.scope,
+            SESSION_STORE_CHECKPOINT_SCHEMA_VERSION,
+            &serde_json::to_vec(&missing_recovery_fingerprint)
+                .expect("missing recovery fingerprint payload"),
+        ))
+        .await,
+        "v3 payload requires the recovery sidecar fingerprint",
+    );
+
+    let participant = participant(&jsonl.harness);
+    let prepared = must_complete(participant.prepare_restore(
+        &jsonl.harness.scope,
+        SESSION_STORE_CHECKPOINT_SCHEMA_VERSION,
+        &payload,
+    ))
+    .await
+    .expect("exact v3 preflight");
+    must_complete(participant.apply_restore(&jsonl.harness.scope, prepared))
+        .await
+        .expect("v3 apply leaves JSONL untouched");
+
+    let history_path = managed_path(
+        jsonl.data_dir(),
+        &session,
+        &format!("agents/{}.jsonl", root.0),
+    );
+    let recovery_path = managed_path(
+        jsonl.data_dir(),
+        &session,
+        &format!("agents/{}.recovery.json", root.0),
+    );
+
+    // Verified progress: appended history plus matching current recovery evidence.
+    let progress_message = user_message("verified progress", 50);
+    let mut progressed_history = history.clone();
+    progressed_history.push(progress_message.clone());
+    let mut progressed = initial.clone();
+    progressed.history_binding = history_binding(&progressed_history);
+    let lease = must_complete(jsonl.harness.store.lease_session(&session))
+        .await
+        .expect("lease for verified progress");
+    lease
+        .append_message(&root, progress_message)
+        .await
+        .expect("append progress message");
+    assert!(lease
+        .store_agent_recovery(&root, &progressed)
+        .await
+        .expect("store progressed recovery"));
+    must_complete(lease.release()).await.expect("release progress lease");
+    let history_after = std::fs::read(&history_path).expect("read progressed history");
+    let recovery_after = std::fs::read(&recovery_path).expect("read progressed recovery");
+    let prepared = must_complete(participant.prepare_restore(
+        &jsonl.harness.scope,
+        SESSION_STORE_CHECKPOINT_SCHEMA_VERSION,
+        &payload,
+    ))
+    .await
+    .expect("verified progress accepted");
+    must_complete(participant.apply_restore(&jsonl.harness.scope, prepared))
+        .await
+        .expect("progress apply does not overwrite");
+    assert_eq!(
+        std::fs::read(&history_path).expect("reread progressed history"),
+        history_after
+    );
+    assert_eq!(
+        std::fs::read(&recovery_path).expect("reread progressed recovery"),
+        recovery_after
+    );
+
+    // History growth without updated recovery evidence fails closed.
+    append_history(
+        &jsonl.harness.store,
+        &session,
+        &root,
+        &[user_message("unproved progress", 60)],
+    )
+    .await;
+    assert_prepare_checkpoint_error(
+        &jsonl.harness,
+        &payload,
+        "history progress without current recovery evidence",
+    )
+    .await;
+
+    let full_history = load_history(&jsonl.harness.store, &session, &root).await;
+    let mut fixed = progressed.clone();
+    fixed.history_binding = history_binding(&full_history);
+    store_recovery(&jsonl.harness.store, &session, &root, &fixed).await;
+    let prepared = must_complete(participant.prepare_restore(
+        &jsonl.harness.scope,
+        SESSION_STORE_CHECKPOINT_SCHEMA_VERSION,
+        &payload,
+    ))
+    .await
+    .expect("recovery evidence covering full current history accepted");
+    must_complete(participant.apply_restore(&jsonl.harness.scope, prepared))
+        .await
+        .expect("apply after evidence update");
+
+    // Rollback of the newer capture fails; disk bytes are never repaired.
+    let current_payload = capture_payload(&jsonl.harness).await;
+    let full_bytes = std::fs::read(&history_path).expect("read full history");
+    std::fs::write(&history_path, &history_after).expect("write rolled-back history");
+    assert_prepare_checkpoint_error(
+        &jsonl.harness,
+        &current_payload,
+        "history rollback after capture",
+    )
+    .await;
+    assert_eq!(
+        std::fs::read(&history_path).expect("reread rolled-back history"),
+        history_after,
+        "preflight never repairs rolled-back history"
+    );
+    std::fs::write(&history_path, &full_bytes).expect("restore full history");
+
+    // A recovery record that increases the retry budget is not monotonic progress.
+    let mut inflated = fixed.clone();
+    inflated.retry.remaining_budget += 1;
+    store_recovery(&jsonl.harness.store, &session, &root, &inflated).await;
+    assert_prepare_checkpoint_error(
+        &jsonl.harness,
+        &current_payload,
+        "recovery retry budget increase is rejected as rollback/conflict",
+    )
+    .await;
+    store_recovery(&jsonl.harness.store, &session, &root, &fixed).await;
+}
+
+#[tokio::test]
+async fn jsonl_checkpoint_v3_verifies_artifact_progress_and_rejects_stale_snapshot() {
+    let jsonl = setup_jsonl().await;
+    let session = SessionId::new("jsonl-v3-artifacts");
+    let meta = rich_meta(&session, 100);
+    create_session(&jsonl.harness.store, meta.clone()).await;
+    let root = AgentId::new(ROOT_AGENT);
+    let history = vec![user_message("user", 1)];
+    append_history(&jsonl.harness.store, &session, &root, &history).await;
+    let initial = agent_recovery(&session, &root, AgentLaunchKind::Root, None, 0, &history);
+    store_recovery(&jsonl.harness.store, &session, &root, &initial).await;
+    register_controller(&jsonl.harness, Arc::new(MockController::new(vec![meta])));
+    let payload = capture_payload(&jsonl.harness).await;
+
+    let mut artifact_record = initial.clone();
+    artifact_record.shared_artifacts = AgentArtifactSnapshot {
+        revision: 1,
+        entries: vec![ArtifactEntry {
+            key: "plan".to_string(),
+            author: root.clone(),
+            content: "progress".to_string(),
+            created_at_ms: 20,
+        }],
+    };
+    store_recovery(&jsonl.harness.store, &session, &root, &artifact_record).await;
+    let prepared = must_complete(participant(&jsonl.harness).prepare_restore(
+        &jsonl.harness.scope,
+        SESSION_STORE_CHECKPOINT_SCHEMA_VERSION,
+        &payload,
+    ))
+    .await
+    .expect("monotonic shared artifact progress accepted");
+    must_complete(participant(&jsonl.harness).apply_restore(&jsonl.harness.scope, prepared))
+        .await
+        .expect("artifact progress apply");
+
+    let progressed_payload = capture_payload(&jsonl.harness).await;
+    store_recovery(&jsonl.harness.store, &session, &root, &initial).await;
+    assert_prepare_checkpoint_error(
+        &jsonl.harness,
+        &progressed_payload,
+        "stale shared artifact snapshot is rejected",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn jsonl_checkpoint_v3_requires_evidence_for_additional_agents_and_sidecar_drift() {
+    let jsonl = setup_jsonl().await;
+    let session = SessionId::new("jsonl-v3-additional");
+    let meta = rich_meta(&session, 100);
+    create_session(&jsonl.harness.store, meta.clone()).await;
+    let root = AgentId::new(ROOT_AGENT);
+    let sub = AgentId::new(SUB_AGENT);
+    let root_history = vec![user_message("root", 1)];
+    append_history(&jsonl.harness.store, &session, &root, &root_history).await;
+    let root_record =
+        agent_recovery(&session, &root, AgentLaunchKind::Root, None, 0, &root_history);
+    store_recovery(&jsonl.harness.store, &session, &root, &root_record).await;
+    register_controller(&jsonl.harness, Arc::new(MockController::new(vec![meta])));
+    let payload = capture_payload(&jsonl.harness).await;
+
+    let sub_history = vec![user_message("child task", 30)];
+    append_history(&jsonl.harness.store, &session, &sub, &sub_history).await;
+    assert_prepare_checkpoint_error(
+        &jsonl.harness,
+        &payload,
+        "additional agent history without recovery evidence",
+    )
+    .await;
+
+    let sub_record = agent_recovery(
+        &session,
+        &sub,
+        AgentLaunchKind::Direct,
+        Some(root.clone()),
+        1,
+        &sub_history,
+    );
+    store_recovery(&jsonl.harness.store, &session, &sub, &sub_record).await;
+    let prepared = must_complete(participant(&jsonl.harness).prepare_restore(
+        &jsonl.harness.scope,
+        SESSION_STORE_CHECKPOINT_SCHEMA_VERSION,
+        &payload,
+    ))
+    .await
+    .expect("additional agent with recovery evidence accepted");
+    must_complete(participant(&jsonl.harness).apply_restore(&jsonl.harness.scope, prepared))
+        .await
+        .expect("additional agent apply");
+
+    let root_recovery_path = managed_path(
+        jsonl.data_dir(),
+        &session,
+        &format!("agents/{}.recovery.json", root.0),
+    );
+    let original = std::fs::read(&root_recovery_path).expect("read root recovery sidecar");
+    let reformatted = serde_json::to_vec_pretty(&root_record).expect("reformat recovery record");
+    assert_ne!(original, reformatted, "formatting changes sidecar bytes");
+    std::fs::write(&root_recovery_path, &reformatted).expect("write reformatted sidecar");
+    assert_prepare_checkpoint_error(
+        &jsonl.harness,
+        &payload,
+        "recovery sidecar byte drift without record progress",
+    )
+    .await;
+    assert_eq!(
+        std::fs::read(&root_recovery_path).expect("reread drifted recovery sidecar"),
+        reformatted,
+        "preflight never repairs recovery sidecar drift"
+    );
+    std::fs::write(&root_recovery_path, &original).expect("restore recovery sidecar bytes");
+}
+
+#[tokio::test]
+async fn jsonl_checkpoint_v3_requires_independent_evidence_for_journal_suffix() {
+    let jsonl = setup_jsonl().await;
+    let session = SessionId::new("jsonl-v3-journal-evidence");
+    let meta = rich_meta(&session, 100);
+    create_session(&jsonl.harness.store, meta.clone()).await;
+    let root = AgentId::new(ROOT_AGENT);
+    let sub = AgentId::new(SUB_AGENT);
+    let root_history = vec![user_message("root", 1)];
+    let sub_history = vec![user_message("sub", 2)];
+    append_history(&jsonl.harness.store, &session, &root, &root_history).await;
+    append_history(&jsonl.harness.store, &session, &sub, &sub_history).await;
+    let root_record =
+        agent_recovery(&session, &root, AgentLaunchKind::Root, None, 0, &root_history);
+    let sub_record = agent_recovery(
+        &session,
+        &sub,
+        AgentLaunchKind::Direct,
+        Some(root.clone()),
+        1,
+        &sub_history,
+    );
+    store_recovery(&jsonl.harness.store, &session, &root, &root_record).await;
+    store_recovery(&jsonl.harness.store, &session, &sub, &sub_record).await;
+    register_controller(&jsonl.harness, Arc::new(MockController::new(vec![meta])));
+    let payload = capture_payload(&jsonl.harness).await;
+
+    let mut root_progress_history = root_history.clone();
+    root_progress_history.push(user_message("root progress", 10));
+    append_history(
+        &jsonl.harness.store,
+        &session,
+        &root,
+        &[user_message("root progress", 10)],
+    )
+    .await;
+    let mut root_progressed = root_record.clone();
+    root_progressed.history_binding = history_binding(&root_progress_history);
+    store_recovery(&jsonl.harness.store, &session, &root, &root_progressed).await;
+    append_turn_metrics(
+        &jsonl.harness.store,
+        &session,
+        &[metrics_record("sub-journal-record", None, &sub, 110)],
+    )
+    .await;
+
+    // Unrelated root progress cannot cover a journal suffix owned by an unchanged child.
+    assert_prepare_checkpoint_error(
+        &jsonl.harness,
+        &payload,
+        "journal suffix owned by unchanged child lacks independent evidence",
+    )
+    .await;
+
+    // The child's own progress gives its journal entry independent current evidence.
+    let mut sub_progress_history = sub_history.clone();
+    sub_progress_history.push(user_message("sub progress", 20));
+    append_history(
+        &jsonl.harness.store,
+        &session,
+        &sub,
+        &[user_message("sub progress", 20)],
+    )
+    .await;
+    let mut sub_progressed = sub_record.clone();
+    sub_progressed.history_binding = history_binding(&sub_progress_history);
+    store_recovery(&jsonl.harness.store, &session, &sub, &sub_progressed).await;
+    let prepared = must_complete(participant(&jsonl.harness).prepare_restore(
+        &jsonl.harness.scope,
+        SESSION_STORE_CHECKPOINT_SCHEMA_VERSION,
+        &payload,
+    ))
+    .await
+    .expect("journal entry with independent progress evidence accepted");
+    must_complete(participant(&jsonl.harness).apply_restore(&jsonl.harness.scope, prepared))
+        .await
+        .expect("apply journal evidence progress");
+}
+
+#[tokio::test]
+async fn jsonl_checkpoint_v3_requires_independent_evidence_for_registry_suffix() {
+    let jsonl = setup_jsonl().await;
+    let session = SessionId::new("jsonl-v3-registry-evidence");
+    let meta = rich_meta(&session, 100);
+    create_session(&jsonl.harness.store, meta.clone()).await;
+    let root = AgentId::new(ROOT_AGENT);
+    let child = AgentId::new(SUB_AGENT);
+    let root_history = vec![user_message("root", 1)];
+    let child_history = vec![user_message("child", 2)];
+    append_history(&jsonl.harness.store, &session, &root, &root_history).await;
+    append_history(&jsonl.harness.store, &session, &child, &child_history).await;
+    let root_record =
+        agent_recovery(&session, &root, AgentLaunchKind::Root, None, 0, &root_history);
+    let child_record = agent_recovery(
+        &session,
+        &child,
+        AgentLaunchKind::Direct,
+        Some(root.clone()),
+        1,
+        &child_history,
+    );
+    store_recovery(&jsonl.harness.store, &session, &root, &root_record).await;
+    store_recovery(&jsonl.harness.store, &session, &child, &child_record).await;
+    register_controller(&jsonl.harness, Arc::new(MockController::new(vec![meta])));
+    let payload = capture_payload(&jsonl.harness).await;
+
+    let mut root_progress_history = root_history.clone();
+    root_progress_history.push(user_message("root progress", 10));
+    append_history(
+        &jsonl.harness.store,
+        &session,
+        &root,
+        &[user_message("root progress", 10)],
+    )
+    .await;
+    let mut root_progressed = root_record.clone();
+    root_progressed.history_binding = history_binding(&root_progress_history);
+    store_recovery(&jsonl.harness.store, &session, &root, &root_progressed).await;
+    let conversation = ChildConversation {
+        child_agent_id: child.clone(),
+        parent_agent_id: root.clone(),
+        role: None,
+        context_mode: ContextMode::Isolated,
+        title: Some("Child".to_string()),
+        created_at: Some(5),
+        resumed_at: None,
+    };
+    register_child_conversation(&jsonl.harness.store, &session, &conversation).await;
+
+    // Unrelated root progress cannot cover a child registration whose own record did not move.
+    assert_prepare_checkpoint_error(
+        &jsonl.harness,
+        &payload,
+        "child registration without independent recovery evidence",
+    )
+    .await;
+
+    let mut child_progress_history = child_history.clone();
+    child_progress_history.push(user_message("child progress", 20));
+    append_history(
+        &jsonl.harness.store,
+        &session,
+        &child,
+        &[user_message("child progress", 20)],
+    )
+    .await;
+    let mut child_progressed = child_record.clone();
+    child_progressed.history_binding = history_binding(&child_progress_history);
+    store_recovery(&jsonl.harness.store, &session, &child, &child_progressed).await;
+    let prepared = must_complete(participant(&jsonl.harness).prepare_restore(
+        &jsonl.harness.scope,
+        SESSION_STORE_CHECKPOINT_SCHEMA_VERSION,
+        &payload,
+    ))
+    .await
+    .expect("child registration with independent progress evidence accepted");
+    must_complete(participant(&jsonl.harness).apply_restore(&jsonl.harness.scope, prepared))
+        .await
+        .expect("apply registry evidence progress");
+}
+
+#[tokio::test]
+async fn jsonl_checkpoint_v3_rejects_unresolved_and_unsettled_tool_histories() {
+    let jsonl = setup_jsonl().await;
+    let session = SessionId::new("jsonl-v3-tool-suffix");
+    let meta = rich_meta(&session, 100);
+    create_session(&jsonl.harness.store, meta.clone()).await;
+    let root = AgentId::new(ROOT_AGENT);
+    let history = vec![
+        DialogMessage::system("system", 1),
+        user_message("user", 2),
+    ];
+    append_history(&jsonl.harness.store, &session, &root, &history).await;
+    let initial = agent_recovery(&session, &root, AgentLaunchKind::Root, None, 0, &history);
+    store_recovery(&jsonl.harness.store, &session, &root, &initial).await;
+    register_controller(&jsonl.harness, Arc::new(MockController::new(vec![meta])));
+    let payload = capture_payload(&jsonl.harness).await;
+
+    // An assistant tool-call batch without paired results is an unresolved suffix.
+    let call = assistant_message("calling tool", 3);
+    append_history(&jsonl.harness.store, &session, &root, &[call.clone()]).await;
+    let mut unpaired_history = history.clone();
+    unpaired_history.push(call);
+    let mut unpaired = initial.clone();
+    unpaired.history_binding = history_binding(&unpaired_history);
+    store_recovery(&jsonl.harness.store, &session, &root, &unpaired).await;
+    assert_prepare_checkpoint_error(
+        &jsonl.harness,
+        &payload,
+        "unpaired trailing tool call must fail progress verification",
+    )
+    .await;
+
+    // Paired results with an in-flight tool-dispatching phase are still unsettled.
+    let result = tool_message(4);
+    append_history(&jsonl.harness.store, &session, &root, &[result.clone()]).await;
+    let mut paired_history = unpaired_history.clone();
+    paired_history.push(result);
+    let anchor = TurnDisplayAnchor {
+        session_id: session.clone(),
+        agent_id: root.clone(),
+        turn_id: TurnId::new("turn-tool-dispatch"),
+        record_id: "record-tool-dispatch".to_string(),
+        root_record_id: "record-tool-dispatch".to_string(),
+        parent_record_id: None,
+        parent_agent_id: None,
+        kind: TurnDisplayAnchorKind::ExecutionInput,
+        root_reply_ordinal: None,
+    };
+    let mut dispatching = unpaired.clone();
+    dispatching.history_binding = history_binding(&paired_history);
+    dispatching.latest_request_anchor = Some(anchor.clone());
+    dispatching.phase = AgentRecoveryPhase::ToolDispatching;
+    store_recovery(&jsonl.harness.store, &session, &root, &dispatching).await;
+    assert_prepare_checkpoint_error(
+        &jsonl.harness,
+        &payload,
+        "tool-dispatching sidecar must not validate paired history progress",
+    )
+    .await;
+
+    // A settled committed boundary with paired history is accepted.
+    let mut committed = unpaired;
+    committed.history_binding = history_binding(&paired_history);
+    committed.latest_request_anchor = Some(anchor);
+    committed.phase = AgentRecoveryPhase::Committed;
+    store_recovery(&jsonl.harness.store, &session, &root, &committed).await;
+    let prepared = must_complete(participant(&jsonl.harness).prepare_restore(
+        &jsonl.harness.scope,
+        SESSION_STORE_CHECKPOINT_SCHEMA_VERSION,
+        &payload,
+    ))
+    .await
+    .expect("settled paired tool history with committed evidence accepted");
+    must_complete(participant(&jsonl.harness).apply_restore(&jsonl.harness.scope, prepared))
+        .await
+        .expect("apply settled tool history progress");
 }

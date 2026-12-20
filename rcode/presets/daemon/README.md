@@ -27,6 +27,8 @@ Before lifecycle initialization, the preset registers `PresetDefaults` with only
 
 Checkpoint preparation has a 30,000 ms deadline, separate from the 5,000 ms ordinary run-task shutdown timeout. A missing checkpoint backend fails startup with `CoreError::ServiceMissing`; initialization restores the newest complete generation before the daemon admits requests.
 
+Restoring a checkpoint never automatically retries interrupted turns or resumes children. Clients trigger explicit retry with `turn.retry` for an idle live session whose latest request is a proven interrupted request; it appends no duplicate user input and rejects ineligible targets without dispatch. Child conversations continue only through the model's `resume_subagent` tool under its original launch-kind switch. See the [lifecycle guide](../../../docs/guide/lifecycle.md), [daemon preset guide](../../../docs/presets/daemon.md), and [agent runtime documentation](../../../docs/configuration/agent-runtime.md#recovery-and-explicit-retry).
+
 ## Local encrypted vault
 
 The preset replaces the discovered zero-argument `rcode-vault` factory with `VaultExtension::new(home)` before engine initialization, using the process home (`HOME` on Unix, `USERPROFILE` on Windows). Startup registers the typed service without opening storage; the first vault operation uses one `redb` database at `~/.rcode/local/vault.db`. Existing provider `api_key` configuration is not imported or migrated.

@@ -13,18 +13,20 @@ use rcode_core::{
     InMemoryCheckpointBackend, QuiescePhase, Scope, ScopeFilter,
 };
 use rcode_protocol::{
-    keys, session_metadata_keys, AgentId, ChildConversation, CommandContext, CommandKind,
-    CommandOutput, CommandRegistry, DialogMessage, FinishReason, LlmEventStream,
-    LlmPromptCacheResponse, LlmPromptCacheStream, LlmProvider, LlmRequest, LlmResponse,
-    LlmStreamEvent, ModelFieldPatch, ModelSpec, OperationContext, OperationId, OperationIdIssuer,
-    OperationSource,
-    PluginProviderOwner, PromptCacheCandidate, PromptCacheContext, PromptCacheStreamCandidate,
-    ProviderRegistry,
-    SessionController, SessionId, SessionMeta, SessionModelPatch, SessionPromptCache, SessionStore,
-    StoreDeleteOutcome, StoreModelPatchOutcome, SubagentSpawner, ToolCallRequest, ToolCallResult,
+    keys, session_metadata_keys, AgentHistoryBinding, AgentId, AgentLaunchKind,
+    AgentMailboxSnapshot, AgentModelSettings, AgentRecovery, AgentRecoveryCeiling,
+    AgentRecoveryPhase, AgentRecoverySettings, AgentRetryState, ChildConversation,
+    CommandContext, CommandKind, CommandOutput, CommandRegistry, ContextMode, DialogMessage,
+    FinishReason, LlmEventStream, LlmPromptCacheResponse, LlmPromptCacheStream, LlmProvider,
+    LlmRequest, LlmResponse, LlmStreamEvent, ModelFieldPatch, ModelSpec, OperationContext,
+    OperationId, OperationIdIssuer, OperationSource, PluginProviderOwner, PromptCacheCandidate,
+    PromptCacheContext, PromptCacheStreamCandidate, ProviderRegistry, SessionController, SessionId,
+    SessionMeta, SessionModelPatch, SessionPromptCache, SessionStore, StoreDeleteOutcome,
+    StoreModelPatchOutcome, SubagentResume, SubagentSpawner, ToolCallRequest, ToolCallResult,
     ToolExecutor, ToolRegistry, TokenUsage, TurnId, TurnMetricsRecord, TurnMetricsSummary,
     TurnMetricsTotals, TurnSubmittedEvent,
 };
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -464,7 +466,6 @@ pub fn subagent_spec(task: &str, context_mode: rcode_protocol::ContextMode) -> r
         name: None,
         task: task.to_string(),
         system_prompt_override: None,
-        resume_agent_id: None,
         role: None,
         context_mode,
         provider_override: None,
@@ -474,6 +475,82 @@ pub fn subagent_spec(task: &str, context_mode: rcode_protocol::ContextMode) -> r
         thinking_level: None,
         timeout_ms: None,
         extra: serde_json::Map::new(),
+    }
+}
+
+/// Computes the exact executable history binding for test-seeded recovery records.
+pub fn history_binding_for(messages: &[DialogMessage]) -> AgentHistoryBinding {
+    let bytes = rcode_protocol::agent_history_binding_bytes(messages)
+        .expect("history binding preimage");
+    let digest = Sha256::digest(&bytes);
+    let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+    AgentHistoryBinding::new(messages.len() as u64, hex).expect("valid history binding")
+}
+
+/// Builds a valid Direct-launch child recovery record with default test model settings.
+pub fn direct_child_recovery(
+    session_id: &SessionId,
+    child_agent_id: &AgentId,
+    parent_agent_id: &AgentId,
+    role: Option<String>,
+    context_mode: ContextMode,
+    history: &[DialogMessage],
+) -> AgentRecovery {
+    AgentRecovery {
+        version: rcode_protocol::AGENT_RECOVERY_VERSION,
+        session_id: session_id.clone(),
+        agent_id: child_agent_id.clone(),
+        launch_kind: AgentLaunchKind::Direct,
+        parent_agent_id: Some(parent_agent_id.clone()),
+        depth: 1,
+        context_mode,
+        role,
+        settings: AgentRecoverySettings {
+            system_prompt: None,
+            models: AgentModelSettings {
+                candidates: vec![ModelSpec {
+                    provider: "fake".to_string(),
+                    model: "gpt-4o-mini".to_string(),
+                    thinking_level: None,
+                }],
+            },
+            temperature: None,
+            max_tokens: None,
+            request_timeout_ms: 120_000,
+            max_retries: 2,
+            tool_batch_timeout_ms: 120_000,
+        },
+        ceiling: AgentRecoveryCeiling {
+            allowed_tools: None,
+            max_iterations: 8,
+            timeout_ms: None,
+            workspace_policy: None,
+        },
+        mailbox: AgentMailboxSnapshot {
+            capacity: 32,
+            unread: Vec::new(),
+        },
+        shared_artifacts: Default::default(),
+        latest_request_anchor: None,
+        history_binding: history_binding_for(history),
+        phase: AgentRecoveryPhase::Idle,
+        retry: AgentRetryState {
+            remaining_budget: 0,
+            remaining_iterations: 8,
+            eligible: false,
+            block_reason: None,
+            provenance: None,
+        },
+        terminal_outcome: None,
+    }
+}
+
+pub fn direct_resume(agent_id: AgentId, task: Option<&str>) -> SubagentResume {
+    SubagentResume {
+        agent_id,
+        task: task.map(str::to_string),
+        allow_builtin: false,
+        allow_custom: false,
     }
 }
 
@@ -570,11 +647,14 @@ struct StoreInner {
     sessions: Mutex<HashMap<SessionId, SessionMeta>>,
     messages: Mutex<HashMap<(SessionId, AgentId), Vec<DialogMessage>>>,
     children: Mutex<HashMap<(SessionId, AgentId), ChildConversation>>,
+    recoveries: Mutex<HashMap<(SessionId, AgentId), AgentRecovery>>,
     turn_metrics: Mutex<HashMap<SessionId, Vec<TurnMetricsRecord>>>,
     prompt_caches: Mutex<HashMap<(SessionId, AgentId), Vec<SessionPromptCache>>>,
     prompt_cache_load_gate: Mutex<Option<(Gate, Gate, Gate)>>,
     prompt_cache_load_error: Mutex<Option<String>>,
     prompt_cache_store_error: Mutex<Option<String>>,
+    recovery_store_gate: Mutex<Option<(AgentId, Gate, Gate)>>,
+    recovery_store_error: Mutex<Option<(AgentId, String)>>,
     metrics_unsupported: AtomicBool,
     metrics_error: Mutex<Option<String>>,
     metrics_read_error: Mutex<Option<String>>,
@@ -633,6 +713,58 @@ impl MemoryStore {
             .unwrap()
             .get(&(session.clone(), child_agent_id.clone()))
             .cloned()
+    }
+    pub fn seed_agent_recovery(
+        &self,
+        session: &SessionId,
+        agent_id: &AgentId,
+        recovery: AgentRecovery,
+    ) {
+        self.inner
+            .recoveries
+            .lock()
+            .unwrap()
+            .insert((session.clone(), agent_id.clone()), recovery);
+    }
+    pub fn agent_recovery(
+        &self,
+        session: &SessionId,
+        agent_id: &AgentId,
+    ) -> Option<AgentRecovery> {
+        self.inner
+            .recoveries
+            .lock()
+            .unwrap()
+            .get(&(session.clone(), agent_id.clone()))
+            .cloned()
+    }
+    pub fn gate_recovery_store(&self, agent_id: &AgentId, entered: Gate, release: Gate) {
+        *self.inner.recovery_store_gate.lock().unwrap() =
+            Some((agent_id.clone(), entered, release));
+    }
+    pub fn set_recovery_store_error(&self, agent_id: &AgentId, message: Option<String>) {
+        *self.inner.recovery_store_error.lock().unwrap() =
+            message.map(|message| (agent_id.clone(), message));
+    }
+    /// Seeds a valid Direct child recovery record matching the child's stored history.
+    pub fn seed_direct_child_recovery(
+        &self,
+        session: &SessionId,
+        child_agent_id: &AgentId,
+        parent_agent_id: &AgentId,
+        role: Option<String>,
+        context_mode: ContextMode,
+    ) {
+        let history = self.messages(session, child_agent_id);
+        let recovery = direct_child_recovery(
+            session,
+            child_agent_id,
+            parent_agent_id,
+            role,
+            context_mode,
+            &history,
+        );
+        self.seed_agent_recovery(session, child_agent_id, recovery);
     }
     pub fn seed_messages(
         &self,
@@ -1025,6 +1157,11 @@ impl SessionStore for MemoryStore {
                 .lock()
                 .unwrap()
                 .remove(session_id);
+            self.inner
+                .recoveries
+                .lock()
+                .unwrap()
+                .retain(|(stored_session, _), _| stored_session != session_id);
             self.inner
                 .prompt_caches
                 .lock()
@@ -1439,6 +1576,57 @@ impl rcode_protocol::SessionLease for MemoryLease {
             left.child_agent_id.0.cmp(&right.child_agent_id.0)
         });
         Ok(Some(registrations))
+    }
+
+    async fn load_agent_recovery(
+        &self,
+        agent_id: &AgentId,
+    ) -> CoreResult<Option<AgentRecovery>> {
+        self.ensure_active()?;
+        self.record("load_recovery", agent_id);
+        Ok(self
+            .inner
+            .recoveries
+            .lock()
+            .unwrap()
+            .get(&(self.session_id.clone(), agent_id.clone()))
+            .cloned())
+    }
+
+    async fn store_agent_recovery(
+        &self,
+        agent_id: &AgentId,
+        recovery: &AgentRecovery,
+    ) -> CoreResult<bool> {
+        self.ensure_active()?;
+        self.record("store_recovery", agent_id);
+        let gate = {
+            let mut slot = self.inner.recovery_store_gate.lock().unwrap();
+            match slot.as_ref() {
+                Some((target, _, _)) if target == agent_id => slot.take(),
+                _ => None,
+            }
+        };
+        if let Some((_, entered, release)) = gate {
+            entered.open();
+            release.wait().await;
+        }
+        let failure = {
+            let slot = self.inner.recovery_store_error.lock().unwrap();
+            slot.as_ref()
+                .filter(|(target, _)| target == agent_id)
+                .map(|(_, message)| store_external(message.clone()))
+        };
+        if let Some(error) = failure {
+            return Err(error);
+        }
+        recovery.validate_for(&self.session_id, agent_id)?;
+        self.inner
+            .recoveries
+            .lock()
+            .unwrap()
+            .insert((self.session_id.clone(), agent_id.clone()), recovery.clone());
+        Ok(true)
     }
 
     async fn release(&self) -> CoreResult<()> {

@@ -14,7 +14,7 @@ use crate::config::{read_section, CONFIG_NAMESPACE};
 use crate::history::History;
 #[cfg(feature = "tui")]
 use crate::local_state::LocalState;
-use crate::state::{lock, new_turn_id, CliState};
+use crate::state::{lock, new_turn_id, CliState, RetryHandoff};
 #[cfg(feature = "tui")]
 use crate::status::project_tui_status;
 use crate::surface::{
@@ -22,8 +22,8 @@ use crate::surface::{
 };
 use crate::FRONTEND_SOURCE;
 use rcode_core::{
-    ConfigResolutionContext, ConfigSnapshot, CoreError, CoreResult, HookOutcome,
-    InterruptSignalPayload, Scope, ScopeId, HOOK_SIGNAL_INTERRUPT,
+    ConfigResolutionContext, ConfigSnapshot, CoreError, CoreResult, EventReceiver, HookOutcome,
+    InterruptSignalPayload, Scope, ScopeFilter, ScopeId, HOOK_SIGNAL_INTERRUPT,
 };
 use rcode_protocol::hooks;
 #[cfg(feature = "tui")]
@@ -39,10 +39,10 @@ use rcode_protocol::{
     CommandRegistry, FrontendOutputDisplayEvent, FrontendOutputHookPayload, ModelFieldPatch,
     ModelSpec, OperationContext, OperationId, OperationIdIssuer, OperationReloader,
     PreparedCommand, Presentation, ReloadTerminalEvent, ReloadTerminalObserver,
-    ReloadTerminalStatus, SafeReloadFailure, SessionController, SessionId,
-    SessionMeta, SessionModelPatch, SessionStore, ToolPresentation, ToolPresentationDetail,
-    ToolPresentationMode, ToolPresentationStatus, TurnCompletionStatus, TurnId,
-    TurnSubmittedEvent,
+    ReloadTerminalStatus, SafeReloadFailure, SessionController, SessionId, SessionMeta,
+    SessionModelPatch, SessionStore, StatusBarUpdatedEvent, ToolPresentation,
+    ToolPresentationDetail, ToolPresentationMode, ToolPresentationStatus,
+    TurnCompletionStatus, TurnId, TurnStartedEvent, TurnSubmittedEvent,
     SubagentSummary, SubagentView, TOOL_PRESENTATION_DETAIL_MAX_LIMIT,
     TOOL_PRESENTATION_PAGE_MAX_LIMIT,
 };
@@ -65,6 +65,8 @@ const MODEL_USAGE: &str = "usage: /model [ls [<provider> | --all] | refresh [<pr
 
 #[cfg(feature = "tui")]
 const THINKING_USAGE: &str = "usage: /thinking [on|off]";
+#[cfg(feature = "tui")]
+const TOOL_ANIMATION_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// Legacy answer identity retained for error-notice counterpart matching.
 type AnswerKey = (SessionId, AgentId, TurnId);
@@ -264,13 +266,234 @@ enum LineOutcome {
     Exit,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OwnerPromptReadiness {
+    Ready,
+    Busy,
+}
+
+struct RetryOutcome {
+    session_id: SessionId,
+    turn_id: TurnId,
+    operation_id: OperationId,
+    result: CoreResult<()>,
+}
+
+/// Attempts to cancel the exact CLI-issued retry turn through the controller.
+async fn cancel_retry_turn(
+    controller: &dyn SessionController,
+    issuer: &OperationIdIssuer,
+    source: OperationSource,
+    session_id: &SessionId,
+    turn_id: &TurnId,
+) -> bool {
+    let Ok(operation_id) = issuer.issue() else {
+        return false;
+    };
+    let operation = OperationContext::new(operation_id).with_source(source);
+    matches!(
+        controller
+            .cancel_turn(operation, session_id, Some(turn_id))
+            .await,
+        Ok(result) if result.outcome.accepted
+    )
+}
+
+/// Resolves once the interrupt hook (or pre-handoff check) requested cancellation.
+async fn wait_for_retry_cancel_requested(
+    state: &Arc<Mutex<CliState>>,
+    turn_id: &TurnId,
+    cancel_notify: &tokio::sync::Notify,
+) {
+    loop {
+        let notified = cancel_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let requested = {
+            let state = lock(state);
+            match state.retry_handoffs.get(turn_id) {
+                Some(handoff) => Some(handoff.cancel_requested),
+                None => None,
+            }
+        };
+        match requested {
+            Some(false) => {}
+            Some(true) | None => return,
+        }
+        notified.await;
+    }
+}
+
+type RetryStartedReceiver = EventReceiver<TurnStartedEvent>;
+type RetryStatusReceiver = EventReceiver<StatusBarUpdatedEvent>;
+
+async fn next_started_retry_signal(
+    receiver: &mut Option<RetryStartedReceiver>,
+    session_id: &SessionId,
+    turn_id: &TurnId,
+) -> bool {
+    let Some(inner) = receiver.as_mut() else {
+        return std::future::pending::<bool>().await;
+    };
+    let closed = loop {
+        match inner.recv().await {
+            Some(envelope)
+                if &envelope.payload.session_id == session_id
+                    && &envelope.payload.turn_id == turn_id =>
+            {
+                break false;
+            }
+            Some(_) => continue,
+            None => break true,
+        }
+    };
+    if closed {
+        *receiver = None;
+        return false;
+    }
+    true
+}
+
+async fn next_status_retry_signal(
+    receiver: &mut Option<RetryStatusReceiver>,
+    session_id: &SessionId,
+) -> bool {
+    let Some(inner) = receiver.as_mut() else {
+        return std::future::pending::<bool>().await;
+    };
+    let closed = loop {
+        match inner.recv().await {
+            Some(envelope)
+                if envelope.payload.session_id.as_ref() == Some(session_id)
+                    && envelope.payload.key.as_deref() == Some("session_state") =>
+            {
+                break false;
+            }
+            Some(_) => continue,
+            None => break true,
+        }
+    };
+    if closed {
+        *receiver = None;
+        return false;
+    }
+    true
+}
+
+async fn wait_for_retry_handoff_signal(
+    started: &mut Option<RetryStartedReceiver>,
+    status: &mut Option<RetryStatusReceiver>,
+    session_id: &SessionId,
+    turn_id: &TurnId,
+) -> bool {
+    loop {
+        if started.is_none() && status.is_none() {
+            return false;
+        }
+        tokio::select! {
+            biased;
+            matched = next_started_retry_signal(started, session_id, turn_id) => {
+                if matched {
+                    return true;
+                }
+            }
+            matched = next_status_retry_signal(status, session_id) => {
+                if matched {
+                    return true;
+                }
+            }
+        }
+    }
+}
+
+/// Runs one CLI-originated retry handoff, carrying any pending cancellation across the
+/// controller reservation boundary and releasing the retained producer permit on settlement.
+async fn run_retry_worker(
+    scope: Scope,
+    controller: Arc<dyn SessionController>,
+    issuer: Arc<OperationIdIssuer>,
+    source: OperationSource,
+    state: Arc<Mutex<CliState>>,
+    operation: OperationContext,
+    session_id: SessionId,
+    turn_id: TurnId,
+    cancel_notify: Arc<tokio::sync::Notify>,
+) -> CoreResult<()> {
+    let bus = scope.event_bus();
+    let mut started = bus
+        .subscribe(&topics::SESSION_TURN_STARTED, ScopeFilter::All)
+        .ok();
+    let mut status = bus
+        .subscribe(&topics::STATUS_BAR_UPDATED, ScopeFilter::All)
+        .ok();
+    let future = controller.retry_turn(
+        operation,
+        &session_id,
+        turn_id.clone(),
+        FRONTEND_SOURCE.to_string(),
+    );
+    tokio::pin!(future);
+    let mut cancel_requested = false;
+    let mut cancel_accepted = false;
+    let result = loop {
+        if !cancel_requested {
+            tokio::select! {
+                biased;
+                result = &mut future => break result.map(|_| ()),
+                _ = wait_for_retry_cancel_requested(&state, &turn_id, &cancel_notify) => {
+                    cancel_requested = true;
+                }
+            }
+            continue;
+        }
+        if !cancel_accepted {
+            if cancel_retry_turn(
+                controller.as_ref(),
+                &issuer,
+                source,
+                &session_id,
+                &turn_id,
+            )
+            .await
+            {
+                cancel_accepted = true;
+                continue;
+            }
+            tokio::select! {
+                biased;
+                result = &mut future => break result.map(|_| ()),
+                matched = wait_for_retry_handoff_signal(
+                    &mut started,
+                    &mut status,
+                    &session_id,
+                    &turn_id,
+                ) => {
+                    if !matched {
+                        break future.await.map(|_| ());
+                    }
+                }
+            }
+        } else {
+            break future.await.map(|_| ());
+        }
+    };
+    let handoff = {
+        let mut state = lock(&state);
+        state.retry_handoffs.remove(&turn_id)
+    };
+    drop(handoff);
+    result
+}
+
 enum Step {
     Cancelled,
     IngressClosed,
     ConfigChanged(bool),
     Event(CoreResult<Option<SequencedBusEvent>>),
+    RetryCompleted(Option<RetryOutcome>),
     Input(CoreResult<Option<InputEvent>>),
     ModelCatalogChanged,
+    ToolAnimationTick,
     #[cfg(feature = "tui")]
     SummaryHydration(Option<SummaryHydrationResult>),
     #[cfg(feature = "tui")]
@@ -344,6 +567,38 @@ fn sort_subagent_summaries(children: &mut [SubagentSummary]) {
             .or(right.created_at)
             .cmp(&left.resumed_at.or(left.created_at))
     });
+}
+
+#[cfg(feature = "tui")]
+fn next_running_subagent(
+    summaries: &[SubagentSummary],
+    selected: Option<&AgentId>,
+    backwards: bool,
+) -> Option<AgentId> {
+    let len = summaries.len();
+    if len == 0 {
+        return None;
+    }
+    let current = selected.and_then(|selected| {
+        summaries
+            .iter()
+            .position(|child| &child.child_agent_id == selected)
+    });
+    let target = |index: usize| {
+        let child = &summaries[index];
+        child.running && selected != Some(&child.child_agent_id)
+    };
+    let index = match (current, backwards) {
+        (Some(index), false) => (1..=len)
+            .map(|step| (index + step) % len)
+            .find(|&index| target(index)),
+        (Some(index), true) => (1..=len)
+            .map(|step| (index + len - step) % len)
+            .find(|&index| target(index)),
+        (None, false) => (0..len).find(|&index| target(index)),
+        (None, true) => (0..len).rev().find(|&index| target(index)),
+    }?;
+    Some(summaries[index].child_agent_id.clone())
 }
 
 async fn load_subagent_hydration(
@@ -713,6 +968,8 @@ pub(crate) struct Ui {
     #[cfg(feature = "tui")]
     subagent_recheck_at: Option<tokio::time::Instant>,
     #[cfg(feature = "tui")]
+    tool_animation_deadline: Option<tokio::time::Instant>,
+    #[cfg(feature = "tui")]
     subagent_inspector_open: bool,
     #[cfg(feature = "tui")]
     subagent_selected: Option<AgentId>,
@@ -731,6 +988,11 @@ pub(crate) struct Ui {
     #[cfg(feature = "tui")]
     subagent_results_open: bool,
 
+    retry_completion_tx: tokio::sync::mpsc::UnboundedSender<RetryOutcome>,
+    retry_completions: tokio::sync::mpsc::UnboundedReceiver<RetryOutcome>,
+    retry_in_flight: usize,
+    /// Focused sessions whose terminal event arrived before the owner confirmed worker idle.
+    awaiting_owner_idle: HashSet<SessionId>,
     command_caller: CommandCaller,
     pending_confirmation: Option<ArmedCommandConfirmation>,
     next_confirmation_generation: Option<u64>,
@@ -823,6 +1085,35 @@ pub(crate) struct Ui {
 }
 
 impl Ui {
+    #[cfg(feature = "tui")]
+    fn tool_animation_deadline(&mut self) -> Option<tokio::time::Instant> {
+        if !self.surface.tool_animation_active() {
+            self.tool_animation_deadline = None;
+            return None;
+        }
+        Some(
+            *self
+                .tool_animation_deadline
+                .get_or_insert_with(|| {
+                    tokio::time::Instant::now() + TOOL_ANIMATION_INTERVAL
+                }),
+        )
+    }
+
+    #[cfg(feature = "tui")]
+    fn tick_tool_animation(&mut self) -> CoreResult<()> {
+        let now = tokio::time::Instant::now();
+        let next = self
+            .tool_animation_deadline
+            .and_then(|deadline| {
+                let next = deadline + TOOL_ANIMATION_INTERVAL;
+                (next > now).then_some(next)
+            })
+            .unwrap_or(now + TOOL_ANIMATION_INTERVAL);
+        self.tool_animation_deadline = Some(next);
+        self.surface.tick_tool_animation()
+    }
+
     fn active_surface_is_tui(surface: &dyn Surface) -> bool {
         #[cfg(feature = "tui")]
         {
@@ -920,6 +1211,7 @@ impl Ui {
         let command_registry = scope
             .service::<CommandRegistry>()
             .unwrap_or_else(|| Arc::new(CommandRegistry::new()));
+        let (retry_completion_tx, retry_completions) = tokio::sync::mpsc::unbounded_channel();
         let command_view =
             crate::commands::command_view(Some(command_registry.as_ref()), tui);
         #[cfg(feature = "tui")]
@@ -961,6 +1253,10 @@ impl Ui {
             model_catalog_wake_rx,
 
             command_registry,
+            retry_completion_tx,
+            retry_completions,
+            retry_in_flight: 0,
+            awaiting_owner_idle: HashSet::new(),
             command_caller: CommandCaller::with_source(operation_source),
             pending_confirmation: None,
             next_confirmation_generation: Some(1),
@@ -1009,6 +1305,8 @@ impl Ui {
             subagent_applied_revision: 0,
             #[cfg(feature = "tui")]
             subagent_recheck_at: None,
+            #[cfg(feature = "tui")]
+            tool_animation_deadline: None,
             #[cfg(feature = "tui")]
             subagent_inspector_open: false,
             #[cfg(feature = "tui")]
@@ -1148,6 +1446,19 @@ impl Ui {
             let accepts_input = ingress_open
                 && (self.focused_is_idle() || self.surface.accepts_input_while_busy());
             #[cfg(feature = "tui")]
+            let tool_animation_tick = {
+                let deadline = self.tool_animation_deadline();
+                async move {
+                    if let Some(deadline) = deadline {
+                        tokio::time::sleep_until(deadline).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                }
+            };
+            #[cfg(not(feature = "tui"))]
+            let tool_animation_tick = std::future::pending::<()>();
+            #[cfg(feature = "tui")]
             let summary_hydration_enabled =
                 self.summary_hydration_pending && self.summary_hydration_results_open;
             #[cfg(feature = "tui")]
@@ -1207,6 +1518,7 @@ impl Ui {
             };
             #[cfg(not(feature = "tui"))]
             let subagent_recheck = std::future::pending::<()>();
+            let retry_worker_active = self.retry_in_flight > 0;
             let step = tokio::select! {
                 biased;
                 _ = self.scope.cancellation().cancelled() => Step::Cancelled,
@@ -1218,7 +1530,11 @@ impl Ui {
                     Step::SubagentHydration(changed)
                 },
                 _ = subagent_recheck => Step::SubagentRecheck,
+                _ = tool_animation_tick => Step::ToolAnimationTick,
                 event = self.events.next() => Step::Event(event),
+                outcome = self.retry_completions.recv(), if retry_worker_active => {
+                    Step::RetryCompleted(outcome)
+                },
                 catalog_wake = model_catalog_wake => {
                     if catalog_wake.is_some() {
                         Step::ModelCatalogChanged
@@ -1248,6 +1564,13 @@ impl Ui {
                 Step::Event(result) => {
                     let Some(sequenced) = result? else { break };
                     self.handle_event_from_loop(sequenced).await?;
+                }
+                Step::RetryCompleted(Some(outcome)) => {
+                    self.retry_in_flight = self.retry_in_flight.saturating_sub(1);
+                    self.handle_retry_outcome(outcome).await?;
+                }
+                Step::RetryCompleted(None) => {
+                    self.retry_in_flight = 0;
                 }
                 Step::Input(result) => {
                     let Some(input) = result? else {
@@ -1307,6 +1630,10 @@ impl Ui {
                     #[cfg(feature = "tui")]
                     self.recheck_running_subagents();
                     self.sync()?;
+                }
+                Step::ToolAnimationTick => {
+                    #[cfg(feature = "tui")]
+                    self.tick_tool_animation()?;
                 }
             }
         }
@@ -1493,6 +1820,8 @@ impl Ui {
                     };
                     self.surface.seed_session_history(session_id, &messages).await?;
                 }
+                self.hydrate_active_replayed_tool_intervals(session_id)
+                    .await;
                 self.seeded_history.insert(session_id.clone());
                 return Ok(());
             }
@@ -1518,6 +1847,43 @@ impl Ui {
             self.sync()?;
         }
         Ok(())
+    }
+
+    /// Hydrates retained replayed tool blocks with exact live-only intervals provided by the
+    /// controller's projected tool snapshots.
+    #[cfg(feature = "tui")]
+    async fn hydrate_active_replayed_tool_intervals(&mut self, session_id: &SessionId) {
+        if !self.live_session_scopes.contains_key(session_id) {
+            return;
+        }
+        match self.load_tool_presentations(session_id).await {
+            Ok(Some(presentations)) => {
+                let active = presentations
+                    .into_iter()
+                    .filter(|presentation| presentation.turn_interval.is_some())
+                    .collect::<Vec<_>>();
+                if active.is_empty() {
+                    return;
+                }
+                if let Err(error) = self
+                    .surface
+                    .hydrate_tool_interval_presentations(session_id, &active)
+                    .await
+                {
+                    tracing::debug!(
+                        %error,
+                        "unable to hydrate active replayed tool intervals"
+                    );
+                }
+            }
+            Ok(None) => {}
+            Err(error) => {
+                tracing::debug!(
+                    %error,
+                    "unable to load active replayed tool presentations"
+                );
+            }
+        }
     }
 
     /// Loads every body-free root tool presentation summary page for one session.
@@ -1800,24 +2166,16 @@ impl Ui {
 
     #[cfg(feature = "tui")]
     fn cycle_subagent_inspector(&mut self, backwards: bool) {
-        if !self.subagent_inspector_open || self.subagent_summaries.is_empty() {
+        if !self.subagent_inspector_open {
             return;
         }
-        let current_index = self
-            .subagent_selected
-            .as_ref()
-            .and_then(|selected| {
-                self.subagent_summaries
-                    .iter()
-                    .position(|child| &child.child_agent_id == selected)
-            });
-        let len = self.subagent_summaries.len();
-        let next_index = if backwards {
-            current_index.map_or(len - 1, |index| (index + len - 1) % len)
-        } else {
-            current_index.map_or(0, |index| (index + 1) % len)
+        let Some(child_agent_id) = next_running_subagent(
+            &self.subagent_summaries,
+            self.subagent_selected.as_ref(),
+            backwards,
+        ) else {
+            return;
         };
-        let child_agent_id = self.subagent_summaries[next_index].child_agent_id.clone();
         if self.subagent_selected.as_ref() == Some(&child_agent_id) {
             return;
         }
@@ -2592,9 +2950,48 @@ impl Ui {
             Some(session_id) => {
                 !state.active_turns.contains_key(session_id)
                     && !state.busy.contains(session_id)
+                    && !self.awaiting_owner_idle.contains(session_id)
             }
             None => true,
         }
+    }
+
+    /// Queries the live owner for prompt readiness. A controller that cannot report live
+    /// status keeps the existing event-derived behavior instead of blocking prompt display.
+    async fn owner_prompt_readiness(&mut self, session_id: &SessionId) -> OwnerPromptReadiness {
+        let Some(controller) = self.scope.service::<dyn SessionController>() else {
+            return OwnerPromptReadiness::Ready;
+        };
+        match controller.read_live_session_status(session_id, false).await {
+            Ok(Some(status)) if status.busy || status.turn_active => OwnerPromptReadiness::Busy,
+            Ok(Some(_)) | Ok(None) => OwnerPromptReadiness::Ready,
+            Err(error) => {
+                tracing::debug!(
+                    %error,
+                    session = %session_id.0,
+                    "live session status unavailable for prompt readiness"
+                );
+                OwnerPromptReadiness::Ready
+            }
+        }
+    }
+
+    /// Reopens the prompt only after the session owner confirms it can admit new work.
+    async fn show_prompt_when_owner_ready(&mut self) -> CoreResult<()> {
+        let Some(session_id) = lock(&self.state).focused.clone() else {
+            self.show_prompt().await?;
+            return Ok(());
+        };
+        match self.owner_prompt_readiness(&session_id).await {
+            OwnerPromptReadiness::Ready => {
+                self.awaiting_owner_idle.remove(&session_id);
+                self.show_prompt().await?;
+            }
+            OwnerPromptReadiness::Busy => {
+                self.awaiting_owner_idle.insert(session_id);
+            }
+        }
+        Ok(())
     }
 
     fn is_focused(&self, session_id: &SessionId) -> bool {
@@ -4367,6 +4764,7 @@ impl Ui {
                     }
                     known
                 };
+                self.awaiting_owner_idle.remove(&session_id);
                 if focus_was_closed {
                     #[cfg(feature = "tui")]
                     self.tool_summaries.clear();
@@ -4440,6 +4838,7 @@ impl Ui {
                         state.focused = None;
                     }
                 }
+                self.awaiting_owner_idle.remove(&session_id);
                 if focus_was_deleted {
                     #[cfg(feature = "tui")]
                     self.tool_summaries.clear();
@@ -4696,7 +5095,16 @@ impl Ui {
                     parent_scope,
                     session_scope,
                 );
-                lock(&self.state).busy.insert(payload.session_id.clone());
+                self.awaiting_owner_idle.remove(&payload.session_id);
+                let released_permit = {
+                    let mut state = lock(&self.state);
+                    state.busy.insert(payload.session_id.clone());
+                    state
+                        .retry_handoffs
+                        .get_mut(&payload.turn_id)
+                        .and_then(|handoff| handoff.permit.take())
+                };
+                drop(released_permit);
                 Ok(false)
             }
             BusEvent::StatusBarUpdated { payload, scope_id: status_scope_id } => {
@@ -4713,7 +5121,18 @@ impl Ui {
                     }
                 }
                 #[cfg(not(feature = "tui"))]
-                let _ = (payload, status_scope_id);
+                let _ = status_scope_id;
+                if payload.key.as_deref() == Some("session_state") {
+                    if let Some(session_id) = payload.session_id.as_ref() {
+                        if self.awaiting_owner_idle.contains(session_id)
+                            && self.owner_prompt_readiness(session_id).await
+                                == OwnerPromptReadiness::Ready
+                        {
+                            self.awaiting_owner_idle.remove(session_id);
+                            return Ok(self.is_focused(session_id));
+                        }
+                    }
+                }
                 Ok(false)
             }
             BusEvent::LlmChunk(payload) => {
@@ -4938,7 +5357,9 @@ impl Ui {
                         {
                             if let Some(anchor) =
                                 payload.message.turn_display_anchor().filter(|anchor| {
-                                    anchor.kind == TurnDisplayAnchorKind::FinalReply
+                                    payload.message.tool_calls.is_empty()
+                                        && !payload.message.content.is_empty()
+                                        && anchor.kind == TurnDisplayAnchorKind::FinalReply
                                         && anchor.session_id == origin.session_id
                                         && anchor.agent_id == origin.agent_id
                                         && anchor.turn_id == origin.turn_id
@@ -5188,7 +5609,7 @@ impl Ui {
             }
         }
         if wrote && !self.focused_stream_open() && self.focused_is_idle() {
-            self.show_prompt().await?;
+            self.show_prompt_when_owner_ready().await?;
         }
         if !activity_completed {
             self.sync()?;
@@ -5426,7 +5847,7 @@ impl Ui {
             }
         }
         if self.focused_is_idle() {
-            self.show_prompt().await?;
+            self.show_prompt_when_owner_ready().await?;
         }
         Ok(())
     }
@@ -5457,7 +5878,7 @@ impl Ui {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             if self.focused_is_idle() {
-                self.show_prompt().await?;
+                self.show_prompt_when_owner_ready().await?;
             }
             return Ok(LineOutcome::Continue);
         }
@@ -5466,7 +5887,7 @@ impl Ui {
             self.refresh_command_view()?;
         }
         let private_local = command_name.as_ref().is_some_and(|classification| {
-            matches!(classification.decoded_name.as_str(), "/subagent" | "/tools")
+            matches!(classification.decoded_name.as_str(), "/subagent" | "/tools" | "/retry")
         });
         let caller_prefix = command_name.as_ref().is_some_and(|classification| {
             classification.ambiguous
@@ -5633,7 +6054,7 @@ impl Ui {
             }
             Command::Empty => {
                 if self.focused_is_idle() {
-                    self.show_prompt().await?;
+                    self.show_prompt_when_owner_ready().await?;
                 }
                 Ok(LineOutcome::Continue)
             }
@@ -5656,7 +6077,7 @@ impl Ui {
                 None if invocation.arguments.is_empty() => CommandKind::Query,
                 None => CommandKind::Action,
             },
-            "/exit" | "/thinking" | "/new" | "/reload" => CommandKind::Action,
+            "/exit" | "/thinking" | "/new" | "/reload" | "/retry" => CommandKind::Action,
 
             _ => CommandKind::Query,
         }
@@ -5726,6 +6147,7 @@ impl Ui {
             Output(CoreResult<CallerCommandResult>),
             ConfigChanged(bool),
             Event(CoreResult<Option<SequencedBusEvent>>),
+            ToolAnimationTick,
             #[cfg(feature = "tui")]
             SummaryHydration(Option<SummaryHydrationResult>),
             #[cfg(feature = "tui")]
@@ -5741,6 +6163,19 @@ impl Ui {
             let execution = registry.execute_caller(&scope, &mut caller, &context, prepared);
             tokio::pin!(execution);
             loop {
+                #[cfg(feature = "tui")]
+                let tool_animation_tick = {
+                    let deadline = self.tool_animation_deadline();
+                    async move {
+                        if let Some(deadline) = deadline {
+                            tokio::time::sleep_until(deadline).await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    }
+                };
+                #[cfg(not(feature = "tui"))]
+                let tool_animation_tick = std::future::pending::<()>();
                 #[cfg(feature = "tui")]
                 let summary_hydration_enabled =
                     self.summary_hydration_pending && self.summary_hydration_results_open;
@@ -5782,6 +6217,7 @@ impl Ui {
                     }
                     event = self.events.next(), if event_stream_open => WaitStep::Event(event),
                     status = status_hydration, if status_hydration_enabled => status,
+                    _ = tool_animation_tick => WaitStep::ToolAnimationTick,
                 };
                 match step {
                     WaitStep::Output(output) => break output,
@@ -5821,6 +6257,14 @@ impl Ui {
                             service_error = Some(error);
                         }
                         event_stream_open = false;
+                    }
+                    WaitStep::ToolAnimationTick => {
+                        #[cfg(feature = "tui")]
+                        if let Err(error) = self.tick_tool_animation() {
+                            if service_error.is_none() {
+                                service_error = Some(error);
+                            }
+                        }
                     }
                     #[cfg(feature = "tui")]
                     WaitStep::SummaryHydration(Some(result)) => {
@@ -6513,6 +6957,10 @@ impl Ui {
         invocation: CommandInvocation,
         kind: CommandKind,
     ) -> CoreResult<LineOutcome> {
+        if invocation.command_name == "/retry" {
+            debug_assert_eq!(kind, CommandKind::Action);
+            return self.dispatch_retry_command().await;
+        }
         if invocation.command_name == "/subagent" {
             return self
                 .dispatch_subagent_command(command_argument(&invocation, "child_agent_id"))
@@ -6662,15 +7110,140 @@ impl Ui {
             return Ok(());
         }
         if wrote && !self.focused_stream_open() && self.focused_is_idle() {
-            self.show_prompt().await?;
+            self.show_prompt_when_owner_ready().await?;
         }
         self.sync()
+    }
+
+    /// Retries the focused live session through the controller without creating or attaching
+    /// sessions, leaving the run loop responsive to input, events, streams, and cancellation
+    /// (`CLI-API-03`).
+    async fn dispatch_retry_command(&mut self) -> CoreResult<LineOutcome> {
+        let Some(session_id) = lock(&self.state).focused.clone() else {
+            self.write_private_retry_feedback("no focused session").await?;
+            return Ok(LineOutcome::Continue);
+        };
+        if self.stored_only_sessions.contains(&session_id) || !self.is_known_session(&session_id) {
+            self.write_private_retry_feedback("no focused live session").await?;
+            return Ok(LineOutcome::Continue);
+        }
+        if !self.focused_is_idle() {
+            self.write_private_retry_feedback("a turn is already running; wait for it to finish")
+                .await?;
+            return Ok(LineOutcome::Continue);
+        }
+        let Some(controller) = self.scope.service::<dyn SessionController>() else {
+            self.write_private_retry_feedback("failed to retry turn: session controller unavailable")
+                .await?;
+            return Ok(LineOutcome::Continue);
+        };
+        let operation_id = self.issue_operation_id()?;
+        let Some(permit) = self.control.try_admit() else {
+            self.finish_command().await?;
+            return Ok(LineOutcome::Continue);
+        };
+        let operation_source = self.operation_source;
+        let operation =
+            OperationContext::new(operation_id.clone()).with_source(operation_source);
+        let turn_id = new_turn_id();
+        let cancel_notify = Arc::new(tokio::sync::Notify::new());
+        self.active_operations.insert(operation_id.clone());
+        self.unbound_turn_agents.remove(&session_id);
+        {
+            let mut state = lock(&self.state);
+            state
+                .active_turns
+                .insert(session_id.clone(), turn_id.clone());
+            state.retry_handoffs.insert(
+                turn_id.clone(),
+                RetryHandoff {
+                    cancel_requested: false,
+                    cancel_notify: Arc::clone(&cancel_notify),
+                    permit: Some(permit),
+                },
+            );
+        }
+        self.retry_in_flight += 1;
+        let task_state = Arc::clone(&self.state);
+        let task_scope = self.scope.clone();
+        let task_issuer = Arc::clone(&self.operation_issuer);
+        let completion_tx = self.retry_completion_tx.clone();
+        let task_session_id = session_id.clone();
+        let task_turn_id = turn_id.clone();
+        let task_operation_id = operation_id;
+        tokio::spawn(async move {
+            let result = run_retry_worker(
+                task_scope,
+                controller,
+                task_issuer,
+                operation_source,
+                Arc::clone(&task_state),
+                operation,
+                task_session_id.clone(),
+                task_turn_id.clone(),
+                cancel_notify,
+            )
+            .await;
+            let _ = completion_tx.send(RetryOutcome {
+                session_id: task_session_id,
+                turn_id: task_turn_id,
+                operation_id: task_operation_id,
+                result,
+            });
+        });
+        self.finish_command().await?;
+        Ok(LineOutcome::Continue)
+    }
+
+    async fn write_private_retry_feedback(&mut self, text: &str) -> CoreResult<()> {
+        self.write_private_popup_message(text, true).await?;
+        self.finish_command().await
+    }
+
+    async fn handle_retry_outcome(&mut self, outcome: RetryOutcome) -> CoreResult<()> {
+        self.active_operations.remove(&outcome.operation_id);
+        let handoff = {
+            let mut state = lock(&self.state);
+            state.retry_handoffs.remove(&outcome.turn_id)
+        };
+        drop(handoff);
+        let error = match outcome.result {
+            Ok(()) => {
+                // The direct result settles after the controller's `end_job`, so it confirms
+                // readiness when the terminal turn event could not reopen the prompt yet.
+                if self.awaiting_owner_idle.remove(&outcome.session_id) {
+                    self.sync()?;
+                    if self.focused_is_idle() && !self.focused_stream_open() {
+                        self.show_prompt().await?;
+                    }
+                }
+                return Ok(());
+            }
+            Err(error) => error,
+        };
+        let cleared = {
+            let mut state = lock(&self.state);
+            if state.active_turns.get(&outcome.session_id) == Some(&outcome.turn_id) {
+                state.active_turns.remove(&outcome.session_id);
+                true
+            } else {
+                false
+            }
+        };
+        if cleared {
+            self.unbound_turn_agents.remove(&outcome.session_id);
+        }
+        let message = match error {
+            CoreError::Cancelled => "turn cancelled.".to_string(),
+            error => format!("failed to retry turn: {error}"),
+        };
+        self.write_private_retry_feedback(&message).await
     }
 
     async fn finish_command(&mut self) -> CoreResult<()> {
         self.sync()?;
         if self.focused_is_idle() {
-            self.show_prompt().await?;
+            self.show_prompt_when_owner_ready().await?;
         }
         Ok(())
     }
@@ -6799,9 +7372,27 @@ impl Ui {
     {
         tokio::pin!(future);
         let result = loop {
+            #[cfg(feature = "tui")]
+            let tool_animation_tick = {
+                let deadline = self.tool_animation_deadline();
+                async move {
+                    if let Some(deadline) = deadline {
+                        tokio::time::sleep_until(deadline).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                }
+            };
+            #[cfg(not(feature = "tui"))]
+            let tool_animation_tick = std::future::pending::<()>();
             tokio::select! {
                 biased;
                 result = &mut future => break result,
+                _ = tool_animation_tick => {
+                    #[cfg(feature = "tui")]
+                    self.tick_tool_animation()?;
+                    continue;
+                }
                 event = self.events.next() => {
                     if let Some(event) = event? {
                         self.handle_lifecycle_event_during_command(event).await?;
@@ -6827,6 +7418,19 @@ impl Ui {
         let mut result = None;
         let mut terminal = None;
         while result.is_none() || terminal.is_none() {
+            #[cfg(feature = "tui")]
+            let tool_animation_tick = {
+                let deadline = self.tool_animation_deadline();
+                async move {
+                    if let Some(deadline) = deadline {
+                        tokio::time::sleep_until(deadline).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                }
+            };
+            #[cfg(not(feature = "tui"))]
+            let tool_animation_tick = std::future::pending::<()>();
             tokio::select! {
                 biased;
                 operation_result = &mut future, if result.is_none() => {
@@ -6844,6 +7448,11 @@ impl Ui {
                         });
                     }
                     terminal = Some(event);
+                }
+                _ = tool_animation_tick => {
+                    #[cfg(feature = "tui")]
+                    self.tick_tool_animation()?;
+                    continue;
                 }
                 event = self.events.next() => {
                     if let Some(event) = event? {
@@ -7546,6 +8155,132 @@ async fn publish_display(
 }
 
 
+#[cfg(all(test, feature = "tui"))]
+mod tool_animation_tests {
+    use super::*;
+    use rcode_core::ConfigDocument;
+    use std::time::Duration;
+    use tokio::sync::Notify;
+
+    const WAIT: Duration = Duration::from_secs(5);
+
+    struct AnimationState {
+        active: bool,
+        ticks: usize,
+    }
+
+    struct AnimationSurface {
+        state: Arc<Mutex<AnimationState>>,
+        done: Arc<Notify>,
+    }
+
+    #[async_trait::async_trait]
+    impl Surface for AnimationSurface {
+        fn accepts_input_while_busy(&self) -> bool {
+            true
+        }
+
+        fn tool_animation_active(&self) -> bool {
+            lock(&self.state).active
+        }
+
+        fn tick_tool_animation(&mut self) -> CoreResult<()> {
+            let mut state = lock(&self.state);
+            state.ticks += 1;
+            if state.ticks >= 2 {
+                state.active = false;
+            }
+            drop(state);
+            self.done.notify_one();
+            Ok(())
+        }
+
+        async fn write(
+            &mut self,
+            _kind: OutputKind,
+            _content: &str,
+            _stream_chunk: bool,
+        ) -> CoreResult<()> {
+            Ok(())
+        }
+
+        async fn finish_stream(&mut self) -> CoreResult<()> {
+            Ok(())
+        }
+
+        async fn show_prompt(&mut self, _prompt: &str) -> CoreResult<()> {
+            Ok(())
+        }
+
+        async fn next_input(&mut self) -> CoreResult<Option<InputEvent>> {
+            std::future::pending().await
+        }
+
+        fn sync(&mut self, _view: &UiView<'_>) -> CoreResult<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn tool_animation_ticks_only_while_active() {
+        let scope = Scope::new_root(ConfigDocument::new());
+        let animation = Arc::new(Mutex::new(AnimationState {
+            active: true,
+            ticks: 0,
+        }));
+        let done = Arc::new(Notify::new());
+        let events = EventStreams::subscribe(&scope).expect("event subscriptions");
+        let mut ui = Ui::new(
+            scope.clone(),
+            Arc::new(Mutex::new(CliState::default())),
+            Arc::new(DrainControl::new()),
+            Box::new(AnimationSurface {
+                state: Arc::clone(&animation),
+                done: Arc::clone(&done),
+            }),
+            events,
+            Arc::new(ConfigResolutionContext::new(None)),
+        );
+        let mut run = Box::pin(ui.run_loop());
+
+        let driver = async {
+            let started = tokio::time::Instant::now();
+            let reached = tokio::time::timeout(WAIT, async {
+                loop {
+                    if lock(&animation).ticks >= 2 {
+                        break;
+                    }
+                    done.notified().await;
+                }
+            })
+            .await;
+            assert!(reached.is_ok(), "tool animation stopped before two frames");
+            assert!(
+                started.elapsed() >= Duration::from_millis(150),
+                "animation frames must not fire faster than the 100 ms cadence"
+            );
+            tokio::time::sleep(Duration::from_millis(220)).await;
+            assert_eq!(
+                lock(&animation).ticks,
+                2,
+                "inactive tool animation must not repaint on an idle timer"
+            );
+        };
+        tokio::select! {
+            result = run.as_mut() => {
+                result.expect("run loop completes");
+                panic!("run loop ended before tool animation stopped");
+            }
+            _ = driver => {}
+        }
+        scope.cancel();
+        tokio::time::timeout(WAIT, run.as_mut())
+            .await
+            .expect("run loop exits after cancellation")
+            .expect("run loop finishes cleanly");
+    }
+}
+
 #[cfg(test)]
 mod checkpoint_tests {
     use super::*;
@@ -8159,6 +8894,7 @@ mod transcript_isolation_tests {
             parent_execution_id: None,
             content: Some(content.to_string()),
             duration_ms: Some(1),
+            turn_interval: None,
         }
     }
 
@@ -9910,7 +10646,8 @@ mod transcript_isolation_tests {
     async fn subagent_submission_is_silent_and_keeps_pending_inspector_mounted() {
         let scope = Scope::new_root(ConfigDocument::new());
         let session_id = SessionId::new("s-1");
-        let summary = subagent_summary();
+        let mut summary = subagent_summary();
+        summary.running = true;
         let child_agent_id = summary.child_agent_id.clone();
         let second = SubagentSummary {
             child_agent_id: AgentId::new("child-2"),
@@ -9983,6 +10720,107 @@ mod transcript_isolation_tests {
             .private_writes
             .iter()
             .any(|message| message.contains("/subagent")));
+    }
+
+    #[cfg(feature = "tui")]
+    #[tokio::test]
+    async fn subagent_cycling_skips_stopped_children_and_preserves_order() {
+        let scope = Scope::new_root(ConfigDocument::new());
+        let session_id = SessionId::new("s-1");
+        let scope_id = scope.id();
+        let state = Arc::new(Mutex::new(CliState::default()));
+        {
+            let mut state = lock(&state);
+            state.sessions.push(session_meta("s-1"));
+            state.focused = Some(session_id.clone());
+        }
+        let log = Arc::new(Mutex::new(SurfaceLog::default()));
+        let events = EventStreams::subscribe(&scope).expect("event subscriptions");
+        let mut ui = Ui::new(
+            scope,
+            Arc::clone(&state),
+            Arc::new(DrainControl::new()),
+            Box::new(InspectorSurface {
+                log: Arc::clone(&log),
+            }),
+            events,
+            Arc::new(ConfigResolutionContext::new(None)),
+        );
+        ui.live_session_scopes
+            .insert(session_id.clone(), LiveSessionScope::new(scope_id, 0));
+        ui.sync_subagent_focus();
+
+        let summary = |id: &str, running: bool, created_at: u64| {
+            let mut summary = subagent_summary();
+            summary.child_agent_id = AgentId::new(id);
+            summary.running = running;
+            summary.created_at = Some(created_at);
+            summary.resumed_at = None;
+            summary
+        };
+        let summaries = vec![
+            summary("running-a", true, 500),
+            summary("stopped-x", false, 400),
+            summary("running-b", true, 300),
+            summary("stopped-y", false, 200),
+            summary("running-c", true, 100),
+        ];
+        let ordered = summaries.clone();
+        ui.subagent_summaries = summaries;
+        assert!(ui.open_subagent_inspector(AgentId::new("stopped-x")));
+        let selected = |ui: &Ui| {
+            ui.subagent_selected
+                .as_ref()
+                .map(|id| id.0.clone())
+                .unwrap_or_default()
+        };
+        assert_eq!(selected(&ui), "stopped-x");
+        for expected in ["running-b", "running-c", "running-a", "running-b"] {
+            ui.cycle_subagent_inspector(false);
+            assert_eq!(selected(&ui), expected, "forward cycling skips stopped children");
+        }
+        for expected in ["running-a", "running-c", "running-b", "running-a"] {
+            ui.cycle_subagent_inspector(true);
+            assert_eq!(selected(&ui), expected, "backward cycling wraps past stopped children");
+        }
+        assert!(ui.open_subagent_inspector(AgentId::new("stopped-x")));
+        ui.cycle_subagent_inspector(true);
+        assert_eq!(selected(&ui), "running-a");
+        assert_eq!(ui.subagent_summaries, ordered, "cycling preserves the published order");
+
+        ui.subagent_summaries = vec![
+            summary("running-only", true, 2),
+            summary("stopped-only", false, 1),
+        ];
+        assert!(ui.open_subagent_inspector(AgentId::new("stopped-only")));
+        ui.cycle_subagent_inspector(false);
+        assert_eq!(selected(&ui), "running-only");
+        let generation = ui.subagent_selection_generation;
+        let begins = log.lock().expect("surface log lock").subagent_begins.len();
+        ui.cycle_subagent_inspector(false);
+        ui.cycle_subagent_inspector(true);
+        assert_eq!(selected(&ui), "running-only");
+        assert_eq!(ui.subagent_selection_generation, generation);
+        assert_eq!(
+            log.lock().expect("surface log lock").subagent_begins.len(),
+            begins
+        );
+
+        ui.subagent_summaries = vec![
+            summary("stopped-first", false, 2),
+            summary("stopped-second", false, 1),
+        ];
+        assert!(ui.open_subagent_inspector(AgentId::new("stopped-first")));
+        let generation = ui.subagent_selection_generation;
+        let begins = log.lock().expect("surface log lock").subagent_begins.len();
+        ui.cycle_subagent_inspector(false);
+        ui.cycle_subagent_inspector(true);
+        assert_eq!(selected(&ui), "stopped-first");
+        assert_eq!(ui.subagent_selection_generation, generation);
+        assert_eq!(
+            log.lock().expect("surface log lock").subagent_begins.len(),
+            begins
+        );
     }
 
     #[cfg(feature = "tui")]
@@ -10747,6 +11585,7 @@ mod thinking_tests {
                 completed_at_ms: 42,
                 duration_ms: 12,
                 totals: TurnMetricsTotals::default(),
+                intervals: Vec::new(),
             },
             total_tokens: Some(5),
         }
@@ -11274,6 +12113,9 @@ mod thinking_tests {
         let turn_scope = agent_scope.fork();
         let agent = AgentId::new("agent-0");
         let turn = TurnId::new("turn-1");
+        lock(&state)
+            .active_turns
+            .insert(session.clone(), turn.clone());
         let unbound_key = scoped_answer_key(
             &session,
             &agent,
@@ -11355,6 +12197,9 @@ mod thinking_tests {
         let turn_scope = agent_scope.fork();
         let agent = AgentId::new("agent-0");
         let turn = TurnId::new("turn-1");
+        lock(&state)
+            .active_turns
+            .insert(session.clone(), turn.clone());
         let unbound_key = scoped_answer_key(
             &session,
             &agent,
@@ -11451,6 +12296,9 @@ mod thinking_tests {
         let turn_scope = agent_scope.fork();
         let agent = AgentId::new("agent-0");
         let turn = TurnId::new("turn-1");
+        lock(&state)
+            .active_turns
+            .insert(session.clone(), turn.clone());
         let unbound_key = scoped_answer_key(
             &session,
             &agent,
@@ -11543,6 +12391,9 @@ mod thinking_tests {
         let turn_scope = agent_scope.fork();
         let agent = AgentId::new("agent-0");
         let turn = TurnId::new("turn-1");
+        lock(&state)
+            .active_turns
+            .insert(session.clone(), turn.clone());
         let unbound_key = scoped_answer_key(
             &session,
             &agent,

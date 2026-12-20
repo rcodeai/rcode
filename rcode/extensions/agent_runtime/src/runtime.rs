@@ -28,9 +28,10 @@ use rcode_protocol::{
     SessionId, SessionLease, SessionMeta, SessionMetadataUpdatedEvent, SessionModelConfig,
     SessionModelPatch, SessionReplay, SessionReplayChildReply, SessionStore,
     StatusBarItemProvider, StatusBarRegistry, StatusBarUpdatedEvent, StoreDeleteOutcome,
-    StoreModelPatchOutcome, SubagentActivity, SubagentSpawner,
+    StoreModelPatchOutcome, SubagentActivity, SubagentMessage, SubagentSpawner,
     SubagentSummary, SubagentView, TokenUsage, ToolPresentation, ToolPresentationDetail,
-    ToolPresentationPage, TurnCancelOutcome, TurnCompletedEvent, TurnCompletionStatus,
+    ToolPresentationPage, ToolPresentationStatus, TurnCancelOutcome, TurnCompletedEvent,
+    TurnCompletionStatus,
     TurnDisplayAnchor, TurnDisplayAnchorKind, TurnId, TurnMetricsPage, TurnMetricsSummary,
     TurnMetricsView, TurnSubmittedEvent,
 };
@@ -372,6 +373,15 @@ impl IngressBoundary {
     }
 }
 
+/// Pending hydration of a restored session from its current store state.
+#[derive(Default)]
+pub(crate) struct SessionHydration {
+    /// The restored handle has not yet reconciled artifacts and inbox with the lease.
+    pub(crate) pending: bool,
+    /// Messages routed into the live root mailbox while hydration was still pending.
+    pub(crate) routed: Vec<AgentMailboxMessage>,
+}
+
 /// One registered live session and its isolated scope tree.
 pub(crate) struct SessionHandle {
     pub(crate) meta: Mutex<SessionMeta>,
@@ -399,12 +409,20 @@ pub(crate) struct SessionHandle {
     /// Queued/running producer state for the graceful drain fence.
     pub(crate) activity: Mutex<WorkerActivity>,
     pub(crate) active_turn: Mutex<Option<ActiveTurn>>,
+    /// Restored-session hydration state; also serializes root mailbox replacement with routing.
+    pub(crate) hydration: Mutex<SessionHydration>,
 }
 
 impl SessionHandle {
     /// Returns one coherent snapshot of the live session metadata.
     pub(crate) fn meta(&self) -> SessionMeta {
         lock_or_recover(&self.meta).clone()
+    }
+
+    /// Whether a worker job is running or queued, or a root turn is active.
+    pub(crate) fn worker_is_busy(&self) -> bool {
+        lock_or_recover(&self.activity).is_busy()
+            || lock_or_recover(&self.active_turn).is_some()
     }
 }
 
@@ -499,6 +517,11 @@ pub(crate) struct TurnJob {
     terminal_event_published: bool,
     worker_started: bool,
     worker_ended: bool,
+    /// Input-free root retry: eligibility is bound and consumed under the turn's single lease.
+    retry: bool,
+    /// Retry turn scope reserved synchronously with idle reservation so `cancel_turn` reaches
+    /// preflight and the running transition without gaps.
+    retry_scope: Option<Scope>,
 }
 
 impl TurnJob {
@@ -521,6 +544,8 @@ impl TurnJob {
             terminal_event_published: false,
             worker_started: false,
             worker_ended: false,
+            retry: false,
+            retry_scope: None,
         }
     }
 
@@ -749,6 +774,71 @@ fn live_session(runtime: &RuntimeCore, session_id: &SessionId) -> Option<Arc<Ses
     lock_or_recover(&runtime.sessions).get(session_id).cloned()
 }
 
+/// Attaches one live-only frozen interval to an already projected terminal presentation when its
+/// exact session, agent, turn, lineage shape and execution identity match an active snapshot.
+fn attach_active_tool_interval(
+    active: &crate::execution_metrics::ActiveTurnIntervals,
+    session_id: &SessionId,
+    presentation: &mut ToolPresentation,
+) {
+    if presentation.turn_interval.is_some()
+        || presentation.session_id != *session_id
+        || presentation.execution_id.is_empty()
+        || matches!(presentation.status, ToolPresentationStatus::Running)
+    {
+        return;
+    }
+    if let Some(interval) = active.matching_tool_interval(
+        session_id,
+        &presentation.agent_id,
+        &presentation.turn_id,
+        presentation.is_root,
+        &presentation.execution_id,
+    ) {
+        presentation.turn_interval = Some(interval);
+    }
+}
+
+fn attach_active_tool_interval_to_message(
+    active: &crate::execution_metrics::ActiveTurnIntervals,
+    session_id: &SessionId,
+    message: &mut SubagentMessage,
+) {
+    if let Some(presentation) = message.presentation.as_mut() {
+        attach_active_tool_interval(active, session_id, presentation);
+    }
+}
+
+fn attach_active_tool_intervals_to_view(
+    active: &crate::execution_metrics::ActiveTurnIntervals,
+    session_id: &SessionId,
+    view: &mut SubagentView,
+) {
+    for message in &mut view.messages {
+        attach_active_tool_interval_to_message(active, session_id, message);
+    }
+    for activity in &mut view.live {
+        match activity {
+            SubagentActivity::Message(message) => {
+                attach_active_tool_interval_to_message(active, session_id, message);
+            }
+            SubagentActivity::ToolStarted {
+                presentation: Some(presentation),
+                ..
+            }
+            | SubagentActivity::ToolChunk {
+                presentation: Some(presentation),
+                ..
+            }
+            | SubagentActivity::ToolCompleted {
+                presentation: Some(presentation),
+                ..
+            } => attach_active_tool_interval(active, session_id, presentation),
+            _ => {}
+        }
+    }
+}
+
 fn status_session_label(session: &SessionHandle) -> String {
     let meta = lock_or_recover(&session.meta);
     match meta.title.as_deref().filter(|title| !title.is_empty()) {
@@ -775,6 +865,20 @@ fn model_status(runtime: &RuntimeCore, scope: &Scope, session: &SessionHandle) -
         })
         .map(|model| model.to_string())
         .unwrap_or_default()
+}
+
+fn push_agent_mailbox(
+    mailbox: &Arc<AgentMailbox>,
+    key: &(SessionId, AgentId),
+    message: AgentMailboxMessage,
+) {
+    if mailbox.push(message) {
+        tracing::warn!(
+            session = %key.0.0,
+            agent = %key.1.0,
+            "agent mailbox overflow: dropped the oldest unread message"
+        );
+    }
 }
 
 /// Counts active or queued turns, but not `WorkerActivity::running`, which remains set until
@@ -809,6 +913,10 @@ pub(crate) struct RuntimeCore {
     activated: AtomicBool,
     shutdown_started: AtomicBool,
     pub(crate) sessions: Mutex<HashMap<SessionId, Arc<SessionHandle>>>,
+    /// Live frozen display intervals for active root and child executions, keyed by exact
+    /// session and record identity; retired after each terminal journal handoff.
+    pub(crate) active_turn_intervals:
+        Arc<crate::execution_metrics::ActiveTurnIntervals>,
     /// Weak per-agent mailbox directory used to route `agent.mailbox.message` events.
     pub(crate) agent_mailboxes: Mutex<HashMap<(SessionId, AgentId), Weak<AgentMailbox>>>,
     /// Serializes session creation so the concurrency limit cannot be raced.
@@ -872,6 +980,9 @@ impl RuntimeCore {
             shutdown_started: AtomicBool::new(false),
             fallback_store: Arc::new(InMemorySessionStore::new()),
             sessions: Mutex::new(HashMap::new()),
+            active_turn_intervals: Arc::new(
+                crate::execution_metrics::ActiveTurnIntervals::default(),
+            ),
             agent_mailboxes: Mutex::new(HashMap::new()),
             creation: tokio::sync::Mutex::new(()),
             attach_gates: Mutex::new(HashMap::new()),
@@ -1412,13 +1523,35 @@ impl RuntimeCore {
         job.worker_started = true;
         self.prepare_worker_turn(handle, &job.event.turn_id);
         let operation_id = job.operation_id();
-        let terminal = AssertUnwindSafe(self.run_turn(handle, &job.event, operation_id.as_ref()))
+        let retry = job.retry;
+        let retry_scope = job.retry_scope.take();
+        let terminal = if retry {
+            AssertUnwindSafe(self.run_retry_turn(
+                handle,
+                &job.event,
+                operation_id.as_ref(),
+                retry_scope,
+            ))
             .catch_unwind()
-            .await;
+            .await
+        } else {
+            AssertUnwindSafe(async {
+                Ok::<TurnCompletedEvent, CoreError>(
+                    self.run_turn(handle, &job.event, operation_id.as_ref()).await,
+                )
+            })
+            .catch_unwind()
+            .await
+        };
         match terminal {
-            Ok(completion) => {
+            Ok(Ok(completion)) => {
                 job.terminal_event_published = true;
                 job.completion = Some(completion);
+            }
+            Ok(Err(error)) => {
+                // Pre-dispatch retry rejection: no turn started/completed event is fabricated.
+                debug_assert!(retry);
+                job.failure = Some(error);
             }
             Err(_) => {
                 tracing::error!(
@@ -1510,21 +1643,33 @@ impl RuntimeCore {
         queue: &mut mpsc::UnboundedReceiver<TurnJob>,
     ) {
         while let Ok(mut job) = queue.try_recv() {
-            let completion = self.turn_terminal(
-                &handle.session_id,
-                &handle.agent_id,
-                &job,
-                TurnCompletionStatus::Cancelled,
-                None,
-            );
-            job.completion = Some(completion.clone());
-            let cleanup = AssertUnwindSafe(async {
-                self.publish_turn_terminal(&handle.scope, &mut job, completion)
-                    .await;
-                self.end_queued_job(handle).await;
-            })
-            .catch_unwind()
-            .await;
+            let cleanup = if job.retry {
+                // An unstarted retry never proved eligibility or began a turn: settle it with
+                // the direct cancellation error and no turn lifecycle event.
+                job.failure = Some(CoreError::Cancelled);
+                self.clear_active_turn_if_matching(handle, &job.event.turn_id);
+                AssertUnwindSafe(async {
+                    self.end_queued_job(handle).await;
+                })
+                .catch_unwind()
+                .await
+            } else {
+                let completion = self.turn_terminal(
+                    &handle.session_id,
+                    &handle.agent_id,
+                    &job,
+                    TurnCompletionStatus::Cancelled,
+                    None,
+                );
+                job.completion = Some(completion.clone());
+                AssertUnwindSafe(async {
+                    self.publish_turn_terminal(&handle.scope, &mut job, completion)
+                        .await;
+                    self.end_queued_job(handle).await;
+                })
+                .catch_unwind()
+                .await
+            };
             if cleanup.is_err()
                 && lock_or_recover(&handle.activity).idle_publication_pending
             {
@@ -1678,6 +1823,7 @@ impl RuntimeCore {
 
     fn begin_close_session(&self, session_id: &SessionId) -> Option<Arc<SessionHandle>> {
         let handle = lock_or_recover(&self.sessions).remove(session_id)?;
+        self.active_turn_intervals.retire_session(session_id);
         lock_or_recover(&handle.activity).accepting_turns = false;
         handle.scope.cancel();
         lock_or_recover(&self.agent_mailboxes).retain(|(id, _), _| id != session_id);
@@ -1749,6 +1895,7 @@ impl RuntimeCore {
                     owner_scope = handle.scope.clone();
                     self.publish_live_session_count_updated().await;
                     let settled = self.settle_closed_session(&handle).await;
+                    self.active_turn_intervals.retire_session(session_id);
                     self.publish_session_closed(&handle, reason, Some(operation_id))
                         .await;
                     settled?;
@@ -1798,6 +1945,7 @@ impl RuntimeCore {
             }
             self.publish_live_session_count_updated().await;
             let settled = self.settle_closed_session(&handle).await;
+            self.active_turn_intervals.retire_session(session_id);
             self.publish_session_closed(
                 &handle,
                 "closed before confirmed deletion".to_string(),
@@ -1912,6 +2060,67 @@ impl RuntimeCore {
             status,
         )
         .await
+    }
+
+    /// Atomically reserves one idle live session worker for a direct retry job.
+    ///
+    /// The check and queue admission share the worker activity lock with ordinary turn
+    /// admission and the close accepting seal. A busy or closing worker is rejected without
+    /// waiting or queueing behind existing work; an accepted retry becomes the sole busy job.
+    pub(crate) async fn claim_idle_turn(
+        &self,
+        handle: &Arc<SessionHandle>,
+        job: TurnJob,
+    ) -> Result<(), TurnJob> {
+        let (accepted, became_busy, rejected) = {
+            let mut activity = lock_or_recover(&handle.activity);
+            if !activity.accepting_turns || activity.is_busy() {
+                (false, false, Some(job))
+            } else {
+                // Publish the exact cancellable pending retry synchronously with reservation,
+                // before the first suspension in this method.
+                if let Some(scope) = job.retry_scope.as_ref() {
+                    *lock_or_recover(&handle.active_turn) = Some(ActiveTurn {
+                        turn_id: job.event.turn_id.clone(),
+                        scope: scope.clone(),
+                    });
+                }
+                activity.queued += 1;
+                self.wake_producers();
+                match handle.queue.send(job) {
+                    Ok(()) => (true, true, None),
+                    Err(error) => {
+                        let job = error.0;
+                        activity.queued = activity.queued.saturating_sub(1);
+                        if job.retry_scope.is_some() {
+                            self.clear_active_turn_if_matching(handle, &job.event.turn_id);
+                        }
+                        self.wake_producers();
+                        (false, false, Some(job))
+                    }
+                }
+            }
+        };
+        if became_busy {
+            self.publish_session_status_updated(handle, Some("session_state"))
+                .await;
+        }
+        if accepted {
+            Ok(())
+        } else {
+            Err(rejected.expect("rejected idle retry claim retains its job"))
+        }
+    }
+
+    /// Clears the active-turn entry when it still names the exact completed turn.
+    fn clear_active_turn_if_matching(&self, handle: &SessionHandle, turn_id: &TurnId) {
+        let mut active = lock_or_recover(&handle.active_turn);
+        if active
+            .as_ref()
+            .is_some_and(|active| &active.turn_id == turn_id)
+        {
+            *active = None;
+        }
     }
 
     /// Records one accepted turn submission before it is offered to the session worker.
@@ -2200,7 +2409,9 @@ impl RuntimeCore {
     ) -> DrainReport {
         let mut report = DrainReport::default();
         while let Some(envelope) = poll_buffered(&mut receivers.mailbox_events).await {
-            self.route_mailbox((*envelope.payload).clone());
+            if let Err(error) = self.route_mailbox((*envelope.payload).clone()).await {
+                tracing::error!(%error, "agent mailbox routing failed");
+            }
         }
         while let Some(envelope) = poll_buffered(&mut receivers.turn_events).await {
             self.dispatch_turn(TurnJob::from_event(envelope.payload.clone()))
@@ -2325,6 +2536,7 @@ impl RuntimeCore {
             worker: Mutex::new(None),
             activity: Mutex::new(WorkerActivity::new_accepting()),
             active_turn: Mutex::new(None),
+            hydration: Mutex::new(SessionHydration::default()),
         });
 
         (handle, queue_rx)
@@ -2578,6 +2790,8 @@ impl RuntimeCore {
             terminal_event_published: false,
             worker_started: false,
             worker_ended: false,
+            retry: false,
+            retry_scope: None,
         })
         .await;
         let completion = receiver.await.map_err(|_| CoreError::External {
@@ -2591,27 +2805,183 @@ impl RuntimeCore {
         })
     }
 
+    async fn retry_turn_operation(
+        &self,
+        operation: OperationContext,
+        session_id: &SessionId,
+        turn_id: TurnId,
+        source_frontend: String,
+    ) -> CoreResult<OperationResult<TurnCompletedEvent>> {
+        let operation_id = operation.operation_id().clone();
+        let source = operation.source();
+        let admission = self.admit_lifecycle()?;
+        let (sender, receiver) = oneshot::channel();
+        let event = Arc::new(TurnSubmittedEvent {
+            session_id: session_id.clone(),
+            turn_id,
+            input: String::new(),
+            source_frontend,
+            source,
+            operation_id: Some(operation_id.clone()),
+        });
+        let mut job = TurnJob {
+            event,
+            event_origin: false,
+            operation: Some(operation),
+            terminal: Some(sender),
+            completion: None,
+            failure: None,
+            activity_attempted: false,
+            terminal_settled: false,
+            terminal_event_published: false,
+            worker_started: false,
+            worker_ended: false,
+            retry: true,
+            retry_scope: None,
+        };
+        let Some(handle) = live_session(self, session_id) else {
+            let error = CoreError::Config(format!("unknown session: {}", session_id.0));
+            self.fail_turn_job(&self.root, job, error).await;
+            let result = direct_turn_terminal(receiver)
+                .await
+                .map(|outcome| OperationResult {
+                    operation_id: operation_id.clone(),
+                    outcome,
+                });
+            drop(admission);
+            return result;
+        };
+        // The exact retry scope exists before idle reservation; `claim_idle_turn` installs the
+        // cancellable active-turn entry synchronously with the reservation, before any await.
+        job.retry_scope = Some(handle.agent_scope.fork_pinned());
+        if let Err(job) = self.claim_idle_turn(&handle, job).await {
+            let error = CoreError::Config(format!("session '{}' is not idle", session_id.0));
+            self.fail_turn_job(&handle.scope, job, error).await;
+            let result = direct_turn_terminal(receiver)
+                .await
+                .map(|outcome| OperationResult {
+                    operation_id: operation_id.clone(),
+                    outcome,
+                });
+            drop(admission);
+            return result;
+        }
+        let result = direct_turn_terminal(receiver)
+            .await
+            .map(|outcome| OperationResult {
+                operation_id,
+                outcome,
+            });
+        drop(admission);
+        result
+    }
+
     /// Delivers `agent.mailbox.message` payloads into the target agent's inbox (`AGT-API-04`).
-    pub(crate) fn route_mailbox(&self, message: AgentMailboxMessage) {
+    ///
+    /// Routing to a restored session first reconciles its root inbox and session artifacts from
+    /// the current lease-validated state. While a turn is active or queued for that session the
+    /// routing path never acquires or waits on its lease: the execution itself hydrates under its
+    /// held lease, and messages routed before that hydration are retained as new arrivals.
+    pub(crate) async fn route_mailbox(&self, message: AgentMailboxMessage) -> CoreResult<()> {
         let key = (message.session_id.clone(), message.to.clone());
-        let mailbox = lock_or_recover(&self.agent_mailboxes)
+        let Some(mailbox) = lock_or_recover(&self.agent_mailboxes)
             .get(&key)
-            .and_then(Weak::upgrade);
-        match mailbox {
-            Some(mailbox) => {
-                if mailbox.push(message) {
-                    tracing::warn!(
-                        session = %key.0.0,
-                        agent = %key.1.0,
-                        "agent mailbox overflow: dropped the oldest unread message"
-                    );
-                }
-            }
-            None => tracing::warn!(
+            .and_then(Weak::upgrade)
+        else {
+            tracing::warn!(
                 session = %key.0.0,
                 agent = %key.1.0,
                 "agent mailbox message dropped: target agent is not active"
-            ),
+            );
+            return Ok(());
+        };
+        let session = lock_or_recover(&self.sessions)
+            .get(&message.session_id)
+            .cloned();
+        let root_session = session.filter(|session| {
+            message.to == session.agent_id && Arc::ptr_eq(&mailbox, &session.root_mailbox)
+        });
+        if let Some(session) = root_session.as_ref() {
+            let pending = lock_or_recover(&session.hydration).pending;
+            if pending {
+                if session.worker_is_busy() {
+                    self.push_hydration_routed(session, &mailbox, &key, message);
+                    return Ok(());
+                }
+                if let Some(lease) = self.acquire_route_hydration_lease(session).await? {
+                    let hydrated = self
+                        .hydrate_restored_session_with_lease(session, &lease)
+                        .await;
+                    let released = lease.release().await;
+                    hydrated?;
+                    released?;
+                    self.push_root_mailbox(session, &mailbox, &key, message);
+                } else {
+                    self.push_hydration_routed(session, &mailbox, &key, message);
+                }
+                return Ok(());
+            }
+            self.push_root_mailbox(session, &mailbox, &key, message);
+            return Ok(());
+        }
+        push_agent_mailbox(&mailbox, &key, message);
+        Ok(())
+    }
+
+    fn push_root_mailbox(
+        &self,
+        session: &Arc<SessionHandle>,
+        mailbox: &Arc<AgentMailbox>,
+        key: &(SessionId, AgentId),
+        message: AgentMailboxMessage,
+    ) {
+        let _hydration = lock_or_recover(&session.hydration);
+        push_agent_mailbox(mailbox, key, message);
+    }
+
+    fn push_hydration_routed(
+        &self,
+        session: &Arc<SessionHandle>,
+        mailbox: &Arc<AgentMailbox>,
+        key: &(SessionId, AgentId),
+        message: AgentMailboxMessage,
+    ) {
+        let mut hydration = lock_or_recover(&session.hydration);
+        if hydration.pending {
+            hydration.routed.push(message.clone());
+        }
+        if mailbox.push(message) {
+            tracing::warn!(
+                session = %key.0.0,
+                agent = %key.1.0,
+                "agent mailbox overflow: dropped the oldest unread message"
+            );
+        }
+    }
+
+    async fn acquire_route_hydration_lease(
+        &self,
+        session: &Arc<SessionHandle>,
+    ) -> CoreResult<Option<Arc<dyn SessionLease>>> {
+        let mut wakeup = self.producer_wakeup.subscribe();
+        loop {
+            if session.worker_is_busy() {
+                return Ok(None);
+            }
+            let lease = session.store.lease_session(&session.session_id);
+            tokio::pin!(lease);
+            tokio::select! {
+                biased;
+                _ = session.scope.cancellation().cancelled() => return Ok(None),
+                result = &mut lease => {
+                    return result.map(Some);
+                }
+                changed = wakeup.changed() => {
+                    if changed.is_err() {
+                        return Ok(None);
+                    }
+                }
+            }
         }
     }
 
@@ -2654,7 +3024,10 @@ impl RuntimeCore {
             handle.scope.cancel();
         }
         for handle in sessions {
-            if let Err(error) = self.settle_closed_session(&handle).await {
+            self.active_turn_intervals.retire_session(&handle.session_id);
+            let settled = self.settle_closed_session(&handle).await;
+            self.active_turn_intervals.retire_session(&handle.session_id);
+            if let Err(error) = settled {
                 tracing::warn!(%error, "failed to settle session during shutdown");
                 continue;
             }
@@ -3198,6 +3571,21 @@ async fn build_session_replay(
 }
 
 
+/// Accepts exactly one journal row for the requested exact record identity; duplicate or
+/// mismatched rows are rejected rather than selected arbitrarily.
+fn exact_journal_turn_status(
+    views: Option<Vec<TurnMetricsView>>,
+    record_id: &str,
+) -> Option<TurnMetricsView> {
+    let views = views?;
+    let mut views = views.into_iter();
+    let first = views.next()?;
+    if first.record.record_id != record_id || views.next().is_some() {
+        return None;
+    }
+    Some(first)
+}
+
 fn canonical_session_directory(directory: Option<PathBuf>) -> CoreResult<PathBuf> {
     let path = match directory {
         Some(path) if path.is_absolute() => path,
@@ -3269,8 +3657,8 @@ impl SessionController for RuntimeCore {
                     ActivityStatus::Succeeded,
                 )
                 .await
+            }
         }
-    }
     }
 
     async fn attach_session(
@@ -3634,6 +4022,28 @@ impl SessionController for RuntimeCore {
         })?
     }
 
+    async fn retry_turn(
+        &self,
+        operation: OperationContext,
+        session_id: &SessionId,
+        turn_id: TurnId,
+        source_frontend: String,
+    ) -> CoreResult<OperationResult<TurnCompletedEvent>> {
+        let runtime = self.this();
+        let session_id = session_id.clone();
+        let (sender, receiver) = oneshot::channel();
+        tokio::spawn(async move {
+            let result = runtime
+                .retry_turn_operation(operation, &session_id, turn_id, source_frontend)
+                .await;
+            let _ = sender.send(result);
+        });
+        receiver.await.map_err(|_| CoreError::External {
+            extension: SOURCE.to_string(),
+            message: "direct turn retry failed".to_string(),
+        })?
+    }
+
     /// Loads committed turn metrics with a standalone lease, without attaching the session.
     /// Spec: AGT-API-03, PROTO-API-06.
     async fn load_turn_metrics_summary(
@@ -3721,6 +4131,85 @@ impl SessionController for RuntimeCore {
             (Err(error), _) => Err(error),
             (Ok(_), Err(error)) => Err(error),
         }
+    }
+
+    /// Loads one exact execution status projection from live frozen snapshots first, then the
+    /// exact same-session journal row. Active reads never acquire a lease; journal fallback
+    /// borrows an active turn lease through the inspection coordination instead of waiting for it.
+    /// Spec: AGT-API-03, PROTO-API-06.
+    async fn load_turn_status(
+        &self,
+        session_id: &SessionId,
+        record_id: &str,
+        interval_index: Option<u32>,
+    ) -> CoreResult<Option<TurnMetricsView>> {
+        let _admission = self.admit_lifecycle()?;
+        let handle = live_session(self, session_id);
+        if handle.is_some() {
+            match self
+                .active_turn_intervals
+                .lookup(session_id, record_id, interval_index)
+            {
+                crate::execution_metrics::ActiveIntervalLookup::Selected(view) => {
+                    if view.record.record_id != record_id
+                        || view.record.validate_intervals().is_err()
+                    {
+                        return Ok(None);
+                    }
+                    return Ok(Some(view));
+                }
+                crate::execution_metrics::ActiveIntervalLookup::MissingInterval => {
+                    return Ok(None);
+                }
+                crate::execution_metrics::ActiveIntervalLookup::Absent => {}
+            }
+        }
+        let record_id = record_id.to_string();
+        let record_ids = [record_id.clone()];
+        let record = match handle.as_ref() {
+            Some(handle) => {
+                let inspection = self.acquire_child_inspection_lease(handle).await?;
+                let outcome: CoreResult<Option<TurnMetricsView>> = tokio::select! {
+                    biased;
+                    _ = self.root.cancellation().cancelled() => Err(CoreError::Cancelled),
+                    _ = handle.scope.cancellation().cancelled() => Err(CoreError::Cancelled),
+                    result = inspection
+                        .lease()
+                        .load_turn_metrics_by_record_ids(&record_ids) => {
+                        result.map(|records| {
+                            exact_journal_turn_status(records, &record_id)
+                        })
+                    }
+                };
+                inspection.finish(outcome).await?
+            }
+            None => {
+                let store = self.resolve_store();
+                let lease = tokio::select! {
+                    biased;
+                    _ = self.root.cancellation().cancelled() => {
+                        return Err(CoreError::Cancelled)
+                    }
+                    result = store.lease_session(session_id) => result?,
+                };
+                let outcome: CoreResult<Option<TurnMetricsView>> = tokio::select! {
+                    biased;
+                    _ = self.root.cancellation().cancelled() => Err(CoreError::Cancelled),
+                    result = lease.load_turn_metrics_by_record_ids(&record_ids) => {
+                        result.map(|records| {
+                            exact_journal_turn_status(records, &record_id)
+                        })
+                    }
+                };
+                let release = lease.release().await;
+                match (outcome, release) {
+                    (Ok(value), Ok(())) => value,
+                    (Err(error), _) => return Err(error),
+                    (Ok(_), Err(error)) => return Err(error),
+                }
+            }
+        };
+        Ok(record.and_then(|view| view.select_interval(interval_index)))
     }
 
     /// Loads root history and authenticated registered child replies using one standalone lease.
@@ -3960,8 +4449,15 @@ impl SessionController for RuntimeCore {
                 }))
             } => result,
         };
-        let outcome = inspection_lease.finish(outcome).await?;
+        let mut outcome = inspection_lease.finish(outcome).await?;
         self.ensure_current_inspection_session(&handle, scope_id)?;
+        if let Some(view) = outcome.as_mut() {
+            attach_active_tool_intervals_to_view(
+                &self.active_turn_intervals,
+                session_id,
+                view,
+            );
+        }
         Ok(outcome)
     }
 
@@ -3999,6 +4495,7 @@ impl SessionController for RuntimeCore {
         );
         for row in &mut rows {
             row.content = None;
+            attach_active_tool_interval(&self.active_turn_intervals, session_id, row);
         }
         let mut page = rcode_protocol::tool_presentation_page(&rows, cursor, limit)?;
         for item in &mut page.items {
@@ -4024,12 +4521,17 @@ impl SessionController for RuntimeCore {
         let root_agent_id = Self::inspection_root_agent(&handle)?;
         let (live, messages) = self.read_root_tool_state(&handle).await?;
         self.ensure_current_inspection_session(&handle, scope_id)?;
-        if let Some(detail) =
+        if let Some(mut detail) =
             ToolPresentation::history_detail(session_id, &messages, execution_id, offset, limit)?
         {
+            attach_active_tool_interval(
+                &self.active_turn_intervals,
+                session_id,
+                &mut detail.presentation,
+            );
             return Ok(Some(detail));
         }
-        let row = live
+        let mut row = live
             .into_iter()
             .find(|row| {
                 row.session_id == *session_id
@@ -4040,6 +4542,7 @@ impl SessionController for RuntimeCore {
             .ok_or_else(|| {
                 CoreError::Config(format!("unknown tool presentation: {execution_id}"))
             })?;
+        attach_active_tool_interval(&self.active_turn_intervals, session_id, &mut row);
         let detail = rcode_protocol::tool_presentation_detail(&row, offset, limit)?;
         Ok(Some(detail))
     }
@@ -4062,6 +4565,18 @@ impl SessionController for RuntimeCore {
             (Ok(_), Err(error)) => Err(error),
         }
     }
+}
+
+/// Awaits the terminal result routed to a direct controller turn submission or retry.
+async fn direct_turn_terminal(
+    receiver: oneshot::Receiver<CoreResult<TurnCompletedEvent>>,
+) -> CoreResult<TurnCompletedEvent> {
+    receiver
+        .await
+        .map_err(|_| CoreError::External {
+            extension: SOURCE.to_string(),
+            message: "session worker dropped the direct turn result".to_string(),
+        })?
 }
 
 /// Polls a reliable receiver exactly once: a queued envelope wins (`biased`), otherwise the
@@ -4128,6 +4643,128 @@ fn activated_test_runtime(root: Scope) -> Arc<RuntimeCore> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn queued_test_job(
+        session_id: &SessionId,
+        turn: &str,
+        retry: bool,
+    ) -> (
+        TurnJob,
+        oneshot::Receiver<CoreResult<TurnCompletedEvent>>,
+        OperationId,
+    ) {
+        let (sender, receiver) = oneshot::channel();
+        let operation_id = rcode_protocol::OperationIdIssuer::new()
+            .issue()
+            .expect("issue test operation ID");
+        let operation = OperationContext::new(operation_id.clone());
+        let event = Arc::new(TurnSubmittedEvent {
+            session_id: session_id.clone(),
+            turn_id: TurnId::new(turn),
+            input: if retry {
+                String::new()
+            } else {
+                "queued".to_string()
+            },
+            source_frontend: "test".to_string(),
+            source: operation.source(),
+            operation_id: Some(operation_id.clone()),
+        });
+        let job = TurnJob {
+            event,
+            event_origin: false,
+            operation: Some(operation),
+            terminal: Some(sender),
+            completion: None,
+            failure: None,
+            activity_attempted: false,
+            terminal_settled: false,
+            terminal_event_published: false,
+            worker_started: false,
+            worker_ended: false,
+            retry,
+            retry_scope: None,
+        };
+        (job, receiver, operation_id)
+    }
+
+    #[tokio::test]
+    async fn cancelled_queue_drain_rejects_unstarted_retry_without_turn_events() {
+        let root = Scope::new_root(rcode_core::ConfigDocument::new());
+        let runtime = activated_test_runtime(root.clone());
+        let session_id = SessionId::new("drain-unstarted-retry");
+        let meta = SessionMeta {
+            session_id: session_id.clone(),
+            directory: None,
+            title: None,
+            created_at_ms: 0,
+            tags: Vec::new(),
+            metadata: BTreeMap::new(),
+            extra: serde_json::Map::new(),
+        };
+        let store: Arc<dyn SessionStore> = runtime.fallback_store.clone();
+        let (handle, mut queue) =
+            runtime.build_live_handle(meta, store, &AgentRuntimeConfig::default());
+        let (retry_job, retry_terminal, _) = queued_test_job(&session_id, "queued-retry", true);
+        let (ordinary_job, ordinary_terminal, ordinary_operation_id) =
+            queued_test_job(&session_id, "queued-ordinary", false);
+        lock_or_recover(&handle.activity).queued = 2;
+        handle.queue.send(retry_job).expect("queue unstarted retry");
+        handle
+            .queue
+            .send(ordinary_job)
+            .expect("queue ordinary turn");
+        let mut completed = root
+            .event_bus()
+            .subscribe(
+                &topics::SESSION_TURN_COMPLETED,
+                rcode_core::ScopeFilter::All,
+            )
+            .expect("subscribe turn completions");
+        let mut started = root
+            .event_bus()
+            .subscribe(&topics::SESSION_TURN_STARTED, rcode_core::ScopeFilter::All)
+            .expect("subscribe turn starts");
+        handle.scope.cancel();
+
+        runtime.settle_cancelled_queue(&handle, &mut queue).await;
+
+        assert!(matches!(
+            retry_terminal.await.expect("retry terminal route"),
+            Err(CoreError::Cancelled)
+        ));
+        let ordinary = ordinary_terminal
+            .await
+            .expect("ordinary terminal route")
+            .expect("ordinary queued turn retains its cancelled completion");
+        assert_eq!(ordinary.turn_id, TurnId::new("queued-ordinary"));
+        assert_eq!(ordinary.status, TurnCompletionStatus::Cancelled);
+        assert_eq!(ordinary.operation_id, Some(ordinary_operation_id));
+
+        let event = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            completed.recv(),
+        )
+        .await
+        .expect("ordinary queued turn completion event")
+        .expect("turn completed receiver closed");
+        assert_eq!(event.payload.turn_id, TurnId::new("queued-ordinary"));
+        assert_eq!(event.payload.status, TurnCompletionStatus::Cancelled);
+        tokio::select! {
+            biased;
+            _ = completed.recv() => panic!("unstarted retry published a turn.completed event"),
+            _ = std::future::ready(()) => {}
+        }
+        tokio::select! {
+            biased;
+            _ = started.recv() => panic!("queued drain published a turn.started event"),
+            _ = std::future::ready(()) => {}
+        }
+        let activity = lock_or_recover(&handle.activity);
+        assert_eq!(activity.queued, 0);
+        assert!(!activity.running);
+        assert!(!activity.idle_publication_pending);
+    }
 
     #[tokio::test]
     async fn drain_producers_waits_for_pending_idle_status_publication() {
@@ -5112,6 +5749,7 @@ mod replay_tests {
             completed_at_ms: 1,
             duration_ms: 1,
             totals: Default::default(),
+            intervals: Vec::new(),
         }
     }
 
@@ -5416,6 +6054,1100 @@ mod replay_tests {
         assert_eq!(replay.child_replies[0].anchor.record_id, leaf_record);
     }
 }
+
+#[cfg(test)]
+mod turn_status_tests {
+    use super::*;
+    use crate::execution_metrics::ExecutionMetrics;
+    use rcode_protocol::{
+        TokenMeasurements, ToolCallResult, TurnInterval, TurnMetricCount, TurnMetricsRecord,
+        TurnMetricsTotals,
+    };
+
+    fn status_totals(completed: u64, input: u64, output: u64) -> TurnMetricsTotals {
+        TurnMetricsTotals {
+            completed_responses: completed,
+            input_tokens: TurnMetricCount {
+                known_sum: input,
+                reported_responses: completed,
+                overflowed: false,
+            },
+            output_tokens: TurnMetricCount {
+                known_sum: output,
+                reported_responses: completed,
+                overflowed: false,
+            },
+            ..TurnMetricsTotals::default()
+        }
+    }
+
+    fn status_interval(
+        record_id: &str,
+        index: u32,
+        tool_execution_id: Option<&str>,
+        duration_ms: u64,
+        completed_at_ms: u64,
+        input: u64,
+        output: u64,
+    ) -> TurnInterval {
+        TurnInterval {
+            record_id: record_id.to_string(),
+            index,
+            tool_execution_id: tool_execution_id.map(str::to_string),
+            duration_ms,
+            completed_at_ms,
+            totals: status_totals(1, input, output),
+        }
+    }
+
+    fn status_record(
+        record_id: &str,
+        agent_id: &AgentId,
+        turn_id: &str,
+        duration_ms: u64,
+        completed_at_ms: u64,
+        totals: TurnMetricsTotals,
+        intervals: Vec<TurnInterval>,
+    ) -> TurnMetricsRecord {
+        TurnMetricsRecord {
+            record_id: record_id.to_string(),
+            parent_record_id: None,
+            agent_id: agent_id.clone(),
+            turn_id: TurnId::new(turn_id),
+            status: TurnCompletionStatus::Completed,
+            completed_at_ms,
+            duration_ms,
+            totals,
+            intervals,
+        }
+    }
+
+    async fn live_status_session(
+        runtime: &Arc<RuntimeCore>,
+        id: &str,
+    ) -> (SessionId, AgentId, Arc<SessionHandle>) {
+        let session_id = SessionId::new(id);
+        let meta = SessionMeta {
+            session_id: session_id.clone(),
+            directory: None,
+            title: None,
+            created_at_ms: 0,
+            tags: Vec::new(),
+            metadata: BTreeMap::new(),
+            extra: serde_json::Map::new(),
+        };
+        let store: Arc<dyn SessionStore> = runtime.fallback_store.clone();
+        store
+            .create_session(meta.clone())
+            .await
+            .expect("create status test session");
+        let (handle, _queue) =
+            runtime.build_live_handle(meta, store, &AgentRuntimeConfig::default());
+        lock_or_recover(&runtime.sessions)
+            .insert(session_id.clone(), Arc::clone(&handle));
+        let agent_id = root_agent_id(&session_id);
+        (session_id, agent_id, handle)
+    }
+
+    #[test]
+    fn journal_status_rejects_duplicate_and_mismatched_rows() {
+        let agent = AgentId::new("status-agent");
+        let wanted = TurnMetricsView::from(status_record(
+            "wanted",
+            &agent,
+            "turn",
+            10,
+            10,
+            status_totals(1, 1, 1),
+            Vec::new(),
+        ));
+        assert!(exact_journal_turn_status(None, "wanted").is_none());
+        assert!(exact_journal_turn_status(Some(Vec::new()), "wanted").is_none());
+        assert!(exact_journal_turn_status(Some(vec![wanted.clone()]), "wanted").is_some());
+        assert!(exact_journal_turn_status(
+            Some(vec![wanted.clone(), wanted.clone()]),
+            "wanted"
+        )
+        .is_none());
+        assert!(exact_journal_turn_status(Some(vec![wanted]), "other").is_none());
+        let mismatched = TurnMetricsView::from(status_record(
+            "other",
+            &agent,
+            "turn",
+            10,
+            10,
+            status_totals(1, 1, 1),
+            Vec::new(),
+        ));
+        assert!(exact_journal_turn_status(Some(vec![mismatched]), "wanted").is_none());
+    }
+
+    /// Active root and child intervals are served from live snapshots without acquiring the
+    /// turn's exclusive lease, missing indexes stay absent, and another live session cannot read
+    /// them by the same record ID.
+    #[tokio::test]
+    async fn active_status_serves_root_and_child_without_waiting_for_turn_lease() {
+        let root = Scope::new_root(rcode_core::ConfigDocument::new());
+        let runtime = activated_test_runtime(root);
+        let (session_id, root_agent_id, _handle) =
+            live_status_session(&runtime, "active-status-session").await;
+        let held_lease = runtime
+            .fallback_store
+            .lease_session(&session_id)
+            .await
+            .expect("hold active turn lease");
+
+        let root_metrics = ExecutionMetrics::root(
+            root_agent_id.clone(),
+            TurnId::new("root-turn"),
+            session_id.clone(),
+            Arc::clone(&runtime.active_turn_intervals),
+        );
+        root_metrics.observe_provider_with_request_output(
+            TokenMeasurements {
+                input_tokens: Some(10),
+                output_tokens: Some(4),
+                ..TokenMeasurements::default()
+            },
+            None,
+        );
+        let first_interval = root_metrics.freeze_interval(Some("tool-root-1".to_string()));
+        root_metrics.observe_provider_with_request_output(
+            TokenMeasurements {
+                input_tokens: Some(20),
+                output_tokens: Some(6),
+                ..TokenMeasurements::default()
+            },
+            None,
+        );
+        let second_interval = root_metrics.freeze_interval(None);
+        assert_eq!(first_interval.index, 0);
+        assert_eq!(second_interval.index, 1);
+        let root_record_id = root_metrics.execution_record_id().to_string();
+
+        let child_agent_id = AgentId::new("active-status-child");
+        let child_metrics = ExecutionMetrics::child(
+            child_agent_id.clone(),
+            TurnId::new("child-turn"),
+            Some(&root_metrics),
+            session_id.clone(),
+            Arc::clone(&runtime.active_turn_intervals),
+        );
+        child_metrics.observe_tools(&[ToolCallResult {
+            call_id: "child-call".to_string(),
+            name: "tool".to_string(),
+            output: "ok".to_string(),
+            is_error: false,
+            truncated: false,
+        }]);
+        child_metrics.freeze_interval(Some("tool-child-1".to_string()));
+        let child_record_id = child_metrics.execution_record_id().to_string();
+
+        let latest = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            runtime.load_turn_status(&session_id, &root_record_id, None),
+        )
+        .await
+        .expect("active latest read must not wait for the held turn lease")
+        .expect("active latest status")
+        .expect("active root snapshot");
+        assert_eq!(latest.record.record_id, root_record_id);
+        assert_eq!(latest.record.turn_id, TurnId::new("root-turn"));
+        assert_eq!(latest.record.parent_record_id, None);
+        assert_eq!(latest.record.totals.input_tokens.known_sum, 20);
+        assert_eq!(latest.record.totals.output_tokens.known_sum, 6);
+        assert_eq!(latest.total_tokens, Some(26));
+        assert!(latest.record.intervals.is_empty());
+
+        let first = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            runtime.load_turn_status(&session_id, &root_record_id, Some(0)),
+        )
+        .await
+        .expect("active selected read must not wait for the held turn lease")
+        .expect("active selected status")
+        .expect("first root interval");
+        assert_eq!(first.record.totals.input_tokens.known_sum, 10);
+        assert_eq!(first.record.totals.output_tokens.known_sum, 4);
+        assert_eq!(first.total_tokens, Some(14));
+
+        let missing = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            runtime.load_turn_status(&session_id, &root_record_id, Some(2)),
+        )
+        .await
+        .expect("missing active index must not wait for the held turn lease")
+        .expect("missing active index status");
+        assert!(missing.is_none());
+
+        let child = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            runtime.load_turn_status(&session_id, &child_record_id, None),
+        )
+        .await
+        .expect("active child read must not wait for the held turn lease")
+        .expect("active child status")
+        .expect("active child snapshot");
+        assert_eq!(child.record.agent_id, child_agent_id);
+        assert_eq!(child.record.turn_id, TurnId::new("child-turn"));
+        assert_eq!(
+            child.record.parent_record_id.as_deref(),
+            Some(root_record_id.as_str())
+        );
+        assert_eq!(child.record.totals.tool_successes, 1);
+
+        let (other_session, _, _other_handle) =
+            live_status_session(&runtime, "active-status-other").await;
+        let cross_session = runtime
+            .load_turn_status(&other_session, &root_record_id, None)
+            .await
+            .expect("cross-session status read");
+        assert!(
+            cross_session.is_none(),
+            "an active snapshot must never leak across sessions"
+        );
+
+        held_lease.release().await.expect("release active turn lease");
+    }
+
+    /// Journal fallback selects the exact same-session row, keeps legacy rows whole-execution
+    /// only without an explicit index, and never mixes identical record IDs across sessions.
+    #[tokio::test]
+    async fn journal_status_projects_exact_session_intervals_and_legacy_rows() {
+        let root = Scope::new_root(rcode_core::ConfigDocument::new());
+        let runtime = activated_test_runtime(root.clone());
+        let controller = root
+            .require_service::<dyn SessionController>()
+            .expect("session controller service");
+        let session_a = SessionId::new("status-journal-a");
+        let session_b = SessionId::new("status-journal-b");
+        for session_id in [&session_a, &session_b] {
+            runtime
+                .fallback_store
+                .create_session(SessionMeta {
+                    session_id: session_id.clone(),
+                    directory: None,
+                    title: None,
+                    created_at_ms: 1,
+                    tags: Vec::new(),
+                    metadata: BTreeMap::new(),
+                    extra: serde_json::Map::new(),
+                })
+                .await
+                .expect("create journal status session");
+        }
+        let agent_a = root_agent_id(&session_a);
+        let agent_b = root_agent_id(&session_b);
+
+        let lease_a = runtime
+            .fallback_store
+            .lease_session(&session_a)
+            .await
+            .expect("lease session a");
+        lease_a
+            .record_turn_metrics(&status_record(
+                "shared",
+                &agent_a,
+                "turn-a",
+                200,
+                1_080,
+                status_totals(2, 30, 10),
+                vec![
+                    status_interval("shared", 0, Some("tool-a-0"), 120, 1_000, 10, 4),
+                    status_interval("shared", 1, None, 80, 1_080, 20, 6),
+                ],
+            ))
+            .await
+            .expect("record session a intervals");
+        lease_a
+            .record_turn_metrics(&status_record(
+                "legacy",
+                &agent_a,
+                "legacy-turn",
+                500,
+                555,
+                status_totals(1, 7, 3),
+                Vec::new(),
+            ))
+            .await
+            .expect("record session a legacy row");
+        lease_a.release().await.expect("release session a lease");
+
+        let lease_b = runtime
+            .fallback_store
+            .lease_session(&session_b)
+            .await
+            .expect("lease session b");
+        lease_b
+            .record_turn_metrics(&status_record(
+                "shared",
+                &agent_b,
+                "turn-b",
+                900,
+                9_000,
+                status_totals(1, 99, 1),
+                vec![status_interval("shared", 0, None, 900, 9_000, 99, 1)],
+            ))
+            .await
+            .expect("record session b shared row");
+        lease_b
+            .record_turn_metrics(&status_record(
+                "only-b",
+                &agent_b,
+                "turn-b-only",
+                321,
+                3_210,
+                status_totals(1, 5, 5),
+                Vec::new(),
+            ))
+            .await
+            .expect("record session b only row");
+        lease_b.release().await.expect("release session b lease");
+
+        let latest = controller
+            .load_turn_status(&session_a, "shared", None)
+            .await
+            .expect("controller latest status")
+            .expect("session a shared row");
+        assert_eq!(latest.record.record_id, "shared");
+        assert_eq!(latest.record.agent_id, agent_a);
+        assert_eq!(latest.record.duration_ms, 80);
+        assert_eq!(latest.record.completed_at_ms, 1_080);
+        assert_eq!(latest.record.totals.input_tokens.known_sum, 20);
+        assert_eq!(latest.record.totals.output_tokens.known_sum, 6);
+        assert_eq!(latest.total_tokens, Some(26));
+
+        let first = runtime
+            .load_turn_status(&session_a, "shared", Some(0))
+            .await
+            .expect("runtime first status")
+            .expect("session a first interval");
+        assert_eq!(first.record.duration_ms, 120);
+        assert_eq!(first.record.completed_at_ms, 1_000);
+        assert_eq!(first.record.totals.input_tokens.known_sum, 10);
+        assert_eq!(first.record.totals.output_tokens.known_sum, 4);
+        assert_eq!(first.total_tokens, Some(14));
+
+        let missing = controller
+            .load_turn_status(&session_a, "shared", Some(2))
+            .await
+            .expect("missing journal interval status");
+        assert!(missing.is_none());
+
+        let legacy = controller
+            .load_turn_status(&session_a, "legacy", None)
+            .await
+            .expect("legacy status")
+            .expect("legacy row");
+        assert_eq!(legacy.record.duration_ms, 500);
+        assert_eq!(legacy.record.totals.input_tokens.known_sum, 7);
+        assert_eq!(legacy.record.totals.output_tokens.known_sum, 3);
+        assert_eq!(legacy.total_tokens, Some(10));
+        assert!(controller
+            .load_turn_status(&session_a, "legacy", Some(0))
+            .await
+            .expect("legacy selected status")
+            .is_none());
+
+        let other_session = controller
+            .load_turn_status(&session_b, "shared", None)
+            .await
+            .expect("session b shared status")
+            .expect("session b shared row");
+        assert_eq!(other_session.record.agent_id, agent_b);
+        assert_eq!(other_session.record.duration_ms, 900);
+        assert_eq!(other_session.record.totals.input_tokens.known_sum, 99);
+        assert!(controller
+            .load_turn_status(&session_a, "only-b", None)
+            .await
+            .expect("cross-session absent status")
+            .is_none());
+        assert!(controller
+            .load_turn_status(&session_b, "only-b", None)
+            .await
+            .expect("session b only status")
+            .is_some());
+    }
+
+    /// A live session's journal fallback borrows the active turn's lease instead of waiting for
+    /// its release, and retires the active snapshot only after the journal append.
+    #[tokio::test]
+    async fn live_journal_fallback_borrows_active_lease_and_retires_after_handoff() {
+        let root = Scope::new_root(rcode_core::ConfigDocument::new());
+        let runtime = activated_test_runtime(root);
+        let (session_id, agent_id, handle) =
+            live_status_session(&runtime, "status-live-fallback").await;
+
+        let lease = runtime
+            .fallback_store
+            .lease_session(&session_id)
+            .await
+            .expect("acquire active turn lease");
+        let turn_id = TurnId::new("active-turn");
+        runtime.prepare_worker_turn(&handle, &turn_id);
+        runtime.set_worker_turn_lease(&handle, &turn_id, Some(Arc::clone(&lease)));
+        lease
+            .record_turn_metrics(&status_record(
+                "journaled",
+                &agent_id,
+                "journaled-turn",
+                500,
+                555,
+                status_totals(1, 7, 3),
+                Vec::new(),
+            ))
+            .await
+            .expect("append journal row under active lease");
+
+        let view = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            runtime.load_turn_status(&session_id, "journaled", None),
+        )
+        .await
+        .expect("journal fallback must borrow the active turn lease, not wait for release")
+        .expect("live journal fallback status")
+        .expect("journal row");
+        assert_eq!(view.record.record_id, "journaled");
+        assert_eq!(view.record.duration_ms, 500);
+        let missing = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            runtime.load_turn_status(&session_id, "absent", None),
+        )
+        .await
+        .expect("absent journal lookup must borrow the active turn lease")
+        .expect("absent journal fallback status");
+        assert!(missing.is_none());
+        runtime
+            .release_worker_turn_lease(&handle, &turn_id, Some(lease))
+            .await;
+        runtime.clear_worker_turn(&handle, &turn_id);
+
+        let metrics = ExecutionMetrics::root(
+            agent_id.clone(),
+            TurnId::new("handoff-turn"),
+            session_id.clone(),
+            Arc::clone(&runtime.active_turn_intervals),
+        );
+        metrics.observe_provider_with_request_output(
+            TokenMeasurements {
+                input_tokens: Some(5),
+                output_tokens: Some(2),
+                ..TokenMeasurements::default()
+            },
+            None,
+        );
+        metrics.freeze_interval(None);
+        let record_id = metrics.execution_record_id().to_string();
+        let active = runtime
+            .load_turn_status(&session_id, &record_id, None)
+            .await
+            .expect("active handoff status")
+            .expect("active handoff snapshot");
+        assert_eq!(active.record.totals.input_tokens.known_sum, 5);
+
+        let terminal = metrics
+            .record(TurnCompletionStatus::Completed)
+            .expect("terminal record");
+        let handoff_lease = runtime
+            .fallback_store
+            .lease_session(&session_id)
+            .await
+            .expect("lease for journal handoff");
+        handoff_lease
+            .record_turn_metrics(&terminal)
+            .await
+            .expect("append terminal journal row");
+        handoff_lease.release().await.expect("release handoff lease");
+        metrics.retire_active();
+
+        let journal = runtime
+            .load_turn_status(&session_id, &record_id, None)
+            .await
+            .expect("journal status after retirement")
+            .expect("journaled row after retirement");
+        assert_eq!(journal.record.record_id, record_id);
+        assert_eq!(journal.record.totals.input_tokens.known_sum, 5);
+        assert_eq!(journal.record.totals.output_tokens.known_sum, 2);
+        assert_eq!(journal.total_tokens, Some(7));
+        assert!(runtime
+            .load_turn_status(&session_id, &record_id, Some(1))
+            .await
+            .expect("missing retired index status")
+            .is_none());
+    }
+
+    /// Closing/removing a live session retires its active snapshots so a reattached incarnation
+    /// with the same session ID cannot observe stale in-memory status.
+    #[tokio::test]
+    async fn closing_session_retires_active_snapshots_before_same_id_reattach() {
+        let root = Scope::new_root(rcode_core::ConfigDocument::new());
+        let runtime = activated_test_runtime(root);
+        let (session_id, agent_id, _handle) =
+            live_status_session(&runtime, "status-close-retire").await;
+        let metrics = ExecutionMetrics::root(
+            agent_id,
+            TurnId::new("close-retire-turn"),
+            session_id.clone(),
+            Arc::clone(&runtime.active_turn_intervals),
+        );
+        metrics.observe_provider_with_request_output(
+            TokenMeasurements {
+                input_tokens: Some(3),
+                output_tokens: Some(1),
+                ..TokenMeasurements::default()
+            },
+            None,
+        );
+        metrics.freeze_interval(None);
+        let record_id = metrics.execution_record_id().to_string();
+        assert!(runtime
+            .load_turn_status(&session_id, &record_id, None)
+            .await
+            .expect("pre-close active status")
+            .is_some());
+
+        let closed = runtime
+            .begin_close_session(&session_id)
+            .expect("close live session");
+        assert!(matches!(
+            runtime
+                .active_turn_intervals
+                .lookup(&session_id, &record_id, None),
+            crate::execution_metrics::ActiveIntervalLookup::Absent
+        ));
+
+        let store: Arc<dyn SessionStore> = runtime.fallback_store.clone();
+        let (reattached, _queue) = runtime.build_live_handle(
+            closed.meta(),
+            store,
+            &AgentRuntimeConfig::default(),
+        );
+        lock_or_recover(&runtime.sessions)
+            .insert(session_id.clone(), Arc::clone(&reattached));
+        assert!(runtime
+            .load_turn_status(&session_id, &record_id, None)
+            .await
+            .expect("post-reattach status")
+            .is_none());
+    }
+
+    fn projected_tool_presentation(
+        session_id: &SessionId,
+        agent_id: &AgentId,
+        turn_id: &str,
+        execution_id: &str,
+        call_id: &str,
+        is_root: bool,
+    ) -> ToolPresentation {
+        let mut presentation = ToolPresentation::running(
+            session_id.clone(),
+            agent_id.clone(),
+            TurnId::new(turn_id),
+            execution_id.to_string(),
+            None,
+            is_root,
+            &rcode_protocol::ToolCallRequest {
+                id: call_id.to_string(),
+                name: "tool".to_string(),
+                arguments: serde_json::Map::new(),
+            },
+        );
+        presentation.status = ToolPresentationStatus::Succeeded;
+        presentation.revision = 1;
+        presentation
+    }
+
+    fn projected_tool_message(presentation: &ToolPresentation, output: &str) -> DialogMessage {
+        let mut message = DialogMessage::tool_result(
+            &ToolCallResult {
+                call_id: presentation.call_id.clone(),
+                name: presentation.name.clone(),
+                output: output.to_string(),
+                is_error: false,
+                truncated: false,
+            },
+            1,
+        );
+        presentation.write_metadata(&mut message);
+        message
+    }
+
+    #[test]
+    fn active_interval_attachment_rejects_mismatched_identity_lineage_and_running_status() {
+        let session_a = SessionId::new("attach-session-a");
+        let session_b = SessionId::new("attach-session-b");
+        let active = Arc::new(crate::execution_metrics::ActiveTurnIntervals::default());
+        let root_agent = AgentId::new("attach-root");
+        let root_turn = TurnId::new("attach-turn");
+        let root = ExecutionMetrics::root(
+            root_agent.clone(),
+            root_turn.clone(),
+            session_a.clone(),
+            Arc::clone(&active),
+        );
+        let root_interval = root.freeze_interval(Some("exec-last".to_string()));
+        let child_agent = AgentId::new("attach-child");
+        let child_turn = TurnId::new("attach-child-turn");
+        let child = ExecutionMetrics::child(
+            child_agent.clone(),
+            child_turn.clone(),
+            Some(&root),
+            session_a.clone(),
+            Arc::clone(&active),
+        );
+        let child_interval = child.freeze_interval(Some("child-exec-last".to_string()));
+
+        let mut exact = projected_tool_presentation(
+            &session_a,
+            &root_agent,
+            "attach-turn",
+            "exec-last",
+            "call-root",
+            true,
+        );
+        attach_active_tool_interval(&active, &session_a, &mut exact);
+        assert_eq!(exact.turn_interval.as_ref(), Some(&root_interval));
+
+        for mut presentation in [
+            projected_tool_presentation(
+                &session_b,
+                &root_agent,
+                "attach-turn",
+                "exec-last",
+                "call-cross-session",
+                true,
+            ),
+            projected_tool_presentation(
+                &session_a,
+                &AgentId::new("other-agent"),
+                "attach-turn",
+                "exec-last",
+                "call-other-agent",
+                true,
+            ),
+            projected_tool_presentation(
+                &session_a,
+                &root_agent,
+                "other-turn",
+                "exec-last",
+                "call-other-turn",
+                true,
+            ),
+            projected_tool_presentation(
+                &session_a,
+                &root_agent,
+                "attach-turn",
+                "exec-last",
+                "call-other-lineage",
+                false,
+            ),
+            projected_tool_presentation(
+                &session_a,
+                &root_agent,
+                "attach-turn",
+                "exec-other",
+                "call-other-execution",
+                true,
+            ),
+        ] {
+            attach_active_tool_interval(&active, &session_a, &mut presentation);
+            assert!(presentation.turn_interval.is_none());
+        }
+
+        let mut running = projected_tool_presentation(
+            &session_a,
+            &root_agent,
+            "attach-turn",
+            "exec-last",
+            "call-running",
+            true,
+        );
+        running.status = ToolPresentationStatus::Running;
+        attach_active_tool_interval(&active, &session_a, &mut running);
+        assert!(running.turn_interval.is_none());
+
+        let mut child_exact = projected_tool_presentation(
+            &session_a,
+            &child_agent,
+            "attach-child-turn",
+            "child-exec-last",
+            "call-child",
+            false,
+        );
+        attach_active_tool_interval(&active, &session_a, &mut child_exact);
+        assert_eq!(
+            child_exact.turn_interval.as_ref(),
+            Some(&child_interval)
+        );
+    }
+
+    #[test]
+    fn active_interval_attachment_scopes_live_child_activity_snapshots() {
+        let session_a = SessionId::new("live-attach-a");
+        let session_b = SessionId::new("live-attach-b");
+        let active = Arc::new(crate::execution_metrics::ActiveTurnIntervals::default());
+        let root_agent = AgentId::new("live-attach-root");
+        let root = ExecutionMetrics::root(
+            root_agent.clone(),
+            TurnId::new("live-root-turn"),
+            session_a.clone(),
+            Arc::clone(&active),
+        );
+        let child_agent = AgentId::new("live-attach-child");
+        let child_turn = TurnId::new("live-child-turn");
+        let child = ExecutionMetrics::child(
+            child_agent.clone(),
+            child_turn.clone(),
+            Some(&root),
+            session_a.clone(),
+            Arc::clone(&active),
+        );
+        let child_interval = child.freeze_interval(Some("live-child-exec".to_string()));
+        let terminal = projected_tool_presentation(
+            &session_a,
+            &child_agent,
+            "live-child-turn",
+            "live-child-exec",
+            "live-call",
+            false,
+        );
+        let mut running = terminal.clone();
+        running.status = ToolPresentationStatus::Running;
+        let foreign = projected_tool_presentation(
+            &session_b,
+            &child_agent,
+            "live-child-turn",
+            "live-child-exec",
+            "live-call",
+            false,
+        );
+        let mut view = SubagentView {
+            summary: SubagentSummary {
+                child_agent_id: child_agent.clone(),
+                parent_agent_id: root_agent.clone(),
+                role: None,
+                title: None,
+                context_mode: ContextMode::Isolated,
+                running: true,
+                task_summary: None,
+                created_at: None,
+                resumed_at: None,
+            },
+            messages: vec![SubagentMessage {
+                role: rcode_protocol::Role::Tool,
+                content: String::new(),
+                tool_call_names: Vec::new(),
+                thinking: None,
+                anchor: None,
+                presentation: Some(terminal.clone()),
+            }],
+            live: vec![
+                SubagentActivity::ToolCompleted {
+                    call_id: "live-call".to_string(),
+                    name: "tool".to_string(),
+                    is_error: false,
+                    content: String::new(),
+                    truncated: false,
+                    duration_ms: 1,
+                    delegated: false,
+                    presentation: Some(terminal),
+                },
+                SubagentActivity::ToolStarted {
+                    call_id: "live-call".to_string(),
+                    name: "tool".to_string(),
+                    presentation: Some(running),
+                },
+                SubagentActivity::ToolChunk {
+                    call_id: "live-call".to_string(),
+                    stream: "stdout".to_string(),
+                    text: String::new(),
+                    presentation: Some(foreign),
+                },
+            ],
+            metrics: Vec::new(),
+            truncated: false,
+        };
+        attach_active_tool_intervals_to_view(&active, &session_a, &mut view);
+        assert_eq!(
+            view.messages[0]
+                .presentation
+                .as_ref()
+                .and_then(|presentation| presentation.turn_interval.as_ref()),
+            Some(&child_interval)
+        );
+        match &view.live[0] {
+            SubagentActivity::ToolCompleted {
+                presentation: Some(presentation),
+                ..
+            } => assert_eq!(
+                presentation.turn_interval.as_ref(),
+                Some(&child_interval)
+            ),
+            _ => panic!("expected completed live tool presentation"),
+        }
+        match &view.live[1] {
+            SubagentActivity::ToolStarted { presentation, .. } => assert!(presentation
+                .as_ref()
+                .is_some_and(|presentation| presentation.turn_interval.is_none())),
+            _ => panic!("expected started live tool presentation"),
+        }
+        match &view.live[2] {
+            SubagentActivity::ToolChunk { presentation, .. } => assert!(presentation
+                .as_ref()
+                .is_some_and(|presentation| presentation.turn_interval.is_none())),
+            _ => panic!("expected chunk live tool presentation"),
+        }
+    }
+
+    #[tokio::test]
+    async fn active_tool_intervals_attach_to_live_root_views_without_waiting_for_journal() {
+        let root = Scope::new_root(rcode_core::ConfigDocument::new());
+        let runtime = activated_test_runtime(root);
+        let (session_a, root_a, handle_a) =
+            live_status_session(&runtime, "interval-root-a").await;
+        let (session_b, root_b, _handle_b) =
+            live_status_session(&runtime, "interval-root-b").await;
+        let first = projected_tool_presentation(
+            &session_a,
+            &root_a,
+            "turn-tools",
+            "exec-a-first",
+            "call-1",
+            true,
+        );
+        let last = projected_tool_presentation(
+            &session_a,
+            &root_a,
+            "turn-tools",
+            "exec-a-last",
+            "call-2",
+            true,
+        );
+        let lease_a = runtime
+            .fallback_store
+            .lease_session(&session_a)
+            .await
+            .expect("lease session a");
+        lease_a
+            .append_message(&root_a, projected_tool_message(&first, "first output"))
+            .await
+            .expect("append first tool message");
+        lease_a
+            .append_message(&root_a, projected_tool_message(&last, "last output"))
+            .await
+            .expect("append last tool message");
+        lease_a.release().await.expect("release session a");
+
+        let other = projected_tool_presentation(
+            &session_b,
+            &root_b,
+            "turn-tools",
+            "exec-a-last",
+            "call-b",
+            true,
+        );
+        let lease_b = runtime
+            .fallback_store
+            .lease_session(&session_b)
+            .await
+            .expect("lease session b");
+        lease_b
+            .append_message(&root_b, projected_tool_message(&other, "other output"))
+            .await
+            .expect("append session b tool message");
+        lease_b.release().await.expect("release session b");
+
+        let metrics = ExecutionMetrics::root(
+            root_a.clone(),
+            TurnId::new("turn-tools"),
+            session_a.clone(),
+            Arc::clone(&runtime.active_turn_intervals),
+        );
+        metrics.observe_tools(&[ToolCallResult {
+            call_id: "call-2".to_string(),
+            name: "tool".to_string(),
+            output: "last output".to_string(),
+            is_error: false,
+            truncated: false,
+        }]);
+        let interval = metrics.freeze_interval(Some("exec-a-last".to_string()));
+
+        let held = runtime
+            .fallback_store
+            .lease_session(&session_a)
+            .await
+            .expect("hold active turn lease");
+        let turn_id = TurnId::new("turn-tools");
+        runtime.prepare_worker_turn(&handle_a, &turn_id);
+        runtime.set_worker_turn_lease(&handle_a, &turn_id, Some(Arc::clone(&held)));
+
+        let page = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            runtime.list_tool_presentations(&session_a, None, 50),
+        )
+        .await
+        .expect("live tool list must not wait for the active turn lease")
+        .expect("live tool list")
+        .expect("tool presentations are supported");
+        let by_call = page
+            .items
+            .iter()
+            .map(|row| (row.call_id.as_str(), row))
+            .collect::<HashMap<_, _>>();
+        assert_eq!(by_call["call-2"].turn_interval.as_ref(), Some(&interval));
+        assert!(by_call["call-1"].turn_interval.is_none());
+
+        let detail = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            runtime.view_tool_presentation(&session_a, "exec-a-last", 0, 64),
+        )
+        .await
+        .expect("live tool detail must not wait for the active turn lease")
+        .expect("live tool detail")
+        .expect("tool detail is supported");
+        assert_eq!(detail.presentation.turn_interval.as_ref(), Some(&interval));
+        let first_detail = runtime
+            .view_tool_presentation(&session_a, "exec-a-first", 0, 64)
+            .await
+            .expect("first tool detail")
+            .expect("tool detail is supported");
+        assert!(first_detail.presentation.turn_interval.is_none());
+
+        let other_page = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            runtime.list_tool_presentations(&session_b, None, 50),
+        )
+        .await
+        .expect("other session tool list")
+        .expect("other session tool list")
+        .expect("tool presentations are supported");
+        assert!(other_page
+            .items
+            .iter()
+            .all(|row| row.turn_interval.is_none()));
+
+        metrics.retire_active();
+        let retired_page = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            runtime.list_tool_presentations(&session_a, None, 50),
+        )
+        .await
+        .expect("retired tool list must not wait for the active turn lease")
+        .expect("retired tool list")
+        .expect("tool presentations are supported");
+        assert!(retired_page
+            .items
+            .iter()
+            .all(|row| row.turn_interval.is_none()));
+
+        runtime
+            .release_worker_turn_lease(&handle_a, &turn_id, Some(held))
+            .await;
+        runtime.clear_worker_turn(&handle_a, &turn_id);
+    }
+
+    #[tokio::test]
+    async fn inspect_subagent_attaches_active_interval_to_projected_child_tool_presentation() {
+        let root = Scope::new_root(rcode_core::ConfigDocument::new());
+        let runtime = activated_test_runtime(root);
+        let (session_id, root_agent, handle) =
+            live_status_session(&runtime, "interval-child-inspect").await;
+        let child = AgentId::new("interval-child");
+        let child_presentation = projected_tool_presentation(
+            &session_id,
+            &child,
+            "child-turn",
+            "exec-child-last",
+            "child-call",
+            false,
+        );
+        let lease = runtime
+            .fallback_store
+            .lease_session(&session_id)
+            .await
+            .expect("lease child session");
+        lease
+            .register_child_conversation(&ChildConversation {
+                child_agent_id: child.clone(),
+                parent_agent_id: root_agent.clone(),
+                role: None,
+                title: None,
+                context_mode: ContextMode::Isolated,
+                created_at: None,
+                resumed_at: None,
+            })
+            .await
+            .expect("register child conversation");
+        lease
+            .append_message(
+                &child,
+                projected_tool_message(&child_presentation, "child output"),
+            )
+            .await
+            .expect("append child tool message");
+        lease.release().await.expect("release child session");
+
+        let root_metrics = ExecutionMetrics::root(
+            root_agent.clone(),
+            TurnId::new("root-turn"),
+            session_id.clone(),
+            Arc::clone(&runtime.active_turn_intervals),
+        );
+        let child_metrics = ExecutionMetrics::child(
+            child.clone(),
+            TurnId::new("child-turn"),
+            Some(&root_metrics),
+            session_id.clone(),
+            Arc::clone(&runtime.active_turn_intervals),
+        );
+        child_metrics.observe_tools(&[ToolCallResult {
+            call_id: "child-call".to_string(),
+            name: "tool".to_string(),
+            output: "child output".to_string(),
+            is_error: false,
+            truncated: false,
+        }]);
+        let interval = child_metrics.freeze_interval(Some("exec-child-last".to_string()));
+
+        let held = runtime
+            .fallback_store
+            .lease_session(&session_id)
+            .await
+            .expect("hold active turn lease");
+        let root_turn = TurnId::new("root-turn");
+        runtime.prepare_worker_turn(&handle, &root_turn);
+        runtime.set_worker_turn_lease(&handle, &root_turn, Some(Arc::clone(&held)));
+        let view = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            runtime.inspect_subagent(&session_id, &child),
+        )
+        .await
+        .expect("child inspection must not wait for the active turn lease")
+        .expect("child inspection")
+        .expect("registered child view");
+        assert!(
+            view.metrics.is_empty(),
+            "active intervals must not fabricate journal metric records"
+        );
+        let presentation = view
+            .messages
+            .iter()
+            .find_map(|message| {
+                message.presentation.as_ref().filter(|presentation| {
+                    presentation.execution_id == "exec-child-last"
+                })
+            })
+            .expect("projected child tool presentation");
+        assert_eq!(presentation.turn_interval.as_ref(), Some(&interval));
+
+        child_metrics.retire_active();
+        root_metrics.retire_active();
+        runtime
+            .release_worker_turn_lease(&handle, &root_turn, Some(held))
+            .await;
+        runtime.clear_worker_turn(&handle, &root_turn);
+    }
+}
 /// Weak root-service binding to `RuntimeCore`; service registrations never retain their scope.
 pub(crate) struct RuntimeServiceBinding {
     runtime: Weak<RuntimeCore>,
@@ -5549,6 +7281,19 @@ impl SessionController for RuntimeServiceBinding {
             .await
     }
 
+    async fn retry_turn(
+        &self,
+        operation: OperationContext,
+        session_id: &SessionId,
+        turn_id: TurnId,
+        source_frontend: String,
+    ) -> CoreResult<OperationResult<TurnCompletedEvent>> {
+        let runtime = self.upgrade_runtime()?;
+        runtime
+            .retry_turn(operation, session_id, turn_id, source_frontend)
+            .await
+    }
+
     async fn load_session_messages(
         &self,
         session_id: &SessionId,
@@ -5585,6 +7330,18 @@ impl SessionController for RuntimeServiceBinding {
         let runtime = self.upgrade_runtime()?;
         runtime
             .load_turn_metrics_by_record_ids(session_id, record_ids)
+            .await
+    }
+
+    async fn load_turn_status(
+        &self,
+        session_id: &SessionId,
+        record_id: &str,
+        interval_index: Option<u32>,
+    ) -> CoreResult<Option<TurnMetricsView>> {
+        let runtime = self.upgrade_runtime()?;
+        runtime
+            .load_turn_status(session_id, record_id, interval_index)
             .await
     }
 
@@ -5708,7 +7465,6 @@ mod runtime_service_lifecycle_tests {
         let spec = rcode_protocol::SubagentSpec {
             name: None,
             task: "must not run during shutdown".to_string(),
-            resume_agent_id: None,
             context_mode: rcode_protocol::ContextMode::Isolated,
             role: None,
             system_prompt_override: None,

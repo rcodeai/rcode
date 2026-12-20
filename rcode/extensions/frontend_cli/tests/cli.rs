@@ -25,18 +25,18 @@ use rcode_protocol::{
     CommandRegistry, CommandSpec, ContextMode, FrontendOutputDisplayEvent,
     FrontendOutputHookPayload, ModelFieldPatch, ModelSpec, OperationContext, OperationId,
     OperationIdIssuer, LlmErrorEvent, LlmEventStream, LlmProvider, LlmRequest, LlmResponse,
-    ModelCatalogProducer, ModelCatalogSnapshot, ModelCatalogStatus, ModelCatalogUpdatedEvent,
-    ProviderModelCatalog, ProviderModelInfo, ProviderRegistry, parse_command,
-    SegmentedCandidate,
+    LiveSessionStatus, ModelCatalogProducer, ModelCatalogSnapshot, ModelCatalogStatus,
+    ModelCatalogUpdatedEvent, ProviderModelCatalog, ProviderModelInfo, ProviderRegistry,
+    parse_command, SegmentedCandidate,
 
     OperationMessage, OperationResult, OperationReloader, OperationSource, ReloadTerminalStatus,
     SafeReloadFailure, SessionCloseOutcome, SessionClosedEvent, SessionController,
     SessionCreatedEvent, SessionDeleteOutcome, SessionDeleteStatus, SessionDeletedEvent,
     SessionId, SessionLease, SessionMeta, SessionMetadataUpdatedEvent, SessionModelPatch,
-    SessionStore, SharedCommand, StoreDeleteOutcome, StoreModelPatchOutcome,
-    SubagentSpawnedEvent, TokenUsage, ToolPresentation, ToolPresentationDetail,
-    ToolPresentationMode, ToolPresentationPage, ToolPresentationStatus, TurnCancelOutcome,
-    TurnCompletedEvent, TurnCompletionStatus, TurnId,
+    SessionStore, SharedCommand, StatusBarUpdatedEvent, StoreDeleteOutcome,
+    StoreModelPatchOutcome, SubagentSpawnedEvent, TokenUsage, ToolPresentation,
+    ToolPresentationDetail, ToolPresentationMode, ToolPresentationPage, ToolPresentationStatus,
+    TurnCancelOutcome, TurnCompletedEvent, TurnCompletionStatus, TurnId, TurnStartedEvent,
 };
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, VecDeque};
@@ -44,7 +44,7 @@ use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -313,6 +313,47 @@ fn apply_model_patch(
     Ok(changed)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RetryCall {
+    operation_id: OperationId,
+    operation_source: OperationSource,
+    session_id: SessionId,
+    turn_id: TurnId,
+    source_frontend: String,
+}
+
+struct LiveStatusControl {
+    busy: AtomicBool,
+    reads: AtomicUsize,
+    read_notify: Notify,
+}
+
+impl LiveStatusControl {
+    fn new() -> Self {
+        Self {
+            busy: AtomicBool::new(false),
+            reads: AtomicUsize::new(0),
+            read_notify: Notify::new(),
+        }
+    }
+
+    fn set_busy(&self, busy: bool) {
+        self.busy.store(busy, Ordering::SeqCst);
+    }
+
+    async fn wait_for_reads(&self, count: usize) {
+        loop {
+            let notified = self.read_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.reads.load(Ordering::SeqCst) >= count {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
 #[derive(Default)]
 struct ControllerState {
     sessions: Vec<SessionMeta>,
@@ -325,6 +366,16 @@ struct ControllerState {
     cancelled: Vec<(SessionId, Option<TurnId>)>,
     closed: Vec<SessionId>,
     deleted_calls: Vec<(OperationId, SessionId)>,
+    retried: Vec<RetryCall>,
+    retry_failure: Option<String>,
+    retry_gate: Option<(Arc<Notify>, Arc<Notify>)>,
+    retry_reservation_gate: Option<(Arc<Notify>, Arc<Notify>)>,
+    retry_require_reservation: bool,
+    retry_complete_before_release: bool,
+    retry_reserved: Option<(SessionId, TurnId)>,
+    retry_cancelled: Option<TurnId>,
+    retries_completed: usize,
+    live_status: Option<Arc<LiveStatusControl>>,
 }
 
 struct MockController {
@@ -385,6 +436,49 @@ impl MockController {
             .expect("controller lock")
             .deleted_calls
             .clone()
+    }
+
+    fn retry_calls(&self) -> Vec<RetryCall> {
+        self.state.lock().expect("controller lock").retried.clone()
+    }
+
+    fn fail_retry(&self, message: &str) {
+        self.state
+            .lock()
+            .expect("controller lock")
+            .retry_failure = Some(message.to_string());
+    }
+
+    fn gate_retry(&self, entered: Arc<Notify>, release: Arc<Notify>) {
+        self.state
+            .lock()
+            .expect("controller lock")
+            .retry_gate = Some((entered, release));
+    }
+
+    fn gate_retry_reservation(&self, entered: Arc<Notify>, release: Arc<Notify>) {
+        self.state
+            .lock()
+            .expect("controller lock")
+            .retry_reservation_gate = Some((entered, release));
+    }
+
+    fn enable_retry_reservation(&self, complete_before_release: bool) {
+        let mut state = self.state.lock().expect("controller lock");
+        state.retry_require_reservation = true;
+        state.retry_complete_before_release = complete_before_release;
+        state.retry_reserved = None;
+        state.retry_cancelled = None;
+    }
+
+    fn retry_completed_count(&self) -> usize {
+        self.state.lock().expect("controller lock").retries_completed
+    }
+
+    fn enable_live_status(&self) -> Arc<LiveStatusControl> {
+        let control = Arc::new(LiveStatusControl::new());
+        self.state.lock().expect("controller lock").live_status = Some(Arc::clone(&control));
+        control
     }
 }
 
@@ -805,24 +899,85 @@ impl SessionController for MockController {
         turn_id: Option<&TurnId>,
     ) -> CoreResult<OperationResult<TurnCancelOutcome>> {
         let operation_id = operation.operation_id().clone();
-        self.state
-            .lock()
-            .expect("controller lock")
-            .cancelled
-            .push((session_id.clone(), turn_id.cloned()));
+        let accepted = {
+            let mut state = self.state.lock().expect("controller lock");
+            if state.retry_require_reservation {
+                let matches = match (&state.retry_reserved, turn_id) {
+                    (Some((reserved_session, reserved_turn)), Some(wanted)) => {
+                        reserved_session == session_id && reserved_turn == wanted
+                    }
+                    _ => false,
+                };
+                if matches && state.retry_cancelled.is_none() {
+                    state.retry_cancelled = turn_id.cloned();
+                    true
+                } else {
+                    false
+                }
+            } else {
+                true
+            }
+        };
+        if accepted {
+            self.state
+                .lock()
+                .expect("controller lock")
+                .cancelled
+                .push((session_id.clone(), turn_id.cloned()));
+        }
         complete_test_operation(
             &self.scope,
             operation,
             "turn.cancel",
             None,
-            ActivityStatus::Succeeded,
+            if accepted {
+                ActivityStatus::Succeeded
+            } else {
+                ActivityStatus::NoOp
+            },
             Some(session_id.clone()),
         )
         .await?;
         Ok(OperationResult {
             operation_id,
-            outcome: TurnCancelOutcome { accepted: true },
+            outcome: TurnCancelOutcome { accepted },
         })
+    }
+
+    async fn read_live_session_status(
+        &self,
+        session_id: &SessionId,
+        _include_background_busy: bool,
+    ) -> CoreResult<Option<LiveSessionStatus>> {
+        let (live, control) = {
+            let state = self.state.lock().expect("controller lock");
+            let Some(control) = state.live_status.as_ref() else {
+                return Err(CoreError::External {
+                    extension: "session_controller".to_string(),
+                    message: "read_live_session_status is unsupported".to_string(),
+                });
+            };
+            let live = state
+                .sessions
+                .iter()
+                .any(|meta| &meta.session_id == session_id);
+            (live, Arc::clone(control))
+        };
+        control.reads.fetch_add(1, Ordering::SeqCst);
+        control.read_notify.notify_waiters();
+        if !live {
+            return Ok(None);
+        }
+        let busy = control.busy.load(Ordering::SeqCst);
+        Ok(Some(LiveSessionStatus {
+            scope_id: self.scope.id(),
+            title: None,
+            created_at_ms: 1,
+            busy,
+            turn_active: busy,
+            primary_model: None,
+            background_busy_count: None,
+        }))
     }
 
     async fn submit_turn_and_wait(
@@ -864,6 +1019,209 @@ impl SessionController for MockController {
             Some(session_id.clone()),
         )
         .await?;
+        Ok(OperationResult {
+            operation_id,
+            outcome: terminal,
+        })
+    }
+
+    async fn retry_turn(
+        &self,
+        operation: OperationContext,
+        session_id: &SessionId,
+        turn_id: TurnId,
+        source_frontend: String,
+    ) -> CoreResult<OperationResult<TurnCompletedEvent>> {
+        let operation_id = operation.operation_id().clone();
+        let operation_source = operation.source();
+        let (
+            failure,
+            gate,
+            reservation_gate,
+            require_reservation,
+            complete_before_release,
+        ) = {
+            let mut state = self.state.lock().expect("controller lock");
+            state.retried.push(RetryCall {
+                operation_id: operation_id.clone(),
+                operation_source,
+                session_id: session_id.clone(),
+                turn_id: turn_id.clone(),
+                source_frontend,
+            });
+            (
+                state.retry_failure.clone(),
+                state.retry_gate.clone(),
+                state.retry_reservation_gate.clone(),
+                state.retry_require_reservation,
+                state.retry_complete_before_release,
+            )
+        };
+        if let Some((entered, release)) = reservation_gate {
+            entered.notify_one();
+            release.notified().await;
+        }
+        if require_reservation {
+            {
+                let mut state = self.state.lock().expect("controller lock");
+                state.retry_reserved = Some((session_id.clone(), turn_id.clone()));
+                if let Some(status) = state.live_status.as_ref() {
+                    status.set_busy(true);
+                }
+            }
+            self.scope
+                .event_bus()
+                .publish(
+                    &topics::STATUS_BAR_UPDATED,
+                    &self.scope,
+                    "frontend_cli_test",
+                    None,
+                    StatusBarUpdatedEvent {
+                        session_id: Some(session_id.clone()),
+                        key: Some("session_state".to_string()),
+                    },
+                )
+                .await?;
+        }
+        if require_reservation && complete_before_release {
+            let terminal = TurnCompletedEvent {
+                session_id: session_id.clone(),
+                agent_id: AgentId::new("root"),
+                turn_id: turn_id.clone(),
+                status: TurnCompletionStatus::Completed,
+                final_content: Some("retry-done".to_string()),
+                error: None,
+                total_usage: TokenUsage::default(),
+                turn_metrics: None,
+                operation_id: Some(operation_id.clone()),
+            };
+            self.scope
+                .event_bus()
+                .publish(
+                    &topics::SESSION_TURN_COMPLETED,
+                    &self.scope,
+                    "frontend_cli_test",
+                    None,
+                    terminal.clone(),
+                )
+                .await?;
+            if let Some((entered, release)) = gate {
+                entered.notify_one();
+                release.notified().await;
+            }
+            {
+                let mut state = self.state.lock().expect("controller lock");
+                state.retry_reserved = None;
+                state.retries_completed += 1;
+                if let Some(status) = state.live_status.as_ref() {
+                    status.set_busy(false);
+                }
+            }
+            complete_test_operation(
+                &self.scope,
+                operation,
+                "turn.submit",
+                None,
+                ActivityStatus::Succeeded,
+                Some(session_id.clone()),
+            )
+            .await?;
+            return Ok(OperationResult {
+                operation_id,
+                outcome: terminal,
+            });
+        }
+        if let Some((entered, release)) = gate {
+            entered.notify_one();
+            release.notified().await;
+        }
+        if require_reservation {
+            let cancelled = {
+                let mut state = self.state.lock().expect("controller lock");
+                let cancelled = state.retry_cancelled.take().as_ref() == Some(&turn_id);
+                if cancelled {
+                    state.retry_reserved = None;
+                    if let Some(status) = state.live_status.as_ref() {
+                        status.set_busy(false);
+                    }
+                }
+                cancelled
+            };
+            if cancelled {
+                self.scope
+                    .event_bus()
+                    .publish(
+                        &topics::STATUS_BAR_UPDATED,
+                        &self.scope,
+                        "frontend_cli_test",
+                        None,
+                        StatusBarUpdatedEvent {
+                            session_id: Some(session_id.clone()),
+                            key: Some("session_state".to_string()),
+                        },
+                    )
+                    .await?;
+                complete_test_operation(
+                    &self.scope,
+                    operation,
+                    "turn.submit",
+                    None,
+                    ActivityStatus::Cancelled,
+                    Some(session_id.clone()),
+                )
+                .await?;
+                self.state.lock().expect("controller lock").retries_completed += 1;
+                return Err(CoreError::Cancelled);
+            }
+        }
+        if let Some(message) = failure {
+            complete_test_operation(
+                &self.scope,
+                operation,
+                "turn.submit",
+                None,
+                ActivityStatus::Failed,
+                Some(session_id.clone()),
+            )
+            .await?;
+            self.state.lock().expect("controller lock").retries_completed += 1;
+            return Err(CoreError::Config(message));
+        }
+        let terminal = TurnCompletedEvent {
+            session_id: session_id.clone(),
+            agent_id: AgentId::new("root"),
+            turn_id,
+            status: TurnCompletionStatus::Completed,
+            final_content: None,
+            error: None,
+            total_usage: TokenUsage::default(),
+            turn_metrics: None,
+            operation_id: Some(operation_id.clone()),
+        };
+        self.scope
+            .event_bus()
+            .publish(
+                &topics::SESSION_TURN_COMPLETED,
+                &self.scope,
+                "frontend_cli_test",
+                None,
+                terminal.clone(),
+            )
+            .await?;
+        complete_test_operation(
+            &self.scope,
+            operation,
+            "turn.submit",
+            None,
+            ActivityStatus::Succeeded,
+            Some(session_id.clone()),
+        )
+        .await?;
+        {
+            let mut state = self.state.lock().expect("controller lock");
+            state.retries_completed += 1;
+            state.retry_reserved = None;
+        }
         Ok(OperationResult {
             operation_id,
             outcome: terminal,
@@ -1587,6 +1945,7 @@ fn tool_presentation_fixture(
         parent_execution_id: None,
         content: None,
         duration_ms: None,
+        turn_interval: None,
     }
 }
 
@@ -1801,6 +2160,10 @@ async fn builtin_commands_use_registered_services_without_panicking() {
     assert!(output.contains("/exit, /q"), "{output}");
     assert!(!output.contains("/config"), "{output}");
     assert!(output.contains("/session "), "{output}");
+    assert!(
+        output.contains("/retry — retry the focused session's latest interrupted request"),
+        "{output}"
+    );
     assert!(!output.contains("/sessions"), "{output}");
     assert!(!output.contains("/switch"), "{output}");
     assert!(!output.contains("/close"), "{output}");
@@ -2232,7 +2595,10 @@ async fn registered_help_merges_local_commands_on_the_plain_surface() {
     extension.shutdown(&scope).await.expect("shutdown");
 
     assert!(output.contains("/session "), "{output}");
-    for local_command in ["/exit, /q"] {
+    for local_command in [
+        "/retry — retry the focused session's latest interrupted request",
+        "/exit, /q",
+    ] {
         assert!(output.contains(local_command), "{output}");
     }
     assert!(!output.contains("/config ["), "{output}");
@@ -2257,6 +2623,7 @@ async fn builtin_commands_degrade_gracefully_without_services() {
         "/session ls",
         "/session sw nowhere",
         "/session rm",
+        "/retry",
         "/config status",
     ] {
         send_line_with_prompt(&mut terminal, line).await;
@@ -2274,6 +2641,7 @@ async fn builtin_commands_degrade_gracefully_without_services() {
     );
     assert!(output.contains("unknown session: nowhere"), "{output}");
     assert!(output.contains("warning: /session rm"), "{output}");
+    assert!(output.contains("no focused session"), "{output}");
     assert!(output.contains("configuration reload failed"), "{output}");
     assert!(output.contains("extension 'protocol' error: unknown command"), "{output}");
     assert!(!output.contains("/config ["), "{output}");
@@ -4554,6 +4922,650 @@ async fn new_turns_use_fresh_uuid_v4_ids_and_preserve_returned_ids() {
         .expect("sessions list");
     assert_eq!(sessions.len(), 1);
     assert_eq!(sessions[0].session_id, SessionId::new("s-1"));
+}
+
+#[tokio::test]
+async fn retry_command_rejects_no_focus_and_surplus_arguments_without_dispatch() {
+    let scope = scope_with(&CliConfig::default());
+    let controller = install_controller(&scope);
+    let mut submitted = scope
+        .event_bus()
+        .subscribe(&topics::SESSION_TURN_SUBMITTED, ScopeFilter::All)
+        .expect("submitted topic subscribes");
+    let mut completed = scope
+        .event_bus()
+        .subscribe(&topics::SESSION_TURN_COMPLETED, ScopeFilter::All)
+        .expect("completed topic subscribes");
+
+    let (io, mut terminal) = TerminalHarness::new();
+    let (extension, handle) = start(&scope, io).await;
+    terminal.wait_for(PROMPT).await;
+
+    terminal.send_line("/retry").await;
+    terminal.wait_for("no focused session").await;
+    terminal.wait_for_occurrences(PROMPT, 2).await;
+    terminal.send_line("/retry extra").await;
+    terminal.wait_for("/retry").await;
+    terminal.wait_for_occurrences(PROMPT, 3).await;
+
+    assert!(controller.retry_calls().is_empty());
+    assert!(controller
+        .list_active_sessions()
+        .await
+        .expect("sessions list")
+        .is_empty());
+    let unexpected_submission = tokio::select! {
+        biased;
+        event = submitted.recv() => Some(event),
+        _ = tokio::task::yield_now() => None,
+    };
+    assert!(unexpected_submission.is_none(), "/retry must not submit a prompt");
+    let unexpected_completion = tokio::select! {
+        biased;
+        event = completed.recv() => Some(event),
+        _ = tokio::task::yield_now() => None,
+    };
+    assert!(unexpected_completion.is_none(), "/retry must not fabricate a turn");
+
+    terminal.send_line("/exit").await;
+    finish_run(handle).await;
+    extension.shutdown(&scope).await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn retry_command_surfaces_controller_rejection_and_restores_the_prompt() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let history_path = directory.path().join("history");
+    let mut config = CliConfig::default();
+    config.history_file = Some(history_path.clone());
+    let scope = scope_with(&config);
+    let controller = install_controller(&scope);
+    controller.fail_retry("latest request is not retryable");
+    controller
+        .create_session(
+            test_operation(&scope),
+            Some("focus".to_string()),
+            Vec::new(),
+            BTreeMap::new(),
+            None,
+        )
+        .await
+        .expect("startup live session creates");
+    let session_id = SessionId::new("s-1");
+    let mut activities = scope
+        .event_bus()
+        .subscribe(&topics::ACTIVITY_COMPLETED, ScopeFilter::All)
+        .expect("activity topic subscribes");
+    let mut submitted = scope
+        .event_bus()
+        .subscribe(&topics::SESSION_TURN_SUBMITTED, ScopeFilter::All)
+        .expect("submitted topic subscribes");
+    let mut completed = scope
+        .event_bus()
+        .subscribe(&topics::SESSION_TURN_COMPLETED, ScopeFilter::All)
+        .expect("completed topic subscribes");
+
+    let (io, mut terminal) = TerminalHarness::new();
+    let (extension, handle) = start(&scope, io).await;
+    terminal.wait_for(PROMPT).await;
+    terminal.send_line("/retry").await;
+    terminal
+        .wait_for("failed to retry turn: configuration error: latest request is not retryable")
+        .await;
+    terminal.wait_for_occurrences(PROMPT, 2).await;
+
+    let calls = controller.retry_calls();
+    assert_eq!(calls.len(), 1);
+    let call = &calls[0];
+    assert_eq!(call.session_id, session_id);
+    assert_eq!(call.source_frontend, "frontend_cli");
+    assert_eq!(call.operation_source.kind(), "plain");
+    assert_prefixed_uuid_v4(&call.turn_id);
+    let activity = tokio::time::timeout(WAIT, activities.recv())
+        .await
+        .expect("failed retry publishes activity")
+        .expect("activity channel stays open");
+    assert_eq!(activity.payload.operation_id, call.operation_id);
+    assert_eq!(activity.payload.kind, "turn.submit");
+    assert_eq!(activity.payload.status, ActivityStatus::Failed);
+    assert_eq!(activity.payload.session_id, Some(session_id.clone()));
+    let unexpected_submission = tokio::select! {
+        biased;
+        event = submitted.recv() => Some(event),
+        _ = tokio::task::yield_now() => None,
+    };
+    assert!(unexpected_submission.is_none(), "/retry must not submit command text");
+    let unexpected_completion = tokio::select! {
+        biased;
+        event = completed.recv() => Some(event),
+        _ = tokio::task::yield_now() => None,
+    };
+    assert!(
+        unexpected_completion.is_none(),
+        "a rejected retry must not fabricate a terminal turn event"
+    );
+
+    terminal.send_line("/exit").await;
+    finish_run(handle).await;
+    extension.shutdown(&scope).await.expect("shutdown");
+    assert_eq!(
+        controller
+            .list_active_sessions()
+            .await
+            .expect("sessions list")
+            .len(),
+        1,
+        "/retry must not create a session"
+    );
+    let history = read_history(&history_path);
+    assert!(history.contains("/retry"), "/retry is recorded in history: {history}");
+}
+
+#[tokio::test]
+async fn retry_command_keeps_input_events_and_cancel_live_while_awaiting_retry() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let history_path = directory.path().join("history");
+    let mut config = CliConfig::default();
+    config.history_file = Some(history_path.clone());
+    let scope = scope_with(&config);
+    let controller = install_controller(&scope);
+    controller
+        .create_session(
+            test_operation(&scope),
+            Some("focus".to_string()),
+            Vec::new(),
+            BTreeMap::new(),
+            None,
+        )
+        .await
+        .expect("startup live session creates");
+    let session_id = SessionId::new("s-1");
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    controller.gate_retry(Arc::clone(&entered), Arc::clone(&release));
+    let mut activities = scope
+        .event_bus()
+        .subscribe(&topics::ACTIVITY_COMPLETED, ScopeFilter::All)
+        .expect("activity topic subscribes");
+    let mut submitted = scope
+        .event_bus()
+        .subscribe(&topics::SESSION_TURN_SUBMITTED, ScopeFilter::All)
+        .expect("submitted topic subscribes");
+    let mut completed = scope
+        .event_bus()
+        .subscribe(&topics::SESSION_TURN_COMPLETED, ScopeFilter::All)
+        .expect("completed topic subscribes");
+
+    let (io, mut terminal) = TerminalHarness::new();
+    let (extension, handle) = start(&scope, io).await;
+    terminal.wait_for(PROMPT).await;
+    terminal.send_line("/retry").await;
+    tokio::time::timeout(WAIT, entered.notified())
+        .await
+        .expect("retry reaches its gate");
+
+    let calls = controller.retry_calls();
+    assert_eq!(calls.len(), 1);
+    let call = calls[0].clone();
+    assert_eq!(call.session_id, session_id);
+    assert_eq!(call.source_frontend, "frontend_cli");
+    assert_eq!(call.operation_source.kind(), "plain");
+    assert_prefixed_uuid_v4(&call.turn_id);
+
+    publish(
+        &scope,
+        &topics::LLM_RESPONSE_CHUNK,
+        rcode_protocol::LlmResponseChunkEvent {
+            session_id: session_id.clone(),
+            agent_id: AgentId::new("agent-1"),
+            llm_call_id: None,
+            turn_id: call.turn_id.clone(),
+            delta: "retry-delta".to_string(),
+        },
+    )
+    .await;
+    terminal.wait_for("retry-delta").await;
+
+    terminal.send_line("/help").await;
+    terminal.wait_for("commands:").await;
+    terminal.send_line("/retry").await;
+    terminal
+        .wait_for("a turn is already running; wait for it to finish")
+        .await;
+    assert_eq!(controller.retry_calls().len(), 1);
+
+    let mut interrupt = InterruptSignalPayload { count: 1, handled_by: None };
+    let outcome = scope
+        .hooks()
+        .trigger(&HOOK_SIGNAL_INTERRUPT, &scope, &mut interrupt)
+        .await
+        .expect("interrupt hook succeeds during retry");
+    assert_eq!(outcome, HookOutcome::ShortCircuit);
+    assert_eq!(
+        controller.cancelled_calls(),
+        vec![(session_id.clone(), Some(call.turn_id.clone()))]
+    );
+
+    release.notify_one();
+    let mut retry_activity = None;
+    for _ in 0..2 {
+        let activity = tokio::time::timeout(WAIT, activities.recv())
+            .await
+            .expect("owner activity publishes")
+            .expect("activity channel stays open");
+        if activity.payload.operation_id == call.operation_id {
+            retry_activity = Some(activity);
+            break;
+        }
+        assert_eq!(activity.payload.kind, "turn.cancel");
+    }
+    let activity = retry_activity.expect("retry publishes its correlated activity");
+    assert_eq!(activity.payload.kind, "turn.submit");
+    assert_eq!(activity.payload.status, ActivityStatus::Succeeded);
+    assert_eq!(activity.payload.session_id, Some(session_id.clone()));
+    let completed_event = tokio::time::timeout(WAIT, completed.recv())
+        .await
+        .expect("retry publishes the terminal turn event")
+        .expect("completed channel stays open");
+    assert_eq!(&completed_event.payload.session_id, &session_id);
+    assert_eq!(&completed_event.payload.turn_id, &call.turn_id);
+    assert_eq!(
+        completed_event.payload.operation_id.as_ref(),
+        Some(&call.operation_id)
+    );
+    terminal.wait_for_occurrences(PROMPT, 2).await;
+
+    let unexpected_submission = tokio::select! {
+        biased;
+        event = submitted.recv() => Some(event),
+        _ = tokio::task::yield_now() => None,
+    };
+    assert!(
+        unexpected_submission.is_none(),
+        "/retry must never submit the command text as a prompt"
+    );
+
+    terminal.send_line("/exit").await;
+    finish_run(handle).await;
+    extension.shutdown(&scope).await.expect("shutdown");
+    assert_eq!(
+        controller
+            .list_active_sessions()
+            .await
+            .expect("sessions list")
+            .len(),
+        1
+    );
+    let history = read_history(&history_path);
+    assert!(history.contains("/retry"), "/retry is recorded in history: {history}");
+}
+
+#[tokio::test]
+async fn retry_pending_interrupt_before_reservation_reaches_controller_handoff() {
+    let scope = scope_with(&CliConfig::default());
+    let controller = install_controller(&scope);
+    controller
+        .create_session(
+            test_operation(&scope),
+            Some("focus".to_string()),
+            Vec::new(),
+            BTreeMap::new(),
+            None,
+        )
+        .await
+        .expect("startup live session creates");
+    let session_id = SessionId::new("s-1");
+    controller.enable_retry_reservation(false);
+    let reservation_entered = Arc::new(Notify::new());
+    let reservation_release = Arc::new(Notify::new());
+    controller.gate_retry_reservation(
+        Arc::clone(&reservation_entered),
+        Arc::clone(&reservation_release),
+    );
+    let retry_entered = Arc::new(Notify::new());
+    let retry_release = Arc::new(Notify::new());
+    controller.gate_retry(Arc::clone(&retry_entered), Arc::clone(&retry_release));
+    let mut activities = scope
+        .event_bus()
+        .subscribe(&topics::ACTIVITY_COMPLETED, ScopeFilter::All)
+        .expect("activity topic subscribes");
+    let mut started = scope
+        .event_bus()
+        .subscribe(&topics::SESSION_TURN_STARTED, ScopeFilter::All)
+        .expect("started topic subscribes");
+    let mut completed = scope
+        .event_bus()
+        .subscribe(&topics::SESSION_TURN_COMPLETED, ScopeFilter::All)
+        .expect("completed topic subscribes");
+
+    let (io, mut terminal) = TerminalHarness::new();
+    let (extension, handle) = start(&scope, io).await;
+    terminal.wait_for(PROMPT).await;
+    terminal.send_line("/retry").await;
+    tokio::time::timeout(WAIT, reservation_entered.notified())
+        .await
+        .expect("retry enters the pre-reservation gate");
+    let call = controller.retry_calls()[0].clone();
+    assert_eq!(call.session_id, session_id);
+
+    let mut interrupt = InterruptSignalPayload { count: 1, handled_by: None };
+    let outcome = scope
+        .hooks()
+        .trigger(&HOOK_SIGNAL_INTERRUPT, &scope, &mut interrupt)
+        .await
+        .expect("interrupt hook succeeds before reservation");
+    assert_eq!(outcome, HookOutcome::ShortCircuit);
+    assert_eq!(interrupt.handled_by.as_deref(), Some("frontend_cli"));
+    assert!(!scope.shutdown_signal().is_cancelled());
+    assert!(controller.cancelled_calls().is_empty());
+
+    reservation_release.notify_one();
+    tokio::time::timeout(WAIT, retry_entered.notified())
+        .await
+        .expect("retry reserves the idle turn before its execution gate");
+    let mut cancel_accepted = false;
+    for _ in 0..4 {
+        let activity = tokio::time::timeout(WAIT, activities.recv())
+            .await
+            .expect("cancel activity publishes")
+            .expect("activity channel stays open");
+        assert_eq!(activity.payload.kind, "turn.cancel");
+        if activity.payload.status == ActivityStatus::Succeeded {
+            cancel_accepted = true;
+            break;
+        }
+        assert_eq!(activity.payload.status, ActivityStatus::NoOp);
+    }
+    assert!(
+        cancel_accepted,
+        "the carried interrupt cancels the retry after reservation"
+    );
+    assert_eq!(
+        controller.cancelled_calls(),
+        vec![(session_id.clone(), Some(call.turn_id.clone()))]
+    );
+
+    retry_release.notify_one();
+    terminal.wait_for("turn cancelled.").await;
+    terminal.wait_for_occurrences(PROMPT, 2).await;
+    assert_eq!(controller.retry_completed_count(), 1);
+    let unexpected_start = tokio::select! {
+        biased;
+        event = started.recv() => Some(event),
+        _ = tokio::task::yield_now() => None,
+    };
+    assert!(unexpected_start.is_none(), "cancelled retry fabricates no turn start");
+    let unexpected_completion = tokio::select! {
+        biased;
+        event = completed.recv() => Some(event),
+        _ = tokio::task::yield_now() => None,
+    };
+    assert!(
+        unexpected_completion.is_none(),
+        "cancelled retry fabricates no terminal event"
+    );
+
+    terminal.send_line("/exit").await;
+    finish_run(handle).await;
+    extension.shutdown(&scope).await.expect("shutdown");
+    assert_eq!(controller.retry_calls().len(), 1);
+}
+
+#[tokio::test]
+async fn retry_then_eof_retains_producer_permit_until_direct_result() {
+    let scope = scope_with(&CliConfig::default());
+    let controller = install_controller(&scope);
+    controller
+        .create_session(
+            test_operation(&scope),
+            Some("focus".to_string()),
+            Vec::new(),
+            BTreeMap::new(),
+            None,
+        )
+        .await
+        .expect("startup live session creates");
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    controller.gate_retry(Arc::clone(&entered), Arc::clone(&release));
+
+    let (io, mut terminal) = TerminalHarness::new();
+    let (extension, handle) = start(&scope, io).await;
+    terminal.wait_for(PROMPT).await;
+    terminal.send_line("/retry").await;
+    tokio::time::timeout(WAIT, entered.notified())
+        .await
+        .expect("retry reaches its controller gate");
+    assert_eq!(controller.retry_calls().len(), 1);
+
+    let TerminalHarness { input, .. } = terminal;
+    drop(input);
+    finish_run(handle).await;
+    assert!(scope.shutdown_signal().is_cancelled());
+
+    extension
+        .quiesce(&scope, QuiescePhase::StopIngress)
+        .await
+        .expect("StopIngress");
+    let mut drain = Box::pin(extension.quiesce(&scope, QuiescePhase::DrainProducers));
+    assert_future_pending(&mut drain, "DrainProducers").await;
+    assert_eq!(controller.retry_completed_count(), 0);
+
+    release.notify_one();
+    tokio::time::timeout(WAIT, drain)
+        .await
+        .expect("DrainProducers joins the retry after its direct result")
+        .expect("DrainProducers succeeds");
+    assert_eq!(controller.retry_completed_count(), 1);
+    extension.shutdown(&scope).await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn retry_handoff_acknowledgement_releases_producer_permit_before_direct_result() {
+    let scope = scope_with(&CliConfig::default());
+    let controller = install_controller(&scope);
+    controller
+        .create_session(
+            test_operation(&scope),
+            Some("focus".to_string()),
+            Vec::new(),
+            BTreeMap::new(),
+            None,
+        )
+        .await
+        .expect("startup live session creates");
+    let session_id = SessionId::new("s-1");
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    controller.gate_retry(Arc::clone(&entered), Arc::clone(&release));
+
+    let (io, mut terminal) = TerminalHarness::new();
+    let (extension, handle) = start(&scope, io).await;
+    terminal.wait_for(PROMPT).await;
+    terminal.send_line("/retry").await;
+    tokio::time::timeout(WAIT, entered.notified())
+        .await
+        .expect("retry reaches its controller gate");
+    let call = controller.retry_calls()[0].clone();
+    assert_eq!(call.session_id, session_id);
+
+    publish(
+        &scope,
+        &topics::SESSION_TURN_STARTED,
+        TurnStartedEvent {
+            session_id: session_id.clone(),
+            agent_id: AgentId::new("root"),
+            turn_id: call.turn_id.clone(),
+            config_version: 0,
+            operation_id: Some(call.operation_id.clone()),
+        },
+    )
+    .await;
+    terminal.send_line("/retry").await;
+    terminal
+        .wait_for("a turn is already running; wait for it to finish")
+        .await;
+    assert_eq!(controller.retry_calls().len(), 1);
+
+    extension
+        .quiesce(&scope, QuiescePhase::StopIngress)
+        .await
+        .expect("StopIngress");
+    let drain = Box::pin(extension.quiesce(&scope, QuiescePhase::DrainProducers));
+    tokio::time::timeout(WAIT, drain)
+        .await
+        .expect("started handoff releases the producer permit before the direct result")
+        .expect("DrainProducers succeeds");
+
+    release.notify_one();
+    terminal.wait_for_occurrences(PROMPT, 2).await;
+    tokio::time::timeout(WAIT, async {
+        while controller.retry_completed_count() == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("retry settles after release");
+    scope.cancel();
+    finish_run(handle).await;
+    extension.shutdown(&scope).await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn prompt_reopens_only_after_the_owner_confirms_readiness() {
+    let scope = scope_with(&CliConfig::default());
+    let controller = install_controller(&scope);
+    controller
+        .create_session(
+            test_operation(&scope),
+            Some("focus".to_string()),
+            Vec::new(),
+            BTreeMap::new(),
+            None,
+        )
+        .await
+        .expect("startup live session creates");
+    let session_id = SessionId::new("s-1");
+    let live_status = controller.enable_live_status();
+    live_status.set_busy(false);
+    let mut submissions = scope
+        .event_bus()
+        .subscribe(&topics::SESSION_TURN_SUBMITTED, ScopeFilter::All)
+        .expect("submitted topic subscribes");
+
+    let (io, mut terminal) = TerminalHarness::new();
+    let (extension, handle) = start(&scope, io).await;
+    terminal.wait_for(PROMPT).await;
+    terminal.send_line("hello").await;
+    let submitted = tokio::time::timeout(WAIT, submissions.recv())
+        .await
+        .expect("turn submission publishes")
+        .expect("submitted channel stays open");
+    assert_eq!(submitted.payload.session_id, session_id);
+    live_status.set_busy(true);
+    publish(
+        &scope,
+        &topics::SESSION_TURN_STARTED,
+        TurnStartedEvent {
+            session_id: session_id.clone(),
+            agent_id: AgentId::new("root"),
+            turn_id: submitted.payload.turn_id.clone(),
+            config_version: 0,
+            operation_id: submitted.payload.operation_id.clone(),
+        },
+    )
+    .await;
+    publish(
+        &scope,
+        &topics::SESSION_TURN_COMPLETED,
+        TurnCompletedEvent {
+            session_id: session_id.clone(),
+            agent_id: AgentId::new("root"),
+            turn_id: submitted.payload.turn_id.clone(),
+            status: TurnCompletionStatus::Completed,
+            final_content: Some("owner-answer".to_string()),
+            error: None,
+            total_usage: TokenUsage::default(),
+            turn_metrics: None,
+            operation_id: submitted.payload.operation_id.clone(),
+        },
+    )
+    .await;
+    terminal.wait_for("owner-answer").await;
+    live_status.wait_for_reads(1).await;
+    assert_eq!(
+        terminal.occurrences(PROMPT),
+        1,
+        "the prompt stays closed while the owner reports the worker busy"
+    );
+
+    live_status.set_busy(false);
+    publish(
+        &scope,
+        &topics::STATUS_BAR_UPDATED,
+        StatusBarUpdatedEvent {
+            session_id: Some(session_id.clone()),
+            key: Some("session_state".to_string()),
+        },
+    )
+    .await;
+    terminal.wait_for_occurrences(PROMPT, 2).await;
+    live_status.wait_for_reads(2).await;
+
+    terminal.send_line("/exit").await;
+    finish_run(handle).await;
+    extension.shutdown(&scope).await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn cli_retry_direct_result_confirms_readiness_without_duplicate_prompt() {
+    let scope = scope_with(&CliConfig::default());
+    let controller = install_controller(&scope);
+    controller
+        .create_session(
+            test_operation(&scope),
+            Some("focus".to_string()),
+            Vec::new(),
+            BTreeMap::new(),
+            None,
+        )
+        .await
+        .expect("startup live session creates");
+    let live_status = controller.enable_live_status();
+    live_status.set_busy(false);
+    controller.enable_retry_reservation(true);
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    controller.gate_retry(Arc::clone(&entered), Arc::clone(&release));
+
+    let (io, mut terminal) = TerminalHarness::new();
+    let (extension, handle) = start(&scope, io).await;
+    terminal.wait_for(PROMPT).await;
+    terminal.send_line("/retry").await;
+    tokio::time::timeout(WAIT, entered.notified())
+        .await
+        .expect("retry reaches its post-terminal gate");
+    terminal.wait_for("retry-done").await;
+    live_status.wait_for_reads(1).await;
+    assert_eq!(
+        terminal.occurrences(PROMPT),
+        1,
+        "the terminal event does not reopen the prompt before end_job"
+    );
+
+    release.notify_one();
+    terminal.wait_for_occurrences(PROMPT, 2).await;
+    assert_eq!(controller.retry_completed_count(), 1);
+    terminal.drain_available();
+    assert_eq!(
+        terminal.occurrences(PROMPT),
+        2,
+        "the direct result reopens the prompt exactly once"
+    );
+
+    terminal.send_line("/exit").await;
+    finish_run(handle).await;
+    extension.shutdown(&scope).await.expect("shutdown");
 }
 
 #[tokio::test]

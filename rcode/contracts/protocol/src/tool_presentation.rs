@@ -4,7 +4,7 @@
 
 use crate::{
     AgentId, DialogMessage, Role, SessionId, ToolCallRequest, ToolCallResult, TurnId,
-    TOOL_RESULT_IS_ERROR_KEY, TOOL_RESULT_OUTCOME_KEY, TOOL_RESULT_OUTCOME_UNKNOWN,
+    TurnInterval, TOOL_RESULT_IS_ERROR_KEY, TOOL_RESULT_OUTCOME_KEY, TOOL_RESULT_OUTCOME_UNKNOWN,
 };
 use rcode_core::{CoreError, CoreResult};
 use serde::{Deserialize, Serialize};
@@ -111,6 +111,10 @@ pub struct ToolPresentation {
     pub content: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u64>,
+    /// Live-only frozen display interval on the last ordered execution of a fully settled batch.
+    /// Never serialized into message metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_interval: Option<TurnInterval>,
 }
 
 impl ToolPresentation {
@@ -145,6 +149,7 @@ impl ToolPresentation {
             parent_execution_id,
             content: None,
             duration_ms: None,
+            turn_interval: None,
         }
     }
 
@@ -737,6 +742,7 @@ fn summary_without_body(row: &ToolPresentation) -> ToolPresentation {
         parent_execution_id: row.parent_execution_id.clone(),
         content: None,
         duration_ms: row.duration_ms,
+        turn_interval: row.turn_interval.clone(),
     }
 }
 
@@ -914,6 +920,7 @@ fn metadata_presentation(
         parent_execution_id: metadata.parent_execution_id,
         content: None,
         duration_ms: metadata.duration_ms,
+        turn_interval: None,
     };
     if !presentation.is_valid_linkage() {
         return None;
@@ -982,6 +989,7 @@ fn legacy_presentation(
             None
         },
         duration_ms: None,
+        turn_interval: None,
     }
 }
 

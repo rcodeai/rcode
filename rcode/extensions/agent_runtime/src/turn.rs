@@ -11,6 +11,7 @@ use crate::config::AgentRuntimeConfig;
 use crate::execution_metrics::ExecutionMetrics;
 use crate::lease::SESSION_LEASE;
 use crate::prompt_cache::PromptCacheExecution;
+use crate::recovery::{self, RecoveryExecution};
 use crate::runtime::{ActiveTurn, RuntimeCore, SessionHandle};
 use crate::util::{lock_or_recover, now_ms};
 use crate::settlement::{
@@ -23,7 +24,8 @@ use rcode_protocol::hooks;
 use rcode_protocol::keys;
 use rcode_protocol::topics;
 use rcode_protocol::{
-    AgentContextState, AgentId, ChildDisplayEvent, DialogMessage, FinishReason, LlmErrorEvent,
+    AgentContextState, AgentId, AgentRecoveryPhase, AgentRetryBlockReason, AgentRetryProvenance,
+    ChildDisplayEvent, DialogMessage, FinishReason, LlmErrorEvent,
     LlmErrorHookPayload, LlmProvider, LlmRequest, LlmRequestHookPayload, LlmRequestSentEvent,
     LlmResponse, LlmResponseChunkEvent, LlmResponseCompletedEvent, LlmResponseHookPayload,
     LlmStreamEvent, LlmThinkingChunkEvent, ModelSpec, NativeContinuationCapability,
@@ -99,6 +101,50 @@ pub(crate) fn apply_settlement_failure(
         Some(previous) => format!("{previous}; {message}"),
         None => message,
     });
+}
+
+fn apply_recovery_failure(
+    status: &mut TurnCompletionStatus,
+    final_content: &mut Option<String>,
+    error: &mut Option<String>,
+    recovery_error: CoreError,
+) {
+    tracing::error!(%recovery_error, "failed to persist agent recovery state");
+    if *status != TurnCompletionStatus::Cancelled {
+        *status = TurnCompletionStatus::Failed;
+        *final_content = None;
+    }
+    let message = format!("agent recovery barrier failed: {recovery_error}");
+    *error = Some(match error.take() {
+        Some(previous) => format!("{previous}; {message}"),
+        None => message,
+    });
+}
+
+fn build_retry_provenance(
+    original_anchor: &TurnDisplayAnchor,
+    turn_id: &TurnId,
+    execution_metrics: &ExecutionMetrics,
+) -> AgentRetryProvenance {
+    let parent_record_id = execution_metrics
+        .parent_record_id()
+        .map(str::to_string)
+        .or_else(|| original_anchor.parent_record_id.clone());
+    let parent_agent_id = execution_metrics
+        .parent_agent_id()
+        .cloned()
+        .or_else(|| original_anchor.parent_agent_id.clone());
+    AgentRetryProvenance {
+        original_input_anchor: original_anchor.clone(),
+        attempt_turn_id: turn_id.clone(),
+        attempt_record_id: execution_metrics.execution_record_id().to_string(),
+        parent_record_id,
+        parent_agent_id,
+    }
+}
+
+fn retryable_model_failure(error: &CoreError) -> bool {
+    !matches!(error, CoreError::LimitExceeded { .. })
 }
 
 enum LlmFailure {
@@ -668,6 +714,57 @@ fn reattach_native_response(
     Ok(Some(native.value))
 }
 
+fn pin_active_native_provider(
+    request: &LlmRequest,
+    authoritative_messages: &[DialogMessage],
+    native_history: &[NativeHistoryEntry],
+    active_history_start: usize,
+    provider: Arc<dyn LlmProvider>,
+) -> CoreResult<PinnedNativeProvider> {
+    if provider.id() != request.provider {
+        return Err(continuation_error(format!(
+            "resolved provider source '{}' does not match final target '{}'",
+            provider.id(),
+            request.provider
+        )));
+    }
+    let capability = provider.native_continuation().ok_or_else(|| {
+        continuation_error(
+            "active native history requires a provider with a compatible native continuation capability",
+        )
+    })?;
+    if capability.scope.is_empty() {
+        return Err(continuation_error(
+            "active native history requires a nonempty provider continuation scope",
+        ));
+    }
+    let mut validation_request = request.clone();
+    mask_request_message_keys(&mut validation_request);
+    validate_tool_history(&validation_request.messages).map_err(continuation_error)?;
+    attach_native_history(
+        &mut validation_request,
+        authoritative_messages,
+        native_history,
+        active_history_start,
+        provider.as_ref(),
+        Some(&capability),
+    )?;
+    if capability.dialect == NativeContinuationDialect::AnthropicMessages {
+        validate_anthropic_tool_history(
+            authoritative_messages,
+            &validation_request,
+            native_history,
+            active_history_start,
+        )?;
+    }
+    Ok(PinnedNativeProvider {
+        provider,
+        provider_id: request.provider.clone(),
+        model: request.model.clone(),
+        capability,
+    })
+}
+
 impl RuntimeCore {
 
     /// Releases the active worker lease while fencing borrowed inspection reads.
@@ -702,6 +799,341 @@ impl RuntimeCore {
             }
         }
         self.set_worker_turn_lease(session, turn_id, None);
+    }
+
+    /// Executes one explicit root retry of the latest proven interrupted logical request.
+    ///
+    /// Eligibility is loaded and consumed durably under the turn's single lease before any turn
+    /// event or active-turn state is published, so pre-dispatch rejection returns `Err` without
+    /// fabricating lifecycle events.
+    pub(crate) async fn run_retry_turn(
+        &self,
+        session: &Arc<SessionHandle>,
+        job: &TurnSubmittedEvent,
+        operation_id: Option<&OperationId>,
+        reserved_scope: Option<Scope>,
+    ) -> CoreResult<rcode_protocol::TurnCompletedEvent> {
+        let turn_scope = reserved_scope.unwrap_or_else(|| session.agent_scope.fork_pinned());
+        // The retry is already reserved and cancellable; keep the exact scope visible and clear
+        // the active-turn pointer on every preflight, rejection, panic, and completion exit.
+        *lock_or_recover(&session.active_turn) = Some(ActiveTurn {
+            turn_id: job.turn_id.clone(),
+            scope: turn_scope.clone(),
+        });
+        let active_turn_guard = ActiveTurnGuard {
+            session: session.as_ref(),
+            turn_id: &job.turn_id,
+        };
+        turn_scope.register_service(Arc::new(TurnOperationContext {
+            operation_id: operation_id.cloned(),
+            source: job.source,
+        }))?;
+        let agent = session
+            .agent_scope
+            .get_local(&keys::AGENT_CONTEXT)?
+            .ok_or_else(|| CoreError::Config("agent context state is missing".to_string()))?;
+        let config = self.read_config_snapshot(&turn_scope.config())?;
+        session.quota.set_limit(config.max_concurrent_subagents);
+
+        let lease = match self.acquire_turn_lease(&turn_scope, session, &job.turn_id).await {
+            LeaseAcquisition::Acquired(lease) => lease,
+            LeaseAcquisition::Cancelled => return Err(CoreError::Cancelled),
+            LeaseAcquisition::Failed(error) => {
+                return Err(CoreError::External {
+                    extension: crate::SOURCE.to_string(),
+                    message: error,
+                })
+            }
+        };
+        if turn_scope.cancellation().is_cancelled() {
+            self.release_worker_turn_lease(session, &job.turn_id, Some(lease))
+                .await;
+            return Err(CoreError::Cancelled);
+        }
+        let hydration = tokio::select! {
+            biased;
+            _ = turn_scope.cancellation().cancelled() => Err(CoreError::Cancelled),
+            result = self.hydrate_restored_session_with_lease(session, &lease) => result,
+        };
+        if let Err(error) = hydration {
+            self.release_worker_turn_lease(session, &job.turn_id, Some(lease))
+                .await;
+            return Err(error);
+        }
+        // Cancellation observed before the durable eligibility boundary consumes nothing.
+        if turn_scope.cancellation().is_cancelled() {
+            self.release_worker_turn_lease(session, &job.turn_id, Some(lease))
+                .await;
+            return Err(CoreError::Cancelled);
+        }
+        // Do not cancel this durable write. Once eligibility is consumed, cancellation proceeds
+        // through the started turn so terminal recovery records the cancelled interruption.
+        let consumed =
+            match recovery::consume_root_retry(&lease, &session.session_id, &agent.agent_id).await
+            {
+                Ok(record) => record,
+                Err(error) => {
+                    self.release_worker_turn_lease(session, &job.turn_id, Some(lease))
+                        .await;
+                    return Err(error);
+                }
+            };
+
+        let settlement = match install_root_state(
+            &turn_scope,
+            Some(Arc::clone(&session.tool_presentations)),
+        ) {
+            Ok(settlement) => settlement,
+            Err(error) => {
+                self.release_worker_turn_lease(session, &job.turn_id, Some(lease))
+                    .await;
+                return Err(error);
+            }
+        };
+        if let Err(error) = recovery::prepare_retry_execution(
+            &lease,
+            &turn_scope,
+            &session.session_id,
+            &agent.agent_id,
+            Arc::clone(&session.root_mailbox),
+            consumed,
+        ) {
+            self.release_worker_turn_lease(session, &job.turn_id, Some(lease))
+                .await;
+            return Err(error);
+        }
+
+        turn_scope.set_local(&SESSION_LEASE, Arc::clone(&lease));
+        let execution_metrics = ExecutionMetrics::root(
+            agent.agent_id.clone(),
+            job.turn_id.clone(),
+            session.session_id.clone(),
+            Arc::clone(&self.active_turn_intervals),
+        );
+        turn_scope.set_local(
+            &crate::execution_metrics::EXECUTION_METRICS,
+            execution_metrics.clone(),
+        );
+        let mut prompt_cache = PromptCacheExecution::new(agent.agent_id.clone());
+
+        let config_version = turn_scope.config().version();
+        self.publish_logged(
+            &turn_scope,
+            &topics::SESSION_TURN_STARTED,
+            TurnStartedEvent {
+                session_id: session.session_id.clone(),
+                agent_id: agent.agent_id.clone(),
+                turn_id: job.turn_id.clone(),
+                config_version,
+                operation_id: operation_id.cloned(),
+            },
+        )
+        .await;
+
+        let execution = AssertUnwindSafe(self.execute_retry_session_turn(
+            &turn_scope,
+            session,
+            &agent,
+            &config,
+            job,
+            &lease,
+            &mut prompt_cache,
+            &execution_metrics,
+        ))
+        .catch_unwind()
+        .await;
+        let mut outcome = match execution {
+            Ok(outcome) => outcome,
+            Err(_) => {
+                tracing::error!(
+                    session = %session.session_id.0,
+                    turn = %job.turn_id.0,
+                    "session retry execution panicked"
+                );
+                self.mark_worker_failed(session);
+                TurnOutcome::failed("session worker panicked")
+            }
+        };
+        let mut settlement_failed = false;
+        if let Err(error) = settlement.settle_all(&self.root).await {
+            settlement_failed = true;
+            apply_settlement_failure(
+                &mut outcome.status,
+                &mut outcome.final_content,
+                &mut outcome.error,
+                error,
+            );
+        }
+        if let Err(error) =
+            recovery::finalize_execution_recovery(&turn_scope, outcome.status, settlement_failed)
+                .await
+        {
+            apply_recovery_failure(
+                &mut outcome.status,
+                &mut outcome.final_content,
+                &mut outcome.error,
+                error,
+            );
+        }
+        prompt_cache.store(lease.as_ref()).await;
+        let metrics_record = execution_metrics.record(outcome.status);
+        if let Some(record) = metrics_record.as_ref() {
+            if lease.record_turn_metrics(record).await.is_err() {
+                tracing::warn!("failed to record turn metrics");
+            }
+        }
+        execution_metrics.retire_active();
+
+        let event = rcode_protocol::TurnCompletedEvent {
+            session_id: session.session_id.clone(),
+            agent_id: agent.agent_id.clone(),
+            turn_id: job.turn_id.clone(),
+            status: outcome.status,
+            final_content: outcome.final_content,
+            error: outcome.error,
+            total_usage: outcome.total_usage,
+            turn_metrics: None,
+            operation_id: operation_id.cloned(),
+        };
+        let mut payload = TurnCompleteHookPayload { event };
+        if let Err(error) = turn_scope
+            .hooks()
+            .trigger(&hooks::SESSION_AFTER_TURN, &turn_scope, &mut payload)
+            .await
+        {
+            tracing::warn!(%error, "session.after_turn hook chain failed");
+        }
+        payload.event.turn_metrics = None;
+        if let Some(record) = metrics_record {
+            if payload.event.session_id == session.session_id
+                && payload.event.agent_id == agent.agent_id
+                && payload.event.turn_id == job.turn_id
+            {
+                payload.event.turn_metrics = Some(TurnMetricsView::from(record));
+            }
+        }
+        if let Err(error) = settlement.settle_all(&self.root).await {
+            apply_settlement_failure(
+                &mut payload.event.status,
+                &mut payload.event.final_content,
+                &mut payload.event.error,
+                error,
+            );
+            if let Err(recovery_error) = recovery::finalize_execution_recovery(
+                &turn_scope,
+                payload.event.status,
+                true,
+            )
+            .await
+            {
+                apply_recovery_failure(
+                    &mut payload.event.status,
+                    &mut payload.event.final_content,
+                    &mut payload.event.error,
+                    recovery_error,
+                );
+            }
+        }
+        payload.event.operation_id = operation_id.cloned();
+        active_turn_guard.clear();
+        let event = payload.event;
+        self.record_worker_terminal(session, &event);
+        self.publish_logged(
+            &turn_scope,
+            &topics::SESSION_TURN_COMPLETED,
+            event.clone(),
+        )
+        .await;
+        self.release_worker_turn_lease(session, &job.turn_id, Some(lease))
+            .await;
+        Ok(event)
+    }
+
+    /// Runs the input-free retry loop using recorded effective settings and remaining budget.
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_retry_session_turn(
+        &self,
+        turn_scope: &Scope,
+        session: &Arc<SessionHandle>,
+        agent: &AgentContextState,
+        config: &AgentRuntimeConfig,
+        job: &TurnSubmittedEvent,
+        lease: &Arc<dyn SessionLease>,
+        prompt_cache: &mut PromptCacheExecution,
+        execution_metrics: &ExecutionMetrics,
+    ) -> TurnOutcome {
+        let Some(recovery_execution) = RecoveryExecution::from_scope(turn_scope) else {
+            return TurnOutcome::failed("agent recovery context is missing for retry");
+        };
+        tokio::select! {
+            biased;
+            _ = turn_scope.cancellation().cancelled() => {
+                recovery_execution.note_retryable_interruption().await;
+                return TurnOutcome::cancelled(TokenUsage::default());
+            }
+            _ = prompt_cache.load(lease.as_ref()) => {}
+        }
+        let record = recovery_execution.snapshot().await;
+        let Some(original_anchor) = record.latest_request_anchor.clone() else {
+            return TurnOutcome::failed("agent retry has no persisted input anchor");
+        };
+        if record.retry.remaining_iterations == 0 {
+            return TurnOutcome::failed("agent retry has no remaining logical iterations");
+        }
+        let history = match lease.load_messages(&agent.agent_id).await {
+            Ok(history) => history,
+            Err(error) => return TurnOutcome::failed(error),
+        };
+        if let Err(error) = validate_tool_history(&history).map_err(continuation_error) {
+            return TurnOutcome::failed(error);
+        }
+        if let Err(error) = crate::checkpoint::reconcile_root_inbox_with_record(
+            &session.root_mailbox,
+            &record.mailbox,
+            &record.history_binding,
+            &history,
+        ) {
+            return TurnOutcome::failed(error);
+        }
+        let provenance = build_retry_provenance(&original_anchor, &job.turn_id, execution_metrics);
+        let artifacts = match recovery::capture_shared_artifacts(turn_scope) {
+            Ok(artifacts) => artifacts,
+            Err(error) => return TurnOutcome::failed(error),
+        };
+        if let Err(error) = recovery_execution
+            .record_retry_attempt(
+                turn_scope,
+                &original_anchor,
+                &provenance,
+                &history,
+                artifacts,
+            )
+            .await
+        {
+            return TurnOutcome::failed(error);
+        }
+        let mut effective_agent = agent.clone();
+        effective_agent.allowed_tools = record.ceiling.allowed_tools.clone();
+        if let Some(policy) = record.ceiling.workspace_policy.clone() {
+            turn_scope.set_local(&keys::WORKSPACE_POLICY, policy);
+        }
+        self.execute_loop(
+            turn_scope,
+            session,
+            &effective_agent,
+            config,
+            &job.turn_id,
+            record.settings.models.candidates.clone(),
+            record.settings.system_prompt.clone(),
+            record.retry.remaining_iterations,
+            record.settings.temperature.map(|temperature| temperature.as_f32()),
+            record.settings.max_tokens,
+            recovery::EffectiveExecutionLimits::from_settings(&record.settings),
+            lease,
+            prompt_cache,
+            execution_metrics,
+        )
+        .await
     }
 
     /// Executes one frontend-submitted turn inside a pinned `Turn Scope` (`AGT-API-04`).
@@ -788,8 +1220,12 @@ impl RuntimeCore {
             {
                 LeaseAcquisition::Acquired(lease) => {
                     turn_scope.set_local(&SESSION_LEASE, Arc::clone(&lease));
-                    let execution_metrics =
-                        ExecutionMetrics::root(agent.agent_id.clone(), job.turn_id.clone());
+                    let execution_metrics = ExecutionMetrics::root(
+                        agent.agent_id.clone(),
+                        job.turn_id.clone(),
+                        session.session_id.clone(),
+                        Arc::clone(&self.active_turn_intervals),
+                    );
                     turn_scope.set_local(
                         &crate::execution_metrics::EXECUTION_METRICS,
                         execution_metrics.clone(),
@@ -824,8 +1260,24 @@ impl RuntimeCore {
                                     TurnOutcome::failed("session worker panicked")
                                 }
                             };
+                            let mut settlement_failed = false;
                             if let Err(error) = settlement.settle_all(&self.root).await {
+                                settlement_failed = true;
                                 apply_settlement_failure(
+                                    &mut outcome.status,
+                                    &mut outcome.final_content,
+                                    &mut outcome.error,
+                                    error,
+                                );
+                            }
+                            if let Err(error) = recovery::finalize_execution_recovery(
+                                &turn_scope,
+                                outcome.status,
+                                settlement_failed,
+                            )
+                            .await
+                            {
+                                apply_recovery_failure(
                                     &mut outcome.status,
                                     &mut outcome.final_content,
                                     &mut outcome.error,
@@ -843,6 +1295,7 @@ impl RuntimeCore {
                             tracing::warn!("failed to record turn metrics");
                         }
                     }
+                    execution_metrics.retire_active();
                     (outcome, Some(lease), settlement, metrics_record)
                 }
                 LeaseAcquisition::Cancelled => (
@@ -894,6 +1347,20 @@ impl RuntimeCore {
                     &mut payload.event.error,
                     error,
                 );
+                if let Err(recovery_error) = recovery::finalize_execution_recovery(
+                    &turn_scope,
+                    payload.event.status,
+                    true,
+                )
+                .await
+                {
+                    apply_recovery_failure(
+                        &mut payload.event.status,
+                        &mut payload.event.final_content,
+                        &mut payload.event.error,
+                        recovery_error,
+                    );
+                }
             }
         }
         payload.event.operation_id = operation_id.cloned();
@@ -982,14 +1449,12 @@ impl RuntimeCore {
         prompt_cache: &mut PromptCacheExecution,
         execution_metrics: &ExecutionMetrics,
     ) -> TurnOutcome {
-        tokio::select! {
-            biased;
-            _ = turn_scope.cancellation().cancelled() => {
-                return TurnOutcome::cancelled(TokenUsage::default());
-            }
-            _ = prompt_cache.load(lease.as_ref()) => {}
+        if let Err(error) = self
+            .hydrate_restored_session_with_lease(session, lease)
+            .await
+        {
+            return TurnOutcome::failed(error);
         }
-
         // Spec: AGT-ACC-15
         let session_meta = session.meta();
         let session_model = match SessionModelConfig::from_metadata(&session_meta.metadata) {
@@ -1021,6 +1486,44 @@ impl RuntimeCore {
         let mut candidates = Vec::with_capacity(1 + fallbacks.len());
         candidates.push(primary);
         candidates.extend(fallbacks);
+
+        let root_mailbox = match turn_scope.get_inherited(&keys::AGENT_MAILBOX) {
+            Ok(Some(mailbox)) => mailbox,
+            Ok(None) => {
+                return TurnOutcome::failed(
+                    "agent mailbox state is missing from the agent context scope",
+                )
+            }
+            Err(error) => return TurnOutcome::failed(error),
+        };
+        let recovery_execution = match recovery::prepare_root_turn(
+            lease,
+            turn_scope,
+            &session.session_id,
+            agent,
+            candidates.clone(),
+            config.system_prompt.clone(),
+            config.temperature,
+            config.max_tokens,
+            config.request_timeout_ms,
+            config.max_retries,
+            config.tool_batch_timeout_ms,
+            config.max_tool_iterations,
+            root_mailbox,
+        )
+        .await
+        {
+            Ok(execution) => execution,
+            Err(error) => return TurnOutcome::failed(error),
+        };
+
+        tokio::select! {
+            biased;
+            _ = turn_scope.cancellation().cancelled() => {
+                return TurnOutcome::cancelled(TokenUsage::default());
+            }
+            _ = prompt_cache.load(lease.as_ref()) => {}
+        }
 
         let mut hook_payload = TurnInputHookPayload {
             session_id: session.session_id.clone(),
@@ -1062,6 +1565,28 @@ impl RuntimeCore {
         {
             return TurnOutcome::failed(error);
         }
+        let history = match lease.load_messages(&agent.agent_id).await {
+            Ok(history) => history,
+            Err(error) => return TurnOutcome::failed(error),
+        };
+        let provenance = build_retry_provenance(&input_anchor, &job.turn_id, execution_metrics);
+        let artifacts = match recovery::capture_shared_artifacts(turn_scope) {
+            Ok(artifacts) => artifacts,
+            Err(error) => return TurnOutcome::failed(error),
+        };
+        if let Err(error) = recovery_execution
+            .record_input_boundary(
+                turn_scope,
+                &input_anchor,
+                &provenance,
+                &history,
+                config.max_retries,
+                artifacts,
+            )
+            .await
+        {
+            return TurnOutcome::failed(error);
+        }
 
         self.execute_loop(
             turn_scope,
@@ -1074,6 +1599,7 @@ impl RuntimeCore {
             config.max_tool_iterations,
             config.temperature,
             config.max_tokens,
+            recovery::EffectiveExecutionLimits::from_config(config),
             lease,
             prompt_cache,
             execution_metrics,
@@ -1081,7 +1607,7 @@ impl RuntimeCore {
         .await
     }
 
-    /// Appends the subagent task prompt and runs the same homogeneous loop (`AGT-DEC-01`).
+    /// Appends a supplied subagent task (or resumes an input-free retry) and runs the shared loop.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn execute_subagent_turn(
         &self,
@@ -1090,42 +1616,117 @@ impl RuntimeCore {
         agent: &AgentContextState,
         config: &AgentRuntimeConfig,
         turn_id: &TurnId,
-        task: &str,
+        task: Option<&str>,
         input_anchor: CoreResult<TurnDisplayAnchor>,
         candidates: Vec<ModelSpec>,
-        max_iterations: u32,
         temperature: Option<f32>,
         max_tokens: Option<u32>,
+        limits: recovery::EffectiveExecutionLimits,
         system_prompt: Option<String>,
         lease: &Arc<dyn SessionLease>,
         prompt_cache: &mut PromptCacheExecution,
         execution_metrics: &ExecutionMetrics,
+        prepared_recovery: CoreResult<recovery::RecoveryExecution>,
     ) -> TurnOutcome {
+        let recovery_execution = match prepared_recovery {
+            Ok(execution) => execution,
+            Err(error) => return TurnOutcome::failed(error),
+        };
+
         tokio::select! {
             biased;
             _ = turn_scope.cancellation().cancelled() => {
+                if task.is_none() {
+                    recovery_execution.note_retryable_interruption().await;
+                }
                 return TurnOutcome::cancelled(TokenUsage::default());
             }
             _ = prompt_cache.load(lease.as_ref()) => {}
         }
 
-        let task_message = DialogMessage::user(task.to_string(), now_ms());
-        let input_anchor = match input_anchor {
-            Ok(anchor) => anchor,
-            Err(error) => return TurnOutcome::failed(error),
-        };
-        if let Err(error) = append_history_message(
-            turn_scope,
-            &agent.agent_id,
-            lease,
-            task_message,
-            Some(&input_anchor),
-        )
-        .await
-        {
-            return TurnOutcome::failed(error);
+        match task {
+            Some(task) => {
+                let task_message = DialogMessage::user(task.to_string(), now_ms());
+                let input_anchor = match input_anchor {
+                    Ok(anchor) => anchor,
+                    Err(error) => return TurnOutcome::failed(error),
+                };
+                if let Err(error) = append_history_message(
+                    turn_scope,
+                    &agent.agent_id,
+                    lease,
+                    task_message,
+                    Some(&input_anchor),
+                )
+                .await
+                {
+                    return TurnOutcome::failed(error);
+                }
+                crate::child_display::record(turn_scope, ChildDisplayEvent::Input(task));
+                let history = match lease.load_messages(&agent.agent_id).await {
+                    Ok(history) => history,
+                    Err(error) => return TurnOutcome::failed(error),
+                };
+                let provenance =
+                    build_retry_provenance(&input_anchor, turn_id, execution_metrics);
+                let artifacts = match recovery::capture_shared_artifacts(turn_scope) {
+                    Ok(artifacts) => artifacts,
+                    Err(error) => return TurnOutcome::failed(error),
+                };
+                if let Err(error) = recovery_execution
+                    .record_input_boundary(
+                        turn_scope,
+                        &input_anchor,
+                        &provenance,
+                        &history,
+                        config.max_retries,
+                        artifacts,
+                    )
+                    .await
+                {
+                    return TurnOutcome::failed(error);
+                }
+            }
+            None => {
+                let record = recovery_execution.snapshot().await;
+                let Some(original_anchor) = record.latest_request_anchor.clone() else {
+                    return TurnOutcome::failed(
+                        "subagent retry has no persisted input anchor",
+                    );
+                };
+                let history = match lease.load_messages(&agent.agent_id).await {
+                    Ok(history) => history,
+                    Err(error) => return TurnOutcome::failed(error),
+                };
+                let provenance =
+                    build_retry_provenance(&original_anchor, turn_id, execution_metrics);
+                let artifacts = match recovery::capture_shared_artifacts(turn_scope) {
+                    Ok(artifacts) => artifacts,
+                    Err(error) => return TurnOutcome::failed(error),
+                };
+                if let Err(error) = recovery_execution
+                    .record_retry_attempt(
+                        turn_scope,
+                        &original_anchor,
+                        &provenance,
+                        &history,
+                        artifacts,
+                    )
+                    .await
+                {
+                    return TurnOutcome::failed(error);
+                }
+            }
         }
-        crate::child_display::record(turn_scope, ChildDisplayEvent::Input(task));
+
+        let loop_iterations = recovery_execution
+            .snapshot()
+            .await
+            .retry
+            .remaining_iterations;
+        if loop_iterations == 0 {
+            return TurnOutcome::failed("subagent execution has no remaining logical iterations");
+        }
         self.execute_loop(
             turn_scope,
             session,
@@ -1134,9 +1735,10 @@ impl RuntimeCore {
             turn_id,
             candidates,
             system_prompt,
-            max_iterations,
+            loop_iterations,
             temperature,
             max_tokens,
+            limits,
             lease,
             prompt_cache,
             execution_metrics,
@@ -1157,6 +1759,7 @@ impl RuntimeCore {
         max_iterations: u32,
         temperature: Option<f32>,
         max_tokens: Option<u32>,
+        limits: recovery::EffectiveExecutionLimits,
         lease: &Arc<dyn SessionLease>,
         prompt_cache: &mut PromptCacheExecution,
         execution_metrics: &ExecutionMetrics,
@@ -1164,6 +1767,9 @@ impl RuntimeCore {
         let Some(initial_candidate) = candidates.first() else {
             return TurnOutcome::failed("no model candidates are configured");
         };
+        if max_iterations == 0 {
+            return TurnOutcome::failed("agent execution has no remaining logical iterations");
+        }
         let mailbox = match turn_scope.get_inherited(&keys::AGENT_MAILBOX) {
             Ok(Some(mailbox)) => mailbox,
             Ok(None) => {
@@ -1177,6 +1783,7 @@ impl RuntimeCore {
             Ok(parent_execution_id) => parent_execution_id,
             Err(error) => return TurnOutcome::failed(error),
         };
+        let recovery = RecoveryExecution::from_scope(turn_scope);
 
         turn_scope.set_local(
             &keys::TURN_STATE,
@@ -1197,13 +1804,25 @@ impl RuntimeCore {
         let mut committed_native: Vec<CommittedNativeState> = Vec::new();
         let mut next_llm_call_id = Some(0_u64);
 
-        for iteration in 1..=max_iterations.max(1) {
+        for iteration in 1..=max_iterations {
             if turn_scope.cancellation().is_cancelled() {
+                if let Some(recovery) = recovery.as_ref() {
+                    recovery.note_retryable_interruption().await;
+                }
                 return TurnOutcome::cancelled(total_usage);
             }
 
             // Mailbox delivery notices become structured system messages for this iteration.
-            for message in mailbox.drain_all() {
+            // The durable barrier precedes the drain so a barrier failure loses nothing, and
+            // finalization restores only entries whose notices did not commit to history.
+            let drained = match recovery.as_ref() {
+                Some(recovery) => match recovery.begin_mailbox_commit().await {
+                    Ok(batch) => batch,
+                    Err(error) => return TurnOutcome::failed(error),
+                },
+                None => mailbox.drain_all(),
+            };
+            for message in drained {
                 let mut notice = DialogMessage::system(message.body, now_ms());
                 notice
                     .extra
@@ -1252,6 +1871,26 @@ impl RuntimeCore {
                     ));
                 }
             }
+            if let Some(recovery) = recovery.as_ref() {
+                let Some(anchor) = recovery.snapshot().await.latest_request_anchor else {
+                    return TurnOutcome::failed("agent recovery request anchor is missing");
+                };
+                let artifacts = match recovery::capture_shared_artifacts(turn_scope) {
+                    Ok(artifacts) => artifacts,
+                    Err(error) => return TurnOutcome::failed(error),
+                };
+                let phase = if iteration == 1 {
+                    AgentRecoveryPhase::Prepared
+                } else {
+                    AgentRecoveryPhase::Committed
+                };
+                if let Err(error) = recovery
+                    .prepare_boundary(&authoritative_messages, &anchor, phase, artifacts)
+                    .await
+                {
+                    return TurnOutcome::failed(error);
+                }
+            }
 
             let tools: Vec<ToolDefinition> = match turn_scope.service::<ToolRegistry>() {
                 Some(registry) => registry.definitions(agent.allowed_tools.as_deref()),
@@ -1280,8 +1919,8 @@ impl RuntimeCore {
                     tools: tools.clone(),
                     temperature,
                     max_tokens,
-                    timeout_ms: Some(config.request_timeout_ms),
-                    max_retries: Some(config.max_retries),
+                    timeout_ms: Some(limits.request_timeout_ms),
+                    max_retries: Some(limits.max_retries),
                     thinking_level: candidate.thinking_level.clone(),
                     extra: serde_json::Map::new(),
                 };
@@ -1302,6 +1941,70 @@ impl RuntimeCore {
                     Err(error) => return TurnOutcome::failed(error),
                     Ok(HookOutcome::ShortCircuit) => {
                         mask_request_message_keys(&mut request_payload.request);
+                        let active_native_history = native_history
+                            .iter()
+                            .any(|entry| entry.index >= active_history_start);
+                        let mut new_pin = None;
+                        let mut native_error = None;
+                        if let Some(pinned) = pinned_provider.as_ref() {
+                            if request_payload.request.provider != pinned.provider_id
+                                || request_payload.request.model != pinned.model
+                                || pinned.provider.id() != pinned.provider_id
+                            {
+                                native_error = Some(continuation_error(format!(
+                                    "final target '{}/{}' does not match the provider pinned for native continuation '{}/{}'",
+                                    request_payload.request.provider,
+                                    request_payload.request.model,
+                                    pinned.provider_id,
+                                    pinned.model
+                                )));
+                            } else if active_native_history {
+                                match pin_active_native_provider(
+                                    &request_payload.request,
+                                    &authoritative_messages,
+                                    &native_history,
+                                    active_history_start,
+                                    Arc::clone(&pinned.provider),
+                                ) {
+                                    Ok(validated)
+                                        if validated.capability == pinned.capability => {}
+                                    Ok(_) => {
+                                        native_error = Some(continuation_error(
+                                            "provider native continuation capability changed for the turn-pinned provider",
+                                        ));
+                                    }
+                                    Err(error) => native_error = Some(error),
+                                }
+                            }
+                        } else if active_native_history {
+                            match self.pin_active_native_history(
+                                turn_scope,
+                                &request_payload.request,
+                                &authoritative_messages,
+                                &native_history,
+                                active_history_start,
+                            ) {
+                                Ok(pinned) => new_pin = Some(pinned),
+                                Err(error) => native_error = Some(error),
+                            }
+                        }
+                        if let Some(error) = native_error {
+                            last_candidate_error = Some(error.to_string());
+                            last_candidate_provider =
+                                request_payload.request.provider.clone();
+                            if candidate_index + 1 < candidates.len() {
+                                tracing::warn!(
+                                    provider = %request_payload.request.provider,
+                                    model = %request_payload.request.model,
+                                    %error,
+                                    "synthetic response candidate cannot pin or match active native continuation history"
+                                );
+                            }
+                            continue;
+                        }
+                        if let Some(pinned) = new_pin {
+                            pinned_provider = Some(pinned);
+                        }
                         let synthetic_response =
                             request_payload.short_circuit_response.unwrap_or_else(|| LlmResponse {
                                 message: DialogMessage::assistant(
@@ -1364,8 +2067,15 @@ impl RuntimeCore {
                 }) {
                     return TurnOutcome::failed(error);
                 }
-
-                match self
+                if let Some(recovery) = recovery.as_ref() {
+                    if let Err(error) = recovery.begin_model_dispatch().await {
+                        return TurnOutcome::failed(error);
+                    }
+                }
+                let mut model_guard = recovery
+                    .as_ref()
+                    .map(|recovery| recovery.model_dispatch_guard());
+                let llm_result = self
                     .invoke_llm(
                         turn_scope,
                         session,
@@ -1378,10 +2088,14 @@ impl RuntimeCore {
                         active_history_start,
                         prompt_cache.context(),
                         config,
+                        limits,
                         &mut next_llm_call_id,
                     )
-                    .await
-                {
+                    .await;
+                if let Some(guard) = model_guard.as_mut() {
+                    guard.disarm();
+                }
+                match llm_result {
                     Ok(success) => {
                         let LlmSuccess {
                             response: success_response,
@@ -1406,6 +2120,11 @@ impl RuntimeCore {
                         break;
                     }
                     Err(LlmFailure::PreDispatch(error)) => {
+                        if let Some(recovery) = recovery.as_ref() {
+                            if let Err(barrier) = recovery.abandon_model_dispatch().await {
+                                return TurnOutcome::failed(barrier);
+                            }
+                        }
                         last_candidate_error = Some(error.to_string());
                         last_candidate_provider = request.provider.clone();
                         if candidate_index + 1 < candidates.len() {
@@ -1419,6 +2138,11 @@ impl RuntimeCore {
                         continue;
                     }
                     Err(LlmFailure::Unavailable(error)) => {
+                        if let Some(recovery) = recovery.as_ref() {
+                            if let Err(barrier) = recovery.abandon_model_dispatch().await {
+                                return TurnOutcome::failed(barrier);
+                            }
+                        }
                         if pinned_provider.is_some() {
                             self.report_llm_error(
                                 turn_scope,
@@ -1454,6 +2178,9 @@ impl RuntimeCore {
                         return TurnOutcome::failed(error);
                     }
                     Err(LlmFailure::Cancelled) => {
+                        if let Some(recovery) = recovery.as_ref() {
+                            recovery.note_retryable_interruption().await;
+                        }
                         self.report_llm_error(
                             turn_scope,
                             session,
@@ -1478,6 +2205,16 @@ impl RuntimeCore {
                                 "LLM candidate failed before emitting stream output; trying the next candidate"
                             );
                             continue;
+                        }
+                        if let Some(recovery) = recovery.as_ref() {
+                            if retryable_model_failure(&error) {
+                                recovery.note_retryable_interruption().await;
+                            } else if let Err(barrier) = recovery
+                                .mark_block_reason(AgentRetryBlockReason::UnsafePhase)
+                                .await
+                            {
+                                return TurnOutcome::failed(barrier);
+                            }
                         }
                         self.report_llm_error(
                             turn_scope,
@@ -1761,6 +2498,9 @@ impl RuntimeCore {
             {
                 return TurnOutcome::failed(error);
             }
+            if final_reply_anchor.is_some() {
+                execution_metrics.freeze_interval(None);
+            }
             crate::child_display::record(
                 turn_scope,
                 ChildDisplayEvent::Completed(&assistant),
@@ -1797,6 +2537,29 @@ impl RuntimeCore {
                     });
                 }
             }
+            if has_tool_calls {
+                if let Some(recovery) = recovery.as_ref() {
+                    let artifacts = match recovery::capture_shared_artifacts(turn_scope) {
+                        Ok(artifacts) => artifacts,
+                        Err(error) => return TurnOutcome::failed(error),
+                    };
+                    let mut committed_history = authoritative_messages.clone();
+                    committed_history.push(assistant.clone());
+                    if let Err(error) = recovery
+                        .begin_tool_dispatch(&committed_history, artifacts)
+                        .await
+                    {
+                        return TurnOutcome::failed(error);
+                    }
+                }
+            } else if let Some(recovery) = recovery.as_ref() {
+                if let Err(error) = recovery
+                    .finalize(turn_scope, TurnCompletionStatus::Completed, false)
+                    .await
+                {
+                    return TurnOutcome::failed(error);
+                }
+            }
             self.publish_logged(
                 turn_scope,
                 &topics::LLM_RESPONSE_COMPLETED,
@@ -1829,13 +2592,33 @@ impl RuntimeCore {
                     &batch,
                     &tool_calls,
                     presentations,
-                    config,
+                    limits.tool_batch_timeout_ms,
                 )
                 .await
             {
                 Ok(results) => (results, true),
-                Err(ToolFailure::Cancelled) => return TurnOutcome::cancelled(total_usage),
-                Err(ToolFailure::Error(error)) => (error_results(&tool_calls, &error), false),
+                Err(ToolFailure::Cancelled) => {
+                    if let Some(recovery) = recovery.as_ref() {
+                        if let Err(error) = recovery
+                            .mark_block_reason(AgentRetryBlockReason::UnknownOutcome)
+                            .await
+                        {
+                            return TurnOutcome::failed(error);
+                        }
+                    }
+                    return TurnOutcome::cancelled(total_usage);
+                }
+                Err(ToolFailure::Error(error)) => {
+                    if let Some(recovery) = recovery.as_ref() {
+                        if let Err(barrier) = recovery
+                            .mark_block_reason(AgentRetryBlockReason::UnknownOutcome)
+                            .await
+                        {
+                            return TurnOutcome::failed(barrier);
+                        }
+                    }
+                    (error_results(&tool_calls, &error), false)
+                }
             };
             let (results, record_metrics) = tool_results;
             if let Err(error) = validate_tool_results(&tool_calls, &results) {
@@ -1849,6 +2632,26 @@ impl RuntimeCore {
             }
             if let Err(error) = batch.flush_results().await {
                 return TurnOutcome::failed(error);
+            }
+            if let Some(recovery) = recovery.as_ref() {
+                let history = match lease.load_messages(&agent.agent_id).await {
+                    Ok(history) => history,
+                    Err(error) => return TurnOutcome::failed(error),
+                };
+                let artifacts = match recovery::capture_shared_artifacts(turn_scope) {
+                    Ok(artifacts) => artifacts,
+                    Err(error) => return TurnOutcome::failed(error),
+                };
+                let block_reason = results
+                    .iter()
+                    .any(|result| result.is_error)
+                    .then_some(AgentRetryBlockReason::UnknownOutcome);
+                if let Err(error) = recovery
+                    .commit_tool_boundary(&history, block_reason, artifacts)
+                    .await
+                {
+                    return TurnOutcome::failed(error);
+                }
             }
         }
 
@@ -1873,6 +2676,24 @@ impl RuntimeCore {
             extension: "rcode-agent-runtime".to_string(),
             message: format!("LLM provider '{provider_id}' is not registered"),
         })
+    }
+
+    fn pin_active_native_history(
+        &self,
+        turn_scope: &Scope,
+        request: &LlmRequest,
+        authoritative_messages: &[DialogMessage],
+        native_history: &[NativeHistoryEntry],
+        active_history_start: usize,
+    ) -> CoreResult<PinnedNativeProvider> {
+        let provider = self.resolve_provider(turn_scope, &request.provider)?;
+        pin_active_native_provider(
+            request,
+            authoritative_messages,
+            native_history,
+            active_history_start,
+            provider,
+        )
     }
 
     fn ensure_provider_available(&self, turn_scope: &Scope, provider_id: &str) -> CoreResult<()> {
@@ -1968,9 +2789,10 @@ impl RuntimeCore {
         active_history_start: usize,
         cache_context: &PromptCacheContext,
         config: &AgentRuntimeConfig,
+        limits: recovery::EffectiveExecutionLimits,
         next_llm_call_id: &mut Option<u64>,
     ) -> Result<LlmSuccess, LlmFailure> {
-        let timeout_ms = config.request_timeout_ms;
+        let timeout_ms = limits.request_timeout_ms;
         let mut attempt = 0u32;
         let mut emitted_progress = false;
         loop {
@@ -2134,7 +2956,7 @@ impl RuntimeCore {
                     emitted_progress: attempt_emitted_progress,
                 }) => {
                     emitted_progress |= attempt_emitted_progress;
-                    if emitted_progress || attempt >= config.max_retries {
+                    if emitted_progress || attempt >= limits.max_retries {
                         return Err(LlmFailure::Error {
                             error,
                             emitted_progress,
@@ -2328,7 +3150,7 @@ impl RuntimeCore {
         batch: &ToolBatch,
         calls: &[ToolCallRequest],
         presentations: Vec<ToolPresentationHandle>,
-        config: &AgentRuntimeConfig,
+        tool_batch_timeout_ms: u64,
     ) -> Result<Vec<ToolCallResult>, ToolFailure> {
         // Minimal compositions may omit tool_runtime: model the calls as errored results
         // instead of failing the whole turn (`AGT-API-04`).
@@ -2371,7 +3193,7 @@ impl RuntimeCore {
             }
             execution.as_mut().poll(cx)
         });
-        let timeout_ms = config.tool_batch_timeout_ms;
+        let timeout_ms = tool_batch_timeout_ms;
         tokio::select! {
             biased;
             _ = turn_scope.cancellation().cancelled() => Err(ToolFailure::Cancelled),
@@ -2435,4 +3257,180 @@ fn error_results(calls: &[ToolCallRequest], error: &CoreError) -> Vec<ToolCallRe
             truncated: false,
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct PinTestProvider {
+        id: &'static str,
+        capability: Option<NativeContinuationCapability>,
+    }
+
+    #[async_trait::async_trait]
+    impl LlmProvider for PinTestProvider {
+        fn id(&self) -> &str {
+            self.id
+        }
+
+        fn native_continuation(&self) -> Option<NativeContinuationCapability> {
+            self.capability.clone()
+        }
+
+        async fn complete(&self, _scope: &Scope, _req: &LlmRequest) -> CoreResult<LlmResponse> {
+            Err(CoreError::Config(
+                "test provider must not be called".to_string(),
+            ))
+        }
+
+        async fn stream(
+            &self,
+            _scope: &Scope,
+            _req: &LlmRequest,
+        ) -> CoreResult<rcode_protocol::LlmEventStream> {
+            Err(CoreError::Config(
+                "test provider must not be called".to_string(),
+            ))
+        }
+    }
+
+    fn hex_digest(bytes: &[u8]) -> String {
+        let digest = Sha256::digest(bytes);
+        let mut encoded = String::with_capacity(digest.len() * 2);
+        for byte in digest {
+            use std::fmt::Write as _;
+            write!(&mut encoded, "{byte:02x}").expect("write SHA-256 hex");
+        }
+        encoded
+    }
+
+    fn native_pin_fixture() -> (LlmRequest, Vec<DialogMessage>, Vec<NativeHistoryEntry>) {
+        let call = ToolCallRequest {
+            id: "call-1".to_string(),
+            name: "lookup".to_string(),
+            arguments: serde_json::Map::new(),
+        };
+        let result = ToolCallResult {
+            call_id: "call-1".to_string(),
+            name: "lookup".to_string(),
+            output: "ok".to_string(),
+            is_error: false,
+            truncated: false,
+        };
+        let request = LlmRequest {
+            provider: "p".to_string(),
+            model: "m".to_string(),
+            system_prompt: None,
+            messages: vec![
+                DialogMessage::user("input", 1),
+                DialogMessage::assistant("calling", vec![call], 2),
+                DialogMessage::tool_result(&result, 3),
+            ],
+            tools: Vec::new(),
+            temperature: None,
+            max_tokens: None,
+            timeout_ms: None,
+            max_retries: None,
+            thinking_level: None,
+            extra: serde_json::Map::new(),
+        };
+        let prefix_bytes =
+            rcode_protocol::native_continuation_prefix_bytes(&request, 1).unwrap();
+        let continuation = ProviderContinuation {
+            version: 1,
+            provider: "p".to_string(),
+            model: "m".to_string(),
+            dialect: NativeContinuationDialect::AnthropicMessages,
+            scope: "scope".to_string(),
+            payload: serde_json::json!({ "opaque": true }),
+            prefix: hex_digest(&prefix_bytes),
+        };
+        let value = serde_json::to_value(&continuation).unwrap();
+        let mut authoritative = request.messages.clone();
+        authoritative[1]
+            .extra
+            .insert(PROVIDER_CONTINUATION_KEY.to_string(), value.clone());
+        let native_history = vec![NativeHistoryEntry {
+            index: 1,
+            value,
+            continuation,
+        }];
+        (request, authoritative, native_history)
+    }
+
+    #[test]
+    fn active_native_pin_validation_requires_compatible_provider_before_synthetic_response() {
+        let (request, authoritative, native_history) = native_pin_fixture();
+        let capability = NativeContinuationCapability {
+            dialect: NativeContinuationDialect::AnthropicMessages,
+            scope: "scope".to_string(),
+        };
+        let compatible: Arc<dyn LlmProvider> = Arc::new(PinTestProvider {
+            id: "p",
+            capability: Some(capability.clone()),
+        });
+        let pin = pin_active_native_provider(&request, &authoritative, &native_history, 1, compatible)
+            .expect("compatible provider pins active native history");
+        assert_eq!(pin.provider_id, "p");
+        assert_eq!(pin.model, "m");
+        assert_eq!(pin.capability, capability);
+
+        let incompatible_scope: Arc<dyn LlmProvider> = Arc::new(PinTestProvider {
+            id: "p",
+            capability: Some(NativeContinuationCapability {
+                dialect: NativeContinuationDialect::AnthropicMessages,
+                scope: "other".to_string(),
+            }),
+        });
+        assert!(pin_active_native_provider(
+            &request,
+            &authoritative,
+            &native_history,
+            1,
+            incompatible_scope
+        )
+        .is_err());
+
+        let no_capability: Arc<dyn LlmProvider> = Arc::new(PinTestProvider {
+            id: "p",
+            capability: None,
+        });
+        assert!(pin_active_native_provider(
+            &request,
+            &authoritative,
+            &native_history,
+            1,
+            no_capability
+        )
+        .is_err());
+
+        let wrong_provider: Arc<dyn LlmProvider> = Arc::new(PinTestProvider {
+            id: "other",
+            capability: Some(capability.clone()),
+        });
+        assert!(pin_active_native_provider(
+            &request,
+            &authoritative,
+            &native_history,
+            1,
+            wrong_provider
+        )
+        .is_err());
+
+        let mut changed_request = request.clone();
+        changed_request.messages[1].content = "changed".to_string();
+        let compatible: Arc<dyn LlmProvider> = Arc::new(PinTestProvider {
+            id: "p",
+            capability: Some(capability),
+        });
+        assert!(pin_active_native_provider(
+            &changed_request,
+            &authoritative,
+            &native_history,
+            1,
+            compatible
+        )
+        .is_err());
+    }
 }

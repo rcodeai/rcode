@@ -265,6 +265,9 @@ async fn committed_generation_is_empty_and_restart_uses_the_current_configuratio
     assert!(registry.is_reserved("spawn_subagent"));
     assert!(!registry.is_registered("spawn_subagent"));
     assert!(registry.get("spawn_subagent").is_none());
+    assert!(registry.is_reserved("resume_subagent"));
+    assert!(!registry.is_registered("resume_subagent"));
+    assert!(registry.get("resume_subagent").is_none());
     assert!(registry.get("checkpoint_probe").is_some());
 
     let results = execute(

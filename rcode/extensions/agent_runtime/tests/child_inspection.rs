@@ -317,13 +317,16 @@ async fn controller_lists_nested_children_and_inspects_resumed_fork_history() {
                             let first = spawner
                                 .run_subagent(&scope, None, first_spec)
                                 .await?;
-                            let mut resume = subagent_spec(
-                                "resumed child task",
-                                ContextMode::ForkedSnapshot,
-                            );
-                            resume.name = Some("Replacement child title".to_string());
-                            resume.resume_agent_id = Some(first.child_agent_id.clone());
-                            let resumed = spawner.run_subagent(&scope, None, resume).await?;
+                            let resumed = spawner
+                                .resume_subagent(
+                                    &scope,
+                                    None,
+                                    common::direct_resume(
+                                        first.child_agent_id.clone(),
+                                        Some("resumed child task"),
+                                    ),
+                                )
+                                .await?;
                             assert_eq!(resumed.child_agent_id, first.child_agent_id);
                         }
                         1 => {

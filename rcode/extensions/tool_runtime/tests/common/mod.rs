@@ -13,8 +13,8 @@ use rcode_core::{
 };
 use rcode_protocol::{
     keys, AgentContextState, AgentId, ContextMode, ParamType, ParameterSpec, SessionId, SessionMeta,
-    SubagentResult, SubagentRoleInfo, SubagentSpec, SubagentSpawner, TokenUsage, Tool,
-    ToolCallRequest, ToolCallResult, ToolDefinition, ToolExecutor, ToolRegistry,
+    SubagentResult, SubagentResume, SubagentRoleInfo, SubagentSpec, SubagentSpawner, TokenUsage,
+    Tool, ToolCallRequest, ToolCallResult, ToolDefinition, ToolExecutor, ToolRegistry,
     TurnCompletionStatus, TurnId, TurnState, WorkspacePolicy,
 };
 use serde_json::{json, Map, Value};
@@ -410,6 +410,8 @@ pub struct SpawnerMock {
     pub parent_scope: Mutex<Option<ScopeId>>,
     pub captured_policy: Mutex<Option<Option<WorkspacePolicy>>>,
     pub last_spec: Mutex<Option<SubagentSpec>>,
+    pub last_resume: Mutex<Option<SubagentResume>>,
+    pub last_launch_kind: Mutex<Option<&'static str>>,
     pub roles: Mutex<Vec<SubagentRoleInfo>>,
     pub result: Mutex<Option<SubagentResult>>,
     pub failure: Mutex<Option<String>>,
@@ -417,17 +419,14 @@ pub struct SpawnerMock {
     pub release: Option<Arc<tokio::sync::Notify>>,
 }
 
-#[async_trait]
-impl SubagentSpawner for SpawnerMock {
-    async fn run_subagent(
+impl SpawnerMock {
+    async fn finish_run(
         &self,
         parent_scope: &Scope,
         captured_policy: Option<&WorkspacePolicy>,
-        spec: SubagentSpec,
     ) -> CoreResult<SubagentResult> {
         *self.parent_scope.lock().unwrap() = Some(parent_scope.id());
         *self.captured_policy.lock().unwrap() = Some(captured_policy.cloned());
-        *self.last_spec.lock().unwrap() = Some(spec);
         if let Some(started) = &self.started {
             started.notify_one();
         }
@@ -447,6 +446,93 @@ impl SubagentSpawner for SpawnerMock {
             output: "subagent output".to_string(),
             total_usage: TokenUsage::default(),
         }))
+    }
+}
+
+#[async_trait]
+impl SubagentSpawner for SpawnerMock {
+    async fn run_subagent(
+        &self,
+        parent_scope: &Scope,
+        captured_policy: Option<&WorkspacePolicy>,
+        spec: SubagentSpec,
+    ) -> CoreResult<SubagentResult> {
+        *self.last_launch_kind.lock().unwrap() = Some("direct");
+        *self.last_spec.lock().unwrap() = Some(spec);
+        self.finish_run(parent_scope, captured_policy).await
+    }
+
+    async fn run_subagent_presented(
+        &self,
+        parent_scope: &Scope,
+        captured_policy: Option<&WorkspacePolicy>,
+        spec: SubagentSpec,
+        _presentation: rcode_protocol::ToolPresentationHandle,
+    ) -> CoreResult<SubagentResult> {
+        self.run_subagent(parent_scope, captured_policy, spec).await
+    }
+
+    async fn run_builtin_subagent(
+        &self,
+        parent_scope: &Scope,
+        captured_policy: Option<&WorkspacePolicy>,
+        spec: SubagentSpec,
+    ) -> CoreResult<SubagentResult> {
+        *self.last_launch_kind.lock().unwrap() = Some("builtin");
+        *self.last_spec.lock().unwrap() = Some(spec);
+        self.finish_run(parent_scope, captured_policy).await
+    }
+
+    async fn run_builtin_subagent_presented(
+        &self,
+        parent_scope: &Scope,
+        captured_policy: Option<&WorkspacePolicy>,
+        spec: SubagentSpec,
+        _presentation: rcode_protocol::ToolPresentationHandle,
+    ) -> CoreResult<SubagentResult> {
+        self.run_builtin_subagent(parent_scope, captured_policy, spec).await
+    }
+
+    async fn run_custom_subagent(
+        &self,
+        parent_scope: &Scope,
+        captured_policy: Option<&WorkspacePolicy>,
+        spec: SubagentSpec,
+    ) -> CoreResult<SubagentResult> {
+        *self.last_launch_kind.lock().unwrap() = Some("custom");
+        *self.last_spec.lock().unwrap() = Some(spec);
+        self.finish_run(parent_scope, captured_policy).await
+    }
+
+    async fn run_custom_subagent_presented(
+        &self,
+        parent_scope: &Scope,
+        captured_policy: Option<&WorkspacePolicy>,
+        spec: SubagentSpec,
+        _presentation: rcode_protocol::ToolPresentationHandle,
+    ) -> CoreResult<SubagentResult> {
+        self.run_custom_subagent(parent_scope, captured_policy, spec).await
+    }
+
+    async fn resume_subagent(
+        &self,
+        parent_scope: &Scope,
+        captured_policy: Option<&WorkspacePolicy>,
+        resume: SubagentResume,
+    ) -> CoreResult<SubagentResult> {
+        *self.last_launch_kind.lock().unwrap() = Some("resume");
+        *self.last_resume.lock().unwrap() = Some(resume);
+        self.finish_run(parent_scope, captured_policy).await
+    }
+
+    async fn resume_subagent_presented(
+        &self,
+        parent_scope: &Scope,
+        captured_policy: Option<&WorkspacePolicy>,
+        resume: SubagentResume,
+        _presentation: rcode_protocol::ToolPresentationHandle,
+    ) -> CoreResult<SubagentResult> {
+        self.resume_subagent(parent_scope, captured_policy, resume).await
     }
 
     async fn run_subagents_parallel(

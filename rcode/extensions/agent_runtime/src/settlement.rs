@@ -1,12 +1,16 @@
 //! Root-owned continuation and cancellation settlement for tool-call batches.
 
-use crate::execution_metrics::ExecutionMetrics;
+use crate::execution_metrics::{ExecutionMetrics, EXECUTION_METRICS};
+use crate::lease::SESSION_LEASE;
+use crate::recovery::RecoveryExecution;
 use crate::tool_presentation::ToolPresentationLive;
 use crate::util::{lock_or_recover, now_ms};
+use futures_util::FutureExt;
 use rcode_core::{CoreError, CoreResult, Scope, ScopeId};
 use rcode_protocol::{
-    AgentId, DialogMessage, OperationMessage, SessionLease, ToolCallRequest, ToolCallResult,
-    ToolPresentation, ToolPresentationOwner, ToolPresentationStatus,
+    AgentId, AgentRecoveryPhase, AgentRetryBlockReason, DialogMessage, OperationMessage,
+    SessionLease, ToolCallRequest, ToolCallResult, ToolPresentation, ToolPresentationOwner,
+    ToolPresentationStatus, TurnCompletionStatus,
 };
 use std::collections::VecDeque;
 use std::future::Future;
@@ -42,6 +46,7 @@ struct BatchState {
     failure: Option<String>,
     metrics_observed: bool,
     pending_presentations: VecDeque<ToolPresentation>,
+    turn_interval_frozen: bool,
 }
 
 struct AppendState {
@@ -90,12 +95,94 @@ pub(crate) struct ChildDiagnostic {
     entry: Arc<ChildDiagnosticEntry>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChildRecoveryState {
+    Running,
+    Abandoned,
+    Started,
+    Finalized,
+    Failed,
+}
+
+#[derive(Clone)]
+struct ChildFinalizationOutcome {
+    result: Result<(), Arc<CoreError>>,
+    requested_status: TurnCompletionStatus,
+    settlement_failed: bool,
+    execution_present: bool,
+    phase_before: Option<AgentRecoveryPhase>,
+    terminal_status: Option<TurnCompletionStatus>,
+    block_reason: Option<AgentRetryBlockReason>,
+}
+
+impl ChildFinalizationOutcome {
+    /// Uses settlement facts rather than only the stored block reason, which may already be a
+    /// non-sticky block such as `BudgetExhausted` while effects remained unsettled.
+    fn needs_ancestor_uncertainty(&self) -> bool {
+        let effective_status = self.terminal_status.unwrap_or(self.requested_status);
+        self.result.is_err()
+            || self.settlement_failed
+            || !self.execution_present
+            || matches!(
+                effective_status,
+                TurnCompletionStatus::Failed
+                    | TurnCompletionStatus::Cancelled
+                    | TurnCompletionStatus::MaxIterationsReached
+            )
+            || self.phase_before == Some(AgentRecoveryPhase::ToolDispatching)
+            || matches!(
+                self.block_reason,
+                Some(
+                    AgentRetryBlockReason::UnknownOutcome
+                        | AgentRetryBlockReason::DescendantUncertainty
+                )
+            )
+    }
+}
+
+type SharedChildFinalization = futures_util::future::Shared<
+    Pin<Box<dyn Future<Output = ChildFinalizationOutcome> + Send + 'static>>,
+>;
+
+struct ChildRecoveryProgress {
+    state: ChildRecoveryState,
+    finalization: Option<SharedChildFinalization>,
+    failure: Option<Arc<CoreError>>,
+}
+
+struct ChildRecoveryEntry {
+    agent_id: AgentId,
+    scope_lineage: Arc<[ScopeId]>,
+    scope: Scope,
+    ancestor: Option<RecoveryExecution>,
+    state: Mutex<ChildRecoveryProgress>,
+}
+
+enum ChildRecoveryRequest {
+    Owner {
+        status: TurnCompletionStatus,
+        settlement_failed: bool,
+    },
+    Drain {
+        settlement_failed: bool,
+    },
+}
+
+/// Lease-owned settlement handle for one child execution's recovery barrier.
+///
+/// Dropping the handle before the execution finalizes its recovery marks the child as abandoned
+/// so the owner turn's settlement registry completes it under the propagated session lease.
+pub(crate) struct ChildRecoverySettlement {
+    registry: Arc<SettlementRegistry>,
+    entry: Arc<ChildRecoveryEntry>,
+}
 
 /// Inherited registry whose owned append futures and child feedback outlive nested callers.
 pub(crate) struct SettlementRegistry {
     entries: Mutex<Vec<Arc<ToolBatchEntry>>>,
     appends: Mutex<Vec<Arc<StandaloneAppendEntry>>>,
     child_diagnostics: Mutex<Vec<Arc<ChildDiagnosticEntry>>>,
+    child_recoveries: Mutex<Vec<Arc<ChildRecoveryEntry>>>,
     live_presentations: Option<Arc<ToolPresentationLive>>,
 }
 
@@ -111,6 +198,7 @@ impl SettlementRegistry {
             entries: Mutex::new(Vec::new()),
             appends: Mutex::new(Vec::new()),
             child_diagnostics: Mutex::new(Vec::new()),
+            child_recoveries: Mutex::new(Vec::new()),
             live_presentations,
         })
     }
@@ -194,6 +282,7 @@ impl SettlementRegistry {
                 failure: None,
                 metrics_observed: false,
                 pending_presentations: VecDeque::new(),
+                turn_interval_frozen: false,
             }),
             polling: AtomicBool::new(false),
             wakeup: Notify::new(),
@@ -230,19 +319,67 @@ impl SettlementRegistry {
         }
     }
 
+    /// Registers one child execution's recovery barrier for lease-owned settlement on abandon.
+    pub(crate) fn enroll_child_recovery(
+        self: &Arc<Self>,
+        scope: &Scope,
+        agent_id: &AgentId,
+    ) -> ChildRecoverySettlement {
+        let entry = Arc::new(ChildRecoveryEntry {
+            agent_id: agent_id.clone(),
+            scope_lineage: scope.lineage(),
+            scope: scope.clone(),
+            ancestor: crate::recovery::parent_recovery_execution(scope),
+            state: Mutex::new(ChildRecoveryProgress {
+                state: ChildRecoveryState::Running,
+                finalization: None,
+                failure: None,
+            }),
+        });
+        lock_or_recover(&self.child_recoveries).push(Arc::clone(&entry));
+        ChildRecoverySettlement {
+            registry: Arc::clone(self),
+            entry,
+        }
+    }
 
     pub(crate) async fn settle_all(&self, root_scope: &Scope) -> CoreResult<()> {
         let result = self.settle_matching(|_| true, |_| true).await;
+        let recovery_result = self
+            .settle_child_recoveries(|_| true, result.is_err())
+            .await;
         self.settle_child_diagnostics(|_| true, root_scope).await;
-        result
+        result.and(recovery_result)
     }
 
     pub(crate) async fn settle_agent(&self, agent_id: &AgentId) -> CoreResult<()> {
-        self.settle_matching(
-            |entry| &entry.identity.agent_id == agent_id,
-            |entry| &entry.agent_id == agent_id,
-        )
-        .await
+        let subtree_lineages: Vec<Arc<[ScopeId]>> = lock_or_recover(&self.child_recoveries)
+            .iter()
+            .filter(|entry| &entry.agent_id == agent_id)
+            .map(|entry| Arc::clone(&entry.scope_lineage))
+            .collect();
+        let result = self
+            .settle_matching(
+                |entry| {
+                    &entry.identity.agent_id == agent_id
+                        || lineage_in_prefixes(&entry.scope_lineage, &subtree_lineages)
+                },
+                |entry| {
+                    &entry.agent_id == agent_id
+                        || lineage_in_prefixes(&entry.scope_lineage, &subtree_lineages)
+                },
+            )
+            .await;
+        let recovery_result = self
+            .settle_child_recoveries(
+                |entry| {
+                    &entry.agent_id == agent_id
+                        || lineage_in_prefixes(&entry.scope_lineage, &subtree_lineages)
+                },
+                result.is_err(),
+            )
+            .await;
+        result.and(recovery_result)
     }
 
     pub(crate) async fn settle_scope_tree(
@@ -257,12 +394,18 @@ impl SettlementRegistry {
                 |entry| entry.scope_lineage.contains(&scope_id),
             )
             .await;
+        let recovery_result = self
+            .settle_child_recoveries(
+                |entry| entry.scope_lineage.contains(&scope_id),
+                result.is_err(),
+            )
+            .await;
         self.settle_child_diagnostics(
             |entry| entry.scope_lineage.contains(&scope_id),
             root_scope,
         )
         .await;
-        result
+        result.and(recovery_result)
     }
 
     async fn settle_matching(
@@ -311,6 +454,130 @@ impl SettlementRegistry {
 
     fn remove_append(&self, entry: &Arc<StandaloneAppendEntry>) {
         lock_or_recover(&self.appends).retain(|candidate| !Arc::ptr_eq(candidate, entry));
+    }
+
+    async fn settle_child_recoveries(
+        &self,
+        matches: impl Fn(&ChildRecoveryEntry) -> bool + Send,
+        settlement_failed: bool,
+    ) -> CoreResult<()> {
+        let entries = lock_or_recover(&self.child_recoveries)
+            .iter()
+            .filter(|entry| matches(entry))
+            .cloned()
+            .collect::<Vec<_>>();
+        let mut first_error = None;
+        for entry in entries {
+            if let Err(error) = self
+                .drive_child_recovery(
+                    &entry,
+                    ChildRecoveryRequest::Drain { settlement_failed },
+                )
+                .await
+            {
+                tracing::error!(%error, "failed to settle an abandoned child recovery barrier");
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+            }
+        }
+        first_error.map_or(Ok(()), Err)
+    }
+
+    /// Drives the one registry-owned finalization future for a child execution.
+    ///
+    /// The future remains in the entry while callers are dropped, so a later drain or same-ID
+    /// admission resumes or joins it instead of stranding the barrier. Write failures stick on
+    /// the entry for the lease owner and same-ID admission.
+    async fn drive_child_recovery(
+        &self,
+        entry: &Arc<ChildRecoveryEntry>,
+        request: ChildRecoveryRequest,
+    ) -> CoreResult<()> {
+        let (shared, retained_failure) = {
+            let mut progress = lock_or_recover(&entry.state);
+            match progress.state {
+                ChildRecoveryState::Finalized => return Ok(()),
+                ChildRecoveryState::Failed => {
+                    let retained = progress.failure.clone();
+                    let Some(shared) = progress.finalization.clone() else {
+                        let Some(failure) = retained.as_ref() else {
+                            return Err(child_recovery_missing_failure());
+                        };
+                        return Err(clone_recovery_error(failure));
+                    };
+                    (shared, retained)
+                }
+                ChildRecoveryState::Started => {
+                    let Some(shared) = progress.finalization.clone() else {
+                        return Err(child_recovery_missing_failure());
+                    };
+                    (shared, None)
+                }
+                ChildRecoveryState::Running | ChildRecoveryState::Abandoned => {
+                    let (status, settlement_failed, record_abandoned_metrics) = match request {
+                        ChildRecoveryRequest::Owner {
+                            status,
+                            settlement_failed,
+                        } => (status, settlement_failed, false),
+                        ChildRecoveryRequest::Drain { settlement_failed } => {
+                            if progress.state == ChildRecoveryState::Running {
+                                return Ok(());
+                            }
+                            (
+                                TurnCompletionStatus::Cancelled,
+                                settlement_failed,
+                                progress.state == ChildRecoveryState::Abandoned,
+                            )
+                        }
+                    };
+                    let shared = start_child_finalization(
+                        entry.scope.clone(),
+                        status,
+                        settlement_failed,
+                        record_abandoned_metrics,
+                    );
+                    progress.state = ChildRecoveryState::Started;
+                    progress.finalization = Some(shared.clone());
+                    (shared, None)
+                }
+            }
+        };
+        let outcome = shared.await;
+        let mut failure = retained_failure.or_else(|| outcome.result.as_ref().err().cloned());
+        if outcome.needs_ancestor_uncertainty() {
+            if let Some(ancestor) = entry.ancestor.as_ref() {
+                if let Err(error) = ancestor.mark_descendant_uncertainty().await {
+                    tracing::error!(%error, "failed to propagate child recovery uncertainty");
+                    if failure.is_none() {
+                        failure = Some(Arc::new(error));
+                    }
+                }
+            }
+        }
+        if let Some(failure) = failure {
+            let retained = {
+                let mut progress = lock_or_recover(&entry.state);
+                progress.state = ChildRecoveryState::Failed;
+                if progress.failure.is_none() {
+                    progress.failure = Some(Arc::clone(&failure));
+                }
+                progress.failure.clone().unwrap_or(failure)
+            };
+            return Err(clone_recovery_error(&retained));
+        }
+        {
+            let mut progress = lock_or_recover(&entry.state);
+            progress.state = ChildRecoveryState::Finalized;
+            progress.failure = None;
+        }
+        self.remove_child_recovery(entry);
+        Ok(())
+    }
+
+    fn remove_child_recovery(&self, entry: &Arc<ChildRecoveryEntry>) {
+        lock_or_recover(&self.child_recoveries)
+            .retain(|candidate| !Arc::ptr_eq(candidate, entry));
     }
     async fn settle_child_diagnostics(
         &self,
@@ -380,6 +647,141 @@ impl Drop for ChildDiagnostic {
             *state = ChildDiagnosticState::Abandoned;
         }
     }
+}
+
+impl ChildRecoverySettlement {
+    /// Finalizes the child's recovery barrier on the child's own exit path and disarms settlement.
+    pub(crate) async fn finalize(
+        &self,
+        status: TurnCompletionStatus,
+        settlement_failed: bool,
+    ) -> CoreResult<()> {
+        self.registry
+            .drive_child_recovery(
+                &self.entry,
+                ChildRecoveryRequest::Owner {
+                    status,
+                    settlement_failed,
+                },
+            )
+            .await
+    }
+}
+
+impl Drop for ChildRecoverySettlement {
+    fn drop(&mut self) {
+        let mut progress = lock_or_recover(&self.entry.state);
+        if progress.state == ChildRecoveryState::Running {
+            progress.state = ChildRecoveryState::Abandoned;
+        }
+    }
+}
+
+/// Shared child recovery finalization. Dropped children drained by the lease owner journal their
+/// already-frozen intervals once through the inherited lease here.
+fn start_child_finalization(
+    scope: Scope,
+    status: TurnCompletionStatus,
+    settlement_failed: bool,
+    record_abandoned_metrics: bool,
+) -> SharedChildFinalization {
+    let future: Pin<Box<dyn Future<Output = ChildFinalizationOutcome> + Send + 'static>> =
+        Box::pin(async move {
+            let (execution_metrics, lease) = if record_abandoned_metrics {
+                (
+                    scope.get_inherited(&EXECUTION_METRICS).ok().flatten(),
+                    scope.get_inherited(&SESSION_LEASE).ok().flatten(),
+                )
+            } else {
+                (None, None)
+            };
+            let execution = RecoveryExecution::from_scope(&scope);
+            let (execution_present, phase_before, terminal_before, block_before) =
+                match execution.as_ref() {
+                    Some(execution) => {
+                        let record = execution.snapshot().await;
+                        (
+                            true,
+                            Some(record.phase),
+                            record.terminal_outcome.as_ref().map(|outcome| outcome.status),
+                            record.retry.block_reason,
+                        )
+                    }
+                    None => (false, None, None, None),
+                };
+            let result = match execution.as_ref() {
+                Some(_) if phase_before == Some(AgentRecoveryPhase::Terminal) => Ok(()),
+                Some(execution) => {
+                    execution
+                        .finalize(&scope, status, settlement_failed)
+                        .await
+                }
+                None => Ok(()),
+            };
+            let (terminal_after, block_after) = match execution.as_ref() {
+                Some(execution) => {
+                    let record = execution.snapshot().await;
+                    (
+                        record.terminal_outcome.as_ref().map(|outcome| outcome.status),
+                        record.retry.block_reason,
+                    )
+                }
+                None => (None, None),
+            };
+            let outcome = ChildFinalizationOutcome {
+                result: result.map_err(Arc::new),
+                requested_status: status,
+                settlement_failed,
+                execution_present,
+                phase_before,
+                terminal_status: terminal_after.or(terminal_before),
+                block_reason: block_after.or(block_before),
+            };
+            if let Some(execution_metrics) = execution_metrics.as_ref() {
+                let final_status = outcome.terminal_status.unwrap_or(outcome.requested_status);
+                if let Some(record) = execution_metrics.record(final_status) {
+                    match lease.as_ref() {
+                        Some(lease) => {
+                            if lease.record_turn_metrics(&record).await.is_err() {
+                                tracing::warn!("failed to record dropped child turn metrics");
+                            }
+                        }
+                        None => {
+                            tracing::warn!("dropped child turn metrics lease is unavailable");
+                        }
+                    }
+                }
+                execution_metrics.retire_active();
+            }
+            outcome
+        });
+    future.shared()
+}
+
+fn clone_recovery_error(error: &CoreError) -> CoreError {
+    match error {
+        CoreError::External { extension, message } => CoreError::External {
+            extension: extension.clone(),
+            message: message.clone(),
+        },
+        other => CoreError::External {
+            extension: "rcode-agent-runtime".to_string(),
+            message: other.to_string(),
+        },
+    }
+}
+
+fn child_recovery_missing_failure() -> CoreError {
+    CoreError::External {
+        extension: "rcode-agent-runtime".to_string(),
+        message: "child recovery finalization failed without a retained failure".to_string(),
+    }
+}
+
+fn lineage_in_prefixes(lineage: &[ScopeId], prefixes: &[Arc<[ScopeId]>]) -> bool {
+    prefixes
+        .iter()
+        .any(|prefix| lineage.starts_with(prefix.as_ref()))
 }
 
 
@@ -533,6 +935,72 @@ async fn publish_pending_presentations(entry: &Arc<ToolBatchEntry>) {
     }
 }
 
+/// Freezes the batch interval once its ordered writes are durable, attaches it to the last
+/// ordered terminal snapshot, retires live handles, and publishes those terminal snapshots.
+async fn publish_completed_batch(entry: &Arc<ToolBatchEntry>) {
+    let last_execution_id = entry
+        .presentations
+        .last()
+        .map(|owner| owner.handle().snapshot().execution_id);
+    if let Some(last_execution_id) = last_execution_id {
+        let should_freeze = {
+            let state = lock_or_recover(&entry.state);
+            !state.turn_interval_frozen && !state.pending_presentations.is_empty()
+        };
+        if should_freeze {
+            let metrics = entry
+                .scope
+                .get_inherited(&EXECUTION_METRICS)
+                .ok()
+                .flatten();
+            let mut state = lock_or_recover(&entry.state);
+            if !state.turn_interval_frozen && !state.pending_presentations.is_empty() {
+                state.turn_interval_frozen = true;
+                if let Some(metrics) = metrics.as_ref() {
+                    let interval = metrics.freeze_interval(Some(last_execution_id.clone()));
+                    if let Some(presentation) = state
+                        .pending_presentations
+                        .iter_mut()
+                        .find(|presentation| presentation.execution_id == last_execution_id)
+                    {
+                        presentation.turn_interval = Some(interval);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(live) = &entry.live_presentations {
+        let handles = entry
+            .presentations
+            .iter()
+            .map(|owner| owner.handle())
+            .collect::<Vec<_>>();
+        live.retire(&handles);
+    }
+    publish_pending_presentations(entry).await;
+}
+
+/// Publishes terminal snapshots after a failed append without freezing a batch interval or
+/// inventing result messages for unsealed invocations.
+async fn publish_interrupted_presentations(entry: &Arc<ToolBatchEntry>) {
+    let mut presentations = {
+        let mut state = lock_or_recover(&entry.state);
+        state.pending_presentations.drain(..).collect::<Vec<_>>()
+    };
+    for owner in &entry.presentations {
+        if let Some(snapshot) = crate::tool_presentation::seal_invocation(
+            owner,
+            ToolPresentationStatus::OutcomeUnknown,
+            None,
+        ) {
+            presentations.push(snapshot);
+        }
+    }
+    for presentation in presentations {
+        crate::tool_presentation::publish_completed(&entry.scope, presentation).await;
+    }
+}
+
 async fn drive_entry(
     entry: &Arc<ToolBatchEntry>,
     settle_unresolved: bool,
@@ -540,22 +1008,13 @@ async fn drive_entry(
 ) -> CoreResult<()> {
     let _poller = acquire_poller(&entry.polling, &entry.wakeup).await;
     loop {
-        publish_pending_presentations(entry).await;
         match poll_next_write(entry).await {
             Ok(true) => continue,
             Ok(false) => {}
             Err(error) => {
                 // An interrupted append path still seals outstanding displays without
                 // inventing result messages, so no managed invocation remains running.
-                for owner in &entry.presentations {
-                    if let Some(snapshot) = crate::tool_presentation::seal_invocation(
-                        owner,
-                        ToolPresentationStatus::OutcomeUnknown,
-                        None,
-                    ) {
-                        crate::tool_presentation::publish_completed(&entry.scope, snapshot).await;
-                    }
-                }
+                publish_interrupted_presentations(entry).await;
                 return Err(error);
             }
         }
@@ -648,15 +1107,7 @@ async fn drive_entry(
         match next {
             DriveNext::Continue => continue,
             DriveNext::Complete => {
-                if let Some(live) = &entry.live_presentations {
-                    let handles = entry
-                        .presentations
-                        .iter()
-                        .map(|owner| owner.handle())
-                        .collect::<Vec<_>>();
-                    live.retire(&handles);
-                }
-                publish_pending_presentations(entry).await;
+                publish_completed_batch(entry).await;
                 return Ok(());
             }
             DriveNext::Return => return Ok(()),
@@ -847,4 +1298,371 @@ pub(crate) fn current_batch_call_ids(
     scope
         .service::<ActiveToolBatchState>()
         .and_then(|state| state.current_for(scope.id(), agent_id))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures_util::FutureExt;
+    use rcode_core::{ConfigDocument, ScopeFilter};
+    use rcode_protocol::{topics, SessionId, TurnId, TurnMetricsRecord};
+    use std::sync::Mutex as StdMutex;
+
+    struct TestLease {
+        session_id: SessionId,
+        records: StdMutex<Vec<TurnMetricsRecord>>,
+    }
+
+    impl TestLease {
+        fn new(session_id: SessionId) -> Self {
+            Self {
+                session_id,
+                records: StdMutex::new(Vec::new()),
+            }
+        }
+
+        fn records(&self) -> Vec<TurnMetricsRecord> {
+            self.records.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl SessionLease for TestLease {
+        fn session_id(&self) -> &SessionId {
+            &self.session_id
+        }
+
+        async fn append_message(
+            &self,
+            _agent_id: &AgentId,
+            _message: DialogMessage,
+        ) -> CoreResult<()> {
+            Ok(())
+        }
+
+        async fn load_messages(&self, _agent_id: &AgentId) -> CoreResult<Vec<DialogMessage>> {
+            Ok(Vec::new())
+        }
+
+        async fn fork_messages(
+            &self,
+            _source_agent: &AgentId,
+            _target_agent: &AgentId,
+        ) -> CoreResult<()> {
+            Ok(())
+        }
+
+        async fn record_turn_metrics(&self, record: &TurnMetricsRecord) -> CoreResult<bool> {
+            self.records.lock().unwrap().push(record.clone());
+            Ok(true)
+        }
+
+        async fn release(&self) -> CoreResult<()> {
+            Ok(())
+        }
+    }
+
+    fn call(id: &str) -> ToolCallRequest {
+        ToolCallRequest {
+            id: id.to_string(),
+            name: "tool".to_string(),
+            arguments: serde_json::Map::new(),
+        }
+    }
+
+    fn batch_entry(
+        outcome: BatchOutcome,
+        sealed_results: bool,
+    ) -> (Arc<ToolBatchEntry>, ExecutionMetrics) {
+        let session_id = SessionId::new("settlement-session");
+        let agent_id = AgentId::new("settlement-session.agent-0");
+        let turn_id = TurnId::new("settlement-turn");
+        let scope = Scope::new_root(ConfigDocument::new());
+        let metrics = ExecutionMetrics::root(
+            agent_id.clone(),
+            turn_id.clone(),
+            session_id.clone(),
+            Arc::new(crate::execution_metrics::ActiveTurnIntervals::default()),
+        );
+        scope.set_local(&EXECUTION_METRICS, metrics.clone());
+        let calls = vec![call("first-call"), call("second-call")];
+        let presentations = calls
+            .iter()
+            .enumerate()
+            .map(|(position, call)| {
+                crate::tool_presentation::new_invocation_owner(
+                    metrics.execution_record_id(),
+                    0,
+                    position,
+                    &session_id,
+                    &agent_id,
+                    &turn_id,
+                    None,
+                    true,
+                    call,
+                )
+            })
+            .collect::<Vec<_>>();
+        let mut pending = VecDeque::new();
+        if sealed_results {
+            for (call, owner) in calls.iter().zip(&presentations) {
+                let result = ToolCallResult {
+                    call_id: call.id.clone(),
+                    name: call.name.clone(),
+                    output: format!("output-{}", call.id),
+                    is_error: false,
+                    truncated: false,
+                };
+                if let Some(snapshot) = crate::tool_presentation::seal_invocation(
+                    owner,
+                    ToolPresentationStatus::Succeeded,
+                    Some(&result),
+                ) {
+                    pending.push_back(snapshot);
+                }
+            }
+        }
+        let call_ids: Arc<[String]> = calls
+            .iter()
+            .map(|call| call.id.clone())
+            .collect::<Vec<_>>()
+            .into();
+        let lease: Arc<dyn SessionLease> = Arc::new(TestLease::new(session_id));
+        let entry = Arc::new(ToolBatchEntry {
+            identity: BatchIdentity {
+                scope_id: scope.id(),
+                agent_id,
+                batch_id: "settlement-batch".to_string(),
+            },
+            scope_lineage: scope.lineage(),
+            scope,
+            calls,
+            presentations,
+            call_ids,
+            lease,
+            live_presentations: None,
+            state: Mutex::new(BatchState {
+                outcome,
+                writes: VecDeque::new(),
+                failure: None,
+                metrics_observed: false,
+                pending_presentations: pending,
+                turn_interval_frozen: false,
+            }),
+            polling: AtomicBool::new(false),
+            wakeup: Notify::new(),
+        });
+        (entry, metrics)
+    }
+
+    #[tokio::test]
+    async fn settled_batch_publishes_once_after_append_with_interval_on_last_snapshot() {
+        let (entry, metrics) = batch_entry(BatchOutcome::Known, true);
+        let mut receiver = entry
+            .scope
+            .event_bus()
+            .subscribe(&topics::TOOL_PRESENTATION_COMPLETED, ScopeFilter::All)
+            .expect("subscribe");
+        let (release, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let write: AppendFuture = Box::pin(async move {
+            let _ = release_rx.await;
+            Ok::<(), CoreError>(())
+        });
+        entry.state.lock().unwrap().writes.push_back(write);
+
+        let mut drive = Box::pin(drive_entry(&entry, false, true));
+        assert!(drive.as_mut().now_or_never().is_none());
+        assert!(
+            receiver.recv().now_or_never().is_none(),
+            "terminal presentations must wait for the ordered append"
+        );
+        assert_eq!(
+            metrics
+                .record(TurnCompletionStatus::Completed)
+                .expect("record")
+                .intervals
+                .len(),
+            0
+        );
+
+        release.send(()).expect("release append");
+        drive.await.expect("committed batch");
+
+        let first = receiver
+            .recv()
+            .now_or_never()
+            .expect("first terminal event")
+            .expect("receiver open")
+            .payload;
+        let second = receiver
+            .recv()
+            .now_or_never()
+            .expect("second terminal event")
+            .expect("receiver open")
+            .payload;
+        assert_ne!(first.execution_id, second.execution_id);
+        assert!(first.turn_interval.is_none());
+        let interval = second
+            .turn_interval
+            .as_ref()
+            .expect("last ordered snapshot carries the interval");
+        assert_eq!(interval.record_id, metrics.execution_record_id());
+        assert_eq!(interval.index, 0);
+        assert_eq!(
+            interval.tool_execution_id.as_deref(),
+            Some(second.execution_id.as_str())
+        );
+        assert!(receiver.recv().now_or_never().is_none());
+
+        drive_entry(&entry, false, true).await.expect("idempotent");
+        assert!(receiver.recv().now_or_never().is_none());
+        assert_eq!(
+            metrics
+                .record(TurnCompletionStatus::Completed)
+                .expect("record")
+                .intervals
+                .len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_append_publishes_terminal_snapshots_without_freezing_interval() {
+        let (entry, metrics) = batch_entry(BatchOutcome::Known, true);
+        let mut receiver = entry
+            .scope
+            .event_bus()
+            .subscribe(&topics::TOOL_PRESENTATION_COMPLETED, ScopeFilter::All)
+            .expect("subscribe");
+        let write: AppendFuture = Box::pin(async {
+            Err::<(), CoreError>(CoreError::External {
+                extension: "test".to_string(),
+                message: "append failed".to_string(),
+            })
+        });
+        entry.state.lock().unwrap().writes.push_back(write);
+
+        assert!(drive_entry(&entry, false, true).await.is_err());
+        let first = receiver
+            .recv()
+            .now_or_never()
+            .expect("first terminal event")
+            .expect("receiver open")
+            .payload;
+        let second = receiver
+            .recv()
+            .now_or_never()
+            .expect("second terminal event")
+            .expect("receiver open")
+            .payload;
+        assert!(first.turn_interval.is_none());
+        assert!(second.turn_interval.is_none());
+        assert!(metrics
+            .record(TurnCompletionStatus::Failed)
+            .expect("record")
+            .intervals
+            .is_empty());
+
+        assert!(drive_entry(&entry, false, true).await.is_err());
+        assert!(
+            receiver.recv().now_or_never().is_none(),
+            "failed settlement must not publish duplicates"
+        );
+    }
+
+    #[tokio::test]
+    async fn settled_undispatched_and_unknown_batches_freeze_interval_without_success_counts() {
+        for (outcome, expected_status) in [
+            (BatchOutcome::PreDispatch, ToolPresentationStatus::Failed),
+            (BatchOutcome::Dispatched, ToolPresentationStatus::OutcomeUnknown),
+        ] {
+            let (entry, metrics) = batch_entry(outcome, false);
+            let mut receiver = entry
+                .scope
+                .event_bus()
+                .subscribe(&topics::TOOL_PRESENTATION_COMPLETED, ScopeFilter::All)
+                .expect("subscribe");
+
+            drive_entry(&entry, true, true).await.expect("settlement");
+
+            let first = receiver
+                .recv()
+                .now_or_never()
+                .expect("first terminal event")
+                .expect("receiver open")
+                .payload;
+            let second = receiver
+                .recv()
+                .now_or_never()
+                .expect("second terminal event")
+                .expect("receiver open")
+                .payload;
+            assert_eq!(first.status, expected_status);
+            assert_eq!(second.status, expected_status);
+            assert!(first.turn_interval.is_none());
+            let interval = second
+                .turn_interval
+                .as_ref()
+                .expect("settled batch closes its interval");
+            assert_eq!(interval.tool_execution_id.as_deref(), Some(second.execution_id.as_str()));
+
+            let record = metrics.record(TurnCompletionStatus::Completed).expect("record");
+            assert_eq!(record.intervals.len(), 1);
+            assert_eq!(record.totals.tool_successes, 0);
+            assert_eq!(record.totals.tool_failures, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn abandoned_child_intervals_are_journaled_once_by_shared_finalization() {
+        let root_scope = Scope::new_root(ConfigDocument::new());
+        let registry = install_root_state(&root_scope, None).expect("root state");
+        let session_id = SessionId::new("child-session");
+        let active_intervals =
+            Arc::new(crate::execution_metrics::ActiveTurnIntervals::default());
+        let turn_id = TurnId::new("child-turn");
+        let parent_metrics = ExecutionMetrics::root(
+            AgentId::new("root-agent"),
+            turn_id.clone(),
+            session_id.clone(),
+            Arc::clone(&active_intervals),
+        );
+        let child_agent = AgentId::new("child-agent");
+        let child_metrics = ExecutionMetrics::child(
+            child_agent.clone(),
+            turn_id,
+            Some(&parent_metrics),
+            session_id.clone(),
+            active_intervals,
+        );
+        let lease = Arc::new(TestLease::new(session_id));
+        let lease_dyn: Arc<dyn SessionLease> = lease.clone();
+        let child_scope = root_scope.fork();
+        child_scope.set_local(&SESSION_LEASE, lease_dyn);
+        child_scope.set_local(&EXECUTION_METRICS, child_metrics.clone());
+
+        let settlement = registry.enroll_child_recovery(&child_scope, &child_agent);
+        let frozen = child_metrics.freeze_interval(Some("last-tool-execution".to_string()));
+        assert_eq!(frozen.index, 0);
+        assert_eq!(
+            frozen.tool_execution_id.as_deref(),
+            Some("last-tool-execution")
+        );
+        drop(settlement);
+
+        registry
+            .settle_scope_tree(&child_scope, &root_scope)
+            .await
+            .expect("drain abandoned child");
+        let records = lease.records();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].status, TurnCompletionStatus::Cancelled);
+        assert_eq!(records[0].intervals, vec![frozen]);
+
+        registry
+            .settle_scope_tree(&child_scope, &root_scope)
+            .await
+            .expect("repeat drain");
+        assert_eq!(lease.records().len(), 1);
+    }
 }

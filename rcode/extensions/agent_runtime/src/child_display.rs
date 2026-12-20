@@ -1364,6 +1364,7 @@ fn bounded_presentation(
         parent_execution_id: presentation.parent_execution_id.clone(),
         content: None,
         duration_ms: presentation.duration_ms,
+        turn_interval: presentation.turn_interval.clone(),
     };
     let base = tool_presentation_base_size(&copy);
     if base > max_bytes {

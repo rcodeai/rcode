@@ -1,10 +1,11 @@
-//! `spawn_subagent` bridge over the `dyn SubagentSpawner` service, including child-status
-//! preservation and mapping to successful or error tool results.
+//! `spawn_subagent`, `spawn_custom_subagent`, and `resume_subagent` bridges over the
+//! `dyn SubagentSpawner` service, including child-status preservation and mapping to successful
+//! or error tool results.
 //!
 //! Spec: TOOL-API-04, TOOL-ACC-04, TOOL-DEC-03, TOOL-EXC-04
 
-use crate::policy;
 use crate::executor::SubagentToolOutcome;
+use crate::policy;
 use crate::tools::{
     optional_string_argument, optional_string_array_argument, parameter,
     raw_schema_from_parameters, string_argument,
@@ -12,24 +13,26 @@ use crate::tools::{
 use async_trait::async_trait;
 use rcode_core::{CoreResult, Scope};
 use rcode_protocol::{
-    AgentId, ContextMode, ModelSpec, ParamType, ParameterSpec, SubagentSpawner, SubagentSpec,
-    Tool, ToolCallRequest, ToolDefinition, ToolPresentationHandle, ToolPresentationHints,
-    ToolPresentationMode, TurnCompletionStatus, WorkspacePolicy,
+    AgentId, ContextMode, ModelSpec, ParamType, ParameterSpec, SubagentResume, SubagentSpawner,
+    SubagentSpec, Tool, ToolCallRequest, ToolDefinition, ToolPresentationHandle,
+    ToolPresentationHints, ToolPresentationMode, TurnCompletionStatus, WorkspacePolicy,
 };
 use serde_json::{json, Map, Value};
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError, RwLock};
 
 const SPAWN_SUBAGENT_TOOL_NAME: &str = "spawn_subagent";
 const SPAWN_CUSTOM_SUBAGENT_TOOL_NAME: &str = "spawn_custom_subagent";
+const RESUME_SUBAGENT_TOOL_NAME: &str = "resume_subagent";
 const ROLE_ARGUMENT: &str = "role";
+const AGENT_ID_ARGUMENT: &str = "agent_id";
 const TASK_ARGUMENT: &str = "task";
 const CONTEXT_MODE_ARGUMENT: &str = "context_mode";
 const ALLOWED_TOOLS_ARGUMENT: &str = "allowed_tools";
 const NAME_ARGUMENT: &str = "name";
-const RESUME_AGENT_ID_ARGUMENT: &str = "resume_agent_id";
 const MODEL_ARGUMENT: &str = "model";
 const SYSTEM_PROMPT_ARGUMENT: &str = "system_prompt";
 const MAX_ITERATIONS_ARGUMENT: &str = "max_iterations";
+const NONBLANK_PATTERN: &str = r"\S";
 const MODEL_TARGET_PATTERN: &str =
     r"^\s*[^/\s]+/[^\s]+:[^\s:,\x00-\x1f\x7f-\x9f]+\s*$";
 const MODEL_TARGET_EXAMPLES: [&str; 4] = [
@@ -42,10 +45,39 @@ const DEFAULT_CONTEXT_MODE: &str = "isolated";
 const CONTEXT_MODE_DESCRIPTION: &str =
     "isolated | forked_snapshot | shared_workspace (defaults to isolated)";
 
+/// Current launch-kind switches sampled together at resume admission.
+///
+/// Spec: TOOL-API-04, PROTO-API-06
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct SubagentLimits {
+    pub(crate) allow_builtin: bool,
+    pub(crate) allow_custom: bool,
+}
+
 fn task_parameter() -> ParameterSpec {
     parameter(
         TASK_ARGUMENT,
         "Task prompt for the child subagent",
+        ParamType::String,
+        true,
+        None,
+    )
+}
+
+fn resume_task_parameter() -> ParameterSpec {
+    parameter(
+        TASK_ARGUMENT,
+        "Optional nonblank continuation task prompt; omit to retry the interrupted request",
+        ParamType::String,
+        false,
+        None,
+    )
+}
+
+fn agent_id_parameter() -> ParameterSpec {
+    parameter(
+        AGENT_ID_ARGUMENT,
+        "Required nonblank agent ID of the child to resume",
         ParamType::String,
         true,
         None,
@@ -82,22 +114,12 @@ fn name_parameter() -> ParameterSpec {
     )
 }
 
-fn resume_agent_id_parameter() -> ParameterSpec {
-    parameter(
-        RESUME_AGENT_ID_ARGUMENT,
-        "Optional existing child agent ID to resume",
-        ParamType::String,
-        false,
-        None,
-    )
-}
 /// Delegates a task to `dyn SubagentSpawner`, always passing the caller's scope.
 ///
 /// Spec: TOOL-API-04, TOOL-DEC-03, TOOL-EXC-04
 pub(crate) struct SpawnSubagentTool {
     spawner: Arc<dyn SubagentSpawner>,
 }
-
 
 impl SpawnSubagentTool {
     pub(crate) fn new(spawner: Arc<dyn SubagentSpawner>) -> Self {
@@ -144,28 +166,27 @@ impl SpawnSubagentTool {
         let context_mode = context_mode_argument(&arguments)?;
         let allowed_tools = optional_string_array_argument(&arguments, ALLOWED_TOOLS_ARGUMENT)?;
         let name = optional_string_argument(&arguments, NAME_ARGUMENT)?.map(str::to_owned);
-        let resume_agent_id = optional_string_argument(&arguments, RESUME_AGENT_ID_ARGUMENT)?
-            .map(|id| AgentId::new(id.to_owned()));
 
+        let spec = SubagentSpec {
+            name,
+            task: task.to_string(),
+            context_mode,
+            role: Some(role),
+            system_prompt_override: None,
+            provider_override: None,
+            model_override: None,
+            thinking_level: None,
+            allowed_tools,
+            max_iterations: None,
+            timeout_ms: None,
+            extra: Map::new(),
+        };
         run_subagent(
             scope,
             workspace_policy,
             self.spawner.as_ref(),
-            SubagentSpec {
-                name,
-                task: task.to_string(),
-                context_mode,
-                role: Some(role),
-                resume_agent_id,
-                system_prompt_override: None,
-                provider_override: None,
-                model_override: None,
-                thinking_level: None,
-                allowed_tools,
-                max_iterations: None,
-                timeout_ms: None,
-                extra: Map::new(),
-            },
+            SubagentLaunchKind::Builtin,
+            spec,
             presentation,
         )
         .await
@@ -203,7 +224,6 @@ impl Tool for SpawnSubagentTool {
             context_mode_parameter(),
             allowed_tools_parameter(),
             name_parameter(),
-            resume_agent_id_parameter(),
         ];
         let mut raw_json_schema = raw_schema_from_parameters(&parameters);
         if !roles.is_empty() {
@@ -223,11 +243,11 @@ impl Tool for SpawnSubagentTool {
         }
     }
 
-    fn presentation(&self, _call: &ToolCallRequest) -> ToolPresentationHints {
+    fn presentation(&self, call: &ToolCallRequest) -> ToolPresentationHints {
         ToolPresentationHints {
             mode: ToolPresentationMode::Reference,
-            title: Some("Spawn subagent".to_string()),
-            summary: Some("Child subagent execution".to_string()),
+            title: launch_presentation_title(call),
+            summary: None,
         }
     }
 
@@ -296,8 +316,6 @@ impl SpawnCustomSubagentTool {
     ) -> CoreResult<SubagentToolOutcome> {
         let task = string_argument(&arguments, TASK_ARGUMENT)?;
         let context_mode = context_mode_argument(&arguments)?;
-        let resume_agent_id = optional_string_argument(&arguments, RESUME_AGENT_ID_ARGUMENT)?
-            .map(|id| AgentId::new(id.to_owned()));
         let allowed_tools = optional_string_array_argument(&arguments, ALLOWED_TOOLS_ARGUMENT)?;
         let name = optional_string_argument(&arguments, NAME_ARGUMENT)?.map(str::to_owned);
         let system_prompt_override =
@@ -319,25 +337,26 @@ impl SpawnCustomSubagentTool {
                 policy::tool_error(format!("subagent spawner is unavailable: {error}"))
             })?;
 
+        let spec = SubagentSpec {
+            name,
+            task: task.to_string(),
+            context_mode,
+            role: None,
+            system_prompt_override,
+            provider_override,
+            model_override,
+            thinking_level,
+            allowed_tools,
+            max_iterations,
+            timeout_ms: None,
+            extra: Map::new(),
+        };
         run_subagent(
             scope,
             workspace_policy,
             spawner.as_ref(),
-            SubagentSpec {
-                name,
-                task: task.to_string(),
-                context_mode,
-                role: None,
-                resume_agent_id,
-                system_prompt_override,
-                provider_override,
-                model_override,
-                thinking_level,
-                allowed_tools,
-                max_iterations,
-                timeout_ms: None,
-                extra: Map::new(),
-            },
+            SubagentLaunchKind::Custom,
+            spec,
             presentation,
         )
         .await
@@ -349,7 +368,6 @@ impl Tool for SpawnCustomSubagentTool {
     fn definition(&self) -> ToolDefinition {
         let parameters = vec![
             task_parameter(),
-            resume_agent_id_parameter(),
             context_mode_parameter(),
             allowed_tools_parameter(),
             name_parameter(),
@@ -389,11 +407,11 @@ impl Tool for SpawnCustomSubagentTool {
         }
     }
 
-    fn presentation(&self, _call: &ToolCallRequest) -> ToolPresentationHints {
+    fn presentation(&self, call: &ToolCallRequest) -> ToolPresentationHints {
         ToolPresentationHints {
             mode: ToolPresentationMode::Reference,
-            title: Some("Spawn custom subagent".to_string()),
-            summary: Some("Child subagent execution".to_string()),
+            title: launch_presentation_title(call),
+            summary: None,
         }
     }
 
@@ -419,6 +437,168 @@ impl Tool for SpawnCustomSubagentTool {
             .await?
             .into_tool_result()
     }
+}
+
+/// Explicit continuation of an existing directly owned child conversation.
+///
+/// Accepts only `agent_id` and optional `task`; the spawner owns ownership, launch-kind,
+/// current authorization, and retry eligibility.
+///
+/// Spec: TOOL-API-04, TOOL-ACC-04, PROTO-API-06
+pub(crate) struct ResumeSubagentTool {
+    spawner: Arc<dyn SubagentSpawner>,
+    limits: Arc<RwLock<SubagentLimits>>,
+}
+
+impl ResumeSubagentTool {
+    pub(crate) fn new(
+        spawner: Arc<dyn SubagentSpawner>,
+        limits: Arc<RwLock<SubagentLimits>>,
+    ) -> Self {
+        Self { spawner, limits }
+    }
+
+    pub(crate) async fn execute_for_runtime(
+        &self,
+        scope: &Scope,
+        workspace_policy: &WorkspacePolicy,
+        arguments: Map<String, Value>,
+    ) -> CoreResult<SubagentToolOutcome> {
+        self.execute_for_runtime_with(scope, workspace_policy, arguments, None)
+            .await
+    }
+
+    pub(crate) async fn execute_for_runtime_presented(
+        &self,
+        scope: &Scope,
+        workspace_policy: &WorkspacePolicy,
+        arguments: Map<String, Value>,
+        presentation: ToolPresentationHandle,
+    ) -> CoreResult<SubagentToolOutcome> {
+        self.execute_for_runtime_with(
+            scope,
+            workspace_policy,
+            arguments,
+            Some(presentation),
+        )
+        .await
+    }
+
+    async fn execute_for_runtime_with(
+        &self,
+        scope: &Scope,
+        workspace_policy: &WorkspacePolicy,
+        arguments: Map<String, Value>,
+        presentation: Option<ToolPresentationHandle>,
+    ) -> CoreResult<SubagentToolOutcome> {
+        let agent_id = nonblank_string_argument(&arguments, AGENT_ID_ARGUMENT)?;
+        let task = match arguments.get(TASK_ARGUMENT) {
+            Some(Value::String(value)) if !value.trim().is_empty() => Some(value.clone()),
+            Some(Value::String(_)) => {
+                return Err(policy::tool_error(format!(
+                    "parameter '{TASK_ARGUMENT}' must not be blank"
+                )));
+            }
+            Some(Value::Null) | None => None,
+            Some(_) => {
+                return Err(policy::tool_error(format!(
+                    "parameter '{TASK_ARGUMENT}' must be a string"
+                )));
+            }
+        };
+        let limits = *self
+            .limits
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        let resume = SubagentResume {
+            agent_id: AgentId::new(agent_id.to_string()),
+            task,
+            allow_builtin: limits.allow_builtin,
+            allow_custom: limits.allow_custom,
+        };
+        run_resumed_subagent(
+            scope,
+            workspace_policy,
+            self.spawner.as_ref(),
+            resume,
+            presentation,
+        )
+        .await
+    }
+}
+
+#[async_trait]
+impl Tool for ResumeSubagentTool {
+    fn definition(&self) -> ToolDefinition {
+        let parameters = vec![agent_id_parameter(), resume_task_parameter()];
+        let mut raw_json_schema = raw_schema_from_parameters(&parameters);
+        raw_json_schema["properties"][AGENT_ID_ARGUMENT]["pattern"] =
+            Value::String(NONBLANK_PATTERN.to_string());
+        raw_json_schema["properties"][TASK_ARGUMENT]["pattern"] =
+            Value::String(NONBLANK_PATTERN.to_string());
+        ToolDefinition {
+            name: RESUME_SUBAGENT_TOOL_NAME.to_string(),
+            description: "Resume an existing child subagent and return its output".to_string(),
+            parameters,
+            raw_json_schema: Some(raw_json_schema),
+        }
+    }
+
+    fn presentation(&self, _call: &ToolCallRequest) -> ToolPresentationHints {
+        ToolPresentationHints {
+            mode: ToolPresentationMode::Reference,
+            title: None,
+            summary: None,
+        }
+    }
+
+    async fn execute(
+        &self,
+        scope: &Scope,
+        workspace_policy: &WorkspacePolicy,
+        arguments: Map<String, Value>,
+    ) -> CoreResult<String> {
+        self.execute_for_runtime(scope, workspace_policy, arguments)
+            .await?
+            .into_tool_result()
+    }
+
+    async fn execute_presented(
+        &self,
+        scope: &Scope,
+        workspace_policy: &WorkspacePolicy,
+        arguments: Map<String, Value>,
+        presentation: ToolPresentationHandle,
+    ) -> CoreResult<String> {
+        self.execute_for_runtime_presented(scope, workspace_policy, arguments, presentation)
+            .await?
+            .into_tool_result()
+    }
+}
+
+/// Chooses the initial reference title for one new child-launch invocation.
+///
+/// Spec: TOOL-API-03, TOOL-API-04, PROTO-API-13, AGT-API-05
+fn launch_presentation_title(call: &ToolCallRequest) -> Option<String> {
+    call.arguments
+        .get(NAME_ARGUMENT)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+}
+
+fn nonblank_string_argument<'a>(
+    arguments: &'a Map<String, Value>,
+    name: &str,
+) -> CoreResult<&'a str> {
+    let value = string_argument(arguments, name)?;
+    if value.trim().is_empty() {
+        return Err(policy::tool_error(format!(
+            "parameter '{name}' must not be blank"
+        )));
+    }
+    Ok(value)
 }
 
 fn context_mode_argument(arguments: &Map<String, Value>) -> CoreResult<ContextMode> {
@@ -448,11 +628,61 @@ fn max_iterations_argument(arguments: &Map<String, Value>) -> CoreResult<Option<
     Ok(Some(max_iterations))
 }
 
+enum SubagentLaunchKind {
+    Builtin,
+    Custom,
+}
+
 async fn run_subagent(
     scope: &Scope,
     workspace_policy: &WorkspacePolicy,
     spawner: &dyn SubagentSpawner,
+    kind: SubagentLaunchKind,
     spec: SubagentSpec,
+    presentation: Option<ToolPresentationHandle>,
+) -> CoreResult<SubagentToolOutcome> {
+    // Every built-in operation enforces the effective policy's canonical ancestry chain.
+    policy::resolve_boundaries(workspace_policy).await?;
+    let result = match (kind, presentation.clone()) {
+        (SubagentLaunchKind::Builtin, Some(presentation)) => {
+            spawner
+                .run_builtin_subagent_presented(
+                    scope,
+                    Some(workspace_policy),
+                    spec,
+                    presentation,
+                )
+                .await?
+        }
+        (SubagentLaunchKind::Builtin, None) => {
+            spawner
+                .run_builtin_subagent(scope, Some(workspace_policy), spec)
+                .await?
+        }
+        (SubagentLaunchKind::Custom, Some(presentation)) => {
+            spawner
+                .run_custom_subagent_presented(
+                    scope,
+                    Some(workspace_policy),
+                    spec,
+                    presentation,
+                )
+                .await?
+        }
+        (SubagentLaunchKind::Custom, None) => {
+            spawner
+                .run_custom_subagent(scope, Some(workspace_policy), spec)
+                .await?
+        }
+    };
+    finish_subagent(spawner, result, presentation)
+}
+
+async fn run_resumed_subagent(
+    scope: &Scope,
+    workspace_policy: &WorkspacePolicy,
+    spawner: &dyn SubagentSpawner,
+    resume: SubagentResume,
     presentation: Option<ToolPresentationHandle>,
 ) -> CoreResult<SubagentToolOutcome> {
     // Every built-in operation enforces the effective policy's canonical ancestry chain.
@@ -460,15 +690,23 @@ async fn run_subagent(
     let result = match presentation.clone() {
         Some(presentation) => {
             spawner
-                .run_subagent_presented(scope, Some(workspace_policy), spec, presentation)
+                .resume_subagent_presented(scope, Some(workspace_policy), resume, presentation)
                 .await?
         }
         None => {
             spawner
-                .run_subagent(scope, Some(workspace_policy), spec)
+                .resume_subagent(scope, Some(workspace_policy), resume)
                 .await?
         }
     };
+    finish_subagent(spawner, result, presentation)
+}
+
+fn finish_subagent(
+    spawner: &dyn SubagentSpawner,
+    result: rcode_protocol::SubagentResult,
+    presentation: Option<ToolPresentationHandle>,
+) -> CoreResult<SubagentToolOutcome> {
     if let Some(presentation) = presentation {
         presentation.add_child(result.child_agent_id.clone());
     }

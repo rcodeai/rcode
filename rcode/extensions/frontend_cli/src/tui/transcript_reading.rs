@@ -386,6 +386,8 @@ impl TuiModel {
         self.transcript_viewport_width = width;
         self.viewport_height = height;
         if area.width == 0 || area.height == 0 {
+            self.tool_spinner_visible = false;
+            self.tool_spinner_frame = 0;
             return;
         }
 
@@ -417,10 +419,39 @@ impl TuiModel {
         let local_end = end
             .saturating_sub(self.projection.start)
             .min(self.projection.rows.len());
+        let live_running_blocks = self
+            .streams
+            .tool_executions
+            .values()
+            .filter(|state| {
+                state.live
+                    && state.presentation.status == ToolPresentationStatus::Running
+            })
+            .map(|state| state.block)
+            .collect::<HashSet<_>>();
+        let spinner_frame =
+            TOOL_SPINNER_FRAMES[self.tool_spinner_frame % TOOL_SPINNER_FRAMES.len()];
+        let mut spinner_visible = false;
         let visible = self.projection.rows[local_start..local_end]
             .iter()
-            .map(|row| row.line.clone())
+            .map(|row| {
+                let mut line = row.line.clone();
+                if let Some(anchor) = row.anchor {
+                    if anchor.source_line == 0
+                        && anchor.visual_row == 0
+                        && live_running_blocks.contains(&anchor.block)
+                        && paint_live_tool_spinner(&mut line, spinner_frame)
+                    {
+                        spinner_visible = true;
+                    }
+                }
+                line
+            })
             .collect::<Vec<_>>();
+        self.tool_spinner_visible = spinner_visible;
+        if !spinner_visible {
+            self.tool_spinner_frame = 0;
+        }
         frame.render_widget(Paragraph::new(visible), area);
     }
 }

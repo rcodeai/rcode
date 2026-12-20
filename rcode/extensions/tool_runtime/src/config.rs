@@ -195,7 +195,7 @@ impl Default for ToolRuntimeConfig {
             default_timeout_ms: 30_000,
             max_output_bytes: 64 * 1024,
             allowed_commands: Vec::new(),
-            max_parallel_calls: 4,
+            max_parallel_calls: 8,
             enable_builtin_fs: true,
             enable_builtin_command: true,
             enable_builtin_subagent_tool: true,
@@ -334,7 +334,7 @@ mod tests {
         assert_eq!(configuration.workspace_root, PathBuf::from("."));
         assert_eq!(configuration.default_timeout_ms, 30_000);
         assert_eq!(configuration.max_output_bytes, 64 * 1024);
-        assert_eq!(configuration.max_parallel_calls, 4);
+        assert_eq!(configuration.max_parallel_calls, 8);
         assert!(!configuration.enable_custom_subagent);
     }
 

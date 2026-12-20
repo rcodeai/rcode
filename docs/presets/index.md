@@ -21,6 +21,8 @@ The shared `/config` command is registered only by the optional `rcode-config-co
 
 All three presets use `rcode-checkpoint-support`. Chatbot and daemon auto-discover the extension and provide the `chatbot` or `daemon` `CheckpointNamespace` before initialization; minimal excludes the exact package name `rcode-checkpoint-support` from discovery and registers `CheckpointSupport` manually with the `minimal` namespace. Startup restores the latest complete generation before normal work begins; it fails rather than silently starting with empty state if the backend is missing, another process holds the same namespace lock, or the latest generation is corrupt or incompatible (`CSP-API-01`, `PRE-INV-02`, `BLD-API-02`).
 
+Restoring persisted state is passive: startup never automatically retries interrupted turns, resumes child conversations, or replays dispatched work. Explicit retry and resume use `/retry`, daemon `turn.retry`, and the `resume_subagent` tool where supported; see the [lifecycle guide](/guide/lifecycle) and [agent runtime configuration](/configuration/agent-runtime#recovery-and-explicit-retry).
+
 For details about when checkpoints are restored and saved during a normal shutdown, see the [lifecycle guide](/guide/lifecycle).
 
 ## Choose a preset

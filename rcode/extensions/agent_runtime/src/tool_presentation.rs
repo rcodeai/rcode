@@ -248,6 +248,34 @@ pub(crate) async fn publish_completed(scope: &Scope, presentation: ToolPresentat
     }
 }
 
+/// Best-effort running-presentation update publication; display failures never change execution.
+pub(crate) async fn publish_updated(scope: &Scope, presentation: ToolPresentation) {
+    if !has_valid_linkage(&presentation) {
+        tracing::warn!(
+            topic = topics::TOOL_PRESENTATION_UPDATED.name(),
+            "skipped tool presentation update with invalid linkage"
+        );
+        return;
+    }
+    if let Err(error) = scope
+        .event_bus()
+        .publish(
+            &topics::TOOL_PRESENTATION_UPDATED,
+            scope,
+            crate::SOURCE,
+            None,
+            presentation,
+        )
+        .await
+    {
+        tracing::warn!(
+            topic = topics::TOOL_PRESENTATION_UPDATED.name(),
+            %error,
+            "failed to publish tool presentation update"
+        );
+    }
+}
+
 /// Merges ordered root live snapshots with persisted root history without duplicate rows.
 ///
 /// Persisted order is authoritative for settled invocations; live-only invocations (including
@@ -292,7 +320,7 @@ pub(crate) fn merge_root_presentations(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rcode_protocol::TOOL_PRESENTATION_KEY;
+    use rcode_protocol::{TurnInterval, TurnMetricsTotals, TOOL_PRESENTATION_KEY};
 
     fn call(id: &str) -> ToolCallRequest {
         ToolCallRequest {
@@ -389,6 +417,48 @@ mod tests {
         live.retire(std::slice::from_ref(&handle));
         assert!(live.snapshots().is_empty());
         assert!(live.active_handle(&handle).is_none());
+    }
+
+    #[test]
+    fn turn_interval_is_live_only_and_never_enters_history_metadata() {
+        let session = SessionId::new("session");
+        let agent = AgentId::new("session.agent-0");
+        let call = call("interval-call");
+        let owner = ToolPresentationOwner::new(ToolPresentation::running(
+            session,
+            agent,
+            TurnId::new("turn"),
+            "exec-interval".to_string(),
+            None,
+            true,
+            &call,
+        ));
+        let result = ToolCallResult {
+            call_id: call.id.clone(),
+            name: call.name.clone(),
+            output: "done".to_string(),
+            is_error: false,
+            truncated: false,
+        };
+        let mut sealed = seal_invocation(&owner, ToolPresentationStatus::Succeeded, Some(&result))
+            .expect("sealed presentation");
+        sealed.turn_interval = Some(TurnInterval {
+            record_id: "record-interval".to_string(),
+            index: 0,
+            tool_execution_id: Some(sealed.execution_id.clone()),
+            duration_ms: 5,
+            completed_at_ms: 10,
+            totals: TurnMetricsTotals::default(),
+        });
+        let mut message = DialogMessage::tool_result(&result, 1);
+        write_presentation_metadata(&owner, Some(&sealed), &mut message);
+
+        let metadata = message
+            .extra
+            .get(TOOL_PRESENTATION_KEY)
+            .expect("presentation metadata");
+        assert!(metadata.get("turn_interval").is_none());
+        assert!(sealed.turn_interval.is_some());
     }
 
     #[test]

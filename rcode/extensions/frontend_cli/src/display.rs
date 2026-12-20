@@ -85,6 +85,19 @@ pub(crate) fn tool_display_title(presentation: &ToolPresentation) -> String {
         .unwrap_or_else(|| "tool".to_string())
 }
 
+#[cfg(feature = "tui")]
+pub(crate) fn tool_header_names(presentation: &ToolPresentation) -> (String, Option<String>) {
+    let title = single_line_display_text(&presentation.title);
+    let name = single_line_display_text(&presentation.name);
+    match (title, name) {
+        (Some(title), Some(name)) if title == name => (title, None),
+        (Some(title), Some(name)) => (title, Some(name)),
+        (Some(title), None) => (title, None),
+        (None, Some(name)) => (name, None),
+        (None, None) => ("tool".to_string(), None),
+    }
+}
+
 pub(crate) fn tool_display_summary(presentation: &ToolPresentation) -> Option<String> {
     let summary = single_line_display_text(&presentation.summary)?;
     let status = tool_status_label(presentation.status);
@@ -112,26 +125,6 @@ pub(crate) fn stream_preview_content(content: &str) -> (&str, bool) {
         start += 1;
     }
     (&content[start..], start > 0)
-}
-
-#[cfg(feature = "tui")]
-pub(crate) fn tool_presentation_header(presentation: &ToolPresentation) -> String {
-    let mut header = format!(
-        "[tool] {} · {}",
-        tool_display_title(presentation),
-        tool_status_label(presentation.status)
-    );
-    if let Some(summary) = tool_display_summary(presentation) {
-        header.push_str(" · ");
-        header.push_str(&summary);
-    }
-    if let Some(duration_ms) = presentation.duration_ms {
-        header.push_str(&format!(" · {duration_ms} ms"));
-    }
-    if presentation.truncated && presentation.mode != ToolPresentationMode::Reference {
-        header.push_str(" · truncated");
-    }
-    header
 }
 
 fn tool_preview_for_mode(presentation: &ToolPresentation) -> Option<String> {
@@ -635,6 +628,7 @@ mod tests {
             parent_execution_id: None,
             content: Some(content.to_string()),
             duration_ms: Some(4),
+            turn_interval: None,
         }
     }
 

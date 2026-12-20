@@ -10,10 +10,11 @@ use rcode_core::{CoreError, CoreResult};
 use rcode_protocol::child_history_prefix;
 use rcode_protocol::prompt_cache::SessionPromptCacheState;
 use rcode_protocol::{
-    session_metadata_keys, AgentId, ChildConversation, DialogMessage, ModelFieldPatch, ModelSpec,
-    SessionId, SessionLease, SessionMeta, SessionModelPatch, SessionPromptCache, SessionStore,
-    StoreDeleteOutcome, StoreModelPatchOutcome, TurnMetricsPage, TurnMetricsRecord,
-    TurnMetricsSummary, TurnMetricsTotals, TurnMetricsView, TURN_METRICS_PAGE_MAX_LIMIT,
+    session_metadata_keys, AgentId, AgentRecovery, ChildConversation, DialogMessage,
+    ModelFieldPatch, ModelSpec, SessionId, SessionLease, SessionMeta, SessionModelPatch,
+    SessionPromptCache, SessionStore, StoreDeleteOutcome, StoreModelPatchOutcome,
+    TurnMetricsPage, TurnMetricsRecord, TurnMetricsSummary, TurnMetricsTotals, TurnMetricsView,
+    TURN_METRICS_PAGE_MAX_LIMIT,
 };
 use crate::MAX_TURN_METRICS_RECORD_IDS;
 use std::collections::{HashMap, HashSet};
@@ -40,6 +41,7 @@ struct SessionSlot {
     messages: Mutex<HashMap<AgentId, Vec<DialogMessage>>>,
     turn_metrics: Mutex<Vec<TurnMetricsRecord>>,
     child_conversations: Mutex<HashMap<AgentId, ChildConversation>>,
+    recoveries: Mutex<HashMap<AgentId, AgentRecovery>>,
     prompt_cache: Mutex<SessionPromptCacheState>,
 }
 
@@ -49,6 +51,7 @@ pub(crate) struct FallbackSessionSnapshot {
     pub(crate) agents: Vec<(AgentId, Vec<DialogMessage>)>,
     pub(crate) turn_metrics: Vec<TurnMetricsRecord>,
     pub(crate) child_conversations: Vec<ChildConversation>,
+    pub(crate) recoveries: Vec<(AgentId, AgentRecovery)>,
 }
 
 /// Bounded, process-local session/message store used when no sibling storage extension exists.
@@ -115,6 +118,20 @@ impl InMemorySessionStore {
         Ok(children)
     }
 
+    /// Per-agent recovery records in ascending unique agent-ID order, read while the caller
+    /// retains this session's fallback lease (`AGT-API-08`, `PROTO-API-06`).
+    pub(crate) fn recoveries(
+        &self,
+        session_id: &SessionId,
+    ) -> CoreResult<Vec<(AgentId, AgentRecovery)>> {
+        let slot = self.slot(session_id)?;
+        let records: Vec<(AgentId, AgentRecovery)> = lock_or_recover(&slot.recoveries)
+            .iter()
+            .map(|(agent_id, recovery)| (agent_id.clone(), recovery.clone()))
+            .collect();
+        crate::recovery::sort_agent_recoveries(records)
+    }
+
     /// Atomically replaces the complete fallback session/message state (`AGT-API-08`).
     ///
     /// Each installed slot receives fresh message state; per-ID lease state remains independent.
@@ -130,6 +147,10 @@ impl InMemorySessionStore {
             for child in snapshot.child_conversations {
                 child_conversations.insert(child.child_agent_id.clone(), child);
             }
+            let mut recoveries = HashMap::with_capacity(snapshot.recoveries.len());
+            for (agent_id, recovery) in snapshot.recoveries {
+                recoveries.insert(agent_id, recovery);
+            }
             installed.insert(
                 snapshot.meta.session_id.clone(),
                 Arc::new(SessionSlot {
@@ -137,6 +158,7 @@ impl InMemorySessionStore {
                     messages: Mutex::new(messages),
                     turn_metrics: Mutex::new(snapshot.turn_metrics),
                     child_conversations: Mutex::new(child_conversations),
+                    recoveries: Mutex::new(recoveries),
                     prompt_cache: Mutex::new(SessionPromptCacheState::default()),
                 }),
             );
@@ -188,6 +210,7 @@ impl SessionStore for InMemorySessionStore {
                 messages: Mutex::new(HashMap::new()),
                 turn_metrics: Mutex::new(Vec::new()),
                 child_conversations: Mutex::new(HashMap::new()),
+                recoveries: Mutex::new(HashMap::new()),
                 prompt_cache: Mutex::new(SessionPromptCacheState::default()),
             }),
         );
@@ -307,6 +330,7 @@ impl SessionStore for InMemorySessionStore {
         lock_or_recover(&slot.messages).clear();
         lock_or_recover(&slot.turn_metrics).clear();
         lock_or_recover(&slot.child_conversations).clear();
+        lock_or_recover(&slot.recoveries).clear();
         *lock_or_recover(&slot.prompt_cache) = SessionPromptCacheState::default();
         Ok(StoreDeleteOutcome::Deleted)
     }
@@ -479,6 +503,9 @@ impl SessionLease for InMemorySessionLease {
     }
     async fn record_turn_metrics(&self, record: &TurnMetricsRecord) -> CoreResult<bool> {
         self.with_active(|| {
+            record.validate_intervals().map_err(|_| {
+                external("turn metrics intervals are invalid".to_string())
+            })?;
             let mut records = lock_or_recover(&self.slot.turn_metrics);
             if records
                 .iter()
@@ -639,6 +666,53 @@ impl SessionLease for InMemorySessionLease {
         })
     }
 
+    /// Loads one agent's recovery record under the bound lease; missing and unsupported return
+    /// `None` (`PROTO-API-06`). Never forks recovery data.
+    async fn load_agent_recovery(
+        &self,
+        agent_id: &AgentId,
+    ) -> CoreResult<Option<AgentRecovery>> {
+        self.with_active(|| {
+            let recovery = lock_or_recover(&self.slot.recoveries)
+                .get(agent_id)
+                .cloned();
+            if let Some(record) = &recovery {
+                if crate::recovery::validate_agent_recovery(
+                    record,
+                    &self.session_id,
+                    agent_id,
+                )
+                .is_err()
+                {
+                    return Err(external("agent recovery record is invalid".to_string()));
+                }
+            }
+            Ok(recovery)
+        })
+    }
+
+    /// Atomically replaces one agent's recovery record under the bound lease (`PROTO-API-06`).
+    async fn store_agent_recovery(
+        &self,
+        agent_id: &AgentId,
+        recovery: &AgentRecovery,
+    ) -> CoreResult<bool> {
+        self.with_active(|| {
+            if crate::recovery::validate_agent_recovery(
+                recovery,
+                &self.session_id,
+                agent_id,
+            )
+            .is_err()
+            {
+                return Err(external("agent recovery record is invalid".to_string()));
+            }
+            lock_or_recover(&self.slot.recoveries)
+                .insert(agent_id.clone(), recovery.clone());
+            Ok(true)
+        })
+    }
+
     async fn release(&self) -> CoreResult<()> {
         drop(lock_or_recover(&self.gate).take());
         Ok(())
@@ -692,6 +766,7 @@ mod tests {
                 stream_output: None,
                 request_output: None,
             },
+            intervals: Vec::new(),
         }
     }
     fn external_identity(error: &CoreError) -> &str {
@@ -1315,6 +1390,7 @@ mod tests {
             messages: Mutex::new(HashMap::new()),
             turn_metrics: Mutex::new(Vec::new()),
             child_conversations: Mutex::new(HashMap::new()),
+            recoveries: Mutex::new(HashMap::new()),
             prompt_cache: Mutex::new(SessionPromptCacheState::default()),
         });
         let lease = Arc::new(InMemorySessionLease {
@@ -1589,6 +1665,9 @@ mod tests {
             child_conversations: store
                 .child_conversations(&session_id)
                 .expect("snapshot children"),
+            recoveries: store
+                .recoveries(&session_id)
+                .expect("snapshot recoveries"),
         };
         lease.release().await.expect("release before restore");
 

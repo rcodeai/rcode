@@ -41,6 +41,14 @@ History appends establish the physical per-agent pending marker before mutation 
 
 Turn-metrics and child-registration appends use their journal-specific rollback and error paths, including their rollback steps; Windows parent-directory sync calls are waived there as well. Their rollback and marker treatment differ from history appends.
 
+## Recovery state and crash durability
+
+Both backends store per-agent recovery state under the live session lease, separately from message histories and prompt-cache metadata. JSONL keeps it in `agents/<agent_id>.recovery.json` and replaces it atomically; recovery state is never forked, is removed with its session, and rejects malformed records, wrong identities, and unresolved history append markers.
+
+Stored recovery state lets an explicit input-free retry continue the latest interrupted request, but it is not authority and never triggers work on its own. Missing records never make a request retryable, and a failed recovery write fails closed. Retry after a process restart requires verified strong durability: JSONL must have `fsync_on_append = true` when the record is written and loaded, and the platform must durably order atomic replacement (Unix). A later switch to `fsync_on_append = true` does not upgrade an earlier weak or legacy record. On Windows, ordinary-user APIs do not guarantee replacement ordering, so retry after restart remains disabled even with `fsync_on_append = true`. After a restart, weak or unverified records preserve recoverable state for explicit resume where available but reject input-free retry as unverified freshness. A retry in the same running process can still proceed for the latest proven interruption at a committed safe boundary, such as a settled cancellation or model request failure, provided recovery persisted a retryable interruption with remaining budget. A timeout is not proof by itself when a model or tool effect remains in flight or unproven, and ambiguous or unsafe phases are rejected; the restart limitations above apply once the process has lost that in-memory record. `memory` storage is process-local and does not survive restart; a restored Memory or fallback checkpoint record has retry freshness cleared, and older checkpoint generations carry no recovery evidence.
+
+An unresolved `agents/<agent_id>.jsonl.pending` marker makes that agent's history and recovery operations fail closed; rcode does not remove the marker, repair raw history, or infer whether an append committed. See the Windows append limitations above for platform directory-sync limits.
+
 ## TOML examples
 
 ### Override retention in the chatbot or daemon preset

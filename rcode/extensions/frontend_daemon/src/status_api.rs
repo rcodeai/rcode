@@ -120,6 +120,7 @@ pub(crate) async fn turn_status_get(
     scope: &Scope,
     session_id: &SessionId,
     record_id: String,
+    interval_index: Option<u32>,
 ) -> CoreResult<Value> {
     let config = scope.config();
     let template = selected_turn_template(&config)
@@ -136,21 +137,14 @@ pub(crate) async fn turn_status_get(
         .ok_or_else(|| fixed_error(STATUS_TARGET_NOT_LIVE))?;
     let initial_scope_id = initial_status.scope_id;
 
-    let record_ids = [record_id];
     let metrics_result = controller
-        .load_turn_metrics_by_record_ids(session_id, &record_ids)
+        .load_turn_status(session_id, &record_id, interval_index)
         .await;
     ensure_same_scope(&*controller, session_id, initial_scope_id).await?;
-    let mut metrics = metrics_result
+    let view = metrics_result
         .map_err(|_| fixed_error(TURN_METRICS_UNAVAILABLE))?
         .ok_or_else(|| fixed_error(TURN_METRICS_UNAVAILABLE))?;
-    if metrics.len() != 1 {
-        return Err(fixed_error(TURN_METRICS_UNAVAILABLE));
-    }
-    let view = metrics
-        .pop()
-        .ok_or_else(|| fixed_error(TURN_METRICS_UNAVAILABLE))?;
-    if view.record.record_id != record_ids[0] {
+    if view.record.record_id != record_id || !view.record.intervals.is_empty() {
         return Err(fixed_error(TURN_METRICS_UNAVAILABLE));
     }
 

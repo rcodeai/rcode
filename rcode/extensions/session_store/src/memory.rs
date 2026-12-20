@@ -13,15 +13,16 @@
 use crate::common::{
     data_error, duplicate_session, model_metadata_is_valid, patch_session_model_meta,
     prune_messages, released, released_lease, sort_sessions, unknown_session,
+    validate_recovery_record,
 };
 use crate::id;
 use crate::locks::KeyedLocks;
 use crate::runtime::StoreRuntime;
 use rcode_core::CoreResult;
 use rcode_protocol::{
-    child_history_prefix, AgentId, ChildConversation, DialogMessage, SessionId, SessionLease,
-    SessionMeta, SessionModelPatch, StoreDeleteOutcome, StoreModelPatchOutcome, TurnMetricsPage,
-    TurnMetricsRecord, TurnMetricsSummary, TurnMetricsTotals, TurnMetricsView,
+    child_history_prefix, AgentId, AgentRecovery, ChildConversation, DialogMessage, SessionId,
+    SessionLease, SessionMeta, SessionModelPatch, StoreDeleteOutcome, StoreModelPatchOutcome,
+    TurnMetricsPage, TurnMetricsRecord, TurnMetricsSummary, TurnMetricsTotals, TurnMetricsView,
     TURN_METRICS_PAGE_MAX_LIMIT,
 };
 use rcode_protocol::prompt_cache::{
@@ -50,6 +51,8 @@ pub(crate) struct MemorySessionState {
     pub(crate) turn_metrics: Vec<TurnMetricsRecord>,
     /// Sorted ascending by child `AgentId` and unique.
     pub(crate) child_conversations: Vec<ChildConversation>,
+    /// Sorted ascending by `AgentId` and unique (`STR-API-03`, `STR-API-06`).
+    pub(crate) recovery_records: Vec<(AgentId, AgentRecovery)>,
 }
 
 /// One agent context inside a [`MemorySessionState`] (`STR-API-06`).
@@ -64,6 +67,7 @@ struct MemorySession {
     contexts: Mutex<HashMap<AgentId, Arc<Mutex<Vec<DialogMessage>>>>>,
     turn_metrics: Mutex<Vec<TurnMetricsRecord>>,
     child_conversations: Mutex<HashMap<AgentId, ChildConversation>>,
+    recovery: Mutex<HashMap<AgentId, AgentRecovery>>,
     prompt_cache: Mutex<SessionPromptCacheState>,
 }
 
@@ -74,6 +78,7 @@ impl MemorySession {
             contexts: Mutex::new(HashMap::new()),
             turn_metrics: Mutex::new(Vec::new()),
             child_conversations: Mutex::new(HashMap::new()),
+            recovery: Mutex::new(HashMap::new()),
             prompt_cache: Mutex::new(SessionPromptCacheState::default()),
         }
     }
@@ -88,11 +93,21 @@ impl MemorySession {
             .into_iter()
             .map(|conversation| (conversation.child_agent_id.clone(), conversation))
             .collect();
+        // Restored process-local recovery records preserve effective settings, inbox state and
+        // shared-artifact references, but restored freshness can never authorize retry.
+        let recovery = state
+            .recovery_records
+            .into_iter()
+            .map(|(agent_id, record)| {
+                (agent_id, crate::common::invalidate_restored_recovery(record))
+            })
+            .collect();
         Self {
             meta: Mutex::new(state.meta),
             contexts: Mutex::new(contexts),
             turn_metrics: Mutex::new(state.turn_metrics),
             child_conversations: Mutex::new(child_conversations),
+            recovery: Mutex::new(recovery),
             prompt_cache: Mutex::new(SessionPromptCacheState::default()),
         }
     }
@@ -119,11 +134,17 @@ impl MemorySession {
         child_conversations.sort_by(|left, right| {
             left.child_agent_id.0.cmp(&right.child_agent_id.0)
         });
+        let mut recovery_records = crate::locks::lock_or_recover(&self.recovery)
+            .iter()
+            .map(|(agent_id, record)| (agent_id.clone(), record.clone()))
+            .collect::<Vec<_>>();
+        recovery_records.sort_by(|left, right| left.0 .0.cmp(&right.0 .0));
         MemorySessionState {
             meta: self.meta(),
             agents,
             turn_metrics: crate::locks::lock_or_recover(&self.turn_metrics).clone(),
             child_conversations,
+            recovery_records,
         }
     }
 
@@ -445,6 +466,9 @@ impl SessionLease for MemorySessionLease {
     async fn record_turn_metrics(&self, record: &TurnMetricsRecord) -> CoreResult<bool> {
         let _state = self.open().await?;
         id::validate_agent_id(&record.agent_id)?;
+        if record.validate_intervals().is_err() {
+            return Err(data_error("turn metrics intervals are invalid"));
+        }
         let session = self.store.session(&self.session_id)?;
         let mut records = crate::locks::lock_or_recover(&session.turn_metrics);
         if records.iter().any(|existing| existing.record_id == record.record_id) {
@@ -643,6 +667,40 @@ impl SessionLease for MemorySessionLease {
         Ok(true)
     }
 
+    // Spec: PROTO-API-06, STR-API-03
+    async fn load_agent_recovery(
+        &self,
+        agent_id: &AgentId,
+    ) -> CoreResult<Option<AgentRecovery>> {
+        let _state = self.open().await?;
+        id::validate_agent_id(agent_id)?;
+        let session = self.store.session(&self.session_id)?;
+        let record = crate::locks::lock_or_recover(&session.recovery)
+            .get(agent_id)
+            .cloned();
+        match record {
+            Some(record) => {
+                validate_recovery_record(&self.session_id, agent_id, &record)?;
+                Ok(Some(record))
+            }
+            None => Ok(None),
+        }
+    }
+
+    // Spec: PROTO-API-06, STR-API-03
+    async fn store_agent_recovery(
+        &self,
+        agent_id: &AgentId,
+        recovery: &AgentRecovery,
+    ) -> CoreResult<bool> {
+        let _state = self.open().await?;
+        id::validate_agent_id(agent_id)?;
+        validate_recovery_record(&self.session_id, agent_id, recovery)?;
+        let session = self.store.session(&self.session_id)?;
+        let mut records = crate::locks::lock_or_recover(&session.recovery);
+        records.insert(agent_id.clone(), recovery.clone());
+        Ok(true)
+    }
 
     async fn release(&self) -> CoreResult<()> {
         let mut state = self.state.write().await;

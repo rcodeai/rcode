@@ -1181,7 +1181,12 @@ struct ToolViewParams {
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct TurnStatusParams { session_id: SessionId, record_id: String }
+struct TurnStatusParams {
+    session_id: SessionId,
+    record_id: String,
+    #[serde(default, deserialize_with = "deserialize_present")]
+    interval_index: Option<u32>,
+}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CreateParams { #[serde(default)] title: Option<String>, #[serde(default)] metadata: BTreeMap<String, String>, #[serde(default)] directory: Option<String> }
@@ -1194,6 +1199,9 @@ struct DeleteParams { session_id: SessionId, confirm: bool }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SubmitParams { session_id: SessionId, input: String }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RetryParams { session_id: SessionId }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CancelParams { session_id: SessionId, #[serde(default)] turn_id: Option<TurnId> }
@@ -1223,6 +1231,14 @@ struct ModelProviderParams {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct MetricsParams { session_id: SessionId, #[serde(default)] after_record_id: Option<String>, #[serde(default)] limit: Option<usize> }
+
+fn deserialize_present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
+}
 
 fn deserialize_double_option<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
 where D: serde::Deserializer<'de>, T: Deserialize<'de> {
@@ -1448,6 +1464,16 @@ async fn dispatch(
                 Err(error) => Err(action_error(&operation_id, error)),
             }
         }
+        "turn.retry" => {
+            let RetryParams { session_id } = fixed_params(params)?;
+            let controller = session_controller(scope)?;
+            let (operation_id, operation) = operation_context(scope, state.source)?;
+            let turn_id = next_turn_id();
+            match controller.retry_turn(operation, &session_id, turn_id, SOURCE_FRONTEND.to_string()).await {
+                Ok(result) => operation_result_value(&result),
+                Err(error) => Err(action_error(&operation_id, error)),
+            }
+        }
         "turn.cancel" => {
             let CancelParams { session_id, turn_id } = fixed_params(params)?;
             let controller = session_controller(scope)?;
@@ -1464,8 +1490,8 @@ async fn dispatch(
         "session.tools.view" => session_tools_view(scope, params).await,
         "status.turn.get" => {
             if id.is_none() { return Ok(Value::Null); }
-            let TurnStatusParams { session_id, record_id } = fixed_params(params)?;
-            let result = status_api::turn_status_get(scope, &session_id, record_id).await.map_err(|_| fixed_value_error())?;
+            let TurnStatusParams { session_id, record_id, interval_index } = fixed_params(params)?;
+            let result = status_api::turn_status_get(scope, &session_id, record_id, interval_index).await.map_err(|_| fixed_value_error())?;
             check_serialized_size(&result, MAX_TURN_STATUS_RESPONSE_BYTES)?;
             Ok(result)
         }

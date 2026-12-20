@@ -9,6 +9,7 @@
 use crate::execution_metrics::{ExecutionMetrics, EXECUTION_METRICS};
 use crate::lease::SESSION_LEASE;
 use crate::prompt_cache::PromptCacheExecution;
+use crate::recovery::{self, ChildLaunchParams, LoadedChildRecovery};
 use crate::runtime::{RuntimeCore, RuntimeServiceBinding};
 use crate::settlement::{
     current_batch_call_ids, install_execution_state, SettlementRegistry,
@@ -21,13 +22,13 @@ use rcode_protocol::hooks;
 use rcode_protocol::keys;
 use rcode_protocol::topics;
 use rcode_protocol::{
-    ActivityStatus, AgentContextState, AgentId, AgentMailbox, ChildConversation,
-    ChildDisplayEvent, ContextMode, ModelSpec, OperationId, OperationMessage, OperationSource,
-    SessionId, SessionModelConfig, SubagentCompletedEvent, SubagentResult,
-    SubagentResultHookPayload, SubagentRoleInfo, SubagentSpawnHookPayload, SubagentSpawner,
-    SubagentSpec, ToolFeedback, ToolPresentationHandle, ToolPresentationStatus,
-    TurnCompletionStatus, TurnId,
-    TurnMetricsRecord, TurnMetricsView, TurnState, WorkspacePolicy, validate_tool_history,
+    validate_tool_history, ActivityStatus, AgentContextState, AgentId, AgentLaunchKind,
+    AgentMailbox, ChildConversation, ChildDisplayEvent, ContextMode,
+    ModelSpec, OperationId, OperationMessage, OperationSource, SessionId, SessionModelConfig,
+    SubagentCompletedEvent, SubagentResult, SubagentResultHookPayload, SubagentRoleInfo,
+    SubagentResume, SubagentSpawnHookPayload, SubagentSpawner, SubagentSpec, ToolFeedback,
+    ToolPresentationHandle, ToolPresentationHints, ToolPresentationStatus, TurnCompletionStatus,
+    TurnId, TurnMetricsRecord, TurnMetricsView, TurnState, WorkspacePolicy,
 };
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -56,7 +57,12 @@ impl SubagentSpawner for RuntimeServiceBinding {
     ) -> CoreResult<SubagentResult> {
         let runtime = self.upgrade_runtime()?;
         runtime
-            .spawn_subagent(parent_scope, captured_policy, spec)
+            .spawn_subagent(
+                parent_scope,
+                captured_policy,
+                spec,
+                AgentLaunchKind::Direct,
+            )
             .await
     }
 
@@ -69,7 +75,85 @@ impl SubagentSpawner for RuntimeServiceBinding {
     ) -> CoreResult<SubagentResult> {
         let runtime = self.upgrade_runtime()?;
         runtime
-            .spawn_subagent_presented(parent_scope, captured_policy, spec, presentation)
+            .spawn_subagent_presented(
+                parent_scope,
+                captured_policy,
+                spec,
+                presentation,
+                AgentLaunchKind::Direct,
+            )
+            .await
+    }
+
+    async fn run_builtin_subagent(
+        &self,
+        parent_scope: &Scope,
+        captured_policy: Option<&WorkspacePolicy>,
+        spec: SubagentSpec,
+    ) -> CoreResult<SubagentResult> {
+        let runtime = self.upgrade_runtime()?;
+        runtime
+            .spawn_subagent(
+                parent_scope,
+                captured_policy,
+                spec,
+                AgentLaunchKind::Builtin,
+            )
+            .await
+    }
+
+    async fn run_builtin_subagent_presented(
+        &self,
+        parent_scope: &Scope,
+        captured_policy: Option<&WorkspacePolicy>,
+        spec: SubagentSpec,
+        presentation: ToolPresentationHandle,
+    ) -> CoreResult<SubagentResult> {
+        let runtime = self.upgrade_runtime()?;
+        runtime
+            .spawn_subagent_presented(
+                parent_scope,
+                captured_policy,
+                spec,
+                presentation,
+                AgentLaunchKind::Builtin,
+            )
+            .await
+    }
+
+    async fn run_custom_subagent(
+        &self,
+        parent_scope: &Scope,
+        captured_policy: Option<&WorkspacePolicy>,
+        spec: SubagentSpec,
+    ) -> CoreResult<SubagentResult> {
+        let runtime = self.upgrade_runtime()?;
+        runtime
+            .spawn_subagent(
+                parent_scope,
+                captured_policy,
+                spec,
+                AgentLaunchKind::Custom,
+            )
+            .await
+    }
+
+    async fn run_custom_subagent_presented(
+        &self,
+        parent_scope: &Scope,
+        captured_policy: Option<&WorkspacePolicy>,
+        spec: SubagentSpec,
+        presentation: ToolPresentationHandle,
+    ) -> CoreResult<SubagentResult> {
+        let runtime = self.upgrade_runtime()?;
+        runtime
+            .spawn_subagent_presented(
+                parent_scope,
+                captured_policy,
+                spec,
+                presentation,
+                AgentLaunchKind::Custom,
+            )
             .await
     }
 
@@ -81,7 +165,12 @@ impl SubagentSpawner for RuntimeServiceBinding {
     ) -> CoreResult<Vec<SubagentResult>> {
         let runtime = self.upgrade_runtime()?;
         let runs = specs.into_iter().map(|spec| {
-            runtime.spawn_subagent(parent_scope, captured_policy, spec)
+            runtime.spawn_subagent(
+                parent_scope,
+                captured_policy,
+                spec,
+                AgentLaunchKind::Direct,
+            )
         });
         let results = futures_util::future::join_all(runs).await;
         let mut collected = Vec::with_capacity(results.len());
@@ -89,6 +178,31 @@ impl SubagentSpawner for RuntimeServiceBinding {
             collected.push(result?);
         }
         Ok(collected)
+    }
+
+    async fn resume_subagent(
+        &self,
+        parent_scope: &Scope,
+        captured_policy: Option<&WorkspacePolicy>,
+        resume: SubagentResume,
+    ) -> CoreResult<SubagentResult> {
+        let runtime = self.upgrade_runtime()?;
+        runtime
+            .resume_subagent(parent_scope, captured_policy, resume, None)
+            .await
+    }
+
+    async fn resume_subagent_presented(
+        &self,
+        parent_scope: &Scope,
+        captured_policy: Option<&WorkspacePolicy>,
+        resume: SubagentResume,
+        presentation: ToolPresentationHandle,
+    ) -> CoreResult<SubagentResult> {
+        let runtime = self.upgrade_runtime()?;
+        runtime
+            .resume_subagent(parent_scope, captured_policy, resume, Some(presentation))
+            .await
     }
 }
 
@@ -188,9 +302,16 @@ impl RuntimeCore {
         parent_scope: &Scope,
         captured_policy: Option<&WorkspacePolicy>,
         spec: SubagentSpec,
+        launch_kind: AgentLaunchKind,
     ) -> CoreResult<SubagentResult> {
-        self.spawn_subagent_with_presentation(parent_scope, captured_policy, spec, None)
-            .await
+        self.spawn_subagent_with_presentation(
+            parent_scope,
+            captured_policy,
+            spec,
+            None,
+            launch_kind,
+        )
+        .await
     }
 
     async fn spawn_subagent_presented(
@@ -199,12 +320,14 @@ impl RuntimeCore {
         captured_policy: Option<&WorkspacePolicy>,
         spec: SubagentSpec,
         presentation: ToolPresentationHandle,
+        launch_kind: AgentLaunchKind,
     ) -> CoreResult<SubagentResult> {
         self.spawn_subagent_with_presentation(
             parent_scope,
             captured_policy,
             spec,
             Some(presentation),
+            launch_kind,
         )
         .await
     }
@@ -215,8 +338,14 @@ impl RuntimeCore {
         captured_policy: Option<&WorkspacePolicy>,
         spec: SubagentSpec,
         presentation: Option<ToolPresentationHandle>,
+        launch_kind: AgentLaunchKind,
     ) -> CoreResult<SubagentResult> {
         let _admission = self.admit_subagent_work()?;
+        if matches!(launch_kind, AgentLaunchKind::Root) {
+            return Err(CoreError::Config(
+                "subagent launch kind must be builtin, custom, or direct".to_string(),
+            ));
+        }
 
         let parent = parent_scope
             .get_inherited(&keys::AGENT_CONTEXT)?
@@ -262,14 +391,6 @@ impl RuntimeCore {
                 )
             })?;
 
-        if let Some(child_agent_id) = spec.resume_agent_id.as_ref() {
-            if child_agent_id == &session.agent_id || child_agent_id == &parent.agent_id {
-                return Err(CoreError::Config(
-                    "subagent resume target cannot be the root or invoking agent".to_string(),
-                ));
-            }
-        }
-
         let child_depth = parent.depth.checked_add(1).ok_or(CoreError::LimitExceeded {
             resource: "subagent_depth".to_string(),
             limit: config.max_subagent_depth as usize,
@@ -281,8 +402,22 @@ impl RuntimeCore {
             });
         }
 
+        let child_agent_id = AgentId::new(format!("agent-{}", Uuid::new_v4()));
+        let claim = ChildExecutionClaim::acquire(&session, child_agent_id.clone())?;
+        // Persist the trusted launch kind before any hook can observe or mutate the request.
+        recovery::reserve_child_launch(
+            &lease,
+            &parent.session_id,
+            &child_agent_id,
+            &parent.agent_id,
+            child_depth,
+            spec.context_mode,
+            spec.role.clone(),
+            launch_kind,
+        )
+        .await?;
+
         // FailFast gate: hooks may narrow the request or deny the spawn cleanly.
-        let requested_resume_id = spec.resume_agent_id.clone();
         let mut spawn_payload = SubagentSpawnHookPayload {
             request: spec,
             deny_reason: None,
@@ -305,7 +440,6 @@ impl RuntimeCore {
             }
             Err(error) => return Err(error),
         };
-        spec.resume_agent_id = requested_resume_id.clone();
         // Spec: AGT-API-05, AGT-ACC-16
         let role_config = match spec.role.as_deref() {
             None => None,
@@ -319,47 +453,7 @@ impl RuntimeCore {
                 CoreError::Config(format!("unknown subagent role '{role_name}'"))
             })?),
         };
-        if let Some(child_agent_id) = &requested_resume_id {
-            let child = lease
-                .load_child_conversation(child_agent_id)
-                .await?
-                .ok_or_else(|| CoreError::Config("subagent is not registered".to_string()))?;
-            if child.child_agent_id != *child_agent_id
-                || child.parent_agent_id != parent.agent_id
-                || child.role != spec.role
-                || child.context_mode != spec.context_mode
-            {
-                return Err(CoreError::Config(
-                    "subagent resume authorization failed".to_string(),
-                ));
-            }
-        }
-        let child_agent_id = requested_resume_id
-            .clone()
-            .unwrap_or_else(|| AgentId::new(format!("agent-{}", Uuid::new_v4())));
-        let claim = ChildExecutionClaim::acquire(&session, child_agent_id.clone())?;
-        let turn_id = TurnId::new(format!("turn-{}", Uuid::new_v4()));
-        let display_guard = session.child_displays.begin(
-            child_agent_id.clone(),
-            Some(task_summary(&spec.task)),
-            turn_id.clone(),
-            None,
-            &[],
-            false,
-        );
-
-        let settlement = parent_scope
-            .service::<SettlementRegistry>()
-            .ok_or_else(|| {
-                CoreError::Config(
-                    "subagent spawn requires the turn's settlement registry".to_string(),
-                )
-            })?;
-        settlement.settle_agent(&child_agent_id).await?;
-        if requested_resume_id.is_some() {
-            let retained_history = lease.load_messages(&child_agent_id).await?;
-            validate_tool_history(&retained_history).map_err(continuation_error)?;
-        }
+        let registered_title = spec.name.clone().filter(|name| !name.trim().is_empty());
         let inherits_session_model =
             spec.role.as_deref() == Some("task") && config.subagent_roles.is_empty();
         let session_model = if inherits_session_model {
@@ -456,6 +550,424 @@ impl RuntimeCore {
             },
         };
 
+        let child_context = AgentContextState {
+            session_id: parent.session_id.clone(),
+            agent_id: child_agent_id.clone(),
+            parent_agent_id: Some(parent.agent_id.clone()),
+            depth: child_depth,
+            context_mode: spec.context_mode,
+            role: spec.role.clone(),
+            allowed_tools: allowed_tools.clone(),
+        };
+        let child_mailbox = Arc::new(AgentMailbox::new(config.mailbox_capacity));
+        let params = ChildLaunchParams {
+            kind: launch_kind,
+            parent_agent_id: parent.agent_id.clone(),
+            depth: child_depth,
+            context_mode: spec.context_mode,
+            role: spec.role.clone(),
+            system_prompt: system_prompt.clone(),
+            candidates: candidates.clone(),
+            temperature,
+            max_tokens,
+            request_timeout_ms: config.request_timeout_ms,
+            max_retries: config.max_retries,
+            tool_batch_timeout_ms: config.tool_batch_timeout_ms,
+            allowed_tools: allowed_tools.clone(),
+            max_iterations,
+            timeout_ms: spec.timeout_ms,
+            workspace_policy: child_policy.clone(),
+        };
+
+        let request = ChildRunRequest {
+            child_agent_id,
+            child_depth,
+            child_context,
+            child_policy,
+            child_mailbox,
+            task: Some(spec.task),
+            candidates,
+            max_iterations,
+            temperature,
+            max_tokens,
+            system_prompt,
+            timeout_ms: spec.timeout_ms,
+            title: registered_title,
+            presentation,
+            parent_tool_execution_id,
+            operation_id,
+            source,
+            record_resume_recency: false,
+            restored_artifacts: None,
+            fresh_params: Some(params),
+            limits: recovery::EffectiveExecutionLimits::from_config(&config),
+            config,
+        };
+        self.run_child(parent_scope, &parent, &session, &lease, claim, request)
+            .await
+    }
+
+    async fn resume_subagent(
+        &self,
+        parent_scope: &Scope,
+        captured_policy: Option<&WorkspacePolicy>,
+        resume: SubagentResume,
+        presentation: Option<ToolPresentationHandle>,
+    ) -> CoreResult<SubagentResult> {
+        let _admission = self.admit_subagent_work()?;
+
+        let parent = parent_scope
+            .get_inherited(&keys::AGENT_CONTEXT)?
+            .ok_or_else(|| {
+                CoreError::Config(
+                    "subagent resume requires an inherited agent context scope".to_string(),
+                )
+            })?;
+        let operation_context = parent_scope.service::<TurnOperationContext>();
+        let (operation_id, source) = operation_context
+            .map(|context| (context.operation_id.clone(), context.source))
+            .unwrap_or((None, OperationSource::Internal));
+        let session = {
+            let sessions = lock_or_recover(&self.sessions);
+            sessions.get(&parent.session_id).cloned().ok_or_else(|| {
+                CoreError::Config(format!(
+                    "subagent resume rejected: session '{}' is not active",
+                    parent.session_id.0
+                ))
+            })?
+        };
+        let presentation = match presentation {
+            Some(candidate) => Some(self.validate_presented_launch(
+                parent_scope,
+                &parent,
+                &session,
+                candidate,
+            )?),
+            None => None,
+        };
+        let parent_tool_execution_id = presentation
+            .as_ref()
+            .map(|handle| handle.snapshot().execution_id)
+            .filter(|execution_id| !execution_id.is_empty());
+        let config = self.read_config_snapshot(&parent_scope.config())?;
+        let lease = parent_scope
+            .get_inherited(&SESSION_LEASE)?
+            .ok_or_else(|| {
+                CoreError::Config(
+                    "subagent resume requires an active turn session lease".to_string(),
+                )
+            })?;
+
+        if resume.agent_id == session.agent_id || resume.agent_id == parent.agent_id {
+            return Err(CoreError::Config(
+                "subagent resume target cannot be the root or invoking agent".to_string(),
+            ));
+        }
+        let child_depth = parent.depth.checked_add(1).ok_or(CoreError::LimitExceeded {
+            resource: "subagent_depth".to_string(),
+            limit: config.max_subagent_depth as usize,
+        })?;
+        if child_depth > config.max_subagent_depth {
+            return Err(CoreError::LimitExceeded {
+                resource: "subagent_depth".to_string(),
+                limit: config.max_subagent_depth as usize,
+            });
+        }
+
+        let registration = lease
+            .load_child_conversation(&resume.agent_id)
+            .await?
+            .ok_or_else(|| CoreError::Config("subagent is not registered".to_string()))?;
+        if registration.child_agent_id != resume.agent_id
+            || registration.parent_agent_id != parent.agent_id
+        {
+            return Err(CoreError::Config(
+                "subagent resume authorization failed".to_string(),
+            ));
+        }
+        let claim = ChildExecutionClaim::acquire(&session, resume.agent_id.clone())?;
+        // Drain the prior execution's subtree under the claim before reloading history or state.
+        parent_scope
+            .service::<SettlementRegistry>()
+            .ok_or_else(|| {
+                CoreError::Config(
+                    "subagent resume requires the turn's settlement registry".to_string(),
+                )
+            })?
+            .settle_agent(&resume.agent_id)
+            .await?;
+
+        let loaded = recovery::load_child_recovery(
+            &lease,
+            &parent.session_id,
+            &resume.agent_id,
+        )
+        .await?
+        .ok_or_else(|| {
+            CoreError::Config(
+                "subagent recovery record is missing its launch kind or ceilings".to_string(),
+            )
+        })?;
+        let LoadedChildRecovery {
+            record,
+            params,
+            mailbox,
+            shared_artifacts,
+        } = loaded;
+        if !resume.allows_launch_kind(record.launch_kind)
+            || record.parent_agent_id.as_ref() != Some(&parent.agent_id)
+            || record.depth != child_depth
+            || record.role != registration.role
+            || record.context_mode != registration.context_mode
+            || params.kind != record.launch_kind
+            || params.parent_agent_id != parent.agent_id
+            || params.depth != child_depth
+            || params.role != registration.role
+            || params.context_mode != registration.context_mode
+        {
+            return Err(CoreError::Config(
+                "subagent resume authorization failed".to_string(),
+            ));
+        }
+
+        // Spec: AGT-API-05, AGT-ACC-16
+        let role_config = match registration.role.as_deref() {
+            None => None,
+            Some("task") if config.subagent_roles.is_empty() => None,
+            Some(role_name) if config.subagent_roles.is_empty() => {
+                return Err(CoreError::Config(format!(
+                    "unknown subagent role '{role_name}'; only 'task' is available"
+                )))
+            }
+            Some(role_name) => Some(config.subagent_roles.get(role_name).ok_or_else(|| {
+                CoreError::Config(format!("unknown subagent role '{role_name}'"))
+            })?),
+        };
+
+        let retained_history = lease.load_messages(&resume.agent_id).await?;
+        validate_tool_history(&retained_history).map_err(continuation_error)?;
+        // An input-free retry must match the committed history exactly. An explicit new task may
+        // continue a settled paired history that advanced after the last recorded boundary (for
+        // example, cancellation settlement appended validated results or ordered unknown outcomes
+        // after the child future was dropped); its recorded binding must remain an exact prefix.
+        let history_matches = if resume.task.is_some() {
+            let recorded_count = usize::try_from(record.history_binding.message_count)
+                .map_err(|_| CoreError::Config("subagent resume history mismatch".to_string()))?;
+            recorded_count <= retained_history.len()
+                && record.history_binding
+                    == recovery::history_binding(&retained_history[..recorded_count])?
+        } else {
+            record.history_binding == recovery::history_binding(&retained_history)?
+        };
+        if !history_matches {
+            return Err(CoreError::Config(
+                "subagent resume history mismatch".to_string(),
+            ));
+        }
+
+        // Current parent restrictions intersected with the recorded original ceilings.
+        let mut allowed_tools = intersect_tool_allowlists(
+            parent.allowed_tools.as_deref(),
+            params.allowed_tools.as_deref(),
+        );
+        if let Some(role) = role_config {
+            allowed_tools = intersect_tool_allowlists(
+                allowed_tools.as_deref(),
+                role.allowed_tools.as_deref(),
+            );
+        }
+        let child_policy = match captured_policy {
+            Some(policy) => {
+                resume_child_workspace_policy(policy, params.workspace_policy.as_ref())?
+            }
+            None => match parent_scope.get_inherited(&keys::WORKSPACE_POLICY)? {
+                Some(policy) => {
+                    resume_child_workspace_policy(&policy, params.workspace_policy.as_ref())?
+                }
+                None => params.workspace_policy.clone(),
+            },
+        };
+        if params.candidates.is_empty() {
+            return Err(CoreError::Config(
+                "subagent recovery has no model candidates".to_string(),
+            ));
+        }
+        let child_mailbox = Arc::new(AgentMailbox::from_snapshot(&mailbox)?);
+        let restored_artifacts = match parent_scope.get_inherited(&keys::SHARED_ARTIFACTS)? {
+            Some(session_artifacts) => {
+                recovery::reconcile_shared_artifacts(
+                    &session_artifacts,
+                    &shared_artifacts,
+                )?;
+                None
+            }
+            None => Some(Arc::new(shared_artifacts.restore()?)),
+        };
+
+        // Consume old eligibility before any hook or new side effect.
+        if resume.task.is_some() {
+            recovery::consume_child_new_input(
+                &lease,
+                &parent.session_id,
+                &resume.agent_id,
+            )
+            .await?;
+        } else {
+            recovery::consume_child_retry(&lease, &parent.session_id, &resume.agent_id).await?;
+        }
+
+        // FailFast gate for new input. An input-free retry never reruns input hooks. A hook can
+        // deny a new-task resume, but cannot retarget or elevate it.
+        if let Some(task) = resume.task.as_deref() {
+            let hook_request = SubagentSpec {
+                name: registration.title.clone(),
+                task: task.to_string(),
+                context_mode: registration.context_mode,
+                role: registration.role.clone(),
+                system_prompt_override: params.system_prompt.clone(),
+                provider_override: params
+                    .candidates
+                    .first()
+                    .map(|candidate| candidate.provider.clone()),
+                model_override: params
+                    .candidates
+                    .first()
+                    .map(|candidate| candidate.model.clone()),
+                thinking_level: params
+                    .candidates
+                    .first()
+                    .and_then(|candidate| candidate.thinking_level.clone()),
+                allowed_tools: params.allowed_tools.clone(),
+                max_iterations: Some(params.max_iterations),
+                timeout_ms: params.timeout_ms,
+                extra: serde_json::Map::new(),
+            };
+            let mut spawn_payload = SubagentSpawnHookPayload {
+                request: hook_request,
+                deny_reason: None,
+            };
+            match parent_scope
+                .hooks()
+                .trigger(
+                    &hooks::AGENT_BEFORE_SUBAGENT_SPAWN,
+                    parent_scope,
+                    &mut spawn_payload,
+                )
+                .await
+            {
+                Ok(HookOutcome::Continue) => {}
+                Ok(HookOutcome::ShortCircuit) => {
+                    let reason = spawn_payload
+                        .deny_reason
+                        .unwrap_or_else(|| "subagent resume denied by hook".to_string());
+                    return Err(CoreError::Config(reason));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+
+        let child_context = AgentContextState {
+            session_id: parent.session_id.clone(),
+            agent_id: resume.agent_id.clone(),
+            parent_agent_id: Some(parent.agent_id.clone()),
+            depth: child_depth,
+            context_mode: registration.context_mode,
+            role: registration.role.clone(),
+            allowed_tools,
+        };
+        let request = ChildRunRequest {
+            child_agent_id: resume.agent_id,
+            child_depth,
+            child_context,
+            child_policy,
+            child_mailbox,
+            limits: recovery::EffectiveExecutionLimits::from_settings(&record.settings),
+            task: resume.task,
+            candidates: params.candidates,
+            max_iterations: params.max_iterations,
+            temperature: params.temperature,
+            max_tokens: params.max_tokens,
+            system_prompt: params.system_prompt,
+            timeout_ms: params.timeout_ms,
+            title: registration
+                .title
+                .clone()
+                .filter(|title| !title.trim().is_empty()),
+            presentation,
+            parent_tool_execution_id,
+            operation_id,
+            source,
+            record_resume_recency: true,
+            restored_artifacts,
+            fresh_params: None,
+            config,
+        };
+        self.run_child(parent_scope, &parent, &session, &lease, claim, request)
+            .await
+    }
+
+    async fn run_child(
+        &self,
+        parent_scope: &Scope,
+        parent: &AgentContextState,
+        session: &Arc<crate::runtime::SessionHandle>,
+        lease: &Arc<dyn rcode_protocol::SessionLease>,
+        claim: ChildExecutionClaim<'_>,
+        request: ChildRunRequest,
+    ) -> CoreResult<SubagentResult> {
+        let ChildRunRequest {
+            child_agent_id,
+            child_depth,
+            child_context,
+            child_policy,
+            child_mailbox,
+            task,
+            candidates,
+            max_iterations,
+            temperature,
+            max_tokens,
+            system_prompt,
+            timeout_ms,
+            title,
+            presentation,
+            parent_tool_execution_id,
+            operation_id,
+            source,
+            record_resume_recency,
+            restored_artifacts,
+            fresh_params,
+            limits,
+            config,
+        } = request;
+        self.hydrate_restored_session_with_lease(session, lease)
+            .await?;
+        let Some(initial_candidate) = candidates.first() else {
+            return Err(CoreError::Config(
+                "subagent execution requires at least one model candidate".to_string(),
+            ));
+        };
+        let initial_provider = initial_candidate.provider.clone();
+        let initial_model = initial_candidate.model.clone();
+
+        let turn_id = TurnId::new(format!("turn-{}", Uuid::new_v4()));
+        let display_guard = session.child_displays.begin(
+            child_agent_id.clone(),
+            task.as_deref().map(task_summary),
+            turn_id.clone(),
+            None,
+            &[],
+            false,
+        );
+
+        let settlement = parent_scope
+            .service::<SettlementRegistry>()
+            .ok_or_else(|| {
+                CoreError::Config(
+                    "subagent execution requires the turn's settlement registry".to_string(),
+                )
+            })?;
+        settlement.settle_agent(&child_agent_id).await?;
+
         // One shared per-session permit pool (`AGT-API-05`, `AGT-ACC-03`, `AGT-DEC-03`).
         // A main-agent spawn waits without holding a permit; a nested spawn must never wait while
         // its parent holds one, so it fails fast when the session quota is saturated.
@@ -493,27 +1005,17 @@ impl RuntimeCore {
             })?
         };
 
-        if requested_resume_id.is_some() {
+        if record_resume_recency {
             let _ = lease
                 .record_child_resume(&child_agent_id, now_ms())
                 .await?;
         }
 
         let child_scope = parent_scope.fork();
-        let child_mailbox = Arc::new(AgentMailbox::new(config.mailbox_capacity));
-        let child_context = AgentContextState {
-            session_id: parent.session_id.clone(),
-            agent_id: child_agent_id.clone(),
-            parent_agent_id: Some(parent.agent_id.clone()),
-            depth: child_depth,
-            context_mode: spec.context_mode,
-            role: spec.role.clone(),
-            allowed_tools: allowed_tools.clone(),
-        };
         child_scope.set_local(&keys::AGENT_CONTEXT, child_context.clone());
         child_scope.set_local(&keys::AGENT_MAILBOX, Arc::clone(&child_mailbox));
         // Carry the same handle explicitly into the child scope; the child never re-acquires it.
-        child_scope.set_local(&SESSION_LEASE, Arc::clone(&lease));
+        child_scope.set_local(&SESSION_LEASE, Arc::clone(lease));
         crate::tool_presentation::install_parent_tool_execution_id(
             &child_scope,
             parent_tool_execution_id,
@@ -524,40 +1026,97 @@ impl RuntimeCore {
         }
         if let Some(artifacts) = parent_scope.get_inherited(&keys::SHARED_ARTIFACTS)? {
             child_scope.set_local(&keys::SHARED_ARTIFACTS, artifacts);
+        } else if let Some(artifacts) = restored_artifacts {
+            child_scope.set_local(&keys::SHARED_ARTIFACTS, artifacts);
         }
 
-        if requested_resume_id.is_none() && matches!(spec.context_mode, ContextMode::ForkedSnapshot) {
-            let call_ids = current_batch_call_ids(parent_scope, &parent.agent_id);
-            lease
-                .fork_child_messages(&parent.agent_id, &child_agent_id, call_ids)
-                .await?;
-        }
-
-        if requested_resume_id.is_none() {
+        if let Some(params) = fresh_params {
+            if matches!(child_context.context_mode, ContextMode::ForkedSnapshot) {
+                let call_ids = current_batch_call_ids(parent_scope, &parent.agent_id);
+                lease
+                    .fork_child_messages(&parent.agent_id, &child_agent_id, call_ids)
+                    .await?;
+            }
+            let history = lease.load_messages(&child_agent_id).await?;
+            let shared_artifacts = recovery::capture_shared_artifacts(parent_scope)?;
+            recovery::register_child_recovery(
+                lease,
+                &session.session_id,
+                &child_agent_id,
+                &params,
+                &history,
+                child_mailbox.snapshot(),
+                shared_artifacts,
+            )
+            .await?;
             let _ = lease
                 .register_child_conversation(&ChildConversation {
                     child_agent_id: child_agent_id.clone(),
                     parent_agent_id: parent.agent_id.clone(),
-                    role: spec.role.clone(),
-                    context_mode: spec.context_mode,
-                    title: spec.name.clone().filter(|name| !name.trim().is_empty()),
+                    role: child_context.role.clone(),
+                    context_mode: child_context.context_mode,
+                    title: title.clone(),
                     created_at: Some(now_ms()),
                     resumed_at: None,
                 })
                 .await?;
         }
 
-        self.register_agent_mailbox(&parent.session_id, &child_agent_id, &child_mailbox);
-
-        if let Some(presentation) = presentation.as_ref() {
-            presentation.add_child(child_agent_id.clone());
+        let turn_scope = child_scope.fork_pinned();
+        install_execution_state(&turn_scope)?;
+        let child_recovery = settlement.enroll_child_recovery(&turn_scope, &child_agent_id);
+        let execution_metrics = ExecutionMetrics::child(
+            child_agent_id.clone(),
+            turn_id.clone(),
+            parent_scope.get_inherited(&EXECUTION_METRICS)?.as_ref(),
+            session.session_id.clone(),
+            Arc::clone(&self.active_turn_intervals),
+        );
+        turn_scope.set_local(&EXECUTION_METRICS, execution_metrics.clone());
+        turn_scope.set_local(
+            &keys::TURN_STATE,
+            TurnState {
+                session_id: parent.session_id.clone(),
+                agent_id: child_agent_id.clone(),
+                turn_id: turn_id.clone(),
+                iteration: 0,
+                provider: initial_provider,
+                model: initial_model,
+                started_at_ms: now_ms(),
+            },
+        );
+        let input_anchor = execution_metrics.execution_input_anchor(&session.session_id);
+        if task.is_some() {
+            display_guard.set_input_anchor(input_anchor.as_ref().ok().cloned());
         }
+        let mut prompt_cache = PromptCacheExecution::new(child_agent_id.clone());
+        // Install the recovery owner (and its mailbox snapshot ownership) before the live mailbox
+        // becomes routable, so a hard drop cannot lose accepted inbox deliveries.
+        let prepared_recovery = recovery::prepare_child_execution(
+            lease,
+            &turn_scope,
+            &child_context,
+            candidates.clone(),
+            system_prompt.clone(),
+            temperature,
+            max_tokens,
+            limits.request_timeout_ms,
+            limits.max_retries,
+            limits.tool_batch_timeout_ms,
+            max_iterations,
+            Arc::clone(&child_mailbox),
+        )
+        .await;
 
+        let mailbox_registered = prepared_recovery.is_ok();
+        if mailbox_registered {
+            self.register_agent_mailbox(&parent.session_id, &child_agent_id, &child_mailbox);
+        }
         let mut mailbox_guard = AgentMailboxGuard {
             runtime: self,
             session_id: parent.session_id.clone(),
             agent_id: child_agent_id.clone(),
-            registered: true,
+            registered: mailbox_registered,
         };
 
         let child_feedback = settlement.enroll_child_diagnostic(
@@ -570,6 +1129,25 @@ impl RuntimeCore {
                 content: "Child cancelled".to_string(),
             },
         );
+
+        if let Some(presentation) = presentation.as_ref() {
+            presentation.add_child(child_agent_id.clone());
+            if let Some(title) = title.as_deref() {
+                let current = presentation.snapshot();
+                if current.title != title {
+                    presentation.configure(ToolPresentationHints {
+                        mode: current.mode,
+                        title: Some(title.to_string()),
+                        summary: None,
+                    });
+                    let updated = presentation.snapshot();
+                    if updated.revision > current.revision {
+                        crate::tool_presentation::publish_updated(parent_scope, updated).await;
+                    }
+                }
+            }
+        }
+
         self.publish_logged(
             &child_scope,
             &topics::AGENT_SUBAGENT_SPAWNED,
@@ -578,55 +1156,32 @@ impl RuntimeCore {
                 parent_agent_id: parent.agent_id.clone(),
                 child_agent_id: child_agent_id.clone(),
                 depth: child_depth,
-                context_mode: spec.context_mode,
-                task_summary: task_summary(&spec.task),
+                context_mode: child_context.context_mode,
+                task_summary: task.as_deref().map(task_summary).unwrap_or_default(),
                 operation_id: operation_id.clone(),
             },
         )
         .await;
 
-        let turn_scope = child_scope.fork_pinned();
-        install_execution_state(&turn_scope)?;
-        let execution_metrics = ExecutionMetrics::child(
-            child_agent_id.clone(),
-            turn_id.clone(),
-            parent_scope.get_inherited(&EXECUTION_METRICS)?.as_ref(),
-        );
-        turn_scope.set_local(&EXECUTION_METRICS, execution_metrics.clone());
-        turn_scope.set_local(
-            &keys::TURN_STATE,
-            TurnState {
-                session_id: parent.session_id.clone(),
-                agent_id: child_agent_id.clone(),
-                turn_id: turn_id.clone(),
-                iteration: 0,
-                provider: candidates[0].provider.clone(),
-                model: candidates[0].model.clone(),
-                started_at_ms: now_ms(),
-            },
-        );
-        let input_anchor = execution_metrics.execution_input_anchor(&session.session_id);
-        display_guard.set_input_anchor(input_anchor.as_ref().ok().cloned());
-        let mut prompt_cache = PromptCacheExecution::new(child_agent_id.clone());
-
         let run = self.execute_subagent_turn(
             &turn_scope,
-            &session,
+            session,
             &child_context,
             &config,
             &turn_id,
-            &spec.task,
+            task.as_deref(),
             input_anchor,
             candidates,
-            max_iterations,
             temperature,
             max_tokens,
+            limits,
             system_prompt,
-            &lease,
+            lease,
             &mut prompt_cache,
             &execution_metrics,
+            prepared_recovery,
         );
-        let mut outcome = match spec.timeout_ms {
+        let mut outcome = match timeout_ms {
             Some(timeout_ms) => {
                 match tokio::time::timeout(Duration::from_millis(timeout_ms), run).await {
                     Ok(outcome) => outcome,
@@ -637,13 +1192,31 @@ impl RuntimeCore {
             }
             None => run.await,
         };
+        let mut settlement_failed = false;
         if let Err(error) = settlement.settle_scope_tree(&turn_scope, &self.root).await {
+            settlement_failed = true;
             apply_settlement_failure(
                 &mut outcome.status,
                 &mut outcome.final_content,
                 &mut outcome.error,
                 error,
             );
+        }
+        let recovery_failure = child_recovery
+            .finalize(outcome.status, settlement_failed)
+            .await
+            .err();
+        if let Some(error) = recovery_failure {
+            tracing::error!(%error, "failed to persist agent recovery state");
+            if outcome.status != TurnCompletionStatus::Cancelled {
+                outcome.status = TurnCompletionStatus::Failed;
+                outcome.final_content = None;
+            }
+            let message = format!("agent recovery barrier failed: {error}");
+            outcome.error = Some(match outcome.error.take() {
+                Some(previous) => format!("{previous}; {message}"),
+                None => message,
+            });
         }
         match outcome.status {
             TurnCompletionStatus::Failed => crate::child_display::record(
@@ -663,7 +1236,7 @@ impl RuntimeCore {
                 tracing::warn!("failed to record turn metrics");
             }
         }
-
+        execution_metrics.retire_active();
 
         mailbox_guard.unregister();
         drop(permit);
@@ -721,6 +1294,31 @@ impl RuntimeCore {
         drop(claim);
         Ok(result)
     }
+}
+
+struct ChildRunRequest {
+    child_agent_id: AgentId,
+    child_depth: u32,
+    child_context: AgentContextState,
+    child_policy: Option<WorkspacePolicy>,
+    child_mailbox: Arc<AgentMailbox>,
+    task: Option<String>,
+    candidates: Vec<ModelSpec>,
+    max_iterations: u32,
+    temperature: Option<f32>,
+    max_tokens: Option<u32>,
+    system_prompt: Option<String>,
+    timeout_ms: Option<u64>,
+    title: Option<String>,
+    presentation: Option<ToolPresentationHandle>,
+    parent_tool_execution_id: Option<String>,
+    operation_id: Option<OperationId>,
+    source: OperationSource,
+    record_resume_recency: bool,
+    restored_artifacts: Option<Arc<rcode_protocol::ArtifactStore>>,
+    fresh_params: Option<ChildLaunchParams>,
+    limits: recovery::EffectiveExecutionLimits,
+    config: crate::config::AgentRuntimeConfig,
 }
 
 struct ChildExecutionClaim<'a> {
@@ -879,6 +1477,90 @@ fn dedupe(names: Vec<String>) -> Vec<String> {
     unique
 }
 
+/// Intersects current permission constraints with a recorded original ceiling.
+fn intersect_tool_allowlists(
+    current: Option<&[String]>,
+    ceiling: Option<&[String]>,
+) -> Option<Vec<String>> {
+    match (current, ceiling) {
+        (None, None) => None,
+        (Some(current), None) => Some(dedupe(current.to_vec())),
+        (None, Some(ceiling)) => Some(dedupe(ceiling.to_vec())),
+        (Some(current), Some(ceiling)) => Some(dedupe(
+            current
+                .iter()
+                .filter(|name| ceiling.iter().any(|allowed| allowed == *name))
+                .cloned()
+                .collect(),
+        )),
+    }
+}
+
+/// Narrows the current parent workspace policy and intersects it with the recorded original
+/// child workspace ceiling (`AGT-API-05`, `PROTO-INV-02`).
+fn resume_child_workspace_policy(
+    parent: &WorkspacePolicy,
+    original: Option<&WorkspacePolicy>,
+) -> CoreResult<Option<WorkspacePolicy>> {
+    let Some(original) = original else {
+        return narrow_child_workspace_policy(parent);
+    };
+    let requested = WorkspacePolicy {
+        ancestor_roots: Arc::from(Vec::<PathBuf>::new()),
+        base_directory: original.base_directory.clone(),
+        workspace_root: original.workspace_root.clone(),
+        default_timeout_ms: original.default_timeout_ms,
+        max_output_bytes: original.max_output_bytes,
+        allowed_commands: original.allowed_commands.clone(),
+    };
+    match parent.narrow(&requested) {
+        Ok(policy) => Ok(Some(policy)),
+        Err(error) => {
+            let current_normalized = normalize_policy_path(&parent.workspace_root);
+            let original_normalized = normalize_policy_path(&original.workspace_root);
+            if is_current_directory_root(&parent.workspace_root) {
+                let mut policy = parent.clone();
+                apply_workspace_ceiling(&mut policy, original);
+                return Ok(Some(policy));
+            }
+            if current_normalized.starts_with(&original_normalized) {
+                let mut policy = narrow_child_workspace_policy(parent)?
+                    .unwrap_or_else(|| parent.clone());
+                apply_workspace_ceiling(&mut policy, original);
+                Ok(Some(policy))
+            } else {
+                Err(error)
+            }
+        }
+    }
+}
+
+fn apply_workspace_ceiling(policy: &mut WorkspacePolicy, ceiling: &WorkspacePolicy) {
+    policy.default_timeout_ms = policy.default_timeout_ms.min(ceiling.default_timeout_ms);
+    policy.max_output_bytes = policy.max_output_bytes.min(ceiling.max_output_bytes);
+    policy
+        .allowed_commands
+        .retain(|command| ceiling.allowed_commands.contains(command));
+}
+
+fn normalize_policy_path(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => match normalized.components().next_back() {
+                Some(Component::Normal(_)) => {
+                    normalized.pop();
+                }
+                Some(Component::RootDir) | Some(Component::Prefix(_)) => {}
+                _ => normalized.push(Component::ParentDir.as_os_str()),
+            },
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
+}
+
 /// Narrows the child policy from the trusted parent via `WorkspacePolicy::narrow`, which appends
 /// the parent's own root to the inherited ancestor chain.
 ///
@@ -943,7 +1625,6 @@ mod startup_readiness_tests {
         let spec = SubagentSpec {
             name: None,
             task: "not executed before activation".to_string(),
-            resume_agent_id: None,
             context_mode: ContextMode::Isolated,
             role: None,
             system_prompt_override: None,

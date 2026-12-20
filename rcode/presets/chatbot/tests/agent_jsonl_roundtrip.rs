@@ -3,19 +3,21 @@ mod common;
 use common::{MockProvider, ProviderPlugin};
 use rcode_agent_runtime::AgentRuntimeConfig;
 use rcode_core::{
-    CheckpointBackend, CheckpointParticipation, ConfigDocument, EngineBuilder,
-    InMemoryCheckpointBackend, ScopeFilter,
+    CheckpointBackend, CheckpointParticipation, ConfigDocument, CoreError, CoreResult,
+    EngineBuilder, InMemoryCheckpointBackend, Scope, ScopeFilter,
 };
 use rcode_protocol::{
-    topics, AgentId, DialogMessage, FinishReason, LlmEventStream, LlmPromptCacheResponse,
-    LlmProvider, LlmRequest, LlmResponse, OperationContext, OperationIdIssuer, PromptCacheBinding,
-    OperationSource,
+    topics, AgentId, AgentLaunchKind, AgentRecoveryPhase, ContextMode, DialogMessage,
+    FinishReason, LlmEventStream, LlmPromptCacheResponse, LlmProvider, LlmRequest, LlmResponse,
+    OperationContext, OperationIdIssuer, PromptCacheBinding, OperationSource,
     PromptCacheCandidate, PromptCacheContext, PromptCacheStrategy, Role,
-    SessionController, SessionPromptCache, SessionStore, TokenMeasurements, TokenUsage, ToolRegistry,
-    TurnCompletionStatus, TurnId, TurnSubmittedEvent,
+    SessionController, SessionPromptCache, SessionStore, TokenMeasurements, TokenUsage,
+    ToolCallRequest, ToolRegistry, TurnCompletionStatus, TurnId, TurnSubmittedEvent,
 };
 use std::future::Future;
 use std::path::Path;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -1058,4 +1060,1114 @@ async fn prompt_cache_jsonl_checkpoint_reopens_and_reuses_only_matching_binding(
         .expect("reopened engine checkpoints and shuts down")
         .expect("reopened engine task joins")
         .expect("reopened engine lifecycle succeeds");
+}
+
+const CHILD_RESUME_ROOT_PROVIDER_ID: &str = "chatbot-child-resume-root-provider";
+const CHILD_RESUME_CHILD_PROVIDER_ID: &str = "chatbot-child-resume-child-provider";
+const CHILD_RESUME_ROOT_MODEL: &str = "chatbot-child-resume-root-model";
+const CHILD_RESUME_CHILD_MODEL: &str = "chatbot-child-resume-child-model";
+const CHILD_RESUME_TITLE: &str = "Persisted Child";
+const CHILD_RESUME_INTERRUPTED_TASK: &str = "child-resume-interrupted-task";
+const CHILD_RESUME_CONTINUED_TASK: &str = "child-resume-continued-task";
+const CHILD_RESUME_RETRIED_ANSWER: &str = "child-resume-retried-answer";
+const CHILD_RESUME_CONTINUED_ANSWER: &str = "child-resume-continued-answer";
+const CHILD_RESUME_ROOT_SPAWN_INPUT: &str = "child-resume-root-spawn";
+const CHILD_RESUME_ROOT_RETRY_INPUT: &str = "child-resume-root-retry";
+const CHILD_RESUME_ROOT_REFUSE_INPUT: &str = "child-resume-root-refuse";
+const CHILD_RESUME_ROOT_CONTINUE_INPUT: &str = "child-resume-root-continue";
+const CHILD_RESUME_ROOT_SPAWN_DONE: &str = "child-resume-root-spawn-done";
+const CHILD_RESUME_ROOT_RETRY_DONE: &str = "child-resume-root-retry-done";
+const CHILD_RESUME_ROOT_REFUSE_DONE: &str = "child-resume-root-refuse-done";
+const CHILD_RESUME_ROOT_CONTINUE_DONE: &str = "child-resume-root-continue-done";
+
+type ChildResumeProviderFuture<'a, T> =
+    Pin<Box<dyn Future<Output = CoreResult<T>> + Send + 'a>>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChildResumeRetryMode {
+    VerifiedDurability,
+    UnverifiedDurability,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ChildResumeRequestRecord {
+    user_messages: Vec<String>,
+    assistant_messages: Vec<String>,
+}
+
+struct ChildResumeRootProvider {
+    child_id: Option<String>,
+    retry_mode: ChildResumeRetryMode,
+}
+
+impl ChildResumeRootProvider {
+    fn complete_root(&self, request: &LlmRequest) -> CoreResult<LlmResponse> {
+        let last_user = request
+            .messages
+            .iter()
+            .rev()
+            .find(|message| message.role == Role::User)
+            .map(|message| message.content.as_str())
+            .ok_or_else(|| child_resume_error("root request has no user message"))?;
+        match last_user {
+            CHILD_RESUME_ROOT_SPAWN_INPUT => {
+                if let Some(result) = child_resume_tool_result(request, "child-resume-spawn-call")
+                {
+                    if !child_resume_result_is_error(result) {
+                        return Err(child_resume_error(
+                            "spawn_subagent child failure was not an error tool result",
+                        ));
+                    }
+                    if !result.content.contains("subagent status: failed") {
+                        return Err(child_resume_error(format!(
+                            "unexpected spawn_subagent result: {}",
+                            result.content
+                        )));
+                    }
+                    Ok(child_resume_text_response(CHILD_RESUME_ROOT_SPAWN_DONE))
+                } else {
+                    Ok(child_resume_tool_response(
+                        "spawn interrupted child",
+                        "child-resume-spawn-call",
+                        "spawn_subagent",
+                        serde_json::json!({
+                            "role": "reviewer",
+                            "task": CHILD_RESUME_INTERRUPTED_TASK,
+                            "context_mode": "isolated",
+                            "name": CHILD_RESUME_TITLE,
+                        }),
+                    ))
+                }
+            }
+            CHILD_RESUME_ROOT_RETRY_INPUT => {
+                let child_id = self.child_id.as_deref().ok_or_else(|| {
+                    child_resume_error("missing persisted child id for retry")
+                })?;
+                if let Some(result) = child_resume_tool_result(request, "child-resume-retry-call")
+                {
+                    match self.retry_mode {
+                        ChildResumeRetryMode::VerifiedDurability => {
+                            let prefix = format!(
+                                "child agent id: {child_id}\nsubagent status: completed\n"
+                            );
+                            if child_resume_result_is_error(result)
+                                || !result.content.starts_with(&prefix)
+                                || !result.content.contains(CHILD_RESUME_RETRIED_ANSWER)
+                            {
+                                return Err(child_resume_error(format!(
+                                    "unexpected resume_subagent retry result: {}",
+                                    result.content
+                                )));
+                            }
+                        }
+                        ChildResumeRetryMode::UnverifiedDurability => {
+                            if !child_resume_result_is_error(result)
+                                || !result
+                                    .content
+                                    .contains("agent retry rejected: unverified freshness")
+                            {
+                                return Err(child_resume_error(format!(
+                                    "task omission across reopen must be refused for unverified durability: {}",
+                                    result.content
+                                )));
+                            }
+                        }
+                    }
+                    Ok(child_resume_text_response(CHILD_RESUME_ROOT_RETRY_DONE))
+                } else {
+                    Ok(child_resume_tool_response(
+                        "resume interrupted child without new input",
+                        "child-resume-retry-call",
+                        "resume_subagent",
+                        serde_json::json!({ "agent_id": child_id }),
+                    ))
+                }
+            }
+            CHILD_RESUME_ROOT_REFUSE_INPUT => {
+                let child_id = self.child_id.as_deref().ok_or_else(|| {
+                    child_resume_error("missing persisted child id for refusal")
+                })?;
+                if let Some(result) =
+                    child_resume_tool_result(request, "child-resume-refuse-call")
+                {
+                    if !child_resume_result_is_error(result) {
+                        return Err(child_resume_error(
+                            "completed child retry was not rejected as an error result",
+                        ));
+                    }
+                    if !result.content.contains("agent retry rejected: completed") {
+                        return Err(child_resume_error(format!(
+                            "unexpected completed-child refusal: {}",
+                            result.content
+                        )));
+                    }
+                    Ok(child_resume_text_response(CHILD_RESUME_ROOT_REFUSE_DONE))
+                } else {
+                    Ok(child_resume_tool_response(
+                        "attempt retry of completed child",
+                        "child-resume-refuse-call",
+                        "resume_subagent",
+                        serde_json::json!({ "agent_id": child_id }),
+                    ))
+                }
+            }
+            CHILD_RESUME_ROOT_CONTINUE_INPUT => {
+                let child_id = self.child_id.as_deref().ok_or_else(|| {
+                    child_resume_error("missing persisted child id for continuation")
+                })?;
+                if let Some(result) =
+                    child_resume_tool_result(request, "child-resume-continue-call")
+                {
+                    let prefix =
+                        format!("child agent id: {child_id}\nsubagent status: completed\n");
+                    if child_resume_result_is_error(result)
+                        || !result.content.starts_with(&prefix)
+                        || !result.content.contains(CHILD_RESUME_CONTINUED_ANSWER)
+                    {
+                        return Err(child_resume_error(format!(
+                            "unexpected resume_subagent continuation result: {}",
+                            result.content
+                        )));
+                    }
+                    Ok(child_resume_text_response(CHILD_RESUME_ROOT_CONTINUE_DONE))
+                } else {
+                    Ok(child_resume_tool_response(
+                        "continue completed child with explicit task",
+                        "child-resume-continue-call",
+                        "resume_subagent",
+                        serde_json::json!({
+                            "agent_id": child_id,
+                            "task": CHILD_RESUME_CONTINUED_TASK,
+                        }),
+                    ))
+                }
+            }
+            other => Err(child_resume_error(format!(
+                "unexpected root turn input '{other}'"
+            ))),
+        }
+    }
+}
+
+impl LlmProvider for ChildResumeRootProvider {
+    fn id(&self) -> &str {
+        CHILD_RESUME_ROOT_PROVIDER_ID
+    }
+
+    fn complete<'life0, 'life1, 'life2, 'async_trait>(
+        &'life0 self,
+        _scope: &'life1 Scope,
+        request: &'life2 LlmRequest,
+    ) -> ChildResumeProviderFuture<'async_trait, LlmResponse>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        Self: 'async_trait,
+    {
+        let outcome = self.complete_root(request);
+        Box::pin(async move { outcome })
+    }
+
+    fn stream<'life0, 'life1, 'life2, 'async_trait>(
+        &'life0 self,
+        _scope: &'life1 Scope,
+        _request: &'life2 LlmRequest,
+    ) -> ChildResumeProviderFuture<'async_trait, LlmEventStream>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async {
+            Err(child_resume_error(
+                "child-resume test uses non-streaming root responses",
+            ))
+        })
+    }
+}
+
+struct ChildResumeInterruptingProvider {
+    calls: Arc<AtomicUsize>,
+}
+
+impl LlmProvider for ChildResumeInterruptingProvider {
+    fn id(&self) -> &str {
+        CHILD_RESUME_CHILD_PROVIDER_ID
+    }
+
+    fn complete<'life0, 'life1, 'life2, 'async_trait>(
+        &'life0 self,
+        _scope: &'life1 Scope,
+        _request: &'life2 LlmRequest,
+    ) -> ChildResumeProviderFuture<'async_trait, LlmResponse>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async {
+            Err(child_resume_error(
+                "simulated interrupted child model request",
+            ))
+        })
+    }
+
+    fn stream<'life0, 'life1, 'life2, 'async_trait>(
+        &'life0 self,
+        _scope: &'life1 Scope,
+        _request: &'life2 LlmRequest,
+    ) -> ChildResumeProviderFuture<'async_trait, LlmEventStream>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async {
+            Err(child_resume_error(
+                "child-resume test uses non-streaming child responses",
+            ))
+        })
+    }
+}
+
+struct ChildResumeRetryingProvider {
+    calls: Arc<Mutex<Vec<ChildResumeRequestRecord>>>,
+    retry_mode: ChildResumeRetryMode,
+}
+
+impl ChildResumeRetryingProvider {
+    fn complete_child(
+        &self,
+        request: &LlmRequest,
+    ) -> CoreResult<LlmResponse> {
+        let record = ChildResumeRequestRecord {
+            user_messages: request
+                .messages
+                .iter()
+                .filter(|message| message.role == Role::User)
+                .map(|message| message.content.clone())
+                .collect(),
+            assistant_messages: request
+                .messages
+                .iter()
+                .filter(|message| message.role == Role::Assistant)
+                .map(|message| message.content.clone())
+                .collect(),
+        };
+        self.calls
+            .lock()
+            .expect("child call log lock")
+            .push(record.clone());
+        match record.user_messages.last().map(String::as_str) {
+            Some(CHILD_RESUME_INTERRUPTED_TASK) => {
+                if self.retry_mode == ChildResumeRetryMode::UnverifiedDurability {
+                    return Err(child_resume_error(
+                        "task omission after reopen must be refused before child dispatch",
+                    ));
+                }
+                if record.user_messages.len() != 1 || !record.assistant_messages.is_empty() {
+                    return Err(child_resume_error(format!(
+                        "unexpected interrupted-child retry history: {record:?}"
+                    )));
+                }
+                Ok(child_resume_text_response(CHILD_RESUME_RETRIED_ANSWER))
+            }
+            Some(CHILD_RESUME_CONTINUED_TASK) => {
+                let expected_assistants = match self.retry_mode {
+                    ChildResumeRetryMode::VerifiedDurability => {
+                        vec![CHILD_RESUME_RETRIED_ANSWER.to_string()]
+                    }
+                    ChildResumeRetryMode::UnverifiedDurability => Vec::new(),
+                };
+                if record.user_messages
+                    != vec![
+                        CHILD_RESUME_INTERRUPTED_TASK.to_string(),
+                        CHILD_RESUME_CONTINUED_TASK.to_string(),
+                    ]
+                    || record.assistant_messages != expected_assistants
+                {
+                    return Err(child_resume_error(format!(
+                        "unexpected continued child history: {record:?}"
+                    )));
+                }
+                Ok(child_resume_text_response(CHILD_RESUME_CONTINUED_ANSWER))
+            }
+            other => Err(child_resume_error(format!(
+                "unexpected child request input {other:?}"
+            ))),
+        }
+    }
+}
+
+impl LlmProvider for ChildResumeRetryingProvider {
+    fn id(&self) -> &str {
+        CHILD_RESUME_CHILD_PROVIDER_ID
+    }
+
+    fn complete<'life0, 'life1, 'life2, 'async_trait>(
+        &'life0 self,
+        _scope: &'life1 Scope,
+        request: &'life2 LlmRequest,
+    ) -> ChildResumeProviderFuture<'async_trait, LlmResponse>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        Self: 'async_trait,
+    {
+        let outcome = self.complete_child(request);
+        Box::pin(async move { outcome })
+    }
+
+    fn stream<'life0, 'life1, 'life2, 'async_trait>(
+        &'life0 self,
+        _scope: &'life1 Scope,
+        _request: &'life2 LlmRequest,
+    ) -> ChildResumeProviderFuture<'async_trait, LlmEventStream>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async {
+            Err(child_resume_error(
+                "child-resume test uses non-streaming child responses",
+            ))
+        })
+    }
+}
+
+fn child_resume_error(message: impl Into<String>) -> CoreError {
+    CoreError::External {
+        extension: "chatbot-child-resume-test".to_string(),
+        message: message.into(),
+    }
+}
+
+fn child_resume_text_response(content: &str) -> LlmResponse {
+    LlmResponse {
+        message: DialogMessage::assistant(content, Vec::new(), 1),
+        finish_reason: FinishReason::Stop,
+        usage: TokenUsage::default(),
+        request_output_duration_ns: None,
+        extra: serde_json::Map::new(),
+    }
+}
+
+fn child_resume_tool_response(
+    content: &str,
+    call_id: &str,
+    tool_name: &str,
+    arguments: serde_json::Value,
+) -> LlmResponse {
+    let arguments = arguments
+        .as_object()
+        .cloned()
+        .expect("test tool arguments are a JSON object");
+    LlmResponse {
+        message: DialogMessage::assistant(
+            content,
+            vec![ToolCallRequest {
+                id: call_id.to_string(),
+                name: tool_name.to_string(),
+                arguments,
+            }],
+            1,
+        ),
+        finish_reason: FinishReason::ToolCalls,
+        usage: TokenUsage::default(),
+        request_output_duration_ns: None,
+        extra: serde_json::Map::new(),
+    }
+}
+
+fn child_resume_tool_result<'a>(
+    request: &'a LlmRequest,
+    call_id: &str,
+) -> Option<&'a DialogMessage> {
+    request.messages.iter().find(|message| {
+        message.role == Role::Tool && message.tool_call_id.as_deref() == Some(call_id)
+    })
+}
+
+fn child_resume_result_is_error(message: &DialogMessage) -> bool {
+    message
+        .extra
+        .get(rcode_protocol::TOOL_RESULT_IS_ERROR_KEY)
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+}
+
+fn child_resume_find_tool_result<'a>(
+    messages: &'a [DialogMessage],
+    call_id: &str,
+) -> &'a DialogMessage {
+    messages
+        .iter()
+        .find(|message| {
+            message.role == Role::Tool && message.tool_call_id.as_deref() == Some(call_id)
+        })
+        .unwrap_or_else(|| panic!("missing tool result for call '{call_id}'"))
+}
+
+fn child_resume_config(data_dir: &Path) -> ConfigDocument {
+    let mut subagent_roles = std::collections::BTreeMap::new();
+    subagent_roles.insert(
+        "reviewer".to_string(),
+        rcode_agent_runtime::SubagentRoleConfig {
+            description: "Resumes persisted child conversations".to_string(),
+            model: Some(format!(
+                "{CHILD_RESUME_CHILD_PROVIDER_ID}/{CHILD_RESUME_CHILD_MODEL}:default"
+            )),
+            ..rcode_agent_runtime::SubagentRoleConfig::default()
+        },
+    );
+    let agent_runtime = AgentRuntimeConfig {
+        default_provider: CHILD_RESUME_ROOT_PROVIDER_ID.to_string(),
+        default_model: CHILD_RESUME_ROOT_MODEL.to_string(),
+        subagent_roles,
+        auto_create_session: true,
+        stream_responses: false,
+        max_retries: 1,
+        ..AgentRuntimeConfig::default()
+    };
+    let mut config = ConfigDocument::new();
+    config.insert(
+        "agent_runtime".to_string(),
+        serde_json::to_value(agent_runtime).expect("serialize child-resume agent_runtime config"),
+    );
+    config.insert(
+        "session_store".to_string(),
+        serde_json::json!({
+            "backend": "jsonl",
+            "fsync_on_append": true,
+            "data_dir": data_dir.to_string_lossy()
+        }),
+    );
+    config.insert(
+        "tool_runtime".to_string(),
+        serde_json::json!({
+            "workspace_root": data_dir.to_string_lossy().to_string(),
+            "default_timeout_ms": 5_000,
+            "max_output_bytes": 4_096,
+            "allowed_commands": [],
+            "max_parallel_calls": 1,
+            "enable_builtin_fs": false,
+            "enable_builtin_command": false,
+            "enable_builtin_subagent_tool": true,
+            "enable_custom_subagent": false
+        }),
+    );
+    config
+}
+
+fn child_resume_operation(scope: &Scope) -> OperationContext {
+    let issuer = scope.get_or_init_service(|| Arc::new(OperationIdIssuer::new()));
+    OperationContext::new(issuer.issue().expect("issue child-resume operation id"))
+}
+
+/// `PROTO-API-06`, `TOOL-API-04`, `AGT-API-05`: real registered tool and agent runtimes drive
+/// standalone child resume, refusal, and explicit continuation through persisted JSONL state.
+#[tokio::test]
+async fn child_resume_through_registered_tool_runtime_persists_recovery_and_title() {
+    let temporary = tempfile::tempdir().expect("create isolated child-resume data directory");
+    let data_dir = temporary.path();
+    let session_id = rcode_protocol::SessionId::new("chatbot-child-resume");
+    let root_agent_id = AgentId::new(format!("{}.agent-0", session_id.0));
+
+    let interrupted_calls = Arc::new(AtomicUsize::new(0));
+    let (child_id, created_at) = {
+        let checkpoint_backend = Arc::new(InMemoryCheckpointBackend::new());
+        let engine = EngineBuilder::new()
+            .register_arc(rcode_agent_runtime::create_extension().expect("agent_runtime factory"))
+            .expect("register agent_runtime")
+            .register_arc(rcode_session_store::create_extension().expect("session_store factory"))
+            .expect("register session_store")
+            .register_arc(rcode_tool_runtime::create_extension().expect("tool_runtime factory"))
+            .expect("register tool_runtime")
+            .register(ProviderPlugin::new(Arc::new(ChildResumeRootProvider {
+                child_id: None,
+                retry_mode: ChildResumeRetryMode::VerifiedDurability,
+            })))
+            .expect("register child-resume root provider plugin")
+            .register(ProviderPlugin::new(Arc::new(ChildResumeInterruptingProvider {
+                calls: Arc::clone(&interrupted_calls),
+            })))
+            .expect("register interrupting child provider plugin")
+            .with_initial_config(child_resume_config(data_dir))
+            .with_root_checkpoint_participation(CheckpointParticipation::Stateless)
+            .with_checkpoint_preparation_timeout(Duration::from_secs(30))
+            .with_shutdown_timeout(Duration::from_secs(5))
+            .build()
+            .expect("build initial child-resume engine");
+        let root = engine.root_scope();
+        let checkpoint_service: Arc<dyn CheckpointBackend> = checkpoint_backend.clone();
+        root.register_service::<dyn CheckpointBackend>(checkpoint_service)
+            .expect("register in-memory checkpoint backend");
+        let engine = Arc::new(engine);
+        engine
+            .init()
+            .await
+            .expect("initialize initial child-resume engine");
+        let controller = root
+            .require_service::<dyn SessionController>()
+            .expect("session controller service");
+        let run_engine = Arc::clone(&engine);
+        let engine_task = tokio::spawn(async move {
+            let run_result = run_engine.run().await;
+            let shutdown_result = run_engine.shutdown().await;
+            run_result.and(shutdown_result)
+        });
+
+        let completed = controller
+            .submit_turn_and_wait(
+                child_resume_operation(&root),
+                &session_id,
+                TurnId::new("child-resume-spawn-turn"),
+                CHILD_RESUME_ROOT_SPAWN_INPUT.to_string(),
+                "chatbot-child-resume-test".to_string(),
+            )
+            .await
+            .expect("initial root turn completes");
+        assert_eq!(completed.outcome.status, TurnCompletionStatus::Completed);
+        assert_eq!(
+            completed.outcome.final_content.as_deref(),
+            Some(CHILD_RESUME_ROOT_SPAWN_DONE)
+        );
+        assert_eq!(
+            interrupted_calls.load(Ordering::SeqCst),
+            2,
+            "one initial provider attempt plus the configured retry budget"
+        );
+
+        let store = root
+            .require_service::<dyn SessionStore>()
+            .expect("JSONL session store service");
+        let lease = store
+            .lease_session(&session_id)
+            .await
+            .expect("lease persisted child-resume session");
+        let registrations = lease
+            .list_child_conversations()
+            .await
+            .expect("list persisted child conversations")
+            .expect("JSONL supports child registrations");
+        assert_eq!(registrations.len(), 1);
+        let registration = &registrations[0];
+        assert_eq!(registration.parent_agent_id, root_agent_id);
+        assert_eq!(registration.role.as_deref(), Some("reviewer"));
+        assert_eq!(registration.title.as_deref(), Some(CHILD_RESUME_TITLE));
+        assert_eq!(registration.context_mode, ContextMode::Isolated);
+        let created_at = registration
+            .created_at
+            .expect("child registration has a creation timestamp");
+        assert_eq!(registration.resumed_at, None);
+        let child_id = registration.child_agent_id.clone();
+        assert_ne!(child_id, root_agent_id);
+
+        let child_history = lease
+            .load_messages(&child_id)
+            .await
+            .expect("load persisted child history");
+        let user_contents: Vec<&str> = child_history
+            .iter()
+            .filter(|message| message.role == Role::User)
+            .map(|message| message.content.as_str())
+            .collect();
+        assert_eq!(user_contents, vec![CHILD_RESUME_INTERRUPTED_TASK]);
+        assert_eq!(
+            child_history
+                .iter()
+                .filter(|message| message.role == Role::Assistant)
+                .count(),
+            0,
+            "the failed first attempt committed no assistant answer"
+        );
+
+        let recovery = lease
+            .load_agent_recovery(&child_id)
+            .await
+            .expect("load persisted child recovery")
+            .expect("persisted child recovery record");
+        assert_eq!(recovery.agent_id, child_id);
+        assert_eq!(recovery.launch_kind, AgentLaunchKind::Builtin);
+        assert_eq!(recovery.parent_agent_id.as_ref(), Some(&root_agent_id));
+        assert_eq!(recovery.role.as_deref(), Some("reviewer"));
+        assert_eq!(recovery.context_mode, ContextMode::Isolated);
+        assert_eq!(recovery.phase, AgentRecoveryPhase::Terminal);
+        assert!(recovery.retry.eligible, "interrupted model request must be retryable");
+        assert_eq!(recovery.retry.block_reason, None);
+        let terminal = recovery
+            .terminal_outcome
+            .expect("persisted child terminal outcome");
+        assert_eq!(terminal.status, TurnCompletionStatus::Failed);
+        assert!(terminal.retryable_interruption);
+        lease
+            .release()
+            .await
+            .expect("release persisted inspection lease");
+
+        root.request_shutdown();
+        tokio::time::timeout(Duration::from_secs(5), engine_task)
+            .await
+            .expect("initial child-resume engine shuts down")
+            .expect("initial child-resume engine task joins")
+            .expect("initial child-resume engine lifecycle succeeds");
+        (child_id, created_at)
+    };
+
+    let child_calls: Arc<Mutex<Vec<ChildResumeRequestRecord>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    // `STR-API-03`: only Unix provides durable ordering of an atomic recovery-sidecar
+    // replacement; non-Unix reopens must invalidate retry freshness.
+    let durable_retry = cfg!(unix);
+    let retry_mode = if durable_retry {
+        ChildResumeRetryMode::VerifiedDurability
+    } else {
+        ChildResumeRetryMode::UnverifiedDurability
+    };
+    let checkpoint_backend = Arc::new(InMemoryCheckpointBackend::new());
+    let engine = EngineBuilder::new()
+        .register_arc(rcode_agent_runtime::create_extension().expect("agent_runtime factory"))
+        .expect("register agent_runtime")
+        .register_arc(rcode_session_store::create_extension().expect("session_store factory"))
+        .expect("register session_store")
+        .register_arc(rcode_tool_runtime::create_extension().expect("tool_runtime factory"))
+        .expect("register tool_runtime")
+        .register(ProviderPlugin::new(Arc::new(ChildResumeRootProvider {
+            child_id: Some(child_id.0.clone()),
+            retry_mode,
+        })))
+        .expect("register reopened child-resume root provider plugin")
+        .register(ProviderPlugin::new(Arc::new(ChildResumeRetryingProvider {
+            calls: Arc::clone(&child_calls),
+            retry_mode,
+        })))
+        .expect("register retrying child provider plugin")
+        .with_initial_config(child_resume_config(data_dir))
+        .with_root_checkpoint_participation(CheckpointParticipation::Stateless)
+        .with_checkpoint_preparation_timeout(Duration::from_secs(30))
+        .with_shutdown_timeout(Duration::from_secs(5))
+        .build()
+        .expect("build reopened child-resume engine");
+    let root = engine.root_scope();
+    let checkpoint_service: Arc<dyn CheckpointBackend> = checkpoint_backend.clone();
+    root.register_service::<dyn CheckpointBackend>(checkpoint_service)
+        .expect("register reopened in-memory checkpoint backend");
+    let engine = Arc::new(engine);
+    engine
+        .init()
+        .await
+        .expect("initialize reopened child-resume engine");
+    let controller = root
+        .require_service::<dyn SessionController>()
+        .expect("reopened session controller service");
+    let attached = controller
+        .attach_session(child_resume_operation(&root), &session_id)
+        .await
+        .expect("attach persisted child-resume session");
+    assert_eq!(attached.outcome.session_id, session_id);
+    let run_engine = Arc::clone(&engine);
+    let engine_task = tokio::spawn(async move {
+        let run_result = run_engine.run().await;
+        let shutdown_result = run_engine.shutdown().await;
+        run_result.and(shutdown_result)
+    });
+    let store = root
+        .require_service::<dyn SessionStore>()
+        .expect("reopened JSONL session store service");
+
+    let summaries = controller
+        .list_subagents(&session_id)
+        .await
+        .expect("list reopened child summaries")
+        .expect("JSONL supports child summaries");
+    assert_eq!(summaries.len(), 1);
+    let summary = &summaries[0];
+    assert_eq!(summary.child_agent_id, child_id);
+    assert_eq!(summary.parent_agent_id, root_agent_id);
+    assert_eq!(summary.role.as_deref(), Some("reviewer"));
+    assert_eq!(summary.title.as_deref(), Some(CHILD_RESUME_TITLE));
+    assert_eq!(summary.context_mode, ContextMode::Isolated);
+    assert!(!summary.running);
+    assert_eq!(summary.created_at, Some(created_at));
+    assert_eq!(summary.resumed_at, None);
+    let view = controller
+        .inspect_subagent(&session_id, &child_id)
+        .await
+        .expect("inspect reopened child")
+        .expect("reopened child view");
+    assert_eq!(view.summary.child_agent_id, child_id);
+    assert_eq!(view.summary.title.as_deref(), Some(CHILD_RESUME_TITLE));
+    assert!(view
+        .messages
+        .iter()
+        .any(|message| message.role == Role::User
+            && message.content == CHILD_RESUME_INTERRUPTED_TASK));
+
+    let retried_turn = controller
+        .submit_turn_and_wait(
+            child_resume_operation(&root),
+            &session_id,
+            TurnId::new("child-resume-retry-turn"),
+            CHILD_RESUME_ROOT_RETRY_INPUT.to_string(),
+            "chatbot-child-resume-test".to_string(),
+        )
+        .await
+        .expect("child retry root turn completes");
+    assert_eq!(retried_turn.outcome.status, TurnCompletionStatus::Completed);
+    assert_eq!(
+        retried_turn.outcome.final_content.as_deref(),
+        Some(CHILD_RESUME_ROOT_RETRY_DONE)
+    );
+    {
+        let calls = child_calls.lock().expect("child call log lock");
+        let expected_calls = if durable_retry { 1 } else { 0 };
+        assert_eq!(
+            calls.len(),
+            expected_calls,
+            "only verified durability may dispatch an input-free child retry"
+        );
+        if durable_retry {
+            assert_eq!(
+                calls[0].user_messages,
+                vec![CHILD_RESUME_INTERRUPTED_TASK.to_string()]
+            );
+            assert!(calls[0].assistant_messages.is_empty());
+        }
+    }
+    let lease = store
+        .lease_session(&session_id)
+        .await
+        .expect("lease session after child retry attempt");
+    let registrations = lease
+        .list_child_conversations()
+        .await
+        .expect("list child registrations after retry attempt")
+        .expect("JSONL supports child registrations");
+    assert_eq!(registrations.len(), 1);
+    assert_eq!(registrations[0].child_agent_id, child_id);
+    assert_eq!(registrations[0].title.as_deref(), Some(CHILD_RESUME_TITLE));
+    assert_eq!(registrations[0].created_at, Some(created_at));
+    if durable_retry {
+        assert!(
+            registrations[0].resumed_at.is_some(),
+            "verified resume updates recency"
+        );
+    } else {
+        assert_eq!(
+            registrations[0].resumed_at, None,
+            "refused task omission across reopen must not refresh recency"
+        );
+    }
+    let child_history = lease
+        .load_messages(&child_id)
+        .await
+        .expect("load child history after retry attempt");
+    let user_contents: Vec<&str> = child_history
+        .iter()
+        .filter(|message| message.role == Role::User)
+        .map(|message| message.content.as_str())
+        .collect();
+    assert_eq!(
+        user_contents,
+        vec![CHILD_RESUME_INTERRUPTED_TASK],
+        "input-free retry must not duplicate the interrupted child input"
+    );
+    let assistant_contents: Vec<&str> = child_history
+        .iter()
+        .filter(|message| message.role == Role::Assistant)
+        .map(|message| message.content.as_str())
+        .collect();
+    if durable_retry {
+        assert_eq!(assistant_contents, vec![CHILD_RESUME_RETRIED_ANSWER]);
+    } else {
+        assert!(
+            assistant_contents.is_empty(),
+            "refused task omission across reopen must dispatch no child work"
+        );
+    }
+    let recovery = lease
+        .load_agent_recovery(&child_id)
+        .await
+        .expect("load child recovery after retry attempt")
+        .expect("persisted child recovery after retry attempt");
+    assert_eq!(recovery.agent_id, child_id);
+    assert!(!recovery.retry.eligible, "retry eligibility is not usable");
+    if durable_retry {
+        assert_eq!(
+            recovery
+                .terminal_outcome
+                .expect("terminal outcome after retry")
+                .status,
+            TurnCompletionStatus::Completed
+        );
+    } else {
+        assert_eq!(
+            recovery.retry.block_reason,
+            Some(rcode_protocol::AgentRetryBlockReason::UnverifiedFreshness)
+        );
+    }
+    lease
+        .release()
+        .await
+        .expect("release retry-attempt inspection lease");
+    let root_history = controller
+        .load_session_messages(&session_id)
+        .await
+        .expect("load root history after child retry attempt");
+    let retry_result = child_resume_find_tool_result(&root_history, "child-resume-retry-call");
+    if durable_retry {
+        assert!(!child_resume_result_is_error(retry_result));
+        assert!(retry_result.content.starts_with(&format!(
+            "child agent id: {}\nsubagent status: completed\n",
+            child_id.0
+        )));
+        assert!(retry_result.content.contains(CHILD_RESUME_RETRIED_ANSWER));
+    } else {
+        assert!(
+            child_resume_result_is_error(retry_result),
+            "task omission across reopen must be refused as a tool error"
+        );
+        assert!(
+            retry_result
+                .content
+                .contains("agent retry rejected: unverified freshness"),
+            "unexpected unverified reopen refusal: {}",
+            retry_result.content
+        );
+    }
+
+    let continued_turn = controller
+        .submit_turn_and_wait(
+            child_resume_operation(&root),
+            &session_id,
+            TurnId::new("child-resume-continue-turn"),
+            CHILD_RESUME_ROOT_CONTINUE_INPUT.to_string(),
+            "chatbot-child-resume-test".to_string(),
+        )
+        .await
+        .expect("child continuation root turn completes");
+    assert_eq!(continued_turn.outcome.status, TurnCompletionStatus::Completed);
+    assert_eq!(
+        continued_turn.outcome.final_content.as_deref(),
+        Some(CHILD_RESUME_ROOT_CONTINUE_DONE)
+    );
+    {
+        let calls = child_calls.lock().expect("child call log lock");
+        let expected_calls = if durable_retry { 2 } else { 1 };
+        assert_eq!(calls.len(), expected_calls);
+        let last_call = calls.last().expect("continuation invoked the child provider");
+        assert_eq!(
+            last_call.user_messages,
+            vec![
+                CHILD_RESUME_INTERRUPTED_TASK.to_string(),
+                CHILD_RESUME_CONTINUED_TASK.to_string(),
+            ]
+        );
+        let expected_assistants = if durable_retry {
+            vec![CHILD_RESUME_RETRIED_ANSWER.to_string()]
+        } else {
+            Vec::new()
+        };
+        assert_eq!(last_call.assistant_messages, expected_assistants);
+    }
+    let expected_child_messages: Vec<(Role, String)> = if durable_retry {
+        vec![
+            (Role::User, CHILD_RESUME_INTERRUPTED_TASK.to_string()),
+            (Role::Assistant, CHILD_RESUME_RETRIED_ANSWER.to_string()),
+            (Role::User, CHILD_RESUME_CONTINUED_TASK.to_string()),
+            (Role::Assistant, CHILD_RESUME_CONTINUED_ANSWER.to_string()),
+        ]
+    } else {
+        vec![
+            (Role::User, CHILD_RESUME_INTERRUPTED_TASK.to_string()),
+            (Role::User, CHILD_RESUME_CONTINUED_TASK.to_string()),
+            (Role::Assistant, CHILD_RESUME_CONTINUED_ANSWER.to_string()),
+        ]
+    };
+    let lease = store
+        .lease_session(&session_id)
+        .await
+        .expect("lease session after child continuation");
+    let registrations = lease
+        .list_child_conversations()
+        .await
+        .expect("list child registrations after continuation")
+        .expect("JSONL supports child registrations");
+    assert_eq!(registrations.len(), 1);
+    let registration = &registrations[0];
+    assert_eq!(registration.child_agent_id, child_id);
+    assert_eq!(registration.parent_agent_id, root_agent_id);
+    assert_eq!(registration.role.as_deref(), Some("reviewer"));
+    assert_eq!(registration.title.as_deref(), Some(CHILD_RESUME_TITLE));
+    assert_eq!(registration.context_mode, ContextMode::Isolated);
+    assert_eq!(registration.created_at, Some(created_at));
+    let resumed_at_after_continuation = registration
+        .resumed_at
+        .expect("admitted explicit continuation updated recency");
+    let child_history = lease
+        .load_messages(&child_id)
+        .await
+        .expect("load child history after continuation");
+    let child_messages: Vec<(Role, String)> = child_history
+        .iter()
+        .map(|message| (message.role, message.content.clone()))
+        .collect();
+    assert_eq!(child_messages, expected_child_messages);
+    let recovery = lease
+        .load_agent_recovery(&child_id)
+        .await
+        .expect("load child recovery after continuation")
+        .expect("persisted child recovery after continuation");
+    assert_eq!(recovery.agent_id, child_id);
+    assert_eq!(recovery.launch_kind, AgentLaunchKind::Builtin);
+    assert_eq!(recovery.parent_agent_id.as_ref(), Some(&root_agent_id));
+    assert_eq!(recovery.role.as_deref(), Some("reviewer"));
+    assert_eq!(recovery.context_mode, ContextMode::Isolated);
+    assert!(!recovery.retry.eligible);
+    let terminal = recovery
+        .terminal_outcome
+        .expect("terminal outcome after continuation");
+    assert_eq!(terminal.status, TurnCompletionStatus::Completed);
+    assert!(!terminal.retryable_interruption);
+    lease
+        .release()
+        .await
+        .expect("release continuation inspection lease");
+    let root_history = controller
+        .load_session_messages(&session_id)
+        .await
+        .expect("load root history after child continuation");
+    let continued_result =
+        child_resume_find_tool_result(&root_history, "child-resume-continue-call");
+    assert!(!child_resume_result_is_error(continued_result));
+    assert!(continued_result.content.starts_with(&format!(
+        "child agent id: {}\nsubagent status: completed\n",
+        child_id.0
+    )));
+    assert!(continued_result
+        .content
+        .contains(CHILD_RESUME_CONTINUED_ANSWER));
+    let view = controller
+        .inspect_subagent(&session_id, &child_id)
+        .await
+        .expect("inspect child after continuation")
+        .expect("child view after continuation");
+    assert_eq!(view.summary.child_agent_id, child_id);
+    assert_eq!(view.summary.parent_agent_id, root_agent_id);
+    assert_eq!(view.summary.title.as_deref(), Some(CHILD_RESUME_TITLE));
+    assert_eq!(view.summary.role.as_deref(), Some("reviewer"));
+    assert_eq!(view.summary.context_mode, ContextMode::Isolated);
+    assert!(!view.summary.running);
+    assert!(view.summary.resumed_at.is_some());
+    assert!(view
+        .messages
+        .iter()
+        .any(|message| message.role == Role::Assistant
+            && message.content == CHILD_RESUME_CONTINUED_ANSWER));
+
+    let refused_turn = controller
+        .submit_turn_and_wait(
+            child_resume_operation(&root),
+            &session_id,
+            TurnId::new("child-resume-refuse-turn"),
+            CHILD_RESUME_ROOT_REFUSE_INPUT.to_string(),
+            "chatbot-child-resume-test".to_string(),
+        )
+        .await
+        .expect("child refusal root turn completes");
+    assert_eq!(refused_turn.outcome.status, TurnCompletionStatus::Completed);
+    assert_eq!(
+        refused_turn.outcome.final_content.as_deref(),
+        Some(CHILD_RESUME_ROOT_REFUSE_DONE)
+    );
+    {
+        let calls = child_calls.lock().expect("child call log lock");
+        let expected_calls = if durable_retry { 2 } else { 1 };
+        assert_eq!(
+            calls.len(),
+            expected_calls,
+            "refused retry after completion must not dispatch the child provider"
+        );
+    }
+    let lease = store
+        .lease_session(&session_id)
+        .await
+        .expect("lease session after child refusal");
+    let registrations = lease
+        .list_child_conversations()
+        .await
+        .expect("list child registrations after refusal")
+        .expect("JSONL supports child registrations");
+    assert_eq!(registrations.len(), 1);
+    assert_eq!(registrations[0].child_agent_id, child_id);
+    assert_eq!(registrations[0].parent_agent_id, root_agent_id);
+    assert_eq!(registrations[0].role.as_deref(), Some("reviewer"));
+    assert_eq!(registrations[0].title.as_deref(), Some(CHILD_RESUME_TITLE));
+    assert_eq!(registrations[0].context_mode, ContextMode::Isolated);
+    assert_eq!(registrations[0].created_at, Some(created_at));
+    assert_eq!(
+        registrations[0].resumed_at,
+        Some(resumed_at_after_continuation),
+        "refused resume must not refresh recency"
+    );
+    let child_history = lease
+        .load_messages(&child_id)
+        .await
+        .expect("load child history after refusal");
+    let child_messages: Vec<(Role, String)> = child_history
+        .iter()
+        .map(|message| (message.role, message.content.clone()))
+        .collect();
+    assert_eq!(child_messages, expected_child_messages);
+    let recovery = lease
+        .load_agent_recovery(&child_id)
+        .await
+        .expect("load child recovery after refusal")
+        .expect("persisted child recovery after refusal");
+    assert_eq!(recovery.agent_id, child_id);
+    assert!(!recovery.retry.eligible);
+    assert_eq!(
+        recovery.retry.block_reason,
+        Some(rcode_protocol::AgentRetryBlockReason::Completed)
+    );
+    assert_eq!(
+        recovery
+            .terminal_outcome
+            .expect("terminal outcome after refusal")
+            .status,
+        TurnCompletionStatus::Completed
+    );
+    lease
+        .release()
+        .await
+        .expect("release refusal inspection lease");
+    let root_history = controller
+        .load_session_messages(&session_id)
+        .await
+        .expect("load root history after child refusal");
+    let refusal_result = child_resume_find_tool_result(&root_history, "child-resume-refuse-call");
+    assert!(
+        child_resume_result_is_error(refusal_result),
+        "completed child retry must be rejected as a tool error"
+    );
+    assert!(
+        refusal_result.content.contains("agent retry rejected: completed"),
+        "unexpected refusal result: {}",
+        refusal_result.content
+    );
+
+    root.request_shutdown();
+    tokio::time::timeout(Duration::from_secs(5), engine_task)
+        .await
+        .expect("reopened child-resume engine shuts down")
+        .expect("reopened child-resume engine task joins")
+        .expect("reopened child-resume engine lifecycle succeeds");
 }

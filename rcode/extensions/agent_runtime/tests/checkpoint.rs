@@ -21,8 +21,8 @@ use rcode_core::{
 use rcode_protocol::{
     hooks, keys, topics, AgentContextState, AgentId, AgentMailboxMessage, ArtifactEntry,
     ArtifactStore, ContextMode, PromptCacheBinding, PromptCacheCandidate, PromptCacheStrategy,
-    Role, SessionController, SessionId, SessionMeta, SessionLease, SessionStore, SubagentSpawner,
-    OperationSource,
+    Role, SessionController, SessionId, SessionMeta, SessionLease, SessionStore, SubagentResume,
+    SubagentSpawner, OperationSource,
     TokenMeasurements, ToolRegistry, TurnCompletionStatus, TurnId,
     TurnSubmittedEvent,
 };
@@ -165,7 +165,7 @@ async fn participation_is_structural_and_capture_requires_completed_quiescence()
     within(async {
         let extension = create_extension().expect("factory");
         let participant = participant_of(&extension);
-        assert_eq!(participant.schema_version(), 2);
+        assert_eq!(participant.schema_version(), 3);
 
         let root = Scope::new_root(ConfigDocument::new());
         let error = participant
@@ -297,7 +297,7 @@ async fn participation_is_structural_and_capture_requires_completed_quiescence()
         assert_eq!(payload, repeated);
 
         let error = participant
-            .prepare_restore(&root, 2, &payload)
+            .prepare_restore(&root, 4, &payload)
             .await
             .expect_err("unknown schema version");
         assert!(matches!(error, CoreError::Checkpoint(_)), "{error:?}");
@@ -1598,7 +1598,7 @@ async fn fallback_round_trip_restores_complete_store_and_stored_only_sessions() 
         engine.init().await.expect("restore engine init");
         let restored_participant = participant_of(&extension);
         let prepared = restored_participant
-            .prepare_restore(&root, 2, &payload)
+            .prepare_restore(&root, 3, &payload)
             .await
             .expect("prepare restore");
         restored_participant
@@ -1784,10 +1784,39 @@ async fn fallback_checkpoint_restore_resumes_registered_child_with_history() {
                     let spawner = scope
                         .require_service::<dyn SubagentSpawner>()
                         .expect("subagent spawner service");
-                    let task = child_task.lock().unwrap().clone();
-                    let mut spec = subagent_spec(&task, ContextMode::Isolated);
-                    spec.resume_agent_id = resume_id.lock().unwrap().clone();
-                    let outcome = spawner.run_subagent(&scope, None, spec).await;
+                    let task = {
+                        let guard = child_task.lock().unwrap();
+                        guard.clone()
+                    };
+                    let resume = {
+                        let guard = resume_id.lock().unwrap();
+                        guard.clone()
+                    };
+                    let outcome = match resume {
+                        Some(agent_id) => {
+                            spawner
+                                .resume_subagent(
+                                    &scope,
+                                    None,
+                                    SubagentResume {
+                                        agent_id,
+                                        task: Some(task),
+                                        allow_builtin: false,
+                                        allow_custom: false,
+                                    },
+                                )
+                                .await
+                        }
+                        None => {
+                            spawner
+                                .run_subagent(
+                                    &scope,
+                                    None,
+                                    subagent_spec(&task, ContextMode::Isolated),
+                                )
+                                .await
+                        }
+                    };
                     outcomes.lock().unwrap().push(outcome);
                     Ok(ok_results(&calls))
                 })
@@ -1869,7 +1898,7 @@ async fn fallback_checkpoint_restore_resumes_registered_child_with_history() {
         engine.init().await.expect("restore engine init");
         let participant = participant_of(&extension);
         let prepared = participant
-            .prepare_restore(&root, 2, &payload)
+            .prepare_restore(&root, 3, &payload)
             .await
             .expect("prepare fallback restore");
         participant
@@ -1946,6 +1975,10 @@ async fn legacy_fallback_checkpoint_restores_history_without_metrics() {
             .as_object_mut()
             .expect("fallback session object")
             .remove("child_conversations");
+        legacy["fallback"]["sessions"][0]
+            .as_object_mut()
+            .expect("fallback session object")
+            .remove("recoveries");
         legacy["fallback"]["sessions"][0]["agents"] = serde_json::json!([{
             "agent_id": "s1.agent-0",
             "messages": [
@@ -2055,8 +2088,9 @@ async fn legacy_v2_checkpoint_restores_history_and_metrics_without_child_registr
             .expect("fallback session object");
         fallback_session.insert("agents".to_string(), expected_agents.clone());
         fallback_session.insert("turn_metrics".to_string(), expected_turn_metrics.clone());
-        // The journal existed in v2; only child_conversations is absent from this old payload.
+        // The journal existed in v2; child conversations and recoveries are absent from this old payload.
         fallback_session.remove("child_conversations");
+        fallback_session.remove("recoveries");
         let payload = serde_json::to_vec(&old_v2).expect("old v2 payload");
 
         let root = Scope::new_root(ConfigDocument::new());
@@ -2156,6 +2190,11 @@ async fn legacy_v2_checkpoint_restores_history_and_metrics_without_child_registr
             serde_json::json!([]),
             "history must not manufacture a child registration"
         );
+        assert_eq!(
+            round_trip_session["recoveries"],
+            serde_json::json!([]),
+            "legacy checkpoints carry no recovery evidence"
+        );
 
         extension.shutdown(&root).await.expect("shutdown");
     })
@@ -2180,10 +2219,20 @@ async fn prepare_restore_rejects_incompatible_payloads_without_mutating_state() 
         let valid = valid_fallback_payload("s1");
         let valid_bytes = serde_json::to_vec(&valid).expect("valid payload");
         participant
-            .prepare_restore(&root, 2, &valid_bytes)
+            .prepare_restore(&root, 3, &valid_bytes)
             .await
-            .expect("valid v2 payload prepares");
-        let mut legacy = valid.clone();
+            .expect("valid v3 payload prepares");
+        let mut v2_payload = valid.clone();
+        v2_payload["fallback"]["sessions"][0]
+            .as_object_mut()
+            .expect("fallback session object")
+            .remove("recoveries");
+        let v2_bytes = serde_json::to_vec(&v2_payload).expect("v2 payload");
+        participant
+            .prepare_restore(&root, 2, &v2_bytes)
+            .await
+            .expect("valid v2 payload prepares without recovery records");
+        let mut legacy = v2_payload.clone();
         legacy["fallback"]["sessions"][0]
             .as_object_mut()
             .expect("fallback session object")
@@ -2293,8 +2342,65 @@ async fn prepare_restore_rejects_incompatible_payloads_without_mutating_state() 
             ["model_fallbacks"] =
             serde_json::json!("openai/gpt-4o:high,anthropic/claude-sonnet-4");
 
+        let recovery = recovery_json("s1");
+        let mut with_recovery = valid.clone();
+        with_recovery["fallback"]["sessions"][0]["recoveries"] =
+            serde_json::json!([recovery.clone()]);
+        let with_recovery_bytes =
+            serde_json::to_vec(&with_recovery).expect("valid recovery payload");
+        participant
+            .prepare_restore(&root, 3, &with_recovery_bytes)
+            .await
+            .expect("valid v3 recovery record prepares");
+
+        let mut child_recovery = recovery.clone();
+        child_recovery["agent_id"] = serde_json::json!("s1.agent-0.child-1");
+        child_recovery["launch_kind"] = serde_json::json!("direct");
+        child_recovery["parent_agent_id"] = serde_json::json!("s1.agent-0");
+        child_recovery["depth"] = serde_json::json!(1);
+        child_recovery["mailbox"] = serde_json::json!({"capacity": 2, "unread": []});
+        child_recovery["history_binding"]["message_count"] = serde_json::json!(0);
+        child_recovery
+            .as_object_mut()
+            .expect("child recovery object")
+            .remove("latest_request_anchor");
+        child_recovery["phase"] = serde_json::json!("idle");
+        child_recovery["retry"] =
+            serde_json::json!({"remaining_budget": 2, "remaining_iterations": 4, "eligible": false});
+        let mut conflicting_artifact_recovery = child_recovery.clone();
+        conflicting_artifact_recovery["shared_artifacts"]["entries"][0]["content"] =
+            serde_json::json!("different-content");
+        let mut wrong_recovery_identity = recovery.clone();
+        wrong_recovery_identity["session_id"] = serde_json::json!("other-session");
+        wrong_recovery_identity["latest_request_anchor"]["session_id"] =
+            serde_json::json!("other-session");
+        wrong_recovery_identity["mailbox"] = serde_json::json!({"capacity": 2, "unread": []});
+        let mut invalid_recovery_snapshot = recovery.clone();
+        invalid_recovery_snapshot["shared_artifacts"]["entries"][0]["key"] =
+            serde_json::json!("");
+        let mut missing_recoveries = valid.clone();
+        missing_recoveries["fallback"]["sessions"][0]
+            .as_object_mut()
+            .expect("fallback session object")
+            .remove("recoveries");
+        let mut unsorted_recoveries = valid.clone();
+        unsorted_recoveries["fallback"]["sessions"][0]["recoveries"] =
+            serde_json::json!([child_recovery.clone(), recovery.clone()]);
+        let mut duplicate_recoveries = valid.clone();
+        duplicate_recoveries["fallback"]["sessions"][0]["recoveries"] =
+            serde_json::json!([recovery.clone(), recovery.clone()]);
+        let mut conflicting_recoveries = valid.clone();
+        conflicting_recoveries["fallback"]["sessions"][0]["recoveries"] =
+            serde_json::json!([recovery.clone(), conflicting_artifact_recovery]);
+        let mut wrong_recovery_identity_payload = valid.clone();
+        wrong_recovery_identity_payload["fallback"]["sessions"][0]["recoveries"] =
+            serde_json::json!([wrong_recovery_identity]);
+        let mut invalid_recovery_snapshot_payload = valid.clone();
+        invalid_recovery_snapshot_payload["fallback"]["sessions"][0]["recoveries"] =
+            serde_json::json!([invalid_recovery_snapshot]);
+
         let cases = [
-            ("invalid json", b"{not-json".to_vec(), 2u32),
+            ("invalid json", b"{not-json".to_vec(), 3u32),
             (
                 "schema version",
                 serde_json::to_vec(&valid).expect("valid json"),
@@ -2303,71 +2409,101 @@ async fn prepare_restore_rejects_incompatible_payloads_without_mutating_state() 
             (
                 "unknown schema version",
                 serde_json::to_vec(&valid).expect("valid json"),
-                3u32,
+                4u32,
             ),
-            ("store mode", serde_json::to_vec(&external).unwrap(), 2),
-            ("unsorted sessions", serde_json::to_vec(&unsorted).unwrap(), 2),
-            ("duplicate sessions", serde_json::to_vec(&duplicate).unwrap(), 2),
+            ("store mode", serde_json::to_vec(&external).unwrap(), 3),
+            ("unsorted sessions", serde_json::to_vec(&unsorted).unwrap(), 3),
+            ("duplicate sessions", serde_json::to_vec(&duplicate).unwrap(), 3),
             (
                 "duplicate turn metric record IDs",
                 serde_json::to_vec(&duplicate_metrics).unwrap(),
-                2,
+                3,
             ),
             (
-                "missing v2 turn journal",
+                "missing v3 turn journal",
                 serde_json::to_vec(&missing_metrics).unwrap(),
-                2,
+                3,
             ),
             (
                 "duplicate child conversation IDs",
                 serde_json::to_vec(&duplicate_child_conversations).unwrap(),
-                2,
+                3,
             ),
             (
                 "child conversation has unknown parent",
                 serde_json::to_vec(&wrong_child_parent).unwrap(),
-                2,
+                3,
             ),
-            ("wrong root", serde_json::to_vec(&wrong_root).unwrap(), 2),
+            ("wrong root", serde_json::to_vec(&wrong_root).unwrap(), 3),
             (
                 "zero capacity",
                 serde_json::to_vec(&zero_capacity).unwrap(),
-                2,
+                3,
             ),
             (
                 "capacity overflow",
                 serde_json::to_vec(&overflowing).unwrap(),
-                2,
+                3,
             ),
             (
                 "wrong mailbox target",
                 serde_json::to_vec(&wrong_target).unwrap(),
-                2,
+                3,
             ),
             (
                 "artifact order",
                 serde_json::to_vec(&unsorted_artifacts).unwrap(),
-                2,
+                3,
             ),
             (
                 "missing fallback",
                 serde_json::to_vec(&missing_fallback).unwrap(),
-                2,
+                3,
             ),
             (
                 "suffixless reserved model metadata",
                 serde_json::to_vec(&suffixless_model_metadata).unwrap(),
-                2,
+                3,
             ),
             (
                 "malformed model fallback metadata",
                 serde_json::to_vec(&malformed_fallback_model_metadata).unwrap(),
-                2,
+                3,
             ),
             (
                 "missing live session",
                 serde_json::to_vec(&missing_live).unwrap(),
-                2,
+                3,
+            ),
+            (
+                "missing v3 recovery records",
+                serde_json::to_vec(&missing_recoveries).unwrap(),
+                3,
+            ),
+            (
+                "unsorted recovery records",
+                serde_json::to_vec(&unsorted_recoveries).unwrap(),
+                3,
+            ),
+            (
+                "duplicate recovery records",
+                serde_json::to_vec(&duplicate_recoveries).unwrap(),
+                3,
+            ),
+            (
+                "conflicting shared artifact snapshots",
+                serde_json::to_vec(&conflicting_recoveries).unwrap(),
+                3,
+            ),
+            (
+                "wrong recovery identity",
+                serde_json::to_vec(&wrong_recovery_identity_payload).unwrap(),
+                3,
+            ),
+            (
+                "invalid recovery artifact snapshot",
+                serde_json::to_vec(&invalid_recovery_snapshot_payload).unwrap(),
+                3,
             ),
         ];
         for (case, payload, version) in cases {
@@ -2637,6 +2773,7 @@ fn fallback_session_json(session_id: &str) -> serde_json::Value {
             "context_mode": "isolated",
         }],
         "turn_metrics": [],
+        "recoveries": [],
     })
 }
 
@@ -2647,6 +2784,59 @@ fn mailbox_message_json(session_id: &str, to: &str, body: &str) -> serde_json::V
         "to": to,
         "kind": "note",
         "body": body,
+    })
+}
+
+fn recovery_json(session_id: &str) -> serde_json::Value {
+    let agent_id = format!("{session_id}.agent-0");
+    serde_json::json!({
+        "version": 1,
+        "session_id": session_id,
+        "agent_id": agent_id,
+        "launch_kind": "root",
+        "depth": 0,
+        "context_mode": "isolated",
+        "settings": {
+            "system_prompt": "recovery-prompt",
+            "models": {"candidates": [{"provider": "fake", "model": "m"}]},
+            "request_timeout_ms": 120000,
+            "max_retries": 2,
+            "tool_batch_timeout_ms": 120000,
+        },
+        "ceiling": {"max_iterations": 4},
+        "mailbox": {
+            "capacity": 2,
+            "unread": [{
+                "session_id": session_id,
+                "from": "old-peer",
+                "to": agent_id,
+                "kind": "note",
+                "body": "old-inbox",
+            }],
+        },
+        "shared_artifacts": {
+            "revision": 1,
+            "entries": [{
+                "key": "old-artifact",
+                "author": "old-author",
+                "content": "old-content",
+                "created_at_ms": 7,
+            }],
+        },
+        "latest_request_anchor": {
+            "session_id": session_id,
+            "agent_id": agent_id,
+            "turn_id": "turn-1",
+            "record_id": "record-1",
+            "root_record_id": "record-1",
+            "kind": "execution_input",
+        },
+        "history_binding": {
+            "message_count": 1,
+            "digest": "0000000000000000000000000000000000000000000000000000000000000000",
+        },
+        "phase": "committed",
+        "retry": {"remaining_budget": 2, "remaining_iterations": 4, "eligible": true},
     })
 }
 

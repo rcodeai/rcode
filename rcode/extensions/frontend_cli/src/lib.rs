@@ -404,6 +404,9 @@ fn interrupt_hook<'a>(
                 return Ok(HookOutcome::Continue);
             }
         };
+        let handled_or_carried = |state: &Arc<Mutex<CliState>>, turn_id: Option<&rcode_protocol::TurnId>| {
+            turn_id.is_some_and(|turn_id| lock(state).request_retry_cancel(turn_id))
+        };
         match controller
             .cancel_turn(
                 OperationContext::new(operation_id),
@@ -416,13 +419,23 @@ fn interrupt_hook<'a>(
                 payload.handled_by = Some(EXTENSION_NAME.to_string());
                 Ok(HookOutcome::ShortCircuit)
             }
-            Ok(_) => Ok(HookOutcome::Continue),
+            Ok(_) => {
+                if handled_or_carried(&state, turn_id.as_ref()) {
+                    payload.handled_by = Some(EXTENSION_NAME.to_string());
+                    return Ok(HookOutcome::ShortCircuit);
+                }
+                Ok(HookOutcome::Continue)
+            }
             Err(error) => {
                 tracing::warn!(
                     session = %session_id.0,
                     %error,
                     "frontend_cli failed to cancel the active turn"
                 );
+                if handled_or_carried(&state, turn_id.as_ref()) {
+                    payload.handled_by = Some(EXTENSION_NAME.to_string());
+                    return Ok(HookOutcome::ShortCircuit);
+                }
                 Ok(HookOutcome::Continue)
             }
         }

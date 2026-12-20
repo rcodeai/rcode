@@ -11,7 +11,7 @@ description: Configure shared TUI status bars and per-turn footer templates.
 | --- | --- | --- |
 | `top_status_bar` | Array of strings; `["{session}"]` | TUI top status-bar template items. |
 | `status_bar` | Array of strings; `["{turn_status}", "{background_busy}", "{model}", "config v{config_version}"]` | TUI bottom status-bar template items. |
-| `turn_footer` | Array of strings; `["in {turn_input_tokens}", "out {turn_output_tokens}", "cached {turn_cache_read_input_tokens}", "{turn_duration_seconds} s", "~{turn_estimated_output_tokens_per_second} tps"]` | TUI per-turn footer template items. |
+| `turn_footer` | Array of strings; `["in {turn_uncached_input_tokens}", "out {turn_output_tokens}", "cached {turn_cache_read_input_tokens}", "{turn_duration_seconds} s", "~{turn_estimated_output_tokens_per_second} tps"]` | Per-turn footer template items shared by TUI footers and daemon turn-status reads. |
 
 The exact default arrays can also be written explicitly:
 
@@ -20,7 +20,7 @@ The exact default arrays can also be written explicitly:
 top_status_bar = ["{session}"]
 status_bar = ["{turn_status}", "{background_busy}", "{model}", "config v{config_version}"]
 turn_footer = [
-  "in {turn_input_tokens}",
+  "in {turn_uncached_input_tokens}",
   "out {turn_output_tokens}",
   "cached {turn_cache_read_input_tokens}",
   "{turn_duration_seconds} s",
@@ -96,24 +96,26 @@ Summary-backed values require a focused session and an available summary. A miss
 
 ## Per-turn footer placeholders
 
-Footer values refer to the exact accepted root or registered child reply's execution record, not to an aggregate session summary. They are numeric strings without labels or units; put labels and units in the template. `≥` marks a truthful lower bound.
+Footer values refer to one exact display interval of an accepted root or registered child execution, not to an aggregate session summary. Each execution freezes one ordered interval for each fully settled tool batch—attached to the last invocation in call order—and one final interval for the anchored final reply. The first interval starts at the execution's metrics origin; each later interval starts at the previous boundary. Interval `duration_ms` is contiguous monotonic wall time from that boundary, including retries, waits, and tool work and counting parallel wall time once; `completed_at_ms` is the freeze timestamp. Interval totals are exclusive and include only that agent's accepted measurements and tool outcomes; whole-execution totals and `total_tokens` remain unchanged alongside the intervals. A batch footer uses only that batch's interval, and a final reply uses only its own final interval. Values are numeric strings without labels or units; put labels and units in the template. `≥` marks a truthful lower bound.
 
 | Placeholder | Value and availability |
 | --- | --- |
-| `turn_input_tokens` | Input-token count for the exact execution. |
-| `turn_uncached_input_tokens` | Input minus cache-read tokens, only for reported pairs; cache-write input remains included. |
-| `turn_output_tokens` | Output-token count. |
-| `turn_cache_read_input_tokens` | Cache-read input-token count. |
-| `turn_cache_write_input_tokens` | Cache-write input-token count. |
-| `turn_total_tokens` | Checked sum of the exact input and output token totals; available only when both are exact and their sum does not overflow. |
-| `turn_completed_at_ms` | Completion timestamp in Unix milliseconds. |
-| `turn_duration_ms` | Execution duration in milliseconds; `≥` if saturated. |
-| `turn_duration_seconds` | The same duration converted to seconds, with up to three fractional digits and trailing zeros removed; `≥` if saturated. |
-| `turn_estimated_output_tokens_per_second` | Estimated request-throughput rate: paired normalized provider-reported output tokens divided by successful streamed request durations, rounded to one decimal place with ties upward. |
+| `turn_input_tokens` | Total input-token count for the selected interval; available to custom templates and intentionally absent from the shared default. |
+| `turn_uncached_input_tokens` | Input minus cache-read tokens, with cache-write input still included; the shared default input placeholder. Available only for responses reporting both operands with cache-read not exceeding input. |
+| `turn_output_tokens` | Output-token count for the selected interval. |
+| `turn_cache_read_input_tokens` | Cache-read input-token count for the selected interval. |
+| `turn_cache_write_input_tokens` | Cache-write input-token count for the selected interval. |
+| `turn_total_tokens` | Checked sum of the exact input and output token totals for the selected interval; available only when both are exact and their sum does not overflow. |
+| `turn_completed_at_ms` | Selected interval's completion timestamp in Unix milliseconds. |
+| `turn_duration_ms` | Selected interval's elapsed duration in milliseconds, from execution origin or the previous interval boundary; `≥` if saturated. |
+| `turn_duration_seconds` | The same interval duration converted to seconds, with up to three fractional digits and trailing zeros removed; `≥` if saturated. |
+| `turn_estimated_output_tokens_per_second` | Estimated request-throughput rate for the selected interval: paired normalized provider-reported output tokens divided by successful streamed request durations, rounded to one decimal place with ties upward. |
 
-A token dimension with no reporting responses is unavailable. Incomplete coverage, overflow, or saturation produces a lower bound; an exact reported zero remains `0`. `turn_total_tokens` is unavailable if either dimension is not exact or their sum overflows. `turn_output_tokens_per_second` is obsolete, is not an alias, and is not a recognized placeholder.
+The shared default intentionally uses `turn_uncached_input_tokens` for input; `turn_input_tokens`, `turn_cache_write_input_tokens`, `turn_total_tokens`, and `turn_completed_at_ms` remain recognized placeholders for custom templates. A token dimension with no reporting responses is unavailable. Incomplete coverage, overflow, or saturation produces a lower bound; an exact reported zero remains `0`. `turn_total_tokens` is unavailable if either dimension is not exact or their sum overflows. A response missing either normalized input or cache-read tokens, or reporting cache-read greater than input, leaves uncached input unreported for that response without changing acceptance or any other dimension; legacy records are never backfilled by subtracting aggregate totals. `turn_output_tokens_per_second` is obsolete, is not an alias, and is not a recognized placeholder.
 
-The estimated rate uses positive normalized provider-reported output-token counts paired with positive successful-request durations for the same accepted provider completions. It is available only when every accepted provider completion has a pair, the completion count is nonzero and nonsaturated, both paired sums are positive, and neither sum overflowed. Accepted non-streaming completions and streamed completions without a positive output-and-duration pair remain in the coverage denominator and make the rate unavailable; failed attempts and synthetic completions are excluded. The duration runs from dispatch of the successful HTTP attempt (after request preparation and retry backoff) through the body read that completes its accepted native terminal frame. It includes network delivery, provider queueing and prefill, hidden work, and proxy delivery; it excludes failed attempts and their retry backoff, runtime admission-queue waits, and tool execution between requests. This is a request-level measure, not a sum of visible fragment gaps. For Responses, clean-EOF/tail validation must still succeed before completion is accepted, but its post-terminal time is excluded. The estimate approximates client-side request throughput, not model decode speed or whole-execution time, and it never falls back to `turn_duration_ms`. Historical raw `stream_output` metrics are not converted or backfilled into request-output pairs; records without those pairs have no estimated rate.
+Execution records without `intervals` are legacy data. An omitted interval selector may project their whole-execution totals; an explicit interval selector is unavailable. New or malformed interval data never falls back to partial cumulative figures or substitutes whole-execution totals for a missing interval, and malformed interval sequences are rejected.
+
+The estimated rate uses positive normalized provider-reported output-token counts paired with positive successful-request durations for the same accepted provider completions. It is available only when every accepted provider completion has a pair, the completion count is nonzero and nonsaturated, both paired sums are positive, and neither sum overflowed. Accepted non-streaming completions and streamed completions without a positive output-and-duration pair remain in the coverage denominator and make the rate unavailable; failed attempts and synthetic completions are excluded. The duration runs from dispatch of the successful HTTP attempt (after request preparation and retry backoff) through the body read that completes its accepted native terminal frame. It includes network delivery, provider queueing and prefill, hidden work, and proxy delivery; it excludes failed attempts and their retry backoff, runtime admission-queue waits, and tool execution between requests. This is a request-level measure, not a sum of visible fragment gaps. For Responses, clean-EOF/tail validation must still succeed before completion is accepted, but its post-terminal time is excluded. The estimate approximates client-side request throughput, not model decode speed or whole-execution time, and it never falls back to `turn_duration_ms`. For an interval projection, these pairs and completed-response counts come only from that interval's exclusive totals; for legacy whole-execution fallback, they come from the execution's totals. Historical raw `stream_output` metrics are not converted or backfilled into request-output pairs; records without those pairs have no estimated rate.
 
 A footer item containing recognized turn-metric placeholders is omitted when none of those placeholders has a value. The whole footer is omitted unless at least one recognized turn metric is available; once one is available, literal-only items may appear. Unknown footer placeholders substitute nothing. Nonempty rendered footer items are joined by ` · `.
 

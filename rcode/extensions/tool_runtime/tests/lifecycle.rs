@@ -48,6 +48,7 @@ async fn init_defers_policy_and_callable_tools_until_post_init() {
     for name in [
         "execute_command",
         "read_file",
+        "resume_subagent",
         "spawn_custom_subagent",
         "spawn_subagent",
         "write_file",
@@ -75,6 +76,9 @@ async fn init_defers_policy_and_callable_tools_until_post_init() {
     assert!(registry.is_reserved("spawn_subagent"));
     assert!(!registry.is_registered("spawn_subagent"));
     assert!(registry.get("spawn_subagent").is_none());
+    assert!(registry.is_reserved("resume_subagent"));
+    assert!(!registry.is_registered("resume_subagent"));
+    assert!(registry.get("resume_subagent").is_none());
 }
 
 #[tokio::test]
@@ -262,6 +266,10 @@ async fn spawn_subagent_bridge_passes_the_caller_scope() {
     assert_eq!(spec.context_mode, ContextMode::SharedWorkspace);
     assert_eq!(spec.allowed_tools, Some(vec!["read_file".to_string()]));
     assert_eq!(spec.name.as_deref(), Some("helper"));
+    assert_eq!(
+        *spawner.last_launch_kind.lock().unwrap(),
+        Some("builtin")
+    );
 }
 
 fn short_circuit_with_result<'a>(

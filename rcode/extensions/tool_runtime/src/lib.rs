@@ -32,7 +32,7 @@ use rcode_protocol::{
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-/// Registry-lifetime ownership handles and bindings for the five built-in tool names.
+/// Registry-lifetime ownership handles and bindings for the six built-in tool names.
 ///
 /// Spec: TOOL-API-01, TOOL-API-04, TOOL-DEC-04
 struct BuiltinBindings {
@@ -43,8 +43,10 @@ struct BuiltinBindings {
     execute_command_tool: Arc<dyn Tool>,
     spawn_subagent: ToolReservation,
     spawn_custom_subagent: ToolReservation,
+    resume_subagent: ToolReservation,
     subagent_tools: Arc<executor::SubagentToolBindings>,
-    /// Set once `post_init` found the spawner service and registered both subagent bridges.
+    subagent_limits: Arc<std::sync::RwLock<tools::SubagentLimits>>,
+    /// Set once `post_init` found the spawner service and registered both spawn bridges.
     spawner_bound: bool,
     /// Set after the validated effective policy and callable registrations are installed.
     post_initialized: bool,
@@ -53,15 +55,16 @@ struct BuiltinBindings {
 impl BuiltinBindings {
     /// Complete desired visibility of every bound built-in, in one batch ready for commit.
     ///
-    /// Both subagent bridges participate only when a spawner was actually bound at `post_init`;
-    /// reservation-only names must never enter a visibility transaction.
+    /// Both spawn bridges and the resume bridge participate only when a spawner was actually
+    /// bound at `post_init`; reservation-only names must never enter a visibility transaction.
+    /// Resume is exposed iff either spawn switch is enabled.
     ///
-    /// Spec: TOOL-API-01, TOOL-ACC-06
+    /// Spec: TOOL-API-01, TOOL-API-04, TOOL-ACC-06
     fn visibility_updates(
         &self,
         configuration: &ToolRuntimeConfig,
     ) -> Vec<(&ToolReservation, ToolVisibility)> {
-        let mut updates = Vec::with_capacity(5);
+        let mut updates = Vec::with_capacity(6);
         updates.push((&self.read_file, visibility(configuration.enable_builtin_fs)));
         updates.push((&self.write_file, visibility(configuration.enable_builtin_fs)));
         updates.push((
@@ -76,6 +79,13 @@ impl BuiltinBindings {
             updates.push((
                 &self.spawn_custom_subagent,
                 visibility(configuration.enable_custom_subagent),
+            ));
+            updates.push((
+                &self.resume_subagent,
+                visibility(
+                    configuration.enable_builtin_subagent_tool
+                        || configuration.enable_custom_subagent,
+                ),
             ));
         }
         updates
@@ -189,6 +199,7 @@ impl Extension for ToolRuntimeExtension {
         let execute_command = registry.reserve(tools::EXECUTE_COMMAND_TOOL_NAME)?;
         let spawn_subagent = registry.reserve("spawn_subagent")?;
         let spawn_custom_subagent = registry.reserve("spawn_custom_subagent")?;
+        let resume_subagent = registry.reserve("resume_subagent")?;
 
         // Keep the exact command implementation in the executor before it is callable-bound.
         let execute_command_tool: Arc<dyn Tool> = Arc::new(tools::ExecuteCommandTool);
@@ -202,7 +213,9 @@ impl Extension for ToolRuntimeExtension {
             execute_command_tool: Arc::clone(&execute_command_tool),
             spawn_subagent,
             spawn_custom_subagent,
+            resume_subagent,
             subagent_tools: Arc::clone(&subagent_tools),
+            subagent_limits: Arc::new(std::sync::RwLock::new(tools::SubagentLimits::default())),
             spawner_bound: false,
             post_initialized: false,
         });
@@ -256,6 +269,13 @@ impl Extension for ToolRuntimeExtension {
         )?;
 
         if let Some(spawner) = scope.service::<dyn SubagentSpawner>() {
+            *bindings
+                .subagent_limits
+                .write()
+                .unwrap_or_else(PoisonError::into_inner) = tools::SubagentLimits {
+                allow_builtin: configuration.enable_builtin_subagent_tool,
+                allow_custom: configuration.enable_custom_subagent,
+            };
             let spawn_subagent_implementation =
                 Arc::new(tools::SpawnSubagentTool::new(Arc::clone(&spawner)));
             let spawn_subagent_tool: Arc<dyn Tool> = spawn_subagent_implementation.clone();
@@ -280,6 +300,23 @@ impl Extension for ToolRuntimeExtension {
                 spawn_custom_tool,
                 spawn_custom_implementation,
             );
+
+            let resume_implementation = Arc::new(tools::ResumeSubagentTool::new(
+                Arc::clone(&spawner),
+                Arc::clone(&bindings.subagent_limits),
+            ));
+            let resume_tool: Arc<dyn Tool> = resume_implementation.clone();
+            bindings.registry.register_reserved(
+                &bindings.resume_subagent,
+                Arc::clone(&resume_tool),
+                visibility(
+                    configuration.enable_builtin_subagent_tool
+                        || configuration.enable_custom_subagent,
+                ),
+            )?;
+            bindings
+                .subagent_tools
+                .bind_resume_subagent(resume_tool, resume_implementation);
             bindings.spawner_bound = true;
         }
 
@@ -343,10 +380,21 @@ impl ToolRuntimeExtension {
                 return;
             };
             let updates = bindings.visibility_updates(&configuration);
+            let mut limits = bindings
+                .subagent_limits
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
             if let Err(error) = bindings.registry.set_visibility_batch(&updates) {
                 tracing::warn!(%error, "failed to commit tool_runtime built-in visibility batch");
                 return;
             }
+            if bindings.spawner_bound {
+                *limits = tools::SubagentLimits {
+                    allow_builtin: configuration.enable_builtin_subagent_tool,
+                    allow_custom: configuration.enable_custom_subagent,
+                };
+            }
+            drop(limits);
         }
         drop(guard);
 

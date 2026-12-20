@@ -69,9 +69,10 @@ const DATA_DIR_COMPARATOR_ID: &str = "session_store.data_dir";
 
 /// Structural checkpoint payload schema version (`STR-API-06`).
 ///
-/// Version `2` adds the session turn journal while restore explicitly accepts legacy v1 data.
+/// Version `2` adds the session turn journal and child registrations; version `3` adds
+/// per-agent recovery records. Restore explicitly accepts legacy v1/v2 data.
 // Spec: STR-API-06
-pub const SESSION_STORE_CHECKPOINT_SCHEMA_VERSION: u32 = 2;
+pub const SESSION_STORE_CHECKPOINT_SCHEMA_VERSION: u32 = 3;
 
 /// Storage backend selector (`STR-API-02`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -60,4 +60,27 @@ impl ArtifactStore {
         keys.sort();
         keys
     }
+
+    /// Canonical session-wide snapshot: ascending keys, append order within each key.
+    pub fn snapshot(&self) -> Vec<ArtifactEntry> {
+        let entries = self.entries.read().unwrap_or_else(PoisonError::into_inner);
+        let mut keys: Vec<&String> = entries.keys().collect();
+        keys.sort();
+        let mut snapshot = Vec::new();
+        for key in keys {
+            if let Some(versions) = entries.get(key) {
+                snapshot.extend(versions.iter().cloned());
+            }
+        }
+        snapshot
+    }
+
+    /// Rebuilds a store by replaying snapshot entries in order.
+    pub fn from_snapshot(entries: &[ArtifactEntry]) -> Self {
+        let store = Self::new();
+        for entry in entries {
+            store.append(entry.clone());
+        }
+        store
+    }
 }

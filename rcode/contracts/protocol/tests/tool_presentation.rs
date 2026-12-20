@@ -111,6 +111,7 @@ fn tool_presentation_dto_roundtrips_all_modes_statuses_and_references() {
     assert!(initial_json.get("parent_execution_id").is_none());
     assert!(initial_json.get("content").is_none());
     assert!(initial_json.get("duration_ms").is_none());
+    assert!(initial_json.get("turn_interval").is_none());
 
     let full = ToolPresentation {
         session_id: session_id(),
@@ -130,6 +131,7 @@ fn tool_presentation_dto_roundtrips_all_modes_statuses_and_references() {
         parent_execution_id: Some("exec-parent".to_string()),
         content: Some("body".to_string()),
         duration_ms: Some(25),
+        turn_interval: None,
     };
     let encoded = serde_json::to_string(&full).expect("serialize full presentation");
     let decoded: ToolPresentation =
@@ -1007,4 +1009,79 @@ fn history_summaries_and_detail_never_copy_bodies_into_summaries() {
         4,
     )
     .is_err());
+}
+
+#[test]
+fn turn_interval_is_live_only_and_never_serialized_into_metadata() {
+    let interval = TurnInterval {
+        record_id: "record-live".to_string(),
+        index: 0,
+        tool_execution_id: Some("exec-interval".to_string()),
+        duration_ms: 12,
+        completed_at_ms: 34,
+        totals: TurnMetricsTotals::default(),
+    };
+    let result = result_for("call-interval", "read_file", "interval body", false, false);
+    let mut live = finished_root(
+        "call-interval",
+        "read_file",
+        "exec-interval",
+        "interval body",
+    );
+    live.turn_interval = Some(interval.clone());
+    let encoded_live = serde_json::to_value(&live).expect("serialize live presentation");
+    assert_eq!(
+        encoded_live["turn_interval"]["record_id"],
+        json!("record-live")
+    );
+    assert_eq!(encoded_live["turn_interval"]["index"], json!(0));
+    assert_eq!(
+        encoded_live["turn_interval"]["tool_execution_id"],
+        json!("exec-interval")
+    );
+    let decoded: ToolPresentation =
+        serde_json::from_value(encoded_live).expect("deserialize live presentation");
+    assert_eq!(decoded, live);
+
+    let page =
+        tool_presentation_page(std::slice::from_ref(&live), None, 10).expect("live page");
+    assert_eq!(page.items[0].turn_interval, Some(interval.clone()));
+
+    let mut message = DialogMessage::tool_result(&result, 42);
+    live.write_metadata(&mut message);
+    let metadata = message
+        .extra
+        .get(TOOL_PRESENTATION_KEY)
+        .expect("metadata written");
+    assert!(metadata.get("turn_interval").is_none());
+    assert!(
+        !serde_json::to_string(metadata)
+            .expect("serialize metadata")
+            .contains("record-live"),
+        "live intervals are never serialized into message metadata"
+    );
+
+    let history = ToolPresentation::history(&session_id(), &[message.clone()]);
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].turn_interval, None);
+    let expected = ToolPresentation {
+        turn_interval: None,
+        ..live.clone()
+    };
+    assert_eq!(history[0], expected);
+
+    let mut injected = message;
+    injected
+        .extra
+        .get_mut(TOOL_PRESENTATION_KEY)
+        .and_then(Value::as_object_mut)
+        .expect("metadata object")
+        .insert(
+            "turn_interval".to_string(),
+            serde_json::to_value(&interval).expect("interval value"),
+        );
+    let fallback = ToolPresentation::history(&session_id(), &[injected]);
+    assert_eq!(fallback.len(), 1);
+    assert!(fallback[0].execution_id.starts_with("legacy-"));
+    assert_eq!(fallback[0].turn_interval, None);
 }

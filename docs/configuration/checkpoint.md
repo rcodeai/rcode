@@ -28,3 +28,11 @@ retention = 3
 On a graceful shutdown, rcode prepares and commits a checkpoint; the next startup restores the latest complete generation before accepting work. A process that has no checkpoint yet starts without restored state. Forced shutdowns can skip creating a new checkpoint; see the [lifecycle guide](/guide/lifecycle) for shutdown behavior.
 
 Restore fails closed: if the latest complete checkpoint is corrupt or incompatible with the running preset, startup fails rather than silently starting with empty state or falling back to an older generation. For configuration discovery and precedence, see the [configuration overview](/configuration/).
+
+## Recovery state and compatibility
+
+New checkpoint generations include per-agent recovery state in addition to session metadata, histories, terminal journals, and child registrations. For JSONL sessions, restore validates the captured files and their recorded contents read-only under leases; disk remains authoritative, newer data is never overwritten, and unexplained drift or an unresolved history append marker fails startup. See [session store recovery and crash durability](/configuration/session-store#recovery-state-and-crash-durability) for the durability limits that govern retry after restart.
+
+Restore accepts compatible older checkpoint generations, but they carry no recovery records and cannot make an interrupted request retryable. Missing legacy fields are not inferred as zero measurements or registrations. Memory and fallback checkpoint restore reconstructs stored conversation, child registrations, effective behavioral settings, inbox, and shared artifact state where captured, but cannot prove retry freshness across restart: input-free retry is rejected as unverified until a new request supplies fresh evidence. Child conversations with intact history can still be continued by an explicit task through `resume_subagent`.
+
+A checkpoint restores data, not execution. It does not recreate active turns, live handles, worker queues, leases, or subagent quota permits, and it does not automatically resume or retry anything. After startup, no turn or child runs until new input or an explicit retry or resume request is admitted. A crash never creates a checkpoint generation; the next startup restores only the newest previously committed generation.

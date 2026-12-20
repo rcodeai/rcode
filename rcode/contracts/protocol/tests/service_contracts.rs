@@ -75,7 +75,6 @@ fn spec(task: &str) -> SubagentSpec {
     SubagentSpec {
         name: None,
         task: task.to_string(),
-        resume_agent_id: None,
         context_mode: ContextMode::Isolated,
         role: None,
         system_prompt_override: None,
@@ -86,6 +85,62 @@ fn spec(task: &str) -> SubagentSpec {
         max_iterations: None,
         timeout_ms: None,
         extra: Map::new(),
+    }
+}
+
+fn recovery_fixture(session_id: &SessionId, agent_id: &AgentId) -> AgentRecovery {
+    AgentRecovery {
+        version: AGENT_RECOVERY_VERSION,
+        session_id: session_id.clone(),
+        agent_id: agent_id.clone(),
+        launch_kind: AgentLaunchKind::Builtin,
+        parent_agent_id: Some(AgentId::new("agent-parent")),
+        depth: 1,
+        context_mode: ContextMode::Isolated,
+        role: None,
+        settings: AgentRecoverySettings {
+            system_prompt: Some("be concise".to_string()),
+            models: AgentModelSettings {
+                candidates: vec![ModelSpec {
+                    provider: "openai".to_string(),
+                    model: "gpt-4o".to_string(),
+                    thinking_level: None,
+                }],
+            },
+            temperature: None,
+            max_tokens: None,
+            request_timeout_ms: 120_000,
+            max_retries: 2,
+            tool_batch_timeout_ms: 120_000,
+        },
+        ceiling: AgentRecoveryCeiling {
+            allowed_tools: Some(vec!["read_file".to_string()]),
+            max_iterations: 4,
+            timeout_ms: Some(30_000),
+            workspace_policy: None,
+        },
+        mailbox: AgentMailboxSnapshot {
+            capacity: 4,
+            unread: Vec::new(),
+        },
+        shared_artifacts: AgentArtifactSnapshot {
+            revision: 1,
+            entries: Vec::new(),
+        },
+        latest_request_anchor: None,
+        history_binding: AgentHistoryBinding {
+            message_count: 0,
+            digest: "0".repeat(64),
+        },
+        phase: AgentRecoveryPhase::Idle,
+        retry: AgentRetryState {
+            remaining_budget: 1,
+            remaining_iterations: 4,
+            eligible: false,
+            block_reason: None,
+            provenance: None,
+        },
+        terminal_outcome: None,
     }
 }
 
@@ -1206,6 +1261,18 @@ fn session_lease_child_conversation_methods_default_to_unsupported() {
         None,
         "the default resume-time update must not create or authorize a child"
     );
+    assert_eq!(
+        poll_ready(lease.load_agent_recovery(&child.child_agent_id))
+            .expect("default recovery load"),
+        None,
+        "absent and unsupported recovery both load as none"
+    );
+    let recovery = recovery_fixture(&session_id, &child.child_agent_id);
+    assert!(
+        !poll_ready(lease.store_agent_recovery(&child.child_agent_id, &recovery))
+            .expect("default recovery store result"),
+        "the default recovery store reports unsupported"
+    );
     poll_ready(lease.release()).expect("release lease");
 }
 
@@ -1232,6 +1299,8 @@ struct RecordingController {
     attached: Mutex<Vec<String>>,
     closed: Mutex<Vec<(String, String)>>,
     cancelled: Mutex<Vec<(String, Option<String>)>>,
+    metrics_by_record_ids: Mutex<Option<Vec<TurnMetricsView>>>,
+    metrics_record_id_requests: Mutex<Vec<Vec<String>>>,
 }
 
 fn root_operation(issuer: &OperationIdIssuer) -> (OperationContext, OperationId) {
@@ -1366,6 +1435,22 @@ impl SessionController for RecordingController {
             .expect("cancel lock")
             .push((session_id.0.clone(), turn_id.map(|turn| turn.0.clone())));
         Ok(operation_result(operation, TurnCancelOutcome { accepted: true }))
+    }
+
+    async fn load_turn_metrics_by_record_ids(
+        &self,
+        _session_id: &SessionId,
+        record_ids: &[String],
+    ) -> CoreResult<Option<Vec<TurnMetricsView>>> {
+        self.metrics_record_id_requests
+            .lock()
+            .expect("metrics request lock")
+            .push(record_ids.to_vec());
+        Ok(self
+            .metrics_by_record_ids
+            .lock()
+            .expect("metrics result lock")
+            .clone())
     }
 
     async fn submit_turn_and_wait(
@@ -1576,6 +1661,20 @@ fn session_controller_stored_listing_and_live_status_are_unsupported_by_default(
             if extension == "session_controller"
                 && message == "read_live_session_status is unsupported"
     ));
+
+    let (operation, _) = root_operation(&OperationIdIssuer::new());
+    let retry_error = poll_ready(controller.retry_turn(
+        operation,
+        &session_id,
+        TurnId::new("turn-retry"),
+        "frontend-test".to_string(),
+    ))
+    .expect_err("default retry_turn is unsupported");
+    assert!(matches!(
+        retry_error,
+        CoreError::External { extension, message }
+            if extension == "session_controller" && message == "retry_turn is unsupported"
+    ));
 }
 
 #[test]
@@ -1667,11 +1766,68 @@ fn subagent_spawner_runs_single_and_parallel_specs() {
         &scope,
         None,
         spec("presented docs"),
-        handle,
+        handle.clone(),
     ))
     .expect("presented single run delegates");
     assert_eq!(presented.child_agent_id, AgentId::new("child-single"));
     assert_eq!(presented.output, "presented docs");
+
+    for launched in [
+        poll_ready(spawner.run_builtin_subagent(&scope, None, spec("builtin docs")))
+            .expect("builtin spawn default delegates"),
+        poll_ready(spawner.run_custom_subagent(&scope, None, spec("custom docs")))
+            .expect("custom spawn default delegates"),
+    ] {
+        assert_eq!(launched.child_agent_id, AgentId::new("child-single"));
+    }
+    let presented_builtin = poll_ready(spawner.run_builtin_subagent_presented(
+        &scope,
+        None,
+        spec("presented builtin"),
+        handle.clone(),
+    ))
+    .expect("presented builtin default delegates");
+    assert_eq!(presented_builtin.output, "presented builtin");
+    let presented_custom = poll_ready(spawner.run_custom_subagent_presented(
+        &scope,
+        None,
+        spec("presented custom"),
+        handle,
+    ))
+    .expect("presented custom default delegates");
+    assert_eq!(presented_custom.output, "presented custom");
+
+    let resume = SubagentResume {
+        agent_id: AgentId::new("child-single"),
+        task: Some("continue".to_string()),
+        allow_builtin: true,
+        allow_custom: false,
+    };
+    let resume_error = poll_ready(spawner.resume_subagent(&scope, None, resume.clone()))
+        .expect_err("default resume is unsupported");
+    assert!(matches!(
+        resume_error,
+        CoreError::External { extension, .. } if extension == "rcode-protocol"
+    ));
+    let presented_resume_error = poll_ready(spawner.resume_subagent_presented(
+        &scope,
+        None,
+        resume,
+        ToolPresentationHandle::new(ToolPresentation::running(
+            SessionId::new("session-1"),
+            AgentId::new("agent-1"),
+            TurnId::new("turn-1"),
+            "exec-resume".to_string(),
+            None,
+            true,
+            &tool_call("call-resume", "resume_subagent"),
+        )),
+    ))
+    .expect_err("presented resume default delegates to unsupported");
+    assert!(matches!(
+        presented_resume_error,
+        CoreError::External { extension, .. } if extension == "rcode-protocol"
+    ));
 }
 
 // --- PROTO-API-07: MetricsReader ---
@@ -1849,6 +2005,7 @@ fn turn_metrics_service_methods_default_to_unsupported() {
         completed_at_ms: 10,
         duration_ms: 1,
         totals: TurnMetricsTotals::default(),
+        intervals: Vec::new(),
     };
 
     assert!(
@@ -1899,6 +2056,16 @@ fn turn_metrics_service_methods_default_to_unsupported() {
         None
     );
     assert_eq!(
+        poll_ready(controller.load_turn_status(&session_id, "record-1", None))
+            .expect("unsupported controller status lookup returns none"),
+        None
+    );
+    assert_eq!(
+        poll_ready(controller.load_turn_status(&session_id, "record-1", Some(0)))
+            .expect("unsupported controller selected status lookup returns none"),
+        None
+    );
+    assert_eq!(
         poll_ready(controller.load_session_replay(&session_id, 2_000))
             .expect("unsupported session replay returns none"),
         None
@@ -1935,6 +2102,139 @@ fn turn_metrics_service_methods_default_to_unsupported() {
         .expect("unsupported tool presentation view returns none"),
         None
     );
+}
+
+#[test]
+fn turn_status_default_projects_only_one_exact_journal_row() {
+    let session_id = SessionId::new("session-status");
+    let record = TurnMetricsRecord {
+        record_id: "record-1".to_string(),
+        parent_record_id: Some("parent-1".to_string()),
+        agent_id: AgentId::new("agent-root"),
+        turn_id: TurnId::new("turn-1"),
+        status: TurnCompletionStatus::Failed,
+        completed_at_ms: 99,
+        duration_ms: 999,
+        totals: TurnMetricsTotals::default(),
+        intervals: vec![
+            TurnInterval {
+                record_id: "record-1".to_string(),
+                index: 0,
+                tool_execution_id: Some("exec-1".to_string()),
+                duration_ms: 10,
+                completed_at_ms: 20,
+                totals: TurnMetricsTotals::default(),
+            },
+            TurnInterval {
+                record_id: "record-1".to_string(),
+                index: 1,
+                tool_execution_id: None,
+                duration_ms: 30,
+                completed_at_ms: 50,
+                totals: TurnMetricsTotals::default(),
+            },
+        ],
+    };
+    assert!(record.validate_intervals().is_ok());
+    let view = TurnMetricsView::from(record);
+
+    let supported = Arc::new(RecordingController::default());
+    *supported
+        .metrics_by_record_ids
+        .lock()
+        .expect("metrics result lock") = Some(vec![view.clone()]);
+    let controller: Arc<dyn SessionController> = supported.clone();
+
+    let latest = poll_ready(controller.load_turn_status(&session_id, "record-1", None))
+        .expect("supported controller status lookup succeeds")
+        .expect("exact row projects the latest interval");
+    assert_eq!(latest, view.select_interval(None).expect("latest selection"));
+    assert_eq!(latest.record.duration_ms, 30);
+    assert_eq!(latest.record.completed_at_ms, 50);
+    assert!(latest.record.intervals.is_empty());
+
+    let first = poll_ready(controller.load_turn_status(&session_id, "record-1", Some(0)))
+        .expect("supported controller selected lookup succeeds")
+        .expect("exact row projects the selected interval");
+    assert_eq!(first, view.select_interval(Some(0)).expect("first selection"));
+    assert_eq!(first.record.duration_ms, 10);
+    assert_eq!(first.record.completed_at_ms, 20);
+
+    assert_eq!(
+        poll_ready(controller.load_turn_status(&session_id, "record-1", Some(2)))
+            .expect("missing selected interval is absent"),
+        None
+    );
+    assert_eq!(
+        supported
+            .metrics_record_id_requests
+            .lock()
+            .expect("metrics request lock")
+            .last()
+            .expect("status lookup requested exact record ID")
+            .as_slice(),
+        &["record-1".to_string()]
+    );
+
+    let unsupported = Arc::new(RecordingController::default());
+    let unsupported_controller: Arc<dyn SessionController> = unsupported.clone();
+    assert_eq!(
+        poll_ready(unsupported_controller.load_turn_status(&session_id, "record-1", None))
+            .expect("unsupported status lookup returns none"),
+        None
+    );
+    assert_eq!(
+        unsupported
+            .metrics_record_id_requests
+            .lock()
+            .expect("metrics request lock")
+            .as_slice(),
+        &[vec!["record-1".to_string()]]
+    );
+
+    let legacy_record = {
+        let mut record = view.record.clone();
+        record.intervals = Vec::new();
+        record.duration_ms = 77;
+        record
+    };
+    let legacy = TurnMetricsView::from(legacy_record);
+
+    for configured in [
+        Some(vec![]),
+        Some(vec![view.clone(), view.clone()]),
+        Some(vec![{
+            let mut other = view.clone();
+            other.record.record_id = "record-2".to_string();
+            other
+        }]),
+        Some(vec![legacy.clone()]),
+    ] {
+        let recording = Arc::new(RecordingController::default());
+        *recording
+            .metrics_by_record_ids
+            .lock()
+            .expect("metrics result lock") = configured.clone();
+        let controller: Arc<dyn SessionController> = recording;
+        let defaulted = poll_ready(controller.load_turn_status(&session_id, "record-1", None))
+            .expect("status lookup succeeds");
+        if configured
+            .as_ref()
+            .is_some_and(|views| views.len() == 1 && views[0].record.record_id == "record-1")
+        {
+            assert_eq!(defaulted, Some(legacy.clone()));
+        } else {
+            assert_eq!(
+                defaulted, None,
+                "zero, duplicate, or mismatched rows do not project"
+            );
+        }
+        assert_eq!(
+            poll_ready(controller.load_turn_status(&session_id, "record-1", Some(0)))
+                .expect("selected status lookup succeeds"),
+            None
+        );
+    }
 }
 
 #[test]

@@ -7,7 +7,9 @@
 use crate::events::{self, Identity};
 use crate::output;
 use crate::policy;
-use crate::tools::{SpawnCustomSubagentTool, SpawnSubagentTool, CALL_ID_ARGUMENT};
+use crate::tools::{
+    ResumeSubagentTool, SpawnCustomSubagentTool, SpawnSubagentTool, CALL_ID_ARGUMENT,
+};
 use futures_util::future::{self, Either};
 use futures_util::stream::{self, StreamExt};
 use futures_util::pin_mut;
@@ -78,11 +80,13 @@ pub(crate) struct SubagentToolBindings {
 struct SubagentToolBindingsInner {
     spawn_subagent: Option<(Arc<dyn Tool>, Arc<SpawnSubagentTool>)>,
     spawn_custom_subagent: Option<(Arc<dyn Tool>, Arc<SpawnCustomSubagentTool>)>,
+    resume_subagent: Option<(Arc<dyn Tool>, Arc<ResumeSubagentTool>)>,
 }
 
 enum SubagentToolDispatch {
     SpawnSubagent(Arc<SpawnSubagentTool>),
     SpawnCustomSubagent(Arc<SpawnCustomSubagentTool>),
+    ResumeSubagent(Arc<ResumeSubagentTool>),
 }
 
 enum ExecutionOutcome {
@@ -131,6 +135,17 @@ impl SubagentToolBindings {
             .spawn_custom_subagent = Some((tool, implementation));
     }
 
+    pub(crate) fn bind_resume_subagent(
+        &self,
+        tool: Arc<dyn Tool>,
+        implementation: Arc<ResumeSubagentTool>,
+    ) {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .resume_subagent = Some((tool, implementation));
+    }
+
     fn dispatch_for(&self, tool: &Arc<dyn Tool>) -> Option<SubagentToolDispatch> {
         let bindings = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some((bound_tool, implementation)) = &bindings.spawn_subagent {
@@ -143,6 +158,13 @@ impl SubagentToolBindings {
         if let Some((bound_tool, implementation)) = &bindings.spawn_custom_subagent {
             if Arc::ptr_eq(tool, bound_tool) {
                 return Some(SubagentToolDispatch::SpawnCustomSubagent(Arc::clone(
+                    implementation,
+                )));
+            }
+        }
+        if let Some((bound_tool, implementation)) = &bindings.resume_subagent {
+            if Arc::ptr_eq(tool, bound_tool) {
+                return Some(SubagentToolDispatch::ResumeSubagent(Arc::clone(
                     implementation,
                 )));
             }
@@ -658,6 +680,15 @@ impl ToolRuntimeExecutor {
                         .await
                         .map(ExecutionOutcome::Subagent),
                     Some(SubagentToolDispatch::SpawnCustomSubagent(bridge)) => bridge
+                        .execute_for_runtime_presented(
+                            scope,
+                            policy,
+                            arguments,
+                            execution_presentation,
+                        )
+                        .await
+                        .map(ExecutionOutcome::Subagent),
+                    Some(SubagentToolDispatch::ResumeSubagent(bridge)) => bridge
                         .execute_for_runtime_presented(
                             scope,
                             policy,

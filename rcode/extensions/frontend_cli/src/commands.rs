@@ -376,10 +376,19 @@ fn conflicts_with_name(name: &str, existing: &[CommandSpec]) -> bool {
 }
 
 fn local_command_specs(tui: bool) -> Vec<CommandSpec> {
+    let mut retry = command_spec(
+        "/retry",
+        &[],
+        "/retry",
+        "retry the focused session's latest interrupted request",
+        vec![Vec::new()],
+    );
+    retry.input_policy.echo = false;
     let mut specs = vec![
         session_command_spec(),
         subagent_command_spec(),
         tools_command_spec(),
+        retry,
         command_spec(
             "/exit",
             &["/q"],
@@ -787,6 +796,7 @@ mod tests {
         assert!(!fallback.contains("/config"));
         assert!(fallback.contains("/new [--dir <directory>] [title] — create a new session"));
         assert!(fallback.contains("/session "));
+        assert!(fallback.contains("/retry — retry the focused session's latest interrupted request"));
         assert!(fallback.contains("/model"));
         assert!(fallback.contains("/reload"));
         assert!(!fallback.contains("/sessions"));
@@ -1024,6 +1034,7 @@ mod tests {
         for line in [
             "/exit extra",
             "/help extra",
+            "/retry extra",
             "/private extra",
             "/session",
             "/session sw",
@@ -1070,6 +1081,56 @@ mod tests {
         assert!(ids.iter().all(|argument| {
             argument.candidate_source == Some(CommandCandidateSource::Sessions)
         }));
+    }
+
+    #[test]
+    fn retry_command_is_local_strict_no_argument_action_with_description_and_history() {
+        for tui in [false, true] {
+            let specs = completion_specs(None, tui);
+            let retry = specs
+                .iter()
+                .find(|spec| spec.name == "/retry")
+                .expect("local retry descriptor exists on both surfaces");
+            assert_eq!(retry.usage, "/retry");
+            assert_eq!(
+                retry.summary,
+                "retry the focused session's latest interrupted request"
+            );
+            assert!(retry.aliases.is_empty());
+            assert_eq!(retry.grammar.alternatives.len(), 1);
+            assert!(retry.grammar.alternatives[0].arguments.is_empty());
+            assert!(parse("/retry", &specs).is_ok());
+            for invalid in ["/retry extra", "/retry \"unfinished", "/retryx"] {
+                assert!(parse(invalid, &specs).is_err(), "{invalid}");
+            }
+            assert_eq!(
+                rcode_protocol::command_input_policy("/retry", &specs).history,
+                CommandHistory::Persistent
+            );
+            assert!(
+                !rcode_protocol::command_input_policy("/retry", &specs).echo,
+                "/retry must not echo into the transcript"
+            );
+
+            let completion = rcode_protocol::complete_input(
+                "/ret",
+                "/ret".len(),
+                &specs,
+                &rcode_protocol::CommandCompletionContext::default(),
+            )
+            .expect("retry prefix has completion");
+            assert_eq!(
+                completion
+                    .candidates
+                    .iter()
+                    .map(|candidate| (candidate.label.as_str(), candidate.description.as_str()))
+                    .collect::<Vec<_>>(),
+                vec![(
+                    "/retry",
+                    "retry the focused session's latest interrupted request"
+                )]
+            );
+        }
     }
 
     #[test]

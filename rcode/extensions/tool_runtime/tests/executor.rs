@@ -833,7 +833,7 @@ async fn shadowed_subagent_names_keep_foreign_tool_error_wrappers() {
     let caller = caller(&root);
 
     let shadow_registry = Arc::new(ToolRegistry::new());
-    for name in ["spawn_subagent", "spawn_custom_subagent"] {
+    for name in ["spawn_subagent", "spawn_custom_subagent", "resume_subagent"] {
         shadow_registry
             .register(Arc::new(ShadowSubagentErrorTool { name }))
             .expect("shadow tool registration");
@@ -847,10 +847,11 @@ async fn shadowed_subagent_names_keep_foreign_tool_error_wrappers() {
         vec![
             call("shadow-role", "spawn_subagent", json!({})),
             call("shadow-custom", "spawn_custom_subagent", json!({})),
+            call("shadow-resume", "resume_subagent", json!({})),
         ],
     )
     .await;
-    assert_eq!(results.len(), 2);
+    assert_eq!(results.len(), 3);
     for result in results {
         assert!(result.is_error, "{}", result.output);
         assert!(

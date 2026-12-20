@@ -103,6 +103,7 @@ fn turn_metrics_record(totals: TurnMetricsTotals) -> TurnMetricsRecord {
         completed_at_ms: 10,
         duration_ms: 1,
         totals,
+        intervals: Vec::new(),
     }
 }
 
@@ -1302,7 +1303,6 @@ fn tool_llm_subagent_and_metrics_dtos_roundtrip() {
     let subagent_spec = SubagentSpec {
         name: Some("writer".to_string()),
         task: "document the protocol crate".to_string(),
-        resume_agent_id: None,
         context_mode: ContextMode::SharedWorkspace,
         role: Some("writer".to_string()),
         system_prompt_override: None,
@@ -1320,24 +1320,25 @@ fn tool_llm_subagent_and_metrics_dtos_roundtrip() {
     assert_roundtrip(subagent_spec.clone());
     assert!(
         encoded_subagent_spec.get("resume_agent_id").is_none(),
-        "a missing resume target is omitted from the serialized DTO"
+        "the retired resume target is absent from the create-only spec"
     );
     let legacy_subagent_spec: SubagentSpec =
         serde_json::from_value(encoded_subagent_spec.clone())
-            .expect("legacy spec without a resume target must deserialize");
+            .expect("create-only spec round-trips without a resume target");
     assert_eq!(legacy_subagent_spec, subagent_spec);
 
-    let resumable_subagent_spec = SubagentSpec {
-        resume_agent_id: Some(AgentId::new("agent-resume")),
-        ..subagent_spec.clone()
-    };
-    let encoded_resumable_subagent_spec =
-        serde_json::to_value(&resumable_subagent_spec).expect("serialize");
-    assert_eq!(
-        encoded_resumable_subagent_spec["resume_agent_id"],
-        json!("agent-resume")
-    );
-    assert_roundtrip(resumable_subagent_spec);
+    assert_roundtrip(SubagentResume {
+        agent_id: AgentId::new("agent-child"),
+        task: Some("continue".to_string()),
+        allow_builtin: true,
+        allow_custom: false,
+    });
+    assert_roundtrip(SubagentResume {
+        agent_id: AgentId::new("agent-child"),
+        task: None,
+        allow_builtin: false,
+        allow_custom: false,
+    });
 
     assert_roundtrip(ChildConversation {
         child_agent_id: AgentId::new("agent-child"),
@@ -2013,6 +2014,7 @@ fn turn_metrics_summary_merges_request_output_across_legacy_unreported_and_child
         completed_at_ms: 0,
         duration_ms: 0,
         totals,
+        intervals: Vec::new(),
     };
 
     let old_root = record("old-root", None, legacy_totals);
@@ -2193,6 +2195,7 @@ fn turn_metrics_summary_preserves_unknown_and_known_zero_subagent_totals() {
         completed_at_ms: 0,
         duration_ms: 0,
         totals: TurnMetricsTotals::default(),
+        intervals: Vec::new(),
     };
     legacy.push(&child);
     assert_eq!(legacy.subagent_totals, None);
@@ -2226,6 +2229,7 @@ fn turn_metrics_summary_merges_nested_subagents_with_partial_overflow() {
         completed_at_ms: 0,
         duration_ms: 0,
         totals: child_totals,
+        intervals: Vec::new(),
     };
 
     let mut nested_totals = TurnMetricsTotals::default();
@@ -2243,6 +2247,7 @@ fn turn_metrics_summary_merges_nested_subagents_with_partial_overflow() {
         completed_at_ms: 0,
         duration_ms: 0,
         totals: nested_totals,
+        intervals: Vec::new(),
     };
 
     let mut summary = TurnMetricsSummary {
@@ -2282,6 +2287,7 @@ fn turn_metrics_summary_merges_children_and_tracks_last_root_in_append_order() {
         completed_at_ms: 50,
         duration_ms: 10,
         totals: root_totals,
+        intervals: Vec::new(),
     };
 
     let mut child_totals = TurnMetricsTotals::default();
@@ -2300,6 +2306,7 @@ fn turn_metrics_summary_merges_children_and_tracks_last_root_in_append_order() {
         completed_at_ms: 60,
         duration_ms: 20,
         totals: child_totals,
+        intervals: Vec::new(),
     };
 
     let mut later_root_totals = TurnMetricsTotals::default();
@@ -2318,6 +2325,7 @@ fn turn_metrics_summary_merges_children_and_tracks_last_root_in_append_order() {
         completed_at_ms: 40,
         duration_ms: 30,
         totals: later_root_totals,
+        intervals: Vec::new(),
     };
 
     let mut summary = TurnMetricsSummary {
@@ -2843,5 +2851,311 @@ fn child_tool_activity_presentation_roundtrips_and_borrowed_events_expose_snapsh
         let encoded = serde_json::to_value(&activity).expect("serialize presented activity");
         assert!(encoded["data"].get("presentation").is_some());
         assert_roundtrip(activity);
+    }
+}
+
+#[test]
+fn turn_interval_serde_is_additive_and_omits_empty_or_absent_fields() {
+    let totals = TurnMetricsTotals {
+        completed_responses: 1,
+        input_tokens: metric_count(10, 1, false),
+        output_tokens: metric_count(4, 1, false),
+        ..TurnMetricsTotals::default()
+    };
+    let with_execution = TurnInterval {
+        record_id: "record-1".to_string(),
+        index: 0,
+        tool_execution_id: Some("exec-1".to_string()),
+        duration_ms: 25,
+        completed_at_ms: 100,
+        totals,
+    };
+    assert_roundtrip(with_execution.clone());
+    let without_execution = TurnInterval {
+        record_id: "record-1".to_string(),
+        index: 1,
+        tool_execution_id: None,
+        duration_ms: 50,
+        completed_at_ms: 200,
+        totals,
+    };
+    let encoded_interval =
+        serde_json::to_value(&without_execution).expect("serialize interval");
+    assert!(encoded_interval.get("tool_execution_id").is_none());
+    assert_roundtrip(without_execution.clone());
+    let decoded_missing_execution: TurnInterval = serde_json::from_value(json!({
+        "record_id": "record-1",
+        "index": 1,
+        "duration_ms": 50,
+        "completed_at_ms": 200,
+        "totals": totals,
+    }))
+    .expect("missing optional execution id defaults");
+    assert_eq!(decoded_missing_execution, without_execution);
+
+    let mut record = turn_metrics_record(totals);
+    assert!(record.intervals.is_empty());
+    let encoded_legacy_record =
+        serde_json::to_value(&record).expect("serialize legacy record");
+    assert!(encoded_legacy_record.get("intervals").is_none());
+    let decoded_legacy_record: TurnMetricsRecord =
+        serde_json::from_value(encoded_legacy_record).expect("legacy record deserializes");
+    assert!(decoded_legacy_record.intervals.is_empty());
+
+    record.intervals = vec![with_execution.clone(), without_execution.clone()];
+    let encoded_record =
+        serde_json::to_value(&record).expect("serialize record with intervals");
+    assert_eq!(encoded_record["intervals"][0]["index"], json!(0));
+    assert_eq!(
+        encoded_record["intervals"][1]["record_id"],
+        json!("record-1")
+    );
+    assert_roundtrip(record.clone());
+
+    let view = TurnMetricsView::from(record);
+    let encoded_view = serde_json::to_value(&view).expect("serialize view with intervals");
+    assert!(encoded_view.get("record").is_none());
+    assert_eq!(
+        encoded_view["intervals"][0]["tool_execution_id"],
+        json!("exec-1")
+    );
+    assert!(encoded_view["intervals"][1]
+        .get("tool_execution_id")
+        .is_none());
+    assert_roundtrip(view);
+
+    let legacy_view_json =
+        serde_json::to_value(sample_turn_metrics_view()).expect("serialize legacy view");
+    assert!(legacy_view_json.get("intervals").is_none());
+    let decoded_view: TurnMetricsView =
+        serde_json::from_value(legacy_view_json).expect("legacy view deserializes");
+    assert!(decoded_view.record.intervals.is_empty());
+}
+
+#[test]
+fn turn_interval_selection_projects_exclusive_totals_without_aggregate_leakage() {
+    let first_totals = TurnMetricsTotals {
+        completed_responses: 1,
+        tool_successes: 1,
+        input_tokens: metric_count(10, 1, false),
+        output_tokens: metric_count(2, 1, false),
+        ..TurnMetricsTotals::default()
+    };
+    let second_totals = TurnMetricsTotals {
+        completed_responses: 2,
+        tool_failures: 1,
+        input_tokens: metric_count(30, 2, false),
+        output_tokens: metric_count(5, 2, false),
+        ..TurnMetricsTotals::default()
+    };
+    let whole_totals = TurnMetricsTotals {
+        completed_responses: 3,
+        tool_successes: 1,
+        tool_failures: 1,
+        input_tokens: metric_count(40, 3, false),
+        output_tokens: metric_count(7, 3, false),
+        ..TurnMetricsTotals::default()
+    };
+    let first = TurnInterval {
+        record_id: "record-1".to_string(),
+        index: 0,
+        tool_execution_id: Some("exec-1".to_string()),
+        duration_ms: 100,
+        completed_at_ms: 20,
+        totals: first_totals,
+    };
+    let second = TurnInterval {
+        record_id: "record-1".to_string(),
+        index: 1,
+        tool_execution_id: None,
+        duration_ms: 200,
+        completed_at_ms: 50,
+        totals: second_totals,
+    };
+    let mut record = turn_metrics_record(whole_totals);
+    record.status = TurnCompletionStatus::Failed;
+    record.completed_at_ms = 50;
+    record.duration_ms = 900;
+    record.intervals = vec![first.clone(), second.clone()];
+    assert!(record.validate_intervals().is_ok());
+
+    let mut summary = TurnMetricsSummary::default();
+    summary.push(&record);
+    assert_eq!(summary.root_turns, 1);
+    assert_eq!(summary.totals.completed_responses, 3);
+    assert_eq!(summary.totals.input_tokens, metric_count(40, 3, false));
+    assert_eq!(summary.totals.tool_successes, 1);
+    assert_eq!(summary.totals.tool_failures, 1);
+    assert_eq!(
+        summary
+            .last_root_turn
+            .as_ref()
+            .expect("last root turn")
+            .totals,
+        whole_totals,
+        "summary aggregation uses only whole-execution totals, not interval totals"
+    );
+
+    record.parent_record_id = Some("parent-1".to_string());
+    let view = TurnMetricsView::from(record.clone());
+    assert_eq!(view.total_tokens, Some(47));
+
+    let latest = view.select_interval(None).expect("latest interval");
+    assert_eq!(latest.record.record_id, "record-1");
+    assert_eq!(latest.record.parent_record_id.as_deref(), Some("parent-1"));
+    assert_eq!(latest.record.agent_id, AgentId::new("agent-root"));
+    assert_eq!(latest.record.turn_id, TurnId::new("turn-1"));
+    assert_eq!(latest.record.status, TurnCompletionStatus::Failed);
+    assert_eq!(latest.record.completed_at_ms, 50);
+    assert_eq!(latest.record.duration_ms, 200);
+    assert_eq!(latest.record.totals, second_totals);
+    assert!(latest.record.intervals.is_empty());
+    assert_eq!(latest.total_tokens, Some(35));
+    assert!(serde_json::to_value(&latest)
+        .expect("serialize selected view")
+        .get("intervals")
+        .is_none());
+
+    let selected_first = view.select_interval(Some(0)).expect("first interval");
+    assert_eq!(selected_first.record.duration_ms, 100);
+    assert_eq!(selected_first.record.completed_at_ms, 20);
+    assert_eq!(selected_first.record.totals, first_totals);
+    assert!(selected_first.record.intervals.is_empty());
+    assert_eq!(selected_first.total_tokens, Some(12));
+    assert_eq!(selected_first.record.status, TurnCompletionStatus::Failed);
+    assert_eq!(view.select_interval(Some(2)), None);
+    assert_eq!(view.select_interval(Some(u32::MAX)), None);
+
+    let live_view = first.to_view(
+        &AgentId::new("agent-child"),
+        &TurnId::new("turn-child"),
+        Some("owner-record".to_string()),
+    );
+    assert_eq!(live_view.record.record_id, "record-1");
+    assert_eq!(
+        live_view.record.parent_record_id.as_deref(),
+        Some("owner-record")
+    );
+    assert_eq!(live_view.record.agent_id, AgentId::new("agent-child"));
+    assert_eq!(live_view.record.turn_id, TurnId::new("turn-child"));
+    assert_eq!(live_view.record.status, TurnCompletionStatus::Completed);
+    assert_eq!(live_view.record.duration_ms, 100);
+    assert_eq!(live_view.record.completed_at_ms, 20);
+    assert_eq!(live_view.record.totals, first_totals);
+    assert!(live_view.record.intervals.is_empty());
+    assert_eq!(live_view.total_tokens, Some(12));
+}
+
+#[test]
+fn turn_interval_selection_uses_whole_execution_only_for_legacy_default() {
+    let totals = TurnMetricsTotals {
+        completed_responses: 1,
+        input_tokens: metric_count(8, 1, false),
+        output_tokens: metric_count(3, 1, false),
+        ..TurnMetricsTotals::default()
+    };
+    let mut legacy_record = turn_metrics_record(totals);
+    legacy_record.status = TurnCompletionStatus::ShortCircuited;
+    legacy_record.completed_at_ms = 77;
+    legacy_record.duration_ms = 33;
+    let view = TurnMetricsView::from(legacy_record.clone());
+    assert_eq!(view.select_interval(None), Some(view.clone()));
+    assert_eq!(view.select_interval(Some(0)), None);
+    assert_eq!(view.select_interval(Some(1)), None);
+
+    let legacy_json = serde_json::to_value(&view).expect("serialize legacy view");
+    let decoded: TurnMetricsView =
+        serde_json::from_value(legacy_json).expect("deserialize legacy view");
+    assert_eq!(decoded, view);
+    assert_eq!(decoded.select_interval(None), Some(view));
+
+    let stale_derived = TurnMetricsView {
+        record: legacy_record,
+        total_tokens: Some(999),
+    };
+    let defaulted = stale_derived
+        .select_interval(None)
+        .expect("legacy default recomputes derived fields");
+    assert_eq!(defaulted.total_tokens, Some(11));
+    assert_eq!(defaulted.record.status, TurnCompletionStatus::ShortCircuited);
+    assert_eq!(defaulted.record.completed_at_ms, 77);
+    assert_eq!(defaulted.record.duration_ms, 33);
+    assert!(defaulted.record.intervals.is_empty());
+}
+
+#[test]
+fn turn_interval_validation_rejects_mismatched_identity_order_and_duplicate_indexes() {
+    let interval = |record_id: &str, index: u32, tool_execution_id: Option<&str>| TurnInterval {
+        record_id: record_id.to_string(),
+        index,
+        tool_execution_id: tool_execution_id.map(str::to_string),
+        duration_ms: 1,
+        completed_at_ms: 2,
+        totals: TurnMetricsTotals::default(),
+    };
+    let mut valid = turn_metrics_record(TurnMetricsTotals::default());
+    assert!(
+        valid.validate_intervals().is_ok(),
+        "legacy empty intervals are valid"
+    );
+    valid.intervals = vec![
+        interval("record-1", 0, Some("exec-1")),
+        interval("record-1", 1, Some("exec-2")),
+    ];
+    assert!(valid.validate_intervals().is_ok());
+    let mut final_last = valid.clone();
+    final_last.intervals[1] = interval("record-1", 1, None);
+    assert!(
+        final_last.validate_intervals().is_ok(),
+        "an interval without a tool execution is valid when last"
+    );
+    let mut only_final = valid.clone();
+    only_final.intervals = vec![interval("record-1", 0, None)];
+    assert!(only_final.validate_intervals().is_ok());
+
+    let mut duplicate_execution = valid.clone();
+    duplicate_execution.intervals[1] = interval("record-1", 1, Some("exec-1"));
+    assert!(duplicate_execution.validate_intervals().is_err());
+
+    for invalid in [
+        vec![interval("record-2", 0, Some("exec-1"))],
+        vec![interval("record-1", 1, Some("exec-1"))],
+        vec![
+            interval("record-1", 0, Some("exec-1")),
+            interval("record-1", 0, Some("exec-2")),
+        ],
+        vec![
+            interval("record-1", 0, Some("exec-1")),
+            interval("record-1", 2, Some("exec-2")),
+        ],
+        vec![
+            interval("record-1", 1, Some("exec-1")),
+            interval("record-1", 0, Some("exec-2")),
+        ],
+        vec![
+            interval("record-1", 0, None),
+            interval("record-1", 1, Some("exec-2")),
+        ],
+        vec![interval("record-1", 0, Some(""))],
+        vec![interval("record-1", 0, Some("   "))],
+    ] {
+        let mut record = valid.clone();
+        record.intervals = invalid;
+        let error = record
+            .validate_intervals()
+            .expect_err("invalid intervals rejected");
+        match error {
+            rcode_core::CoreError::External { extension, message } => {
+                assert_eq!(extension, "rcode-protocol");
+                assert!(
+                    !message.contains("record-1") && !message.contains("record-2"),
+                    "validation errors stay value-free"
+                );
+            }
+            other => panic!("unexpected validation error: {other:?}"),
+        }
+        let view = TurnMetricsView::from(record);
+        assert_eq!(view.select_interval(None), None);
+        assert_eq!(view.select_interval(Some(0)), None);
     }
 }

@@ -1494,6 +1494,7 @@ mod tests {
             parent_execution_id: None,
             content: Some("out".to_string()),
             duration_ms: None,
+            turn_interval: None,
         }
     }
 

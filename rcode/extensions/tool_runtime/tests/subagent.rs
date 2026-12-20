@@ -4,14 +4,17 @@
 
 mod common;
 
-use common::{call, caller, execute, init, section_with, SpawnerMock};
+use common::{
+    call, caller, caller_with_policy, config_document, execute, init, policy, section_with,
+    PinnedRun, SpawnerMock,
+};
 use rcode_core::{
     BoxFuture, ConfigDocument, CoreResult, Extension, HookOutcome, Scope, ScopeFilter, StateKey,
 };
 use rcode_protocol::{
-    hooks, topics, AgentId, ContextMode, ParamType, SubagentResult, SubagentRoleInfo,
-    SubagentSpawner, SubagentSpec, ThinkingLevel, TokenUsage, ToolErrorHookPayload, ToolFeedback,
-    TurnCompletionStatus, WorkspacePolicy,
+    hooks, topics, AgentId, ContextMode, ParamType, SubagentResult, SubagentResume,
+    SubagentRoleInfo, SubagentSpawner, SubagentSpec, ThinkingLevel, TokenUsage,
+    ToolErrorHookPayload, ToolFeedback, TurnCompletionStatus, WorkspacePolicy,
 };
 use serde_json::json;
 use std::path::PathBuf;
@@ -109,6 +112,64 @@ impl SubagentSpawner for DelegatedSpawner {
             .await
     }
 
+    async fn run_subagent_presented(
+        &self,
+        parent_scope: &Scope,
+        captured_policy: Option<&WorkspacePolicy>,
+        spec: SubagentSpec,
+        presentation: rcode_protocol::ToolPresentationHandle,
+    ) -> CoreResult<SubagentResult> {
+        self.inner
+            .run_subagent_presented(parent_scope, captured_policy, spec, presentation)
+            .await
+    }
+
+    async fn run_builtin_subagent(
+        &self,
+        parent_scope: &Scope,
+        captured_policy: Option<&WorkspacePolicy>,
+        spec: SubagentSpec,
+    ) -> CoreResult<SubagentResult> {
+        self.inner
+            .run_builtin_subagent(parent_scope, captured_policy, spec)
+            .await
+    }
+
+    async fn run_builtin_subagent_presented(
+        &self,
+        parent_scope: &Scope,
+        captured_policy: Option<&WorkspacePolicy>,
+        spec: SubagentSpec,
+        presentation: rcode_protocol::ToolPresentationHandle,
+    ) -> CoreResult<SubagentResult> {
+        self.inner
+            .run_builtin_subagent_presented(parent_scope, captured_policy, spec, presentation)
+            .await
+    }
+
+    async fn run_custom_subagent(
+        &self,
+        parent_scope: &Scope,
+        captured_policy: Option<&WorkspacePolicy>,
+        spec: SubagentSpec,
+    ) -> CoreResult<SubagentResult> {
+        self.inner
+            .run_custom_subagent(parent_scope, captured_policy, spec)
+            .await
+    }
+
+    async fn run_custom_subagent_presented(
+        &self,
+        parent_scope: &Scope,
+        captured_policy: Option<&WorkspacePolicy>,
+        spec: SubagentSpec,
+        presentation: rcode_protocol::ToolPresentationHandle,
+    ) -> CoreResult<SubagentResult> {
+        self.inner
+            .run_custom_subagent_presented(parent_scope, captured_policy, spec, presentation)
+            .await
+    }
+
     async fn run_subagents_parallel(
         &self,
         parent_scope: &Scope,
@@ -117,6 +178,29 @@ impl SubagentSpawner for DelegatedSpawner {
     ) -> CoreResult<Vec<SubagentResult>> {
         self.inner
             .run_subagents_parallel(parent_scope, captured_policy, specs)
+            .await
+    }
+
+    async fn resume_subagent(
+        &self,
+        parent_scope: &Scope,
+        captured_policy: Option<&WorkspacePolicy>,
+        resume: SubagentResume,
+    ) -> CoreResult<SubagentResult> {
+        self.inner
+            .resume_subagent(parent_scope, captured_policy, resume)
+            .await
+    }
+
+    async fn resume_subagent_presented(
+        &self,
+        parent_scope: &Scope,
+        captured_policy: Option<&WorkspacePolicy>,
+        resume: SubagentResume,
+        presentation: rcode_protocol::ToolPresentationHandle,
+    ) -> CoreResult<SubagentResult> {
+        self.inner
+            .resume_subagent_presented(parent_scope, captured_policy, resume, presentation)
             .await
     }
 
@@ -165,13 +249,10 @@ async fn spawn_subagent_defines_roles_and_rejects_missing_or_custom_arguments() 
         "researcher: Investigates questions and gathers evidence"
     ));
     assert!(role.description.contains("writer: Writes concise summaries"));
-    let resume_parameter = definition
+    assert!(definition
         .parameters
         .iter()
-        .find(|parameter| parameter.name == "resume_agent_id")
-        .expect("resume_agent_id parameter");
-    assert!(!resume_parameter.required);
-    assert_eq!(resume_parameter.param_type, ParamType::String);
+        .all(|parameter| parameter.name != "resume_agent_id"));
     let context_mode = definition
         .parameters
         .iter()
@@ -187,17 +268,8 @@ async fn spawn_subagent_defines_roles_and_rejects_missing_or_custom_arguments() 
     );
     assert_eq!(schema["required"], json!(["role", "task"]));
     assert_eq!(schema["additionalProperties"], false);
-    assert_eq!(
-        schema["properties"]["resume_agent_id"]["type"],
-        "string"
-    );
-    for parameter in [
-        "task",
-        "context_mode",
-        "allowed_tools",
-        "name",
-        "resume_agent_id",
-    ] {
+    assert!(schema["properties"].get("resume_agent_id").is_none());
+    for parameter in ["task", "context_mode", "allowed_tools", "name"] {
         assert!(schema["properties"].get(parameter).is_some(), "{parameter}");
     }
     assert_eq!(schema["properties"]["context_mode"]["default"], json!("isolated"));
@@ -225,21 +297,23 @@ async fn spawn_subagent_defines_roles_and_rejects_missing_or_custom_arguments() 
         .output
         .contains("invalid tool arguments"));
 
-    let invalid_resume_id = execute(
+    let rejected_resume_id = execute(
         &caller,
         vec![call(
-            "invalid-resume-id",
+            "rejected-resume-id",
             "spawn_subagent",
             json!({
                 "role": "researcher",
                 "task": "delegate",
-                "resume_agent_id": 7
+                "resume_agent_id": "resume/agent:verbatim"
             }),
         )],
     )
     .await;
-    assert!(invalid_resume_id[0].is_error);
-    assert!(invalid_resume_id[0].output.contains("invalid tool arguments"));
+    assert!(rejected_resume_id[0].is_error);
+    assert!(rejected_resume_id[0]
+        .output
+        .contains("invalid tool arguments"));
     let model_override = execute(
         &caller,
         vec![call(
@@ -264,7 +338,6 @@ async fn spawn_subagent_defines_roles_and_rejects_missing_or_custom_arguments() 
                 "task": "delegate",
                 "context_mode": "forked_snapshot",
                 "allowed_tools": ["read_file"],
-                "resume_agent_id": "resume/agent:verbatim",
                 "name": "research child"
             }),
         )],
@@ -274,6 +347,10 @@ async fn spawn_subagent_defines_roles_and_rejects_missing_or_custom_arguments() 
     assert!(result[0]
         .output
         .starts_with("child agent id: child-1\n"));
+    assert_eq!(
+        *spawner.last_launch_kind.lock().expect("launch kind lock"),
+        Some("builtin")
+    );
     let spec = spawner
         .last_spec
         .lock()
@@ -281,10 +358,6 @@ async fn spawn_subagent_defines_roles_and_rejects_missing_or_custom_arguments() 
         .clone()
         .expect("spawner invoked");
     assert_eq!(spec.role.as_deref(), Some("researcher"));
-    assert_eq!(
-        spec.resume_agent_id.as_ref().map(|id| id.0.as_str()),
-        Some("resume/agent:verbatim")
-    );
     assert_eq!(spec.context_mode, ContextMode::ForkedSnapshot);
     assert_eq!(spec.allowed_tools, Some(vec!["read_file".to_string()]));
     assert_eq!(spec.name.as_deref(), Some("research child"));
@@ -304,13 +377,10 @@ async fn spawn_custom_subagent_parses_model_and_forwards_overrides() {
         .get("spawn_custom_subagent")
         .expect("visible spawn_custom_subagent")
         .definition();
-    let resume_parameter = definition
+    assert!(definition
         .parameters
         .iter()
-        .find(|parameter| parameter.name == "resume_agent_id")
-        .expect("resume_agent_id parameter");
-    assert!(!resume_parameter.required);
-    assert_eq!(resume_parameter.param_type, ParamType::String);
+        .all(|parameter| parameter.name != "resume_agent_id"));
     let context_mode = definition
         .parameters
         .iter()
@@ -322,6 +392,7 @@ async fn spawn_custom_subagent_parses_model_and_forwards_overrides() {
         .raw_json_schema
         .as_ref()
         .expect("custom subagent JSON Schema");
+    assert!(schema["properties"].get("resume_agent_id").is_none());
     assert_eq!(
         schema["properties"]["allowed_tools"]["items"]["type"],
         "string"
@@ -362,7 +433,6 @@ async fn spawn_custom_subagent_parses_model_and_forwards_overrides() {
                 "task": "delegate with a custom model",
                 "context_mode": "shared_workspace",
                 "allowed_tools": ["read_file", "write_file"],
-                "resume_agent_id": "custom/resume:id",
                 "name": "custom child",
                 "model": "openai/gpt-4.1:vendor-deliberate-v2",
                 "system_prompt": "Follow the custom prompt.",
@@ -372,6 +442,10 @@ async fn spawn_custom_subagent_parses_model_and_forwards_overrides() {
     )
     .await;
     assert!(!result[0].is_error, "{}", result[0].output);
+    assert_eq!(
+        *spawner.last_launch_kind.lock().expect("launch kind lock"),
+        Some("custom")
+    );
 
     let spec = spawner
         .last_spec
@@ -381,10 +455,6 @@ async fn spawn_custom_subagent_parses_model_and_forwards_overrides() {
         .expect("spawner invoked");
     assert_eq!(spec.name.as_deref(), Some("custom child"));
     assert_eq!(spec.task, "delegate with a custom model");
-    assert_eq!(
-        spec.resume_agent_id.as_ref().map(|id| id.0.as_str()),
-        Some("custom/resume:id")
-    );
     assert_eq!(spec.context_mode, ContextMode::SharedWorkspace);
     assert_eq!(spec.role, None);
     assert_eq!(
@@ -450,17 +520,19 @@ async fn spawn_custom_subagent_parses_model_and_forwards_overrides() {
     assert!(invalid_max_iterations[0]
         .output
         .contains("greater than or equal to 1"));
-    let invalid_resume_id = execute(
+    let rejected_resume_id = execute(
         &caller,
         vec![call(
-            "invalid-custom-resume-id",
+            "rejected-custom-resume-id",
             "spawn_custom_subagent",
-            json!({ "task": "invalid resume ID", "resume_agent_id": false }),
+            json!({ "task": "resume ID is not a spawn argument", "resume_agent_id": "child-1" }),
         )],
     )
     .await;
-    assert!(invalid_resume_id[0].is_error);
-    assert!(invalid_resume_id[0].output.contains("invalid tool arguments"));
+    assert!(rejected_resume_id[0].is_error);
+    assert!(rejected_resume_id[0]
+        .output
+        .contains("invalid tool arguments"));
 }
 
 /// Spec: TOOL-ACC-12
@@ -485,7 +557,6 @@ async fn custom_subagent_default_thinking_aliases_clear_inheritance_and_preserve
     assert!(spawner.last_spec.lock().expect("last spec lock").is_none());
 
     let raw_model_id = "gpt-4.1:preview/legacy";
-    let raw_resume_id = "resume/raw:child";
     for suffix in ["default", "auto", "none"] {
         let model = format!("openai/{raw_model_id}:{suffix}");
         let result = execute(
@@ -495,8 +566,7 @@ async fn custom_subagent_default_thinking_aliases_clear_inheritance_and_preserve
                 "spawn_custom_subagent",
                 json!({
                     "task": "delegate with an explicit model",
-                    "model": model,
-                    "resume_agent_id": raw_resume_id
+                    "model": model
                 }),
             )],
         )
@@ -518,10 +588,6 @@ async fn custom_subagent_default_thinking_aliases_clear_inheritance_and_preserve
             } else {
                 None
             }
-        );
-        assert_eq!(
-            spec.resume_agent_id.as_ref().map(|id| id.0.as_str()),
-            Some(raw_resume_id)
         );
     }
 }
@@ -873,7 +939,6 @@ async fn failed_child_results_preserve_actual_id_with_minimum_budget_for_both_br
             json!({
                 "role": "general",
                 "task": "role bridge failure",
-                "resume_agent_id": "requested-target",
             }),
             TurnCompletionStatus::Failed,
             "failed",
@@ -883,10 +948,18 @@ async fn failed_child_results_preserve_actual_id_with_minimum_budget_for_both_br
             "spawn_custom_subagent",
             json!({
                 "task": "custom bridge failure",
-                "resume_agent_id": "requested-target",
             }),
             TurnCompletionStatus::Cancelled,
             "cancelled",
+        ),
+        (
+            "resume-call",
+            "resume_subagent",
+            json!({
+                "agent_id": "requested-target",
+            }),
+            TurnCompletionStatus::Failed,
+            "failed",
         ),
     ];
 
@@ -921,16 +994,23 @@ async fn failed_child_results_preserve_actual_id_with_minimum_budget_for_both_br
             Some(result.output.clone())
         );
         assert_ne!(actual_id, "requested-target");
-        assert_eq!(
-            spawner
+        if name == "resume_subagent" {
+            let resume = spawner
+                .last_resume
+                .lock()
+                .expect("last resume lock")
+                .clone()
+                .expect("resume invocation");
+            assert_eq!(resume.agent_id, AgentId::new("requested-target"));
+            assert!(resume.task.is_none());
+        } else {
+            assert!(spawner
                 .last_spec
                 .lock()
                 .expect("last spec lock")
                 .as_ref()
-                .expect("spawner invocation")
-                .resume_agent_id,
-            Some(AgentId::new("requested-target"))
-        );
+                .is_some_and(|spec| spec.name.is_none()));
+        }
         assert_eq!(
             caller
                 .get_local(&SUBAGENT_ERRORS)
@@ -944,4 +1024,387 @@ async fn failed_child_results_preserve_actual_id_with_minimum_budget_for_both_br
         assert!(event.payload.result.is_error);
         assert_eq!(event.payload.result.call_id, call_id);
     }
+}
+
+/// Spec: TOOL-API-04, TOOL-ACC-04
+#[tokio::test]
+async fn resume_subagent_schema_is_strict_and_validates_nonblank_arguments() {
+    let (_temp, root, spawner, _extension) = setup(4_096).await;
+    let definition = common::registry(&root)
+        .get("resume_subagent")
+        .expect("visible resume_subagent")
+        .definition();
+    assert_eq!(definition.name, "resume_subagent");
+    let parameter_names: Vec<&str> = definition
+        .parameters
+        .iter()
+        .map(|parameter| parameter.name.as_str())
+        .collect();
+    assert_eq!(parameter_names, vec!["agent_id", "task"]);
+    let agent_id = definition
+        .parameters
+        .iter()
+        .find(|parameter| parameter.name == "agent_id")
+        .expect("agent_id parameter");
+    assert!(agent_id.required);
+    assert_eq!(agent_id.param_type, ParamType::String);
+    let task = definition
+        .parameters
+        .iter()
+        .find(|parameter| parameter.name == "task")
+        .expect("task parameter");
+    assert!(!task.required);
+    assert_eq!(task.param_type, ParamType::String);
+    assert!(task.default.is_none());
+
+    let schema = definition.raw_json_schema.expect("resume JSON Schema");
+    assert_eq!(schema["required"], json!(["agent_id"]));
+    assert_eq!(schema["additionalProperties"], false);
+    assert_eq!(schema["properties"].as_object().unwrap().len(), 2);
+    assert!(schema["properties"].get("resume_agent_id").is_none());
+    assert_eq!(schema["properties"]["agent_id"]["type"], "string");
+    assert_eq!(schema["properties"]["task"]["type"], "string");
+    assert_eq!(schema["properties"]["agent_id"]["pattern"], json!(r"\S"));
+    assert_eq!(schema["properties"]["task"]["pattern"], json!(r"\S"));
+
+    let caller = caller(&root);
+    for (call_id, arguments) in [
+        ("missing-agent", json!({})),
+        ("unknown-name", json!({ "agent_id": "child-1", "name": "rename" })),
+        ("unknown-role", json!({ "agent_id": "child-1", "role": "task" })),
+        ("unknown-resume", json!({ "agent_id": "child-1", "resume_agent_id": "child-2" })),
+        ("blank-agent", json!({ "agent_id": " \t\n" })),
+        ("blank-task", json!({ "agent_id": "child-1", "task": "   " })),
+    ] {
+        let results = execute(
+            &caller,
+            vec![call(call_id, "resume_subagent", arguments)],
+        )
+        .await;
+        assert!(results[0].is_error, "{call_id}: {}", results[0].output);
+        assert!(
+            results[0].output.contains("invalid tool arguments"),
+            "{call_id}: {}",
+            results[0].output
+        );
+    }
+    assert!(spawner.last_resume.lock().unwrap().is_none());
+
+    let continued = execute(
+        &caller,
+        vec![call(
+            "continue",
+            "resume_subagent",
+            json!({ "agent_id": "agent/x:resume", "task": " continue the work " }),
+        )],
+    )
+    .await;
+    assert!(!continued[0].is_error, "{}", continued[0].output);
+    assert!(continued[0].output.starts_with("child agent id: child-1\n"));
+    let resume = spawner
+        .last_resume
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("resume invocation");
+    assert_eq!(resume.agent_id, AgentId::new("agent/x:resume"));
+    assert_eq!(resume.task.as_deref(), Some(" continue the work "));
+    assert!(resume.allow_builtin);
+    assert!(!resume.allow_custom);
+    assert_eq!(
+        *spawner.last_launch_kind.lock().expect("launch kind lock"),
+        Some("resume")
+    );
+
+    let retried = execute(
+        &caller,
+        vec![call(
+            "retry",
+            "resume_subagent",
+            json!({ "agent_id": "agent/x:resume" }),
+        )],
+    )
+    .await;
+    assert!(!retried[0].is_error, "{}", retried[0].output);
+    let resume = spawner
+        .last_resume
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("resume invocation");
+    assert_eq!(resume.agent_id, AgentId::new("agent/x:resume"));
+    assert!(resume.task.is_none());
+}
+
+/// Spec: TOOL-API-04, TOOL-ACC-06
+#[tokio::test]
+async fn resume_subagent_visibility_and_limits_follow_current_toggles() {
+    let temp = TempDir::new().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir(&workspace).expect("workspace dir");
+    let spawner = Arc::new(SpawnerMock::default());
+    let root = Scope::new_root(config_document(section_with(
+        &workspace,
+        json!({
+            "enable_builtin_subagent_tool": true,
+            "enable_custom_subagent": false,
+        }),
+    )));
+    let service: Arc<dyn SubagentSpawner> = spawner.clone();
+    root.register_service::<dyn SubagentSpawner>(service)
+        .expect("spawner service");
+    let extension = init(&root).await;
+    root.config_store()
+        .freeze_startup()
+        .expect("freeze startup configuration");
+    common::post_init(&extension, &root).await;
+    let registry = common::registry(&root);
+    let mut run = PinnedRun::start(&extension, &root);
+    let caller = caller(&root);
+
+    let results = execute(
+        &caller,
+        vec![call("builtin", "resume_subagent", json!({ "agent_id": "child-1" }))],
+    )
+    .await;
+    assert!(!results[0].is_error, "{}", results[0].output);
+    let resume = spawner.last_resume.lock().unwrap().clone().expect("resume");
+    assert!(resume.allow_builtin && !resume.allow_custom);
+    assert_eq!(
+        spawner
+            .captured_policy
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("captured policy"),
+        Some(common::workspace_policy(&root))
+    );
+
+    *spawner.last_resume.lock().unwrap() = None;
+    run.reload(config_document(section_with(
+        &workspace,
+        json!({
+            "enable_builtin_subagent_tool": false,
+            "enable_custom_subagent": true,
+        }),
+    )))
+    .await;
+    assert!(registry.get("spawn_subagent").is_none());
+    assert!(registry.get("spawn_custom_subagent").is_some());
+    assert!(registry.get("resume_subagent").is_some());
+    let results = execute(
+        &caller,
+        vec![call("custom", "resume_subagent", json!({ "agent_id": "child-1" }))],
+    )
+    .await;
+    assert!(!results[0].is_error, "{}", results[0].output);
+    let resume = spawner.last_resume.lock().unwrap().clone().expect("resume");
+    assert!(!resume.allow_builtin && resume.allow_custom);
+
+    run.reload(config_document(section_with(
+        &workspace,
+        json!({
+            "enable_builtin_subagent_tool": false,
+            "enable_custom_subagent": false,
+        }),
+    )))
+    .await;
+    assert!(registry.get("spawn_subagent").is_none());
+    assert!(registry.get("spawn_custom_subagent").is_none());
+    assert!(registry.get("resume_subagent").is_none());
+    let results = execute(
+        &caller,
+        vec![call("hidden", "resume_subagent", json!({ "agent_id": "child-1" }))],
+    )
+    .await;
+    assert!(results[0].is_error);
+    assert!(results[0].output.contains("unknown tool 'resume_subagent'"));
+
+    run.reload(config_document(section_with(
+        &workspace,
+        json!({
+            "enable_builtin_subagent_tool": true,
+            "enable_custom_subagent": true,
+        }),
+    )))
+    .await;
+    assert!(registry.get("resume_subagent").is_some());
+    let results = execute(
+        &caller,
+        vec![call("both", "resume_subagent", json!({ "agent_id": "child-1" }))],
+    )
+    .await;
+    assert!(!results[0].is_error, "{}", results[0].output);
+    let resume = spawner.last_resume.lock().unwrap().clone().expect("resume");
+    assert!(resume.allow_builtin && resume.allow_custom);
+
+    run.stop().await;
+}
+
+/// Spec: TOOL-API-04, TOOL-ACC-04
+#[tokio::test]
+async fn resume_subagent_shares_status_mapping_and_bounded_output() {
+    let (_temp, root, spawner, _extension) = setup(256).await;
+    let caller = caller(&root);
+    caller.set_local(&SUBAGENT_ERRORS, 0usize);
+
+    for (status, expects_error, label) in [
+        (TurnCompletionStatus::Completed, false, "completed"),
+        (TurnCompletionStatus::ShortCircuited, false, "short_circuited"),
+        (
+            TurnCompletionStatus::MaxIterationsReached,
+            true,
+            "max_iterations_reached",
+        ),
+    ] {
+        preset(&spawner, status, "w".repeat(1_000));
+        let results = execute(
+            &caller,
+            vec![call(
+                "resume-status",
+                "resume_subagent",
+                json!({ "agent_id": "child-1", "task": "continue" }),
+            )],
+        )
+        .await;
+        let result = &results[0];
+        assert_eq!(result.is_error, expects_error, "{}", result.output);
+        assert!(result.truncated, "{}", result.output);
+        assert_eq!(result.output.len(), 256);
+        assert!(
+            result
+                .output
+                .starts_with("child agent id: child-1\nsubagent status: "),
+            "{}",
+            result.output
+        );
+        assert!(
+            result.output.contains(&format!("subagent status: {label}")),
+            "{}",
+            result.output
+        );
+    }
+}
+
+/// Spec: TOOL-API-04, TOOL-ACC-06
+#[tokio::test]
+async fn in_flight_resume_keeps_sampled_limits_and_survives_disable_reload() {
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let spawner = Arc::new(SpawnerMock {
+        started: Some(Arc::clone(&started)),
+        release: Some(Arc::clone(&release)),
+        ..SpawnerMock::default()
+    });
+    *spawner.result.lock().unwrap() = Some(SubagentResult {
+        child_agent_id: AgentId::new("child-1"),
+        status: TurnCompletionStatus::Completed,
+        output: "z".repeat(1_000),
+        total_usage: TokenUsage::default(),
+    });
+    let (temp, root, spawner, extension) =
+        setup_with_spawner(4_096, false, spawner).await;
+    let workspace = temp.path().join("workspace");
+    root.config_store()
+        .freeze_startup()
+        .expect("freeze startup configuration");
+    let registry = common::registry(&root);
+    let mut run = PinnedRun::start(&extension, &root);
+    let caller = caller(&root);
+    let task_caller = caller.clone();
+    let batch = tokio::spawn(async move {
+        execute(
+            &task_caller,
+            vec![call(
+                "inflight-resume",
+                "resume_subagent",
+                json!({ "agent_id": "child-1" }),
+            )],
+        )
+        .await
+    });
+
+    started.notified().await;
+    run.reload(config_document(section_with(
+        &workspace,
+        json!({
+            "max_output_bytes": 256,
+            "enable_builtin_subagent_tool": false,
+            "enable_custom_subagent": false,
+        }),
+    )))
+    .await;
+    assert!(registry.get("resume_subagent").is_none());
+
+    release.notify_one();
+    let results = batch.await.expect("in-flight batch");
+    assert!(!results[0].is_error, "{}", results[0].output);
+    assert!(!results[0].truncated, "{}", results[0].output);
+    assert!(results[0].output.len() > 1_000);
+    assert!(results[0].output.contains(&"z".repeat(1_000)));
+    let resume = spawner
+        .last_resume
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("resume invocation");
+    assert!(resume.allow_builtin && !resume.allow_custom);
+
+    let results = execute(
+        &caller,
+        vec![call(
+            "after-resume",
+            "resume_subagent",
+            json!({ "agent_id": "child-1" }),
+        )],
+    )
+    .await;
+    assert!(results[0].is_error);
+    assert!(results[0].output.contains("unknown tool 'resume_subagent'"));
+
+    run.stop().await;
+}
+
+/// Spec: TOOL-API-04, TOOL-ACC-04, AGT-API-05
+#[tokio::test]
+async fn resume_subagent_timeout_returns_ordinary_uncertain_error_result() {
+    let started = Arc::new(tokio::sync::Notify::new());
+    let spawner = Arc::new(SpawnerMock {
+        started: Some(Arc::clone(&started)),
+        release: Some(Arc::new(tokio::sync::Notify::new())),
+        ..SpawnerMock::default()
+    });
+    let (temp, root, spawner, _extension) =
+        setup_with_spawner(4_096, false, spawner).await;
+    let workspace = temp.path().join("workspace");
+    let caller = caller_with_policy(
+        &root,
+        policy(Vec::new(), workspace, 50, 4_096, Vec::new()),
+    );
+    let mut completed = caller
+        .event_bus()
+        .subscribe_observer(&topics::TOOL_CALL_COMPLETED, ScopeFilter::All)
+        .expect("call completed subscription");
+
+    let results = execute(
+        &caller,
+        vec![call(
+            "resume-timeout",
+            "resume_subagent",
+            json!({ "agent_id": "child-1" }),
+        )],
+    )
+    .await;
+    let result = &results[0];
+    assert!(result.is_error, "{}", result.output);
+    assert!(
+        result.output.contains("timed out"),
+        "timeout must stay an ordinary error result: {}",
+        result.output
+    );
+    assert!(spawner.last_resume.lock().unwrap().is_some());
+    let event = completed.recv().await.expect("completion event");
+    assert_eq!(event.payload.result, *result);
+    assert!(event.payload.result.is_error);
+    assert_eq!(event.payload.feedback, ToolFeedback::Standard);
 }

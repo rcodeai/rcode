@@ -2,13 +2,26 @@
 //!
 //! Spec: CLI-API-03, CLI-ACC-01, CLI-ACC-02
 
+use crate::checkpoint::AdmittedProducer;
 use crate::config::ResolvedFrontendConfig;
 use crate::history::History;
 use rcode_protocol::{SessionId, SessionMeta, TurnId};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use tokio::sync::Notify;
 use uuid::Uuid;
+
+/// CLI-originated retry handoff state shared by the run loop, retry task, and interrupt hook.
+///
+/// The producer permit stays here until the controller acknowledges the handoff with the exact
+/// `session.turn.started` event or the direct retry result settles, so graceful EOF/exit cannot
+/// drop an admitted retry before it reaches the controller (`CLI-API-03`, `CLI-API-05`).
+pub(crate) struct RetryHandoff {
+    pub(crate) cancel_requested: bool,
+    pub(crate) cancel_notify: Arc<Notify>,
+    pub(crate) permit: Option<AdmittedProducer>,
+}
 
 /// UI state that both the run loop and the cooperative interrupt hook observe.
 ///
@@ -34,6 +47,8 @@ pub(crate) struct CliState {
     pub(crate) history_initialized: bool,
     /// Last configured `history_file` observed by the switch path (`CLI-API-04`).
     pub(crate) history_last_configured: Option<PathBuf>,
+    /// CLI-originated retries awaiting controller acknowledgement or direct settlement.
+    pub(crate) retry_handoffs: HashMap<TurnId, RetryHandoff>,
 }
 
 impl Default for CliState {
@@ -50,6 +65,7 @@ impl Default for CliState {
             history_path: None,
             history_initialized: false,
             history_last_configured: None,
+            retry_handoffs: HashMap::new(),
         }
     }
 }
@@ -102,6 +118,16 @@ impl CliState {
         self.active_turns
             .get_key_value(focused)
             .map(|(session_id, turn_id)| (session_id, turn_id))
+    }
+
+    /// Carries an interrupt to a CLI-originated retry whose controller reserve/handoff is pending.
+    pub(crate) fn request_retry_cancel(&mut self, turn_id: &TurnId) -> bool {
+        let Some(handoff) = self.retry_handoffs.get_mut(turn_id) else {
+            return false;
+        };
+        handoff.cancel_requested = true;
+        handoff.cancel_notify.notify_waiters();
+        true
     }
 }
 

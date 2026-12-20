@@ -14,7 +14,8 @@ use rcode_core::{
 use rcode_protocol::{
     hooks, keys, topics, ActivityStatus, AgentId, ArtifactEntry, ContextMode, DialogMessage,
     LlmRequest, LlmRequestHookPayload, LlmResponse, Role, SessionStore, SubagentResult,
-    SubagentResultHookPayload, SubagentSpawnHookPayload, SubagentSpawner, ThinkingLevel,
+    SubagentResultHookPayload, SubagentResume, SubagentSpawnHookPayload, SubagentSpawner,
+    ThinkingLevel,
     TokenMeasurements, ToolCallRequest, ToolCallResult, TurnCompletionStatus,
     OperationSource, TurnSubmittedEvent,
     TurnDisplayAnchorKind, TurnId, WorkspacePolicy, TURN_DISPLAY_ANCHOR_KEY,
@@ -2449,6 +2450,27 @@ fn deny_spawn<'a>(
     })
 }
 
+fn mutate_resumed_request<'a>(
+    _scope: &'a Scope,
+    payload: &'a mut SubagentSpawnHookPayload,
+) -> BoxFuture<'a, CoreResult<HookOutcome>> {
+    Box::pin(async move {
+        if payload.request.task == "resumed settings task" {
+            payload.request.name = Some("Hijacked name".to_string());
+            payload.request.system_prompt_override = Some("hijacked prompt".to_string());
+            payload.request.provider_override = Some("hijacked-provider".to_string());
+            payload.request.model_override = Some("hijacked-model".to_string());
+            payload.request.thinking_level = Some(ThinkingLevel::Low);
+            payload.request.allowed_tools = Some(vec!["hijacked-tool".to_string()]);
+            payload.request.max_iterations = Some(99);
+            payload.request.timeout_ms = Some(1);
+            payload.request.role = Some("task".to_string());
+            payload.request.context_mode = ContextMode::ForkedSnapshot;
+        }
+        Ok(HookOutcome::Continue)
+    })
+}
+
 #[tokio::test]
 async fn before_subagent_spawn_hook_can_deny_the_run() {
     within(async {
@@ -3537,61 +3559,70 @@ async fn resume_uses_existing_child_history_and_parent_lease() {
                     let parent_agent = parent_context.agent_id.clone();
                     let session_id = parent_context.session_id.clone();
                     let provider_calls_before_self_resume = provider.call_count();
-                    let mut self_resume =
-                        subagent_spec("impossible root child", ContextMode::ForkedSnapshot);
-                    self_resume.resume_agent_id = Some(parent_agent);
+                    let self_resume = common::direct_resume(
+                        parent_agent,
+                        Some("impossible root child"),
+                    );
                     assert!(spawner
-                        .run_subagent(&scope, None, self_resume)
+                        .resume_subagent(&scope, None, self_resume)
                         .await
                         .is_err());
                     assert_eq!(provider.call_count(), provider_calls_before_self_resume);
                     let mut first =
                         subagent_spec("initial child task", ContextMode::ForkedSnapshot);
                     first.name = Some("Original child name".to_string());
+                    first.allowed_tools =
+                        Some(vec!["delegate".to_string(), "companion".to_string()]);
                     let first_result =
-                        spawner.run_subagent(&scope, None, first.clone()).await?;
+                        spawner.run_subagent(&scope, None, first).await?;
                     let initial_registration = store
                         .child_conversation(&session_id, &first_result.child_agent_id)
                         .expect("initial child registration");
                     assert!(initial_registration.created_at.is_some());
                     assert_eq!(initial_registration.resumed_at, None);
-                    let mut resume = first.clone();
-                    resume.resume_agent_id = Some(first_result.child_agent_id.clone());
-                    resume.task = "resumed child task".to_string();
-                    resume.name = Some("Replacement child name".to_string());
-                    resume.allowed_tools = Some(Vec::new());
+                    let resume = common::direct_resume(
+                        first_result.child_agent_id.clone(),
+                        Some("resumed child task"),
+                    );
                     let calls_before_rejections = provider.call_count();
-                    let mut mismatch = resume.clone();
-                    mismatch.context_mode = ContextMode::SharedWorkspace;
-                    assert!(spawner.run_subagent(&scope, None, mismatch).await.is_err());
-                    let mut role_mismatch = resume.clone();
-                    role_mismatch.role = Some("task".to_string());
+                    let mismatch = common::direct_resume(
+                        rcode_protocol::AgentId::new("mismatch-child"),
+                        Some("resumed child task"),
+                    );
+                    assert!(spawner.resume_subagent(&scope, None, mismatch).await.is_err());
+                    let role_mismatch = common::direct_resume(
+                        rcode_protocol::AgentId::new("role-mismatch-child"),
+                        Some("resumed child task"),
+                    );
                     assert!(spawner
-                        .run_subagent(&scope, None, role_mismatch)
+                        .resume_subagent(&scope, None, role_mismatch)
                         .await
                         .is_err());
-                    let mut unavailable_role = resume.clone();
-                    unavailable_role.resume_agent_id =
-                        Some(rcode_protocol::AgentId::new("retired-child"));
-                    unavailable_role.role = Some("retired".to_string());
+                    let unavailable_role = common::direct_resume(
+                        rcode_protocol::AgentId::new("retired-child"),
+                        Some("resumed child task"),
+                    );
                     assert!(spawner
-                        .run_subagent(&scope, None, unavailable_role)
+                        .resume_subagent(&scope, None, unavailable_role)
                         .await
                         .is_err());
-                    let mut unowned = resume.clone();
-                    unowned.resume_agent_id =
-                        Some(rcode_protocol::AgentId::new("unowned-child"));
-                    assert!(spawner.run_subagent(&scope, None, unowned).await.is_err());
-                    let mut unknown = resume.clone();
-                    unknown.resume_agent_id = Some(rcode_protocol::AgentId::new("unknown-child"));
-                    assert!(spawner.run_subagent(&scope, None, unknown).await.is_err());
+                    let unowned = common::direct_resume(
+                        rcode_protocol::AgentId::new("unowned-child"),
+                        Some("resumed child task"),
+                    );
+                    assert!(spawner.resume_subagent(&scope, None, unowned).await.is_err());
+                    let unknown = common::direct_resume(
+                        rcode_protocol::AgentId::new("unknown-child"),
+                        Some("resumed child task"),
+                    );
+                    assert!(spawner.resume_subagent(&scope, None, unknown).await.is_err());
                     assert_eq!(provider.call_count(), calls_before_rejections);
                     let still_unresumed = store
                         .child_conversation(&session_id, &first_result.child_agent_id)
                         .expect("invalid resumes do not unregister the child");
                     assert_eq!(still_unresumed.created_at, initial_registration.created_at);
                     assert_eq!(still_unresumed.resumed_at, None);
-                    let resumed = spawner.run_subagent(&scope, None, resume).await?;
+                    let resumed = spawner.resume_subagent(&scope, None, resume).await?;
                     assert_eq!(resumed.child_agent_id, first_result.child_agent_id);
                     let resumed_registration = store
                         .child_conversation(&session_id, &first_result.child_agent_id)
@@ -3633,6 +3664,46 @@ async fn resume_uses_existing_child_history_and_parent_lease() {
             },
         );
         store.seed_messages(&session.session_id, &root_agent, older_history.clone());
+        let mismatch_child = AgentId::new("mismatch-child");
+        store.seed_child_conversation(
+            &session.session_id,
+            rcode_protocol::ChildConversation {
+                child_agent_id: mismatch_child.clone(),
+                parent_agent_id: root_agent.clone(),
+                role: None,
+                title: None,
+                context_mode: ContextMode::ForkedSnapshot,
+                created_at: None,
+                resumed_at: None,
+            },
+        );
+        store.seed_direct_child_recovery(
+            &session.session_id,
+            &mismatch_child,
+            &root_agent,
+            None,
+            ContextMode::SharedWorkspace,
+        );
+        let role_mismatch_child = AgentId::new("role-mismatch-child");
+        store.seed_child_conversation(
+            &session.session_id,
+            rcode_protocol::ChildConversation {
+                child_agent_id: role_mismatch_child.clone(),
+                parent_agent_id: root_agent.clone(),
+                role: None,
+                title: None,
+                context_mode: ContextMode::ForkedSnapshot,
+                created_at: None,
+                resumed_at: None,
+            },
+        );
+        store.seed_direct_child_recovery(
+            &session.session_id,
+            &role_mismatch_child,
+            &root_agent,
+            Some("task".to_string()),
+            ContextMode::ForkedSnapshot,
+        );
         store.seed_child_conversation(
             &session.session_id,
             rcode_protocol::ChildConversation {
@@ -3645,10 +3716,11 @@ async fn resume_uses_existing_child_history_and_parent_lease() {
                 resumed_at: None,
             },
         );
+        let retired_child = AgentId::new("retired-child");
         store.seed_child_conversation(
             &session.session_id,
             rcode_protocol::ChildConversation {
-                child_agent_id: AgentId::new("retired-child"),
+                child_agent_id: retired_child.clone(),
                 parent_agent_id: root_agent.clone(),
                 role: Some("retired".to_string()),
                 title: None,
@@ -3656,6 +3728,13 @@ async fn resume_uses_existing_child_history_and_parent_lease() {
                 created_at: None,
                 resumed_at: None,
             },
+        );
+        store.seed_direct_child_recovery(
+            &session.session_id,
+            &retired_child,
+            &root_agent,
+            Some("retired".to_string()),
+            ContextMode::ForkedSnapshot,
         );
         let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
         harness.submit(&session.session_id, "resume", "parent task").await;
@@ -3694,7 +3773,11 @@ async fn resume_uses_existing_child_history_and_parent_lease() {
             .get_inherited(&keys::AGENT_CONTEXT)
             .unwrap()
             .unwrap();
-        assert_eq!(resumed_context.allowed_tools, Some(Vec::new()));
+        assert_eq!(first_context.allowed_tools, resumed_context.allowed_tools);
+        assert_eq!(
+            resumed_context.allowed_tools,
+            Some(vec!["delegate".to_string(), "companion".to_string()])
+        );
         assert_eq!(first_context.agent_id, resumed_context.agent_id);
         assert_eq!(last_user_content(first_request), "initial child task");
         assert_eq!(last_user_content(resumed_request), "resumed child task");
@@ -3996,11 +4079,10 @@ async fn completion_hook_reenters_at_quota_one_without_releasing_child_claim() {
                             let child_id = payload.result.child_agent_id.clone();
                             *actual_child_id.lock().unwrap() = Some(child_id.clone());
                             let spawner = scope.require_service::<dyn SubagentSpawner>()?;
-                            let mut same_child =
-                                subagent_spec("hook child a", ContextMode::Isolated);
-                            same_child.resume_agent_id = Some(child_id);
+                            let same_child =
+                                common::direct_resume(child_id, Some("hook child a"));
                             let error = spawner
-                                .run_subagent(&scope, None, same_child)
+                                .resume_subagent(&scope, None, same_child)
                                 .await
                                 .expect_err("the completed child remains claimed during its hook");
                             *same_id_error.lock().unwrap() = Some(error);
@@ -4162,15 +4244,15 @@ async fn concurrent_resume_claim_rejects_overlap_and_releases_after_cancellation
                             subagent_spec("initial task", ContextMode::Isolated),
                         )
                         .await?;
-                    let mut resume = subagent_spec("resume attempt", ContextMode::Isolated);
-                    resume.resume_agent_id = Some(first.child_agent_id.clone());
+                    let resume =
+                        common::direct_resume(first.child_agent_id.clone(), Some("resume attempt"));
 
                     let scope_a = scope.fork();
                     let scope_a_task = scope_a.clone();
                     let spawner_a = scope.require_service::<dyn SubagentSpawner>()?;
                     let resume_a = resume.clone();
                     let attempt_a = tokio::spawn(async move {
-                        spawner_a.run_subagent(&scope_a_task, None, resume_a).await
+                        spawner_a.resume_subagent(&scope_a_task, None, resume_a).await
                     });
                     resume_entered.wait().await;
 
@@ -4178,7 +4260,7 @@ async fn concurrent_resume_claim_rejects_overlap_and_releases_after_cancellation
                     let spawner_b = scope.require_service::<dyn SubagentSpawner>()?;
                     let provider_calls_before_rejection = provider.call_count();
                     assert!(spawner_b
-                        .run_subagent(&scope_b, None, resume.clone())
+                        .resume_subagent(&scope_b, None, resume.clone())
                         .await
                         .is_err());
                     assert_eq!(provider.call_count(), provider_calls_before_rejection);
@@ -4191,8 +4273,8 @@ async fn concurrent_resume_claim_rejects_overlap_and_releases_after_cancellation
                     );
                     let _cancelled_attempt = attempt_a.await.expect("resume task");
                     let mut retry = resume;
-                    retry.task = "resume retry".to_string();
-                    let retry = spawner_b.run_subagent(&scope_b, None, retry).await?;
+                    retry.task = Some("resume retry".to_string());
+                    let retry = spawner_b.resume_subagent(&scope_b, None, retry).await?;
                     assert_eq!(retry.child_agent_id, first.child_agent_id);
                     Ok(common::ok_results(&calls))
                 })
@@ -4268,16 +4350,19 @@ async fn registered_empty_history_resumes_but_unknown_child_is_rejected() {
                 let provider = Arc::clone(&provider_for_executor);
                 Box::pin(async move {
                     let spawner = scope.require_service::<dyn SubagentSpawner>()?;
-                    let mut unknown = subagent_spec("unknown", ContextMode::Isolated);
-                    unknown.resume_agent_id = Some(rcode_protocol::AgentId::new("missing"));
-                    assert!(spawner.run_subagent(&scope, None, unknown).await.is_err());
+                    let unknown = common::direct_resume(
+                        rcode_protocol::AgentId::new("missing"),
+                        Some("unknown"),
+                    );
+                    assert!(spawner.resume_subagent(&scope, None, unknown).await.is_err());
                     assert_eq!(provider.call_count(), 1);
                     let calls_before_malformed_resume = provider.call_count();
-                    let mut malformed =
-                        subagent_spec("must not append to malformed history", ContextMode::Isolated);
-                    malformed.resume_agent_id = Some(malformed_child_id);
+                    let malformed = common::direct_resume(
+                        malformed_child_id,
+                        Some("must not append to malformed history"),
+                    );
                     let malformed_error = spawner
-                        .run_subagent(&scope, None, malformed)
+                        .resume_subagent(&scope, None, malformed)
                         .await
                         .expect_err("malformed retained history must be rejected");
                     match malformed_error {
@@ -4287,11 +4372,11 @@ async fn registered_empty_history_resumes_but_unknown_child_is_rejected() {
                         other => panic!("unexpected malformed-history error: {other:?}"),
                     }
                     assert_eq!(provider.call_count(), calls_before_malformed_resume);
-                    let mut registered =
-                        subagent_spec("first message", ContextMode::Isolated);
-                    registered.resume_agent_id =
-                        Some(rcode_protocol::AgentId::new("empty-child"));
-                    let result = spawner.run_subagent(&scope, None, registered).await?;
+                    let registered = common::direct_resume(
+                        rcode_protocol::AgentId::new("empty-child"),
+                        Some("first message"),
+                    );
+                    let result = spawner.resume_subagent(&scope, None, registered).await?;
                     assert_eq!(result.child_agent_id.0, "empty-child");
                     Ok(common::ok_results(&calls))
                 })
@@ -4310,14 +4395,16 @@ async fn registered_empty_history_resumes_but_unknown_child_is_rejected() {
         })
         .await;
         let session = harness.create_session().await;
+        let root_agent = rcode_protocol::AgentId::new(format!(
+            "{}.agent-0",
+            session.session_id.0
+        ));
+        let empty_child = rcode_protocol::AgentId::new("empty-child");
         store.seed_child_conversation(
             &session.session_id,
             rcode_protocol::ChildConversation {
-                child_agent_id: rcode_protocol::AgentId::new("empty-child"),
-                parent_agent_id: rcode_protocol::AgentId::new(format!(
-                    "{}.agent-0",
-                    session.session_id.0
-                )),
+                child_agent_id: empty_child.clone(),
+                parent_agent_id: root_agent.clone(),
                 role: None,
                 title: None,
                 context_mode: ContextMode::Isolated,
@@ -4325,11 +4412,18 @@ async fn registered_empty_history_resumes_but_unknown_child_is_rejected() {
                 resumed_at: None,
             },
         );
+        store.seed_direct_child_recovery(
+            &session.session_id,
+            &empty_child,
+            &root_agent,
+            None,
+            ContextMode::Isolated,
+        );
         store.seed_child_conversation(
             &session.session_id,
             rcode_protocol::ChildConversation {
                 child_agent_id: malformed_child_id.clone(),
-                parent_agent_id: AgentId::new(format!("{}.agent-0", session.session_id.0)),
+                parent_agent_id: root_agent.clone(),
                 role: None,
                 title: None,
                 context_mode: ContextMode::Isolated,
@@ -4338,6 +4432,13 @@ async fn registered_empty_history_resumes_but_unknown_child_is_rejected() {
             },
         );
         store.seed_messages(&session.session_id, &malformed_child_id, malformed_history.clone());
+        store.seed_direct_child_recovery(
+            &session.session_id,
+            &malformed_child_id,
+            &root_agent,
+            None,
+            ContextMode::Isolated,
+        );
         let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
         harness.submit(&session.session_id, "empty-history", "parent task").await;
         assert_eq!(
@@ -4359,6 +4460,561 @@ async fn registered_empty_history_resumes_but_unknown_child_is_rejected() {
             malformed_history,
             "malformed retained history must not be pruned or appended to before validation"
         );
+        harness.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn resume_launch_kind_requires_original_bridge_limit_and_direct_admission() {
+    within(async {
+        let config = AgentRuntimeConfig {
+            default_provider: "fake".to_string(),
+            stream_responses: false,
+            ..AgentRuntimeConfig::default()
+        };
+        let provider = FakeProvider::new(
+            "fake",
+            Arc::new(
+                |scope: Scope, request: LlmRequest, _index: usize| -> BoxFuture<
+                    'static,
+                    CoreResult<LlmResponse>,
+                > {
+                    Box::pin(async move {
+                        let context = scope
+                            .get_inherited(&keys::AGENT_CONTEXT)?
+                            .expect("agent context");
+                        if context.depth == 0 {
+                            if last_is_tool_result(&request) {
+                                Ok(common::text_response("parent done"))
+                            } else {
+                                Ok(common::tool_response(
+                                    "delegate",
+                                    vec![common::tool_call("delegate", "delegate", &[])],
+                                ))
+                            }
+                        } else {
+                            Ok(common::text_response(&format!(
+                                "answer:{}",
+                                last_user_content(&request)
+                            )))
+                        }
+                    })
+                },
+            ),
+        );
+        let executor = FakeExecutor::new(Arc::new(
+            |scope: Scope,
+             _batch_id: String,
+             calls: Vec<ToolCallRequest>|
+             -> BoxFuture<'static, CoreResult<Vec<ToolCallResult>>> {
+                Box::pin(async move {
+                    let spawner = scope.require_service::<dyn SubagentSpawner>()?;
+                    let builtin = spawner
+                        .run_builtin_subagent(
+                            &scope,
+                            None,
+                            subagent_spec("builtin child", ContextMode::Isolated),
+                        )
+                        .await?;
+                    assert_eq!(builtin.status, TurnCompletionStatus::Completed);
+                    assert!(spawner
+                        .resume_subagent(
+                            &scope,
+                            None,
+                            common::direct_resume(
+                                builtin.child_agent_id.clone(),
+                                Some("builtin direct"),
+                            ),
+                        )
+                        .await
+                        .is_err());
+                    let resumed_builtin = spawner
+                        .resume_subagent(
+                            &scope,
+                            None,
+                            SubagentResume {
+                                agent_id: builtin.child_agent_id.clone(),
+                                task: Some("builtin allowed".to_string()),
+                                allow_builtin: true,
+                                allow_custom: false,
+                            },
+                        )
+                        .await?;
+                    assert_eq!(resumed_builtin.child_agent_id, builtin.child_agent_id);
+                    assert_eq!(resumed_builtin.status, TurnCompletionStatus::Completed);
+
+                    let custom = spawner
+                        .run_custom_subagent(
+                            &scope,
+                            None,
+                            subagent_spec("custom child", ContextMode::Isolated),
+                        )
+                        .await?;
+                    assert_eq!(custom.status, TurnCompletionStatus::Completed);
+                    assert!(spawner
+                        .resume_subagent(
+                            &scope,
+                            None,
+                            SubagentResume {
+                                agent_id: custom.child_agent_id.clone(),
+                                task: Some("custom wrong limit".to_string()),
+                                allow_builtin: true,
+                                allow_custom: false,
+                            },
+                        )
+                        .await
+                        .is_err());
+                    assert!(spawner
+                        .resume_subagent(
+                            &scope,
+                            None,
+                            common::direct_resume(
+                                custom.child_agent_id.clone(),
+                                Some("custom direct"),
+                            ),
+                        )
+                        .await
+                        .is_err());
+                    let resumed_custom = spawner
+                        .resume_subagent(
+                            &scope,
+                            None,
+                            SubagentResume {
+                                agent_id: custom.child_agent_id.clone(),
+                                task: Some("custom allowed".to_string()),
+                                allow_builtin: false,
+                                allow_custom: true,
+                            },
+                        )
+                        .await?;
+                    assert_eq!(resumed_custom.child_agent_id, custom.child_agent_id);
+
+                    let direct = spawner
+                        .run_subagent(
+                            &scope,
+                            None,
+                            subagent_spec("direct child", ContextMode::Isolated),
+                        )
+                        .await?;
+                    assert_eq!(direct.status, TurnCompletionStatus::Completed);
+                    assert!(spawner
+                        .resume_subagent(
+                            &scope,
+                            None,
+                            SubagentResume {
+                                agent_id: direct.child_agent_id.clone(),
+                                task: Some("direct from bridge".to_string()),
+                                allow_builtin: true,
+                                allow_custom: false,
+                            },
+                        )
+                        .await
+                        .is_err());
+                    let resumed_direct = spawner
+                        .resume_subagent(
+                            &scope,
+                            None,
+                            common::direct_resume(
+                                direct.child_agent_id.clone(),
+                                Some("direct allowed"),
+                            ),
+                        )
+                        .await?;
+                    assert_eq!(resumed_direct.child_agent_id, direct.child_agent_id);
+
+                    let parent_context = scope
+                        .get_inherited(&keys::AGENT_CONTEXT)?
+                        .expect("agent context");
+                    assert!(spawner
+                        .resume_subagent(
+                            &scope,
+                            None,
+                            common::direct_resume(
+                                parent_context.agent_id.clone(),
+                                Some("root resume"),
+                            ),
+                        )
+                        .await
+                        .is_err());
+                    Ok(common::ok_results(&calls))
+                })
+            },
+        ));
+        let harness = Harness::start(&config, {
+            let provider = Arc::clone(&provider);
+            let executor = Arc::clone(&executor);
+            move |root, providers, _tools| {
+                providers.declare_provider(as_provider(provider));
+                root.register_service::<dyn rcode_protocol::ToolExecutor>(as_executor(executor))
+                    .unwrap();
+            }
+        })
+        .await;
+        let session = harness.create_session().await;
+        let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+        harness.submit(&session.session_id, "kinds", "parent task").await;
+        assert_eq!(
+            Harness::next_completion(&mut completed, &TurnId::new("kinds"))
+                .await
+                .status,
+            TurnCompletionStatus::Completed
+        );
+        harness.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn omitted_resume_task_retries_only_interrupted_request_without_duplicate_input() {
+    within(async {
+        let config = AgentRuntimeConfig {
+            default_provider: "fake".to_string(),
+            stream_responses: false,
+            ..AgentRuntimeConfig::default()
+        };
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let release = Gate::new();
+        let provider = FakeProvider::new(
+            "fake",
+            Arc::new({
+                let attempts = Arc::clone(&attempts);
+                let release = release.clone();
+                move |scope: Scope, request: LlmRequest, _index: usize| -> BoxFuture<
+                    'static,
+                    CoreResult<LlmResponse>,
+                > {
+                    let attempts = Arc::clone(&attempts);
+                    let release = release.clone();
+                    Box::pin(async move {
+                        let context = scope
+                            .get_inherited(&keys::AGENT_CONTEXT)?
+                            .expect("agent context");
+                        if context.depth == 0 {
+                            if last_is_tool_result(&request) {
+                                return Ok(common::text_response("parent done"));
+                            }
+                            return Ok(common::tool_response(
+                                "delegate",
+                                vec![common::tool_call("delegate", "delegate", &[])],
+                            ));
+                        }
+                        match last_user_content(&request).as_str() {
+                            "interrupted child task" => {
+                                if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                                    release.wait().await;
+                                    Ok(common::text_response("late answer"))
+                                } else {
+                                    Ok(common::text_response("retried answer"))
+                                }
+                            }
+                            "continued child task" => {
+                                Ok(common::text_response("continued answer"))
+                            }
+                            other => Err(CoreError::Config(format!(
+                                "unexpected child task {other}"
+                            ))),
+                        }
+                    })
+                }
+            }),
+        );
+        let child_id = Arc::new(Mutex::new(None::<AgentId>));
+        let executor = FakeExecutor::new(Arc::new({
+            let child_id = Arc::clone(&child_id);
+            move |scope: Scope,
+                  _batch_id: String,
+                  calls: Vec<ToolCallRequest>|
+                  -> BoxFuture<'static, CoreResult<Vec<ToolCallResult>>> {
+                let child_id = Arc::clone(&child_id);
+                Box::pin(async move {
+                    let spawner = scope.require_service::<dyn SubagentSpawner>()?;
+                    let mut first = subagent_spec("interrupted child task", ContextMode::Isolated);
+                    first.timeout_ms = Some(100);
+                    let first = spawner.run_subagent(&scope, None, first).await?;
+                    assert_eq!(first.status, TurnCompletionStatus::Failed);
+                    *child_id.lock().unwrap() = Some(first.child_agent_id.clone());
+
+                    let retried = spawner
+                        .resume_subagent(
+                            &scope,
+                            None,
+                            common::direct_resume(first.child_agent_id.clone(), None),
+                        )
+                        .await?;
+                    assert_eq!(retried.child_agent_id, first.child_agent_id);
+                    assert_eq!(retried.status, TurnCompletionStatus::Completed);
+                    assert_eq!(retried.output, "retried answer");
+
+                    assert!(spawner
+                        .resume_subagent(
+                            &scope,
+                            None,
+                            common::direct_resume(first.child_agent_id.clone(), None),
+                        )
+                        .await
+                        .is_err());
+
+                    let continued = spawner
+                        .resume_subagent(
+                            &scope,
+                            None,
+                            common::direct_resume(
+                                first.child_agent_id.clone(),
+                                Some("continued child task"),
+                            ),
+                        )
+                        .await?;
+                    assert_eq!(continued.child_agent_id, first.child_agent_id);
+                    assert_eq!(continued.status, TurnCompletionStatus::Completed);
+                    assert_eq!(continued.output, "continued answer");
+                    Ok(common::ok_results(&calls))
+                })
+            }
+        }));
+        let store = MemoryStore::new();
+        let harness = Harness::start(&config, {
+            let provider = Arc::clone(&provider);
+            let executor = Arc::clone(&executor);
+            let store = Arc::clone(&store);
+            move |root, providers, _tools| {
+                providers.declare_provider(as_provider(provider));
+                root.register_service::<dyn rcode_protocol::ToolExecutor>(as_executor(executor))
+                    .unwrap();
+                root.register_service::<dyn SessionStore>(as_store(store)).unwrap();
+            }
+        })
+        .await;
+        let session = harness.create_session().await;
+        let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+        harness.submit(&session.session_id, "retry", "parent task").await;
+        assert_eq!(
+            Harness::next_completion(&mut completed, &TurnId::new("retry"))
+                .await
+                .status,
+            TurnCompletionStatus::Completed
+        );
+        let child_id = child_id.lock().unwrap().clone().expect("child id");
+        let contents: Vec<String> = store
+            .messages(&session.session_id, &child_id)
+            .into_iter()
+            .filter(|message| message.role == Role::User)
+            .map(|message| message.content)
+            .collect();
+        assert_eq!(
+            contents,
+            vec![
+                "interrupted child task".to_string(),
+                "continued child task".to_string()
+            ]
+        );
+        harness.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn resume_restores_recorded_settings_and_ignores_hook_mutation() {
+    within(async {
+        let config = AgentRuntimeConfig {
+            default_provider: "fake".to_string(),
+            stream_responses: false,
+            temperature: Some(0.75),
+            max_tokens: Some(321),
+            max_tool_iterations: 4,
+            ..AgentRuntimeConfig::default()
+        };
+        let provider = FakeProvider::new(
+            "fake",
+            Arc::new(
+                |scope: Scope, request: LlmRequest, _index: usize| -> BoxFuture<
+                    'static,
+                    CoreResult<LlmResponse>,
+                > {
+                    Box::pin(async move {
+                        let context = scope
+                            .get_inherited(&keys::AGENT_CONTEXT)?
+                            .expect("agent context");
+                        if context.depth == 0 {
+                            if last_is_tool_result(&request) {
+                                Ok(common::text_response("parent done"))
+                            } else {
+                                Ok(common::tool_response(
+                                    "delegate",
+                                    vec![common::tool_call("delegate", "delegate", &[])],
+                                ))
+                            }
+                        } else if last_user_content(&request) == "resumed settings task"
+                            && !last_is_tool_result(&request)
+                        {
+                            Ok(common::tool_response(
+                                "resume-call",
+                                vec![common::tool_call(
+                                    "resume-call-id",
+                                    "allowed-one",
+                                    &[],
+                                )],
+                            ))
+                        } else {
+                            Ok(common::text_response("child done"))
+                        }
+                    })
+                },
+            ),
+        );
+        let child_id = Arc::new(Mutex::new(None::<AgentId>));
+        let step = Arc::new(AtomicUsize::new(0));
+        let executor = FakeExecutor::new(Arc::new({
+            let child_id = Arc::clone(&child_id);
+            let step = Arc::clone(&step);
+            move |scope: Scope,
+                  _batch_id: String,
+                  calls: Vec<ToolCallRequest>|
+                  -> BoxFuture<'static, CoreResult<Vec<ToolCallResult>>> {
+                let child_id = Arc::clone(&child_id);
+                let step = Arc::clone(&step);
+                Box::pin(async move {
+                    if calls
+                        .iter()
+                        .any(|call| call.id == "resume-call-id")
+                    {
+                        return Ok(common::ok_results(&calls));
+                    }
+                    let spawner = scope.require_service::<dyn SubagentSpawner>()?;
+                    match step.fetch_add(1, Ordering::SeqCst) {
+                        0 => {
+                            let mut spec =
+                                subagent_spec("initial settings task", ContextMode::Isolated);
+                            spec.name = Some("Settings Child".to_string());
+                            spec.system_prompt_override = Some("original prompt".to_string());
+                            spec.provider_override = Some("fake".to_string());
+                            spec.model_override = Some("original-model".to_string());
+                            spec.thinking_level = Some(ThinkingLevel::High);
+                            spec.allowed_tools = Some(vec!["allowed-one".to_string()]);
+                            spec.max_iterations = Some(1);
+                            let first = spawner.run_subagent(&scope, None, spec).await?;
+                            assert_eq!(first.status, TurnCompletionStatus::Completed);
+                            *child_id.lock().unwrap() = Some(first.child_agent_id);
+                        }
+                        _ => {
+                            let child_id = child_id
+                                .lock()
+                                .unwrap()
+                                .clone()
+                                .expect("child id captured from first turn");
+                            let resumed = spawner
+                                .resume_subagent(
+                                    &scope,
+                                    None,
+                                    common::direct_resume(
+                                        child_id.clone(),
+                                        Some("resumed settings task"),
+                                    ),
+                                )
+                                .await?;
+                            assert_eq!(resumed.child_agent_id, child_id);
+                            assert_eq!(
+                                resumed.status,
+                                TurnCompletionStatus::MaxIterationsReached
+                            );
+                        }
+                    }
+                    Ok(common::ok_results(&calls))
+                })
+            }
+        }));
+        let store = MemoryStore::new();
+        let harness = Harness::start(&config, {
+            let provider = Arc::clone(&provider);
+            let executor = Arc::clone(&executor);
+            let store = Arc::clone(&store);
+            move |root, providers, _tools| {
+                providers.declare_provider(as_provider(provider));
+                root.register_service::<dyn rcode_protocol::ToolExecutor>(as_executor(executor))
+                    .unwrap();
+                root.register_service::<dyn SessionStore>(as_store(store)).unwrap();
+            }
+        })
+        .await;
+        harness
+            .root
+            .hooks()
+            .register(
+                &hooks::AGENT_BEFORE_SUBAGENT_SPAWN,
+                0,
+                mutate_resumed_request,
+            )
+            .unwrap();
+        let session = harness.create_session().await;
+        let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+        harness
+            .submit(&session.session_id, "settings-first", "parent first")
+            .await;
+        assert_eq!(
+            Harness::next_completion(&mut completed, &TurnId::new("settings-first"))
+                .await
+                .status,
+            TurnCompletionStatus::Completed
+        );
+
+        let mut reloaded = config.clone();
+        reloaded.default_model = "reloaded-model".to_string();
+        reloaded.system_prompt = Some("reloaded prompt".to_string());
+        reloaded.temperature = Some(0.25);
+        reloaded.max_tokens = Some(999);
+        reloaded.max_tool_iterations = 8;
+        let reload = harness
+            .root
+            .config_store()
+            .propose_reload(&harness.root, config_document(&reloaded))
+            .await
+            .expect("valid settings reload must commit");
+        assert_eq!(reload.status, ConfigReloadStatus::Applied);
+
+        harness
+            .submit(&session.session_id, "settings-second", "parent second")
+            .await;
+        assert_eq!(
+            Harness::next_completion(&mut completed, &TurnId::new("settings-second"))
+                .await
+                .status,
+            TurnCompletionStatus::Completed
+        );
+
+        let child_id = child_id.lock().unwrap().clone().expect("child id");
+        let registration = store
+            .child_conversation(&session.session_id, &child_id)
+            .expect("child registration");
+        assert_eq!(registration.title.as_deref(), Some("Settings Child"));
+        assert!(registration.resumed_at.is_some());
+
+        let scopes = provider.scopes();
+        let requests = provider.requests();
+        let mut found_resumed = false;
+        for (scope, request) in scopes.iter().zip(requests.iter()) {
+            let context = scope
+                .get_inherited(&keys::AGENT_CONTEXT)
+                .unwrap()
+                .expect("agent context");
+            if context.depth > 0 && last_user_content(request) == "resumed settings task" {
+                found_resumed = true;
+                assert_eq!(context.agent_id, child_id);
+                assert_eq!(context.role, None);
+                assert_eq!(context.context_mode, ContextMode::Isolated);
+                assert_eq!(
+                    context.allowed_tools,
+                    Some(vec!["allowed-one".to_string()])
+                );
+                assert_eq!(request.provider, "fake");
+                assert_eq!(request.model, "original-model");
+                assert_eq!(request.system_prompt.as_deref(), Some("original prompt"));
+                assert_eq!(request.thinking_level, Some(ThinkingLevel::High));
+                assert_eq!(request.temperature, Some(0.75));
+                assert_eq!(request.max_tokens, Some(321));
+                break;
+            }
+        }
+        assert!(found_resumed, "resumed child request must be observed");
         harness.stop().await;
     })
     .await;

@@ -1,0 +1,2837 @@
+//! Shared durable recovery state machine for root and child agent executions.
+//!
+//! Recovery records are lease-owned, versioned, and fail closed on failed barriers. Every
+//! transition that precedes a model request, mailbox/history append, or tool side effect is
+//! persisted before the effect; terminal outcomes are persisted only after committed history and
+//! settled results.
+//!
+//! Spec: AGT-API-04, AGT-API-05, PROTO-API-06
+
+use rcode_core::{CoreError, CoreResult, Scope, StateKey};
+use rcode_protocol::keys;
+use rcode_protocol::{
+    agent_history_binding_bytes, validate_agent_recovery_record, AgentArtifactSnapshot,
+    AgentContextState, AgentHistoryBinding, AgentId, AgentLaunchKind, AgentMailbox,
+    AgentMailboxMessage, AgentMailboxSnapshot, AgentModelSettings, AgentRecovery,
+    AgentRecoveryCeiling, AgentRecoveryPhase, AgentRecoverySettings, AgentRetryBlockReason,
+    AgentRetryProvenance, AgentRetryState, AgentTerminalOutcome, ArtifactEntry, ArtifactStore,
+    ContextMode,
+    DialogMessage, FiniteTemperature, ModelSpec, Role, SessionId, SessionLease,
+    TurnCompletionStatus, TurnDisplayAnchor, TurnDisplayAnchorKind, WorkspacePolicy,
+    AGENT_RECOVERY_VERSION,
+};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use tokio::sync::Mutex;
+
+/// Process-local handle to the recovery state of one active execution.
+pub(crate) const RECOVERY_EXECUTION: StateKey<RecoveryExecution> =
+    StateKey::new("agent_runtime.recovery_execution");
+
+/// Parameters needed to rebuild a directly owned child execution from its recovery record.
+#[derive(Debug, Clone)]
+pub(crate) struct ChildLaunchParams {
+    pub kind: AgentLaunchKind,
+    pub parent_agent_id: AgentId,
+    pub depth: u32,
+    pub context_mode: ContextMode,
+    pub role: Option<String>,
+    pub system_prompt: Option<String>,
+    pub candidates: Vec<ModelSpec>,
+    pub temperature: Option<f32>,
+    pub max_tokens: Option<u32>,
+    pub request_timeout_ms: u64,
+    pub max_retries: u32,
+    pub tool_batch_timeout_ms: u64,
+    pub allowed_tools: Option<Vec<String>>,
+    pub max_iterations: u32,
+    pub timeout_ms: Option<u64>,
+    pub workspace_policy: Option<WorkspacePolicy>,
+}
+
+/// Effective request retry/timeouts and tool-batch timeout applied to one execution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct EffectiveExecutionLimits {
+    pub request_timeout_ms: u64,
+    pub max_retries: u32,
+    pub tool_batch_timeout_ms: u64,
+}
+
+impl EffectiveExecutionLimits {
+    pub(crate) fn from_settings(settings: &AgentRecoverySettings) -> Self {
+        Self {
+            request_timeout_ms: settings.request_timeout_ms,
+            max_retries: settings.max_retries,
+            tool_batch_timeout_ms: settings.tool_batch_timeout_ms,
+        }
+    }
+
+    pub(crate) fn from_config(config: &crate::config::AgentRuntimeConfig) -> Self {
+        Self {
+            request_timeout_ms: config.request_timeout_ms,
+            max_retries: config.max_retries,
+            tool_batch_timeout_ms: config.tool_batch_timeout_ms,
+        }
+    }
+}
+
+/// Loaded child recovery record plus the per-child inbox and shared artifact snapshots.
+#[derive(Debug, Clone)]
+pub(crate) struct LoadedChildRecovery {
+    pub record: AgentRecovery,
+    pub params: ChildLaunchParams,
+    pub mailbox: AgentMailboxSnapshot,
+    pub shared_artifacts: AgentArtifactSnapshot,
+}
+
+fn recovery_error(message: &str) -> CoreError {
+    CoreError::Config(format!("agent recovery: {message}"))
+}
+
+fn barrier_error() -> CoreError {
+    CoreError::External {
+        extension: "rcode-agent-runtime".to_string(),
+        message: "agent recovery barrier could not be persisted".to_string(),
+    }
+}
+
+fn is_sticky_block_reason(reason: AgentRetryBlockReason) -> bool {
+    matches!(
+        reason,
+        AgentRetryBlockReason::UnknownOutcome
+            | AgentRetryBlockReason::DescendantUncertainty
+            | AgentRetryBlockReason::UnverifiedFreshness
+            | AgentRetryBlockReason::Mismatch
+    )
+}
+
+fn apply_sticky_block(record: &mut AgentRecovery, reason: AgentRetryBlockReason) {
+    if record
+        .retry
+        .block_reason
+        .map_or(true, |existing| !is_sticky_block_reason(existing))
+    {
+        record.retry.block_reason = Some(reason);
+    }
+    record.retry.eligible = false;
+}
+
+fn apply_descendant_uncertainty(record: &mut AgentRecovery) {
+    apply_sticky_block(record, AgentRetryBlockReason::DescendantUncertainty);
+    if record.phase == AgentRecoveryPhase::Terminal {
+        if let Some(outcome) = record.terminal_outcome.as_mut() {
+            outcome.retryable_interruption = false;
+        }
+    } else {
+        record.terminal_outcome = None;
+    }
+}
+
+fn update_retry_eligibility(record: &mut AgentRecovery) {
+    if record.retry.block_reason.is_none() {
+        if record.retry.remaining_budget == 0 {
+            record.retry.block_reason = Some(AgentRetryBlockReason::BudgetExhausted);
+        } else if record.retry.remaining_iterations == 0 {
+            record.retry.block_reason = Some(AgentRetryBlockReason::MaxIterationsReached);
+        }
+    }
+    record.retry.eligible = record.retry.block_reason.is_none()
+        && record.retry.remaining_budget > 0
+        && record.retry.remaining_iterations > 0;
+}
+
+fn history_contains_anchored_request(
+    history: &[DialogMessage],
+    anchor: &TurnDisplayAnchor,
+) -> bool {
+    let mut matches = 0usize;
+    let mut latest_input: Option<TurnDisplayAnchor> = None;
+    for message in history {
+        let message_anchor = message.turn_display_anchor();
+        if message
+            .extra
+            .contains_key(rcode_protocol::TURN_DISPLAY_ANCHOR_KEY)
+            && message_anchor.is_none()
+        {
+            return false;
+        }
+        if let Some(message_anchor) = message_anchor {
+            if message_anchor.kind == TurnDisplayAnchorKind::ExecutionInput {
+                if &message_anchor == anchor {
+                    matches = matches.saturating_add(1);
+                }
+                latest_input = Some(message_anchor);
+            }
+        }
+    }
+    matches == 1 && latest_input.as_ref() == Some(anchor)
+}
+
+/// Computes the exact committed-history binding using the protocol preimage helper.
+pub(crate) fn history_binding(messages: &[DialogMessage]) -> CoreResult<AgentHistoryBinding> {
+    let bytes = agent_history_binding_bytes(messages)?;
+    let digest = Sha256::digest(&bytes);
+    let hex = b"0123456789abcdef";
+    let mut encoded = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        encoded.push(hex[(byte >> 4) as usize] as char);
+        encoded.push(hex[(byte & 0x0f) as usize] as char);
+    }
+    AgentHistoryBinding::new(messages.len() as u64, encoded)
+}
+
+fn history_digest(messages: &[DialogMessage]) -> CoreResult<String> {
+    Ok(history_binding(messages)?.digest)
+}
+
+/// Captures the session-wide shared artifact snapshot with a monotonic revision.
+pub(crate) fn capture_shared_artifacts(scope: &Scope) -> CoreResult<AgentArtifactSnapshot> {
+    match scope.get_inherited(&keys::SHARED_ARTIFACTS)? {
+        Some(store) => {
+            let entries = store.snapshot();
+            Ok(AgentArtifactSnapshot {
+                revision: entries.len() as u64,
+                entries,
+            })
+        }
+        None => Ok(AgentArtifactSnapshot::default()),
+    }
+}
+
+/// Merges artifact snapshots without ever replacing a newer snapshot with an older child copy.
+pub(crate) fn merge_shared_artifacts(
+    existing: &AgentArtifactSnapshot,
+    current: AgentArtifactSnapshot,
+) -> CoreResult<AgentArtifactSnapshot> {
+    existing.validate()?;
+    current.validate()?;
+    if current.revision > existing.revision {
+        current.validate_progress_from(existing)?;
+        Ok(current)
+    } else if current.revision == existing.revision {
+        if current.entries != existing.entries {
+            return Err(recovery_error(
+                "artifact snapshots changed without a revision increase",
+            ));
+        }
+        Ok(existing.clone())
+    } else {
+        existing.validate_progress_from(&current)?;
+        Ok(existing.clone())
+    }
+}
+
+/// Captures the live session store as an artifact snapshot using the append-count revision.
+pub(crate) fn capture_store_artifacts(store: &ArtifactStore) -> AgentArtifactSnapshot {
+    let entries = store.snapshot();
+    AgentArtifactSnapshot {
+        revision: entries.len() as u64,
+        entries,
+    }
+}
+
+/// Selects the latest validated session-wide artifact snapshot from agent recovery records.
+///
+/// Equal revisions must carry equal entries and successive revisions must be monotonic
+/// non-rollback progress; otherwise the session state is unsafe and fails closed.
+pub(crate) fn authoritative_shared_artifacts<'a>(
+    snapshots: impl IntoIterator<Item = &'a AgentArtifactSnapshot>,
+) -> CoreResult<Option<AgentArtifactSnapshot>> {
+    let mut by_revision: BTreeMap<u64, &'a AgentArtifactSnapshot> = BTreeMap::new();
+    for snapshot in snapshots {
+        snapshot.validate()?;
+        match by_revision.get(&snapshot.revision) {
+            Some(existing) if *existing != snapshot => {
+                return Err(recovery_error(
+                    "conflicting artifact snapshots at one revision",
+                ))
+            }
+            _ => {
+                by_revision.insert(snapshot.revision, snapshot);
+            }
+        }
+    }
+    let mut previous: Option<&AgentArtifactSnapshot> = None;
+    for snapshot in by_revision.values() {
+        let snapshot = *snapshot;
+        if let Some(previous) = previous {
+            snapshot.validate_progress_from(previous)?;
+        }
+        previous = Some(snapshot);
+    }
+    Ok(by_revision.values().next_back().map(|snapshot| (*snapshot).clone()))
+}
+
+/// Appends only the entries beyond the live store's committed prefix, never removing or
+/// rewriting an existing version.
+pub(crate) fn reconcile_shared_artifacts(
+    store: &ArtifactStore,
+    snapshot: &AgentArtifactSnapshot,
+) -> CoreResult<()> {
+    let current = capture_store_artifacts(store);
+    let winner = merge_shared_artifacts(&current, snapshot.clone())?;
+    if winner.revision == current.revision && winner.entries == current.entries {
+        return Ok(());
+    }
+    append_snapshot_progress(store, &current.entries, &winner.entries);
+    Ok(())
+}
+
+fn append_snapshot_progress(
+    store: &ArtifactStore,
+    current: &[ArtifactEntry],
+    winner: &[ArtifactEntry],
+) {
+    let mut existing: BTreeMap<&str, usize> = BTreeMap::new();
+    for entry in current {
+        *existing.entry(entry.key.as_str()).or_default() += 1;
+    }
+    let mut seen: BTreeMap<&str, usize> = BTreeMap::new();
+    for entry in winner {
+        let position = seen.entry(entry.key.as_str()).or_default();
+        let already = existing.get(entry.key.as_str()).copied().unwrap_or(0);
+        if *position >= already {
+            store.append(entry.clone());
+        }
+        *position += 1;
+    }
+}
+
+/// Whether a committed system message is the delivery notice for `message`.
+pub(crate) fn mailbox_notice_matches(
+    committed: &DialogMessage,
+    message: &AgentMailboxMessage,
+) -> bool {
+    committed.role == Role::System
+        && committed.content == message.body
+        && committed
+            .extra
+            .get("mailbox_from")
+            .and_then(serde_json::Value::as_str)
+            == Some(message.from.0.as_str())
+        && committed
+            .extra
+            .get("mailbox_kind")
+            .and_then(serde_json::Value::as_str)
+            == Some(message.kind.as_str())
+        && committed
+            .extra
+            .get("mailbox_to")
+            .and_then(serde_json::Value::as_str)
+            == Some(message.to.0.as_str())
+}
+
+/// Loads and validates one per-agent recovery record from the bound lease.
+pub(crate) async fn load_record(
+    lease: &Arc<dyn SessionLease>,
+    session_id: &SessionId,
+    agent_id: &AgentId,
+) -> CoreResult<Option<AgentRecovery>> {
+    let Some(record) = lease.load_agent_recovery(agent_id).await? else {
+        return Ok(None);
+    };
+    validate_agent_recovery_record(&record, session_id, agent_id)?;
+    Ok(Some(record))
+}
+
+async fn store_record(
+    lease: &Arc<dyn SessionLease>,
+    session_id: &SessionId,
+    agent_id: &AgentId,
+    record: &AgentRecovery,
+    had_record: bool,
+) -> CoreResult<bool> {
+    validate_agent_recovery_record(record, session_id, agent_id)?;
+    match lease.store_agent_recovery(agent_id, record).await? {
+        true => Ok(true),
+        false if had_record => Err(barrier_error()),
+        false => Ok(false),
+    }
+}
+
+/// Validates a captured recovery record against the expected session and agent identities.
+pub(crate) fn validate_agent_recovery(
+    record: &AgentRecovery,
+    session_id: &SessionId,
+    agent_id: &AgentId,
+) -> CoreResult<()> {
+    validate_agent_recovery_record(record, session_id, agent_id)
+}
+
+/// Sorts fallback-captured recovery records deterministically and rejects duplicates.
+pub(crate) fn sort_agent_recoveries(
+    mut records: Vec<(AgentId, AgentRecovery)>,
+) -> CoreResult<Vec<(AgentId, AgentRecovery)>> {
+    records.sort_by(|left, right| left.0.0.cmp(&right.0.0));
+    for pair in records.windows(2) {
+        if pair[0].0 == pair[1].0 {
+            return Err(recovery_error("duplicate per-agent recovery records"));
+        }
+    }
+    Ok(records)
+}
+
+/// Invalidates retry freshness for restored fallback/Memory records while preserving state.
+pub(crate) fn invalidate_restored_agent_recovery(record: &mut AgentRecovery) {
+    record.invalidate_retry_freshness();
+}
+
+/// Stable launch params derived from an existing recovery record.
+fn params_from_record(record: &AgentRecovery) -> CoreResult<ChildLaunchParams> {
+    let parent_agent_id = record
+        .parent_agent_id
+        .clone()
+        .ok_or_else(|| recovery_error("child recovery record has no parent agent"))?;
+    Ok(ChildLaunchParams {
+        kind: record.launch_kind,
+        parent_agent_id,
+        depth: record.depth,
+        context_mode: record.context_mode,
+        role: record.role.clone(),
+        system_prompt: record.settings.system_prompt.clone(),
+        candidates: record.settings.models.candidates.clone(),
+        temperature: record.settings.temperature.map(FiniteTemperature::as_f32),
+        max_tokens: record.settings.max_tokens,
+        request_timeout_ms: record.settings.request_timeout_ms,
+        max_retries: record.settings.max_retries,
+        tool_batch_timeout_ms: record.settings.tool_batch_timeout_ms,
+        allowed_tools: record.ceiling.allowed_tools.clone(),
+        max_iterations: record.ceiling.max_iterations,
+        timeout_ms: record.ceiling.timeout_ms,
+        workspace_policy: record.ceiling.workspace_policy.clone(),
+    })
+}
+
+fn placeholder_candidates() -> Vec<ModelSpec> {
+    vec![ModelSpec {
+        provider: "pending".to_string(),
+        model: "pending".to_string(),
+        thinking_level: None,
+    }]
+}
+
+fn placeholder_child_record(
+    session_id: &SessionId,
+    child_agent_id: &AgentId,
+    parent_agent_id: &AgentId,
+    depth: u32,
+    context_mode: ContextMode,
+    role: Option<String>,
+    kind: AgentLaunchKind,
+) -> CoreResult<AgentRecovery> {
+    let record = AgentRecovery {
+        version: AGENT_RECOVERY_VERSION,
+        session_id: session_id.clone(),
+        agent_id: child_agent_id.clone(),
+        launch_kind: kind,
+        parent_agent_id: Some(parent_agent_id.clone()),
+        depth,
+        context_mode,
+        role,
+        settings: AgentRecoverySettings {
+            system_prompt: None,
+            models: AgentModelSettings {
+                candidates: placeholder_candidates(),
+            },
+            temperature: None,
+            max_tokens: None,
+            request_timeout_ms: crate::config_bindings::defaults::REQUEST_TIMEOUT_MS,
+            max_retries: crate::config_bindings::defaults::MAX_RETRIES,
+            tool_batch_timeout_ms: crate::config_bindings::defaults::TOOL_BATCH_TIMEOUT_MS,
+        },
+        ceiling: AgentRecoveryCeiling {
+            allowed_tools: None,
+            max_iterations: 1,
+            timeout_ms: None,
+            workspace_policy: None,
+        },
+        mailbox: AgentMailboxSnapshot {
+            capacity: 1,
+            unread: Vec::new(),
+        },
+        shared_artifacts: AgentArtifactSnapshot::default(),
+        latest_request_anchor: None,
+        history_binding: history_binding(&[])?,
+        phase: AgentRecoveryPhase::Idle,
+        retry: AgentRetryState {
+            remaining_budget: 0,
+            remaining_iterations: 1,
+            eligible: false,
+            block_reason: None,
+            provenance: None,
+        },
+        terminal_outcome: None,
+    };
+    record.validate()?;
+    Ok(record)
+}
+
+/// Persists the trusted launch kind for a freshly minted child before any hook runs.
+pub(crate) async fn reserve_child_launch(
+    lease: &Arc<dyn SessionLease>,
+    session_id: &SessionId,
+    child_agent_id: &AgentId,
+    parent_agent_id: &AgentId,
+    depth: u32,
+    context_mode: ContextMode,
+    role: Option<String>,
+    kind: AgentLaunchKind,
+) -> CoreResult<()> {
+    if let Some(existing) = load_record(lease, session_id, child_agent_id).await? {
+        if existing.launch_kind != kind {
+            return Err(recovery_error("child launch kind conflicts with reservation"));
+        }
+        return Ok(());
+    }
+    let record = placeholder_child_record(
+        session_id,
+        child_agent_id,
+        parent_agent_id,
+        depth,
+        context_mode,
+        role,
+        kind,
+    )?;
+    let _ = store_record(lease, session_id, child_agent_id, &record, false).await?;
+    Ok(())
+}
+
+/// Stores the finalized effective settings/ceilings and initial history binding for a child.
+pub(crate) async fn register_child_recovery(
+    lease: &Arc<dyn SessionLease>,
+    session_id: &SessionId,
+    child_agent_id: &AgentId,
+    params: &ChildLaunchParams,
+    history: &[DialogMessage],
+    mailbox: AgentMailboxSnapshot,
+    shared_artifacts: AgentArtifactSnapshot,
+) -> CoreResult<()> {
+    let existing = load_record(lease, session_id, child_agent_id).await?;
+    if let Some(existing) = existing.as_ref() {
+        if existing.launch_kind != params.kind {
+            return Err(recovery_error(
+                "child launch kind cannot change after reservation",
+            ));
+        }
+        if existing.parent_agent_id.as_ref() != Some(&params.parent_agent_id)
+            || existing.depth != params.depth
+        {
+            return Err(recovery_error(
+                "child launch parent lineage cannot change after reservation",
+            ));
+        }
+    }
+    let launch_kind = existing
+        .as_ref()
+        .map(|record| record.launch_kind)
+        .unwrap_or(params.kind);
+    mailbox.validate()?;
+    let record = AgentRecovery {
+        version: AGENT_RECOVERY_VERSION,
+        session_id: session_id.clone(),
+        agent_id: child_agent_id.clone(),
+        launch_kind,
+        parent_agent_id: Some(params.parent_agent_id.clone()),
+        depth: params.depth,
+        context_mode: params.context_mode,
+        role: params.role.clone(),
+        settings: AgentRecoverySettings {
+            system_prompt: params.system_prompt.clone(),
+            models: AgentModelSettings {
+                candidates: params.candidates.clone(),
+            },
+            temperature: FiniteTemperature::optional(params.temperature)?,
+            max_tokens: params.max_tokens,
+            request_timeout_ms: params.request_timeout_ms,
+            max_retries: params.max_retries,
+            tool_batch_timeout_ms: params.tool_batch_timeout_ms,
+        },
+        ceiling: AgentRecoveryCeiling {
+            allowed_tools: params.allowed_tools.clone(),
+            max_iterations: params.max_iterations,
+            timeout_ms: params.timeout_ms,
+            workspace_policy: params.workspace_policy.clone(),
+        },
+        mailbox,
+        shared_artifacts,
+        latest_request_anchor: None,
+        history_binding: history_binding(history)?,
+        phase: AgentRecoveryPhase::Idle,
+        retry: AgentRetryState {
+            remaining_budget: 0,
+            remaining_iterations: params.max_iterations,
+            eligible: false,
+            block_reason: None,
+            provenance: None,
+        },
+        terminal_outcome: None,
+    };
+    let _ = store_record(lease, session_id, child_agent_id, &record, existing.is_some()).await?;
+    Ok(())
+}
+
+/// Loads a registered child's effective launch parameters, inbox, and artifacts.
+pub(crate) async fn load_child_recovery(
+    lease: &Arc<dyn SessionLease>,
+    session_id: &SessionId,
+    child_agent_id: &AgentId,
+) -> CoreResult<Option<LoadedChildRecovery>> {
+    let Some(record) = load_record(lease, session_id, child_agent_id).await? else {
+        return Ok(None);
+    };
+    if record.launch_kind == AgentLaunchKind::Root {
+        return Err(recovery_error("root recovery record cannot be resumed as a child"));
+    }
+    let params = params_from_record(&record)?;
+    let mailbox = record.mailbox.clone();
+    let shared_artifacts = record.shared_artifacts.clone();
+    Ok(Some(LoadedChildRecovery {
+        record,
+        params,
+        mailbox,
+        shared_artifacts,
+    }))
+}
+
+/// Consumes any old retry eligibility before an explicit child task hook or effect.
+pub(crate) async fn consume_child_new_input(
+    lease: &Arc<dyn SessionLease>,
+    session_id: &SessionId,
+    child_agent_id: &AgentId,
+) -> CoreResult<()> {
+    let Some(mut record) = load_record(lease, session_id, child_agent_id).await? else {
+        return Ok(());
+    };
+    record.retry.eligible = false;
+    record.retry.block_reason = None;
+    record.retry.provenance = None;
+    record.retry.remaining_iterations = record.ceiling.max_iterations;
+    record.phase = AgentRecoveryPhase::Idle;
+    record.terminal_outcome = None;
+    record.latest_request_anchor = None;
+    record.validate_for(session_id, child_agent_id)?;
+    let _ = store_record(lease, session_id, child_agent_id, &record, true).await?;
+    Ok(())
+}
+
+fn reject_reason_for(record: &AgentRecovery) -> Option<AgentRetryBlockReason> {
+    if let Some(reason) = record.retry.block_reason {
+        return Some(reason);
+    }
+    if record.retry.remaining_budget == 0 {
+        return Some(AgentRetryBlockReason::BudgetExhausted);
+    }
+    if record.phase.is_in_flight() {
+        return Some(AgentRetryBlockReason::UnsafePhase);
+    }
+    if let Some(outcome) = record.terminal_outcome {
+        if !outcome.retryable_interruption {
+            return Some(match outcome.status {
+                TurnCompletionStatus::Completed
+                | TurnCompletionStatus::ShortCircuited => AgentRetryBlockReason::Completed,
+                TurnCompletionStatus::MaxIterationsReached => {
+                    AgentRetryBlockReason::MaxIterationsReached
+                }
+                TurnCompletionStatus::Cancelled | TurnCompletionStatus::Failed => {
+                    AgentRetryBlockReason::UnsafePhase
+                }
+            });
+        }
+    }
+    if record.retry.remaining_iterations == 0 {
+        return Some(AgentRetryBlockReason::MaxIterationsReached);
+    }
+    if !record.retry.eligible {
+        return Some(AgentRetryBlockReason::UnsafePhase);
+    }
+    if !(record.phase.is_committed_boundary() || record.phase.is_terminal()) {
+        return Some(AgentRetryBlockReason::UnsafePhase);
+    }
+    if record.latest_request_anchor.is_none() {
+        return Some(AgentRetryBlockReason::Mismatch);
+    }
+    None
+}
+
+async fn reject_retry(
+    lease: &Arc<dyn SessionLease>,
+    session_id: &SessionId,
+    agent_id: &AgentId,
+    record: AgentRecovery,
+    reason: AgentRetryBlockReason,
+) -> CoreResult<AgentRecovery> {
+    let mut blocked = record;
+    blocked.retry.eligible = false;
+    blocked.retry.block_reason = Some(reason);
+    if blocked.phase != AgentRecoveryPhase::Idle && blocked.phase != AgentRecoveryPhase::Terminal {
+        blocked.phase = AgentRecoveryPhase::Idle;
+        blocked.terminal_outcome = None;
+    }
+    let _ = store_record(lease, session_id, agent_id, &blocked, true).await;
+    Err(CoreError::Config(format!(
+        "agent retry rejected: {}",
+        match reason {
+            AgentRetryBlockReason::Completed => "completed",
+            AgentRetryBlockReason::MaxIterationsReached => "max iterations reached",
+            AgentRetryBlockReason::BudgetExhausted => "budget exhausted",
+            AgentRetryBlockReason::UnknownOutcome => "unknown outcome",
+            AgentRetryBlockReason::DescendantUncertainty => "descendant uncertainty",
+            AgentRetryBlockReason::UnsafePhase => "unsafe phase",
+            AgentRetryBlockReason::UnverifiedFreshness => "unverified freshness",
+            AgentRetryBlockReason::Mismatch => "history mismatch",
+        }
+    )))
+}
+
+async fn consume_retry_inner(
+    lease: &Arc<dyn SessionLease>,
+    session_id: &SessionId,
+    agent_id: &AgentId,
+) -> CoreResult<AgentRecovery> {
+    let Some(record) = load_record(lease, session_id, agent_id).await? else {
+        return Err(recovery_error("missing recovery record for retry"));
+    };
+    if let Some(reason) = reject_reason_for(&record) {
+        return reject_retry(lease, session_id, agent_id, record, reason).await;
+    }
+    let Some(anchor) = record.latest_request_anchor.as_ref() else {
+        return reject_retry(
+            lease,
+            session_id,
+            agent_id,
+            record,
+            AgentRetryBlockReason::Mismatch,
+        )
+        .await;
+    };
+    let Some(provenance) = record.retry.provenance.as_ref() else {
+        return reject_retry(
+            lease,
+            session_id,
+            agent_id,
+            record,
+            AgentRetryBlockReason::Mismatch,
+        )
+        .await;
+    };
+    let provenance_mismatch = &provenance.original_input_anchor != anchor
+        || provenance.parent_agent_id != anchor.parent_agent_id
+        || provenance.attempt_turn_id.0.is_empty()
+        || provenance.attempt_record_id.is_empty()
+        || anchor.record_id.is_empty()
+        || match (
+            anchor.parent_record_id.as_ref(),
+            provenance.parent_record_id.as_ref(),
+        ) {
+            (None, None) => false,
+            (Some(_), Some(parent_record_id)) => parent_record_id.is_empty(),
+            _ => true,
+        }
+        || (provenance.attempt_record_id == anchor.record_id
+            && (provenance.attempt_turn_id != anchor.turn_id
+                || provenance.parent_record_id != anchor.parent_record_id));
+    if provenance_mismatch {
+        return reject_retry(
+            lease,
+            session_id,
+            agent_id,
+            record,
+            AgentRetryBlockReason::Mismatch,
+        )
+        .await;
+    }
+    let history = lease.load_messages(agent_id).await?;
+    if rcode_protocol::validate_tool_history(&history).is_err()
+        || !history_contains_anchored_request(&history, anchor)
+    {
+        return reject_retry(
+            lease,
+            session_id,
+            agent_id,
+            record,
+            AgentRetryBlockReason::Mismatch,
+        )
+        .await;
+    }
+    let digest = history_digest(&history)?;
+    if !record.history_binding.matches_history(&history, &digest) {
+        return reject_retry(
+            lease,
+            session_id,
+            agent_id,
+            record,
+            AgentRetryBlockReason::Mismatch,
+        )
+        .await;
+    }
+
+    let mut consumed = record;
+    let remaining = consumed.retry.remaining_budget.saturating_sub(1);
+    consumed.retry.remaining_budget = remaining;
+    consumed.retry.eligible = false;
+    consumed.retry.block_reason = if remaining == 0 {
+        Some(AgentRetryBlockReason::BudgetExhausted)
+    } else {
+        None
+    };
+    consumed.phase = AgentRecoveryPhase::Idle;
+    consumed.terminal_outcome = None;
+    consumed.validate_for(session_id, agent_id)?;
+    let _ = store_record(lease, session_id, agent_id, &consumed, true).await?;
+    Ok(consumed)
+}
+
+/// Durably consumes old eligibility before an explicit child retry hook or dispatch.
+pub(crate) async fn consume_child_retry(
+    lease: &Arc<dyn SessionLease>,
+    session_id: &SessionId,
+    child_agent_id: &AgentId,
+) -> CoreResult<()> {
+    let _ = consume_retry_inner(lease, session_id, child_agent_id).await?;
+    Ok(())
+}
+
+/// Durably consumes old eligibility before a root retry dispatch and returns the record.
+pub(crate) async fn consume_root_retry(
+    lease: &Arc<dyn SessionLease>,
+    session_id: &SessionId,
+    agent_id: &AgentId,
+) -> CoreResult<AgentRecovery> {
+    consume_retry_inner(lease, session_id, agent_id).await
+}
+
+/// Captures the active parent recovery owner for a child scope, before or after the child's own
+/// recovery execution is installed locally.
+pub(crate) fn parent_recovery_execution(scope: &Scope) -> Option<RecoveryExecution> {
+    if let Ok(Some(local)) = scope.get_local(&RECOVERY_EXECUTION) {
+        return local.inner.ancestor.clone();
+    }
+    scope.get_inherited(&RECOVERY_EXECUTION).ok().flatten()
+}
+
+/// Process-local durable recovery context for one execution.
+#[derive(Clone)]
+pub(crate) struct RecoveryExecution {
+    inner: Arc<RecoveryExecutionInner>,
+}
+
+struct RecoveryExecutionInner {
+    lease: Arc<dyn SessionLease>,
+    session_id: SessionId,
+    agent_id: AgentId,
+    mailbox: Arc<AgentMailbox>,
+    interrupted: Arc<AtomicBool>,
+    ancestor: Option<RecoveryExecution>,
+    state: Mutex<RecoveryState>,
+}
+
+struct RecoveryState {
+    record: AgentRecovery,
+    persisted: bool,
+    unsupported: bool,
+    pending_inbox: Option<PendingInbox>,
+}
+
+/// One durable mailbox-delivery batch recorded before its notices are committed to history.
+struct PendingInbox {
+    /// Committed history binding at the delivery barrier; notices append only after this prefix.
+    base_binding: AgentHistoryBinding,
+    /// Ordered batch drained from the live mailbox for this delivery.
+    entries: Vec<AgentMailboxMessage>,
+}
+
+/// Drop guard for one awaited model dispatch; dropping the future mid-dispatch marks an observed
+/// interruption for terminal recovery persistence.
+pub(crate) struct ModelDispatchInterruptionGuard {
+    interrupted: Arc<AtomicBool>,
+    armed: bool,
+}
+
+impl ModelDispatchInterruptionGuard {
+    pub(crate) fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ModelDispatchInterruptionGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.interrupted.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+impl RecoveryExecution {
+    /// Creates an execution handle over an already validated record.
+    pub(crate) fn new(
+        lease: Arc<dyn SessionLease>,
+        session_id: SessionId,
+        agent_id: AgentId,
+        mailbox: Arc<AgentMailbox>,
+        record: AgentRecovery,
+        persisted: bool,
+        ancestor: Option<RecoveryExecution>,
+    ) -> Self {
+        Self {
+            inner: Arc::new(RecoveryExecutionInner {
+                lease,
+                session_id,
+                agent_id,
+                mailbox,
+                interrupted: Arc::new(AtomicBool::new(false)),
+                ancestor,
+                state: Mutex::new(RecoveryState {
+                    record,
+                    persisted,
+                    unsupported: false,
+                    pending_inbox: None,
+                }),
+            }),
+        }
+    }
+
+    pub(crate) fn install(&self, scope: &Scope) {
+        scope.set_local(&RECOVERY_EXECUTION, self.clone());
+    }
+
+    pub(crate) fn from_scope(scope: &Scope) -> Option<Self> {
+        scope.get_local(&RECOVERY_EXECUTION).ok().flatten()
+    }
+
+    pub(crate) async fn snapshot(&self) -> AgentRecovery {
+        self.inner.state.lock().await.record.clone()
+    }
+
+    async fn mark_own_descendant_uncertainty(&self) -> CoreResult<()> {
+        self.persist_update(|record| {
+            apply_descendant_uncertainty(record);
+            Ok(())
+        })
+        .await
+    }
+
+    /// Persists descendant uncertainty through this execution and every active ancestor owner.
+    pub(crate) async fn mark_descendant_uncertainty(&self) -> CoreResult<()> {
+        let mut current = Some(self.clone());
+        let mut first_error = None;
+        while let Some(execution) = current {
+            if let Err(error) = execution.mark_own_descendant_uncertainty().await {
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+            }
+            current = execution.inner.ancestor.clone();
+        }
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
+    async fn persist_update<F>(&self, mutate: F) -> CoreResult<()>
+    where
+        F: FnOnce(&mut AgentRecovery) -> CoreResult<()>,
+    {
+        let mut state = self.inner.state.lock().await;
+        let mut next = state.record.clone();
+        mutate(&mut next)?;
+        validate_agent_recovery_record(&next, &self.inner.session_id, &self.inner.agent_id)?;
+        if state.unsupported {
+            state.record = next;
+            return Ok(());
+        }
+        match self
+            .inner
+            .lease
+            .store_agent_recovery(&self.inner.agent_id, &next)
+            .await
+        {
+            Ok(true) => {
+                state.persisted = true;
+                state.record = next;
+                Ok(())
+            }
+            Ok(false) => {
+                if state.persisted {
+                    Err(barrier_error())
+                } else {
+                    state.unsupported = true;
+                    state.record = next;
+                    Ok(())
+                }
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Persists the initial phase-Idle record, failing closed if a prior record existed and the
+    /// store cannot persist the replacement.
+    pub(crate) async fn persist_initial(&self) -> CoreResult<()> {
+        self.persist_update(|_| Ok(())).await
+    }
+
+    /// Records a new logical input boundary after its input message is committed.
+    pub(crate) async fn record_input_boundary(
+        &self,
+        scope: &Scope,
+        anchor: &TurnDisplayAnchor,
+        provenance: &AgentRetryProvenance,
+        history: &[DialogMessage],
+        budget: u32,
+        artifacts: AgentArtifactSnapshot,
+    ) -> CoreResult<()> {
+        let binding = history_binding(history)?;
+        let state = self.inner.state.lock().await;
+        let mut next = state.record.clone();
+        next.latest_request_anchor = Some(anchor.clone());
+        next.history_binding = binding;
+        next.retry.provenance = Some(provenance.clone());
+        next.retry.remaining_budget = budget;
+        next.retry.remaining_iterations = next.ceiling.max_iterations;
+        next.retry.eligible = false;
+        next.retry.block_reason = None;
+        next.phase = AgentRecoveryPhase::Idle;
+        next.terminal_outcome = None;
+        next.shared_artifacts = artifacts;
+        validate_agent_recovery_record(&next, &self.inner.session_id, &self.inner.agent_id)?;
+        drop(state);
+        let _ = scope;
+        self.replace_persisted(next).await
+    }
+
+    /// Persists the fresh attempt provenance for an input-free retry before dispatch.
+    pub(crate) async fn record_retry_attempt(
+        &self,
+        scope: &Scope,
+        anchor: &TurnDisplayAnchor,
+        provenance: &AgentRetryProvenance,
+        history: &[DialogMessage],
+        artifacts: AgentArtifactSnapshot,
+    ) -> CoreResult<()> {
+        let latest_anchor = self
+            .inner
+            .state
+            .lock()
+            .await
+            .record
+            .latest_request_anchor
+            .clone();
+        match latest_anchor {
+            Some(existing_anchor) if &existing_anchor == anchor => {}
+            Some(_) => {
+                return Err(recovery_error(
+                    "retry request anchor does not match the latest request",
+                ))
+            }
+            None => {
+                return Err(recovery_error(
+                    "retry record has no latest request anchor",
+                ))
+            }
+        }
+        if &provenance.original_input_anchor != anchor
+            || provenance.parent_agent_id != anchor.parent_agent_id
+        {
+            return Err(recovery_error(
+                "retry provenance does not match the original input anchor lineage",
+            ));
+        }
+        if !history_contains_anchored_request(history, anchor) {
+            return Err(recovery_error(
+                "committed history does not contain the original anchored input",
+            ));
+        }
+        let binding = history_binding(history)?;
+        {
+            let state = self.inner.state.lock().await;
+            if state.record.history_binding != binding {
+                return Err(recovery_error("committed history does not match the retry binding"));
+            }
+            if state.record.retry.remaining_iterations == 0 {
+                return Err(recovery_error(
+                    "retry record has no remaining logical iterations",
+                ));
+            }
+        }
+        let state = self.inner.state.lock().await;
+        let mut next = state.record.clone();
+        next.retry.provenance = Some(provenance.clone());
+        next.phase = AgentRecoveryPhase::Idle;
+        next.terminal_outcome = None;
+        next.shared_artifacts =
+            merge_shared_artifacts(&next.shared_artifacts, artifacts)?;
+        validate_agent_recovery_record(&next, &self.inner.session_id, &self.inner.agent_id)?;
+        drop(state);
+        let _ = scope;
+        self.replace_persisted(next).await
+    }
+
+    async fn replace_persisted(&self, next: AgentRecovery) -> CoreResult<()> {
+        let mut state = self.inner.state.lock().await;
+        validate_agent_recovery_record(&next, &self.inner.session_id, &self.inner.agent_id)?;
+        if state.unsupported {
+            state.record = next;
+            return Ok(());
+        }
+        match self
+            .inner
+            .lease
+            .store_agent_recovery(&self.inner.agent_id, &next)
+            .await
+        {
+            Ok(true) => {
+                state.persisted = true;
+                state.record = next;
+                Ok(())
+            }
+            Ok(false) => {
+                if state.persisted {
+                    Err(barrier_error())
+                } else {
+                    state.unsupported = true;
+                    state.record = next;
+                    Ok(())
+                }
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Arms an exact committed model boundary before hooks or provider dispatch.
+    pub(crate) async fn prepare_boundary(
+        &self,
+        history: &[DialogMessage],
+        anchor: &TurnDisplayAnchor,
+        phase: AgentRecoveryPhase,
+        artifacts: AgentArtifactSnapshot,
+    ) -> CoreResult<()> {
+        let binding = history_binding(history)?;
+        let live_mailbox = self.inner.mailbox.snapshot();
+        self.persist_update(|record| {
+            record.latest_request_anchor = Some(anchor.clone());
+            record.history_binding = binding;
+            record.phase = phase;
+            record.terminal_outcome = None;
+            record.shared_artifacts =
+                merge_shared_artifacts(&record.shared_artifacts, artifacts)?;
+            record.mailbox = live_mailbox;
+            update_retry_eligibility(record);
+            Ok(())
+        })
+        .await?;
+        self.inner.state.lock().await.pending_inbox = None;
+        Ok(())
+    }
+
+    /// Records the durable delivery barrier before removing entries from the live inbox.
+    ///
+    /// The barrier persists the exact batch that the caller will commit as notices. The live
+    /// inbox is drained only after the barrier succeeds, so a failed barrier loses nothing; any
+    /// entries routed while the barrier was in flight stay in the live inbox for the next batch.
+    /// The returned batch is the ordered prefix captured by the barrier.
+    pub(crate) async fn begin_mailbox_commit(&self) -> CoreResult<Vec<AgentMailboxMessage>> {
+        let snapshot = self.inner.mailbox.snapshot();
+        if snapshot.unread.is_empty() {
+            return Ok(Vec::new());
+        }
+        let capacity = self.inner.mailbox.capacity();
+        let pending = snapshot.unread;
+        let mailbox_barrier = AgentMailboxSnapshot {
+            capacity,
+            unread: pending.clone(),
+        };
+        self.persist_update(|record| {
+            record.mailbox = mailbox_barrier;
+            record.phase = AgentRecoveryPhase::Idle;
+            record.terminal_outcome = None;
+            record.retry.eligible = false;
+            Ok(())
+        })
+        .await?;
+
+        // Hold the state lock across the synchronous drain and pending-batch installation so no
+        // cancellation point can strand drained messages without a recorded pending batch.
+        let mut state = self.inner.state.lock().await;
+        let drained = self.inner.mailbox.drain_all();
+        if drained.len() < pending.len() || drained[..pending.len()] != pending[..] {
+            // The queue was altered while the barrier was in flight; fail closed and restore
+            // every drained entry so the live inbox is not left empty.
+            for message in drained {
+                let _ = self.inner.mailbox.push(message);
+            }
+            return Err(recovery_error(
+                "mailbox changed while recording the delivery barrier",
+            ));
+        }
+        for message in &drained[pending.len()..] {
+            if self.inner.mailbox.push(message.clone()) {
+                tracing::warn!(
+                    agent = %self.inner.agent_id.0,
+                    "agent mailbox overflow while retaining newly routed messages"
+                );
+            }
+        }
+        state.pending_inbox = Some(PendingInbox {
+            base_binding: state.record.history_binding.clone(),
+            entries: pending.clone(),
+        });
+        drop(state);
+        Ok(pending)
+    }
+
+    /// Persists the in-flight model phase immediately before provider dispatch.
+    pub(crate) async fn begin_model_dispatch(&self) -> CoreResult<()> {
+        self.persist_update(|record| {
+            record.phase = AgentRecoveryPhase::ModelDispatching;
+            record.terminal_outcome = None;
+            record.retry.eligible = false;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Restores the exact committed boundary when a candidate failed before provider dispatch.
+    pub(crate) async fn abandon_model_dispatch(&self) -> CoreResult<()> {
+        self.persist_update(|record| {
+            record.phase = AgentRecoveryPhase::Prepared;
+            record.terminal_outcome = None;
+            update_retry_eligibility(record);
+            Ok(())
+        })
+        .await
+    }
+
+    /// Persists the in-flight tool phase and committed assistant history before tool dispatch.
+    pub(crate) async fn begin_tool_dispatch(
+        &self,
+        history: &[DialogMessage],
+        artifacts: AgentArtifactSnapshot,
+    ) -> CoreResult<()> {
+        let binding = history_binding(history)?;
+        let mailbox = self.inner.mailbox.snapshot();
+        self.persist_update(|record| {
+            record.phase = AgentRecoveryPhase::ToolDispatching;
+            record.terminal_outcome = None;
+            record.retry.eligible = false;
+            record.history_binding = binding;
+            record.mailbox = mailbox;
+            record.shared_artifacts =
+                merge_shared_artifacts(&record.shared_artifacts, artifacts)?;
+            Ok(())
+        })
+        .await?;
+        self.inner.state.lock().await.pending_inbox = None;
+        Ok(())
+    }
+
+    /// Advances to a committed boundary after tool results are settled and persisted.
+    pub(crate) async fn commit_tool_boundary(
+        &self,
+        history: &[DialogMessage],
+        block_reason: Option<AgentRetryBlockReason>,
+        artifacts: AgentArtifactSnapshot,
+    ) -> CoreResult<()> {
+        let binding = history_binding(history)?;
+        let mailbox = self.inner.mailbox.snapshot();
+        self.persist_update(|record| {
+            if record.retry.remaining_iterations == 0 {
+                return Err(recovery_error(
+                    "tool batch committed without remaining logical iterations",
+                ));
+            }
+            record.phase = AgentRecoveryPhase::Committed;
+            record.terminal_outcome = None;
+            record.history_binding = binding;
+            record.mailbox = mailbox;
+            record.shared_artifacts =
+                merge_shared_artifacts(&record.shared_artifacts, artifacts)?;
+            record.retry.remaining_iterations -= 1;
+            if let Some(reason) = block_reason {
+                apply_sticky_block(record, reason);
+            }
+            update_retry_eligibility(record);
+            Ok(())
+        })
+        .await?;
+        self.inner.state.lock().await.pending_inbox = None;
+        Ok(())
+    }
+
+    /// Records a sticky retry block for unknown outcomes or uncertainty.
+    pub(crate) async fn mark_block_reason(
+        &self,
+        reason: AgentRetryBlockReason,
+    ) -> CoreResult<()> {
+        self.persist_update(|record| {
+            if is_sticky_block_reason(reason) {
+                apply_sticky_block(record, reason);
+            } else if record.retry.block_reason.is_none() {
+                record.retry.block_reason = Some(reason);
+            }
+            record.retry.eligible = false;
+            if record.phase == AgentRecoveryPhase::Terminal {
+                if let Some(outcome) = record.terminal_outcome.as_mut() {
+                    outcome.retryable_interruption = false;
+                }
+            } else {
+                record.terminal_outcome = None;
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    /// Notes an observed interruption at the latest model boundary for terminal persistence.
+    pub(crate) async fn note_retryable_interruption(&self) {
+        self.inner.interrupted.store(true, Ordering::SeqCst);
+    }
+
+    /// Creates a drop guard around one awaited provider dispatch.
+    pub(crate) fn model_dispatch_guard(&self) -> ModelDispatchInterruptionGuard {
+        ModelDispatchInterruptionGuard {
+            interrupted: Arc::clone(&self.inner.interrupted),
+            armed: true,
+        }
+    }
+
+    /// Persists the terminal outcome after committed history and settled results.
+    pub(crate) async fn finalize(
+        &self,
+        scope: &Scope,
+        status: TurnCompletionStatus,
+        settlement_failed: bool,
+    ) -> CoreResult<()> {
+        let history = self.inner.lease.load_messages(&self.inner.agent_id).await?;
+        let binding = history_binding(&history)?;
+        let artifacts = capture_shared_artifacts(scope)?;
+        let mut state = self.inner.state.lock().await;
+        let live = self.inner.mailbox.snapshot();
+        let capacity = self.inner.mailbox.capacity();
+        let mut next = state.record.clone();
+        let recorded_binding = next.history_binding.clone();
+        let history_matches_recorded = recorded_binding.matches_history(&history, &binding.digest);
+        let pending_uncommitted = match state.pending_inbox.as_ref() {
+            Some(pending) => {
+                let base_count = usize::try_from(pending.base_binding.message_count)
+                    .map_err(|_| barrier_error())?;
+                if history.len() < base_count {
+                    return Err(recovery_error(
+                        "committed history is shorter than the mailbox delivery baseline",
+                    ));
+                }
+                if history_binding(&history[..base_count])? != pending.base_binding {
+                    return Err(recovery_error(
+                        "committed history changed before the mailbox delivery baseline",
+                    ));
+                }
+                let committed = &history[base_count..];
+                if committed.len() > pending.entries.len()
+                    || !committed
+                        .iter()
+                        .zip(&pending.entries)
+                        .all(|(message, entry)| mailbox_notice_matches(message, entry))
+                {
+                    return Err(recovery_error(
+                        "committed history does not match the pending mailbox notice batch",
+                    ));
+                }
+                pending.entries[committed.len()..].to_vec()
+            }
+            None => Vec::new(),
+        };
+        state.pending_inbox = None;
+        let mut unread = pending_uncommitted.clone();
+        if pending_uncommitted.is_empty() {
+            unread.extend(live.unread.iter().cloned());
+            if unread.len() > capacity {
+                let drop_count = unread.len() - capacity;
+                unread.drain(..drop_count);
+            }
+        } else {
+            unread.extend(self.inner.mailbox.drain_all());
+            if unread.len() > capacity {
+                let drop_count = unread.len() - capacity;
+                unread.drain(..drop_count);
+            }
+            for message in &unread {
+                if self.inner.mailbox.push(message.clone()) {
+                    tracing::warn!(
+                        agent = %self.inner.agent_id.0,
+                        "agent mailbox overflow while restoring uncommitted notices"
+                    );
+                }
+            }
+        }
+        next.mailbox = AgentMailboxSnapshot { capacity, unread };
+        next.history_binding = binding;
+        next.shared_artifacts = merge_shared_artifacts(&next.shared_artifacts, artifacts)?;
+
+        let remaining_budget = next.retry.remaining_budget;
+        let remaining_iterations = next.retry.remaining_iterations;
+        let mut block_reason = next.retry.block_reason;
+        let phase_before_terminal = next.phase;
+        if phase_before_terminal == AgentRecoveryPhase::ToolDispatching && block_reason.is_none() {
+            block_reason = Some(AgentRetryBlockReason::UnknownOutcome);
+        }
+        let retryable = match status {
+            TurnCompletionStatus::Completed
+            | TurnCompletionStatus::ShortCircuited
+            | TurnCompletionStatus::MaxIterationsReached => false,
+            TurnCompletionStatus::Cancelled | TurnCompletionStatus::Failed => {
+                if settlement_failed {
+                    block_reason = Some(AgentRetryBlockReason::UnknownOutcome);
+                    false
+                } else if block_reason.is_some() {
+                    false
+                } else if !self.inner.interrupted.load(Ordering::SeqCst)
+                    || next.latest_request_anchor.is_none()
+                {
+                    block_reason = Some(AgentRetryBlockReason::UnsafePhase);
+                    false
+                } else if !history_matches_recorded {
+                    block_reason = Some(AgentRetryBlockReason::UnsafePhase);
+                    false
+                } else if remaining_budget == 0 {
+                    block_reason = Some(AgentRetryBlockReason::BudgetExhausted);
+                    false
+                } else if remaining_iterations == 0 {
+                    block_reason = Some(AgentRetryBlockReason::MaxIterationsReached);
+                    false
+                } else {
+                    true
+                }
+            }
+        };
+        let preserve_sticky = block_reason.is_some_and(is_sticky_block_reason);
+        match status {
+            TurnCompletionStatus::Completed | TurnCompletionStatus::ShortCircuited => {
+                if !preserve_sticky {
+                    block_reason = Some(AgentRetryBlockReason::Completed);
+                }
+            }
+            TurnCompletionStatus::MaxIterationsReached => {
+                if !preserve_sticky {
+                    block_reason = Some(AgentRetryBlockReason::MaxIterationsReached);
+                }
+            }
+            TurnCompletionStatus::Cancelled | TurnCompletionStatus::Failed => {
+                if retryable {
+                    block_reason = None;
+                } else if block_reason.is_none() {
+                    block_reason = Some(if remaining_budget == 0 {
+                        AgentRetryBlockReason::BudgetExhausted
+                    } else if remaining_iterations == 0 {
+                        AgentRetryBlockReason::MaxIterationsReached
+                    } else {
+                        AgentRetryBlockReason::UnsafePhase
+                    });
+                }
+            }
+        }
+        next.retry.block_reason = block_reason;
+        next.retry.eligible = retryable
+            && remaining_budget > 0
+            && remaining_iterations > 0
+            && block_reason.is_none();
+        next.phase = AgentRecoveryPhase::Terminal;
+        next.terminal_outcome = Some(AgentTerminalOutcome {
+            status,
+            retryable_interruption: retryable,
+        });
+        validate_agent_recovery_record(&next, &self.inner.session_id, &self.inner.agent_id)?;
+        if state.unsupported {
+            state.record = next;
+            self.inner.interrupted.store(false, Ordering::SeqCst);
+            state.pending_inbox = None;
+            return Ok(());
+        }
+        match self
+            .inner
+            .lease
+            .store_agent_recovery(&self.inner.agent_id, &next)
+            .await
+        {
+            Ok(true) => {
+                state.persisted = true;
+                state.record = next;
+                self.inner.interrupted.store(false, Ordering::SeqCst);
+                state.pending_inbox = None;
+                Ok(())
+            }
+            Ok(false) => {
+                if state.persisted {
+                    Err(barrier_error())
+                } else {
+                    state.unsupported = true;
+                    state.record = next;
+                    self.inner.interrupted.store(false, Ordering::SeqCst);
+                    state.pending_inbox = None;
+                    Ok(())
+                }
+            }
+            Err(error) => Err(error),
+        }
+    }
+}
+
+/// Finalizes the scoped execution recovery record, if recovery is installed for the scope.
+pub(crate) async fn finalize_execution_recovery(
+    scope: &Scope,
+    status: TurnCompletionStatus,
+    settlement_failed: bool,
+) -> CoreResult<()> {
+    let Some(execution) = RecoveryExecution::from_scope(scope) else {
+        return Ok(());
+    };
+    execution.finalize(scope, status, settlement_failed).await
+}
+
+/// Prepares the recovery record for a fresh root turn before the input hook runs.
+pub(crate) async fn prepare_root_turn(
+    lease: &Arc<dyn SessionLease>,
+    scope: &Scope,
+    session_id: &SessionId,
+    agent: &AgentContextState,
+    candidates: Vec<ModelSpec>,
+    system_prompt: Option<String>,
+    temperature: Option<f32>,
+    max_tokens: Option<u32>,
+    request_timeout_ms: u64,
+    max_retries: u32,
+    tool_batch_timeout_ms: u64,
+    max_iterations: u32,
+    mailbox: Arc<AgentMailbox>,
+) -> CoreResult<RecoveryExecution> {
+    let existing = load_record(lease, session_id, &agent.agent_id).await?;
+    let history = lease.load_messages(&agent.agent_id).await?;
+    if let Some(existing) = existing.as_ref() {
+        crate::checkpoint::reconcile_root_inbox_with_record(
+            &mailbox,
+            &existing.mailbox,
+            &existing.history_binding,
+            &history,
+        )?;
+    }
+    let artifacts = capture_shared_artifacts(scope)?;
+    let workspace_policy = scope
+        .get_inherited(&keys::WORKSPACE_POLICY)
+        .ok()
+        .flatten();
+    let record = AgentRecovery {
+        version: AGENT_RECOVERY_VERSION,
+        session_id: session_id.clone(),
+        agent_id: agent.agent_id.clone(),
+        launch_kind: AgentLaunchKind::Root,
+        parent_agent_id: None,
+        depth: 0,
+        context_mode: agent.context_mode,
+        role: None,
+        settings: AgentRecoverySettings {
+            system_prompt,
+            models: AgentModelSettings { candidates },
+            temperature: FiniteTemperature::optional(temperature)?,
+            max_tokens,
+            request_timeout_ms,
+            max_retries,
+            tool_batch_timeout_ms,
+        },
+        ceiling: AgentRecoveryCeiling {
+            allowed_tools: agent.allowed_tools.clone(),
+            max_iterations,
+            timeout_ms: None,
+            workspace_policy,
+        },
+        mailbox: mailbox.snapshot(),
+        shared_artifacts: artifacts,
+        latest_request_anchor: None,
+        history_binding: history_binding(&history)?,
+        phase: AgentRecoveryPhase::Idle,
+        retry: AgentRetryState {
+            remaining_budget: 0,
+            remaining_iterations: max_iterations,
+            eligible: false,
+            block_reason: None,
+            provenance: None,
+        },
+        terminal_outcome: None,
+    };
+    record.validate()?;
+    let execution = RecoveryExecution::new(
+        Arc::clone(lease),
+        session_id.clone(),
+        agent.agent_id.clone(),
+        mailbox,
+        record,
+        existing.is_some(),
+        None,
+    );
+    execution.persist_initial().await?;
+    execution.install(scope);
+    Ok(execution)
+}
+
+/// Prepares an execution handle for a consumed root or child retry.
+pub(crate) fn prepare_retry_execution(
+    lease: &Arc<dyn SessionLease>,
+    scope: &Scope,
+    session_id: &SessionId,
+    agent_id: &AgentId,
+    mailbox: Arc<AgentMailbox>,
+    record: AgentRecovery,
+) -> CoreResult<RecoveryExecution> {
+    validate_agent_recovery_record(&record, session_id, agent_id)?;
+    let execution = RecoveryExecution::new(
+        Arc::clone(lease),
+        session_id.clone(),
+        agent_id.clone(),
+        mailbox,
+        record,
+        true,
+        None,
+    );
+    execution.install(scope);
+    Ok(execution)
+}
+
+/// Loads or creates the local recovery execution context for a child execution.
+pub(crate) async fn prepare_child_execution(
+    lease: &Arc<dyn SessionLease>,
+    scope: &Scope,
+    agent: &AgentContextState,
+    candidates: Vec<ModelSpec>,
+    system_prompt: Option<String>,
+    temperature: Option<f32>,
+    max_tokens: Option<u32>,
+    request_timeout_ms: u64,
+    max_retries: u32,
+    tool_batch_timeout_ms: u64,
+    max_iterations: u32,
+    mailbox: Arc<AgentMailbox>,
+) -> CoreResult<RecoveryExecution> {
+    let active_ancestor: Option<RecoveryExecution> =
+        scope.get_inherited(&RECOVERY_EXECUTION)?;
+    if let Some(record) = load_record(lease, &agent.session_id, &agent.agent_id).await? {
+        if let Some(parent) = agent.parent_agent_id.as_ref() {
+            if record.launch_kind != AgentLaunchKind::Root {
+                if record.parent_agent_id.as_ref() != Some(parent)
+                    || record.depth != agent.depth
+                    || record.context_mode != agent.context_mode
+                    || record.role != agent.role
+                {
+                    return Err(recovery_error("child recovery context does not match the agent"));
+                }
+            }
+        }
+        let execution = RecoveryExecution::new(
+            Arc::clone(lease),
+            agent.session_id.clone(),
+            agent.agent_id.clone(),
+            mailbox,
+            record,
+            true,
+            active_ancestor,
+        );
+        execution.install(scope);
+        return Ok(execution);
+    }
+    let parent = agent
+        .parent_agent_id
+        .clone()
+        .ok_or_else(|| recovery_error("child execution requires a parent agent"))?;
+    let history = lease.load_messages(&agent.agent_id).await?;
+    let artifacts = capture_shared_artifacts(scope)?;
+    let workspace_policy = scope
+        .get_inherited(&keys::WORKSPACE_POLICY)
+        .ok()
+        .flatten();
+    let record = AgentRecovery {
+        version: AGENT_RECOVERY_VERSION,
+        session_id: agent.session_id.clone(),
+        agent_id: agent.agent_id.clone(),
+        launch_kind: AgentLaunchKind::Direct,
+        parent_agent_id: Some(parent),
+        depth: agent.depth,
+        context_mode: agent.context_mode,
+        role: agent.role.clone(),
+        settings: AgentRecoverySettings {
+            system_prompt,
+            models: AgentModelSettings { candidates },
+            temperature: FiniteTemperature::optional(temperature)?,
+            max_tokens,
+            request_timeout_ms,
+            max_retries,
+            tool_batch_timeout_ms,
+        },
+        ceiling: AgentRecoveryCeiling {
+            allowed_tools: agent.allowed_tools.clone(),
+            max_iterations,
+            timeout_ms: None,
+            workspace_policy,
+        },
+        mailbox: mailbox.snapshot(),
+        shared_artifacts: artifacts,
+        latest_request_anchor: None,
+        history_binding: history_binding(&history)?,
+        phase: AgentRecoveryPhase::Idle,
+        retry: AgentRetryState {
+            remaining_budget: 0,
+            remaining_iterations: max_iterations,
+            eligible: false,
+            block_reason: None,
+            provenance: None,
+        },
+        terminal_outcome: None,
+    };
+    record.validate()?;
+    let execution = RecoveryExecution::new(
+        Arc::clone(lease),
+        agent.session_id.clone(),
+        agent.agent_id.clone(),
+        mailbox,
+        record,
+        false,
+        active_ancestor,
+    );
+    execution.install(scope);
+    Ok(execution)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rcode_core::ConfigDocument;
+    use rcode_protocol::{
+        AgentContextState, AgentMailboxMessage, AgentRecoveryPhase, DialogMessage, ModelSpec,
+        SessionId, TurnDisplayAnchorKind, TurnId,
+    };
+    use std::collections::HashMap;
+    use std::sync::Mutex as StdMutex;
+
+    struct TestLease {
+        session_id: SessionId,
+        messages: StdMutex<HashMap<AgentId, Vec<DialogMessage>>>,
+        recovery: StdMutex<Option<AgentRecovery>>,
+        fail_store: StdMutex<bool>,
+    }
+
+    impl TestLease {
+        fn new(session_id: SessionId) -> Self {
+            Self {
+                session_id,
+                messages: StdMutex::new(HashMap::new()),
+                recovery: StdMutex::new(None),
+                fail_store: StdMutex::new(false),
+            }
+        }
+
+        fn recovery(&self) -> Option<AgentRecovery> {
+            self.recovery.lock().unwrap().clone()
+        }
+
+        fn as_lease(self: &Arc<Self>) -> Arc<dyn SessionLease> {
+            let concrete: Arc<TestLease> = Arc::clone(self);
+            let lease: Arc<dyn SessionLease> = concrete;
+            lease
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl SessionLease for TestLease {
+        fn session_id(&self) -> &SessionId {
+            &self.session_id
+        }
+
+        async fn append_message(
+            &self,
+            agent_id: &AgentId,
+            message: DialogMessage,
+        ) -> CoreResult<()> {
+            self.messages
+                .lock()
+                .unwrap()
+                .entry(agent_id.clone())
+                .or_default()
+                .push(message);
+            Ok(())
+        }
+
+        async fn load_messages(&self, agent_id: &AgentId) -> CoreResult<Vec<DialogMessage>> {
+            Ok(self
+                .messages
+                .lock()
+                .unwrap()
+                .get(agent_id)
+                .cloned()
+                .unwrap_or_default())
+        }
+
+        async fn fork_messages(
+            &self,
+            _source_agent: &AgentId,
+            _target_agent: &AgentId,
+        ) -> CoreResult<()> {
+            Err(CoreError::Config("unsupported".to_string()))
+        }
+
+        async fn load_agent_recovery(
+            &self,
+            _agent_id: &AgentId,
+        ) -> CoreResult<Option<AgentRecovery>> {
+            Ok(self.recovery())
+        }
+
+        async fn store_agent_recovery(
+            &self,
+            agent_id: &AgentId,
+            recovery: &AgentRecovery,
+        ) -> CoreResult<bool> {
+            validate_agent_recovery_record(recovery, &self.session_id, agent_id)?;
+            if *self.fail_store.lock().unwrap() {
+                return Err(CoreError::External {
+                    extension: "rcode-agent-runtime".to_string(),
+                    message: "test recovery store failure".to_string(),
+                });
+            }
+            *self.recovery.lock().unwrap() = Some(recovery.clone());
+            Ok(true)
+        }
+
+        async fn release(&self) -> CoreResult<()> {
+            Ok(())
+        }
+    }
+
+    fn root_agent(session_id: &SessionId) -> AgentContextState {
+        AgentContextState {
+            session_id: session_id.clone(),
+            agent_id: AgentId::new(format!("{}.agent-0", session_id.0)),
+            parent_agent_id: None,
+            depth: 0,
+            context_mode: ContextMode::Isolated,
+            allowed_tools: None,
+            role: None,
+        }
+    }
+
+    fn root_anchor(
+        session_id: &SessionId,
+        agent_id: &AgentId,
+        turn_id: &TurnId,
+        record_id: &str,
+    ) -> TurnDisplayAnchor {
+        TurnDisplayAnchor {
+            session_id: session_id.clone(),
+            agent_id: agent_id.clone(),
+            turn_id: turn_id.clone(),
+            record_id: record_id.to_string(),
+            root_record_id: record_id.to_string(),
+            parent_record_id: None,
+            parent_agent_id: None,
+            kind: TurnDisplayAnchorKind::ExecutionInput,
+            root_reply_ordinal: None,
+        }
+    }
+
+    fn provenance(anchor: &TurnDisplayAnchor, turn_id: &TurnId, record_id: &str) -> AgentRetryProvenance {
+        AgentRetryProvenance {
+            original_input_anchor: anchor.clone(),
+            attempt_turn_id: turn_id.clone(),
+            attempt_record_id: record_id.to_string(),
+            parent_record_id: None,
+            parent_agent_id: None,
+        }
+    }
+
+    fn candidate() -> ModelSpec {
+        ModelSpec {
+            provider: "p".to_string(),
+            model: "m".to_string(),
+            thinking_level: None,
+        }
+    }
+
+    fn anchored_user(anchor: &TurnDisplayAnchor, content: &str) -> DialogMessage {
+        let mut message = DialogMessage::user(content, 1);
+        message.extra.insert(
+            rcode_protocol::TURN_DISPLAY_ANCHOR_KEY.to_string(),
+            serde_json::to_value(anchor).unwrap(),
+        );
+        message
+    }
+
+    fn tool_batch_history(anchor: &TurnDisplayAnchor) -> Vec<DialogMessage> {
+        let call = rcode_protocol::ToolCallRequest {
+            id: "call-1".to_string(),
+            name: "lookup".to_string(),
+            arguments: serde_json::Map::new(),
+        };
+        let result = rcode_protocol::ToolCallResult {
+            call_id: "call-1".to_string(),
+            name: "lookup".to_string(),
+            output: "ok".to_string(),
+            is_error: false,
+            truncated: false,
+        };
+        vec![
+            anchored_user(anchor, "input"),
+            DialogMessage::assistant("calling", vec![call], 2),
+            DialogMessage::tool_result(&result, 3),
+        ]
+    }
+
+    async fn armed_root_execution(
+        session_id: &SessionId,
+        budget: u32,
+    ) -> (
+        Arc<TestLease>,
+        Scope,
+        RecoveryExecution,
+        AgentId,
+        TurnDisplayAnchor,
+        Vec<DialogMessage>,
+        Arc<AgentMailbox>,
+    ) {
+        let lease = Arc::new(TestLease::new(session_id.clone()));
+        let lease_dyn = lease.as_lease();
+        let scope = Scope::new_root(ConfigDocument::new());
+        let agent = root_agent(session_id);
+        let mailbox = Arc::new(AgentMailbox::new(4));
+        let execution = prepare_root_turn(
+            &lease_dyn,
+            &scope,
+            session_id,
+            &agent,
+            vec![candidate()],
+            Some("sys".to_string()),
+            None,
+            None,
+            120_000,
+            2,
+            120_000,
+            4,
+            Arc::clone(&mailbox),
+        )
+        .await
+        .unwrap();
+        let turn_id = TurnId::new("turn-1");
+        let anchor = root_anchor(session_id, &agent.agent_id, &turn_id, "record-1");
+        let message = anchored_user(&anchor, "input");
+        lease.append_message(&agent.agent_id, message).await.unwrap();
+        let history = lease.load_messages(&agent.agent_id).await.unwrap();
+        execution
+            .record_input_boundary(
+                &scope,
+                &anchor,
+                &provenance(&anchor, &turn_id, "record-1"),
+                &history,
+                budget,
+                AgentArtifactSnapshot::default(),
+            )
+            .await
+            .unwrap();
+        execution
+            .prepare_boundary(
+                &history,
+                &anchor,
+                AgentRecoveryPhase::Prepared,
+                AgentArtifactSnapshot::default(),
+            )
+            .await
+            .unwrap();
+        (lease, scope, execution, agent.agent_id, anchor, history, mailbox)
+    }
+
+    #[tokio::test]
+    async fn retry_consumes_durable_eligibility_and_budget() {
+        let session_id = SessionId::new("session-1");
+        let (lease, scope, execution, agent_id, _anchor, _history, _mailbox) =
+            armed_root_execution(&session_id, 2).await;
+        let lease_dyn = lease.as_lease();
+        execution.begin_model_dispatch().await.unwrap();
+        execution.note_retryable_interruption().await;
+        execution
+            .finalize(&scope, TurnCompletionStatus::Cancelled, false)
+            .await
+            .unwrap();
+        let record = lease.recovery().unwrap();
+        assert_eq!(record.phase, AgentRecoveryPhase::Terminal);
+        assert!(record
+            .terminal_outcome
+            .is_some_and(|outcome| outcome.retryable_interruption));
+        assert!(record.retry.eligible);
+        assert_eq!(record.retry.remaining_budget, 2);
+
+        let consumed = consume_root_retry(&lease_dyn, &session_id, &agent_id)
+            .await
+            .unwrap();
+        assert_eq!(consumed.phase, AgentRecoveryPhase::Idle);
+        assert_eq!(consumed.retry.remaining_budget, 1);
+        assert!(!consumed.retry.eligible);
+        assert!(consumed.terminal_outcome.is_none());
+
+        // A second consume without arming a new attempt is rejected and durably blocked.
+        assert!(consume_root_retry(&lease_dyn, &session_id, &agent_id)
+            .await
+            .is_err());
+        let blocked = lease.recovery().unwrap();
+        assert!(!blocked.retry.eligible);
+        assert_eq!(
+            blocked.retry.block_reason,
+            Some(AgentRetryBlockReason::UnsafePhase)
+        );
+    }
+
+    #[tokio::test]
+    async fn exhausted_retry_budget_rejects_further_attempts() {
+        let session_id = SessionId::new("session-budget");
+        let (lease, scope, execution, agent_id, _anchor, _history, _mailbox) =
+            armed_root_execution(&session_id, 1).await;
+        let lease_dyn = lease.as_lease();
+        execution.begin_model_dispatch().await.unwrap();
+        execution.note_retryable_interruption().await;
+        execution
+            .finalize(&scope, TurnCompletionStatus::Failed, false)
+            .await
+            .unwrap();
+        let consumed = consume_root_retry(&lease_dyn, &session_id, &agent_id)
+            .await
+            .unwrap();
+        assert_eq!(consumed.retry.remaining_budget, 0);
+        assert_eq!(
+            consumed.retry.block_reason,
+            Some(AgentRetryBlockReason::BudgetExhausted)
+        );
+        assert!(consume_root_retry(&lease_dyn, &session_id, &agent_id)
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn tool_dispatch_and_descendant_uncertainty_block_retry() {
+        let session_id = SessionId::new("session-tools");
+        let (lease, scope, execution, agent_id, _anchor, mut history, _mailbox) =
+            armed_root_execution(&session_id, 2).await;
+        let lease_dyn = lease.as_lease();
+        execution.begin_model_dispatch().await.unwrap();
+        history.push(DialogMessage::assistant("calling", Vec::new(), 2));
+        execution
+            .begin_tool_dispatch(&history, AgentArtifactSnapshot::default())
+            .await
+            .unwrap();
+        execution
+            .finalize(&scope, TurnCompletionStatus::Failed, false)
+            .await
+            .unwrap();
+        let record = lease.recovery().unwrap();
+        assert_eq!(
+            record.retry.block_reason,
+            Some(AgentRetryBlockReason::UnknownOutcome)
+        );
+        assert!(!record.retry.eligible);
+        assert!(!record.terminal_outcome.unwrap().retryable_interruption);
+        assert!(consume_root_retry(&lease_dyn, &session_id, &agent_id)
+            .await
+            .is_err());
+
+        // A fresh armed boundary can still be blocked by descendant uncertainty.
+        let (lease2, _scope2, execution2, agent_id2, anchor2, _history2, _mailbox2) =
+            armed_root_execution(&session_id, 2).await;
+        let lease2_dyn = lease2.as_lease();
+        execution2
+            .prepare_boundary(
+                &[DialogMessage::user("input", 1)],
+                &anchor2,
+                AgentRecoveryPhase::Prepared,
+                AgentArtifactSnapshot::default(),
+            )
+            .await
+            .unwrap();
+        execution2
+            .mark_descendant_uncertainty()
+            .await
+            .unwrap();
+        let record2 = lease2.recovery().unwrap();
+        assert_eq!(
+            record2.retry.block_reason,
+            Some(AgentRetryBlockReason::DescendantUncertainty)
+        );
+        assert!(!record2.retry.eligible);
+        assert!(consume_root_retry(&lease2_dyn, &session_id, &agent_id2)
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn terminal_recovery_preserves_undrained_mailbox_entries() {
+        let session_id = SessionId::new("session-mailbox");
+        let (lease, scope, execution, agent_id, _anchor, _history, mailbox) =
+            armed_root_execution(&session_id, 2).await;
+        let message = AgentMailboxMessage {
+            session_id: session_id.clone(),
+            from: AgentId::new("sender"),
+            to: agent_id.clone(),
+            kind: "note".to_string(),
+            body: "pending".to_string(),
+        };
+        assert!(!mailbox.push(message.clone()));
+        execution
+            .finalize(&scope, TurnCompletionStatus::Cancelled, false)
+            .await
+            .unwrap();
+        let record = lease.recovery().unwrap();
+        assert_eq!(record.mailbox.capacity, 4);
+        assert_eq!(record.mailbox.unread, vec![message]);
+    }
+
+    fn mailbox_message(session_id: &SessionId, agent_id: &AgentId, body: &str) -> AgentMailboxMessage {
+        AgentMailboxMessage {
+            session_id: session_id.clone(),
+            from: AgentId::new("sender"),
+            to: agent_id.clone(),
+            kind: "note".to_string(),
+            body: body.to_string(),
+        }
+    }
+
+    fn mailbox_notice(message: &AgentMailboxMessage) -> DialogMessage {
+        let mut notice = DialogMessage::system(message.body.clone(), 7);
+        notice
+            .extra
+            .insert("mailbox_from".to_string(), message.from.0.clone().into());
+        notice
+            .extra
+            .insert("mailbox_kind".to_string(), message.kind.clone().into());
+        notice
+            .extra
+            .insert("mailbox_to".to_string(), message.to.0.clone().into());
+        notice
+    }
+
+    #[tokio::test]
+    async fn mailbox_barrier_failure_never_drains_the_live_inbox() {
+        let session_id = SessionId::new("session-mailbox-barrier");
+        let (lease, _scope, execution, agent_id, _anchor, _history, mailbox) =
+            armed_root_execution(&session_id, 2).await;
+        let message = mailbox_message(&session_id, &agent_id, "keep");
+        assert!(!mailbox.push(message.clone()));
+        *lease.fail_store.lock().unwrap() = true;
+        assert!(execution.begin_mailbox_commit().await.is_err());
+        assert_eq!(
+            mailbox.snapshot().unread,
+            vec![message],
+            "a failed delivery barrier must leave the live inbox undrained"
+        );
+        assert_eq!(
+            lease.recovery().unwrap().mailbox.unread,
+            Vec::<AgentMailboxMessage>::new(),
+            "the barrier must not claim messages it could not persist"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelled_mailbox_delivery_leaves_only_uncommitted_notices_unread() {
+        let session_id = SessionId::new("session-mailbox-commit");
+        let (lease, scope, execution, agent_id, _anchor, _history, mailbox) =
+            armed_root_execution(&session_id, 2).await;
+        let first = mailbox_message(&session_id, &agent_id, "one");
+        let second = mailbox_message(&session_id, &agent_id, "two");
+        let third = mailbox_message(&session_id, &agent_id, "three");
+        for message in [&first, &second, &third] {
+            assert!(!mailbox.push(message.clone()));
+        }
+        let batch = execution.begin_mailbox_commit().await.unwrap();
+        assert_eq!(batch, vec![first.clone(), second.clone(), third.clone()]);
+        assert!(mailbox.snapshot().unread.is_empty());
+
+        // The settlement path commits the first two notices before cancellation finalizes.
+        for message in [&first, &second] {
+            lease
+                .append_message(&agent_id, mailbox_notice(message))
+                .await
+                .unwrap();
+        }
+        execution
+            .finalize(&scope, TurnCompletionStatus::Cancelled, false)
+            .await
+            .unwrap();
+        let record = lease.recovery().unwrap();
+        assert_eq!(record.mailbox.unread, vec![third.clone()]);
+        assert_eq!(mailbox.snapshot().unread, vec![third]);
+        assert_eq!(
+            lease.load_messages(&agent_id).await.unwrap().len(),
+            3,
+            "the baseline input and two committed notices remain in history"
+        );
+    }
+
+    #[test]
+    fn authoritative_shared_artifacts_never_prefers_a_stale_child_snapshot() {
+        let old = ArtifactEntry {
+            key: "notes".to_string(),
+            author: AgentId::new("root"),
+            content: "v1".to_string(),
+            created_at_ms: 1,
+        };
+        let new = ArtifactEntry {
+            key: "notes".to_string(),
+            author: AgentId::new("child"),
+            content: "v2".to_string(),
+            created_at_ms: 2,
+        };
+        let child_snapshot = AgentArtifactSnapshot {
+            revision: 1,
+            entries: vec![old.clone()],
+        };
+        let session_snapshot = AgentArtifactSnapshot {
+            revision: 2,
+            entries: vec![old.clone(), new.clone()],
+        };
+        let selected =
+            authoritative_shared_artifacts([&child_snapshot, &session_snapshot].into_iter())
+                .unwrap()
+                .unwrap();
+        assert_eq!(selected, session_snapshot);
+
+        let conflicting = AgentArtifactSnapshot {
+            revision: 1,
+            entries: vec![ArtifactEntry {
+                content: "other".to_string(),
+                ..old
+            }],
+        };
+        assert!(
+            authoritative_shared_artifacts([&child_snapshot, &conflicting].into_iter()).is_err(),
+            "conflicting snapshots at one revision must fail closed"
+        );
+    }
+
+    #[test]
+    fn reconcile_shared_artifacts_appends_only_newer_versions() {
+        let store = ArtifactStore::new();
+        let v1 = ArtifactEntry {
+            key: "notes".to_string(),
+            author: AgentId::new("a"),
+            content: "v1".to_string(),
+            created_at_ms: 1,
+        };
+        let v2 = ArtifactEntry {
+            key: "notes".to_string(),
+            author: AgentId::new("b"),
+            content: "v2".to_string(),
+            created_at_ms: 2,
+        };
+        let other = ArtifactEntry {
+            key: "alpha".to_string(),
+            author: AgentId::new("a"),
+            content: "alpha".to_string(),
+            created_at_ms: 3,
+        };
+        store.append(v1.clone());
+        let newer = AgentArtifactSnapshot {
+            revision: 3,
+            entries: vec![other.clone(), v1.clone(), v2.clone()],
+        };
+        reconcile_shared_artifacts(&store, &newer).unwrap();
+        assert_eq!(capture_store_artifacts(&store).entries, newer.entries);
+
+        let older = AgentArtifactSnapshot {
+            revision: 1,
+            entries: vec![v1.clone()],
+        };
+        reconcile_shared_artifacts(&store, &older).unwrap();
+        assert_eq!(
+            capture_store_artifacts(&store).entries,
+            newer.entries,
+            "an older child snapshot must never roll the session store back"
+        );
+    }
+
+    #[tokio::test]
+    async fn dropped_model_dispatch_marks_retryable_interruption_but_validation_failure_does_not() {
+        let session_id = SessionId::new("session-interrupt");
+        let (lease, scope, execution, _agent_id, _anchor, _history, _mailbox) =
+            armed_root_execution(&session_id, 2).await;
+        execution.begin_model_dispatch().await.unwrap();
+        {
+            let _guard = execution.model_dispatch_guard();
+            // Dropping the future mid-dispatch drops the armed guard.
+        }
+        execution
+            .finalize(&scope, TurnCompletionStatus::Cancelled, false)
+            .await
+            .unwrap();
+        let interrupted = lease.recovery().unwrap();
+        assert!(interrupted
+            .terminal_outcome
+            .is_some_and(|outcome| outcome.retryable_interruption));
+        assert!(interrupted.retry.eligible);
+
+        let session_id = SessionId::new("session-validation");
+        let (lease2, scope2, execution2, _agent_id2, _anchor2, _history2, _mailbox2) =
+            armed_root_execution(&session_id, 2).await;
+        execution2.begin_model_dispatch().await.unwrap();
+        let mut guard = execution2.model_dispatch_guard();
+        guard.disarm();
+        execution2
+            .finalize(&scope2, TurnCompletionStatus::Failed, false)
+            .await
+            .unwrap();
+        let validation_failed = lease2.recovery().unwrap();
+        assert_eq!(
+            validation_failed.retry.block_reason,
+            Some(AgentRetryBlockReason::UnsafePhase)
+        );
+        assert!(!validation_failed.retry.eligible);
+        assert!(!validation_failed
+            .terminal_outcome
+            .unwrap()
+            .retryable_interruption);
+    }
+
+    #[tokio::test]
+    async fn finalize_rejects_retry_when_history_advanced_after_model_dispatch() {
+        let session_id = SessionId::new("session-history-advanced");
+        let (lease, scope, execution, agent_id, _anchor, _history, _mailbox) =
+            armed_root_execution(&session_id, 2).await;
+        execution.begin_model_dispatch().await.unwrap();
+        {
+            let _guard = execution.model_dispatch_guard();
+            // Dropping the future mid-dispatch drops the armed guard.
+        }
+        lease
+            .append_message(
+                &agent_id,
+                DialogMessage::assistant("late reply", Vec::new(), 4),
+            )
+            .await
+            .unwrap();
+        execution
+            .finalize(&scope, TurnCompletionStatus::Cancelled, false)
+            .await
+            .unwrap();
+        let record = lease.recovery().unwrap();
+        assert_eq!(
+            record.retry.block_reason,
+            Some(AgentRetryBlockReason::UnsafePhase)
+        );
+        assert!(!record.retry.eligible);
+        assert!(!record
+            .terminal_outcome
+            .expect("terminal outcome")
+            .retryable_interruption);
+    }
+
+    #[tokio::test]
+    async fn full_settings_temperature_and_max_tokens_round_trip() {
+        let session_id = SessionId::new("session-settings");
+        let root_lease = Arc::new(TestLease::new(session_id.clone()));
+        let root_lease_dyn = root_lease.as_lease();
+        let scope = Scope::new_root(ConfigDocument::new());
+        let agent = root_agent(&session_id);
+        let mailbox = Arc::new(AgentMailbox::new(4));
+        let root_execution = prepare_root_turn(
+            &root_lease_dyn,
+            &scope,
+            &session_id,
+            &agent,
+            vec![candidate()],
+            Some("root sys".to_string()),
+            Some(0.25),
+            Some(128),
+            45_000,
+            3,
+            90_000,
+            4,
+            mailbox,
+        )
+        .await
+        .unwrap();
+        let turn_id = TurnId::new("turn-settings");
+        let anchor = root_anchor(&session_id, &agent.agent_id, &turn_id, "record-settings");
+        root_lease
+            .append_message(&agent.agent_id, DialogMessage::user("input", 1))
+            .await
+            .unwrap();
+        let history = root_lease.load_messages(&agent.agent_id).await.unwrap();
+        root_execution
+            .record_input_boundary(
+                &scope,
+                &anchor,
+                &provenance(&anchor, &turn_id, "record-settings"),
+                &history,
+                7,
+                AgentArtifactSnapshot::default(),
+            )
+            .await
+            .unwrap();
+        let root = root_lease.recovery().unwrap();
+        assert_eq!(
+            root.settings.temperature.map(FiniteTemperature::as_f32),
+            Some(0.25)
+        );
+        assert_eq!(root.settings.max_tokens, Some(128));
+        assert_eq!(root.settings.request_timeout_ms, 45_000);
+        assert_eq!(root.settings.max_retries, 3);
+        assert_eq!(root.settings.tool_batch_timeout_ms, 90_000);
+        assert_eq!(
+            root.retry.remaining_budget, 7,
+            "explicit retry budget stays separate from effective provider limits"
+        );
+
+        let child_lease = Arc::new(TestLease::new(session_id.clone()));
+        let child_lease_dyn = child_lease.as_lease();
+        let child_id = AgentId::new("child-settings");
+        reserve_child_launch(
+            &child_lease_dyn,
+            &session_id,
+            &child_id,
+            &agent.agent_id,
+            1,
+            ContextMode::Isolated,
+            Some("worker".to_string()),
+            AgentLaunchKind::Direct,
+        )
+        .await
+        .unwrap();
+        let params = ChildLaunchParams {
+            kind: AgentLaunchKind::Direct,
+            parent_agent_id: agent.agent_id.clone(),
+            depth: 1,
+            context_mode: ContextMode::Isolated,
+            role: Some("worker".to_string()),
+            system_prompt: Some("child sys".to_string()),
+            candidates: vec![candidate()],
+            temperature: Some(0.5),
+            max_tokens: Some(32),
+            request_timeout_ms: 30_000,
+            max_retries: 1,
+            tool_batch_timeout_ms: 20_000,
+            allowed_tools: Some(vec!["read_file".to_string()]),
+            max_iterations: 3,
+            timeout_ms: Some(500),
+            workspace_policy: None,
+        };
+        register_child_recovery(
+            &child_lease_dyn,
+            &session_id,
+            &child_id,
+            &params,
+            &[DialogMessage::user("forked", 1)],
+            AgentMailboxSnapshot {
+                capacity: 2,
+                unread: Vec::new(),
+            },
+            AgentArtifactSnapshot::default(),
+        )
+        .await
+        .unwrap();
+        let loaded = load_child_recovery(&child_lease_dyn, &session_id, &child_id)
+            .await
+            .unwrap()
+            .expect("registered child recovery");
+        assert_eq!(loaded.params.temperature, Some(0.5));
+        assert_eq!(loaded.params.max_tokens, Some(32));
+        assert_eq!(loaded.params.system_prompt.as_deref(), Some("child sys"));
+        assert_eq!(loaded.params.max_iterations, 3);
+        assert_eq!(loaded.params.timeout_ms, Some(500));
+        assert_eq!(loaded.params.request_timeout_ms, 30_000);
+        assert_eq!(loaded.params.max_retries, 1);
+        assert_eq!(loaded.params.tool_batch_timeout_ms, 20_000);
+        assert_eq!(
+            EffectiveExecutionLimits::from_settings(&loaded.record.settings),
+            EffectiveExecutionLimits {
+                request_timeout_ms: 30_000,
+                max_retries: 1,
+                tool_batch_timeout_ms: 20_000,
+            }
+        );
+        assert_eq!(
+            loaded.params.allowed_tools,
+            Some(vec!["read_file".to_string()])
+        );
+    }
+
+    #[test]
+    fn artifact_merge_never_rolls_back_or_changes_without_revision() {
+        let entry = rcode_protocol::ArtifactEntry {
+            key: "shared".to_string(),
+            author: AgentId::new("a"),
+            content: "one".to_string(),
+            created_at_ms: 1,
+        };
+        let previous = AgentArtifactSnapshot {
+            revision: 1,
+            entries: vec![entry.clone()],
+        };
+        let same = AgentArtifactSnapshot {
+            revision: 1,
+            entries: vec![entry.clone()],
+        };
+        assert_eq!(merge_shared_artifacts(&previous, same).unwrap(), previous);
+
+        let mut different_entry = entry;
+        different_entry.content = "changed".to_string();
+        let changed = AgentArtifactSnapshot {
+            revision: 1,
+            entries: vec![different_entry],
+        };
+        assert!(merge_shared_artifacts(&previous, changed).is_err());
+    }
+
+    #[test]
+    fn history_binding_tracks_exact_committed_messages() {
+        let messages = vec![DialogMessage::user("input", 1)];
+        let binding = history_binding(&messages).unwrap();
+        assert_eq!(binding.message_count, 1);
+        assert!(binding.matches_history(
+            &messages,
+            &history_binding(&messages).unwrap().digest
+        ));
+        let changed = vec![DialogMessage::user("changed", 1)];
+        assert!(!binding.matches_history(
+            &changed,
+            &history_binding(&changed).unwrap().digest
+        ));
+    }
+
+    #[tokio::test]
+    async fn retry_admission_requires_anchored_input_and_provenance_lineage() {
+        // Retention can remove the anchored input while leaving a valid assistant/tool pair.
+        let session_id = SessionId::new("session-anchor-removed");
+        let (lease, scope, execution, agent_id, anchor, _history, _mailbox) =
+            armed_root_execution(&session_id, 2).await;
+        let lease_dyn = lease.as_lease();
+        let mut history = tool_batch_history(&anchor);
+        history.remove(0);
+        lease
+            .messages
+            .lock()
+            .unwrap()
+            .insert(agent_id.clone(), history.clone());
+        execution
+            .prepare_boundary(
+                &history,
+                &anchor,
+                AgentRecoveryPhase::Prepared,
+                AgentArtifactSnapshot::default(),
+            )
+            .await
+            .unwrap();
+        execution.begin_model_dispatch().await.unwrap();
+        execution.note_retryable_interruption().await;
+        execution
+            .finalize(&scope, TurnCompletionStatus::Cancelled, false)
+            .await
+            .unwrap();
+        assert!(consume_root_retry(&lease_dyn, &session_id, &agent_id)
+            .await
+            .is_err());
+        assert_eq!(
+            lease.recovery().unwrap().retry.block_reason,
+            Some(AgentRetryBlockReason::Mismatch)
+        );
+
+        // Missing provenance cannot prove which attempt produced the committed boundary.
+        let session_id = SessionId::new("session-provenance-missing");
+        let (lease, scope, execution, agent_id, _anchor, _history, _mailbox) =
+            armed_root_execution(&session_id, 2).await;
+        let lease_dyn = lease.as_lease();
+        execution.begin_model_dispatch().await.unwrap();
+        execution.note_retryable_interruption().await;
+        execution
+            .finalize(&scope, TurnCompletionStatus::Cancelled, false)
+            .await
+            .unwrap();
+        lease
+            .recovery
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .retry
+            .provenance = None;
+        assert!(consume_root_retry(&lease_dyn, &session_id, &agent_id)
+            .await
+            .is_err());
+        assert_eq!(
+            lease.recovery().unwrap().retry.block_reason,
+            Some(AgentRetryBlockReason::Mismatch)
+        );
+
+        // Provenance pointing at a different original anchor is rejected.
+        let session_id = SessionId::new("session-provenance-mismatch");
+        let (lease, scope, execution, agent_id, _anchor, _history, _mailbox) =
+            armed_root_execution(&session_id, 2).await;
+        let lease_dyn = lease.as_lease();
+        execution.begin_model_dispatch().await.unwrap();
+        execution.note_retryable_interruption().await;
+        execution
+            .finalize(&scope, TurnCompletionStatus::Cancelled, false)
+            .await
+            .unwrap();
+        let other_anchor = root_anchor(
+            &session_id,
+            &agent_id,
+            &TurnId::new("turn-other"),
+            "record-other",
+        );
+        lease
+            .recovery
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .retry
+            .provenance
+            .as_mut()
+            .unwrap()
+            .original_input_anchor = other_anchor;
+        assert!(consume_root_retry(&lease_dyn, &session_id, &agent_id)
+            .await
+            .is_err());
+        assert_eq!(
+            lease.recovery().unwrap().retry.block_reason,
+            Some(AgentRetryBlockReason::Mismatch)
+        );
+    }
+
+    #[tokio::test]
+    async fn remaining_iterations_persist_across_retry_and_final_batch_never_rearms() {
+        let session_id = SessionId::new("session-iterations");
+        let (lease, scope, execution, agent_id, anchor, _history, mailbox) =
+            armed_root_execution(&session_id, 2).await;
+        let lease_dyn = lease.as_lease();
+        let history = tool_batch_history(&anchor);
+        lease
+            .messages
+            .lock()
+            .unwrap()
+            .insert(agent_id.clone(), history.clone());
+        assert_eq!(execution.snapshot().await.retry.remaining_iterations, 4);
+
+        execution.begin_model_dispatch().await.unwrap();
+        execution
+            .commit_tool_boundary(&history, None, AgentArtifactSnapshot::default())
+            .await
+            .unwrap();
+        let after_one = execution.snapshot().await;
+        assert_eq!(after_one.retry.remaining_iterations, 3);
+        assert!(after_one.retry.eligible);
+        execution.note_retryable_interruption().await;
+        execution
+            .finalize(&scope, TurnCompletionStatus::Cancelled, false)
+            .await
+            .unwrap();
+        let terminal = lease.recovery().unwrap();
+        assert!(terminal.retry.eligible);
+        assert_eq!(terminal.retry.remaining_iterations, 3);
+
+        let consumed = consume_root_retry(&lease_dyn, &session_id, &agent_id)
+            .await
+            .unwrap();
+        assert_eq!(consumed.retry.remaining_iterations, 3);
+        assert_eq!(consumed.retry.remaining_budget, 1);
+
+        let retry_scope = Scope::new_root(ConfigDocument::new());
+        let retry_execution = prepare_retry_execution(
+            &lease_dyn,
+            &retry_scope,
+            &session_id,
+            &agent_id,
+            Arc::clone(&mailbox),
+            consumed,
+        )
+        .unwrap();
+        let retry_anchor = TurnId::new("turn-retry");
+        retry_execution
+            .record_retry_attempt(
+                &retry_scope,
+                &anchor,
+                &provenance(&anchor, &retry_anchor, "record-retry"),
+                &history,
+                AgentArtifactSnapshot::default(),
+            )
+            .await
+            .unwrap();
+        let attempted = retry_execution.snapshot().await;
+        assert_eq!(attempted.retry.remaining_iterations, 3);
+        assert_eq!(attempted.retry.remaining_budget, 1);
+
+        for expected in [2u32, 1, 0] {
+            retry_execution
+                .prepare_boundary(
+                    &history,
+                    &anchor,
+                    AgentRecoveryPhase::Committed,
+                    AgentArtifactSnapshot::default(),
+                )
+                .await
+                .unwrap();
+            retry_execution
+                .commit_tool_boundary(&history, None, AgentArtifactSnapshot::default())
+                .await
+                .unwrap();
+            let snapshot = retry_execution.snapshot().await;
+            assert_eq!(snapshot.retry.remaining_iterations, expected);
+            if expected == 0 {
+                assert!(!snapshot.retry.eligible);
+                assert_eq!(
+                    snapshot.retry.block_reason,
+                    Some(AgentRetryBlockReason::MaxIterationsReached)
+                );
+            }
+        }
+        assert!(retry_execution
+            .commit_tool_boundary(&history, None, AgentArtifactSnapshot::default())
+            .await
+            .is_err());
+        retry_execution
+            .finalize(&retry_scope, TurnCompletionStatus::MaxIterationsReached, false)
+            .await
+            .unwrap();
+        assert_eq!(
+            retry_execution.snapshot().await.retry.block_reason,
+            Some(AgentRetryBlockReason::MaxIterationsReached)
+        );
+        assert!(consume_root_retry(&lease_dyn, &session_id, &agent_id)
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn descendant_uncertainty_is_sticky_transitive_and_scope_owned() {
+        let session_id = SessionId::new("session-descendant-sticky");
+        let (lease, scope, execution, agent_id, _anchor, _history, _mailbox) =
+            armed_root_execution(&session_id, 2).await;
+        let lease_dyn = lease.as_lease();
+        execution
+            .mark_descendant_uncertainty()
+            .await
+            .unwrap();
+        let marked = execution.snapshot().await;
+        assert_eq!(
+            marked.retry.block_reason,
+            Some(AgentRetryBlockReason::DescendantUncertainty)
+        );
+        assert!(!marked.retry.eligible);
+        execution
+            .finalize(&scope, TurnCompletionStatus::Completed, false)
+            .await
+            .unwrap();
+        let terminal = lease.recovery().unwrap();
+        assert_eq!(
+            terminal.retry.block_reason,
+            Some(AgentRetryBlockReason::DescendantUncertainty)
+        );
+        assert!(!terminal.retry.eligible);
+        assert!(!terminal.terminal_outcome.unwrap().retryable_interruption);
+        assert!(consume_root_retry(&lease_dyn, &session_id, &agent_id)
+            .await
+            .is_err());
+
+        // A linked child execution propagates uncertainty through its active parent chain even
+        // when the child later completes success.
+        let parent_session = SessionId::new("session-ancestor-chain");
+        let (parent_lease, parent_scope, parent_execution, parent_id, _anchor, _history, _mailbox) =
+            armed_root_execution(&parent_session, 2).await;
+        let child_lease = Arc::new(TestLease::new(parent_session.clone()));
+        let child_lease_dyn = child_lease.as_lease();
+        let child_id = AgentId::new("agent-child-uncertain");
+        reserve_child_launch(
+            &child_lease_dyn,
+            &parent_session,
+            &child_id,
+            &parent_id,
+            1,
+            ContextMode::Isolated,
+            None,
+            AgentLaunchKind::Direct,
+        )
+        .await
+        .unwrap();
+        let params = ChildLaunchParams {
+            kind: AgentLaunchKind::Direct,
+            parent_agent_id: parent_id.clone(),
+            depth: 1,
+            context_mode: ContextMode::Isolated,
+            role: None,
+            system_prompt: None,
+            candidates: vec![candidate()],
+            temperature: None,
+            max_tokens: None,
+            request_timeout_ms: 120_000,
+            max_retries: 2,
+            tool_batch_timeout_ms: 120_000,
+            allowed_tools: None,
+            max_iterations: 2,
+            timeout_ms: None,
+            workspace_policy: None,
+        };
+        register_child_recovery(
+            &child_lease_dyn,
+            &parent_session,
+            &child_id,
+            &params,
+            &[],
+            AgentMailboxSnapshot {
+                capacity: 4,
+                unread: Vec::new(),
+            },
+            AgentArtifactSnapshot::default(),
+        )
+        .await
+        .unwrap();
+        let child_record = load_record(&child_lease_dyn, &parent_session, &child_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let child_execution = RecoveryExecution::new(
+            Arc::clone(&child_lease_dyn),
+            parent_session.clone(),
+            child_id.clone(),
+            Arc::new(AgentMailbox::new(4)),
+            child_record,
+            true,
+            Some(parent_execution.clone()),
+        );
+        child_execution
+            .mark_descendant_uncertainty()
+            .await
+            .unwrap();
+        assert_eq!(
+            child_lease.recovery().unwrap().retry.block_reason,
+            Some(AgentRetryBlockReason::DescendantUncertainty)
+        );
+        assert_eq!(
+            parent_lease.recovery().unwrap().retry.block_reason,
+            Some(AgentRetryBlockReason::DescendantUncertainty)
+        );
+        child_execution
+            .finalize(
+                &Scope::new_root(ConfigDocument::new()),
+                TurnCompletionStatus::Completed,
+                false,
+            )
+            .await
+            .unwrap();
+        let child_final = child_lease.recovery().unwrap();
+        assert_eq!(
+            child_final.retry.block_reason,
+            Some(AgentRetryBlockReason::DescendantUncertainty)
+        );
+        parent_execution
+            .finalize(&parent_scope, TurnCompletionStatus::Completed, false)
+            .await
+            .unwrap();
+        assert_eq!(
+            parent_lease.recovery().unwrap().retry.block_reason,
+            Some(AgentRetryBlockReason::DescendantUncertainty)
+        );
+        let parent_lease_dyn = parent_lease.as_lease();
+        assert!(consume_root_retry(&parent_lease_dyn, &parent_session, &parent_id)
+            .await
+            .is_err());
+    }
+}

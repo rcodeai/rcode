@@ -15,7 +15,8 @@
 //!         ├── prompt-cache.json  # optional cache metadata
 //!         └── agents/
 //!             ├── <agent_id>.jsonl
-//!             └── <agent_id>.jsonl.pending  # unresolved append barrier
+//!             ├── <agent_id>.jsonl.pending  # unresolved append barrier
+//!             └── <agent_id>.recovery.json  # per-agent recovery record
 //!
 //! # Explicit data_dir:
 //! <data_dir>/sessions/
@@ -27,7 +28,8 @@
 //!     ├── prompt-cache.json  # optional cache metadata
 //!     └── agents/
 //!         ├── <agent_id>.jsonl
-//!         └── <agent_id>.jsonl.pending  # unresolved append barrier
+//!         ├── <agent_id>.jsonl.pending  # unresolved append barrier
+//!         └── <agent_id>.recovery.json  # per-agent recovery record
 //! ```
 //!
 //! Every JSONL history path is protected by an async write lock, with the internal agent key
@@ -57,7 +59,7 @@
 use crate::common::{
     child_registration_matches, data_error, duplicate_session, model_metadata_is_valid,
     patch_session_model_meta, prune_messages, released, released_lease, sort_sessions,
-    unknown_session,
+    unknown_session, validate_recovery_record,
 };
 use crate::id;
 use crate::locks::{shared_session_gate, KeyedLocks};
@@ -67,9 +69,9 @@ use rcode_protocol::prompt_cache::{
     PromptCacheStrategy, SessionPromptCache, SessionPromptCacheState, MAX_PROMPT_CACHE_BYTES,
 };
 use rcode_protocol::{
-    child_history_prefix, AgentId, ChildConversation, DialogMessage, SessionId, SessionLease,
-    SessionMeta, SessionModelPatch, StoreDeleteOutcome, StoreModelPatchOutcome, TurnMetricsPage,
-    TurnMetricsRecord, TurnMetricsSummary, TurnMetricsTotals, TurnMetricsView,
+    child_history_prefix, AgentId, AgentRecovery, ChildConversation, DialogMessage, SessionId,
+    SessionLease, SessionMeta, SessionModelPatch, StoreDeleteOutcome, StoreModelPatchOutcome,
+    TurnMetricsPage, TurnMetricsRecord, TurnMetricsSummary, TurnMetricsTotals, TurnMetricsView,
     TURN_METRICS_PAGE_MAX_LIMIT,
 };
 use sha2::{Digest, Sha256};
@@ -93,6 +95,12 @@ pub(crate) struct JsonlSessionStore {
     layout: JsonlLayout,
     sessions_root: PathBuf,
     context_locks: KeyedLocks<ContextKey>,
+    /// Recovery records last written by this live store instance. A record whose exact bytes
+    /// still match may be used for in-process barriers; a pre-existing or replaced record cannot
+    /// authorize crash retry without durable write evidence (`STR-API-03`).
+    recovery_writes: std::sync::Mutex<HashMap<(SessionId, AgentId), [u8; 32]>>,
+    #[cfg(test)]
+    recovery_replacement_durable: bool,
     #[cfg(test)]
     test_gate: Option<Arc<TransactionGate>>,
     #[cfg(test)]
@@ -158,6 +166,9 @@ impl JsonlSessionStore {
             layout,
             sessions_root,
             context_locks: KeyedLocks::new(),
+            recovery_writes: std::sync::Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            recovery_replacement_durable: cfg!(unix),
             #[cfg(test)]
             test_gate: None,
             #[cfg(test)]
@@ -203,6 +214,55 @@ impl JsonlSessionStore {
 
     fn agent_path(&self, session_id: &SessionId, agent_id: &AgentId) -> PathBuf {
         self.layout.agent_path(session_id, agent_id)
+    }
+
+    fn recovery_path(&self, session_id: &SessionId, agent_id: &AgentId) -> PathBuf {
+        self.agents_dir(session_id)
+            .join(format!("{}.recovery.json", agent_id.0))
+    }
+
+    fn remember_recovery_write(
+        &self,
+        session_id: &SessionId,
+        agent_id: &AgentId,
+        encoded: &[u8],
+    ) {
+        let key = (session_id.clone(), agent_id.clone());
+        let digest: [u8; 32] = Sha256::digest(encoded).into();
+        crate::locks::lock_or_recover(&self.recovery_writes).insert(key, digest);
+    }
+
+    fn recovery_write_matches(
+        &self,
+        session_id: &SessionId,
+        agent_id: &AgentId,
+        encoded: &[u8],
+    ) -> bool {
+        let key = (session_id.clone(), agent_id.clone());
+        let writes = crate::locks::lock_or_recover(&self.recovery_writes);
+        let digest: [u8; 32] = Sha256::digest(encoded).into();
+        writes.get(&key).is_some_and(|written| *written == digest)
+    }
+
+    fn forget_recovery_writes(&self, session_id: &SessionId) {
+        crate::locks::lock_or_recover(&self.recovery_writes)
+            .retain(|(session, _), _| session != session_id);
+    }
+
+    /// Whether this platform can durably order an atomic replacement of a recovery sidecar.
+    /// Windows directory-entry replacement ordering is not guaranteed by available ordinary-user
+    /// APIs, so cross-process crash retry must remain disabled there (`STR-API-03`).
+    fn recovery_replacement_is_durable(&self) -> bool {
+        #[cfg(test)]
+        let durable = self.recovery_replacement_durable;
+        #[cfg(not(test))]
+        let durable = cfg!(unix);
+        durable
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_recovery_replacement_durable_for_test(&mut self, durable: bool) {
+        self.recovery_replacement_durable = durable;
     }
     fn turn_metrics_path(&self, session_id: &SessionId) -> PathBuf {
         self.layout.session_dir(session_id).join("turns.jsonl")
@@ -326,6 +386,7 @@ impl JsonlSessionStore {
         let fsync = self.runtime.hot().fsync_on_append;
         #[cfg(test)]
         let pause = self.test_pause();
+        let cleanup_session = session_id.clone();
         let result = run_blocking(operation, move || -> CoreResult<()> {
             let mut created_session_root = false;
             let mut created_session_dir = false;
@@ -374,6 +435,9 @@ impl JsonlSessionStore {
             result
         })
         .await;
+        if result.is_ok() {
+            self.forget_recovery_writes(&cleanup_session);
+        }
         released(result, lease.release().await)
     }
 
@@ -545,6 +609,9 @@ impl JsonlSessionStore {
             }
         })
         .await;
+        if matches!(result, Ok(StoreDeleteOutcome::Deleted)) {
+            self.forget_recovery_writes(session_id);
+        }
         released(result, lease.release().await)
     }
 
@@ -674,7 +741,11 @@ pub(crate) struct CapturedJsonlSession {
     pub(crate) agents: Vec<CapturedJsonlAgent>,
     pub(crate) turn_metrics: Vec<TurnMetricsRecord>,
     pub(crate) child_conversations: Vec<ChildConversation>,
+    /// Sorted ascending by `AgentId` and unique (`STR-API-06`).
+    pub(crate) recovery_records: Vec<(AgentId, AgentRecovery)>,
     pub(crate) files: Vec<CapturedJsonlFile>,
+    /// Exact bytes for every managed file in `files`, sorted by relative path (`STR-API-06`).
+    pub(crate) file_bytes: Vec<(String, Vec<u8>)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1005,6 +1076,9 @@ impl SessionLease for JsonlSessionLease {
     async fn record_turn_metrics(&self, record: &TurnMetricsRecord) -> CoreResult<bool> {
         let operation = self.begin_operation().await?;
         id::validate_agent_id(&record.agent_id)?;
+        if record.validate_intervals().is_err() {
+            return Err(data_error("turn metrics intervals are invalid"));
+        }
         let journal_guard = Arc::clone(&self.journal_lock).lock_owned().await;
         let path = self.store.turn_metrics_path(&self.session_id);
         let encoded = serde_json::to_vec(record)
@@ -1230,6 +1304,95 @@ impl SessionLease for JsonlSessionLease {
     }
 
 
+    // Spec: PROTO-API-06, STR-API-03
+    async fn load_agent_recovery(
+        &self,
+        agent_id: &AgentId,
+    ) -> CoreResult<Option<AgentRecovery>> {
+        let operation = self.begin_operation().await?;
+        id::validate_agent_id(agent_id)?;
+        let store = Arc::clone(&self.store);
+        let key = self.context_key(agent_id);
+        let context_lock = store.context_locks.lock(&key);
+        let context_guard = context_lock.lock_owned().await;
+        let path = store.recovery_path(&self.session_id, agent_id);
+        let history_path = store.agent_path(&self.session_id, agent_id);
+        let session_id = self.session_id.clone();
+        let agent_id = agent_id.clone();
+        let configured_strong_sync = store.runtime.hot().fsync_on_append;
+        let replacement_durable = store.recovery_replacement_is_durable();
+        run_blocking(operation, move || {
+            let _context_guard = context_guard;
+            ensure_no_history_pending(&history_path)?;
+            let encoded = match std::fs::read(&path) {
+                Ok(encoded) => encoded,
+                Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+                Err(error) => return Err(error.into()),
+            };
+            let (record, durability) = decode_stored_agent_recovery(&encoded)?;
+            validate_recovery_record(&session_id, &agent_id, &record)?;
+            let durable_write = durability == RecoveryDurability::Verified
+                && configured_strong_sync
+                && replacement_durable;
+            if !durable_write
+                && !store.recovery_write_matches(&session_id, &agent_id, &encoded)
+            {
+                return Ok(Some(crate::common::invalidate_restored_recovery(record)));
+            }
+            Ok(Some(record))
+        })
+        .await
+    }
+
+    // Spec: PROTO-API-06, STR-API-03
+    async fn store_agent_recovery(
+        &self,
+        agent_id: &AgentId,
+        recovery: &AgentRecovery,
+    ) -> CoreResult<bool> {
+        let operation = self.begin_operation().await?;
+        id::validate_agent_id(agent_id)?;
+        validate_recovery_record(&self.session_id, agent_id, recovery)?;
+        // Durability is explicit typed store-local metadata. Weak-configured or legacy records
+        // never gain crash-retry freshness after a later config switch, while same-process
+        // writes still use the live-instance byte digest below (`STR-API-03`).
+        let durability = if self.store.runtime.hot().fsync_on_append {
+            RecoveryDurability::Verified
+        } else {
+            RecoveryDurability::Unverified
+        };
+        let encoded = encode_stored_agent_recovery(recovery, durability)?;
+        let store = Arc::clone(&self.store);
+        let key = self.context_key(agent_id);
+        let context_lock = store.context_locks.lock(&key);
+        let context_guard = context_lock.lock_owned().await;
+        let path = store.recovery_path(&self.session_id, agent_id);
+        let history_path = store.agent_path(&self.session_id, agent_id);
+        let agents_dir = store.agents_dir(&self.session_id);
+        let session_id = self.session_id.clone();
+        let agent_id = agent_id.clone();
+        #[cfg(test)]
+        let pause = store.test_pause();
+        run_blocking(operation, move || {
+            let _context_guard = context_guard;
+            ensure_no_history_pending(&history_path)?;
+            std::fs::create_dir_all(&agents_dir)?;
+            // No-replay barriers and the history they bind are synchronized independently of
+            // hot configuration. The history is durable before the barrier becomes visible.
+            #[cfg(test)]
+            sync_recovery_required_history_sync(&history_path, &pause)?;
+            #[cfg(not(test))]
+            sync_recovery_required_history_sync(&history_path)?;
+            #[cfg(test)]
+            write_recovery_atomic_sync(&path, &encoded, &pause)?;
+            #[cfg(not(test))]
+            write_recovery_atomic_sync(&path, &encoded)?;
+            store.remember_recovery_write(&session_id, &agent_id, &encoded);
+            Ok(true)
+        })
+        .await
+    }
+
     async fn release(&self) -> CoreResult<()> {
         // Mark the lease closed while holding the state write lock, then wait for the
         // in-flight transactions without keeping that lock. A racing operation therefore
@@ -1444,6 +1607,121 @@ fn write_prompt_cache_atomic_sync(
 }
 
 
+/// Explicit durability evidence stored beside a JSONL recovery record. Legacy sidecars and
+/// typed sidecars that omit the field fail closed as `Unverified` (`STR-API-03`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+enum RecoveryDurability {
+    #[default]
+    Unverified,
+    Verified,
+}
+
+/// Store-local JSONL recovery sidecar envelope. The checkpoint payload and protocol contract
+/// continue to carry the inner `AgentRecovery` (`STR-API-03`, `STR-API-06`).
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredAgentRecovery {
+    #[serde(default)]
+    durability: RecoveryDurability,
+    recovery: AgentRecovery,
+}
+
+#[derive(serde::Serialize)]
+struct StoredAgentRecoveryRef<'a> {
+    durability: RecoveryDurability,
+    recovery: &'a AgentRecovery,
+}
+
+fn encode_stored_agent_recovery(
+    recovery: &AgentRecovery,
+    durability: RecoveryDurability,
+) -> CoreResult<Vec<u8>> {
+    serde_json::to_vec(&StoredAgentRecoveryRef { durability, recovery })
+        .map_err(|_| data_error("failed to encode agent recovery record"))
+}
+
+fn decode_stored_agent_recovery(
+    encoded: &[u8],
+) -> CoreResult<(AgentRecovery, RecoveryDurability)> {
+    if let Ok(stored) = serde_json::from_slice::<StoredAgentRecovery>(encoded) {
+        return Ok((stored.recovery, stored.durability));
+    }
+    let recovery = serde_json::from_slice::<AgentRecovery>(encoded)
+        .map_err(|_| data_error("agent recovery record is malformed"))?;
+    Ok((recovery, RecoveryDurability::Unverified))
+}
+
+/// Decodes the protocol-visible recovery record from either the current typed sidecar envelope
+/// or a legacy raw `AgentRecovery` (`STR-API-03`, `STR-API-06`).
+pub(crate) fn decode_agent_recovery_record(encoded: &[u8]) -> CoreResult<AgentRecovery> {
+    decode_stored_agent_recovery(encoded).map(|(recovery, _)| recovery)
+}
+
+/// Synchronizes the committed history bound by a recovery barrier before that barrier is
+/// staged, independently of hot `fsync_on_append`. File content is synced everywhere; the
+/// containing directory is synced on Unix so a first-created/compacted history or removed
+/// append marker cannot roll back behind the barrier (`STR-API-03`).
+fn sync_recovery_required_history_sync(
+    path: &Path,
+    #[cfg(test)] pause: &TestPause,
+) -> CoreResult<()> {
+    match std::fs::OpenOptions::new().read(true).write(true).open(path) {
+        Ok(file) => {
+            file.sync_all()
+                .map_err(|_| data_error("agent recovery required history sync failed"))?;
+            drop(file);
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    }
+    #[cfg(test)]
+    if pause.fail_parent_directory_sync() {
+        return Err(data_error(
+            "agent recovery required history directory sync failed",
+        ));
+    }
+    sync_append_transaction_parent_directory_sync(path).map_err(|_| {
+        data_error("agent recovery required history directory sync failed")
+    })?;
+    Ok(())
+}
+
+/// Atomically replaces one agent recovery record through a unique same-directory staging file
+/// (`STR-API-03`). The staged content is always synchronized before rename and the containing
+/// directory is synchronized after rename on Unix, independently of hot durability settings;
+/// every failure is surfaced rather than hidden.
+fn write_recovery_atomic_sync(
+    path: &Path,
+    encoded: &[u8],
+    #[cfg(test)] pause: &TestPause,
+) -> CoreResult<()> {
+    let temporary = temporary_path(path);
+    let staged = (|| -> std::io::Result<()> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)?;
+        file.write_all(encoded)?;
+        file.flush()?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&temporary, path)?;
+        Ok(())
+    })();
+    if staged.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(data_error("failed to store agent recovery record"));
+    }
+    #[cfg(test)]
+    if pause.fail_parent_directory_sync() {
+        return Err(data_error("agent recovery record directory sync failed"));
+    }
+    sync_append_transaction_parent_directory_sync(path)
+        .map_err(|_| data_error("agent recovery record directory sync failed"))?;
+    Ok(())
+}
+
 fn serialize_messages(messages: &[DialogMessage]) -> CoreResult<Vec<u8>> {
     let mut encoded = Vec::with_capacity(messages.len().saturating_mul(64));
     for message in messages {
@@ -1518,10 +1796,11 @@ fn read_messages_contents_sync(path: &Path) -> CoreResult<Vec<DialogMessage>> {
 
 /// Reads the exact durable session state under the held lease (`STR-API-06`).
 ///
-/// The managed set is `meta.json`, every valid `agents/<agent_id>.jsonl` entry, and
-/// `turns.jsonl` or `children.jsonl` when present. Other entries under `agents/` are ignored.
-/// Every captured file is fingerprinted over the exact bytes parsed here; corrupt histories,
-/// journals, or registrations are errors and are never repaired.
+/// The managed set is `meta.json`, every valid `agents/<agent_id>.jsonl` and
+/// `agents/<agent_id>.recovery.json` entry, and `turns.jsonl` or `children.jsonl` when present.
+/// Other entries under `agents/` are ignored. Every captured file is fingerprinted over the
+/// exact bytes parsed here; corrupt histories, recovery records, journals, or registrations are
+/// errors and are never repaired.
 fn capture_checkpoint_sync(
     session_id: &SessionId,
     meta_path: &Path,
@@ -1548,8 +1827,10 @@ fn capture_checkpoint_sync(
     }
 
     let mut agents = Vec::new();
+    let mut recovery_records = Vec::new();
     let mut turn_metrics = Vec::new();
     let mut files = vec![checkpoint_file("meta.json".to_string(), &meta_bytes)];
+    let mut file_bytes = vec![("meta.json".to_string(), meta_bytes)];
     match std::fs::read_dir(agents_dir) {
         Ok(entries) => {
             for entry in entries {
@@ -1575,6 +1856,27 @@ fn capture_checkpoint_sync(
                         agent_name
                     )));
                 }
+                if let Some(agent_name) = file_name.strip_suffix(".recovery.json") {
+                    let agent_id = AgentId::new(agent_name);
+                    id::validate_agent_id(&agent_id).map_err(|_| {
+                        data_error(format!(
+                            "invalid recovery file name in {}: {:?}",
+                            agents_dir.display(),
+                            file_name
+                        ))
+                    })?;
+                    let path = entry.path();
+                    let encoded = std::fs::read(&path).map_err(|error| {
+                        data_error(format!("failed to read {}: {error}", path.display()))
+                    })?;
+                    let record = decode_agent_recovery_record(&encoded)?;
+                    validate_recovery_record(session_id, &agent_id, &record)?;
+                    let relative = format!("agents/{agent_name}.recovery.json");
+                    files.push(checkpoint_file(relative.clone(), &encoded));
+                    file_bytes.push((relative, encoded));
+                    recovery_records.push((agent_id, record));
+                    continue;
+                }
                 let Some(agent_name) = file_name.strip_suffix(".jsonl") else {
                     continue;
                 };
@@ -1592,10 +1894,9 @@ fn capture_checkpoint_sync(
                     data_error(format!("failed to read {}: {error}", path.display()))
                 })?;
                 let messages = decode_messages(&encoded, &path)?;
-                files.push(checkpoint_file(
-                    format!("agents/{agent_name}.jsonl"),
-                    &encoded,
-                ));
+                let relative = format!("agents/{agent_name}.jsonl");
+                files.push(checkpoint_file(relative.clone(), &encoded));
+                file_bytes.push((relative, encoded));
                 agents.push(CapturedJsonlAgent { agent_id, messages });
             }
         }
@@ -1607,6 +1908,10 @@ fn capture_checkpoint_sync(
         Ok(())
     })?;
     if let Some(file) = journal.fingerprint {
+        let encoded = std::fs::read(turn_metrics_path).map_err(|error| {
+            data_error(format!("failed to read {}: {error}", turn_metrics_path.display()))
+        })?;
+        file_bytes.push((file.relative_path.clone(), encoded));
         files.push(file);
     }
     let mut child_conversations = Vec::new();
@@ -1618,14 +1923,31 @@ fn capture_checkpoint_sync(
             Ok(())
         },
     )? {
+        let encoded = std::fs::read(child_conversations_path).map_err(|error| {
+            data_error(format!(
+                "failed to read {}: {error}",
+                child_conversations_path.display()
+            ))
+        })?;
+        file_bytes.push((file.relative_path.clone(), encoded));
         files.push(file);
     }
     agents.sort_by(|left, right| left.agent_id.0.cmp(&right.agent_id.0));
+    recovery_records.sort_by(|left, right| left.0 .0.cmp(&right.0 .0));
     child_conversations.sort_by(|left, right| {
         left.child_agent_id.0.cmp(&right.child_agent_id.0)
     });
     files.sort_by(|left, right| left.relative_path.cmp(&right.relative_path));
-    Ok(CapturedJsonlSession { meta, agents, turn_metrics, child_conversations, files })
+    file_bytes.sort_by(|left, right| left.0.cmp(&right.0));
+    Ok(CapturedJsonlSession {
+        meta,
+        agents,
+        turn_metrics,
+        child_conversations,
+        recovery_records,
+        files,
+        file_bytes,
+    })
 }
 
 const CHILD_CONVERSATIONS_PENDING_FILE: &str = ".children.jsonl.pending";
@@ -2182,6 +2504,9 @@ where
             .map_err(|_| data_error("turns.jsonl: invalid record"))?;
         id::validate_agent_id(&record.agent_id)
             .map_err(|_| data_error("turns.jsonl: invalid agent id"))?;
+        if record.validate_intervals().is_err() {
+            return Err(data_error("turns.jsonl: invalid interval record"));
+        }
         if !record_ids.insert(record.record_id.clone()) {
             return Err(data_error("turns.jsonl: duplicate execution record ID"));
         }
@@ -2258,6 +2583,7 @@ mod turn_metrics_append_tests {
             completed_at_ms: 100,
             duration_ms: 5,
             totals: TurnMetricsTotals::default(),
+            intervals: Vec::new(),
         }
     }
 

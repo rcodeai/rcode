@@ -124,6 +124,16 @@ pub(crate) trait Surface: Send {
     fn supports_status_bar(&self) -> bool {
         false
     }
+    /// Whether a visible live tool execution marker should animate (`CLI-API-10`).
+    #[cfg(feature = "tui")]
+    fn tool_animation_active(&self) -> bool {
+        false
+    }
+    /// Advances local tool animation paint by one frame without transcript or runtime changes (`CLI-API-10`).
+    #[cfg(feature = "tui")]
+    fn tick_tool_animation(&mut self) -> CoreResult<()> {
+        Ok(())
+    }
 
     /// Writes user-visible content for the focused session; `stream_chunk` content is appended without a newline.
     async fn write(&mut self, kind: OutputKind, content: &str, stream_chunk: bool) -> CoreResult<()>;
@@ -302,6 +312,16 @@ pub(crate) trait Surface: Send {
         &mut self,
         _session_id: &SessionId,
         _metrics: Vec<TurnMetricsView>,
+    ) -> CoreResult<()> {
+        Ok(())
+    }
+
+    /// Hydrates exact live-only tool intervals only for already retained tool blocks.
+    #[cfg(feature = "tui")]
+    async fn hydrate_tool_interval_presentations(
+        &mut self,
+        _session_id: &SessionId,
+        _presentations: &[ToolPresentation],
     ) -> CoreResult<()> {
         Ok(())
     }

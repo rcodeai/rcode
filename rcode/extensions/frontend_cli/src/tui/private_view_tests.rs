@@ -305,6 +305,33 @@ fn fallback_command_descriptions_render_in_completion_popup() {
 }
 
 #[test]
+fn retry_command_completes_in_tui_with_description() {
+    let config = CliConfig::default();
+    let (mut surface, _) = test_surface(&config, 100, 20);
+    surface.model.completion_specs = crate::commands::completion_specs(None, true);
+    surface.model.input = "/ret".to_string();
+    surface.model.cursor = surface.model.input.chars().count();
+    let popup = surface
+        .model
+        .completion_popup()
+        .expect("retry prefix opens completion");
+    let candidate = popup
+        .candidates
+        .iter()
+        .find(|candidate| candidate.label == "/retry")
+        .expect("retry is a TUI completion candidate");
+    assert_eq!(
+        candidate.description,
+        "retry the focused session's latest interrupted request"
+    );
+    let rows = rendered(&draw_rows(&mut surface));
+    assert!(
+        rows.contains("/retry"),
+        "retry completion renders: {rows}"
+    );
+}
+
+#[test]
 fn tui_model_completion_uses_shared_custom_and_unknown_support_projection() {
     let config = CliConfig::default();
     let (mut surface, _) = test_surface(&config, 100, 20);
@@ -762,6 +789,53 @@ fn one_and_two_row_overlays_show_content_first() {
 }
 
 #[tokio::test]
+async fn cli_api_06_child_inspector_header_leads_with_registered_title() {
+    let config = CliConfig::default();
+    let (mut surface, _) = test_surface(&config, 80, 14);
+    let summary = subagent_summary("child-header", true);
+    let view = rcode_protocol::SubagentView {
+        summary,
+        messages: vec![subagent_message(
+            rcode_protocol::Role::Assistant,
+            "CHILD-HEADER-BODY",
+        )],
+        live: Vec::new(),
+        metrics: Vec::new(),
+        truncated: false,
+    };
+    surface.set_subagents(std::slice::from_ref(&view.summary));
+    surface.begin_subagent(&view.summary.child_agent_id);
+    surface.show_subagent(&view);
+    let screen = rendered(&draw_rows(&mut surface));
+    let line = screen
+        .lines()
+        .find(|line| line.contains("child-header"))
+        .expect("child header is visible");
+    let title = line
+        .find("Review inherited context")
+        .expect("registered title leads the header");
+    let role = line.find("researcher").expect("role follows the title");
+    let child = line.find("child-header").expect("child ID follows the role");
+    assert!(title < role && role < child, "header order: {line:?}\n{screen}");
+
+    let mut untitled = view.clone();
+    untitled.summary.title = Some(" \t ".to_string());
+    surface.set_subagents(std::slice::from_ref(&untitled.summary));
+    surface.show_subagent(&untitled);
+    let untitled_screen = rendered(&draw_rows(&mut surface));
+    let untitled_line = untitled_screen
+        .lines()
+        .find(|line| line.contains("child-header"))
+        .expect("untitled child header is visible");
+    assert!(
+        untitled_line.contains("researcher · child-header"),
+        "role and ID remain when the title is absent: {untitled_line:?}"
+    );
+    assert!(!untitled_line.contains("Review inherited context"));
+    assert!(!untitled_line.trim_start().starts_with('·'));
+}
+
+#[tokio::test]
 async fn popup_separators_follow_configured_color_and_keep_body_usable() {
     const SEPARATOR: Color = Color::Rgb(0x12, 0xAB, 0x34);
     let mut config = CliConfig::default();
@@ -793,7 +867,7 @@ async fn popup_separators_follow_configured_color_and_keep_body_usable() {
     let separator_rows = colored_separator_rows(buffer, SEPARATOR);
     let title_row = rows
         .iter()
-        .position(|row| row.contains("researcher · child-separator"))
+        .position(|row| row.contains("Review inherited context · researcher · child-separator"))
         .expect("pinned child title is visible");
     let task_row = rows
         .iter()
@@ -2339,6 +2413,7 @@ fn tool_presentation(
         parent_execution_id: None,
         content: content.map(str::to_string),
         duration_ms: None,
+        turn_interval: None,
     }
 }
 
@@ -2864,6 +2939,7 @@ async fn cli_api_07_subagent_inspection_projects_transcript_and_preserves_parent
         completed_at_ms: 1,
         duration_ms: 42,
         totals: rcode_protocol::TurnMetricsTotals::default(),
+        intervals: Vec::new(),
     });
     let view = rcode_protocol::SubagentView {
         summary,
@@ -3012,6 +3088,398 @@ async fn cli_api_07_subagent_inspection_projects_transcript_and_preserves_parent
     let stopped_screen = rendered(&draw_rows(&mut surface));
     assert!(stopped_screen.contains("Status: not running"));
     assert!(!stopped_screen.contains("Status: completed"));
+}
+
+#[tokio::test]
+async fn subagent_inspector_replay_hydrates_child_tool_intervals_by_execution_id() {
+    let config = CliConfig::default();
+    let (mut surface, _) = test_surface(&config, 100, 26);
+    surface.model.turn_footer = vec!["out {turn_output_tokens}".to_string()];
+    let summary = subagent_summary("child-interval", false);
+    let child_id = summary.child_agent_id.clone();
+    let parent_id = summary.parent_agent_id.clone();
+    let session_id = rcode_protocol::SessionId("session-one".to_string());
+    let child_turn = rcode_protocol::TurnId::new("child-turn-1");
+    let final_anchor = rcode_protocol::TurnDisplayAnchor {
+        session_id: session_id.clone(),
+        agent_id: child_id.clone(),
+        turn_id: child_turn.clone(),
+        record_id: "child-record".to_string(),
+        root_record_id: "root-record".to_string(),
+        parent_record_id: Some("root-record".to_string()),
+        parent_agent_id: Some(parent_id),
+        kind: rcode_protocol::TurnDisplayAnchorKind::FinalReply,
+        root_reply_ordinal: Some(1),
+    };
+    let mut first = tool_presentation(
+        "child-exec-1",
+        "Tool one",
+        ToolPresentationMode::Collapsible,
+        ToolPresentationStatus::Succeeded,
+        "succeeded",
+        Vec::new(),
+        None,
+    );
+    first.session_id = session_id.clone();
+    first.agent_id = child_id.clone();
+    first.turn_id = child_turn.clone();
+    first.name = "tool-one".to_string();
+    first.is_root = false;
+    first.parent_execution_id = Some("root-execution".to_string());
+    let mut second = first.clone();
+    second.execution_id = "child-exec-2".to_string();
+    second.call_id = "call-child-exec-2".to_string();
+    second.title = "Tool two".to_string();
+    second.name = "tool-two".to_string();
+    let mut first_message = subagent_message(rcode_protocol::Role::Tool, "");
+    first_message.presentation = Some(first);
+    let mut second_message = subagent_message(rcode_protocol::Role::Tool, "");
+    second_message.presentation = Some(second);
+    let mut final_message = subagent_message(rcode_protocol::Role::Assistant, "child final");
+    final_message.anchor = Some(final_anchor);
+    let totals = |output_tokens: u64| {
+        let mut totals = rcode_protocol::TurnMetricsTotals {
+            completed_responses: 1,
+            ..Default::default()
+        };
+        totals.output_tokens = rcode_protocol::TurnMetricCount {
+            known_sum: output_tokens,
+            reported_responses: 1,
+            overflowed: false,
+        };
+        totals
+    };
+    let intervals = vec![
+        rcode_protocol::TurnInterval {
+            record_id: "child-record".to_string(),
+            index: 0,
+            tool_execution_id: Some("child-exec-2".to_string()),
+            duration_ms: 500,
+            completed_at_ms: 1,
+            totals: totals(11),
+        },
+        rcode_protocol::TurnInterval {
+            record_id: "child-record".to_string(),
+            index: 1,
+            tool_execution_id: None,
+            duration_ms: 300,
+            completed_at_ms: 2,
+            totals: totals(22),
+        },
+    ];
+    let view = rcode_protocol::SubagentView {
+        summary: summary.clone(),
+        messages: vec![first_message, second_message, final_message],
+        live: Vec::new(),
+        metrics: vec![rcode_protocol::TurnMetricsView::from(
+            rcode_protocol::TurnMetricsRecord {
+                record_id: "child-record".to_string(),
+                parent_record_id: Some("root-record".to_string()),
+                agent_id: child_id,
+                turn_id: child_turn,
+                status: rcode_protocol::TurnCompletionStatus::Completed,
+                completed_at_ms: 3,
+                duration_ms: 1_000,
+                totals: totals(99),
+                intervals,
+            },
+        )],
+        truncated: false,
+    };
+    surface.set_subagents(std::slice::from_ref(&view.summary));
+    surface.begin_subagent(&view.summary.child_agent_id);
+    surface.show_subagent(&view);
+    let rows = surface
+        .model
+        .subagent_inspection
+        .as_ref()
+        .expect("child inspector is mounted")
+        .transcript
+        .transcript_visual_lines(80)
+        .into_iter()
+        .map(|line| {
+            line.spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect::<String>()
+        })
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        rows,
+        vec![
+            "✓ Tool one · tool-one · succeeded",
+            "✓ Tool two · tool-two · succeeded",
+            "out 11",
+            "child final",
+            "out 22",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn subagent_inspector_event_passed_projects_history_tool_interval() {
+    let config = CliConfig::default();
+    let (mut surface, _) = test_surface(&config, 100, 26);
+    surface.model.turn_footer = vec!["out {turn_output_tokens}".to_string()];
+    let summary = subagent_summary("child-event-passed", false);
+    let child_id = summary.child_agent_id.clone();
+    let session_id = rcode_protocol::SessionId::new("session-event-passed");
+    let child_turn = rcode_protocol::TurnId::new("child-event-turn");
+    let mut presentation = tool_presentation(
+        "child-event-exec",
+        "Event passed child tool",
+        ToolPresentationMode::Collapsible,
+        ToolPresentationStatus::Succeeded,
+        "succeeded",
+        Vec::new(),
+        None,
+    );
+    presentation.session_id = session_id;
+    presentation.agent_id = child_id;
+    presentation.turn_id = child_turn;
+    presentation.name = "child-event-tool".to_string();
+    presentation.is_root = false;
+    presentation.parent_execution_id = Some("root-execution".to_string());
+    let mut totals = rcode_protocol::TurnMetricsTotals {
+        completed_responses: 1,
+        ..Default::default()
+    };
+    totals.output_tokens = rcode_protocol::TurnMetricCount {
+        known_sum: 17,
+        reported_responses: 1,
+        overflowed: false,
+    };
+    presentation.turn_interval = Some(rcode_protocol::TurnInterval {
+        record_id: "child-event-record".to_string(),
+        index: 0,
+        tool_execution_id: Some("child-event-exec".to_string()),
+        duration_ms: 500,
+        completed_at_ms: 1,
+        totals,
+    });
+    let mut message = subagent_message(rcode_protocol::Role::Tool, "");
+    message.presentation = Some(presentation);
+    let view = rcode_protocol::SubagentView {
+        summary: summary.clone(),
+        messages: vec![message],
+        live: Vec::new(),
+        metrics: Vec::new(),
+        truncated: false,
+    };
+    surface.set_subagents(std::slice::from_ref(&view.summary));
+    surface.begin_subagent(&view.summary.child_agent_id);
+    surface.show_subagent(&view);
+    let rows = surface
+        .model
+        .subagent_inspection
+        .as_ref()
+        .expect("child inspector is mounted")
+        .transcript
+        .transcript_visual_lines(80)
+        .into_iter()
+        .map(|line| {
+            line.spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect::<String>()
+        })
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        rows,
+        vec![
+            "✓ Event passed child tool · child-event-tool · succeeded",
+            "out 17",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn subagent_inspector_history_first_terminal_merges_exact_supplemental_interval() {
+    let config = CliConfig::default();
+    let (mut surface, _) = test_surface(&config, 100, 26);
+    surface.model.turn_footer = vec!["out {turn_output_tokens}".to_string()];
+    let summary = subagent_summary("child-history-first", true);
+    let child_id = summary.child_agent_id.clone();
+    let session_id = rcode_protocol::SessionId::new("session-history-first");
+    let child_turn = rcode_protocol::TurnId::new("child-history-turn");
+    let mut persisted = tool_presentation(
+        "child-history-exec",
+        "Persisted child tool",
+        ToolPresentationMode::Collapsible,
+        ToolPresentationStatus::Succeeded,
+        "succeeded",
+        Vec::new(),
+        None,
+    );
+    persisted.session_id = session_id;
+    persisted.agent_id = child_id;
+    persisted.turn_id = child_turn;
+    persisted.name = "child-tool".to_string();
+    persisted.is_root = false;
+    persisted.parent_execution_id = Some("root-execution".to_string());
+    let mut message = subagent_message(rcode_protocol::Role::Tool, "");
+    message.presentation = Some(persisted.clone());
+    let mut live = persisted.clone();
+    live.title = "Live overwrite".to_string();
+    live.duration_ms = Some(9);
+    let mut totals = rcode_protocol::TurnMetricsTotals {
+        completed_responses: 1,
+        ..Default::default()
+    };
+    totals.output_tokens = rcode_protocol::TurnMetricCount {
+        known_sum: 13,
+        reported_responses: 1,
+        overflowed: false,
+    };
+    live.turn_interval = Some(rcode_protocol::TurnInterval {
+        record_id: "child-history-record".to_string(),
+        index: 0,
+        tool_execution_id: Some("child-history-exec".to_string()),
+        duration_ms: 500,
+        completed_at_ms: 1,
+        totals,
+    });
+    let view = rcode_protocol::SubagentView {
+        summary: summary.clone(),
+        messages: vec![message],
+        live: vec![rcode_protocol::SubagentActivity::ToolCompleted {
+            call_id: "call-child-history-exec".to_string(),
+            name: "child-tool".to_string(),
+            is_error: false,
+            content: String::new(),
+            truncated: false,
+            duration_ms: 5,
+            delegated: false,
+            presentation: Some(live),
+        }],
+        metrics: Vec::new(),
+        truncated: false,
+    };
+    surface.set_subagents(std::slice::from_ref(&view.summary));
+    surface.begin_subagent(&view.summary.child_agent_id);
+    surface.show_subagent(&view);
+    let rows = surface
+        .model
+        .subagent_inspection
+        .as_ref()
+        .expect("child inspector is mounted")
+        .transcript
+        .transcript_visual_lines(80)
+        .into_iter()
+        .map(|line| {
+            line.spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect::<String>()
+        })
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        rows,
+        vec![
+            "✓ Persisted child tool · child-tool · succeeded",
+            "out 13",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn subagent_inspector_live_tool_interval_renders_once() {
+    let config = CliConfig::default();
+    let (mut surface, _) = test_surface(&config, 100, 26);
+    surface.model.turn_footer = vec!["out {turn_output_tokens}".to_string()];
+    let summary = subagent_summary("child-live-interval", true);
+    let child_id = summary.child_agent_id.clone();
+    let session_id = rcode_protocol::SessionId::new("session-live");
+    let child_turn = rcode_protocol::TurnId::new("child-live-turn");
+    let mut running = tool_presentation(
+        "child-live-exec",
+        "Tool live",
+        ToolPresentationMode::Collapsible,
+        ToolPresentationStatus::Running,
+        "running",
+        Vec::new(),
+        None,
+    );
+    running.session_id = session_id;
+    running.agent_id = child_id;
+    running.turn_id = child_turn;
+    running.name = "tool-live".to_string();
+    running.is_root = false;
+    running.parent_execution_id = Some("root-execution".to_string());
+    let mut done = running.clone();
+    done.revision = 2;
+    done.status = ToolPresentationStatus::Succeeded;
+    done.summary = "succeeded".to_string();
+    done.duration_ms = Some(5);
+    let mut totals = rcode_protocol::TurnMetricsTotals {
+        completed_responses: 1,
+        ..Default::default()
+    };
+    totals.output_tokens = rcode_protocol::TurnMetricCount {
+        known_sum: 13,
+        reported_responses: 1,
+        overflowed: false,
+    };
+    done.turn_interval = Some(rcode_protocol::TurnInterval {
+        record_id: "child-live-record".to_string(),
+        index: 0,
+        tool_execution_id: Some("child-live-exec".to_string()),
+        duration_ms: 500,
+        completed_at_ms: 1,
+        totals,
+    });
+    let view = rcode_protocol::SubagentView {
+        summary: summary.clone(),
+        messages: Vec::new(),
+        live: vec![
+            rcode_protocol::SubagentActivity::ToolStarted {
+                call_id: "call-child-live-exec".to_string(),
+                name: "tool-live".to_string(),
+                presentation: Some(running),
+            },
+            rcode_protocol::SubagentActivity::ToolCompleted {
+                call_id: "call-child-live-exec".to_string(),
+                name: "tool-live".to_string(),
+                is_error: false,
+                content: String::new(),
+                truncated: false,
+                duration_ms: 5,
+                delegated: false,
+                presentation: Some(done),
+            },
+        ],
+        metrics: Vec::new(),
+        truncated: false,
+    };
+    surface.set_subagents(std::slice::from_ref(&view.summary));
+    surface.begin_subagent(&view.summary.child_agent_id);
+    surface.show_subagent(&view);
+    let rows = surface
+        .model
+        .subagent_inspection
+        .as_ref()
+        .expect("child inspector is mounted")
+        .transcript
+        .transcript_visual_lines(80)
+        .into_iter()
+        .map(|line| {
+            line.spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect::<String>()
+        })
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        rows,
+        vec![
+            "✓ Tool live · tool-live · succeeded · 5 ms",
+            "out 13",
+        ]
+    );
 }
 
 #[tokio::test]

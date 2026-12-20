@@ -115,6 +115,7 @@ Tool activity in the focused session is rendered from display-only `ToolPresenta
 | `reference` | Links to typed child detail without repeating its body. Child references resolve only through the private child inspector (`/subagent`); a missing detail remains explicitly unavailable. |
 
 Statuses are `running`, `succeeded`, `failed`, `cancelled`, and `outcome_unknown`. `outcome_unknown` is a display-only terminal state for interrupted work whose outcome was not observed; it does not fabricate a raw completion event or metric. `truncated` marks a bounded body, and `duration_ms` appears when known.
+In TUI headers, visible live `running` executions show a one-cell Braille spinner at 100 ms intervals; animation stops when no running marker is visible. Replay and terminal rows are static. Status markers are `✓` (succeeded), `✗` (failed), `⊘` (cancelled), and `?` (`outcome_unknown`); non-success statuses retain explicit text. Each header shows the distinct nonblank presentation title immediately after the marker, then the actual tool name separated by ` · `; identical names appear once, and a blank title falls back to the tool name alone. The marker, bold title and tool name, and bold status use state colors: accent for running, green for success, red for failure, gray for cancellation, and yellow for unknown. Summaries stay neutral and elapsed time subdued. Spinner frames are local paint only and do not change transcript identity, wrapping, history, Plain output, or daemon events.
 
 Built-in `execute_command` calls use `stream`; `spawn_subagent` and `spawn_custom_subagent` use `reference` with the launched child's ID; other built-in tools use the generic `collapsible` projection. A stored tool message without valid presentation metadata uses the same generic `collapsible` projection in message order with a stable session-local `legacy-…` execution ID; tool result text is never parsed to infer a name, status, or reference.
 
@@ -157,24 +158,20 @@ The TUI refreshes both bars after `status_bar.updated` and relevant session, tur
 
 ### Per-turn reply footer
 
-`frontend.turn_footer` is independent of `frontend.top_status_bar` and `frontend.status_bar`; only TUI builds render it. The shared default is documented in [shared frontend configuration](/configuration/frontend). Set it to `[]` to hide all per-turn footers. To restore the default, omit the field or set a non-empty custom template. The field remains hot-reloadable, and changes reproject retained live and replayed footers.
+`frontend.turn_footer` is independent of `frontend.top_status_bar` and `frontend.status_bar`; only TUI builds render it. The shared default arrays and complete placeholder semantics are in [shared frontend configuration](/configuration/frontend#per-turn-footer-placeholders). Set it to `[]` to hide all per-turn footers. To restore the default, omit the field or set a non-empty custom template. The field remains hot-reloadable, and changes reproject retained live and replayed footers.
 
-Use the common template grammar documented in [shared frontend configuration](/configuration/frontend#template-syntax); the shared default arrays are listed at the top of that page.
-
-The footer is ordinary transcript text beneath each accepted final root or registered child reply and wraps normally at the terminal width. There is exactly one blank line before and after a visible footer. Partial streams, tool-call intermediates, failed replies, and replies without an exact accepted answer anchor do not get a footer.
-
-When a stored session is reopened, registered child final replies are replayed under their exact originating root input, before that root turn's final answer when one exists. A footer is restored only for the exact anchored reply with its matching execution record; legacy or unanchored replies are never guessed into place. If a metric record is missing or does not match, the answer remains and only its footer is omitted.
-
-For the complete built-in footer placeholder list, value formats, availability rules, and estimated-throughput semantics, see [per-turn footer placeholders](/configuration/frontend#per-turn-footer-placeholders).
-
-To display the optional uncached-input metric, use a custom footer; the shared default remains unchanged:
+Use the common template grammar documented in [shared frontend configuration](/configuration/frontend#template-syntax). The shared default uses `turn_uncached_input_tokens` for the input field, excluding cache-read tokens but retaining cache-write input. The full input total remains available as the optional custom placeholder `turn_input_tokens`, and `turn_total_tokens` remains the optional checked input-plus-output total; neither is in the default. For example:
 
 ```toml
 [frontend]
-turn_footer = ["uncached {turn_uncached_input_tokens}"]
+turn_footer = ["in {turn_input_tokens}", "total {turn_total_tokens}"]
 ```
 
-Built-in footer values, lower bounds, and unknown-placeholder behavior are documented in [shared frontend configuration](/configuration/frontend#per-turn-footer-placeholders). The `~` in the default estimated-rate template is literal template text, not part of the numeric placeholder value.
+The footer is ordinary transcript text beneath each accepted final root or registered child reply, and it also appears once after each fully settled tool batch on the last invocation in request order, not completion order. There is exactly one blank line before and after a visible footer. A final reply uses only its own final interval, and a batch footer uses only its matching settled-batch interval; render no duplicate when answer text precedes tool calls. Partial streams, partial batches, tool-call intermediates, failed replies, and replies without an exact accepted anchor and matching execution/interval identity do not get a footer. Correlate by exact execution identity, never by tool name, call ID, or display position alone.
+
+A live batch interval is carried on the last ordered live `ToolPresentation` as the live-only `turn_interval`; replay and footer hydration use the ordered `intervals` from the durable journal record. When a stored session is reopened, registered child final replies are replayed under their exact originating root input, before that root turn's final answer when one exists. A footer is restored only for the exact anchored reply or batch with its matching execution record and interval; legacy answers may use whole-execution fallback, while legacy or unanchored replies are never guessed into place. If a metric record, interval, or identity match is missing, unsupported, or malformed, the answer remains and only its footer is omitted.
+
+For the complete built-in footer placeholder list, value formats, availability rules, interval duration and estimated-throughput semantics, and missing-data/legacy rules, see [per-turn footer placeholders](/configuration/frontend#per-turn-footer-placeholders).
 
 
 
@@ -184,6 +181,8 @@ Command recognition and completion require an unquoted, unescaped literal `/` af
 
 `/subagent ` completion lists only children of the focused session. Each label uses the shared completion-ID format: a safe short ID followed by an optional title in parentheses; a usable task summary supplies the title when the registered title is missing or unusable. Candidates with identical display labels remain distinct, with no collision ordinals. The description shows role and status joined by ` · `, separated from the label by ` — `, without repeating the ID. Missing title and summary text is omitted, and child-supplied display text is kept to one safe line. Plain discovery uses the same title preference and retains full IDs. Candidates update as children change, and `Tab` inserts the full exact child ID. This completion is independent of `show_subagent_tree` notices and does not open a separate picker.
 Candidates, Plain discovery, and inspector cycling use a stable descending sort by the single key `resumed_at.or(created_at)`; summaries with neither timestamp sort last, and ties keep their input order.
+
+The child inspector leads its pinned header with the registered child title when present, followed by role and child ID. Inside the inspector, `Tab` and `Shift+Tab` cycle forward and backward through running children only in the current order, skipping completed entries and wrapping; with no other running target, stay on the current view. Direct `/subagent <child_agent_id>` selection still opens any child, including stopped children.
 
 `/tools ` completion lists root tool execution IDs of the focused session with short descriptions; selecting a candidate inserts the full exact `execution_id`. Candidates stay within the focused session and reflect its current live and settled tool presentations.
 

@@ -265,6 +265,7 @@ fn forged_turn_metrics_view() -> TurnMetricsView {
         completed_at_ms: 0,
         duration_ms: 0,
         totals: TurnMetricsTotals::default(),
+        intervals: Vec::new(),
     })
 }
 

@@ -13,7 +13,7 @@ pub const DEFAULT_BOTTOM_STATUS_TEMPLATE: &[&str] =
     &["{turn_status}", "{background_busy}", "{model}", "config v{config_version}"];
 /// Default template for the per-turn footer.
 pub const DEFAULT_TURN_FOOTER_TEMPLATE: &[&str] = &[
-    "in {turn_input_tokens}",
+    "in {turn_uncached_input_tokens}",
     "out {turn_output_tokens}",
     "cached {turn_cache_read_input_tokens}",
     "{turn_duration_seconds} s",
@@ -803,6 +803,7 @@ mod tests {
                 completed_at_ms,
                 duration_ms,
                 totals,
+                intervals: Vec::new(),
             },
             total_tokens,
         }
@@ -1058,6 +1059,7 @@ mod tests {
                 completed_at_ms: 1,
                 duration_ms: 1,
                 totals: TurnMetricsTotals::default(),
+                intervals: Vec::new(),
             }),
         };
         let input = StatusDisplayInput {
@@ -1337,6 +1339,7 @@ mod tests {
                 completed_at_ms: 123,
                 duration_ms: 45,
                 totals: TurnMetricsTotals::default(),
+                intervals: Vec::new(),
             }),
         };
         let input = StatusDisplayInput {
@@ -1399,7 +1402,7 @@ mod tests {
         assert_eq!(
             DEFAULT_TURN_FOOTER_TEMPLATE,
             &[
-                "in {turn_input_tokens}",
+                "in {turn_uncached_input_tokens}",
                 "out {turn_output_tokens}",
                 "cached {turn_cache_read_input_tokens}",
                 "{turn_duration_seconds} s",

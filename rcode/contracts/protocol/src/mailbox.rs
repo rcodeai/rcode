@@ -2,7 +2,8 @@
 //!
 //! Spec: PROTO-API-02, CTR-API-03 key `agent.mailbox`
 
-use crate::AgentMailboxMessage;
+use crate::{AgentMailboxMessage, AgentMailboxSnapshot};
+use rcode_core::CoreResult;
 use std::collections::VecDeque;
 use std::sync::{Mutex, PoisonError};
 
@@ -54,5 +55,29 @@ impl AgentMailbox {
     /// Whether no messages are currently queued.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    /// Creation capacity retained for deterministic recovery capture.
+    pub fn capacity(&self) -> usize {
+        self.max_capacity
+    }
+
+    /// Non-destructive snapshot of the unread queue and creation capacity.
+    pub fn snapshot(&self) -> AgentMailboxSnapshot {
+        let queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        AgentMailboxSnapshot {
+            capacity: self.max_capacity,
+            unread: queue.iter().cloned().collect(),
+        }
+    }
+
+    /// Rebuilds an inbox from a validated snapshot, preserving FIFO order and capacity.
+    pub fn from_snapshot(snapshot: &AgentMailboxSnapshot) -> CoreResult<Self> {
+        snapshot.validate()?;
+        let mailbox = Self::new(snapshot.capacity);
+        for message in &snapshot.unread {
+            mailbox.push(message.clone());
+        }
+        Ok(mailbox)
     }
 }

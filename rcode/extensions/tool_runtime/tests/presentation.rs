@@ -9,11 +9,11 @@ use async_trait::async_trait;
 use common::{call, caller, config_document, execute, init, register_tool, section, section_with};
 use rcode_core::{BoxFuture, CoreResult, EventReceiver, HookOutcome, Scope, ScopeFilter};
 use rcode_protocol::{
-    hooks, keys, topics, AgentId, ChildDisplayEvent, ChildDisplaySink, SessionId, SubagentResult,
-    SubagentRoleInfo, SubagentSpawner, SubagentSpec, TokenUsage, Tool, ToolCallRequest,
-    ToolDefinition, ToolExecutor, ToolPresentation, ToolPresentationHandle,
-    ToolPresentationHints, ToolPresentationMode, ToolPresentationStatus, ToolReference,
-    ToolResultHookPayload, TurnId, WorkspacePolicy,
+    hooks, keys, topics, AgentId, ChildDisplayEvent, ChildDisplaySink, ParamType, SessionId,
+    SubagentResult, SubagentResume, SubagentRoleInfo, SubagentSpawner, SubagentSpec, TokenUsage,
+    Tool, ToolCallRequest, ToolDefinition, ToolExecutor, ToolPresentation,
+    ToolPresentationHandle, ToolPresentationHints, ToolPresentationMode, ToolPresentationStatus,
+    ToolReference, ToolResultHookPayload, TurnId, WorkspacePolicy,
 };
 use serde_json::{json, Map, Value};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -52,12 +52,21 @@ async fn builtin_tools_declare_stream_and_reference_modes() {
     assert_eq!(command_hints.mode, ToolPresentationMode::Stream);
     assert_eq!(command_hints.title.as_deref(), Some("Execute command"));
 
-    for name in ["spawn_subagent", "spawn_custom_subagent"] {
+    for name in ["spawn_subagent", "spawn_custom_subagent", "resume_subagent"] {
         let tool = registry.get(name).expect("subagent tool");
         let request = call("child", name, json!({}));
         let hints = tool.presentation(&request);
         assert_eq!(hints.mode, ToolPresentationMode::Reference, "{name}");
-        assert!(hints.title.is_some(), "{name}");
+        assert_eq!(hints.title, None, "{name}");
+        assert_eq!(hints.summary, None, "{name}");
+    }
+    for name in ["spawn_subagent", "spawn_custom_subagent"] {
+        let tool = registry.get(name).expect("subagent tool");
+        let request = call("named-child", name, json!({ "name": "  Research child  " }));
+        let hints = tool.presentation(&request);
+        assert_eq!(hints.mode, ToolPresentationMode::Reference, "{name}");
+        assert_eq!(hints.title.as_deref(), Some("Research child"), "{name}");
+        assert_eq!(hints.summary, None, "{name}");
     }
 
     let read = registry.get("read_file").expect("read_file");
@@ -237,6 +246,9 @@ struct PresentedSpawner {
     seen_parent_execution_id: Mutex<Option<Option<String>>>,
     presented_calls: AtomicUsize,
     plain_calls: AtomicUsize,
+    resume_presented_calls: AtomicUsize,
+    resume_plain_calls: AtomicUsize,
+    last_resume: Mutex<Option<SubagentResume>>,
 }
 
 impl PresentedSpawner {
@@ -246,6 +258,9 @@ impl PresentedSpawner {
             seen_parent_execution_id: Mutex::new(None),
             presented_calls: AtomicUsize::new(0),
             plain_calls: AtomicUsize::new(0),
+            resume_presented_calls: AtomicUsize::new(0),
+            resume_plain_calls: AtomicUsize::new(0),
+            last_resume: Mutex::new(None),
         }
     }
 }
@@ -296,6 +311,50 @@ impl SubagentSpawner for PresentedSpawner {
         _specs: Vec<SubagentSpec>,
     ) -> CoreResult<Vec<SubagentResult>> {
         Ok(Vec::new())
+    }
+
+    async fn resume_subagent(
+        &self,
+        _parent_scope: &Scope,
+        _captured_policy: Option<&WorkspacePolicy>,
+        resume: SubagentResume,
+    ) -> CoreResult<SubagentResult> {
+        self.resume_plain_calls.fetch_add(1, Ordering::SeqCst);
+        *self.last_resume.lock().expect("resume lock") = Some(resume);
+        Ok(SubagentResult {
+            child_agent_id: AgentId::new("actual-child"),
+            status: rcode_protocol::TurnCompletionStatus::Completed,
+            output: "plain resumed output".to_string(),
+            total_usage: TokenUsage::default(),
+        })
+    }
+
+    async fn resume_subagent_presented(
+        &self,
+        _parent_scope: &Scope,
+        _captured_policy: Option<&WorkspacePolicy>,
+        resume: SubagentResume,
+        presentation: ToolPresentationHandle,
+    ) -> CoreResult<SubagentResult> {
+        self.resume_presented_calls.fetch_add(1, Ordering::SeqCst);
+        *self.last_resume.lock().expect("resume lock") = Some(resume);
+        let snapshot = presentation.snapshot();
+        *self.seen_execution_id.lock().expect("execution id lock") =
+            Some(snapshot.execution_id);
+        *self.seen_parent_execution_id.lock().expect("parent lock") =
+            Some(snapshot.parent_execution_id);
+        presentation.configure(ToolPresentationHints {
+            mode: ToolPresentationMode::Reference,
+            title: Some("Registered child".to_string()),
+            summary: None,
+        });
+        presentation.add_child(AgentId::new("actual-child"));
+        Ok(SubagentResult {
+            child_agent_id: AgentId::new("actual-child"),
+            status: rcode_protocol::TurnCompletionStatus::Completed,
+            output: "presented resumed output".to_string(),
+            total_usage: TokenUsage::default(),
+        })
     }
 
     fn available_roles(&self) -> Vec<SubagentRoleInfo> {
@@ -369,6 +428,196 @@ async fn spawn_subagent_passes_exact_handle_and_retains_actual_child_reference()
         "expected actual child reference, got {:?}",
         completed[0].references
     );
+}
+
+#[tokio::test]
+async fn resume_subagent_uses_registered_name_at_admission_and_retains_reference() {
+    let temp = TempDir::new().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir(&workspace).expect("workspace dir");
+    let root = Scope::new_root(config_document(section(&workspace)));
+    let spawner = Arc::new(PresentedSpawner::new());
+    let service: Arc<dyn SubagentSpawner> = spawner.clone();
+    root.register_service::<dyn SubagentSpawner>(service)
+        .expect("spawner service");
+    let extension = init(&root).await;
+    common::post_init(&extension, &root).await;
+    let caller = caller(&root);
+
+    let mut started = caller
+        .event_bus()
+        .subscribe_observer(&topics::TOOL_PRESENTATION_STARTED, ScopeFilter::All)
+        .expect("presentation started subscription");
+    let mut completed = caller
+        .event_bus()
+        .subscribe_observer(&topics::TOOL_PRESENTATION_COMPLETED, ScopeFilter::All)
+        .expect("presentation completed subscription");
+
+    let results = execute(
+        &caller,
+        vec![call(
+            "resume-call",
+            "resume_subagent",
+            json!({ "agent_id": "registered-child", "task": "continue the work" }),
+        )],
+    )
+    .await;
+    assert!(!results[0].is_error, "{}", results[0].output);
+    assert!(results[0].output.starts_with("child agent id: actual-child\n"));
+
+    let started = drain(&mut started);
+    let completed = drain(&mut completed);
+    assert_eq!(started.len(), 1);
+    assert_eq!(completed.len(), 1);
+    assert_eq!(started[0].name, "resume_subagent");
+    assert_eq!(started[0].mode, ToolPresentationMode::Reference);
+    assert_eq!(started[0].title, "resume_subagent");
+    assert_eq!(started[0].summary, "running");
+    assert!(started[0].content.is_none());
+    assert_eq!(completed[0].status, ToolPresentationStatus::Succeeded);
+    assert_eq!(completed[0].title, "Registered child");
+    assert_eq!(completed[0].summary, "succeeded");
+    assert!(completed[0].content.is_none());
+    assert!(completed[0].references.iter().any(|reference| matches!(
+        reference,
+        ToolReference::Subagent { child_agent_id }
+            if child_agent_id == &AgentId::new("actual-child")
+    )));
+    assert_eq!(
+        spawner.seen_execution_id.lock().expect("execution id lock").as_deref(),
+        Some(started[0].execution_id.as_str())
+    );
+    assert_eq!(spawner.resume_presented_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(spawner.resume_plain_calls.load(Ordering::SeqCst), 0);
+    let resume = spawner.last_resume.lock().expect("resume lock").clone().expect("resume");
+    assert_eq!(resume.agent_id, AgentId::new("registered-child"));
+    assert_eq!(resume.task.as_deref(), Some("continue the work"));
+}
+
+#[tokio::test]
+async fn child_launch_presentation_titles_use_trimmed_name_only_for_new_launches() {
+    let temp = TempDir::new().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir(&workspace).expect("workspace dir");
+    let root = Scope::new_root(config_document(section_with(
+        &workspace,
+        json!({ "enable_custom_subagent": true }),
+    )));
+    let spawner = Arc::new(PresentedSpawner::new());
+    let service: Arc<dyn SubagentSpawner> = spawner.clone();
+    root.register_service::<dyn SubagentSpawner>(service)
+        .expect("spawner service");
+    let extension = init(&root).await;
+    common::post_init(&extension, &root).await;
+
+    let registry = common::registry(&root);
+    for tool_name in ["spawn_subagent", "spawn_custom_subagent"] {
+        let definition = registry
+            .get(tool_name)
+            .expect("visible subagent tool")
+            .definition();
+        let name_parameter = definition
+            .parameters
+            .iter()
+            .find(|parameter| parameter.name == "name")
+            .expect("name parameter");
+        assert!(!name_parameter.required, "{tool_name}");
+        assert_eq!(name_parameter.param_type, ParamType::String, "{tool_name}");
+        assert!(
+            definition
+                .raw_json_schema
+                .as_ref()
+                .expect("subagent JSON Schema")["properties"]
+                .get("name")
+                .is_some(),
+            "{tool_name}"
+        );
+    }
+
+    let caller = caller(&root);
+    let mut started = caller
+        .event_bus()
+        .subscribe_observer(&topics::TOOL_PRESENTATION_STARTED, ScopeFilter::All)
+        .expect("presentation started subscription");
+
+    let cases = [
+        (
+            "spawn-named",
+            "spawn_subagent",
+            json!({
+                "role": "researcher",
+                "task": "do the work",
+                "name": "  Research child  "
+            }),
+            "Research child",
+        ),
+        (
+            "spawn-blank-name",
+            "spawn_subagent",
+            json!({
+                "role": "researcher",
+                "task": "do the work",
+                "name": " \t "
+            }),
+            "spawn_subagent",
+        ),
+        (
+            "spawn-unnamed",
+            "spawn_subagent",
+            json!({ "role": "researcher", "task": "do the work" }),
+            "spawn_subagent",
+        ),
+        (
+            "custom-named",
+            "spawn_custom_subagent",
+            json!({
+                "task": "do the work",
+                "name": "  Custom child  "
+            }),
+            "Custom child",
+        ),
+        (
+            "custom-blank-name",
+            "spawn_custom_subagent",
+            json!({ "task": "do the work", "name": "\n\t" }),
+            "spawn_custom_subagent",
+        ),
+        (
+            "custom-unnamed",
+            "spawn_custom_subagent",
+            json!({ "task": "do the work" }),
+            "spawn_custom_subagent",
+        ),
+        (
+            "resume-task",
+            "resume_subagent",
+            json!({
+                "agent_id": "registered-child",
+                "task": "replacement task is not a title"
+            }),
+            "resume_subagent",
+        ),
+        (
+            "resume-retry",
+            "resume_subagent",
+            json!({ "agent_id": "registered-child" }),
+            "resume_subagent",
+        ),
+    ];
+
+    for (call_id, tool_name, arguments, expected_title) in cases {
+        let results = execute(&caller, vec![call(call_id, tool_name, arguments)]).await;
+        assert!(!results[0].is_error, "{call_id}: {}", results[0].output);
+        let events = drain(&mut started);
+        assert_eq!(events.len(), 1, "{call_id}");
+        let presentation = &events[0];
+        assert_eq!(presentation.call_id, call_id);
+        assert_eq!(presentation.name, tool_name, "{call_id}");
+        assert_eq!(presentation.mode, ToolPresentationMode::Reference, "{call_id}");
+        assert_eq!(presentation.title, expected_title, "{call_id}");
+        assert_eq!(presentation.summary, "running", "{call_id}");
+        assert!(presentation.content.is_none(), "{call_id}");
+    }
 }
 
 struct BlockingPresentedTool {
@@ -556,7 +805,84 @@ async fn rejected_known_tool_keeps_generic_hints_without_raw_start() {
     assert_eq!(completed.len(), 1);
     assert_eq!(started[0].mode, ToolPresentationMode::Collapsible);
     assert_eq!(started[0].title, "execute_command");
+    assert_eq!(started[0].summary, "running");
     assert_eq!(completed[0].status, ToolPresentationStatus::Failed);
+    assert_eq!(completed[0].title, "execute_command");
+    assert_eq!(completed[0].summary, "failed");
+    assert!(drain(&mut raw_started).is_empty());
+}
+
+#[tokio::test]
+async fn rejected_child_launch_keeps_canonical_title_and_status_summary() {
+    let temp = TempDir::new().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir(&workspace).expect("workspace dir");
+    let root = Scope::new_root(config_document(section(&workspace)));
+    let spawner: Arc<dyn SubagentSpawner> = Arc::new(common::SpawnerMock::default());
+    root.register_service::<dyn SubagentSpawner>(spawner)
+        .expect("spawner service");
+    let extension = init(&root).await;
+    common::post_init(&extension, &root).await;
+    let caller = caller(&root);
+
+    let mut started = caller
+        .event_bus()
+        .subscribe_observer(&topics::TOOL_PRESENTATION_STARTED, ScopeFilter::All)
+        .expect("presentation started subscription");
+    let mut completed = caller
+        .event_bus()
+        .subscribe_observer(&topics::TOOL_PRESENTATION_COMPLETED, ScopeFilter::All)
+        .expect("presentation completed subscription");
+    let mut raw_started = caller
+        .event_bus()
+        .subscribe_observer(&topics::TOOL_CALL_STARTED, ScopeFilter::All)
+        .expect("raw started subscription");
+
+    let results = execute(
+        &caller,
+        vec![
+            call(
+                "rejected-spawn",
+                "spawn_subagent",
+                json!({ "task": "delegate", "name": "Named child" }),
+            ),
+            call("rejected-resume", "resume_subagent", json!({})),
+        ],
+    )
+    .await;
+    assert_eq!(results.len(), 2);
+    assert!(results[0].is_error);
+    assert!(results[0].output.contains("invalid tool arguments"));
+    assert!(results[1].is_error);
+    assert!(results[1].output.contains("invalid tool arguments"));
+
+    let started = drain(&mut started);
+    let completed = drain(&mut completed);
+    assert_eq!(started.len(), 2);
+    assert_eq!(completed.len(), 2);
+    for (call_id, tool_name) in [
+        ("rejected-spawn", "spawn_subagent"),
+        ("rejected-resume", "resume_subagent"),
+    ] {
+        let start = started
+            .iter()
+            .find(|presentation| presentation.call_id == call_id)
+            .expect("started presentation");
+        assert_eq!(start.name, tool_name);
+        assert_eq!(start.title, tool_name);
+        assert_eq!(start.summary, "running");
+        assert_eq!(start.mode, ToolPresentationMode::Collapsible);
+        assert_eq!(start.status, ToolPresentationStatus::Running);
+
+        let done = completed
+            .iter()
+            .find(|presentation| presentation.call_id == call_id)
+            .expect("completed presentation");
+        assert_eq!(done.name, tool_name);
+        assert_eq!(done.title, tool_name);
+        assert_eq!(done.summary, "failed");
+        assert_eq!(done.status, ToolPresentationStatus::Failed);
+    }
     assert!(drain(&mut raw_started).is_empty());
 }
 
@@ -752,6 +1078,69 @@ async fn managed_batch_rejects_unaligned_presentations_before_side_effects() {
         .expect_err("unaligned presentation handles must be rejected");
     assert!(error.to_string().contains("presentation"));
     assert!(drain(&mut requested).is_empty());
+}
+
+#[tokio::test]
+async fn resume_subagent_child_capture_suppresses_reference_body() {
+    let temp = TempDir::new().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir(&workspace).expect("workspace dir");
+    let root = Scope::new_root(config_document(section(&workspace)));
+    let spawner = Arc::new(PresentedSpawner::new());
+    let service: Arc<dyn SubagentSpawner> = spawner.clone();
+    root.register_service::<dyn SubagentSpawner>(service)
+        .expect("spawner service");
+    let extension = init(&root).await;
+    common::post_init(&extension, &root).await;
+    let caller = caller(&root);
+    let sink = Arc::new(ReferenceCaptureSink::default());
+    caller.set_local(
+        &keys::CHILD_DISPLAY_SINK,
+        sink.clone() as Arc<dyn ChildDisplaySink>,
+    );
+
+    let results = execute(
+        &caller,
+        vec![call(
+            "resume-capture",
+            "resume_subagent",
+            json!({ "agent_id": "registered-child" }),
+        )],
+    )
+    .await;
+    assert!(!results[0].is_error, "{}", results[0].output);
+    assert!(
+        results[0].output.contains("presented resumed output"),
+        "actual result must retain the child body: {}",
+        results[0].output
+    );
+
+    let events = sink.0.lock().expect("reference sink lock").clone();
+    assert_eq!(events.len(), 2, "expected start and completion only: {events:?}");
+    match &events[1] {
+        CapturedReferenceEvent::Completed {
+            call_id,
+            output,
+            is_error,
+            presentation,
+        } => {
+            assert_eq!(call_id, "resume-capture");
+            assert!(
+                output.is_empty(),
+                "reference bridge body must not reach capture"
+            );
+            assert!(!is_error);
+            let presentation = presentation.as_ref().expect("completed presentation");
+            assert_eq!(presentation.mode, ToolPresentationMode::Reference);
+            assert!(presentation.content.is_none());
+            assert!(presentation.references.iter().any(|reference| matches!(
+                reference,
+                ToolReference::Subagent { child_agent_id }
+                    if child_agent_id == &AgentId::new("actual-child")
+            )));
+        }
+        other => panic!("expected completed event, got {other:?}"),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

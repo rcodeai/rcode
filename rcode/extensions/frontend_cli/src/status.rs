@@ -203,6 +203,7 @@ mod tests {
                 completed_at_ms: 9876,
                 duration_ms: 42,
                 totals: TurnMetricsTotals::default(),
+                intervals: Vec::new(),
             }),
         };
         let mut items = BTreeMap::new();

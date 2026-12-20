@@ -7,6 +7,7 @@ mod execution_metrics;
 mod lease;
 mod memory;
 mod prompt_cache;
+mod recovery;
 mod runtime;
 mod settlement;
 mod subagent;
@@ -241,7 +242,9 @@ impl Extension for AgentRuntimeExtension {
                 IngressStep::Command(None) => break Ok(()),
                 IngressStep::Mailbox(GatedIngress::Event(envelope, admission)) => {
                     // The admission guard spans routing so the final drain waits for it.
-                    runtime.route_mailbox((*envelope.payload).clone());
+                    if let Err(error) = runtime.route_mailbox((*envelope.payload).clone()).await {
+                        tracing::error!(%error, "agent mailbox routing failed");
+                    }
                     drop(admission);
                 }
                 IngressStep::Turn(GatedIngress::Event(envelope, admission)) => {
@@ -836,7 +839,6 @@ mod tests {
                         name: None,
                         role: None,
                         task: "child task".to_string(),
-                        resume_agent_id: None,
                         context_mode: ContextMode::Isolated,
                         system_prompt_override: None,
                         provider_override: None,

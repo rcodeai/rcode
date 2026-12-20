@@ -3,10 +3,10 @@
 //! Spec: PROTO-API-06, PROTO-API-12, PROTO-DEC-03
 
 use crate::{
-    child_history_prefix, AgentId, ContextMode, DialogMessage, ModelSpec, SessionId, SessionMeta,
-    SessionPromptCache, ThinkingLevel, TokenMeasurements, TokenUsage, ToolPresentationDetail,
-    ToolPresentationPage, TurnCompletionStatus, TurnId, SubagentSummary, SubagentView,
-    TurnDisplayAnchor, WorkspacePolicy,
+    child_history_prefix, AgentId, AgentRecovery, ContextMode, DialogMessage, ModelSpec, SessionId,
+    SessionMeta, SessionPromptCache, ThinkingLevel, TokenMeasurements, TokenUsage,
+    ToolPresentationDetail, ToolPresentationPage, TurnCompletionStatus, TurnId, SubagentSummary,
+    SubagentView, TurnDisplayAnchor, WorkspacePolicy,
 };
 use crate::{OperationContext, OperationResult, TurnCompletedEvent};
 use rcode_core::{CoreError, CoreResult, Scope, ScopeId};
@@ -272,6 +272,47 @@ impl TurnMetricsTotals {
 }
 
 
+/// One frozen display interval within a turn execution.
+///
+/// Spec: PROTO-API-06
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnInterval {
+    pub record_id: String,
+    pub index: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_execution_id: Option<String>,
+    pub duration_ms: u64,
+    pub completed_at_ms: u64,
+    pub totals: TurnMetricsTotals,
+}
+
+impl TurnInterval {
+    /// Projects this frozen interval as one standalone turn-metrics view.
+    ///
+    /// The projected record carries no nested intervals; derived fields are recomputed from the
+    /// interval's exclusive totals.
+    ///
+    /// Spec: PROTO-API-06
+    pub fn to_view(
+        &self,
+        agent_id: &AgentId,
+        turn_id: &TurnId,
+        parent_record_id: Option<String>,
+    ) -> TurnMetricsView {
+        TurnMetricsView::from(TurnMetricsRecord {
+            record_id: self.record_id.clone(),
+            parent_record_id,
+            agent_id: agent_id.clone(),
+            turn_id: turn_id.clone(),
+            status: TurnCompletionStatus::Completed,
+            completed_at_ms: self.completed_at_ms,
+            duration_ms: self.duration_ms,
+            totals: self.totals,
+            intervals: Vec::new(),
+        })
+    }
+}
+
 /// Terminal metrics for one root or subagent execution.
 ///
 /// Spec: PROTO-API-06
@@ -285,7 +326,72 @@ pub struct TurnMetricsRecord {
     pub completed_at_ms: u64,
     pub duration_ms: u64,
     pub totals: TurnMetricsTotals,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub intervals: Vec<TurnInterval>,
 }
+
+impl TurnMetricsRecord {
+    /// Validates ordered, zero-based display intervals for this exact execution record.
+    ///
+    /// Empty intervals are valid legacy data. Every interval must carry this record's exact
+    /// `record_id` and its contiguous zero-based position as `index`, which also rejects
+    /// duplicate or out-of-order indexes. Present `tool_execution_id` values must be nonblank and
+    /// unique. An interval without a `tool_execution_id` is the final reply and must be last.
+    ///
+    /// Spec: PROTO-API-06
+    pub fn validate_intervals(&self) -> CoreResult<()> {
+        let mut tool_execution_ids = std::collections::HashSet::new();
+        for (position, interval) in self.intervals.iter().enumerate() {
+            if interval.record_id != self.record_id {
+                return Err(CoreError::External {
+                    extension: "rcode-protocol".to_string(),
+                    message: "turn interval record identity does not match its record"
+                        .to_string(),
+                });
+            }
+            let expected = u32::try_from(position).map_err(|_| CoreError::External {
+                extension: "rcode-protocol".to_string(),
+                message: "turn interval count exceeds the supported range".to_string(),
+            })?;
+            if interval.index != expected {
+                return Err(CoreError::External {
+                    extension: "rcode-protocol".to_string(),
+                    message: "turn intervals must be ordered with unique contiguous zero-based indexes"
+                        .to_string(),
+                });
+            }
+            let is_last = position + 1 == self.intervals.len();
+            match &interval.tool_execution_id {
+                None if !is_last => {
+                    return Err(CoreError::External {
+                        extension: "rcode-protocol".to_string(),
+                        message: "a turn interval without a tool execution must be the last interval"
+                            .to_string(),
+                    });
+                }
+                None => {}
+                Some(tool_execution_id) if tool_execution_id.trim().is_empty() => {
+                    return Err(CoreError::External {
+                        extension: "rcode-protocol".to_string(),
+                        message: "turn interval tool execution identity must not be blank"
+                            .to_string(),
+                    });
+                }
+                Some(tool_execution_id) => {
+                    if !tool_execution_ids.insert(tool_execution_id.as_str()) {
+                        return Err(CoreError::External {
+                            extension: "rcode-protocol".to_string(),
+                            message: "turn interval tool execution identities must be unique"
+                                .to_string(),
+                        });
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 /// One execution record with its optional exact input-plus-output token total.
 ///
 /// Spec: PROTO-API-06
@@ -296,6 +402,40 @@ pub struct TurnMetricsView {
     pub record: TurnMetricsRecord,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub total_tokens: Option<u64>,
+}
+
+impl TurnMetricsView {
+    /// Selects one frozen display interval and recomputes derived fields.
+    ///
+    /// `interval_index == None` selects the latest interval, or projects the whole execution for
+    /// legacy rows with no intervals. An explicit index selects only that zero-based interval and
+    /// is unavailable on legacy rows. Malformed intervals yield `None` rather than falling back to
+    /// whole-turn totals. The returned view carries no nested intervals.
+    ///
+    /// Spec: PROTO-API-06
+    pub fn select_interval(&self, interval_index: Option<u32>) -> Option<Self> {
+        if self.record.intervals.is_empty() {
+            return interval_index.is_none().then(|| Self::from(self.record.clone()));
+        }
+        if self.record.validate_intervals().is_err() {
+            return None;
+        }
+        let interval = match interval_index {
+            None => self.record.intervals.last()?,
+            Some(index) => self
+                .record
+                .intervals
+                .get(usize::try_from(index).ok()?)
+                .filter(|interval| interval.index == index)?,
+        };
+        let mut view = interval.to_view(
+            &self.record.agent_id,
+            &self.record.turn_id,
+            self.record.parent_record_id.clone(),
+        );
+        view.record.status = self.record.status;
+        Some(view)
+    }
 }
 
 impl From<TurnMetricsRecord> for TurnMetricsView {
@@ -580,6 +720,23 @@ pub trait SessionLease: Send + Sync {
     ) -> CoreResult<bool> {
         Ok(false)
     }
+    /// Loads per-agent recovery evidence; absent and unsupported both return `Ok(None)`. Recovery
+    /// is not authority: callers re-check ownership and current authorization on resume or retry.
+    ///
+    /// Spec: PROTO-API-06
+    async fn load_agent_recovery(&self, _agent_id: &AgentId) -> CoreResult<Option<AgentRecovery>> {
+        Ok(None)
+    }
+    /// Atomically replaces one validated per-agent recovery record; `false` means unsupported.
+    ///
+    /// Spec: PROTO-API-06
+    async fn store_agent_recovery(
+        &self,
+        _agent_id: &AgentId,
+        _recovery: &AgentRecovery,
+    ) -> CoreResult<bool> {
+        Ok(false)
+    }
     /// Explicitly ends the lease: flushes and releases the exclusive lease, discards any cached
     /// writer state for the session, and returns cleanup errors. Idempotent; a second call returns
     /// `Ok(())`. Dropping the last handle releases the lease synchronously without an asynchronous
@@ -737,6 +894,24 @@ pub trait SessionController: Send + Sync {
         input: String,
         source_frontend: String,
     ) -> CoreResult<OperationResult<TurnCompletedEvent>>;
+    /// Explicitly retries only the latest proven interrupted request of an idle live session,
+    /// without appending new input. Uses the same direct submission correlation, lifecycle,
+    /// operation and result as `submit_turn_and_wait`; never creates, attaches, or queues behind
+    /// other work. Default reports unsupported.
+    ///
+    /// Spec: PROTO-API-06
+    async fn retry_turn(
+        &self,
+        _operation: OperationContext,
+        _session_id: &SessionId,
+        _turn_id: TurnId,
+        _source_frontend: String,
+    ) -> CoreResult<OperationResult<TurnCompletedEvent>> {
+        Err(CoreError::External {
+            extension: "session_controller".to_string(),
+            message: "retry_turn is unsupported".to_string(),
+        })
+    }
     /// Loads historical dialog messages for the specified session's main agent.
     /// Default returns an empty vector (`PROTO-API-06`).
     async fn load_session_messages(
@@ -773,6 +948,37 @@ pub trait SessionController: Send + Sync {
         _record_ids: &[String],
     ) -> CoreResult<Option<Vec<TurnMetricsView>>> {
         Ok(None)
+    }
+    /// Loads one exact same-session execution status projection for the latest or selected frozen
+    /// display interval. `interval_index` is zero-based; `None` selects the latest interval, or
+    /// the whole-execution projection for legacy rows without intervals. Active snapshots are
+    /// preferred without lease reacquisition; otherwise the exact journal row is projected by
+    /// [`load_turn_metrics_by_record_ids`](Self::load_turn_metrics_by_record_ids). Legacy rows
+    /// accept only an absent index. `None` means unsupported, absent, or not exactly one matching
+    /// record.
+    ///
+    /// Spec: PROTO-API-06
+    async fn load_turn_status(
+        &self,
+        session_id: &SessionId,
+        record_id: &str,
+        interval_index: Option<u32>,
+    ) -> CoreResult<Option<TurnMetricsView>> {
+        let record_ids = [record_id.to_string()];
+        let Some(mut views) = self
+            .load_turn_metrics_by_record_ids(session_id, &record_ids)
+            .await?
+        else {
+            return Ok(None);
+        };
+        if views.len() != 1 {
+            return Ok(None);
+        }
+        let view = views.remove(0);
+        if view.record.record_id != record_id {
+            return Ok(None);
+        }
+        Ok(view.select_interval(interval_index))
     }
     /// Loads root history plus bounded authenticated registered child final replies.
     /// Supporting implementations accept `max_child_replies` in `0..=2,000` and return an error
@@ -864,9 +1070,6 @@ pub struct SessionReplay {
 pub struct SubagentSpec {
     pub name: Option<String>,
     pub task: String,
-    /// Explicitly continue a registered directly owned child; absent means a new child.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub resume_agent_id: Option<AgentId>,
     pub context_mode: ContextMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,
@@ -881,6 +1084,37 @@ pub struct SubagentSpec {
     pub timeout_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
     pub extra: serde_json::Map<String, Value>,
+}
+
+/// Explicit continuation of one directly owned, registered child conversation.
+///
+/// `allow_builtin` and `allow_custom` are calling-bridge limits sampled at admission, never
+/// persisted authority. Omission of `task` requests the same explicit interrupted-request retry
+/// contract as root `retry_turn`; a supplied task continues the existing conversation.
+///
+/// Spec: PROTO-API-06
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubagentResume {
+    pub agent_id: AgentId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<String>,
+    pub allow_builtin: bool,
+    pub allow_custom: bool,
+}
+
+impl SubagentResume {
+    /// Whether the bridge limits permit resuming a child with the original launch kind.
+    ///
+    /// `Direct` requires both bridge limits to be false so only direct service admission can
+    /// continue a direct launch; `Root` is never resumable.
+    pub fn allows_launch_kind(&self, kind: crate::AgentLaunchKind) -> bool {
+        match kind {
+            crate::AgentLaunchKind::Builtin => self.allow_builtin,
+            crate::AgentLaunchKind::Custom => self.allow_custom,
+            crate::AgentLaunchKind::Direct => !self.allow_builtin && !self.allow_custom,
+            crate::AgentLaunchKind::Root => false,
+        }
+    }
 }
 
 /// Immutable identity and provenance for one child conversation in its parent's session.
@@ -976,6 +1210,87 @@ pub trait SubagentSpawner: Send + Sync {
         _presentation: crate::ToolPresentationHandle,
     ) -> CoreResult<SubagentResult> {
         self.run_subagent(parent_scope, captured_policy, spec).await
+    }
+    /// Runs a new child launched by the built-in `spawn_subagent` tool bridge.
+    ///
+    /// The default delegates unchanged to [`SubagentSpawner::run_subagent`].
+    ///
+    /// Spec: PROTO-API-06
+    async fn run_builtin_subagent(
+        &self,
+        parent_scope: &Scope,
+        captured_policy: Option<&WorkspacePolicy>,
+        spec: SubagentSpec,
+    ) -> CoreResult<SubagentResult> {
+        self.run_subagent(parent_scope, captured_policy, spec).await
+    }
+    /// Presentation-aware built-in subagent launch retaining the same launch kind.
+    ///
+    /// Spec: PROTO-API-06, PROTO-API-13
+    async fn run_builtin_subagent_presented(
+        &self,
+        parent_scope: &Scope,
+        captured_policy: Option<&WorkspacePolicy>,
+        spec: SubagentSpec,
+        presentation: crate::ToolPresentationHandle,
+    ) -> CoreResult<SubagentResult> {
+        self.run_subagent_presented(parent_scope, captured_policy, spec, presentation)
+            .await
+    }
+    /// Runs a new child launched by the custom-model tool bridge.
+    ///
+    /// The default delegates unchanged to [`SubagentSpawner::run_subagent`].
+    ///
+    /// Spec: PROTO-API-06
+    async fn run_custom_subagent(
+        &self,
+        parent_scope: &Scope,
+        captured_policy: Option<&WorkspacePolicy>,
+        spec: SubagentSpec,
+    ) -> CoreResult<SubagentResult> {
+        self.run_subagent(parent_scope, captured_policy, spec).await
+    }
+    /// Presentation-aware custom subagent launch retaining the same launch kind.
+    ///
+    /// Spec: PROTO-API-06, PROTO-API-13
+    async fn run_custom_subagent_presented(
+        &self,
+        parent_scope: &Scope,
+        captured_policy: Option<&WorkspacePolicy>,
+        spec: SubagentSpec,
+        presentation: crate::ToolPresentationHandle,
+    ) -> CoreResult<SubagentResult> {
+        self.run_subagent_presented(parent_scope, captured_policy, spec, presentation)
+            .await
+    }
+    /// Explicitly resumes a directly owned, registered child conversation.
+    ///
+    /// Default reports unsupported.
+    ///
+    /// Spec: PROTO-API-06
+    async fn resume_subagent(
+        &self,
+        _parent_scope: &Scope,
+        _captured_policy: Option<&WorkspacePolicy>,
+        _resume: SubagentResume,
+    ) -> CoreResult<SubagentResult> {
+        Err(CoreError::External {
+            extension: "rcode-protocol".to_string(),
+            message: "resume_subagent is not supported by this subagent spawner".to_string(),
+        })
+    }
+    /// Presentation-aware explicit child resume; default delegates to
+    /// [`SubagentSpawner::resume_subagent`] and ignores the handle.
+    ///
+    /// Spec: PROTO-API-06, PROTO-API-13
+    async fn resume_subagent_presented(
+        &self,
+        parent_scope: &Scope,
+        captured_policy: Option<&WorkspacePolicy>,
+        resume: SubagentResume,
+        _presentation: crate::ToolPresentationHandle,
+    ) -> CoreResult<SubagentResult> {
+        self.resume_subagent(parent_scope, captured_policy, resume).await
     }
     /// Returns the currently available subagent roles and their descriptions.
     ///

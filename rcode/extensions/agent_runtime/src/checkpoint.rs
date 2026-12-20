@@ -9,8 +9,8 @@
 
 use crate::memory::FallbackSessionSnapshot;
 use crate::runtime::{
-    root_agent_id, CapturedMailbox, RuntimeCore, SessionHandle, SessionQuota, TurnJob,
-    WorkerActivity,
+    root_agent_id, CapturedMailbox, RuntimeCore, SessionHandle, SessionHydration, SessionQuota,
+    TurnJob, WorkerActivity,
 };
 use crate::util::lock_or_recover;
 use async_trait::async_trait;
@@ -19,11 +19,10 @@ use rcode_core::{
 };
 use rcode_protocol::keys;
 use rcode_protocol::{
-    ChildConversation,
-    AgentContextState, AgentId, AgentMailbox, AgentMailboxMessage, ArtifactEntry, ArtifactStore,
-    ContextMode, DialogMessage, SessionId, SessionLease, SessionMeta, SessionModelConfig,
-    SessionStore,
-    TurnMetricsRecord,
+    AgentArtifactSnapshot, AgentContextState, AgentHistoryBinding, AgentId, AgentMailbox,
+    AgentMailboxMessage, AgentMailboxSnapshot, AgentRecovery, ArtifactEntry, ArtifactStore,
+    ChildConversation, ContextMode, DialogMessage, SessionId, SessionLease, SessionMeta,
+    SessionModelConfig, SessionStore, TurnMetricsRecord,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -31,7 +30,7 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 
 /// Payload schema version emitted by this participant (`AGT-API-08`).
-pub const AGENT_RUNTIME_CHECKPOINT_SCHEMA_VERSION: u32 = 2;
+pub const AGENT_RUNTIME_CHECKPOINT_SCHEMA_VERSION: u32 = 3;
 
 /// Shared extension runtime slot, resolved after `init`; samples are structural.
 pub(crate) type RuntimeSlot = Arc<Mutex<Option<Arc<RuntimeCore>>>>;
@@ -94,7 +93,7 @@ struct AgentMessagesV1 {
     messages: Vec<DialogMessage>,
 }
 
-/// Current checkpoint payload; v2 adds the ordered fallback turn journal and child conversations.
+/// Version 2 checkpoint payload; adds the ordered fallback turn journal and child conversations.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AgentRuntimeCheckpointV2 {
@@ -125,19 +124,73 @@ struct FallbackSessionV2 {
     child_conversations: Vec<ChildConversation>,
 }
 
-fn upgrade_v1_checkpoint(snapshot: AgentRuntimeCheckpointV1) -> AgentRuntimeCheckpointV2 {
-    AgentRuntimeCheckpointV2 {
+/// Current checkpoint payload; v3 adds per-agent recovery records to each fallback session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AgentRuntimeCheckpointV3 {
+    store_mode: CapturedStoreMode,
+    /// Sorted ascending by `SessionId` and unique.
+    sessions: Vec<LiveSessionV1>,
+    /// `Some` iff `store_mode == Fallback`; the sole owner of fallback state.
+    fallback: Option<FallbackStoreV3>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FallbackStoreV3 {
+    /// Sorted ascending by session ID and unique.
+    sessions: Vec<FallbackSessionV3>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FallbackSessionV3 {
+    meta: SessionMeta,
+    /// Sorted ascending by agent ID and unique.
+    agents: Vec<AgentMessagesV1>,
+    /// Ordered terminal execution journal.
+    turn_metrics: Vec<TurnMetricsRecord>,
+    /// Registered child conversations, in deterministic child-ID order.
+    #[serde(default)]
+    child_conversations: Vec<ChildConversation>,
+    /// Per-agent recovery records in deterministic agent-ID order.
+    recoveries: Vec<AgentRecovery>,
+}
+
+fn upgrade_v1_checkpoint(snapshot: AgentRuntimeCheckpointV1) -> AgentRuntimeCheckpointV3 {
+    AgentRuntimeCheckpointV3 {
         store_mode: snapshot.store_mode,
         sessions: snapshot.sessions,
-        fallback: snapshot.fallback.map(|fallback| FallbackStoreV2 {
+        fallback: snapshot.fallback.map(|fallback| FallbackStoreV3 {
             sessions: fallback
                 .sessions
                 .into_iter()
-                .map(|session| FallbackSessionV2 {
+                .map(|session| FallbackSessionV3 {
                     meta: session.meta,
                     agents: session.agents,
                     turn_metrics: Vec::new(),
                     child_conversations: Vec::new(),
+                    recoveries: Vec::new(),
+                })
+                .collect(),
+        }),
+    }
+}
+
+fn upgrade_v2_checkpoint(snapshot: AgentRuntimeCheckpointV2) -> AgentRuntimeCheckpointV3 {
+    AgentRuntimeCheckpointV3 {
+        store_mode: snapshot.store_mode,
+        sessions: snapshot.sessions,
+        fallback: snapshot.fallback.map(|fallback| FallbackStoreV3 {
+            sessions: fallback
+                .sessions
+                .into_iter()
+                .map(|session| FallbackSessionV3 {
+                    meta: session.meta,
+                    agents: session.agents,
+                    turn_metrics: session.turn_metrics,
+                    child_conversations: session.child_conversations,
+                    recoveries: Vec::new(),
                 })
                 .collect(),
         }),
@@ -146,7 +199,7 @@ fn upgrade_v1_checkpoint(snapshot: AgentRuntimeCheckpointV1) -> AgentRuntimeChec
 
 /// Validated, side-effect-free restore state consumed by `apply_restore`.
 pub(crate) struct PreparedRuntimeRestore {
-    snapshot: AgentRuntimeCheckpointV2,
+    snapshot: AgentRuntimeCheckpointV3,
     fallback_sessions: Vec<FallbackSessionSnapshot>,
 }
 
@@ -184,7 +237,7 @@ impl CheckpointParticipant for AgentRuntimeParticipant {
         schema_version: u32,
         payload: &[u8],
     ) -> CoreResult<PreparedRestore> {
-        if schema_version != 1 && schema_version != AGENT_RUNTIME_CHECKPOINT_SCHEMA_VERSION {
+        if !matches!(schema_version, 1 | 2 | AGENT_RUNTIME_CHECKPOINT_SCHEMA_VERSION) {
             return Err(checkpoint_error(
                 "unsupported agent_runtime checkpoint schema version",
             ));
@@ -461,7 +514,7 @@ impl RuntimeCore {
             ));
         }
 
-        serde_json::to_vec(&AgentRuntimeCheckpointV2 {
+        serde_json::to_vec(&AgentRuntimeCheckpointV3 {
             store_mode,
             sessions: live,
             fallback,
@@ -478,7 +531,7 @@ impl RuntimeCore {
     }
 
     /// Captures the complete fallback store under its process-local leases (`AGT-API-08`).
-    async fn capture_fallback_store(&self) -> CoreResult<FallbackStoreV2> {
+    async fn capture_fallback_store(&self) -> CoreResult<FallbackStoreV3> {
         let store = &self.fallback_store;
         let mut session_ids: Vec<SessionId> = store
             .list_sessions()
@@ -550,11 +603,55 @@ impl RuntimeCore {
                         break 'sessions;
                     }
                 };
-                sessions.push(FallbackSessionV2 {
+                let recovered = match store.recoveries(session_id) {
+                    Ok(recoveries) => recoveries,
+                    Err(error) => {
+                        failure = Some(error);
+                        break 'sessions;
+                    }
+                };
+                let mut recoveries = Vec::with_capacity(recovered.len());
+                let mut artifact_snapshots: HashMap<u64, &[ArtifactEntry]> =
+                    HashMap::with_capacity(recovered.len());
+                let mut invalid_recovery = false;
+                for (agent_id, recovery) in &recovered {
+                    let valid = crate::recovery::validate_agent_recovery(
+                        recovery,
+                        session_id,
+                        agent_id,
+                    )
+                    .and_then(|()| recovery.shared_artifacts.validate())
+                    .and_then(|()| recovery.mailbox.validate());
+                    if valid.is_err() {
+                        failure = Some(checkpoint_error(
+                            "fallback recovery record is invalid for capture",
+                        ));
+                        invalid_recovery = true;
+                        break;
+                    }
+                    let entries = recovery.shared_artifacts.entries.as_slice();
+                    if let Some(previous) =
+                        artifact_snapshots.insert(recovery.shared_artifacts.revision, entries)
+                    {
+                        if previous != entries {
+                            failure = Some(checkpoint_error(
+                                "fallback shared artifact snapshots conflict at the same revision",
+                            ));
+                            invalid_recovery = true;
+                            break;
+                        }
+                    }
+                    recoveries.push(recovery.clone());
+                }
+                if invalid_recovery {
+                    break 'sessions;
+                }
+                sessions.push(FallbackSessionV3 {
                     meta,
                     agents: captured,
                     turn_metrics,
                     child_conversations,
+                    recoveries,
                 });
             }
             // Compare the live handle metadata against the fallback store's own authoritative
@@ -593,7 +690,7 @@ impl RuntimeCore {
         if let Some(error) = failure {
             return Err(error);
         }
-        Ok(FallbackStoreV2 { sessions })
+        Ok(FallbackStoreV3 { sessions })
     }
 
     /// Decodes, validates, and prepares an accepted payload without touching live state or I/O.
@@ -608,8 +705,13 @@ impl RuntimeCore {
                     .map_err(|_| checkpoint_error("invalid agent_runtime checkpoint payload"))?;
                 upgrade_v1_checkpoint(legacy)
             }
+            2 => {
+                let legacy: AgentRuntimeCheckpointV2 = serde_json::from_slice(payload)
+                    .map_err(|_| checkpoint_error("invalid agent_runtime checkpoint payload"))?;
+                upgrade_v2_checkpoint(legacy)
+            }
             AGENT_RUNTIME_CHECKPOINT_SCHEMA_VERSION => {
-                serde_json::from_slice::<AgentRuntimeCheckpointV2>(payload)
+                serde_json::from_slice::<AgentRuntimeCheckpointV3>(payload)
                     .map_err(|_| checkpoint_error("invalid agent_runtime checkpoint payload"))?
             }
             _ => {
@@ -633,6 +735,18 @@ impl RuntimeCore {
                         .collect(),
                     turn_metrics: session.turn_metrics.clone(),
                     child_conversations: session.child_conversations.clone(),
+                    // Memory/fallback restore cannot prove retry freshness across restart:
+                    // preserve the recoverable settings/inbox/artifact state but block retry.
+                    recoveries: session
+                        .recoveries
+                        .iter()
+                        .cloned()
+                        .map(|mut recovery| {
+                            let agent_id = recovery.agent_id.clone();
+                            crate::recovery::invalidate_restored_agent_recovery(&mut recovery);
+                            (agent_id, recovery)
+                        })
+                        .collect(),
                 })
                 .collect(),
             None => Vec::new(),
@@ -786,9 +900,218 @@ impl RuntimeCore {
             ),
             active_children: Mutex::new(HashSet::new()),
             active_turn: Mutex::new(None),
+            hydration: Mutex::new(SessionHydration {
+                pending: true,
+                routed: Vec::new(),
+            }),
         });
         (handle, queue_rx)
     }
+
+    /// Reconciles one restored handle's session-owned artifact store and root inbox from the
+    /// current lease-validated recovery state, once, before routing or execution uses them.
+    ///
+    /// Artifact snapshots merge monotonically: a newer validated session snapshot appends only
+    /// missing versions, an older or equal snapshot never rolls live state back, and conflicting
+    /// snapshots fail closed. Inbox reconciliation keeps the authoritative lease unread entries,
+    /// preserves messages routed while hydration was pending, drops checkpoint entries already
+    /// committed as delivery notices in history, and retains the restored creation capacity.
+    pub(crate) async fn hydrate_restored_session_with_lease(
+        &self,
+        session: &Arc<SessionHandle>,
+        lease: &Arc<dyn SessionLease>,
+    ) -> CoreResult<()> {
+        if !lock_or_recover(&session.hydration).pending {
+            return Ok(());
+        }
+        let root_agent = session.agent_id.clone();
+        let mut records = Vec::new();
+        if let Some(record) =
+            crate::recovery::load_record(lease, &session.session_id, &root_agent).await?
+        {
+            records.push(record);
+        }
+        if let Some(children) = lease.list_child_conversations().await? {
+            for child in children {
+                if child.child_agent_id == root_agent {
+                    continue;
+                }
+                if let Some(record) = crate::recovery::load_record(
+                    lease,
+                    &session.session_id,
+                    &child.child_agent_id,
+                )
+                .await?
+                {
+                    records.push(record);
+                }
+            }
+        }
+        let snapshots: Vec<AgentArtifactSnapshot> = records
+            .iter()
+            .map(|record| record.shared_artifacts.clone())
+            .collect();
+        if let Some(authoritative) =
+            crate::recovery::authoritative_shared_artifacts(snapshots.iter())?
+        {
+            let store = session
+                .scope
+                .get_local(&keys::SHARED_ARTIFACTS)?
+                .ok_or_else(|| checkpoint_error("restored session artifact store is missing"))?;
+            crate::recovery::reconcile_shared_artifacts(&store, &authoritative)?;
+        }
+        let root_record = records
+            .into_iter()
+            .find(|record| record.agent_id == root_agent);
+        match root_record {
+            Some(record) => {
+                let history = lease.load_messages(&root_agent).await?;
+                reconcile_restored_root_inbox(session, &record, &history)?;
+            }
+            None => {
+                let mut hydration = lock_or_recover(&session.hydration);
+                hydration.pending = false;
+                hydration.routed.clear();
+            }
+        }
+        Ok(())
+    }
+}
+
+fn mailbox_signature(message: &AgentMailboxMessage) -> (String, String, String, String) {
+    (
+        message.from.0.clone(),
+        message.to.0.clone(),
+        message.kind.clone(),
+        message.body.clone(),
+    )
+}
+
+fn reconcile_restored_root_inbox(
+    session: &Arc<SessionHandle>,
+    record: &AgentRecovery,
+    history: &[DialogMessage],
+) -> CoreResult<()> {
+    let mut hydration = lock_or_recover(&session.hydration);
+    if !hydration.pending {
+        return Ok(());
+    }
+    reconcile_root_inbox(
+        &session.root_mailbox,
+        session.mailbox_capacity,
+        &record.mailbox,
+        Some(&record.history_binding),
+        history,
+        &hydration.routed,
+        true,
+    )?;
+    hydration.pending = false;
+    hydration.routed.clear();
+    Ok(())
+}
+
+/// Reconciles a live root inbox against a lease-validated recovery record before dispatch.
+pub(crate) fn reconcile_root_inbox_with_record(
+    mailbox: &AgentMailbox,
+    lease_mailbox: &AgentMailboxSnapshot,
+    record_binding: &AgentHistoryBinding,
+    history: &[DialogMessage],
+) -> CoreResult<()> {
+    reconcile_root_inbox(
+        mailbox,
+        mailbox.capacity(),
+        lease_mailbox,
+        Some(record_binding),
+        history,
+        &[],
+        false,
+    )
+}
+
+fn committed_lease_prefix(
+    lease_unread: &[AgentMailboxMessage],
+    record_binding: Option<&AgentHistoryBinding>,
+    history: &[DialogMessage],
+) -> CoreResult<usize> {
+    let Some(binding) = record_binding else {
+        return Ok(0);
+    };
+    let base_count = usize::try_from(binding.message_count)
+        .map_err(|_| checkpoint_error("mailbox delivery baseline is out of range"))?;
+    if history.len() < base_count {
+        return Ok(0);
+    }
+    let base = crate::recovery::history_binding(&history[..base_count])?;
+    if &base != binding {
+        return Ok(0);
+    }
+    let tail = &history[base_count..];
+    if tail.len() > lease_unread.len()
+        || !tail
+            .iter()
+            .zip(lease_unread)
+            .all(|(message, entry)| crate::recovery::mailbox_notice_matches(message, entry))
+    {
+        return Ok(0);
+    }
+    Ok(tail.len())
+}
+
+fn reconcile_root_inbox(
+    mailbox: &AgentMailbox,
+    capacity: usize,
+    lease_mailbox: &AgentMailboxSnapshot,
+    record_binding: Option<&AgentHistoryBinding>,
+    history: &[DialogMessage],
+    routed: &[AgentMailboxMessage],
+    drop_delivered_live: bool,
+) -> CoreResult<()> {
+    lease_mailbox.validate()?;
+    let live = mailbox.snapshot();
+    let committed = committed_lease_prefix(&lease_mailbox.unread, record_binding, history)?;
+    let mut lease_unread = lease_mailbox.unread[committed..].to_vec();
+    let mut lease_counts: HashMap<(String, String, String, String), usize> = HashMap::new();
+    for message in &lease_unread {
+        *lease_counts.entry(mailbox_signature(message)).or_default() += 1;
+    }
+    let mut protected: HashMap<(String, String, String, String), usize> = HashMap::new();
+    for message in routed {
+        *protected.entry(mailbox_signature(message)).or_default() += 1;
+    }
+    let mut unread = std::mem::take(&mut lease_unread);
+    for message in &live.unread {
+        let signature = mailbox_signature(message);
+        if let Some(count) = protected.get_mut(&signature) {
+            if *count > 0 {
+                *count -= 1;
+                unread.push(message.clone());
+                continue;
+            }
+        }
+        if let Some(count) = lease_counts.get_mut(&signature) {
+            if *count > 0 {
+                *count -= 1;
+                continue;
+            }
+        }
+        if drop_delivered_live
+            && history
+                .iter()
+                .any(|committed| crate::recovery::mailbox_notice_matches(committed, message))
+        {
+            continue;
+        }
+        unread.push(message.clone());
+    }
+    if unread.len() > capacity {
+        let drop_count = unread.len() - capacity;
+        unread.drain(..drop_count);
+    }
+    let _ = mailbox.drain_all();
+    for message in unread {
+        let _ = mailbox.push(message);
+    }
+    Ok(())
 }
 
 fn capture_artifacts(handle: &SessionHandle) -> CoreResult<Vec<ArtifactEntry>> {
@@ -809,7 +1132,7 @@ fn checkpoint_error(message: &str) -> CoreError {
 
 // Spec: AGT-API-08, PROTO-API-01
 fn validate_snapshot(
-    snapshot: &AgentRuntimeCheckpointV2,
+    snapshot: &AgentRuntimeCheckpointV3,
     current_mode: CapturedStoreMode,
 ) -> CoreResult<()> {
     if snapshot.store_mode != current_mode {
@@ -958,14 +1281,9 @@ mod tests {
                 }],
             }),
         });
-        assert!(
-            upgraded
-                .fallback
-                .expect("fallback snapshot")
-                .sessions[0]
-                .child_conversations
-                .is_empty()
-        );
+        let upgraded_fallback = upgraded.fallback.expect("fallback snapshot");
+        assert!(upgraded_fallback.sessions[0].child_conversations.is_empty());
+        assert!(upgraded_fallback.sessions[0].recoveries.is_empty());
         runtime.shutdown().await;
     }
 
@@ -987,6 +1305,7 @@ mod tests {
             agents: Vec::new(),
             turn_metrics: Vec::new(),
             child_conversations: vec![child.clone()],
+            recoveries: Vec::new(),
         }]);
         runtime.drain_producers().await.expect("drain producers");
         runtime.drain_observers().await.expect("drain observers");
@@ -1057,6 +1376,399 @@ mod tests {
         legacy_restored.shutdown().await;
     }
 
+    fn test_recovery(session_id: &str, agent_id: &str) -> AgentRecovery {
+        serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "session_id": session_id,
+            "agent_id": agent_id,
+            "launch_kind": "root",
+            "depth": 0,
+            "context_mode": "isolated",
+            "settings": {
+                "system_prompt": "recovery-prompt",
+                "models": {
+                    "candidates": [{"provider": "fake", "model": "m"}]
+                },
+                "request_timeout_ms": 120000,
+                "max_retries": 2,
+                "tool_batch_timeout_ms": 120000
+            },
+            "ceiling": {"max_iterations": 4},
+            "mailbox": {
+                "capacity": 2,
+                "unread": [{
+                    "session_id": session_id,
+                    "from": "old-peer",
+                    "to": agent_id,
+                    "kind": "note",
+                    "body": "old-inbox",
+                }]
+            },
+            "shared_artifacts": {
+                "revision": 1,
+                "entries": [{
+                    "key": "old-artifact",
+                    "author": "old-author",
+                    "content": "old-content",
+                    "created_at_ms": 7,
+                }]
+            },
+            "latest_request_anchor": {
+                "session_id": session_id,
+                "agent_id": agent_id,
+                "turn_id": "turn-1",
+                "record_id": "record-1",
+                "root_record_id": "record-1",
+                "kind": "execution_input",
+            },
+            "history_binding": {
+                "message_count": 1,
+                "digest": "0000000000000000000000000000000000000000000000000000000000000000",
+            },
+            "phase": "model_dispatching",
+            "retry": {"remaining_budget": 2, "remaining_iterations": 4, "eligible": false}
+        }))
+        .expect("decode test recovery fixture")
+    }
+
+    /// `AGT-API-08`, `AGT-ACC-28`: v3 captures fallback recovery records, restore preserves their
+    /// settings/inbox/artifacts but invalidates retry freshness, and the checkpoint's live
+    /// mailbox/shared artifacts stay authoritative over recovery copies.
+    #[tokio::test]
+    async fn v3_fallback_checkpoint_invalidates_recovered_retry_without_overwriting_live_state() {
+        let (runtime, meta) = runtime_with_session().await;
+        let handle = runtime.live_sessions().into_iter().next().expect("live session");
+        let live_artifact = ArtifactEntry {
+            key: "live-artifact".to_string(),
+            author: AgentId::new("live-author"),
+            content: "live-content".to_string(),
+            created_at_ms: 99,
+        };
+        handle
+            .scope
+            .get_local(&keys::SHARED_ARTIFACTS)
+            .expect("artifact lookup")
+            .expect("session artifact store")
+            .append(live_artifact.clone());
+        let live_message = AgentMailboxMessage {
+            session_id: meta.session_id.clone(),
+            from: AgentId::new("live-peer"),
+            to: handle.agent_id.clone(),
+            kind: "note".to_string(),
+            body: "live-inbox".to_string(),
+        };
+        handle.root_mailbox.push(live_message.clone());
+
+        let recovery = test_recovery(&meta.session_id.0, &handle.agent_id.0);
+        assert_eq!(recovery.phase, rcode_protocol::AgentRecoveryPhase::ModelDispatching);
+        runtime.fallback_store.replace_all(vec![FallbackSessionSnapshot {
+            meta: meta.clone(),
+            agents: Vec::new(),
+            turn_metrics: Vec::new(),
+            child_conversations: Vec::new(),
+            recoveries: Vec::new(),
+        }]);
+        let lease = runtime
+            .fallback_store
+            .lease_session(&meta.session_id)
+            .await
+            .expect("lease fallback session for recovery store");
+        assert!(lease
+            .store_agent_recovery(&handle.agent_id, &recovery)
+            .await
+            .expect("store fallback recovery"));
+        let wrong_agent = AgentId::new("s1.agent-0.child-x");
+        assert!(
+            lease
+                .store_agent_recovery(&wrong_agent, &recovery)
+                .await
+                .is_err(),
+            "a recovery record must match the bound agent identity"
+        );
+        assert_eq!(
+            lease
+                .load_agent_recovery(&handle.agent_id)
+                .await
+                .expect("load fallback recovery"),
+            Some(recovery.clone())
+        );
+        assert_eq!(
+            lease
+                .load_agent_recovery(&wrong_agent)
+                .await
+                .expect("missing recovery is not an error"),
+            None
+        );
+        lease
+            .release()
+            .await
+            .expect("release fallback recovery lease");
+        runtime.drain_producers().await.expect("drain producers");
+        runtime.drain_observers().await.expect("drain observers");
+        let payload = runtime.capture_checkpoint().await.expect("capture v3 checkpoint");
+        let value: serde_json::Value = serde_json::from_slice(&payload).expect("payload json");
+        assert_eq!(
+            value["fallback"]["sessions"][0]["recoveries"][0]["agent_id"],
+            serde_json::json!(handle.agent_id.0)
+        );
+
+        let restore_root = Scope::new_root(ConfigDocument::new());
+        let restore_bindings = crate::config_bindings::register(&restore_root)
+            .expect("register checkpoint restore bindings");
+        let restored = RuntimeCore::new_with_bindings(restore_root.clone(), restore_bindings);
+        restored
+            .activate_config(&restore_root.config())
+            .expect("activate checkpoint restore runtime");
+        let prepared = restored
+            .prepare_checkpoint_restore(&payload, AGENT_RUNTIME_CHECKPOINT_SCHEMA_VERSION)
+            .expect("prepare v3 restore");
+        restored
+            .apply_checkpoint_restore(prepared)
+            .expect("apply v3 restore");
+
+        let restored_handle = restored
+            .live_sessions()
+            .into_iter()
+            .next()
+            .expect("restored live session");
+        let restored_artifacts = restored_handle
+            .scope
+            .get_local(&keys::SHARED_ARTIFACTS)
+            .expect("restored artifact lookup")
+            .expect("restored session artifact store");
+        assert_eq!(
+            restored_artifacts.snapshot(),
+            vec![live_artifact],
+            "a recovery copy must not overwrite the checkpoint's live shared artifacts"
+        );
+        assert_eq!(
+            restored_handle.root_mailbox.drain_all(),
+            vec![live_message],
+            "a recovery copy must not overwrite the checkpoint's live root mailbox"
+        );
+
+        let lease = restored
+            .fallback_store
+            .lease_session(&meta.session_id)
+            .await
+            .expect("lease restored fallback session");
+        let loaded = lease
+            .load_agent_recovery(&handle.agent_id)
+            .await
+            .expect("load restored recovery")
+            .expect("restored recovery is present");
+        assert!(!loaded.retry.eligible);
+        assert_eq!(
+            loaded.retry.block_reason,
+            Some(rcode_protocol::AgentRetryBlockReason::UnverifiedFreshness)
+        );
+        assert_eq!(loaded.phase, rcode_protocol::AgentRecoveryPhase::Idle);
+        assert_eq!(loaded.settings, recovery.settings);
+        assert_eq!(loaded.ceiling, recovery.ceiling);
+        assert_eq!(loaded.mailbox, recovery.mailbox);
+        assert_eq!(loaded.shared_artifacts, recovery.shared_artifacts);
+        assert_eq!(loaded.history_binding, recovery.history_binding);
+        assert_eq!(loaded.latest_request_anchor, recovery.latest_request_anchor);
+        lease.release().await.expect("release restored lease");
+        runtime.shutdown().await;
+        restored.shutdown().await;
+    }
+
+    /// `AGT-API-05`, `AGT-API-08`: routing to a restored session reconciles its root inbox and
+    /// session artifact store from the current lease-validated recovery state before delivery.
+    #[tokio::test]
+    async fn restored_session_routing_reconciles_inbox_and_artifacts_from_lease() {
+        let (runtime, meta) = runtime_with_session().await;
+        let handle = runtime
+            .live_sessions()
+            .into_iter()
+            .next()
+            .expect("live session");
+        let root_agent = handle.agent_id.clone();
+        let old_artifact = ArtifactEntry {
+            key: "old-artifact".to_string(),
+            author: AgentId::new("old-author"),
+            content: "old-content".to_string(),
+            created_at_ms: 7,
+        };
+        handle
+            .scope
+            .get_local(&keys::SHARED_ARTIFACTS)
+            .expect("artifact lookup")
+            .expect("session artifact store")
+            .append(old_artifact.clone());
+        let old_message = AgentMailboxMessage {
+            session_id: meta.session_id.clone(),
+            from: AgentId::new("old-peer"),
+            to: root_agent.clone(),
+            kind: "note".to_string(),
+            body: "old-inbox".to_string(),
+        };
+        handle.root_mailbox.push(old_message.clone());
+        let lease = runtime
+            .fallback_store
+            .lease_session(&meta.session_id)
+            .await
+            .expect("lease history");
+        let mut notice = DialogMessage::system(old_message.body.clone(), 3);
+        notice
+            .extra
+            .insert("mailbox_from".to_string(), old_message.from.0.clone().into());
+        notice
+            .extra
+            .insert("mailbox_kind".to_string(), old_message.kind.clone().into());
+        notice
+            .extra
+            .insert("mailbox_to".to_string(), old_message.to.0.clone().into());
+        lease
+            .append_message(&root_agent, notice)
+            .await
+            .expect("commit old notice");
+        lease.release().await.expect("release history lease");
+        runtime.drain_producers().await.expect("drain producers");
+        runtime.drain_observers().await.expect("drain observers");
+        let payload = runtime
+            .capture_checkpoint()
+            .await
+            .expect("capture checkpoint with old live state");
+
+        let restore_root = Scope::new_root(ConfigDocument::new());
+        let restore_bindings = crate::config_bindings::register(&restore_root)
+            .expect("register restore bindings");
+        let restored = RuntimeCore::new_with_bindings(restore_root.clone(), restore_bindings);
+        restored
+            .activate_config(&restore_root.config())
+            .expect("activate restore runtime");
+        let prepared = restored
+            .prepare_checkpoint_restore(&payload, AGENT_RUNTIME_CHECKPOINT_SCHEMA_VERSION)
+            .expect("prepare restore");
+        restored
+            .apply_checkpoint_restore(prepared)
+            .expect("apply restore");
+        let restored_handle = restored
+            .live_sessions()
+            .into_iter()
+            .next()
+            .expect("restored session");
+
+        // Simulate lease-validated progress beyond the checkpoint: the old notice was committed
+        // and a new inbox entry plus a newer artifact version were recorded.
+        let new_message = AgentMailboxMessage {
+            session_id: meta.session_id.clone(),
+            from: AgentId::new("new-peer"),
+            to: root_agent.clone(),
+            kind: "note".to_string(),
+            body: "new-inbox".to_string(),
+        };
+        let new_artifact = ArtifactEntry {
+            key: "z-new-artifact".to_string(),
+            author: AgentId::new("new-author"),
+            content: "new-content".to_string(),
+            created_at_ms: 9,
+        };
+        let mut recovery = test_recovery(&meta.session_id.0, &root_agent.0);
+        recovery.mailbox = AgentMailboxSnapshot {
+            capacity: 4,
+            unread: vec![new_message.clone()],
+        };
+        recovery.shared_artifacts = AgentArtifactSnapshot {
+            revision: 2,
+            entries: vec![old_artifact.clone(), new_artifact.clone()],
+        };
+        let lease = restored
+            .fallback_store
+            .lease_session(&meta.session_id)
+            .await
+            .expect("lease progressed recovery store");
+        assert!(lease
+            .store_agent_recovery(&root_agent, &recovery)
+            .await
+            .expect("store progressed recovery"));
+        lease.release().await.expect("release progressed recovery lease");
+
+        let routed = AgentMailboxMessage {
+            session_id: meta.session_id.clone(),
+            from: AgentId::new("routed-peer"),
+            to: root_agent.clone(),
+            kind: "note".to_string(),
+            body: "routed-after-restore".to_string(),
+        };
+        restored
+            .route_mailbox(routed.clone())
+            .await
+            .expect("route mailbox after restore");
+        assert_eq!(
+            restored_handle.root_mailbox.snapshot().unread,
+            vec![new_message, routed],
+            "old committed notice is dropped and lease state precedes the newly routed message"
+        );
+        assert_eq!(
+            restored_handle.root_mailbox.snapshot().capacity,
+            restored_handle.mailbox_capacity,
+            "reconciliation retains the restored creation capacity"
+        );
+        assert_eq!(
+            restored_handle
+                .scope
+                .get_local(&keys::SHARED_ARTIFACTS)
+                .expect("restored artifact lookup")
+                .expect("restored artifact store")
+                .snapshot(),
+            vec![old_artifact, new_artifact],
+            "session artifacts advance from the authoritative snapshot without rollback"
+        );
+        runtime.shutdown().await;
+        restored.shutdown().await;
+    }
+
+    /// `AGT-API-05`, `PROTO-API-06`: retry inbox reconciliation drops notices already committed
+    /// after the recorded baseline and keeps live arrivals routed since the barrier.
+    #[test]
+    fn retry_inbox_reconciliation_drops_committed_tail_and_keeps_live_arrivals() {
+        let session_id = SessionId::new("s-retry-inbox");
+        let agent_id = AgentId::new("s-retry-inbox.agent-0");
+        let first = AgentMailboxMessage {
+            session_id: session_id.clone(),
+            from: AgentId::new("peer"),
+            to: agent_id.clone(),
+            kind: "note".to_string(),
+            body: "one".to_string(),
+        };
+        let second = AgentMailboxMessage {
+            body: "two".to_string(),
+            ..first.clone()
+        };
+        let routed = AgentMailboxMessage {
+            body: "routed".to_string(),
+            ..first.clone()
+        };
+        let mut notice = DialogMessage::system(first.body.clone(), 4);
+        notice
+            .extra
+            .insert("mailbox_from".to_string(), first.from.0.clone().into());
+        notice
+            .extra
+            .insert("mailbox_kind".to_string(), first.kind.clone().into());
+        notice
+            .extra
+            .insert("mailbox_to".to_string(), first.to.0.clone().into());
+        let binding = crate::recovery::history_binding(&[]).expect("empty history binding");
+        let history = vec![notice];
+        let mailbox = AgentMailbox::new(4);
+        mailbox.push(routed.clone());
+        reconcile_root_inbox_with_record(
+            &mailbox,
+            &AgentMailboxSnapshot {
+                capacity: 4,
+                unread: vec![first, second.clone()],
+            },
+            &binding,
+            &history,
+        )
+        .expect("reconcile retry inbox");
+        assert_eq!(mailbox.snapshot().unread, vec![second, routed]);
+    }
+
     /// `AGT-ACC-13`: the fallback store owns an authoritative metadata copy; a diverged live
     /// handle fails capture while fallback leases are retained.
     #[tokio::test]
@@ -1069,6 +1781,7 @@ mod tests {
             agents: Vec::new(),
             turn_metrics: Vec::new(),
             child_conversations: Vec::new(),
+            recoveries: Vec::new(),
         }]);
         runtime.drain_producers().await.expect("drain producers");
         runtime.drain_observers().await.expect("drain observers");
@@ -1107,7 +1820,7 @@ mod tests {
     }
 }
 
-fn validate_fallback(fallback: &FallbackStoreV2) -> CoreResult<()> {
+fn validate_fallback(fallback: &FallbackStoreV3) -> CoreResult<()> {
     for pair in fallback.sessions.windows(2) {
         if pair[0].meta.session_id.0 >= pair[1].meta.session_id.0 {
             return Err(checkpoint_error(
@@ -1179,10 +1892,53 @@ fn validate_fallback(fallback: &FallbackStoreV2) -> CoreResult<()> {
         }
         let mut record_ids = HashSet::with_capacity(session.turn_metrics.len());
         for record in &session.turn_metrics {
+            record.validate_intervals().map_err(|_| {
+                checkpoint_error("restored fallback turn metrics intervals are invalid")
+            })?;
             if !record_ids.insert(record.record_id.as_str()) {
                 return Err(checkpoint_error(
                     "restored fallback turn metrics contain duplicate record IDs",
                 ));
+            }
+        }
+        for pair in session.recoveries.windows(2) {
+            if pair[0].agent_id.0 >= pair[1].agent_id.0 {
+                return Err(checkpoint_error(
+                    "restored fallback recovery records must be sorted by unique agent ID",
+                ));
+            }
+        }
+        let mut artifact_snapshots: HashMap<u64, &[ArtifactEntry]> =
+            HashMap::with_capacity(session.recoveries.len());
+        for recovery in &session.recoveries {
+            if recovery.agent_id.0.is_empty() || recovery.session_id.0.is_empty() {
+                return Err(checkpoint_error(
+                    "restored fallback recovery identity is invalid",
+                ));
+            }
+            crate::recovery::validate_agent_recovery(
+                recovery,
+                &session.meta.session_id,
+                &recovery.agent_id,
+            )
+            .map_err(|_| {
+                checkpoint_error("restored fallback recovery record is invalid")
+            })?;
+            recovery.shared_artifacts.validate().map_err(|_| {
+                checkpoint_error("restored fallback shared artifact snapshot is invalid")
+            })?;
+            recovery.mailbox.validate().map_err(|_| {
+                checkpoint_error("restored fallback mailbox snapshot is invalid")
+            })?;
+            let entries = recovery.shared_artifacts.entries.as_slice();
+            if let Some(previous) =
+                artifact_snapshots.insert(recovery.shared_artifacts.revision, entries)
+            {
+                if previous != entries {
+                    return Err(checkpoint_error(
+                        "restored fallback shared artifact snapshots conflict at the same revision",
+                    ));
+                }
             }
         }
     }

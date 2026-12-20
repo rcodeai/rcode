@@ -86,7 +86,7 @@ impl SubagentInspection {
                     presentation,
                 } => {
                     if let Some(presentation) = valid_presentation(presentation.as_ref()) {
-                        append_inspected_tool_presentation(&mut transcript, presentation);
+                        append_inspected_tool_presentation(&mut transcript, presentation, true);
                     } else if presentation.is_none() && transcript.show_tool_output {
                         let notice = crate::display::tool_started_notice(name);
                         push_inspector_tool_transcript(
@@ -106,7 +106,7 @@ impl SubagentInspection {
                     presentation,
                 } => {
                     if let Some(presentation) = valid_presentation(presentation.as_ref()) {
-                        append_inspected_tool_presentation(&mut transcript, presentation);
+                        append_inspected_tool_presentation(&mut transcript, presentation, true);
                     } else if presentation.is_none() && transcript.show_tool_output {
                         push_inspector_tool_transcript(
                             &mut transcript,
@@ -134,7 +134,7 @@ impl SubagentInspection {
                     ..
                 } => {
                     if let Some(presentation) = valid_presentation(presentation.as_ref()) {
-                        append_inspected_tool_presentation(&mut transcript, presentation);
+                        append_inspected_tool_presentation(&mut transcript, presentation, true);
                     } else if presentation.is_none() {
                         if let Some((kind, notice)) = crate::display::tool_completed_notice(
                             name,
@@ -240,8 +240,16 @@ impl SubagentInspection {
             .and_then(|summary| summary.role.as_deref())
             .map(safe_status_value)
             .unwrap_or_else(|| Cow::Borrowed("subagent"));
+        let title = self
+            .summary
+            .as_ref()
+            .and_then(|summary| summary.title.as_deref())
+            .and_then(crate::display::single_line_display_text);
         let mut rows = Vec::new();
-        let first = format!("{} · {}", role, child_id);
+        let first = match title {
+            Some(title) => format!("{title} · {role} · {child_id}"),
+            None => format!("{role} · {child_id}"),
+        };
         rows.extend(wrap_str_words(&first, width).into_iter().map(|row| {
             Line::from(Span::styled(
                 row.to_owned(),
@@ -406,7 +414,12 @@ fn seed_inspected_history(
         for (index, message) in messages.iter().enumerate() {
             let dialog = &dialogs[index];
             let final_anchor = root_finals.get(&index).cloned().or_else(|| {
-                dialog.turn_display_anchor().filter(|anchor| {
+                (dialog.role == rcode_protocol::Role::Assistant
+                    && dialog.tool_calls.is_empty()
+                    && !dialog.content.is_empty())
+                .then(|| dialog.turn_display_anchor())
+                .flatten()
+                .filter(|anchor| {
                     anchor.agent_id == *child_agent_id
                         && valid_child_final_anchor(anchor, session_id)
                 })
@@ -440,7 +453,7 @@ fn append_inspected_message(
         match message.presentation.as_ref() {
             Some(presentation) => {
                 if let Some(presentation) = valid_presentation(Some(presentation)) {
-                    append_inspected_tool_presentation(transcript, presentation);
+                    append_inspected_tool_presentation(transcript, presentation, false);
                 }
             }
             None => {
@@ -449,7 +462,7 @@ fn append_inspected_message(
                         .into_iter()
                         .next()
                 {
-                    append_inspected_tool_presentation(transcript, &presentation);
+                    append_inspected_tool_presentation(transcript, &presentation, false);
                 }
             }
         }
@@ -466,12 +479,14 @@ fn append_inspected_message(
         None,
         transcript.show_tool_output,
         false,
+        &transcript.turn_footer,
     );
 }
 
 fn append_inspected_tool_presentation(
     transcript: &mut TuiModel,
     presentation: &ToolPresentation,
+    live: bool,
 ) -> bool {
     let merged = merge_tool_presentation_in(
         &mut transcript.lines,
@@ -479,6 +494,8 @@ fn append_inspected_tool_presentation(
         presentation,
         transcript.show_tool_output,
         false,
+        live,
+        &transcript.turn_footer,
     );
     if merged {
         finish_transcript_block(
@@ -504,6 +521,7 @@ fn new_child_transcript(parent: &TuiModel) -> Box<TuiModel> {
     transcript.notification_grouping = parent.notification_grouping;
     transcript.hidden_notifications.clone_from(&parent.hidden_notifications);
     transcript.turn_footer.clone_from(&parent.turn_footer);
+    transcript.tool_spinner_frame = parent.tool_spinner_frame;
     transcript
 }
 fn push_inspector_tool_transcript(
@@ -734,6 +752,12 @@ fn inspected_final_anchor(
     session_id: &SessionId,
     child_agent_id: &AgentId,
 ) -> Option<TurnDisplayAnchor> {
+    if message.role != rcode_protocol::Role::Assistant
+        || !message.tool_calls.is_empty()
+        || message.content.is_empty()
+    {
+        return None;
+    }
     let anchor = message.turn_display_anchor()?;
     (valid_root_final_anchor(&anchor, session_id)
         || (anchor.agent_id == *child_agent_id && valid_child_final_anchor(&anchor, session_id)))
