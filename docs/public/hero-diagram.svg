@@ -40,7 +40,7 @@
 
   <!-- CLI invocation line -->
   <text x="52" y="92" fill="#fb923c" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700">$</text>
-  <text x="64" y="92" fill="#f5ede8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.2">cargo run --manifest-path presets/chatbot/Cargo.toml</text>
+  <text x="64" y="92" fill="#f5ede8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.2">cargo rcode-preset run chatbot</text>
   <text x="52" y="111" fill="#a89386" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10">✓ restored checkpoint gen-04 · 8 official extensions active</text>
   <!-- Connector lines from frontends -> core -> storage/providers -->
   <path d="M126 168 L175 186" stroke="url(#copperLine)" stroke-width="1.6" stroke-dasharray="4 3"/>

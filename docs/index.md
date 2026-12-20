@@ -44,7 +44,7 @@ features:
   <div class="rcode-section-header">
     <span class="rcode-section-kicker">Quick Start</span>
     <h2 class="rcode-section-title">From zero to your first session in two steps</h2>
-    <p class="rcode-section-desc">Add a provider to <code>~/.rcode/shared/config.toml</code> (Unix: <code>$HOME/.rcode/shared/config.toml</code>; Windows: <code>%USERPROFILE%\.rcode\shared\config.toml</code>), export your API key, and launch from <code>rcode/</code>. If the default file is missing and no explicit selector is set, <code>rcode-chatbot</code> or <code>rcode-daemon</code> creates parent directories and a comment-only starter at startup; add a provider to that file before using an LLM. If home lookup or creation fails, startup warns and continues without a config file using preset/built-in defaults. Set <code>RCODE_CONFIG</code> to override the default path.</p>
+    <p class="rcode-section-desc">Add a provider to <code>~/.rcode/shared/config.toml</code> (Unix: <code>$HOME/.rcode/shared/config.toml</code>; Windows: <code>%USERPROFILE%\.rcode\shared\config.toml</code>), export your API key, and launch from the repository root using <code>cargo rcode-preset</code>. If the default file is missing and no explicit selector is set, <code>rcode-chatbot</code> or <code>rcode-daemon</code> creates parent directories and a comment-only starter at startup; add a provider to that file before using an LLM. If home lookup or creation fails, startup warns and continues without a config file using preset/built-in defaults. Set <code>RCODE_CONFIG</code> to override the default path.</p>
   </div>
 
   <div class="rcode-quickstart-grid">
@@ -70,14 +70,16 @@ kind = "openai"
       </div>
 
 ```sh
-cd rcode
 export OPENAI_API_KEY="sk-..."
 
-# Line-oriented CLI (default)
-cargo run --release --manifest-path presets/chatbot/Cargo.toml
+# Run from the repository root (line-oriented CLI by default; release profile)
+cargo rcode-preset run chatbot
 
 # Full-screen TUI (activates automatically on a TTY)
-cargo run --release --manifest-path presets/chatbot/Cargo.toml --features tui
+cargo rcode-preset run chatbot --features tui
+
+# Direct stock build without local composition
+cargo run --release --manifest-path rcode/presets/chatbot/Cargo.toml
 ```
 
   </div>

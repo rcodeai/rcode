@@ -34,13 +34,14 @@ When `rcode-chatbot` or `rcode-daemon` starts without a higher-priority path sel
 kind = "openai"
 ```
 
-Then run the chatbot from the repository root:
+Then run the chatbot from the repository root using the repository-root Cargo aliases (do not `cd rcode` first):
 
 ```sh
-cd rcode
 export OPENAI_API_KEY="sk-..."
-cargo run --release --manifest-path presets/chatbot/Cargo.toml
+cargo rcode-preset run chatbot
 ```
+
+`cargo rcode-preset <command> <preset>` supports `build`, `run`, `check`, `test`, `clippy`, `doc`, `tree`, and `clean`. It composes local `user_extensions/` crates into a generated variant under `rcode/presets/.local/<preset>/` with an independent Cargo lockfile; a missing local lock is seeded once from the source preset lock when present, and an existing local lock is never refreshed from the source preset lock. Direct stock builds remain available with `cargo run --release --manifest-path rcode/presets/chatbot/Cargo.toml` (add `--features tui` for the TUI). `cargo rcode-preset build` and `run` default to `--release`; pass `--dev` before `--` for the dev profile (equivalent to Cargo's standard `--profile dev`; artifacts remain under `target/debug`). Explicit Cargo `--release`, `-r`, or `--profile` selections are honored (do not combine `--dev` with another profile). Arguments after `--` are never profile selectors. Direct stock Cargo commands and `cargo rcode-<command>` workspace aliases do not inject a profile and remain unchanged. Repository-root workspace aliases such as `cargo rcode-test` and `cargo rcode-build` target `rcode/Cargo.toml` and preserve Cargo options. See the [development guide](docs/developer/development.md) for commands and stock versus local test semantics.
 
 ## Configuration Editor
 

@@ -5,10 +5,19 @@ edition = "2021"
 rust-version.workspace = true
 description = "Build-script discovery and registration code generation for rcode extensions"
 
+[features]
+compose = ["dep:toml_edit"]
+
 [dependencies]
 cargo_metadata = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
+toml_edit = { workspace = true, features = ["parse", "display"], optional = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+
+[[bin]]
+name = "cargo-rcode"
+path = "src/bin/cargo-rcode/main.rs"
+required-features = ["compose"]

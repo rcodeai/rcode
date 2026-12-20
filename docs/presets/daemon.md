@@ -9,12 +9,19 @@ description: Configure and call the rcode-daemon JSON-RPC service.
 
 ## Build and run
 
-Run Cargo from `rcode/`:
+Run Cargo from the repository root using the root-only repository aliases (do not `cd rcode` first). `cargo rcode-preset` composes local `user_extensions/*` into a generated variant and forwards the invocation working directory and arguments:
 
 ```sh
-cd rcode
-cargo run --release --manifest-path presets/daemon/Cargo.toml
+cargo rcode-preset run daemon
 ```
+
+A direct stock build without local composition remains available:
+
+```sh
+cargo run --release --manifest-path rcode/presets/daemon/Cargo.toml
+```
+
+For `cargo rcode-preset build` and `run`, the default is `--release`; pass `--dev` before `--` for the dev profile (equivalent to Cargo's standard `--profile dev`; artifacts remain under `target/debug`). Explicit Cargo `--release`, `-r`, or `--profile` selections are honored, and combining `--dev` with another profile is rejected. Arguments after `--` are never profile selectors. Direct stock commands do not inject a profile.
 
 The default configuration file is `~/.rcode/shared/config.toml` (`$HOME/.rcode/shared/config.toml` on Unix; `%USERPROFILE%\.rcode\shared\config.toml` on Windows). If it is missing and no explicit path selector is set, startup creates the parent directories and a comment-only starter without overwriting an existing file. If home lookup or creation fails, startup logs a warning and continues without a config file using preset/built-in defaults. `RCODE_CONFIG` is the highest-priority selector and overrides the default; a missing file selected explicitly (including via `RCODE__CONFIG_LOADER__PATH` or preset-supplied `config_loader.path`) fails startup rather than being created. See the [configuration overview](/configuration/) for the complete selector order.
 

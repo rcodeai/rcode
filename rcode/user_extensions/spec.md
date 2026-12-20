@@ -51,6 +51,8 @@ my-guard-hook = { path = "../../user_extensions/my_guard_hook" }
 
 Running `cargo build --release` triggers `rcode-build` to discover `[package.metadata.rcode]` and statically link the extension into the binary with zero edits to upstream Rust source files (`DIR-INV-03`, `DIR-INV-04`). To use an extension as the checkpoint provider, explicitly select it in the composition instead of the default backend (`PRE-INV-02`, `CTR-INV-08`).
 
+From the repository root, `cargo rcode-preset` also supports local composition (`BLD-API-03`). Inclusion makes a crate a direct dependency, not an authorized replacement for the selected checkpoint backend (`CTR-INV-11`).
+
 ## Child Entry Requirements
 
 - **`UEXT-INV-01` (Crate Root Layout)**: Each user extension in this repository MUST reside at `user_extensions/<name>/` and contain `Cargo.toml`, `spec.md`, `tasks.md`, `README.md`, and `src/lib.rs` at the crate root.

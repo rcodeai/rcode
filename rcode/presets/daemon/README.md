@@ -57,8 +57,11 @@ model.catalog.refresh
 vault.key_file_fallback
 ```
 
-From the repository root, run the standalone binary build in `rcode/presets/daemon/`:
+From the repository root, build a local composition variant or the direct stock preset:
 
 ```sh
-cargo build --release
+cargo rcode-preset build daemon
+cargo build --release --manifest-path rcode/presets/daemon/Cargo.toml
 ```
+
+`cargo rcode-preset build` and `run` default to `--release`; pass `--dev` before `--` for the dev profile (equivalent to Cargo's standard `--profile dev`; artifacts remain under `target/debug`). Explicit Cargo `--release`, `-r`, or `--profile` selections are honored (do not combine `--dev` with another profile), and arguments after `--` are never profile selectors. Direct stock commands do not inject a profile.

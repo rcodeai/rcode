@@ -19,10 +19,17 @@ A clean natural or graceful shutdown commits one checkpoint generation, and star
 
 Add an auto-discoverable extension crate under `[dependencies]` in `Cargo.toml`. `rcode-build` discovers it when generating the registry, so composing extensions does not require Rust source edits in `src/main.rs`. Add `rcode-config-command` if the composition needs the shared `/config` command; it can show owner-attested defaults without a Loader, while other `/config` operations require `rcode-config-loader`. If the optional command extension is absent, the frontend does not synthesize `/config`.
 
-## Build
+## Build and test
 
-From the repository root, run the standalone release build in `rcode/presets/minimal/`:
+From the repository root:
 
 ```sh
-cargo build --release
+cargo rcode-preset build minimal
+cargo rcode-preset test minimal
+
+# Direct stock build/test (no local composition)
+cargo build --release --manifest-path rcode/presets/minimal/Cargo.toml
+cargo test --manifest-path rcode/presets/minimal/Cargo.toml
 ```
+
+The stock `minimal` preset has an empty generated extension registry; `cargo rcode-preset test minimal` runs against the actual local composition, so that stock assertion can fail when local user extensions are present and is never silently skipped. `cargo rcode-preset build` and `run` default to `--release`; pass `--dev` before `--` for the dev profile (equivalent to Cargo's standard `--profile dev`; artifacts remain under `target/debug`), or explicit Cargo `--release`, `-r`, or `--profile` selections are honored (do not combine `--dev` with another profile). Arguments after `--` are never profile selectors.

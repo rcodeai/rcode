@@ -85,10 +85,18 @@ vault.key_file_fallback
 
 ## Build
 
-From this directory, build the default binary with:
+From the repository root, build a local composition variant (includes local `user_extensions/*`):
 
 ```sh
-cargo build --release
+cargo rcode-preset build chatbot
+cargo rcode-preset build chatbot --features tui
 ```
 
-To build with the full-screen TUI feature, add `--features tui`.
+Direct stock builds without local composition remain available:
+
+```sh
+cargo build --release --manifest-path rcode/presets/chatbot/Cargo.toml
+cargo build --release --manifest-path rcode/presets/chatbot/Cargo.toml --features tui
+```
+
+`cargo rcode-preset build` and `run` default to `--release`; pass `--dev` before `--` for the dev profile (equivalent to Cargo's standard `--profile dev`; artifacts remain under `target/debug`). Explicit Cargo `--release`, `-r`, or `--profile` selections are honored (do not combine `--dev` with another profile), and arguments after `--` are never profile selectors. Direct stock commands do not inject a profile.

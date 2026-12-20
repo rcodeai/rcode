@@ -6,7 +6,7 @@
 
 ## Purpose
 
-`rcode-build` (`build_support/`) is a lightweight build-dependency crate invoked from `presets/<name>/build.rs` (or any user binary crate's `build.rs`). It discovers statically linked extension crates via Cargo metadata (`[package.metadata.rcode]`) and generates deterministic Rust registration code (`include!`), fulfilling zero-modification user extensibility and cross-platform static compilation without Cargo dependency cycles (`DIR-INV-03`, `DIR-INV-04`, `ARCH-INV-02`, `ARCH-DEC-02`).
+The `rcode-build` library (`build_support/`) is a lightweight build-dependency crate invoked from `presets/<name>/build.rs` (or any user binary crate's `build.rs`). It discovers statically linked extension crates via Cargo metadata (`[package.metadata.rcode]`) and generates deterministic Rust registration code (`include!`), fulfilling zero-modification user extensibility and cross-platform static compilation without Cargo dependency cycles (`DIR-INV-03`, `DIR-INV-04`, `ARCH-INV-02`, `ARCH-DEC-02`). The opt-in `cargo rcode-preset` binary prepares a local composition before dependency resolution (`BLD-API-03`).
 
 ## Responsibilities
 
@@ -72,6 +72,12 @@ pub fn build_generated_registry() -> rcode_core::CoreResult<rcode_core::Extensio
 }
 ```
 
+### `BLD-API-03` — Local composition command
+
+From the repository root, `cargo rcode-preset <command> <preset> [Cargo options] [-- arguments]` supports `build`, `run`, `check`, `test`, `clippy`, `doc`, `tree` and `clean`. Select an immediate authored preset by name, including custom standalone single-binary presets (`PRE-INV-01`). Forward arguments, working directory, diagnostics and child exit status. The generated manifest and lockfile are fixed; reject attempts to override either before the program separator. Use Cargo defaults for dependency resolution. `--offline`, `--locked` and `--frozen` after the preset constrain the inner Cargo invocation, not the workspace alias bootstrap, which may update the workspace lock. For `build` and `run` only, default to `--release`. The helper consumes `--dev` before `--` to select the dev profile. Honor explicit Cargo `--release`, `-r` or `--profile` selections without injecting a second profile. Reject `--dev` combined with another profile selection. Arguments after `--` are never profile selectors.
+
+Repository-root `cargo rcode-<command>` aliases target the source workspace (`rcode/Cargo.toml`) instead of generating a composition: `build`, `check`, `test`, `fmt`, `clippy`, `doc`, `tree`, `clean`. They preserve Cargo options.
+
 ### Invariants
 
 - **`BLD-INV-01` (Deterministic Output)**: Discovered extensions are sorted lexicographically by resolved Rust crate identifier before code emission so builds are reproducible across platforms.
@@ -79,17 +85,20 @@ pub fn build_generated_registry() -> rcode_core::CoreResult<rcode_core::Extensio
 - **`BLD-INV-03` (Zero-Extension Safety)**: Presets with zero included extension dependencies (such as `presets/minimal/`) emit a valid `build_generated_registry()` returning an empty `ExtensionRegistry` with zero compiler warnings.
 - **`BLD-INV-04` (Invalid Metadata Rejection & Cache Correctness)**: Malformed `[package.metadata.rcode]` (e.g., invalid Rust identifier path in `entry`) MUST fail the build with a clear diagnostic naming the offending package. Every inspected direct dependency's `Cargo.toml` (`manifest_path`) MUST be emitted via `cargo:rerun-if-changed` so local metadata edits never use stale generated code.
 
+- **`BLD-INV-05` (Local dependency composition)**: On every invocation, deterministically enumerate direct `user_extensions/` child crates declaring `[package.metadata.rcode]`, excluding `starter_template`. Add them as normal direct path dependencies by package name. Preserve existing equivalent dependencies and their options; reject ambiguous names, collisions, malformed inputs and unsupported layouts with actionable diagnostics. Never silently replace a provider. Rebuild from the source manifest so removed local extensions disappear. Preserve package, feature, target and dependency semantics, rebase relative paths and reuse the source binary and build script. Only write generated project files under `presets/.local/<preset>/`, with an independent Cargo lockfile. Never modify an authored preset. Guard against traversal, overlapping generation and partial manifest publication. Registry discovery remains unchanged. Initialize a missing local lock from the source preset lock if present; never refresh an existing local lock from the source. Let Cargo enforce resolution flags against that local copy. Preserve explicit and automatically discovered integration test targets and their options. Tests run against the actual local composition; assumptions about stock-only registration may fail and MUST NOT be silently skipped.
+  - Custom presets follow the single `src/main.rs` and `build.rs` layout of `PRE-INV-01` and `PRE-INV-03` and MUST tolerate relocation. Cargo evaluates the build script working directory and `CARGO_MANIFEST_DIR` against the generated project. Source-relative Rust paths remain relative to the original source files; the command does not mirror package assets.
+
 ## What It MUST NOT Do
 
 - **`BLD-EXC-01`**: MUST NOT be added as a runtime `[dependencies]` entry of `rcode-core`, `rcode-protocol`, or any extension (`ARCH-INV-02`).
-- **`BLD-EXC-02`**: MUST NOT hardcode a list of official extension names or scan arbitrary parent filesystem directories outside Cargo's resolved dependency graph.
+- **`BLD-EXC-02`**: Registry generation MUST NOT hardcode extension names or scan outside the resolved dependency graph. Only `BLD-API-03` enumerates local extensions under `BLD-INV-05` before Cargo resolves the generated composition.
 - **`BLD-EXC-03`**: MUST NOT generate dynamic library loading code or emit non-deterministic timestamps/paths into generated Rust source.
 
 ## Dependencies & Configuration
 
-- **Crate Dependencies**: `cargo_metadata`, `serde`, `serde_json`.
+- **Crate Dependencies**: `cargo_metadata`, `serde`, `serde_json`. The `compose` feature enables the workspace `toml_edit` dependency (parse and display) for the `cargo-rcode` binary only.
 - **Forbidden Dependencies**: Zero dependency on `rcode-core`, `rcode-protocol`, `tokio`, HTTP, or any extension crate.
-- **Configuration**: Reads standard Cargo build-script environment variables (`CARGO_MANIFEST_DIR`, `OUT_DIR`, `CARGO`, `TARGET`, `CARGO_FEATURE_*`) and `[package.metadata.rcode]` from resolved dependency manifests.
+- **Configuration**: The registry generator reads standard Cargo build-script environment variables (`CARGO_MANIFEST_DIR`, `OUT_DIR`, `CARGO`, `TARGET`, `CARGO_FEATURE_*`) and `[package.metadata.rcode]` from resolved dependency manifests. The workspace Cargo alias enables `compose` for `BLD-API-03`.
 
 ## Acceptance / Verification
 
@@ -97,9 +106,12 @@ pub fn build_generated_registry() -> rcode_core::CoreResult<rcode_core::Extensio
 - **`BLD-ACC-02`**: Unit tests verify invalid `entry` paths in `[package.metadata.rcode]` return a clear error naming the package, and that `cargo:rerun-if-changed` includes each direct dependency's `manifest_path`.
 - **`BLD-ACC-03`**: Thin offline temp-dir integration test builds a fixture binary crate depending on local path, renamed, and optional feature-gated mock extension crates (testing both default features and `--features`) and verifies `build_generated_registry()` registers exactly the active set without modifying any other crate.
 
+- **`BLD-ACC-04`**: Isolated fixtures exercise addition and removal, starter and non-extension exclusion, conflicts, deterministic paths, stock and custom entrypoints, release defaults, explicit dev and Cargo profiles, option and program argument forwarding, test target discovery, independent lock initialization and reuse and unchanged source presets.
+
 ## Decisions
 
 | ID | Choice | Rejected Alternatives | Rationale |
 | :--- | :--- | :--- | :--- |
 | `BLD-DEC-01` | Use `cargo_metadata` inspecting `[package.metadata.rcode]` on direct dependencies of the binary crate | Walk `extensions/` and `user_extensions/` folders; `inventory` linker sections | Works identically for workspace crates, out-of-repo path crates, and crates.io packages; avoids linker `--gc-sections` / LTO pitfalls on static musl/Windows builds. |
 | `BLD-DEC-02` | Restrict auto-discovery to direct dependencies of the binary crate | Recursively auto-register transitive dependencies | Gives the binary/preset explicit, predictable control over which extensions are active in its `Cargo.toml`. |
+| `BLD-DEC-03` | Compose only on explicit `cargo rcode-preset` invocation | Implicit scanning on every preset build | Keeps local executable code opt-in and preserves `BLD-DEC-02`. |

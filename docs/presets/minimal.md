@@ -20,6 +20,22 @@ Because there is no configuration loader, this preset does not read the default 
 
 On startup, the preset restores the latest complete checkpoint generation before its normal lifecycle begins. A graceful shutdown commits a new generation. If the checkpoint backend is missing or the newest generation is corrupt or incompatible, startup fails instead of silently continuing with empty state.
 
+## Build and test
+
+From the repository root:
+
+```sh
+# Local composition (includes local user_extensions/*)
+cargo rcode-preset build minimal
+cargo rcode-preset test minimal
+
+# Direct stock build/test (no local composition)
+cargo build --release --manifest-path rcode/presets/minimal/Cargo.toml
+cargo test --manifest-path rcode/presets/minimal/Cargo.toml
+```
+
+The stock `minimal` preset has an empty generated extension registry, and its stock test asserts that. A local variant composes every local `user_extensions/*` crate that declares `[package.metadata.rcode]`; therefore `cargo rcode-preset test minimal` runs that test against the actual local composition and can fail when user extensions are present. Stock-only assumptions are never silently skipped; use the direct stock commands when you need the empty-registry guarantee. `cargo rcode-preset build` and `run` default to `--release`; `--dev` before `--` selects the dev profile (equivalent to Cargo's standard `--profile dev`; artifacts remain under `target/debug`), explicit Cargo `--release`, `-r`, or `--profile` selections are honored, combining `--dev` with another profile is rejected, and arguments after `--` are never profile selectors. Direct stock commands are unchanged.
+
 ## Use it as a custom binary template
 
 Copy [`rcode/presets/minimal/`](https://github.com/rcodeai/rcode/tree/main/rcode/presets/minimal/) into your project, then add the extension crates you want as normal dependencies under `[dependencies]` in the copied `Cargo.toml`. The template's build script discovers active direct normal extension dependencies that declare `[package.metadata.rcode]` at build time, so adding one does not require editing `src/main.rs` just to register it. Discovery registers an extension but does not select a checkpoint backend; a custom composition must still explicitly select exactly one backend.

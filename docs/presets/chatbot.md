@@ -9,18 +9,24 @@ description: Build and use rcode-chatbot in line-oriented CLI or full-screen TUI
 
 ## Build and run
 
-Run Cargo from `rcode/`. The default command builds and starts the line-oriented CLI:
+Run Cargo from the repository root using the root-only repository aliases (do not `cd rcode` first). `cargo rcode-preset` composes local `user_extensions/*` into a generated variant, forwards the invocation working directory and arguments, and uses an independent local lockfile:
 
 ```sh
-cd rcode
-cargo run --release --manifest-path presets/chatbot/Cargo.toml
+# Line-oriented CLI (default)
+cargo rcode-preset run chatbot
+
+# Optional TUI support
+cargo rcode-preset run chatbot --features tui
 ```
 
-To compile with the optional TUI support:
+Direct stock builds without local composition remain available:
 
 ```sh
-cargo run --release --manifest-path presets/chatbot/Cargo.toml --features tui
+cargo run --release --manifest-path rcode/presets/chatbot/Cargo.toml
+cargo run --release --manifest-path rcode/presets/chatbot/Cargo.toml --features tui
 ```
+
+For `cargo rcode-preset build` and `run`, the default is `--release`; pass `--dev` before `--` for the dev profile (equivalent to Cargo's standard `--profile dev`; artifacts remain under `target/debug`). Explicit Cargo `--release`, `-r`, or `--profile` selections are honored, and combining `--dev` with another profile is rejected. Arguments after `--` are never profile selectors. Direct stock commands do not inject a profile.
 
 The binary does not accept runtime flags or subcommands. It reads the selected TOML file and structured environment variables; by default, the file is `~/.rcode/shared/config.toml` (`$HOME/.rcode/shared/config.toml` on Unix; `%USERPROFILE%\.rcode\shared\config.toml` on Windows). If this default is missing and no higher-priority selector is set, startup creates its parent directories and a comment-only starter. If home lookup or creation fails, startup logs a warning and continues without a config file using preset/built-in defaults. `RCODE_CONFIG` has highest selector priority, followed by `RCODE__CONFIG_LOADER__PATH` and preset-supplied `config_loader.path`; explicit selections do not auto-create missing files and fail startup if absent. See [LLM provider settings](/configuration/llm-providers) and [CLI frontend settings](/configuration/frontend-cli) for the settings used by this preset.
 

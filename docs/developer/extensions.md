@@ -37,17 +37,26 @@ The table lists 11 official first-party extension crates. Every `Engine` composi
 2. Copy [`rcode/user_extensions/starter_template/`](https://github.com/rcodeai/rcode/tree/main/rcode/user_extensions/starter_template/) (see its [README](https://github.com/rcodeai/rcode/blob/main/rcode/user_extensions/starter_template/README.md)):
 
    ```sh
-   cd rcode
-   cp -R user_extensions/starter_template user_extensions/my_extension
+   cp -R rcode/user_extensions/starter_template rcode/user_extensions/my_extension
    ```
 
-3. In `user_extensions/my_extension/Cargo.toml`, keep `[package.metadata.rcode] entry = "create_extension"` and export:
+3. In `rcode/user_extensions/my_extension/Cargo.toml`, keep `[package.metadata.rcode] entry = "create_extension"` and export:
 
    ```rust
    pub fn create_extension() -> CoreResult<Arc<dyn Extension>>
    ```
 
-4. From `rcode/`, copy a standalone preset, such as `presets/minimal/` (see the [minimal template guide](/presets/minimal)) or `presets/chatbot/`, to `presets/my_preset/`. Add the extension crate as a normal dependency under `[dependencies]` in `presets/my_preset/Cargo.toml`. `rcode-build` discovers and links it automatically; discovery registers it but does not select a checkpoint backend.
+4. From the repository root, copy a standalone preset, such as `rcode/presets/minimal/` (see the [minimal template guide](/presets/minimal)) or `rcode/presets/chatbot/`, to `rcode/presets/my_preset/`. Add the extension crate as a normal dependency under `[dependencies]` in `rcode/presets/my_preset/Cargo.toml`. `rcode-build` discovers and links it automatically; discovery registers it but does not select a checkpoint backend.
+
+## Local composition with `cargo rcode-preset`
+
+From the repository root, `cargo rcode-preset <command> <preset> [Cargo options] [-- arguments]` supports `build`, `run`, `check`, `test`, `clippy`, `doc`, `tree`, and `clean` (`BLD-API-03`). For `build` and `run` only, the helper defaults to `--release`; pass `--dev` before `--` for the dev profile (equivalent to Cargo's standard `--profile dev`; artifacts remain under `target/debug`), while explicit Cargo `--release`, `-r`, or `--profile` selections are honored without injecting a second profile, and `--dev` combined with another profile is rejected. Arguments after `--` are never profile selectors. Other `cargo rcode-preset` commands, direct stock Cargo commands, and `cargo rcode-<command>` workspace aliases do not inject a profile and remain unchanged. The aliases are root-only and must be invoked from the repository root; the command forwards the working directory, arguments, diagnostics, and child exit status. Repository-root `cargo rcode-<command>` aliases target the source workspace (`rcode/Cargo.toml`) instead of generating a composition: `build`, `check`, `test`, `fmt`, `clippy`, `doc`, `tree`, and `clean`. They preserve Cargo options.
+
+Each `cargo rcode-preset` invocation deterministically enumerates direct `user_extensions/` child crates that declare `[package.metadata.rcode]`, excluding the copyable `starter_template`, and adds them as normal direct path dependencies by package name (`BLD-INV-05`). Existing equivalent dependencies and options are preserved; ambiguous names, collisions, malformed metadata, and unsupported layouts produce actionable diagnostics and never silently replace a provider. A removed local extension disappears on the next invocation. Inclusion is discovery only: it does not authorize replacing the composition-selected checkpoint backend (`CTR-INV-11`), and the generated manifest is fixed (`--manifest-path` cannot be overridden before the `--` program separator).
+
+Local extensions are trusted native code compiled into the binary. The generated project is written under `rcode/presets/.local/<preset>/` with an independent Cargo lockfile; authored presets and their lockfiles remain unchanged (`PRE-INV-06`). A missing local lock is initialized from the source preset lock when present, and an existing local lock is never refreshed from the source preset lock. Cargo options after the preset (`--offline`, `--locked`, `--frozen`, features, target) constrain only the inner Cargo invocation and apply to that local copy; the workspace alias bootstrap runs first and may update `rcode/Cargo.lock`.
+
+Stock `cargo build`, `cargo run`, and `cargo test` commands with `--manifest-path rcode/presets/<preset>/Cargo.toml` are unchanged: a direct stock preset build discovers only the dependencies declared in its own manifest, and the stock preset guarantees (including `minimal`'s empty discovery set) apply to those direct builds. Local-variant tests (`cargo rcode-preset test <preset>`) run against the actual local composition, preserve explicit and automatically discovered integration test targets and their options, and never silently skip stock-only assertions; for example, `minimal`'s empty-registry test can fail when local user extensions are present. Custom presets passed to `cargo rcode-preset` must be compatible with the standalone single-entry layout (`PRE-INV-01`, `PRE-INV-03`): a standalone binary crate with `[workspace]`, `src/main.rs`, and `build.rs`, not an arbitrary Cargo workspace, and must tolerate relocation. Cargo evaluates the build script working directory and `CARGO_MANIFEST_DIR` against the generated project; source-relative Rust paths remain relative to the original source files, and the command does not mirror package assets.
 
 ## Extension-provided configuration overrides
 

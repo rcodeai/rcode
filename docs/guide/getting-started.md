@@ -7,10 +7,10 @@ description: Install the toolchain, configure an LLM provider, choose a frontend
 
 ## Prerequisites
 
-- **Rust toolchain:** use the `stable` channel, Rust **1.99+**, and edition `2021`, as configured in [`rcode/rust-toolchain.toml`](https://github.com/rcodeai/rcode/blob/main/rcode/rust-toolchain.toml) and [`rcode/Cargo.toml`](https://github.com/rcodeai/rcode/blob/main/rcode/Cargo.toml). Run Cargo and rustup commands from `rcode/` so rustup discovers its `rust-toolchain.toml`. For a standalone preset, pass `--manifest-path` relative to `rcode/`.
+- **Rust toolchain:** use the `stable` channel, Rust **1.99+**, and edition `2021`, as configured in [`rcode/rust-toolchain.toml`](https://github.com/rcodeai/rcode/blob/main/rcode/rust-toolchain.toml) and [`rcode/Cargo.toml`](https://github.com/rcodeai/rcode/blob/main/rcode/Cargo.toml). Run repository-root Cargo aliases (`cargo rcode-preset`, `cargo rcode-<command>`) from the repository root; they are defined in the repository-root `.cargo/config.toml`. Direct stock Cargo commands target `rcode/Cargo.toml` or a preset with `--manifest-path rcode/presets/<preset>/Cargo.toml` from the repository root.
 - **LLM credentials:** when `rcode-chatbot` or `rcode-daemon` invokes an LLM, provide an API key environment variable such as `OPENAI_API_KEY` or `ANTHROPIC_API_KEY`, or configure an `openai_compat` endpoint such as a local server.
 
-> **Offline build note:** `rcode-build` runs `cargo metadata --offline --locked` during preset builds, which inspects `[dev-dependencies]` as well as runtime dependencies. On a fresh Cargo cache, run `cargo fetch --locked --manifest-path <preset>/Cargo.toml` once before `cargo build` or `cargo run` so `Cargo.lock` dependencies (including dev-dependencies) are cached locally before `build.rs` runs. Keep each preset's `Cargo.lock` under `rcode/presets/` up to date when modifying dependencies.
+> **Offline build note:** `rcode-build` runs `cargo metadata --offline --locked` during preset builds, which inspects `[dev-dependencies]` as well as runtime dependencies. On a fresh Cargo cache, run `cargo fetch --locked --manifest-path rcode/presets/<preset>/Cargo.toml` from the repository root once before `cargo build` or `cargo run` so `Cargo.lock` dependencies (including dev-dependencies) are cached locally before `build.rs` runs. Keep each authored preset's `Cargo.lock` under `rcode/presets/` up to date when modifying dependencies. `cargo rcode-preset` variants use an independent lockfile under `rcode/presets/.local/<preset>/`: a missing local lock is initialized from the source preset lock when present, and an existing local lock is never refreshed from the source. Cargo flags such as `--offline`, `--locked`, and `--frozen` after the preset apply to that local copy.
 
 ## Configure `~/.rcode/shared/config.toml`
 
@@ -52,22 +52,26 @@ For file discovery and precedence, see the [configuration overview](/configurati
 
 ## Run `rcode-chatbot`
 
-From the repository root, run the preset commands from `rcode/`:
+From the repository root, use the repository-root Cargo aliases (do not `cd rcode` first). `cargo rcode-preset` forwards the invocation working directory to Cargo and the launched program, so running from the repository root gives the chatbot the repository root as its working directory:
 
 ```sh
-cd rcode
-
 # Populate Cargo's local cache (including dev-dependencies read by rcode-build) on a fresh environment
-cargo fetch --locked --manifest-path presets/chatbot/Cargo.toml
+cargo fetch --locked --manifest-path rcode/presets/chatbot/Cargo.toml
 
 export OPENAI_API_KEY="sk-..."
 
-# Plain line-oriented CLI (default)
-cargo run --release --manifest-path presets/chatbot/Cargo.toml
+# Local composition (includes local user_extensions/*; independent variant lockfile)
+cargo rcode-preset run chatbot
 
 # Opt-in full-screen TUI (activates automatically when stdin and stdout are a TTY)
-cargo run --release --manifest-path presets/chatbot/Cargo.toml --features tui
+cargo rcode-preset run chatbot --features tui
+
+# Direct stock build (authored preset dependencies only, no local composition)
+cargo run --release --manifest-path rcode/presets/chatbot/Cargo.toml
+cargo run --release --manifest-path rcode/presets/chatbot/Cargo.toml --features tui
 ```
+
+`cargo rcode-preset build` and `run` default to the `--release` profile. Use `--dev` before `--` to select the dev profile (equivalent to Cargo's standard `--profile dev`; artifacts remain under `target/debug`); explicit Cargo `--release`, `-r`, or `--profile` selections are honored without injecting another profile, and combining `--dev` with another profile selection is rejected. Arguments after `--` are never profile selectors. Direct stock Cargo commands and `cargo rcode-<command>` workspace aliases do not inject a profile and remain unchanged.
 
 ## Default data locations
 

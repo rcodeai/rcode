@@ -1,0 +1,10 @@
+[alias]
+rcode-preset = "run --quiet --manifest-path rcode/Cargo.toml --package rcode-build --bin cargo-rcode --features compose --"
+rcode-build = "build --manifest-path rcode/Cargo.toml"
+rcode-check = "check --manifest-path rcode/Cargo.toml"
+rcode-test = "test --manifest-path rcode/Cargo.toml"
+rcode-fmt = "fmt --all --manifest-path rcode/Cargo.toml"
+rcode-clippy = "clippy --manifest-path rcode/Cargo.toml"
+rcode-doc = "doc --manifest-path rcode/Cargo.toml"
+rcode-tree = "tree --manifest-path rcode/Cargo.toml"
+rcode-clean = "clean --manifest-path rcode/Cargo.toml"
