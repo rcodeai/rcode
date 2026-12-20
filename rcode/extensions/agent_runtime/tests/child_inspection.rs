@@ -44,6 +44,15 @@ fn display_contents(messages: &[rcode_protocol::SubagentMessage]) -> Vec<String>
         .collect()
 }
 
+fn live_message_contents(live: &[SubagentActivity]) -> Vec<String> {
+    live.iter()
+        .filter_map(|activity| match activity {
+            SubagentActivity::Message(message) => Some(message.content.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
 /// Spec: AGT-API-03, AGT-API-05, PROTO-API-06.
 #[tokio::test]
 async fn controller_inspects_active_child_under_parent_lease_and_isolates_sessions() {
@@ -819,6 +828,315 @@ async fn nested_reference_inspection_never_leaks_child_body_live_or_settled() {
             child_b_json.contains("B secret answer"),
             "explicitly opening child B exposes its own content"
         );
+
+        harness.stop().await;
+    })
+    .await;
+}
+
+/// Spec: AGT-API-03, AGT-API-05, AGT-ACC-28, PROTO-API-06.
+#[tokio::test]
+async fn resumed_child_live_inspection_retains_prior_history_before_quota_wait_and_late_seed() {
+    within(async {
+        let config = AgentRuntimeConfig {
+            default_provider: "fake".to_string(),
+            stream_responses: false,
+            max_concurrent_subagents: 1,
+            ..AgentRuntimeConfig::default()
+        };
+        let holder_entered = Gate::new();
+        let release_holder = Gate::new();
+        let resumed_entered = Gate::new();
+        let release_resumed = Gate::new();
+        let first_child_id = Arc::new(Mutex::new(None::<AgentId>));
+        let provider = FakeProvider::new(
+            "fake",
+            Arc::new({
+                let holder_entered = holder_entered.clone();
+                let release_holder = release_holder.clone();
+                let resumed_entered = resumed_entered.clone();
+                let release_resumed = release_resumed.clone();
+                move |scope: Scope,
+                      request: LlmRequest,
+                      _index: usize|
+                      -> BoxFuture<'static, CoreResult<LlmResponse>> {
+                    let holder_entered = holder_entered.clone();
+                    let release_holder = release_holder.clone();
+                    let resumed_entered = resumed_entered.clone();
+                    let release_resumed = release_resumed.clone();
+                    Box::pin(async move {
+                        let context = scope
+                            .get_inherited(&keys::AGENT_CONTEXT)?
+                            .expect("agent context");
+                        if context.depth == 0 {
+                            if last_is_tool_result(&request) {
+                                Ok(common::text_response("parent done"))
+                            } else if last_user_content(&request) == "parent task" {
+                                Ok(common::tool_response(
+                                    "delegate",
+                                    vec![common::tool_call(
+                                        "delegate-resume",
+                                        "delegate",
+                                        &[],
+                                    )],
+                                ))
+                            } else {
+                                Err(CoreError::Config(format!(
+                                    "unexpected root provider request for {}",
+                                    context.agent_id.0
+                                )))
+                            }
+                        } else if context.depth == 1 {
+                            match last_user_content(&request) {
+                                "child first task" => {
+                                    Ok(common::text_response("child first answer"))
+                                }
+                                "holder task" => {
+                                    holder_entered.open();
+                                    release_holder.wait().await;
+                                    Ok(common::text_response("holder answer"))
+                                }
+                                "resumed child task" => {
+                                    resumed_entered.open();
+                                    release_resumed.wait().await;
+                                    Ok(common::text_response("resumed child answer"))
+                                }
+                                other => Err(CoreError::Config(format!(
+                                    "unexpected child provider request {other:?} for {}",
+                                    context.agent_id.0
+                                ))),
+                            }
+                        } else {
+                            Err(CoreError::Config(format!(
+                                "unexpected provider depth {}",
+                                context.depth
+                            )))
+                        }
+                    })
+                }
+            }),
+        );
+        let executor = FakeExecutor::new(Arc::new({
+            let holder_entered = holder_entered.clone();
+            let first_child_id = Arc::clone(&first_child_id);
+            move |scope: Scope,
+                  _batch_id: String,
+                  calls: Vec<ToolCallRequest>|
+                  -> BoxFuture<'static, CoreResult<Vec<ToolCallResult>>> {
+                let holder_entered = holder_entered.clone();
+                let first_child_id = Arc::clone(&first_child_id);
+                Box::pin(async move {
+                    let spawner = scope.require_service::<dyn SubagentSpawner>()?;
+                    let first = spawner
+                        .run_subagent(
+                            &scope,
+                            None,
+                            subagent_spec("child first task", ContextMode::ForkedSnapshot),
+                        )
+                        .await?;
+                    assert_eq!(first.status, TurnCompletionStatus::Completed);
+                    let child_id = first.child_agent_id.clone();
+                    *first_child_id.lock().unwrap() = Some(child_id.clone());
+
+                    let holder = spawner.run_subagent(
+                        &scope,
+                        None,
+                        subagent_spec("holder task", ContextMode::Isolated),
+                    );
+                    let resume = async {
+                        holder_entered.wait().await;
+                        spawner
+                            .resume_subagent(
+                                &scope,
+                                None,
+                                common::direct_resume(
+                                    child_id.clone(),
+                                    Some("resumed child task"),
+                                ),
+                            )
+                            .await
+                    };
+                    let (holder_result, resumed_result) = tokio::join!(holder, resume);
+                    assert_eq!(
+                        holder_result?.status,
+                        TurnCompletionStatus::Completed,
+                        "quota holder child completes"
+                    );
+                    let resumed = resumed_result?;
+                    assert_eq!(resumed.child_agent_id, child_id);
+                    assert_eq!(resumed.status, TurnCompletionStatus::Completed);
+                    Ok(common::ok_results(&calls))
+                })
+            }
+        }));
+        let store = MemoryStore::new();
+        let harness = Harness::start(&config, {
+            let provider = Arc::clone(&provider);
+            let executor = Arc::clone(&executor);
+            let store = Arc::clone(&store);
+            move |root, providers, _tools| {
+                providers.declare_provider(as_provider(provider));
+                root.register_service::<dyn rcode_protocol::ToolExecutor>(as_executor(executor))
+                    .unwrap();
+                root.register_service::<dyn rcode_protocol::SessionStore>(as_store(store))
+                    .unwrap();
+            }
+        })
+        .await;
+
+        let session = harness.create_session().await;
+        let root_agent = AgentId::new(format!("{}.agent-0", session.session_id.0));
+        store.seed_messages(
+            &session.session_id,
+            &root_agent,
+            vec![
+                DialogMessage::user("earlier parent prompt", 1),
+                DialogMessage::assistant("earlier parent answer", Vec::new(), 2),
+            ],
+        );
+        let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+        harness
+            .submit(&session.session_id, "resume-before-seed", "parent task")
+            .await;
+
+        holder_entered.wait().await;
+        let child_id = first_child_id
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("first child completed before quota contention");
+
+        // Wait for the resumed execution's live display to be published while the only quota
+        // permit is held by the blocking sibling, before any resumed model iteration can run.
+        let waiting_view = {
+            let mut found = None;
+            for _ in 0..100_000 {
+                let listed = harness
+                    .controller
+                    .list_subagents(&session.session_id)
+                    .await
+                    .expect("live child listing while quota is occupied")
+                    .expect("child listing is supported");
+                if listed.iter().any(|summary| {
+                    summary.child_agent_id == child_id
+                        && summary.running
+                        && summary.task_summary.as_deref() == Some("resumed child task")
+                }) {
+                    found = Some(
+                        harness
+                            .controller
+                            .inspect_subagent(&session.session_id, &child_id)
+                            .await
+                            .expect("live resumed child inspection while quota is occupied")
+                            .expect("resumed child exists"),
+                    );
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            found.expect("resumed child publishes its running display before quota admission")
+        };
+        assert!(waiting_view.summary.running);
+        assert_eq!(
+            waiting_view.summary.task_summary.as_deref(),
+            Some("resumed child task")
+        );
+        assert!(
+            !resumed_entered.is_open(),
+            "resumed model iteration must wait behind the occupied quota"
+        );
+        assert!(
+            provider
+                .requests()
+                .iter()
+                .all(|request| last_user_content(request) != "resumed child task"),
+            "resumed provider must not run before quota admission"
+        );
+        let waiting_messages = display_contents(&waiting_view.messages);
+        assert_eq!(
+            waiting_messages,
+            vec![
+                "earlier parent prompt".to_string(),
+                "earlier parent answer".to_string(),
+                "parent task".to_string(),
+                "child first task".to_string(),
+                "child first answer".to_string(),
+            ],
+            "live resumed child must retain the exact ordered prior history before quota admission"
+        );
+        assert!(
+            waiting_view.live.is_empty(),
+            "resumed child has no live activity while its quota wait is held: {:?}",
+            waiting_view.live
+        );
+
+        release_holder.open();
+        resumed_entered.wait().await;
+        let running_view = harness
+            .controller
+            .inspect_subagent(&session.session_id, &child_id)
+            .await
+            .expect("live resumed child inspection after quota release")
+            .expect("resumed child exists");
+        assert!(running_view.summary.running);
+        let running_messages = display_contents(&running_view.messages);
+        let running_live = live_message_contents(&running_view.live);
+        assert_eq!(
+            running_messages, waiting_messages,
+            "late seed must not change the already-seeded prior baseline"
+        );
+        assert_eq!(
+            running_live
+                .iter()
+                .filter(|content| content.as_str() == "resumed child task")
+                .count(),
+            1,
+            "resumed child task must appear exactly once in live activity: {running_live:?}"
+        );
+        assert!(
+            !running_messages
+                .iter()
+                .any(|content| content == "resumed child task"),
+            "resumed child task must not be duplicated into the seeded baseline: {running_messages:?}"
+        );
+
+        release_resumed.open();
+        let completion =
+            Harness::next_completion(&mut completed, &TurnId::new("resume-before-seed")).await;
+        assert_eq!(completion.status, TurnCompletionStatus::Completed);
+        assert_eq!(provider.call_count(), 5);
+        assert_eq!(store.forks().len(), 1, "resume does not fork the child again");
+        assert_eq!(store.lease_session_calls(), 1);
+        assert_eq!(store.lease_releases(), 1);
+        assert_eq!(store.active_lease_count(), 0);
+
+        let settled = harness
+            .controller
+            .inspect_subagent(&session.session_id, &child_id)
+            .await
+            .expect("settled resumed child inspection")
+            .expect("resumed child exists");
+        assert!(!settled.summary.running);
+        assert!(settled.live.is_empty());
+        let settled_contents = display_contents(&settled.messages);
+        for expected in [
+            "earlier parent prompt",
+            "earlier parent answer",
+            "parent task",
+            "child first task",
+            "child first answer",
+            "resumed child task",
+            "resumed child answer",
+        ] {
+            assert_eq!(
+                settled_contents
+                    .iter()
+                    .filter(|content| content.as_str() == expected)
+                    .count(),
+                1,
+                "settled resumed child display omitted or duplicated {expected:?}: {settled_contents:?}"
+            );
+        }
 
         harness.stop().await;
     })

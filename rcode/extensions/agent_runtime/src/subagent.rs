@@ -23,8 +23,8 @@ use rcode_protocol::keys;
 use rcode_protocol::topics;
 use rcode_protocol::{
     validate_tool_history, ActivityStatus, AgentContextState, AgentId, AgentLaunchKind,
-    AgentMailbox, ChildConversation, ChildDisplayEvent, ContextMode,
-    ModelSpec, OperationId, OperationMessage, OperationSource, SessionId, SessionModelConfig,
+    AgentMailbox, ChildConversation, ChildDisplayEvent, ContextMode, DialogMessage, ModelSpec,
+    OperationId, OperationMessage, OperationSource, SessionId, SessionModelConfig,
     SubagentCompletedEvent, SubagentResult, SubagentResultHookPayload, SubagentRoleInfo,
     SubagentResume, SubagentSpawnHookPayload, SubagentSpawner, SubagentSpec, ToolFeedback,
     ToolPresentationHandle, ToolPresentationHints, ToolPresentationStatus, TurnCompletionStatus,
@@ -600,6 +600,7 @@ impl RuntimeCore {
             source,
             record_resume_recency: false,
             restored_artifacts: None,
+            retained_history: None,
             fresh_params: Some(params),
             limits: recovery::EffectiveExecutionLimits::from_config(&config),
             config,
@@ -900,6 +901,7 @@ impl RuntimeCore {
             source,
             record_resume_recency: true,
             restored_artifacts,
+            retained_history: Some(retained_history),
             fresh_params: None,
             config,
         };
@@ -936,6 +938,7 @@ impl RuntimeCore {
             source,
             record_resume_recency,
             restored_artifacts,
+            retained_history,
             fresh_params,
             limits,
             config,
@@ -956,9 +959,10 @@ impl RuntimeCore {
             task.as_deref().map(task_summary),
             turn_id.clone(),
             None,
-            &[],
-            false,
+            retained_history.as_deref().unwrap_or(&[]),
+            retained_history.is_some(),
         );
+        drop(retained_history);
 
         let settlement = parent_scope
             .service::<SettlementRegistry>()
@@ -1355,6 +1359,7 @@ struct ChildRunRequest {
     source: OperationSource,
     record_resume_recency: bool,
     restored_artifacts: Option<Arc<rcode_protocol::ArtifactStore>>,
+    retained_history: Option<Vec<DialogMessage>>,
     fresh_params: Option<ChildLaunchParams>,
     limits: recovery::EffectiveExecutionLimits,
     config: crate::config::AgentRuntimeConfig,
