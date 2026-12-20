@@ -1,12 +1,10 @@
 //! Domain-free, pure configuration value resolution (`CORE-API-11`, `CTR-API-05`).
 //! Resolvers receive caller-supplied facts and raw JSON only; they perform no I/O, ambient
 //! lookup, canonicalization, or raw-document mutation, and errors are value-free.
-
 use crate::error::CoreError;
 use serde_json::Value;
 use std::fmt;
 use std::path::{Path, PathBuf};
-
 /// Immutable ambient facts injected by the owner for one resolution lifetime.
 pub struct ConfigResolutionContext { home_dir: Option<PathBuf> }
 impl ConfigResolutionContext {
@@ -21,7 +19,6 @@ impl fmt::Debug for ConfigResolutionContext {
             .finish()
     }
 }
-
 /// Closed, core-owned failure classes for configuration value resolution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfigValueErrorKind {
@@ -39,13 +36,9 @@ impl ConfigValueErrorKind {
         }
     }
 }
-
 /// Value-free resolution failure: only a static field label and a fixed kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ConfigValueError {
-    field: &'static str,
-    kind: ConfigValueErrorKind,
-}
+pub struct ConfigValueError { field: &'static str, kind: ConfigValueErrorKind }
 impl ConfigValueError {
     pub const fn new(field: &'static str, kind: ConfigValueErrorKind) -> Self { Self { field, kind } }
     pub const fn field(&self) -> &'static str { self.field }
@@ -60,7 +53,6 @@ impl std::error::Error for ConfigValueError {}
 impl From<ConfigValueError> for CoreError {
     fn from(error: ConfigValueError) -> Self { CoreError::Config(error.to_string()) }
 }
-
 /// Whether a path field expands a leading home reference.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PathExpansion { Literal, ExpandHome }
@@ -82,14 +74,12 @@ impl PathResolver {
         });
         if let Some(remainder) = remainder {
             // Repeated leading separators would make `join` replace the home with a rooted path.
-            let remainder = remainder
-                .trim_start_matches(|c| c == '/' || (cfg!(windows) && c == '\\'));
+            let remainder = remainder.trim_start_matches(|c| c == '/' || (cfg!(windows) && c == '\\'));
             return context.home_dir().map(|home| home.join(remainder)).ok_or_else(|| missing(field));
         }
         Ok(PathBuf::from(value))
     }
 }
-
 /// Native unit of a duration configuration field.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DurationUnit { Milliseconds, Seconds, Minutes, Hours, Days }
@@ -121,7 +111,6 @@ impl DurationResolver {
         convert_exact(amount, source_ms, self.integer_unit.factor_ms(), field)
     }
 }
-
 const DURATION_UNITS: &[(&str, u64)] = &[
     ("ms", 1), ("s", 1_000), ("m", 60_000), ("h", 3_600_000), ("d", 86_400_000),
 ];
@@ -156,7 +145,6 @@ impl ByteSizeResolver {
             .map_err(|_| invalid(field, ConfigValueErrorKind::Overflow))
     }
 }
-
 fn invalid(field: &'static str, kind: ConfigValueErrorKind) -> ConfigValueError {
     ConfigValueError::new(field, kind)
 }
@@ -192,7 +180,6 @@ fn convert_exact(amount: u64, source_factor: u64, native_factor: u64, field: &'s
     u64::try_from(scaled / u128::from(native_factor))
         .map_err(|_| invalid(field, ConfigValueErrorKind::Overflow))
 }
-
 /// Capture-free owner function form; the owner supplies a static field label at the call site.
 pub type ConfigResolverFn<T> = fn(
     raw: &Value, field: &'static str, context: &ConfigResolutionContext,

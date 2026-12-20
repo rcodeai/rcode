@@ -11,9 +11,7 @@ use std::sync::{Arc, Mutex};
 /// Payload-erased hook; the concrete `P` is recovered by downcasting at call time.
 trait ErasedHook: Send + Sync {
     fn call<'a>(
-        &'a self,
-        scope: &'a Scope,
-        payload: &'a mut dyn Any,
+        &'a self, scope: &'a Scope, payload: &'a mut dyn Any,
     ) -> BoxFuture<'a, CoreResult<HookOutcome>>;
 }
 struct TypedHook<P: Send + 'static, F> {
@@ -28,9 +26,7 @@ where
         + Send + Sync + 'static,
 {
     fn call<'a>(
-        &'a self,
-        scope: &'a Scope,
-        payload: &'a mut dyn Any,
+        &'a self, scope: &'a Scope, payload: &'a mut dyn Any,
     ) -> BoxFuture<'a, CoreResult<HookOutcome>> {
         match payload.downcast_mut::<P>() {
             Some(payload) => (self.callback)(scope, payload),
@@ -41,34 +37,19 @@ where
         }
     }
 }
-struct Entry {
-    priority: i32,
-    order: u64,
-    hook: Arc<dyn ErasedHook>,
-}
-struct Slot {
-    type_id: TypeId,
-    type_name: &'static str,
-    entries: Vec<Entry>,
-}
+struct Entry { priority: i32, order: u64, hook: Arc<dyn ErasedHook> }
+struct Slot { type_id: TypeId, type_name: &'static str, entries: Vec<Entry> }
 impl Slot {
     fn ensure_payload_type<P: Send + 'static>(&self, hook: &str) -> CoreResult<()> {
-        if self.type_id == TypeId::of::<P>() {
-            return Ok(());
-        }
+        if self.type_id == TypeId::of::<P>() { return Ok(()); }
         Err(CoreError::HookTypeMismatch { hook: hook.to_string(), expected: self.type_name })
     }
 }
 #[derive(Default)]
-struct RegistryInner {
-    slots: HashMap<&'static str, Slot>,
-    next_order: u64,
-}
+struct RegistryInner { slots: HashMap<&'static str, Slot>, next_order: u64 }
 /// Registry of typed async hook chains keyed by `HookKey<P>` (`CORE-API-05`).
 #[derive(Clone)]
-pub struct HookRegistry {
-    inner: Arc<Mutex<RegistryInner>>,
-}
+pub struct HookRegistry { inner: Arc<Mutex<RegistryInner>> }
 impl HookRegistry {
     pub fn new() -> Self {
         Self { inner: Arc::new(Mutex::new(RegistryInner::default())) }
@@ -94,11 +75,11 @@ impl HookRegistry {
                 slot.entries.push(Entry { priority, order, hook });
             }
             None => {
-                let entries = vec![Entry { priority, order, hook }];
-                inner.slots.insert(
-                    key.name(),
-                    Slot { type_id: TypeId::of::<P>(), type_name: type_name::<P>(), entries },
-                );
+                let slot = Slot {
+                    type_id: TypeId::of::<P>(), type_name: type_name::<P>(),
+                    entries: vec![Entry { priority, order, hook }],
+                };
+                inner.slots.insert(key.name(), slot);
             }
         }
         Ok(())
@@ -107,26 +88,19 @@ impl HookRegistry {
     /// This name-based query is conservative across payload types and does not invoke
     /// handlers or reserve the result against later registration.
     pub fn has_handlers<P: Send + 'static>(&self, key: &HookKey<P>) -> bool {
-        let inner = lock_or_recover(&self.inner);
-        inner.slots.contains_key(key.name())
+        lock_or_recover(&self.inner).slots.contains_key(key.name())
     }
     /// Runs every hook registered under `key` against the in-flight payload (`CORE-ACC-02`).
     pub async fn trigger<P: Send + 'static>(
-        &self,
-        key: &HookKey<P>,
-        scope: &Scope,
-        payload: &mut P,
+        &self, key: &HookKey<P>, scope: &Scope, payload: &mut P,
     ) -> CoreResult<HookOutcome> {
         let hooks = {
             let inner = lock_or_recover(&self.inner);
-            let slot = match inner.slots.get(key.name()) {
-                None => return Ok(HookOutcome::Continue),
-                Some(slot) => slot,
+            let Some(slot) = inner.slots.get(key.name()) else {
+                return Ok(HookOutcome::Continue);
             };
             slot.ensure_payload_type::<P>(key.name())?;
-            let mut hooks = slot
-                .entries
-                .iter()
+            let mut hooks = slot.entries.iter()
                 .map(|entry| (entry.priority, entry.order, Arc::clone(&entry.hook)))
                 .collect::<Vec<_>>();
             hooks.sort_by_key(|(priority, order, _)| (*priority, *order));
@@ -138,21 +112,17 @@ impl HookRegistry {
                 HookErrorPolicy::FailFast => match hook.call(scope, erased_payload).await {
                     Ok(HookOutcome::Continue) => {}
                     Ok(HookOutcome::ShortCircuit) => return Ok(HookOutcome::ShortCircuit),
-                    Err(source) => {
-                        return Err(CoreError::HookExecutionFailed {
-                            hook: key.name().to_string(),
-                            source: Box::new(source),
-                        })
-                    }
+                    Err(source) => return Err(CoreError::HookExecutionFailed {
+                        hook: key.name().to_string(),
+                        source: Box::new(source),
+                    }),
                 },
                 HookErrorPolicy::IsolateAndLog => {
                     // Zero-dependency panic isolation around future polling (CORE-API-05).
                     match CatchUnwind::new(hook.call(scope, erased_payload)).await {
                         Ok(Ok(HookOutcome::Continue)) => {}
                         Ok(Ok(HookOutcome::ShortCircuit)) => return Ok(HookOutcome::ShortCircuit),
-                        Ok(Err(error)) => {
-                            tracing::error!(hook = key.name(), %error, "isolated hook error")
-                        }
+                        Ok(Err(error)) => tracing::error!(hook = key.name(), %error, "isolated hook error"),
                         Err(panic) => tracing::error!(
                             hook = key.name(),
                             panic_message = %panic_message(&*panic),

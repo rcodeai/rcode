@@ -45,10 +45,7 @@ pub trait CheckpointParticipant: Send + Sync {
     fn schema_version(&self) -> u32;
     async fn capture(&self, scope: &Scope) -> CoreResult<Vec<u8>>;
     async fn prepare_restore(
-        &self,
-        scope: &Scope,
-        schema_version: u32,
-        payload: &[u8],
+        &self, scope: &Scope, schema_version: u32, payload: &[u8],
     ) -> CoreResult<PreparedRestore>;
     async fn apply_restore(&self, scope: &Scope, prepared: PreparedRestore) -> CoreResult<()>;
 }
@@ -63,11 +60,7 @@ pub enum CheckpointParticipation {
 /// stays open, and `DrainObservers` starts the final internal admission seal/queue fence and
 /// drains remaining consumers/observers before capture.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum QuiescePhase {
-    StopIngress,
-    DrainProducers,
-    DrainObservers,
-}
+pub enum QuiescePhase { StopIngress, DrainProducers, DrainObservers }
 /// A complete, unpublished generation returned by [`CheckpointBackend::stage`].
 #[async_trait]
 pub trait CheckpointStaging: Send + Sync {
@@ -80,57 +73,44 @@ pub trait CheckpointStaging: Send + Sync {
 pub trait CheckpointBackend: Send + Sync {
     async fn load_latest(&self) -> CoreResult<Option<CheckpointData>>;
     async fn stage(
-        &self,
-        data: CheckpointData,
-        expected_participants: &[String],
+        &self, data: CheckpointData, expected_participants: &[String],
         deadline: Option<Instant>,
     ) -> CoreResult<Box<dyn CheckpointStaging>>;
 }
 /// Path-safe participant IDs are `[A-Za-z0-9._-]+`, never `.` or `..`.
 pub(crate) fn participant_id_is_valid(id: &str) -> bool {
-    !id.is_empty()
-        && id != "."
-        && id != ".."
-        && id
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+    !id.is_empty() && id != "." && id != ".."
+        && id.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
 }
 /// Validates format, generation domain, path-safe IDs, and sorted/unique layout.
 pub(crate) fn validate_checkpoint_data(data: &CheckpointData, staging: bool) -> CoreResult<()> {
     if data.format_version != CHECKPOINT_FORMAT_VERSION {
         return Err(CoreError::Checkpoint(format!(
-            "unsupported checkpoint format version: {}",
-            data.format_version
+            "unsupported checkpoint format version: {}", data.format_version
         )));
     }
     if staging && data.generation != 0 {
         return Err(CoreError::Checkpoint("staged checkpoint generation must be zero".into()));
     }
     if !staging && data.generation == 0 {
-        return Err(CoreError::Checkpoint(
-            "loaded checkpoint generation must be at least one".into(),
-        ));
+        return Err(CoreError::Checkpoint("loaded checkpoint generation must be at least one".into()));
     }
     for participant in &data.participants {
         if !participant_id_is_valid(&participant.participant_id) {
             return Err(CoreError::Checkpoint(format!(
-                "checkpoint participant ID is not path-safe: {}",
-                participant.participant_id
+                "checkpoint participant ID is not path-safe: {}", participant.participant_id
             )));
         }
     }
     for pair in data.participants.windows(2) {
         if pair[0].participant_id >= pair[1].participant_id {
-            return Err(CoreError::Checkpoint(
-                "checkpoint participants must be sorted by unique ID".into(),
-            ));
+            return Err(CoreError::Checkpoint("checkpoint participants must be sorted by unique ID".into()));
         }
     }
     Ok(())
 }
 pub(crate) fn participant_set_matches(
-    snapshots: &[ParticipantSnapshot],
-    expected: &[String],
+    snapshots: &[ParticipantSnapshot], expected: &[String],
 ) -> bool {
     snapshots.len() == expected.len()
         && snapshots.iter().zip(expected).all(|(snapshot, id)| &snapshot.participant_id == id)
@@ -142,33 +122,22 @@ fn deadline_error() -> CoreError {
     CoreError::Checkpoint("checkpoint preparation deadline elapsed".into())
 }
 #[derive(Default)]
-struct InMemoryState {
-    latest: Option<CheckpointData>,
-    staging: bool,
-}
+struct InMemoryState { latest: Option<CheckpointData>, staging: bool }
 /// Pure-RAM, zero-I/O backend for isolated tests; never auto-installed.
-pub struct InMemoryCheckpointBackend {
-    state: Arc<Mutex<InMemoryState>>,
-}
+pub struct InMemoryCheckpointBackend { state: Arc<Mutex<InMemoryState>> }
 impl InMemoryCheckpointBackend {
-    pub fn new() -> Self {
-        Self { state: Arc::new(Mutex::new(InMemoryState::default())) }
-    }
+    pub fn new() -> Self { Self { state: Arc::new(Mutex::new(InMemoryState::default())) } }
     /// Latest committed generation, if any (test inspection only).
     pub fn latest_generation(&self) -> Option<u64> {
         lock_or_recover(&self.state).latest.as_ref().map(|data| data.generation)
     }
 }
 impl Default for InMemoryCheckpointBackend {
-    fn default() -> Self {
-        Self::new()
-    }
+    fn default() -> Self { Self::new() }
 }
 struct InMemoryStaging {
-    state: Arc<Mutex<InMemoryState>>,
-    data: Option<CheckpointData>,
-    deadline: Option<Instant>,
-    held: bool,
+    state: Arc<Mutex<InMemoryState>>, data: Option<CheckpointData>,
+    deadline: Option<Instant>, held: bool,
 }
 impl InMemoryStaging {
     fn release(&mut self) {
@@ -179,9 +148,7 @@ impl InMemoryStaging {
     }
 }
 impl Drop for InMemoryStaging {
-    fn drop(&mut self) {
-        self.release();
-    }
+    fn drop(&mut self) { self.release(); }
 }
 #[async_trait]
 impl CheckpointStaging for InMemoryStaging {
@@ -190,9 +157,7 @@ impl CheckpointStaging for InMemoryStaging {
             self.release();
             return Err(deadline_error());
         }
-        let data = self
-            .data
-            .take()
+        let data = self.data.take()
             .expect("a staging handle is consumed by commit or abort exactly once");
         let mut state = lock_or_recover(&self.state);
         let generation = state.latest.as_ref().map_or(1, |latest| latest.generation + 1);
@@ -212,18 +177,12 @@ impl CheckpointBackend for InMemoryCheckpointBackend {
         Ok(lock_or_recover(&self.state).latest.clone())
     }
     async fn stage(
-        &self,
-        data: CheckpointData,
-        expected_participants: &[String],
+        &self, data: CheckpointData, expected_participants: &[String],
         deadline: Option<Instant>,
     ) -> CoreResult<Box<dyn CheckpointStaging>> {
-        if deadline_elapsed(deadline) {
-            return Err(deadline_error());
-        }
+        if deadline_elapsed(deadline) { return Err(deadline_error()); }
         validate_checkpoint_data(&data, true)?;
-        let expected_valid = expected_participants
-            .windows(2)
-            .all(|pair| pair[0] < pair[1])
+        let expected_valid = expected_participants.windows(2).all(|pair| pair[0] < pair[1])
             && expected_participants.iter().all(|id| participant_id_is_valid(id));
         if !expected_valid {
             return Err(CoreError::Checkpoint(
@@ -247,10 +206,7 @@ impl CheckpointBackend for InMemoryCheckpointBackend {
             return Err(deadline_error());
         }
         Ok(Box::new(InMemoryStaging {
-            state: Arc::clone(&self.state),
-            data: Some(data),
-            deadline,
-            held: true,
+            state: Arc::clone(&self.state), data: Some(data), deadline, held: true,
         }))
     }
 }
