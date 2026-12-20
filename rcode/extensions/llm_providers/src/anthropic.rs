@@ -394,6 +394,7 @@ fn request_body(
                 "name": tool.name,
                 "description": tool.description,
                 "input_schema": tool_json_schema(tool),
+                "strict": false,
             }));
         }
         body.insert("tools".to_string(), Value::Array(tools));
@@ -1902,7 +1903,9 @@ mod prompt_cache_tests {
             .expect("prepare native replay");
         assert_eq!(prepared.body["system"], json!("system instructions"));
         assert_eq!(prepared.body["tools"][0]["name"], json!("first"));
+        assert_eq!(prepared.body["tools"][0]["strict"], json!(false));
         assert_eq!(prepared.body["tools"][1]["name"], json!("second"));
+        assert_eq!(prepared.body["tools"][1]["strict"], json!(false));
         assert_eq!(prepared.body["messages"][1]["content"], native_content);
         assert_eq!(prepared.body["cache_control"], json!({"type": "ephemeral"}));
     }

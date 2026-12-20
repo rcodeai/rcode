@@ -829,6 +829,106 @@ async fn custom_thinking_effort_is_preserved_for_complete_and_stream_in_each_res
 }
 
 #[tokio::test]
+async fn responses_function_tools_send_strict_false_with_unmodified_optional_schema_in_each_dialect() {
+    let schema = json!({
+        "type": "object",
+        "properties": {
+            "path": {"type": "string"},
+            "encoding": {"type": "string", "enum": ["utf8", "hex"]},
+        },
+        "required": ["path"],
+    });
+    let tool = ToolDefinition {
+        name: "read_file".to_string(),
+        description: "Read a file".to_string(),
+        parameters: Vec::new(),
+        raw_json_schema: Some(schema.clone()),
+    };
+
+    for (dialect, provider_id, model, expected_path) in [
+        (
+            ResponsesDialect::Openai,
+            "openai-tool-strict",
+            "gpt-test",
+            "/v1/responses",
+        ),
+        (
+            ResponsesDialect::Deepseek,
+            "deepseek-tool-strict",
+            "deepseek-flash",
+            "/responses",
+        ),
+    ] {
+        let complete_terminal = terminal_response("resp_complete_tool_strict", model, Vec::new());
+        let stream_terminal = terminal_response("resp_stream_tool_strict", model, Vec::new());
+        let server = MockServer::start(vec![
+            Reply::json(complete_terminal),
+            Reply::sse(vec![
+                frame(
+                    "response.created",
+                    json!({
+                        "sequence_number": 0,
+                        "response": {
+                            "id": "resp_stream_tool_strict",
+                            "model": model,
+                            "status": "in_progress",
+                            "output": [],
+                        },
+                    }),
+                ),
+                frame(
+                    "response.completed",
+                    json!({"sequence_number": 1, "response": stream_terminal}),
+                ),
+            ]),
+        ])
+        .await;
+        let provider = provider(&server, provider_id, dialect);
+        let scope = Scope::new_root(ConfigDocument::new());
+        let mut llm_request = request(
+            provider_id,
+            vec![DialogMessage::user("Read a file", 1)],
+            vec![tool.clone()],
+        );
+        llm_request.model = model.to_string();
+
+        provider
+            .complete(&scope, &llm_request)
+            .await
+            .expect("complete tool-schema Responses request");
+        let mut stream = provider
+            .stream(&scope, &llm_request)
+            .await
+            .expect("start tool-schema Responses stream");
+        let mut completed = false;
+        while let Some(event) = stream.next().await {
+            if let LlmStreamEvent::Completed(_) = event.expect("Responses stream event") {
+                completed = true;
+            }
+        }
+        assert!(completed, "Responses stream must complete");
+
+        let requests = server.requests();
+        assert_eq!(requests.len(), 2);
+        for (recorded, streaming) in requests.iter().zip([false, true]) {
+            assert_eq!(recorded.path, expected_path);
+            let body = recorded.json();
+            assert_eq!(body["stream"], json!(streaming));
+            assert_eq!(
+                body["tools"],
+                json!([{
+                    "type": "function",
+                    "name": "read_file",
+                    "description": "Read a file",
+                    "parameters": schema.clone(),
+                    "strict": false,
+                }])
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn openai_sse_streams_captured_reasoning_text_before_item_done() {
     const REASONING: &str = "Synthetic captured reasoning text.";
     const ENCRYPTED: &str = "synthetic-encrypted-reasoning-sentinel";

@@ -493,6 +493,7 @@ fn request_body(
                 "name": tool.name,
                 "description": tool.description,
                 "parameters": tool_json_schema(tool),
+                "strict": false,
             }));
         }
         body.insert("tools".to_string(), Value::Array(tools));

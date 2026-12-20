@@ -478,6 +478,7 @@ fn prepare_request_body(
                     "name": tool.name,
                     "description": tool.description,
                     "parameters": tool_json_schema(tool),
+                    "strict": false,
                 },
             }));
         }

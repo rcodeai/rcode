@@ -376,6 +376,46 @@ async fn spawn_subagent_defines_roles_and_rejects_missing_or_custom_arguments() 
     assert!(spec.provider_override.is_none());
     assert!(spec.model_override.is_none());
     assert!(spec.thinking_level.is_none());
+
+    let omitted = execute(
+        &caller,
+        vec![call(
+            "role-call-omitted-tools",
+            "spawn_subagent",
+            json!({ "role": "researcher", "task": "delegate with inherited tools" }),
+        )],
+    )
+    .await;
+    assert!(!omitted[0].is_error, "{}", omitted[0].output);
+    let omitted_spec = spawner
+        .last_spec
+        .lock()
+        .expect("last spec lock")
+        .clone()
+        .expect("spawner invoked");
+    assert_eq!(omitted_spec.allowed_tools, None);
+
+    let empty = execute(
+        &caller,
+        vec![call(
+            "role-call-empty-tools",
+            "spawn_subagent",
+            json!({
+                "role": "researcher",
+                "task": "delegate with no tools",
+                "allowed_tools": []
+            }),
+        )],
+    )
+    .await;
+    assert!(!empty[0].is_error, "{}", empty[0].output);
+    let empty_spec = spawner
+        .last_spec
+        .lock()
+        .expect("last spec lock")
+        .clone()
+        .expect("spawner invoked");
+    assert_eq!(empty_spec.allowed_tools, Some(Vec::new()));
 }
 
 /// Spec: TOOL-API-04
@@ -504,6 +544,25 @@ async fn spawn_custom_subagent_parses_model_and_forwards_overrides() {
     assert!(defaulted_spec.provider_override.is_none());
     assert!(defaulted_spec.model_override.is_none());
     assert!(defaulted_spec.thinking_level.is_none());
+    assert_eq!(defaulted_spec.allowed_tools, None);
+
+    let empty_tools = execute(
+        &caller,
+        vec![call(
+            "custom-subagent-empty-tools",
+            "spawn_custom_subagent",
+            json!({ "task": "delegate with no tools", "allowed_tools": [] }),
+        )],
+    )
+    .await;
+    assert!(!empty_tools[0].is_error, "{}", empty_tools[0].output);
+    let empty_tools_spec = spawner
+        .last_spec
+        .lock()
+        .expect("last spec lock")
+        .clone()
+        .expect("spawner invoked");
+    assert_eq!(empty_tools_spec.allowed_tools, Some(Vec::new()));
 
     let invalid_model = execute(
         &caller,

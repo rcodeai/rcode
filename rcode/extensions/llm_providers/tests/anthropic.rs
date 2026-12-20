@@ -190,15 +190,50 @@ fn tools() -> Vec<ToolDefinition> {
     vec![ToolDefinition {
         name: "shell".to_string(),
         description: "Run a shell command".to_string(),
-        parameters: vec![ParameterSpec {
-            name: "cmd".to_string(),
-            description: "Command line".to_string(),
-            param_type: ParamType::String,
-            required: true,
-            default: None,
-        }],
+        parameters: vec![
+            ParameterSpec {
+                name: "cmd".to_string(),
+                description: "Command line".to_string(),
+                param_type: ParamType::String,
+                required: true,
+                default: None,
+            },
+            ParameterSpec {
+                name: "stdin".to_string(),
+                description: "Optional standard input".to_string(),
+                param_type: ParamType::String,
+                required: false,
+                default: None,
+            },
+        ],
         raw_json_schema: None,
     }]
+}
+
+fn expected_shell_input_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "cmd": {
+                "type": "string",
+                "description": "Command line",
+            },
+            "stdin": {
+                "type": "string",
+                "description": "Optional standard input",
+            },
+        },
+        "required": ["cmd"],
+    })
+}
+
+fn assert_shell_tool_definition(body: &Value) {
+    let tools = body["tools"].as_array().expect("tools array");
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0]["name"], json!("shell"));
+    assert_eq!(tools[0]["description"], json!("Run a shell command"));
+    assert_eq!(tools[0]["input_schema"], expected_shell_input_schema());
+    assert_eq!(tools[0]["strict"], json!(false));
 }
 
 fn history() -> Vec<DialogMessage> {
@@ -573,15 +608,7 @@ async fn streams_text_then_completed_with_tool_use_and_usage() {
             "is_error": false,
         })
     );
-    assert_eq!(body["tools"][0]["name"], json!("shell"));
-    assert_eq!(
-        body["tools"][0]["input_schema"]["properties"]["cmd"]["type"],
-        json!("string")
-    );
-    assert_eq!(
-        body["tools"][0]["input_schema"]["required"],
-        json!(["cmd"])
-    );
+    assert_shell_tool_definition(&body);
 }
 
 #[tokio::test]
@@ -936,6 +963,7 @@ async fn complete_parses_text_and_tool_use_blocks() {
 
     let body = server.requests()[0].json();
     assert_eq!(body["stream"], json!(false));
+    assert_shell_tool_definition(&body);
 }
 
 #[tokio::test]

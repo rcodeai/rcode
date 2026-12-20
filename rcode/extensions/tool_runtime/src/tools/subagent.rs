@@ -97,7 +97,7 @@ fn context_mode_parameter() -> ParameterSpec {
 fn allowed_tools_parameter() -> ParameterSpec {
     parameter(
         ALLOWED_TOOLS_ARGUMENT,
-        "Optional narrowed tool-name allowlist for the child",
+        "Optional child tool-name allowlist: omit to inherit the effective parent and role permissions, pass [] to disable all tools, or specify a subset to restrict tools further",
         ParamType::Array,
         false,
         None,

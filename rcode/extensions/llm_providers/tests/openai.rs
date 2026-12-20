@@ -405,6 +405,7 @@ async fn streams_text_then_completed_with_tool_calls_and_usage() {
     assert_eq!(tools.len(), 2);
     assert_eq!(tools[0]["type"], json!("function"));
     assert_eq!(tools[0]["function"]["name"], json!("fs_read"));
+    assert_eq!(tools[0]["function"]["strict"], json!(false));
     assert_eq!(
         tools[0]["function"]["parameters"]["properties"]["path"]["type"],
         json!("string")
@@ -417,6 +418,7 @@ async fn streams_text_then_completed_with_tool_calls_and_usage() {
         tools[0]["function"]["parameters"]["required"],
         json!(["path"])
     );
+    assert_eq!(tools[1]["function"]["strict"], json!(false));
     assert_eq!(
         tools[1]["function"]["parameters"],
         json!({
@@ -430,6 +432,109 @@ async fn streams_text_then_completed_with_tool_calls_and_usage() {
             "required": ["nested"],
         })
     );
+}
+
+#[tokio::test]
+async fn chat_function_tools_send_strict_false_with_unmodified_optional_schema_in_each_dialect() {
+    let expected_tools = json!([
+        {
+            "type": "function",
+            "function": {
+                "name": "fs_read",
+                "description": "Read a file from disk",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string", "description": "File path"},
+                        "limit": {
+                            "type": "integer",
+                            "description": "Maximum lines",
+                            "default": 10,
+                        },
+                    },
+                    "required": ["path"],
+                },
+                "strict": false,
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "nested_tool",
+                "description": "Complex nested schema",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "nested": {
+                            "type": "object",
+                            "properties": {"x": {"type": "integer"}},
+                        }
+                    },
+                    "required": ["nested"],
+                },
+                "strict": false,
+            },
+        },
+    ]);
+    let complete_response = json!({
+        "id": "chatcmpl-tool-strict",
+        "model": "gpt-test",
+        "choices": [{
+            "message": {"role": "assistant", "content": "ok", "tool_calls": []},
+            "finish_reason": "stop",
+        }],
+        "usage": {"prompt_tokens": 1, "completion_tokens": 1},
+    });
+    let stream_reply = || {
+        Reply::sse(vec![
+            frame(json!({
+                "choices": [{
+                    "index": 0,
+                    "delta": {"content": "ok"},
+                    "finish_reason": "stop",
+                }],
+            })),
+            "data: [DONE]\n\n".to_string(),
+        ])
+    };
+
+    for chat_protocol in [None, Some("deepseek"), Some("kimi")] {
+        let server = MockServer::start(vec![
+            Reply::json(complete_response.clone()),
+            stream_reply(),
+        ])
+        .await;
+        let env = env();
+        let provider = provider_with_chat(&server, &env, chat_protocol, None);
+        let scope = Scope::new_root(ConfigDocument::new());
+
+        provider
+            .complete(&scope, &request(0))
+            .await
+            .expect("complete Chat request with function tools");
+        let mut stream = provider
+            .stream(&scope, &request(0))
+            .await
+            .expect("start Chat stream with function tools");
+        let mut completed = false;
+        while let Some(event) = stream.next().await {
+            if let LlmStreamEvent::Completed(_) = event.expect("Chat stream event") {
+                completed = true;
+            }
+        }
+        assert!(completed, "Chat stream must complete");
+
+        let requests = server.requests();
+        assert_eq!(requests.len(), 2);
+        for (recorded, streaming) in requests.iter().zip([false, true]) {
+            let body = recorded.json();
+            assert_eq!(body["stream"], json!(streaming));
+            assert_eq!(body["tools"], expected_tools);
+            let parameters = &body["tools"][0]["function"]["parameters"];
+            assert_eq!(parameters["required"], json!(["path"]));
+            assert!(parameters["properties"].get("limit").is_some());
+        }
+    }
 }
 
 #[tokio::test]
