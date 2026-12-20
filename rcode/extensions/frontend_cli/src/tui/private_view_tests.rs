@@ -10,6 +10,7 @@ use ratatui::buffer::{Buffer, Cell};
 use ratatui::style::{Color, Modifier};
 use ratatui::text::Span;
 use ratatui::Terminal;
+use std::future::{poll_fn, Future};
 use std::sync::{
     atomic::AtomicBool,
     Arc, Mutex,
@@ -609,6 +610,117 @@ async fn wheel_is_opt_in_and_moves_one_private_visual_row() {
     );
     assert_eq!(private_scroll(&disabled), 0);
     assert!(disabled.model.private_feedback.is_some());
+}
+
+#[tokio::test]
+async fn coalesced_wheel_preserves_order_and_deferred_key_input() {
+    let mut config = CliConfig::default();
+    config.enable_mouse_scroll = true;
+    let build = |surface: &mut TuiSurface<TestBackend>| {
+        surface.model.push(
+            OutputKind::Content,
+            &(0..80)
+                .map(|index| format!("WHEEL-ROW-{index:02}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            false,
+        );
+        let _ = draw_rows(surface);
+    };
+    let (mut reference, sender) = test_surface(&config, 80, 16);
+    build(&mut reference);
+    assert_eq!(
+        process_inputs(
+            &mut reference,
+            sender,
+            vec![key(KeyCode::PageUp, KeyModifiers::NONE)],
+        )
+        .await,
+        None
+    );
+    assert_eq!(
+        process_inputs_again(&mut reference, wheel_events(false, 3)).await,
+        None
+    );
+    let expected_reading = reference.model.reading;
+
+    let (mut mixed, sender) = test_surface(&config, 80, 16);
+    build(&mut mixed);
+    assert_eq!(
+        process_inputs(
+            &mut mixed,
+            sender,
+            vec![key(KeyCode::PageUp, KeyModifiers::NONE)],
+        )
+        .await,
+        None
+    );
+    let mut inputs = wheel_events(false, 2);
+    inputs.push(key(KeyCode::Char('x'), KeyModifiers::NONE));
+    inputs.push(TerminalInput::MouseScroll(false));
+    assert_eq!(
+        process_inputs_again(&mut mixed, inputs).await,
+        None,
+        "the interleaved character key is consumed without leaving input pending"
+    );
+    assert_eq!(mixed.model.input, "x");
+    assert_eq!(
+        mixed.model.reading, expected_reading,
+        "all three wheel movements apply in order around the interleaved key"
+    );
+}
+
+#[tokio::test]
+async fn idle_wheel_and_key_ordering_survives_cooperative_yield() {
+    let mut config = CliConfig::default();
+    config.enable_mouse_scroll = true;
+    let (mut surface, _) = test_surface(&config, 80, 16);
+    surface
+        .model
+        .set_presentation_feedback(long_unicode_output("ORDER", 36));
+    let _ = draw_rows(&mut surface);
+
+    let (sender, keys) = mpsc::unbounded_channel();
+    surface.keys = keys;
+
+    let mut next = Box::pin(surface.next_input());
+    let idle = poll_fn(|cx| std::task::Poll::Ready(next.as_mut().poll(cx))).await;
+    assert!(
+        idle.is_pending(),
+        "next_input waits idle while no events are available"
+    );
+
+    assert!(sender.send(TerminalInput::MouseScroll(false)).is_ok());
+    assert!(sender
+        .send(key(KeyCode::PageUp, KeyModifiers::NONE))
+        .is_ok());
+    assert!(sender.send(TerminalInput::MouseScroll(false)).is_ok());
+
+    let ordered = poll_fn(|cx| std::task::Poll::Ready(next.as_mut().poll(cx))).await;
+    assert!(
+        ordered.is_pending(),
+        "next_input reaches its cooperative yield after the interleaved key"
+    );
+    drop(next);
+    assert_eq!(
+        private_scroll(&surface),
+        0,
+        "the wheel before PageUp applies before the page movement and clamps at the top"
+    );
+
+    let mut next = Box::pin(surface.next_input());
+    let deferred = poll_fn(|cx| std::task::Poll::Ready(next.as_mut().poll(cx))).await;
+    assert!(
+        deferred.is_pending(),
+        "next_input reaches its cooperative yield after the deferred wheel"
+    );
+    drop(next);
+    assert_eq!(
+        private_scroll(&surface),
+        1,
+        "the deferred wheel remains queued and applies once after the key"
+    );
+    drop(sender);
 }
 
 #[tokio::test]

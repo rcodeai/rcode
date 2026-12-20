@@ -2,7 +2,7 @@ use super::*;
 
 const TRANSCRIPT_CACHE_MARGIN: usize = 1_024;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) struct TranscriptAnchor {
     pub(super) block: u64,
     pub(super) source_line: usize,
@@ -38,6 +38,7 @@ pub(super) struct TranscriptProjection {
     total: usize,
     start: usize,
     rows: Vec<CachedVisualRow>,
+    anchor_indices: HashMap<TranscriptAnchor, usize>,
     deferred_anchor: Option<TranscriptAnchor>,
     fallback_anchor: Option<TranscriptAnchor>,
 }
@@ -74,6 +75,13 @@ impl TranscriptProjection {
         self.total = total;
         self.start = rows.first().map_or(total, |row| row.index);
         self.rows.clear();
+        self.anchor_indices.clear();
+        self.anchor_indices.reserve(rows.len());
+        for row in &rows {
+            if let Some(anchor) = row.anchor {
+                self.anchor_indices.entry(anchor).or_insert(row.index);
+            }
+        }
         self.rows.extend(rows.into_iter().map(|row| CachedVisualRow {
             index: row.index,
             anchor: row.anchor,
@@ -85,17 +93,13 @@ impl TranscriptProjection {
     }
 
     fn row_index(&self, anchor: TranscriptAnchor) -> Option<usize> {
-        self.rows
-            .iter()
-            .find(|row| row.anchor == Some(anchor))
-            .map(|row| row.index)
+        self.anchor_indices.get(&anchor).copied()
     }
 
     pub(super) fn row_anchor(&self, index: usize) -> Option<TranscriptAnchor> {
-        self.rows
-            .iter()
-            .find(|row| row.index == index)
-            .and_then(|row| row.anchor)
+        let offset = index.checked_sub(self.start)?;
+        let row = self.rows.get(offset)?;
+        (row.index == index).then_some(row.anchor).flatten()
     }
     pub(super) fn deferred_anchor(&self) -> Option<TranscriptAnchor> {
         self.deferred_anchor
@@ -419,16 +423,22 @@ impl TuiModel {
         let local_end = end
             .saturating_sub(self.projection.start)
             .min(self.projection.rows.len());
-        let live_running_blocks = self
-            .streams
-            .tool_executions
-            .values()
-            .filter(|state| {
-                state.live
-                    && state.presentation.status == ToolPresentationStatus::Running
-            })
-            .map(|state| state.block)
-            .collect::<HashSet<_>>();
+        let live_running = self.streams.tool_executions.values().any(|state| {
+            state.live && state.presentation.status == ToolPresentationStatus::Running
+        });
+        let live_running_blocks = if live_running {
+            self.streams
+                .tool_executions
+                .values()
+                .filter(|state| {
+                    state.live
+                        && state.presentation.status == ToolPresentationStatus::Running
+                })
+                .map(|state| state.block)
+                .collect::<HashSet<_>>()
+        } else {
+            HashSet::new()
+        };
         let spinner_frame =
             TOOL_SPINNER_FRAMES[self.tool_spinner_frame % TOOL_SPINNER_FRAMES.len()];
         let mut spinner_visible = false;
@@ -436,13 +446,15 @@ impl TuiModel {
             .iter()
             .map(|row| {
                 let mut line = row.line.clone();
-                if let Some(anchor) = row.anchor {
-                    if anchor.source_line == 0
-                        && anchor.visual_row == 0
-                        && live_running_blocks.contains(&anchor.block)
-                        && paint_live_tool_spinner(&mut line, spinner_frame)
-                    {
-                        spinner_visible = true;
+                if live_running {
+                    if let Some(anchor) = row.anchor {
+                        if anchor.source_line == 0
+                            && anchor.visual_row == 0
+                            && live_running_blocks.contains(&anchor.block)
+                            && paint_live_tool_spinner(&mut line, spinner_frame)
+                        {
+                            spinner_visible = true;
+                        }
                     }
                 }
                 line

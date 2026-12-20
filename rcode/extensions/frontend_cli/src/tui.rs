@@ -7663,7 +7663,7 @@ impl TuiSurface<CrosstermBackend<std::io::Stdout>> {
                 message: "the tui feature requires interactive stdin and stdout".to_string(),
             });
         }
-        let guard = TerminalGuard::enter()?;
+        let mut guard = TerminalGuard::enter()?;
         if config.cli.enable_mouse_scroll {
             execute!(std::io::stdout(), EnableMouseCapture)?;
         }
@@ -7671,11 +7671,12 @@ impl TuiSurface<CrosstermBackend<std::io::Stdout>> {
         let (sender, keys) = mpsc::unbounded_channel();
         let stop = Arc::new(AtomicBool::new(false));
         let input_preview_generation = Arc::new(Mutex::new(None));
-        spawn_key_reader(
+        let reader = spawn_key_reader(
             sender,
             Arc::clone(&stop),
             Arc::clone(&input_preview_generation),
         )?;
+        guard.reader = Some((Arc::clone(&stop), reader));
         let mut surface = Self {
             terminal,
             model: TuiModel::new_with_templates(&config.cli, &config.shared),
@@ -7751,7 +7752,8 @@ impl<B: Backend + Send> Drop for TuiSurface<B> {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         let _ = self.terminal.show_cursor();
-        // `TerminalGuard` drops after this method and restores the screen and raw mode.
+        // `TerminalGuard` drops after this method, joins the input reader, and restores the
+        // screen and raw mode.
     }
 }
 
@@ -8168,14 +8170,47 @@ impl<B: Backend + Send> Surface for TuiSurface<B> {
     }
 
     async fn next_input(&mut self) -> CoreResult<Option<InputEvent>> {
+        const MAX_COALESCED_WHEEL_SCROLLS: usize = 1_024;
+        let mut pending: Option<TerminalInput> = None;
+        let mut yield_after_scroll = false;
         loop {
-            let Some(input) = self.keys.recv().await else {
-                return Ok(None);
+            let input = match pending.take() {
+                Some(input) => input,
+                None => match self.keys.recv().await {
+                    Some(input) => input,
+                    None => return Ok(None),
+                },
             };
             match input {
                 TerminalInput::MouseScroll(scroll_up) => {
-                    if self.mouse_capture_enabled && self.model.handle_mouse_scroll(scroll_up) {
-                        self.draw()?;
+                    yield_after_scroll = true;
+                    if self.mouse_capture_enabled {
+                        let mut moved = self.model.handle_mouse_scroll(scroll_up);
+                        let mut coalesced = 1;
+                        let mut channel_closed = false;
+                        while coalesced < MAX_COALESCED_WHEEL_SCROLLS {
+                            match self.keys.try_recv() {
+                                Ok(TerminalInput::MouseScroll(scroll_up)) => {
+                                    moved |= self.model.handle_mouse_scroll(scroll_up);
+                                    coalesced += 1;
+                                }
+                                Ok(other) => {
+                                    pending = Some(other);
+                                    break;
+                                }
+                                Err(mpsc::error::TryRecvError::Empty) => break,
+                                Err(mpsc::error::TryRecvError::Disconnected) => {
+                                    channel_closed = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if moved {
+                            self.draw()?;
+                        }
+                        if channel_closed {
+                            return Ok(None);
+                        }
                     }
                 }
                 TerminalInput::MouseDown(mouse) => {
@@ -8212,6 +8247,12 @@ impl<B: Backend + Send> Surface for TuiSurface<B> {
                 }
                 TerminalInput::Resize { .. } => self.draw()?,
             }
+            // Yield only while no prefetched event is held, so cancelling this future at the
+            // yield cannot drop a key or other event already removed from the channel.
+            if yield_after_scroll && pending.is_none() {
+                yield_after_scroll = false;
+                tokio::task::yield_now().await;
+            }
         }
     }
 
@@ -8244,42 +8285,47 @@ fn spawn_key_reader(
     sender: mpsc::UnboundedSender<TerminalInput>,
     stop: Arc<AtomicBool>,
     input_preview_generation: Arc<Mutex<Option<u64>>>,
-) -> CoreResult<()> {
-    // The handle is intentionally detached; the thread exits on the stop flag or a closed
-    // input channel, and `TuiSurface::drop` flips the stop flag before restoring the terminal.
-    let _handle = std::thread::Builder::new()
+) -> CoreResult<std::thread::JoinHandle<()>> {
+    // The join handle is owned by `TerminalGuard`, which stops and joins this thread before
+    // restoring the terminal; `TuiSurface::drop` flips the stop flag first.
+    const POLL_TIMEOUT: Duration = Duration::from_millis(50);
+    let handle = std::thread::Builder::new()
         .name("rcode-frontend-cli-tui-input".to_string())
-        .spawn(move || {
-            while !stop.load(Ordering::Relaxed) {
-                let polled_event = {
-                    let generation = input_preview_generation
-                        .lock()
-                        .expect("input preview generation lock is not poisoned");
-                    match crossterm::event::poll(Duration::ZERO) {
-                        Ok(true) => {
-                            crossterm::event::read().map(|event| Some((event, *generation)))
-                        }
-                        Ok(false) => Ok(None),
-                        Err(error) => Err(error),
-                    }
-                };
-                match polled_event {
-                    Ok(Some((event, preview_generation))) => {
-                        if let Some(input) = terminal_input_from_event_with_generation(
-                            event,
-                            preview_generation,
-                        ) {
-                            if sender.send(input).is_err() {
-                                break;
-                            }
-                        }
-                    }
-                    Ok(None) => std::thread::sleep(Duration::from_millis(50)),
-                    Err(_) => break,
+        .spawn(move || loop {
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+            let ready = match crossterm::event::poll(POLL_TIMEOUT) {
+                Ok(ready) => ready,
+                Err(_) => break,
+            };
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+            if !ready {
+                continue;
+            }
+            let generation = input_preview_generation
+                .lock()
+                .expect("input preview generation lock is not poisoned");
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+            let event = match crossterm::event::read() {
+                Ok(event) => event,
+                Err(_) => break,
+            };
+            let preview_generation = *generation;
+            drop(generation);
+            let input =
+                terminal_input_from_event_with_generation(event, preview_generation);
+            if let Some(input) = input {
+                if sender.send(input).is_err() {
+                    break;
                 }
             }
         })?;
-    Ok(())
+    Ok(handle)
 }
 
 fn terminal_input_from_event(event: Event) -> Option<TerminalInput> {
@@ -8317,12 +8363,13 @@ fn mouse_scroll_input(mouse: MouseEvent) -> Option<TerminalInput> {
     }
 }
 
-/// RAII terminal state guard; restores raw mode and the alternate screen on every exit path
-/// including panics (`CLI-EXC-04`).
+/// RAII terminal state guard; stops and joins the input reader, then restores raw mode and the
+/// alternate screen on every exit path including panics (`CLI-EXC-04`).
 struct TerminalGuard {
     active: bool,
     keyboard_enhancement: bool,
     bracketed_paste: bool,
+    reader: Option<(Arc<AtomicBool>, std::thread::JoinHandle<()>)>,
 }
 
 impl TerminalGuard {
@@ -8332,6 +8379,7 @@ impl TerminalGuard {
             active: true,
             keyboard_enhancement: false,
             bracketed_paste: false,
+            reader: None,
         };
         let mut stdout = std::io::stdout();
         if let Err(error) = execute!(stdout, EnterAlternateScreen, Hide) {
@@ -8349,6 +8397,10 @@ impl TerminalGuard {
     }
 
     fn restore(&mut self) {
+        if let Some((stop, reader)) = self.reader.take() {
+            stop.store(true, Ordering::Relaxed);
+            let _ = reader.join();
+        }
         if !self.active {
             return;
         }
