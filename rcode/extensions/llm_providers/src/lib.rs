@@ -1029,6 +1029,8 @@ impl Extension for LlmProvidersExtension {
         *Self::lock(&runtime.bindings) =
             Some((Arc::clone(&bindings), binding_owner.clone()));
 
+        config_bindings::register_presentation_hook(scope, binding_owner.clone())?;
+
         let validation_runtime = Arc::clone(&runtime);
         scope.hooks().register(&HOOK_CONFIG_VALIDATE, 0, move |_scope, payload| {
             validate_hook(

@@ -170,14 +170,19 @@ async fn generated_registry_discovers_config_and_checkpoint_with_generic_command
             !result.output.is_error,
             "{input} should show its owner-attested default without Loader evidence: {content}"
         );
+        let presentation = result
+            .output
+            .presentation
+            .as_ref()
+            .unwrap_or_else(|| panic!("{input} should render as a popup: {content}"));
         assert_eq!(
-            result
-                .output
-                .presentation
-                .as_ref()
-                .map(|presentation| presentation.target),
-            Some(rcode_protocol::PresentationTarget::Popup),
+            presentation.target,
+            rcode_protocol::PresentationTarget::Popup,
             "{input} should render as a popup: {content}"
+        );
+        assert!(
+            presentation.quote_blocks,
+            "{input} private inspection must opt into quote blocks: {content}"
         );
         assert!(
             content.contains(&format!("{field} = <withheld>")),

@@ -5,14 +5,20 @@
 mod common;
 
 use common::{initialize_llm_providers, validate_startup, ConfigSourceFixture, MapEnv, TestProviderPlugins};
-use rcode_config_contract::{BindingRegistry, PersistenceSensitivity, ProtectedEntry};
+use rcode_config_contract::{
+    AuxiliaryInput, AuxiliaryRole, BindingGraph, BindingRegistry, Disclosure,
+    FieldSourceEvidence, MemberSelection, PersistenceSensitivity, PresentationBatch,
+    PresentationEvidence, PresentationInput, PresentationMetadata, PresentationProjection,
+    PresentationRequest, PresentationRow, PresentationView, SafeDisplayValue, SourceFlags,
+    CONFIG_CONTRACT_PRESENTATION,
+};
 use rcode_core::{
     CheckpointBackend, CheckpointParticipation, ConfigDocument, ConfigPath, ConfigReloadOutcome,
-    ConfigReloadStatus, CoreError, CoreResult, Engine, EngineBuilder, Extension,
+    ConfigReloadStatus, ConfigSnapshot, CoreError, CoreResult, Engine, EngineBuilder, Extension,
     InMemoryCheckpointBackend, Scope,
 };
 use rcode_llm_providers::{
-    create_extension, LlmProvidersConfig, LlmProvidersExtension, PromptCacheConfig,
+    create_extension, EnvSource, LlmProvidersConfig, LlmProvidersExtension, PromptCacheConfig,
     ProviderEntryConfig,
     ThinkingSource,
 };
@@ -691,44 +697,448 @@ async fn reload_rejects_positional_prompt_cache_without_replacing_provider() {
     assert!(Arc::ptr_eq(&current, &original));
 }
 
+fn member_field_sources(metadata: &PresentationMetadata) -> Vec<FieldSourceEvidence> {
+    metadata
+        .field_closure()
+        .iter()
+        .map(|field| FieldSourceEvidence {
+            path: *field.path(),
+            source: SourceFlags {
+                file: true,
+                ..SourceFlags::default()
+            },
+        })
+        .collect()
+}
+
+async fn dispatch_member_origin(
+    scope: &Scope,
+    graph: &BindingGraph,
+    metadata: &PresentationMetadata,
+    snapshot: &Arc<ConfigSnapshot>,
+    lower: Arc<ConfigSnapshot>,
+) -> PresentationRow {
+    let evidence = PresentationEvidence::from_member_selection(
+        Arc::clone(snapshot),
+        metadata,
+        PresentationView::Effective,
+        member_field_sources(metadata),
+        None,
+    );
+    let input = PresentationInput::from_selected_view(
+        PresentationView::Effective,
+        Arc::clone(snapshot),
+        evidence,
+    )
+    .with_auxiliary(
+        AuxiliaryRole::Origin,
+        AuxiliaryInput::from_member_sources(
+            lower,
+            metadata,
+            PresentationView::Effective,
+            PresentationProjection::Origin,
+            member_field_sources(metadata),
+        ),
+    );
+    let batch = PresentationBatch::new(
+        vec![(
+            PresentationRequest {
+                view: PresentationView::Effective,
+                metadata: metadata.clone(),
+            },
+            input,
+        )],
+        graph.clone(),
+    )
+    .expect("origin presentation batch");
+    let rows = batch
+        .dispatch(scope)
+        .await
+        .expect("origin presentation dispatch");
+    assert_eq!(rows.len(), 1);
+    rows.into_iter().next().expect("origin presentation row")
+}
+
 #[tokio::test]
-async fn provider_section_is_an_opaque_protected_subtree() {
-    let extension = LlmProvidersExtension::with_env(environment()).expect("extension");
-    let mut configured = entry("openai", "https://endpoint-secret.invalid/private-path");
-    configured.api_key = Some("provider-secret-sentinel".to_string());
-    configured
-        .extra_headers
-        .insert("X-Secret-Sentinel".to_string(), "header-secret-sentinel".to_string());
-    let scope = Scope::new_root(config(&[("configured", configured)]));
+async fn provider_section_keeps_credential_classification_and_projects_safe_providers() {
+    struct PanicEnv;
+
+    impl EnvSource for PanicEnv {
+        fn get(&self, _name: &str) -> Option<String> {
+            panic!("provider presentation must not look up environment variables");
+        }
+    }
+
+    let mut document = ConfigDocument::new();
+    document.insert(
+        "llm_providers".to_string(),
+        json!({
+            "providers": {
+                "zeta": {
+                    "kind": "openai",
+                    "thinking_source": "prefer_summary",
+                    "native_context_scope": "scope-secret-zeta",
+                    "prompt_cache": {
+                        "scope": "cache-scope-secret-zeta",
+                        "explicit_writes": true
+                    },
+                    "auto_discover": false,
+                    "models": [
+                        {
+                            "id": "manual-zeta",
+                            "display_name": "Manual Zeta",
+                            "context_window": 128000,
+                            "max_output_tokens": 4096,
+                            "thinking_levels": ["low", "custom-effort"],
+                            "vision": true,
+                            "tool_calling": false
+                        },
+                        {
+                            "id": "manual-null",
+                            "thinking_levels": null
+                        }
+                    ],
+                    "base_url": "https://endpoint-secret-zeta.invalid/v1",
+                    "api_key_env": "ENV_SECRET_NAME_ZETA",
+                    "api_key": "!command-secret-zeta",
+                    "default_timeout_ms": 30000,
+                    "default_max_retries": 2,
+                    "extra_headers": {
+                        "X-Header-Secret-Zeta": "!header-command-secret-zeta"
+                    },
+                    "unknown_member": "unknown-secret-zeta"
+                },
+                "alpha": {
+                    "kind": "openai_compat",
+                    "chat_protocol": "deepseek",
+                    "thinking_source": null,
+                    "native_context_scope": "scope-secret-alpha",
+                    "prompt_cache": null,
+                    "auto_discover": true,
+                    "models": [],
+                    "base_url": "http://127.0.0.1:11434/v1",
+                    "api_key_env": "ENV_SECRET_NAME_ALPHA",
+                    "api_key": "inline-secret-alpha",
+                    "default_timeout_ms": "2m",
+                    "default_max_retries": 1,
+                    "extra_headers": {
+                        "X-Header-Secret-Alpha": "header-value-secret-alpha"
+                    }
+                }
+            }
+        }),
+    );
+    let extension = LlmProvidersExtension::with_env(Arc::new(PanicEnv)).expect("extension");
+    let scope = Scope::new_root(document);
     extension.init(&scope).await.expect("initialize extension");
+    assert!(scope.hooks().has_handlers(&CONFIG_CONTRACT_PRESENTATION));
+    assert!(
+        scope
+            .service::<ProviderRegistry>()
+            .expect("provider registry")
+            .list()
+            .is_empty(),
+        "registration alone must not construct providers"
+    );
 
     let bindings = scope
         .service::<BindingRegistry>()
         .expect("owner binding registry");
     let graph = bindings.verify().expect("verified owner graph");
     let providers_path = ConfigPath::new(["llm_providers"]).expect("exact provider section path");
-    let expected = ProtectedEntry {
-        path: providers_path.clone(),
-        subtree: true,
-    };
-    assert_eq!(graph.protected_entries(), vec![expected.clone()]);
-    assert_eq!(
-        graph.select_protected_entries(&["llm_providers".to_string()]),
-        vec![expected]
-    );
-    assert!(graph
-        .select_protected_entries(&["other".to_string()])
-        .is_empty());
-    assert!(graph
-        .select_presentation_metadata(&[])
-        .iter()
-        .all(|metadata| metadata.key().name() != "llm_providers"));
+    let providers_map_path =
+        ConfigPath::new(["llm_providers", "providers"]).expect("exact providers map path");
     assert_eq!(
         bindings
             .persistence_sensitivity(&providers_path)
             .expect("provider field sensitivity"),
         Some(PersistenceSensitivity::Credential),
     );
+    assert_eq!(
+        bindings
+            .persistence_sensitivity(&providers_map_path)
+            .expect("providers map sensitivity"),
+        Some(PersistenceSensitivity::Credential),
+    );
+    assert!(graph
+        .select_protected_entries(&["llm_providers".to_string()])
+        .is_empty());
+
+    let metadata = graph.select_presentation_metadata(&["llm_providers".to_string()]);
+    assert_eq!(
+        metadata
+            .iter()
+            .map(|metadata| (
+                metadata.key().name(),
+                metadata.key().path().segments(),
+            ))
+            .collect::<Vec<_>>(),
+        vec![(
+            "llm_providers.providers",
+            &["llm_providers", "providers"][..],
+        )],
+        "completion exposes only the static providers key"
+    );
+    assert!(graph
+        .select_presentation_metadata(&[
+            "llm_providers".to_string(),
+            "providers".to_string(),
+            "alpha".to_string(),
+        ])
+        .is_empty());
+    let providers_metadata = metadata[0].clone();
+    assert!(providers_metadata.fact_closure().is_empty());
+    assert_eq!(providers_metadata.field_closure().len(), 1);
+    assert_eq!(
+        providers_metadata.field_closure()[0].path().segments(),
+        &["llm_providers", "providers"][..]
+    );
+    assert!(providers_metadata.member_selection().is_some());
+    assert!(providers_metadata.member_schema().is_none());
+    let MemberSelection::Map(MemberSelection::Fields(provider_fields)) =
+        *providers_metadata.member_selection().expect("member selection")
+    else {
+        panic!("provider member selection must be a map of known provider fields");
+    };
+    for hidden in [
+        "base_url",
+        "api_key",
+        "api_key_env",
+        "native_context_scope",
+        "extra_headers",
+    ] {
+        assert!(
+            provider_fields.iter().any(|(name, selection)| {
+                *name == hidden && matches!(selection, MemberSelection::Hidden)
+            }),
+            "provider hidden member must be declared: {hidden}"
+        );
+    }
+    let prompt_cache = provider_fields
+        .iter()
+        .find(|(name, _)| *name == "prompt_cache")
+        .expect("prompt_cache member");
+    let MemberSelection::Fields(prompt_cache_fields) = prompt_cache.1 else {
+        panic!("prompt_cache must select nested members");
+    };
+    assert!(
+        prompt_cache_fields.iter().any(|(name, selection)| {
+            *name == "scope" && matches!(selection, MemberSelection::Hidden)
+        })
+    );
+    assert!(
+        prompt_cache_fields.iter().any(|(name, selection)| {
+            *name == "explicit_writes" && matches!(selection, MemberSelection::Scalar)
+        })
+    );
+    assert!(bindings
+        .presentation_for_path(&providers_map_path)
+        .expect("presentation lookup")
+        .is_some());
+    assert!(bindings
+        .presentation_for_path(
+            &ConfigPath::new(["llm_providers", "providers", "alpha"])
+                .expect("dynamic provider path")
+        )
+        .expect("dynamic lookup")
+        .is_none());
+
+    let snapshot = scope.config();
+    let evidence = PresentationEvidence::from_member_selection(
+        Arc::clone(&snapshot),
+        &providers_metadata,
+        PresentationView::Effective,
+        member_field_sources(&providers_metadata),
+        None,
+    );
+    let input =
+        PresentationInput::from_selected_view(PresentationView::Effective, snapshot.clone(), evidence);
+    let batch = PresentationBatch::new(
+        vec![
+            (
+                PresentationRequest {
+                    view: PresentationView::Effective,
+                    metadata: providers_metadata.clone(),
+                },
+                input,
+            ),
+        ],
+        graph.clone(),
+    )
+    .expect("presentation batch");
+    let rows = batch.dispatch(&scope).await.expect("presentation dispatch");
+    assert_eq!(rows.len(), 1);
+    let row = &rows[0];
+    assert_eq!(
+        row.key.name(),
+        "llm_providers.providers",
+        "presentation row key"
+    );
+    let Disclosure::Known(effective) = &row.effective else {
+        panic!("effective providers projection must be disclosed");
+    };
+    let text = effective.as_str();
+    let alpha = text.find("alpha = {").expect("sorted alpha provider entry");
+    let zeta = text.find("zeta = {").expect("sorted zeta provider entry");
+    assert!(alpha < zeta, "provider IDs must be deterministically sorted");
+    for expected in [
+        "kind = \"openai_compat\"",
+        "chat_protocol = \"deepseek\"",
+        "chat_protocol = absent",
+        "thinking_source = \"live_first\"",
+        "thinking_source = \"prefer_summary\"",
+        "auto_discover = true",
+        "auto_discover = false",
+        "default_timeout_ms = 120000",
+        "default_timeout_ms = 30000",
+        "default_max_retries = 1",
+        "default_max_retries = 2",
+        "prompt_cache = { explicit_writes = false }",
+        "prompt_cache = { explicit_writes = true }",
+        "models = []",
+        "models = [{ id = \"manual-zeta\", display_name = \"Manual Zeta\", context_window = 128000, max_output_tokens = 4096, thinking_levels = [\"low\", \"custom-effort\"], vision = true, tool_calling = false }, { id = \"manual-null\", display_name = absent, context_window = absent, max_output_tokens = absent, thinking_levels = absent, vision = absent, tool_calling = absent }]",
+    ] {
+        assert!(text.contains(expected), "missing approved projection: {expected}");
+    }
+    for excluded in [
+        "inline-secret-alpha",
+        "command-secret-zeta",
+        "endpoint-secret-zeta",
+        "127.0.0.1",
+        "ENV_SECRET_NAME_ZETA",
+        "ENV_SECRET_NAME_ALPHA",
+        "scope-secret-zeta",
+        "scope-secret-alpha",
+        "cache-scope-secret-zeta",
+        "X-Header-Secret-Zeta",
+        "header-command-secret-zeta",
+        "X-Header-Secret-Alpha",
+        "header-value-secret-alpha",
+        "unknown-secret-zeta",
+        "base_url",
+        "api_key",
+        "api_key_env",
+        "extra_headers",
+        "native_context_scope",
+    ] {
+        assert!(
+            !text.contains(excluded),
+            "unapproved member leaked into projection: {excluded}"
+        );
+    }
+    assert_eq!(
+        row.default,
+        Disclosure::Known(Some(SafeDisplayValue::inline_table(Vec::new())))
+    );
+    assert_eq!(row.apply, Disclosure::Known(rcode_config_contract::ApplyTiming::NextUse));
+    assert_eq!(
+        row.source,
+        Disclosure::Known(SourceFlags {
+            file: true,
+            ..SourceFlags::default()
+        })
+    );
+
+    let origin_snapshot = |provider: serde_json::Value| {
+        let mut document = ConfigDocument::new();
+        document.insert(
+            "llm_providers".to_string(),
+            json!({ "providers": { "lower": provider } }),
+        );
+        Scope::new_root(document).config()
+    };
+    let valid_origin = dispatch_member_origin(
+        &scope,
+        &graph,
+        &providers_metadata,
+        &snapshot,
+        origin_snapshot(json!({
+            "kind": "openai_compat",
+            "chat_protocol": "generic",
+            "thinking_source": null,
+            "models": []
+        })),
+    )
+    .await;
+    assert!(matches!(valid_origin.effective, Disclosure::Known(_)));
+    let Disclosure::Known(Some(valid_origin_value)) = valid_origin.origin else {
+        panic!("valid lower origin must be projected");
+    };
+    assert_eq!(
+        valid_origin_value.as_str(),
+        "{ lower = { kind = \"openai_compat\", chat_protocol = \"generic\", thinking_source = \"live_first\", auto_discover = absent, default_timeout_ms = absent, default_max_retries = absent, prompt_cache = { explicit_writes = false }, models = [] } }"
+    );
+    for invalid_provider in [
+        json!({ "kind": "unsupported_kind", "models": [] }),
+        json!({ "kind": "openai", "chat_protocol": "generic", "models": [] }),
+        json!({
+            "kind": "openai_compat",
+            "thinking_source": "live_first",
+            "models": []
+        }),
+        json!({ "kind": "openai", "default_timeout_ms": 0, "models": [] }),
+        json!({
+            "kind": "openai",
+            "models": [{ "id": "duplicate" }, { "id": "duplicate" }]
+        }),
+        json!({
+            "kind": "openai",
+            "models": [{ "id": "bad-window", "context_window": 0 }]
+        }),
+        json!({
+            "kind": "openai",
+            "models": [{ "id": "bad-level", "thinking_levels": ["auto"] }]
+        }),
+    ] {
+        let invalid_origin = dispatch_member_origin(
+            &scope,
+            &graph,
+            &providers_metadata,
+            &snapshot,
+            origin_snapshot(invalid_provider),
+        )
+        .await;
+        assert!(
+            matches!(invalid_origin.effective, Disclosure::Known(_)),
+            "invalid origin must not hide the proven effective row"
+        );
+        assert_eq!(
+            invalid_origin.origin,
+            Disclosure::Withheld,
+            "invalid lower origin must be omitted"
+        );
+    }
+
+    let default_input = PresentationInput::from_selected_view(
+        PresentationView::Effective,
+        snapshot,
+        PresentationEvidence::unknown(),
+    );
+    let default_batch = PresentationBatch::new(
+        vec![
+            (
+                PresentationRequest {
+                    view: PresentationView::Effective,
+                    metadata: providers_metadata,
+                },
+                default_input,
+            ),
+        ],
+        graph,
+    )
+    .expect("default-only batch");
+    let default_rows = default_batch
+        .dispatch(&scope)
+        .await
+        .expect("default-only dispatch");
+    assert_eq!(default_rows.len(), 1);
+    assert_eq!(
+        default_rows[0].default,
+        Disclosure::Known(Some(SafeDisplayValue::inline_table(Vec::new())))
+    );
+    assert_eq!(default_rows[0].effective, Disclosure::Withheld);
+    assert_eq!(default_rows[0].apply, Disclosure::Withheld);
+    assert_eq!(default_rows[0].source, Disclosure::Withheld);
 }
 
 #[tokio::test]

@@ -830,11 +830,36 @@ mod unix {
             .expect("admitted command result includes its operation_id")
     }
 
+    fn assert_has_line(content: &str, expected: &str) {
+        assert!(
+            content.lines().any(|line| line == expected),
+            "missing expected line `{expected}` in:\n{content}"
+        );
+    }
+
+    fn protected_section<'a>(content: &'a str, header: &str) -> &'a str {
+        let start = content
+            .find(&format!("{header}\n"))
+            .unwrap_or_else(|| panic!("missing protected section {header} in:\n{content}"));
+        let rest = &content[start + header.len() + 1..];
+        let end = rest.find("\n\n").unwrap_or(rest.len());
+        &rest[..end]
+    }
+
     fn write_config(path: &Path, log_file: &Path) {
         write_config_with_transport(path, log_file, "type = \"stdio_ndjson\"");
     }
 
     fn write_config_with_transport(path: &Path, log_file: &Path, transport: &str) {
+        write_config_with_schedules(path, log_file, transport, "schedules = []\n");
+    }
+
+    fn write_config_with_schedules(
+        path: &Path,
+        log_file: &Path,
+        transport: &str,
+        schedules: &str,
+    ) {
         let log_file = serde_json::to_string(&log_file.to_string_lossy())
             .expect("serialize log file path for TOML");
         std::fs::write(
@@ -847,7 +872,7 @@ mod unix {
                     "max_frame_bytes = 1048576\n",
                     "max_requests_per_second = 20\n",
                     "max_request_burst = 40\n",
-                    "schedules = []\n",
+                    "{schedules}",
                     "[config_loader]\n",
                     "watch_enabled = false\n",
                     "\n",
@@ -856,7 +881,8 @@ mod unix {
                     "log_file = {}\n"
                 ),
                 log_file,
-                transport = transport
+                transport = transport,
+                schedules = schedules
             ),
         )
         .expect("write temporary daemon config");
@@ -2016,9 +2042,38 @@ mod unix {
         );
     }
 
-    // Spec: CCM-API-02 / CCM-ACC-01 / CQC-ACC-09.
+    // Spec: CCM-API-02 / CCM-ACC-01 / CQC-API-02 / CQC-ACC-09 / DMN-ACC-19.
     #[tokio::test]
-    async fn config_show_and_completion_preserve_protected_preset_boundaries() {
+    async fn config_show_and_completion_expose_approved_preset_projections_without_sensitive_members() {
+        const PRIMARY_PROVIDER: &str = "preset-primary";
+        const COMMAND_PROVIDER: &str = "preset-command";
+        const SCHEDULE_ID: &str = "preset-schedule";
+        const SCHEDULED_SESSION: &str = "preset-scheduled-session";
+        const SCHEDULED_PROMPT: &str = "scheduled prompt marker";
+        const UNKNOWN_LLM_SETTING: &str = "unexpected_setting";
+        const UNKNOWN_LLM_SENTINEL: &str = "unknown-provider-setting-sentinel";
+        const HIDDEN_SCHEMA_NAMES: [&str; 6] = [
+            "api_key",
+            "api_key_env",
+            "base_url",
+            "native_context_scope",
+            "extra_headers",
+            "prompt_cache.scope",
+        ];
+        const FORBIDDEN: [&str; 11] = [
+            "sk-preset-literal-secret-sentinel-0123456789",
+            "PRESET_SECRET_ENV_SENTINEL",
+            "X-Preset-Secret-Header",
+            "preset-header-value-sentinel",
+            "native-scope-sentinel",
+            "cache-scope-sentinel",
+            "command-native-scope-sentinel",
+            "sentinel-base-url.invalid",
+            "sentinel-command-url.invalid",
+            "provider-command-secret-sentinel",
+            UNKNOWN_LLM_SENTINEL,
+        ];
+
         let temp = tempfile::tempdir().expect("create isolated config-protection directory");
         let home = temp.path().join("home");
         let tmpdir = temp.path().join("tmp");
@@ -2026,7 +2081,45 @@ mod unix {
         std::fs::create_dir_all(&tmpdir).expect("create temporary TMPDIR");
         let config = temp.path().join("rcode.toml");
         let log_file = temp.path().join("observability.log");
-        write_config(&config, &log_file);
+        let schedules = format!(
+            "schedules = [{{ id = \"{SCHEDULE_ID}\", session_id = \"{SCHEDULED_SESSION}\", interval_secs = 3600, prompt = \"{SCHEDULED_PROMPT}\", enabled = false }}]\n"
+        );
+        write_config_with_schedules(
+            &config,
+            &log_file,
+            "type = \"stdio_ndjson\"",
+            &schedules,
+        );
+        // The command-backed api_key resolves during configuration loading; its excluded
+        // secret leaf must not hide the provider's approved settings during read-only inspection.
+        append_config(
+            &config,
+            concat!(
+                "\n[llm_providers]\n",
+                "unexpected_setting = \"unknown-provider-setting-sentinel\"\n",
+                "\n[llm_providers.providers.preset-primary]\n",
+                "kind = \"openai_compat\"\n",
+                "chat_protocol = \"deepseek\"\n",
+                "native_context_scope = \"native-scope-sentinel\"\n",
+                "prompt_cache = { scope = \"cache-scope-sentinel\", explicit_writes = true }\n",
+                "auto_discover = false\n",
+                "default_timeout_ms = 4321\n",
+                "default_max_retries = 7\n",
+                "base_url = \"https://sentinel-base-url.invalid/v1\"\n",
+                "api_key = \"sk-preset-literal-secret-sentinel-0123456789\"\n",
+                "api_key_env = \"PRESET_SECRET_ENV_SENTINEL\"\n",
+                "extra_headers = { \"X-Preset-Secret-Header\" = \"preset-header-value-sentinel\" }\n",
+                "models = [{ id = \"manual-model\", display_name = \"Manual Model Display\", context_window = 8192, max_output_tokens = 1024, thinking_levels = [\"low\", \"high\"], vision = true, tool_calling = false }]\n",
+                "\n[llm_providers.providers.preset-command]\n",
+                "kind = \"openai_compat\"\n",
+                "chat_protocol = \"generic\"\n",
+                "native_context_scope = \"command-native-scope-sentinel\"\n",
+                "base_url = \"https://sentinel-command-url.invalid/v1\"\n",
+                "api_key = \"!printf provider-command-secret-sentinel\"\n",
+                "auto_discover = false\n",
+                "models = [{ id = \"local-manual-model\" }]\n",
+            ),
+        );
 
         let mut daemon = StdioDaemon::spawn(
             &home,
@@ -2047,7 +2140,7 @@ mod unix {
             })
         };
 
-        let safe_completion = daemon
+        let daemon_completion = daemon
             .request(
                 &serde_json::to_vec(&json!({
                     "jsonrpc": "2.0",
@@ -2055,19 +2148,23 @@ mod unix {
                     "method": "command.complete",
                     "params": { "input": "/config set frontend.daemon." }
                 }))
-                .expect("encode safe completion request"),
+                .expect("encode daemon completion request"),
                 1,
             )
             .await;
-        let candidates = safe_completion["result"]["candidates"]
+        let candidates = daemon_completion["result"]["candidates"]
             .as_array()
-            .expect("safe completion candidates");
+            .expect("daemon completion candidates");
         assert!(contains_candidate(
             candidates,
             "frontend.daemon.max_requests_per_second"
         ));
-        assert!(!contains_candidate(candidates, "transport"));
-        assert!(!contains_candidate(candidates, "schedules"));
+        assert!(contains_candidate(candidates, "frontend.daemon.transport"));
+        assert!(contains_candidate(candidates, "frontend.daemon.schedules"));
+        assert!(
+            !contains_candidate(candidates, SCHEDULE_ID),
+            "schedule identifiers are dynamic and must stay out of completion"
+        );
 
         let providers_completion = daemon
             .request(
@@ -2075,39 +2172,125 @@ mod unix {
                     "jsonrpc": "2.0",
                     "id": 2,
                     "method": "command.complete",
-                    "params": { "input": "/config set llm_providers" }
+                    "params": { "input": "/config set llm_providers." }
                 }))
                 .expect("encode providers completion request"),
                 2,
             )
             .await;
+        let provider_candidates = providers_completion["result"]["candidates"]
+            .as_array()
+            .expect("providers completion candidates");
+        assert!(contains_candidate(
+            provider_candidates,
+            "llm_providers.providers"
+        ));
+        for forbidden in [PRIMARY_PROVIDER, COMMAND_PROVIDER, "manual-model", "local-manual-model"] {
+            assert!(
+                !contains_candidate(provider_candidates, forbidden),
+                "dynamic provider members must stay out of completion: {providers_completion}"
+            );
+        }
+        for hidden in HIDDEN_SCHEMA_NAMES {
+            assert!(
+                !contains_candidate(provider_candidates, hidden),
+                "hidden provider schema member {hidden} must stay out of completion: {providers_completion}"
+            );
+        }
         assert!(
-            providers_completion["result"].is_null()
-                || providers_completion["result"]["candidates"]
-                    .as_array()
-                    .is_some_and(|candidates| {
-                        !contains_candidate(candidates, "llm_providers")
-                            && !contains_candidate(candidates, "providers")
-                    }),
-            "opaque protected subtree must stay out of completion: {providers_completion}"
+            !contains_candidate(provider_candidates, UNKNOWN_LLM_SETTING)
+                && !contains_candidate(provider_candidates, UNKNOWN_LLM_SENTINEL),
+            "unrecognized provider settings must stay out of completion: {providers_completion}"
         );
+        for forbidden in FORBIDDEN {
+            assert!(
+                !contains_candidate(provider_candidates, forbidden),
+                "completion leaked sentinel {forbidden}: {providers_completion}"
+            );
+        }
+
+        let dynamic_providers_completion = daemon
+            .request(
+                &serde_json::to_vec(&json!({
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "command.complete",
+                    "params": { "input": "/config set llm_providers.providers." }
+                }))
+                .expect("encode dynamic providers completion request"),
+                3,
+            )
+            .await;
+        if let Some(candidates) = dynamic_providers_completion["result"]["candidates"].as_array() {
+            for forbidden in [
+                PRIMARY_PROVIDER,
+                COMMAND_PROVIDER,
+                "manual-model",
+                "local-manual-model",
+            ] {
+                assert!(
+                    !contains_candidate(candidates, forbidden),
+                    "dynamic provider members must stay out of completion: {dynamic_providers_completion}"
+                );
+            }
+            for hidden in HIDDEN_SCHEMA_NAMES {
+                assert!(
+                    !contains_candidate(candidates, hidden),
+                    "hidden provider schema member {hidden} must stay out of completion: {dynamic_providers_completion}"
+                );
+            }
+            assert!(
+                !contains_candidate(candidates, UNKNOWN_LLM_SETTING)
+                    && !contains_candidate(candidates, UNKNOWN_LLM_SENTINEL),
+                "unrecognized provider settings must stay out of completion: {dynamic_providers_completion}"
+            );
+            for forbidden in FORBIDDEN {
+                assert!(
+                    !contains_candidate(candidates, forbidden),
+                    "completion leaked sentinel {forbidden}: {dynamic_providers_completion}"
+                );
+            }
+        }
+
+        let dynamic_schedules_completion = daemon
+            .request(
+                &serde_json::to_vec(&json!({
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "command.complete",
+                    "params": { "input": "/config set frontend.daemon.schedules." }
+                }))
+                .expect("encode dynamic schedules completion request"),
+                4,
+            )
+            .await;
+        if let Some(candidates) = dynamic_schedules_completion["result"]["candidates"].as_array() {
+            assert!(
+                !contains_candidate(candidates, SCHEDULE_ID),
+                "schedule identifiers are dynamic and must stay out of completion: {dynamic_schedules_completion}"
+            );
+        }
 
         let safe_show = daemon
             .request(
                 &serde_json::to_vec(&json!({
                     "jsonrpc": "2.0",
-                    "id": 3,
+                    "id": 5,
                     "method": "command.execute",
                     "params": {
                         "input": "/config show frontend.daemon.max_requests_per_second"
                     }
                 }))
                 .expect("encode safe show request"),
-                3,
+                5,
             )
             .await;
         assert!(safe_show["result"].get("operation_id").is_none());
         assert_eq!(safe_show["result"]["presentation"]["target"], json!("popup"));
+        assert_eq!(
+            safe_show["result"]["presentation"]["quote_blocks"],
+            json!(true)
+        );
         let safe_content = safe_show["result"]["content"]
             .as_str()
             .expect("safe configuration show");
@@ -2118,17 +2301,21 @@ mod unix {
         );
         assert!(safe_content.contains("19"), "{safe_content}");
         assert!(!safe_content.contains("<hidden>"), "{safe_content}");
+        assert!(
+            !safe_content.contains(UNKNOWN_LLM_SETTING),
+            "{safe_content}"
+        );
 
         let transport_show = daemon
             .request(
                 &serde_json::to_vec(&json!({
                     "jsonrpc": "2.0",
-                    "id": 4,
+                    "id": 6,
                     "method": "command.execute",
                     "params": { "input": "/config show frontend.daemon.transport" }
                 }))
-                .expect("encode protected leaf show request"),
-                4,
+                .expect("encode daemon transport show request"),
+                6,
             )
             .await;
         assert!(transport_show["result"].get("operation_id").is_none());
@@ -2136,26 +2323,91 @@ mod unix {
             transport_show["result"]["presentation"]["target"],
             json!("popup")
         );
+        assert_eq!(
+            transport_show["result"]["presentation"]["quote_blocks"],
+            json!(true)
+        );
         let transport_content = transport_show["result"]["content"]
             .as_str()
-            .expect("protected leaf show");
-        assert!(transport_content.contains("transport"), "{transport_content}");
-        assert!(transport_content.contains("<hidden>"), "{transport_content}");
+            .expect("daemon transport show");
+        assert_has_line(
+            transport_content,
+            "transport = <table> (default: <table>; apply: restart; source: file)",
+        );
+        assert_has_line(
+            transport_content,
+            "> [frontend.daemon.transport] (effective: file)",
+        );
+        assert_has_line(transport_content, "> type = \"stdio_ndjson\"");
+        assert_has_line(
+            transport_content,
+            "> [frontend.daemon.transport] (default)",
+        );
+        assert_has_line(transport_content, "> type = \"tcp_loopback\"");
+        assert_has_line(transport_content, "> port = 7878");
         assert!(
-            !transport_content.contains("stdio_ndjson"),
-            "{transport_content}"
+            !transport_content.contains("<hidden>") && !transport_content.contains("<withheld>"),
+            "approved transport must not be masked or withheld: {transport_content}"
+        );
+
+        let schedules_show = daemon
+            .request(
+                &serde_json::to_vec(&json!({
+                    "jsonrpc": "2.0",
+                    "id": 7,
+                    "method": "command.execute",
+                    "params": { "input": "/config show frontend.daemon.schedules" }
+                }))
+                .expect("encode daemon schedules show request"),
+                7,
+            )
+            .await;
+        assert!(schedules_show["result"].get("operation_id").is_none());
+        assert_eq!(
+            schedules_show["result"]["presentation"]["target"],
+            json!("popup")
+        );
+        assert_eq!(
+            schedules_show["result"]["presentation"]["quote_blocks"],
+            json!(true)
+        );
+        let schedules_content = schedules_show["result"]["content"]
+            .as_str()
+            .expect("daemon schedules show");
+        assert_has_line(
+            schedules_content,
+            "schedules = <array of tables> (default: []; apply: immediate; source: file)",
+        );
+        assert_has_line(
+            schedules_content,
+            "> [[frontend.daemon.schedules]] (effective: file)",
+        );
+        assert_has_line(schedules_content, &format!("> id = \"{SCHEDULE_ID}\""));
+        assert_has_line(
+            schedules_content,
+            &format!("> session_id = \"{SCHEDULED_SESSION}\""),
+        );
+        assert_has_line(schedules_content, "> interval_secs = 3600");
+        assert_has_line(
+            schedules_content,
+            &format!("> prompt = \"{SCHEDULED_PROMPT}\""),
+        );
+        assert_has_line(schedules_content, "> enabled = false");
+        assert!(
+            !schedules_content.contains("<hidden>") && !schedules_content.contains("<withheld>"),
+            "approved schedules must not be masked or withheld: {schedules_content}"
         );
 
         let providers_show = daemon
             .request(
                 &serde_json::to_vec(&json!({
                     "jsonrpc": "2.0",
-                    "id": 5,
+                    "id": 8,
                     "method": "command.execute",
                     "params": { "input": "/config show llm_providers" }
                 }))
-                .expect("encode opaque protected subtree show request"),
-                5,
+                .expect("encode providers show request"),
+                8,
             )
             .await;
         assert!(providers_show["result"].get("operation_id").is_none());
@@ -2163,21 +2415,162 @@ mod unix {
             providers_show["result"]["presentation"]["target"],
             json!("popup")
         );
+        assert_eq!(
+            providers_show["result"]["presentation"]["quote_blocks"],
+            json!(true)
+        );
         let providers_content = providers_show["result"]["content"]
             .as_str()
-            .expect("opaque protected subtree show");
-        assert!(
-            providers_content.contains("[llm_providers]"),
-            "{providers_content}"
+            .expect("providers show");
+        let (providers_safe, protected_providers) = providers_content
+            .split_once("Protected settings:")
+            .unwrap_or_else(|| {
+                panic!("providers show must include Protected settings: {providers_content}")
+            });
+        assert_eq!(
+            providers_content.matches("Protected settings:").count(),
+            1
         );
         assert!(
-            providers_content.contains("Protected settings:"),
+            providers_safe.contains("[llm_providers]"),
             "{providers_content}"
         );
-        assert!(providers_content.contains("<hidden>"), "{providers_content}");
+        assert_has_line(
+            providers_safe,
+            "providers = <table> (default: <table>; apply: next use; source: file)",
+        );
+        assert_has_line(
+            providers_safe,
+            "> [llm_providers.providers] (effective: file)",
+        );
+        assert_has_line(providers_safe, "> preset-command = <table>");
+        assert_has_line(providers_safe, "> preset-primary = <table>");
+        assert_has_line(
+            providers_safe,
+            "> > [llm_providers.providers.preset-command] (effective: file)",
+        );
+        assert_has_line(
+            providers_safe,
+            "> > [llm_providers.providers.preset-primary] (effective: file)",
+        );
+        assert_has_line(
+            providers_safe,
+            "> > > [llm_providers.providers.preset-command.prompt_cache] (effective: file)",
+        );
+        assert_has_line(
+            providers_safe,
+            "> > > [llm_providers.providers.preset-primary.prompt_cache] (effective: file)",
+        );
+        assert_has_line(
+            providers_safe,
+            "> > > [[llm_providers.providers.preset-command.models]] (effective: file)",
+        );
+        assert_has_line(
+            providers_safe,
+            "> > > [[llm_providers.providers.preset-primary.models]] (effective: file)",
+        );
+        for expected in [
+            "> > kind = \"openai_compat\"",
+            "> > chat_protocol = \"deepseek\"",
+            "> > chat_protocol = \"generic\"",
+            "> > thinking_source = \"live_first\"",
+            "> > auto_discover = false",
+            "> > default_timeout_ms = 4321",
+            "> > default_max_retries = 7",
+            "> > default_timeout_ms = absent",
+            "> > default_max_retries = absent",
+            "> > prompt_cache = <table>",
+            "> > models = <array of tables>",
+            "> > > explicit_writes = true",
+            "> > > explicit_writes = false",
+            "> > > id = \"manual-model\"",
+            "> > > display_name = \"Manual Model Display\"",
+            "> > > context_window = 8192",
+            "> > > max_output_tokens = 1024",
+            "> > > thinking_levels = [\"low\", \"high\"]",
+            "> > > vision = true",
+            "> > > tool_calling = false",
+            "> > > id = \"local-manual-model\"",
+        ] {
+            assert_has_line(providers_safe, expected);
+        }
+        for forbidden in [
+            "api_key",
+            "api_key_env",
+            "base_url",
+            "extra_headers",
+            "native_context_scope",
+            "scope",
+            "https://",
+            "!printf",
+        ] {
+            assert!(
+                !providers_safe.contains(forbidden),
+                "provider safe projection leaked unapproved member {forbidden}: {providers_safe}"
+            );
+        }
+        assert!(
+            !providers_safe.contains(UNKNOWN_LLM_SETTING)
+                && !providers_safe.contains(UNKNOWN_LLM_SENTINEL),
+            "unrecognized provider setting must not appear as a safe setting: {providers_safe}"
+        );
+        assert!(
+            !providers_safe.contains("<hidden>") && !providers_safe.contains("<withheld>"),
+            "approved provider projection, including the command-secret provider, must stay visible: {providers_safe}"
+        );
+        let command_protected =
+            protected_section(protected_providers, "[llm_providers.providers.preset-command]");
+        let primary_protected =
+            protected_section(protected_providers, "[llm_providers.providers.preset-primary]");
+        let llm_protected = protected_section(protected_providers, "[llm_providers]");
+        assert_has_line(
+            llm_protected,
+            &format!("{UNKNOWN_LLM_SETTING} = <hidden>"),
+        );
+        assert!(
+            !llm_protected.contains(UNKNOWN_LLM_SENTINEL)
+                && !protected_providers.contains(UNKNOWN_LLM_SENTINEL),
+            "unrecognized provider setting value must never be disclosed: {protected_providers}"
+        );
+        for protected in [command_protected, primary_protected] {
+            assert_has_line(protected, "api_key = <hidden>");
+            assert_has_line(protected, "api_key_env = <hidden>");
+            assert_has_line(protected, "base_url = <hidden>");
+            assert_has_line(protected, "extra_headers = <hidden>");
+            assert_has_line(protected, "native_context_scope = <hidden>");
+        }
+        for provider in [COMMAND_PROVIDER, PRIMARY_PROVIDER] {
+            let scope_protected = protected_section(
+                protected_providers,
+                &format!("[llm_providers.providers.{provider}.prompt_cache]"),
+            );
+            assert_has_line(scope_protected, "scope = <hidden>");
+        }
+        assert!(
+            !protected_providers.contains("X-Preset-Secret-Header"),
+            "header names must never be disclosed: {protected_providers}"
+        );
+        assert!(
+            !protected_providers.contains("<withheld>"),
+            "protected schema names must use fixed hidden markers: {protected_providers}"
+        );
+        for forbidden in FORBIDDEN {
+            assert!(
+                !providers_content.contains(forbidden),
+                "provider projection leaked sentinel {forbidden}: {providers_content}"
+            );
+        }
 
         let stdout = daemon.terminate("-TERM").await;
-        assert_response_ids(&stdout, &[1, 2, 3, 4, 5]);
+        assert_response_ids(&stdout, &[1, 2, 3, 4, 5, 6, 7, 8]);
+        for line in &stdout {
+            for forbidden in FORBIDDEN {
+                assert!(
+                    !line.contains(forbidden),
+                    "daemon stdout leaked sentinel {forbidden}: {line}"
+                );
+            }
+        }
     }
 
     // Spec: CCM-API-02 / CQC-API-02 / CFG-API-09.
@@ -2241,6 +2634,10 @@ mod unix {
             .await;
         assert!(show["result"].get("operation_id").is_none(), "{show}");
         assert_eq!(show["result"]["presentation"]["target"], json!("popup"));
+        assert_eq!(
+            show["result"]["presentation"]["quote_blocks"],
+            json!(true)
+        );
         let content = show["result"]["content"]
             .as_str()
             .expect("safe public restart setting show");

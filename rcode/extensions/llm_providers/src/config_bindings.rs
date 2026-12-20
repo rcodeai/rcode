@@ -2,22 +2,70 @@
 
 use crate::config::{resolve_section_value, LlmProvidersConfig};
 use rcode_config_contract::{
-    ApplyTiming, BindingGraph, BindingRegistry, DisclosurePolicy, FactDeclaration, FactKey,
-    FieldAbsent, FieldDeclaration, FieldKey, FieldNull, FieldPath, InputDeclaration,
-    OwnerDeclaration, OwnerRegistration, PartialSection, PersistenceSensitivity, SectionAbsent,
-    SectionNull, UnknownFields,
+    ApplyTiming, BindingGraph, BindingRegistry, ConfigPresentationPayload, Disclosure,
+    DisclosurePolicy, FactDeclaration, FactKey, FieldAbsent, FieldDeclaration, FieldKey, FieldNull,
+    FieldPath, InputDeclaration, MemberScalar, MemberSelection, MemberValue, OwnerDeclaration,
+    OwnerRegistration, PartialSection, PersistenceSensitivity, PresentationBatch,
+    PresentationDeclaration, PresentationKey, PresentationRow, SafeDisplayValue, SectionAbsent,
+    SectionNull, SourceFlags, UnknownFields, CONFIG_CONTRACT_PRESENTATION,
 };
-use rcode_core::{ConfigDocument, ConfigResolutionContext, CoreError, CoreResult, Scope};
+use rcode_core::{
+    ConfigDocument, ConfigResolutionContext, CoreError, CoreResult, DurationResolver, DurationUnit,
+    HookOutcome, Scope,
+};
 use serde_json::Value;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 const OWNER: &str = "llm_providers";
 const VALIDATOR: &str = "llm_providers.validate";
 const SECTION_FIELD: FieldKey = FieldKey::new("section");
+const PROVIDERS_FIELD: FieldKey = FieldKey::new("providers");
 const SECTION_PATH: FieldPath = FieldPath::new(&["llm_providers"]);
+const PROVIDERS_PATH: FieldPath = FieldPath::new(&["llm_providers", "providers"]);
 const APPLY_TIMING: ApplyTiming = ApplyTiming::NextUse;
+const DEFAULT_TIMEOUT_FIELD: &str = "default_timeout_ms";
 pub(crate) const CONFIG_FACT: FactKey<LlmProvidersConfig> = FactKey::new("llm_providers.config");
 const EMPTY_CONFIG_FACT: FactKey<LlmProvidersConfig> = FactKey::new("llm_providers.empty_config");
+const PRESENTATION_KEY: PresentationKey =
+    PresentationKey::new("llm_providers.providers", PROVIDERS_PATH);
+const PRESENTATION_DESCRIPTION: &str =
+    "configure LLM provider entries and their nonsecret settings";
+const PROVIDERS_SELECTION: MemberSelection = MemberSelection::Map(&MemberSelection::Fields(&[
+    ("kind", MemberSelection::Scalar),
+    ("chat_protocol", MemberSelection::Scalar),
+    ("thinking_source", MemberSelection::Scalar),
+    ("auto_discover", MemberSelection::Scalar),
+    ("default_timeout_ms", MemberSelection::Scalar),
+    ("default_max_retries", MemberSelection::Scalar),
+    (
+        "prompt_cache",
+        MemberSelection::Fields(&[
+            ("scope", MemberSelection::Hidden),
+            ("explicit_writes", MemberSelection::Scalar),
+        ]),
+    ),
+    (
+        "models",
+        MemberSelection::Array(&MemberSelection::Fields(&[
+            ("id", MemberSelection::Scalar),
+            ("display_name", MemberSelection::Scalar),
+            ("context_window", MemberSelection::Scalar),
+            ("max_output_tokens", MemberSelection::Scalar),
+            (
+                "thinking_levels",
+                MemberSelection::Array(&MemberSelection::Scalar),
+            ),
+            ("vision", MemberSelection::Scalar),
+            ("tool_calling", MemberSelection::Scalar),
+        ])),
+    ),
+    ("base_url", MemberSelection::Hidden),
+    ("api_key", MemberSelection::Hidden),
+    ("api_key_env", MemberSelection::Hidden),
+    ("native_context_scope", MemberSelection::Hidden),
+    ("extra_headers", MemberSelection::Hidden),
+]));
 pub(crate) const GRAPH_REJECTION: &str =
     "llm_providers: configuration binding graph is invalid";
 
@@ -33,19 +81,32 @@ pub(crate) fn register(
         SectionNull::Reject,
         PartialSection::FillFieldDefaults,
         UnknownFields::Ignore,
-        vec![FieldDeclaration::new(
-            SECTION_FIELD,
-            SECTION_PATH,
-            CONFIG_FACT.id(),
-            Some(EMPTY_CONFIG_FACT.id()),
-            FieldAbsent::DefaultFact,
-            FieldNull::Reject,
-            APPLY_TIMING,
-            None,
-            DisclosurePolicy::OwnerSafeProjection,
-            PersistenceSensitivity::Credential,
-        )
-        .with_protected_subtree()],
+        vec![
+            FieldDeclaration::new(
+                SECTION_FIELD,
+                SECTION_PATH,
+                CONFIG_FACT.id(),
+                Some(EMPTY_CONFIG_FACT.id()),
+                FieldAbsent::DefaultFact,
+                FieldNull::Reject,
+                APPLY_TIMING,
+                None,
+                DisclosurePolicy::Withhold,
+                PersistenceSensitivity::Credential,
+            ),
+            FieldDeclaration::new(
+                PROVIDERS_FIELD,
+                PROVIDERS_PATH,
+                CONFIG_FACT.id(),
+                Some(EMPTY_CONFIG_FACT.id()),
+                FieldAbsent::DefaultFact,
+                FieldNull::Reject,
+                APPLY_TIMING,
+                None,
+                DisclosurePolicy::OwnerSafeProjection,
+                PersistenceSensitivity::Credential,
+            ),
+        ],
     ));
     owner.register_fact(FactDeclaration::new(
         EMPTY_CONFIG_FACT,
@@ -61,6 +122,10 @@ pub(crate) fn register(
         [InputDeclaration::required(EMPTY_CONFIG_FACT)],
         resolve_config,
     ))?;
+    owner.register_presentation(
+        PresentationDeclaration::new(PRESENTATION_KEY, PRESENTATION_DESCRIPTION, [], [])
+            .with_member_selection(PROVIDERS_SELECTION),
+    )?;
     Ok((registry, owner))
 }
 
@@ -112,6 +177,374 @@ fn value_at<'a>(document: &'a ConfigDocument, path: &FieldPath) -> Option<&'a Va
         value = value.get(*segment)?;
     }
     Some(value)
+}
+
+/// Registers the canonical fail-fast owner projection hook (`CQC-API-02`).
+pub(crate) fn register_presentation_hook(
+    scope: &Scope,
+    owner: OwnerRegistration,
+) -> CoreResult<()> {
+    scope.hooks().register(
+        &CONFIG_CONTRACT_PRESENTATION,
+        0,
+        move |_scope, batch: &mut PresentationBatch| {
+            let owner = owner.clone();
+            Box::pin(async move {
+                batch.for_owner(&owner, |payload: &mut ConfigPresentationPayload| {
+                    project_presentation(payload, &owner)
+                })?;
+                Ok(HookOutcome::Continue)
+            })
+        },
+    )
+}
+
+fn project_presentation(
+    payload: &mut ConfigPresentationPayload,
+    owner: &OwnerRegistration,
+) -> CoreResult<()> {
+    let key = *payload.request().metadata.key();
+    if key != PRESENTATION_KEY {
+        return Ok(());
+    }
+    if payload.is_default_only() {
+        if payload
+            .evaluation(owner, &key, &EMPTY_CONFIG_FACT)?
+            .is_none()
+        {
+            return Ok(());
+        }
+        return payload.push(
+            owner,
+            PresentationRow::default_only(key, Some(empty_providers())),
+        );
+    }
+    let projected = {
+        let Some(members) = payload.selected_members(owner, &key)? else {
+            return Ok(());
+        };
+        match project_providers(members) {
+            Some(value) => value,
+            None => return Ok(()),
+        }
+    };
+    let Disclosure::Known(source) = complete_source_flags(payload) else {
+        return Ok(());
+    };
+    payload.push(
+        owner,
+        PresentationRow::new(
+            key,
+            Disclosure::Known(Some(empty_providers())),
+            Disclosure::Known(projected),
+            Disclosure::Known(APPLY_TIMING),
+            Disclosure::Known(source),
+        ),
+    )
+}
+
+fn complete_source_flags(payload: &ConfigPresentationPayload) -> Disclosure<SourceFlags> {
+    let mut combined = SourceFlags::default();
+    for field in payload.request().metadata.field_closure() {
+        let Disclosure::Known(source) = payload.evidence().source(field) else {
+            return Disclosure::Withheld;
+        };
+        combined.built_in_default |= source.built_in_default;
+        combined.preset_default |= source.preset_default;
+        combined.file |= source.file;
+        combined.preset_override |= source.preset_override;
+        combined.environment_override |= source.environment_override;
+        combined.extension_override |= source.extension_override;
+        combined.temporary_overlay |= source.temporary_overlay;
+        combined.session_override |= source.session_override;
+        combined.agent_override |= source.agent_override;
+    }
+    Disclosure::Known(combined)
+}
+
+fn empty_providers() -> SafeDisplayValue {
+    SafeDisplayValue::inline_table(Vec::new())
+}
+
+fn project_providers(value: MemberValue<'_>) -> Option<SafeDisplayValue> {
+    match value {
+        MemberValue::Absent => Some(empty_providers()),
+        MemberValue::Map(mut entries) => {
+            entries.sort_by(|left, right| left.0.cmp(right.0));
+            let mut projected = Vec::with_capacity(entries.len());
+            for (id, entry) in entries {
+                if id.trim().is_empty() {
+                    return None;
+                }
+                projected.push((id.to_string(), project_provider(entry)?));
+            }
+            Some(SafeDisplayValue::inline_table(projected))
+        }
+        _ => None,
+    }
+}
+
+fn project_provider(value: MemberValue<'_>) -> Option<SafeDisplayValue> {
+    let MemberValue::Fields(fields) = value else {
+        return None;
+    };
+    let kind = match selected_field(&fields, "kind")? {
+        MemberValue::Scalar(MemberScalar::String(kind)) => *kind,
+        _ => return None,
+    };
+    let descriptor = crate::provider_kind_descriptor(kind)?;
+    if !descriptor.enabled() {
+        return None;
+    }
+    let chat_protocol = project_chat_protocol(
+        selected_field(&fields, "chat_protocol")?,
+        descriptor,
+    )?;
+    let thinking_source =
+        project_thinking_source(selected_field(&fields, "thinking_source")?, kind)?;
+    let auto_discover =
+        project_optional_bool(selected_field(&fields, "auto_discover")?)?;
+    let default_timeout_ms =
+        project_timeout(selected_field(&fields, "default_timeout_ms")?)?;
+    let default_max_retries =
+        project_max_retries(selected_field(&fields, "default_max_retries")?)?;
+    let explicit_writes =
+        project_explicit_writes(selected_field(&fields, "prompt_cache")?)?;
+    let models = project_models(selected_field(&fields, "models")?)?;
+    Some(SafeDisplayValue::inline_table(vec![
+        ("kind".to_string(), SafeDisplayValue::string(kind)),
+        ("chat_protocol".to_string(), chat_protocol),
+        ("thinking_source".to_string(), thinking_source),
+        ("auto_discover".to_string(), auto_discover),
+        ("default_timeout_ms".to_string(), default_timeout_ms),
+        ("default_max_retries".to_string(), default_max_retries),
+        (
+            "prompt_cache".to_string(),
+            SafeDisplayValue::inline_table(vec![(
+                "explicit_writes".to_string(),
+                explicit_writes,
+            )]),
+        ),
+        ("models".to_string(), models),
+    ]))
+}
+
+fn selected_field<'s, 'a>(
+    fields: &'s [(&'static str, MemberValue<'a>)],
+    name: &str,
+) -> Option<&'s MemberValue<'a>> {
+    fields
+        .iter()
+        .find(|(field_name, _)| *field_name == name)
+        .map(|(_, value)| value)
+}
+
+fn project_chat_protocol(
+    value: &MemberValue<'_>,
+    descriptor: &crate::ProviderKindDescriptor,
+) -> Option<SafeDisplayValue> {
+    match value {
+        MemberValue::Absent | MemberValue::Null => Some(SafeDisplayValue::absent()),
+        MemberValue::Scalar(MemberScalar::String(protocol))
+            if descriptor.supports_chat_protocol()
+                && descriptor.supports_chat_protocol_value(*protocol) =>
+        {
+            Some(SafeDisplayValue::string(*protocol))
+        }
+        _ => None,
+    }
+}
+
+fn project_thinking_source(
+    value: &MemberValue<'_>,
+    kind: &str,
+) -> Option<SafeDisplayValue> {
+    match value {
+        MemberValue::Absent | MemberValue::Null => Some(SafeDisplayValue::string("live_first")),
+        MemberValue::Scalar(MemberScalar::String(source))
+            if kind == "openai" && matches!(*source, "live_first" | "prefer_summary") =>
+        {
+            Some(SafeDisplayValue::string(*source))
+        }
+        _ => None,
+    }
+}
+
+fn project_optional_bool(value: &MemberValue<'_>) -> Option<SafeDisplayValue> {
+    match value {
+        MemberValue::Absent | MemberValue::Null => Some(SafeDisplayValue::absent()),
+        MemberValue::Scalar(MemberScalar::Boolean(value)) => {
+            Some(SafeDisplayValue::boolean(*value))
+        }
+        _ => None,
+    }
+}
+
+fn project_timeout(value: &MemberValue<'_>) -> Option<SafeDisplayValue> {
+    match value {
+        MemberValue::Absent | MemberValue::Null => Some(SafeDisplayValue::absent()),
+        MemberValue::Scalar(MemberScalar::Unsigned(value)) if *value > 0 => {
+            Some(SafeDisplayValue::integer(*value))
+        }
+        MemberValue::Scalar(MemberScalar::Integer(value)) if *value > 0 => {
+            Some(SafeDisplayValue::integer(*value as u64))
+        }
+        MemberValue::Scalar(MemberScalar::String(raw)) => {
+            let resolved = DurationResolver::new(DurationUnit::Milliseconds)
+                .resolve(&Value::String((*raw).to_string()), DEFAULT_TIMEOUT_FIELD)
+                .ok()?;
+            if resolved == 0 {
+                return None;
+            }
+            Some(SafeDisplayValue::integer(resolved))
+        }
+        _ => None,
+    }
+}
+
+fn project_max_retries(value: &MemberValue<'_>) -> Option<SafeDisplayValue> {
+    match value {
+        MemberValue::Absent | MemberValue::Null => Some(SafeDisplayValue::absent()),
+        MemberValue::Scalar(MemberScalar::Unsigned(value)) if *value <= u64::from(u32::MAX) => {
+            Some(SafeDisplayValue::integer(*value))
+        }
+        MemberValue::Scalar(MemberScalar::Integer(value))
+            if *value >= 0 && *value <= i64::from(u32::MAX) =>
+        {
+            Some(SafeDisplayValue::integer(*value as u64))
+        }
+        _ => None,
+    }
+}
+
+fn project_explicit_writes(value: &MemberValue<'_>) -> Option<SafeDisplayValue> {
+    let enabled = match value {
+        MemberValue::Absent | MemberValue::Null => false,
+        MemberValue::Fields(fields) => {
+            match selected_field(fields.as_slice(), "explicit_writes")? {
+                MemberValue::Absent | MemberValue::Null => false,
+                MemberValue::Scalar(MemberScalar::Boolean(value)) => *value,
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    Some(SafeDisplayValue::boolean(enabled))
+}
+
+fn project_models(value: &MemberValue<'_>) -> Option<SafeDisplayValue> {
+    match value {
+        MemberValue::Absent => Some(SafeDisplayValue::array(Vec::new())),
+        MemberValue::Array(items) => {
+            let mut ids = HashSet::with_capacity(items.len());
+            let mut models = Vec::with_capacity(items.len());
+            for item in items.iter() {
+                let MemberValue::Fields(fields) = item else {
+                    return None;
+                };
+                let fields = fields.as_slice();
+                let id = match selected_field(fields, "id")? {
+                    MemberValue::Scalar(MemberScalar::String(id)) if valid_model_id(*id) => *id,
+                    _ => return None,
+                };
+                if !ids.insert(id) {
+                    return None;
+                }
+                models.push(project_model(item)?);
+            }
+            Some(SafeDisplayValue::array(models))
+        }
+        _ => None,
+    }
+}
+
+fn valid_model_id(id: &str) -> bool {
+    !id.is_empty() && !id.chars().any(char::is_control)
+}
+
+fn project_model(value: &MemberValue<'_>) -> Option<SafeDisplayValue> {
+    let MemberValue::Fields(fields) = value else {
+        return None;
+    };
+    let fields = fields.as_slice();
+    let id = match selected_field(fields, "id")? {
+        MemberValue::Scalar(MemberScalar::String(id)) if valid_model_id(*id) => {
+            SafeDisplayValue::string(*id)
+        }
+        _ => return None,
+    };
+    Some(SafeDisplayValue::inline_table(vec![
+        ("id".to_string(), id),
+        (
+            "display_name".to_string(),
+            project_model_display_name(selected_field(fields, "display_name")?)?,
+        ),
+        (
+            "context_window".to_string(),
+            project_optional_positive_integer(selected_field(fields, "context_window")?)?,
+        ),
+        (
+            "max_output_tokens".to_string(),
+            project_optional_positive_integer(selected_field(fields, "max_output_tokens")?)?,
+        ),
+        (
+            "thinking_levels".to_string(),
+            project_thinking_levels(selected_field(fields, "thinking_levels")?)?,
+        ),
+        (
+            "vision".to_string(),
+            project_optional_bool(selected_field(fields, "vision")?)?,
+        ),
+        (
+            "tool_calling".to_string(),
+            project_optional_bool(selected_field(fields, "tool_calling")?)?,
+        ),
+    ]))
+}
+
+fn project_model_display_name(value: &MemberValue<'_>) -> Option<SafeDisplayValue> {
+    match value {
+        MemberValue::Absent | MemberValue::Null => Some(SafeDisplayValue::absent()),
+        MemberValue::Scalar(MemberScalar::String(name))
+            if !name.chars().any(char::is_control) =>
+        {
+            Some(SafeDisplayValue::string(*name))
+        }
+        _ => None,
+    }
+}
+
+fn project_optional_positive_integer(value: &MemberValue<'_>) -> Option<SafeDisplayValue> {
+    match value {
+        MemberValue::Absent | MemberValue::Null => Some(SafeDisplayValue::absent()),
+        MemberValue::Scalar(MemberScalar::Unsigned(value)) if *value > 0 => {
+            Some(SafeDisplayValue::integer(*value))
+        }
+        MemberValue::Scalar(MemberScalar::Integer(value)) if *value > 0 => {
+            Some(SafeDisplayValue::integer(*value as u64))
+        }
+        _ => None,
+    }
+}
+
+fn project_thinking_levels(value: &MemberValue<'_>) -> Option<SafeDisplayValue> {
+    match value {
+        MemberValue::Absent | MemberValue::Null => Some(SafeDisplayValue::absent()),
+        MemberValue::Array(levels) => {
+            let mut projected = Vec::with_capacity(levels.len());
+            for level in levels {
+                let MemberValue::Scalar(MemberScalar::String(level)) = level else {
+                    return None;
+                };
+                if rcode_protocol::ThinkingLevel::parse(*level).is_none() {
+                    return None;
+                }
+                projected.push(SafeDisplayValue::string(*level));
+            }
+            Some(SafeDisplayValue::array(projected))
+        }
+        _ => None,
+    }
 }
 
 
