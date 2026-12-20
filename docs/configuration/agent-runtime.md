@@ -68,6 +68,10 @@ max_iterations = 6
 ```
 
 
+## Private configuration inspection
+
+For private `/config show` inspection, the `agent_runtime` owner's declared typed fields are public by default: `default_provider`, `default_model`, `fallback_models`, `system_prompt`, `temperature`, `max_tokens`, `request_timeout_ms`, `streaming_timeout_ms`, `max_retries`, `stream_responses`, `max_tool_iterations`, `max_concurrent_sessions`, `max_subagent_depth`, `max_concurrent_subagents`, `tool_batch_timeout_ms`, `auto_create_session`, `mailbox_capacity`, and the `subagent_roles` map. For each authorized role, the owner exposes the role identifier and known typed fields `description`, `model`, `fallback_models`, `system_prompt`, `allowed_tools`, `max_iterations`, `temperature`, and `max_tokens`; unrecognized role members are listed by name only from the admitted effective snapshot under `Protected settings` as `key = <hidden>` under their TOML parent section, without values or descendants. Prompt literals are public even when personally sensitive; selected values whose evidence comes from `!command` or is otherwise unproven remain withheld, and inspection never executes commands or displays command text or results. Role identifiers are not dynamically completed or expanded through `/config status`, and `/config status` never expands hidden or dynamic names.
+
 ## Model target syntax and thinking levels
 
 Every complete model target uses `provider/model:level`. The parser splits at the first `/` and the final `:`, and requires a nonempty provider, model, and level; a target without the final colon and level is invalid. This applies to global and role fallback entries, role overrides, session model metadata, command and RPC inputs, and custom-subagent inputs.

@@ -51,7 +51,7 @@ The chatbot's interactive CLI accepts these commands in both Plain and optional 
 `/config` is shorthand for `/config show`. `/config reload` is the shared explicit reload action (the daemon's direct `config.reload` RPC remains separate and unchanged); `/reload` is not an alias or command. For example, where the selected composition accepts the setting:
 
 ```text
-/config show llm_providers.providers.openai.kind
+/config show llm_providers.providers
 /config show agent_runtime
 /config show agent_runtime.
 /config set llm_providers.providers.openai.kind "openai"
@@ -65,22 +65,52 @@ Each path is one shell-like argument. The loader parses it as one complete TOML 
 /config show 'providers."a.b"'
 ```
 
-That path has two segments, `providers` and `a.b`. `/config show [path]` filters verified registered keys by complete decoded path-segment prefix, including the exact key and all registered descendants, and accepts one optional trailing separator outside quotes for inspection only; `/config show agent_runtime.` therefore selects the same prefix as `/config show agent_runtime`, while `set` and `unset` never expand prefixes. Show output groups rows by TOML parent section with escaped keys and effective values on assignment lines. In the TUI, headings use muted blue-gray, keys use lavender, values are subdued, and annotations are gray `(default: …; apply: …; source: …)`, adding `pending` (the accepted desired value for an admitted restart difference) and `origin` (the next lower supplying layer's value, omitting implicit built-in defaults and absent layers) only when applicable. Withheld and absent states stay withheld or absent rather than being replaced by an invented effective value. Protected rows are listed separately with safe static names, and protected values or opaque subtrees are masked with fixed `<hidden>` markers.
+That path has two segments, `providers` and `a.b`. `/config show [path]` filters verified registered keys by complete decoded path-segment prefix, including the exact key and all registered descendants, and accepts one optional trailing separator outside quotes for inspection only; `/config show agent_runtime.` therefore selects the same prefix as `/config show agent_runtime`, while `set` and `unset` never expand prefixes. Show output groups rows by TOML parent section with escaped keys and effective values on assignment lines, one blank line after each group heading and between protected TOML sections, and consecutive scalar assignments. Tables and arrays of tables in an assignment or annotation become unnumbered `<table>` and `<array of tables>` markers followed by nested Markdown blockquotes (one level deeper per descent) with full escaped TOML section paths, one `[[path]]` section per table-array element in order, and gray view/source labels using only independently proven flags; scalar arrays stay inline and empty collections are preserved. In the TUI, headings use muted blue-gray, keys are bold lavender, strings green, numbers orange, booleans purple, values are subdued, and annotations use gray `(default: …; apply: …; source: …)`, distinguishing apply and source in blue tones; `pending` (the accepted desired value for an admitted restart difference) and `origin` (the next lower supplying layer's value, omitting implicit built-in defaults and absent layers) are private inspection annotations shown only when applicable. Private inspection opts into `Presentation.quote_blocks = true`; nested blocks keep leading Markdown `> ` markers in plain content and RPC, render with muted bars in the TUI, and the boolean is omitted from wire JSON when false. Withheld and absent states stay withheld or absent rather than being replaced by an invented effective value.
 
-A shown value is returned only when an owner has explicitly approved that exact path for safe presentation; `/config show` is not a raw configuration dump. Credentials, provider headers, unknown or dynamic fields, executable `!command` expressions and their results, and rows with hidden or unproven source evidence are withheld; unknown or unsafe paths return fixed value-free feedback. `/config status` is value-free: it lists only authorized public names and their visible counts for pending restart-required settings, unsaved overlay entries, and saved-but-masked entries, with a fixed notice independent of hidden membership. Its source-participation hint is generic (`none`, `present`, or `unknown`) and includes no source name, path, environment variable name, or value; unknown provenance is reported as `unknown`, not `none`.
+Settings are public by default inside each owner's declared typed schema; an owner may explicitly hide a named field or an entire subtree. Declared hidden fields/subtrees and unrecognized paths are grouped under `Protected settings`; leaf names are displayed as `key = <hidden>` under their TOML parent section, while an opaque hidden subtree is shown as its own `[path]` section followed by `<hidden>`, with no hidden counts and no child names below an opaque node. Visibility is decided by owners alone, never hardcoded by the shared configuration layer or a domain-specific rule, and `/config show` is not a raw configuration dump. For dynamic collections the owner instantiates its schema under independently authorized public identifiers and shows typed members only at the static owner key; excluded members are not revealed and never affect public values. An excluded provider credential supplied through `!command` does not hide the public `llm_providers.providers` map, while selected public inputs whose own evidence is command-tainted or unproven remain withheld. Secrets, provider headers, opaque subtrees, and rows with hidden or unproven source evidence are withheld; unknown or unsafe paths return fixed value-free feedback. Prompt and template literals are public for private inspection even when personally sensitive; inspection never executes `!command` or displays command text or results. `/config status` is value-free: it lists only authorized public names and their visible counts for pending restart-required settings, unsaved overlay entries, and saved-but-masked entries, with a fixed notice independent of hidden membership and no hidden or dynamic expansion. Its source-participation hint is generic (`none`, `present`, or `unknown`) and includes no source name, path, environment variable name, or value; unknown provenance is reported as `unknown`, not `none`.
 
 For example, an illustrative sectioned show result with annotations is:
 
 ```text
 [agent_runtime]
 default_provider = "openai"  (default: "openai"; apply: next turn; source: file)
-max_retries = 3              (default: 5; apply: restart; source: environment; origin: 5)
-[protected]
-config_loader.env_prefix = <hidden>
-llm_providers.providers = <hidden>
+max_retries = 3              (default: 2; apply: next turn; source: environment; origin: 2)
+system_prompt = "Review the diff and summarize it."  (default: none; apply: next turn; source: file)
+
+[llm_providers]
+providers = <table>  (default: {}; apply: next use; source: file)
+> [llm_providers.providers]  (effective: file)
+> > openai = <table>
+> > > [llm_providers.providers.openai]  (effective)
+> > > kind = "openai"
+> > > models = <array of tables>
+> > > > [[llm_providers.providers.openai.models]]  (effective)
+> > > > id = "gpt-4o-mini"
+> > > > tool_calling = true
+
+[frontend.daemon]
+transport = <table>  (default: <table>; apply: restart; source: file)
+> [frontend.daemon.transport]  (effective: file)
+> type = "tcp_loopback"
+> port = 7878
+schedules = <array of tables>  (default: []; apply: immediate; source: file)
+> [[frontend.daemon.schedules]]  (effective: file)
+> id = "hourly-check-in"
+> session_id = "replace-with-an-existing-session-id"
+> interval_secs = 3600
+> prompt = "Summarize recent activity."
+> enabled = true
+
+Protected settings:
+
+[llm_providers.providers.openai]
+api_key = <hidden>
+
+[llm_providers.providers.openai.extra_headers]
+<hidden>
 ```
 
-For `set`, everything after the path is one raw TOML value expression, passed through unchanged. String literals need TOML quotes, as in the example above; numbers, arrays, and inline tables can also be supplied. The loader parses the expression and rejects newly supplied executable `!command` values. `set` completion offers only owner-approved static syntax hints for the decoded path: `true`/`false`, paired quotes with the cursor placed inside, explicitly allowed quoted enum choices, and paired brackets with matching array element suggestions. Candidates may set a relative `cursor_offset` to place the cursor inside empty pairs, preserve surrounding quotes, spaces, suffix text, and quoted commas, and never disclose actual configured values, dynamic state, or inferred schemas. Accepted edits form a process-wide temporary overlay above environment values. It survives reloads until explicitly unset or the process exits. `unset` removes only the selected overlay entry and reveals the current lower-priority source; it does not delete a TOML key.
+For `set`, everything after the path is one raw TOML value expression, passed through unchanged. String literals need TOML quotes, as in the example above; numbers, arrays, and inline tables can also be supplied. The loader parses the expression and rejects newly supplied executable `!command` values. `set` completion offers only owner-approved static syntax hints for the decoded path: `true`/`false`, paired quotes with the cursor placed inside, explicitly allowed quoted enum choices, and paired brackets with matching array element suggestions. Candidates may set a relative `cursor_offset` to place the cursor inside empty pairs, preserve surrounding quotes, spaces, suffix text, and quoted commas, and never disclose actual configured values, dynamic state, inferred schemas, or dynamic collection members (provider IDs, role names, or schedule entries). Accepted edits form a process-wide temporary overlay above environment values. It survives reloads until explicitly unset or the process exits. `unset` removes only the selected overlay entry and reveals the current lower-priority source; it does not delete a TOML key.
 
 `/config save` writes the complete accepted overlay batch to the active selected TOML file only. It does not create a missing file, choose a fallback destination, or reload the running configuration. A warning-free plan saves immediately. If the plan needs confirmation, the first command shows a fixed, value-free warning and retains that exact plan; `/config save confirm` consumes the one-shot confirmation for that plan without replanning. Warnings can cover a value masked by a higher-priority source, possible loss of comments/formatting inside a replaced value, target-file metadata changes, a sensitive or credential value that would be written as plaintext, or a value whose setting is unknown. The preview lists every staged field path and identifies the masked subset, but never reveals configuration values, raw errors, or capability tokens. Confirmation authorizes persistence of the explicitly entered raw values only. A masked saved entry remains in the live overlay and is counted as saved-but-masked in status.
 

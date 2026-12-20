@@ -5,7 +5,7 @@ description: Configure shared TUI status bars and per-turn footer templates.
 
 # `[frontend]` configuration
 
-`[frontend]` contains the templates shared by the CLI TUI and the daemon status APIs. The shared scanner, defaults, and safe placeholder projections are specified by `PROTO-API-09`. Its fields support partial TOML overrides: omitted fields use the defaults below, while an explicitly empty array stays empty. The component-specific settings are documented in [CLI frontend configuration](/configuration/frontend-cli) and [daemon frontend configuration](/configuration/frontend-daemon).
+`[frontend]` contains the templates shared by the CLI TUI and the daemon status APIs. The shared scanner, defaults, and safe placeholder projections are specified by `PROTO-API-09`. Its fields support partial TOML overrides: omitted fields use the defaults below, while an explicitly empty array stays empty. The shared `top_status_bar`, `status_bar`, and `turn_footer` templates are public typed settings declared by the frontend owner for private `/config show` inspection. The component-specific settings are documented in [CLI frontend configuration](/configuration/frontend-cli) and [daemon frontend configuration](/configuration/frontend-daemon).
 
 | Setting | Type and default | Behavior |
 | --- | --- | --- |
@@ -56,7 +56,7 @@ Status-bar items that render to empty text are omitted; remaining items are join
 
 ## Command presentation templates
 
-Shared command presentations use the same recognized style tags and brace escapes as status templates; they are generated command output, not a `[frontend]` setting, and do not resolve status placeholders. A complete nonempty expression such as `{session}` or `{unknown}` remains literal, including its braces; <span v-pre>`{{`</span> and <span v-pre>`}}`</span> each produce one literal brace. `Presentation::plain_text()` removes recognized style tags, unescapes braces once, preserves line breaks, and neutralizes unsafe controls. Use `push_literal(&str)` when appending projected text so its braces and controls remain literal rather than becoming markup or terminal commands.
+Shared command presentations use the same recognized style tags and brace escapes as status templates; they are generated command output, not a `[frontend]` setting, and do not resolve status placeholders. A complete nonempty expression such as `{session}` or `{unknown}` remains literal, including its braces; <span v-pre>`{{`</span> and <span v-pre>`}}`</span> each produce one literal brace. `Presentation::plain_text()` removes recognized style tags, unescapes braces once, preserves line breaks, and neutralizes unsafe controls. Use `push_literal(&str)` when appending projected text so its braces and controls remain literal rather than becoming markup or terminal commands. `Presentation.quote_blocks: bool` defaults to false and is omitted from wire JSON when false; when true on a popup, leading Markdown `> ` markers denote nested quotes, stay in plain content and RPC, and may render as bars in styled clients. No other Markdown interpretation is implied.
 
 ## Built-in top and bottom bar placeholders
 

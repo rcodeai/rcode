@@ -22,6 +22,10 @@ For JSONL, the default session directory contains `meta.json` and an `agents/` d
 
 `max_messages_per_context` is per agent, not a single cap shared across all agents in a session. Pruning happens as messages are appended, not immediately just because the configured limit changed. Lowering the limit therefore does not rewrite every stored history at reload time; a later append applies the new limit to that agent's history. System messages are retained even if they alone exceed the limit.
 
+## Private configuration inspection
+
+For private `/config show` inspection, the `session_store` owner's declared typed fields are public by default: `backend`, `data_dir`, `max_messages_per_context`, and `fsync_on_append` are shown with their typed values. Unrecognized keys are listed by name only from the admitted effective snapshot under `Protected settings` as `key = <hidden>` under their TOML parent section, without values or descendants. `data_dir` is shown as the configured path, preserving omitted/default-layout and `Memory`-ignore semantics rather than substituting a different layout. Selected values whose evidence comes from `!command` or is otherwise unproven remain withheld, and inspection never executes commands or displays command text or results.
+
 ## Prompt cache metadata
 
 Prompt-cache storage contains bounded cache metadata only; it does not store provider KV data or conversation history. The JSONL backend keeps this metadata in the optional `prompt-cache.json` sidecar, so it can remain available across process restarts. The memory backend keeps it only in process-local memory, and it is not included in checkpoint state.
