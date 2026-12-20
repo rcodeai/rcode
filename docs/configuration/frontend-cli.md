@@ -83,6 +83,8 @@ quit = "ctrl+q"
 
 Notifications outside the selected category remain individual groups. Group members have no generated blank between them. Add one generated blank where a group meets other visible content or another group; the final group has one trailing blank, with no synthetic leading blank at the start. Grouping changes generated spacing only: it preserves authored blank rows, message content, order, colors, and the reading anchor. A hot-reload change immediately reprojects retained TUI rows while preserving the reading position. It does not alter filtering or retention, result-overlay layout, Plain output, or daemon delivery. For example, set `notification_grouping = "all"` to group adjacent notifications across both categories. (`CLI-API-02`, `CLI-API-07`.)
 
+Transient session errors and turn notices are rendered in the TUI as `[session · <source>] <message>`, where `<source>` is `llm` or `turn`, using the global notification prefix and body palette and Markdown rules. The same projection applies to child LLM errors in subagent inspection. The label is local TUI presentation only: it does not publish a global message or make session content eligible for `hidden_notifications` or other global kind filtering. Session routing, hook input, error deduplication, ordinary notification grouping, and Plain text are unchanged.
+
 ## Thinking display
 
 Some providers can return readable reasoning text (thinking) separately from answer text. TUI builds retain that text in the per-session transcript, including for background sessions and turns that are still running, and they restore completed thinking when a stored session is reopened. The plain line-oriented CLI does not display thinking.

@@ -1,5 +1,5 @@
 use super::*;
-use rcode_protocol::{CommandOutput, Presentation};
+use rcode_protocol::{ActivityStatus, CommandOutput, Presentation};
 use crate::surface::{InputEvent, OutputKind, PrivateNoticeKind, Surface};
 use crate::config::NotificationGrouping;
 use crossterm::event::{
@@ -1303,7 +1303,7 @@ async fn operation_receipts_remain_global_and_distinct_while_private_overlay_is_
     let before_scroll = private_scroll(&surface);
     let before_cursor = surface.model.cursor;
     let rows_before_receipts = draw_rows(&mut surface);
-    let receipt = "[you · TUI] session settings updated";
+    let receipt = "[you · tui] session settings updated";
 
     for _ in 0..2 {
         surface
@@ -1312,6 +1312,8 @@ async fn operation_receipts_remain_global_and_distinct_while_private_overlay_is_
                 receipt,
                 false,
                 "session.model.update",
+                ActivityStatus::Succeeded,
+                "[you · tui]".len(),
             )
             .await
             .expect("writes a typed operation receipt");
@@ -1384,13 +1386,31 @@ async fn operation_messages_preserve_manual_reading_and_session_isolation() {
         transcript_reading::TranscriptReading::Manual(_)
     ));
 
-    for (kind, text, notification_kind) in [
-        (OutputKind::Notice, "[you · TUI] config reloaded: v1 -> v2", "config.reload"),
-        (OutputKind::Notice, "[RPC #2] config reloaded: v2 -> v3", "config.reload"),
-        (OutputKind::Error, "[file watcher] config reload failed", "config.reload"),
+    for (kind, text, notification_kind, status, prefix_len) in [
+        (
+            OutputKind::Notice,
+            "[you · tui] config reloaded: v1 -> v2",
+            "config.reload",
+            ActivityStatus::Succeeded,
+            "[you · tui]".len(),
+        ),
+        (
+            OutputKind::Notice,
+            "[rpc #2] config reloaded: v2 -> v3",
+            "config.reload",
+            ActivityStatus::Succeeded,
+            "[rpc #2]".len(),
+        ),
+        (
+            OutputKind::Error,
+            "[file watcher] config reload failed",
+            "config.reload",
+            ActivityStatus::Failed,
+            "[file watcher]".len(),
+        ),
     ] {
         surface
-            .write_operation(kind, text, false, notification_kind)
+            .write_operation(kind, text, false, notification_kind, status, prefix_len)
             .await
             .expect("writes a typed global operation message");
         assert!(surface.model.private_feedback.is_none());
@@ -1410,8 +1430,8 @@ async fn operation_messages_preserve_manual_reading_and_session_isolation() {
 
     surface.model.focus_session(Some(&parked));
     let parked_screen = rendered(&draw_rows(&mut surface));
-    assert!(!parked_screen.contains("[you · TUI] config reloaded: v1 -> v2"));
-    assert!(!parked_screen.contains("[RPC #2] config reloaded: v2 -> v3"));
+    assert!(!parked_screen.contains("[you · tui] config reloaded: v1 -> v2"));
+    assert!(!parked_screen.contains("[rpc #2] config reloaded: v2 -> v3"));
     assert!(!parked_screen.contains("[file watcher] config reload failed"));
     surface.model.focus_session(Some(&focused));
     assert_eq!(surface.model.reading, reading);
@@ -1427,16 +1447,16 @@ async fn operation_messages_preserve_manual_reading_and_session_isolation() {
     );
     let tail = rendered(&draw_rows(&mut surface));
     for notice in [
-        "[you · TUI] config reloaded: v1 -> v2",
-        "[RPC #2] config reloaded: v2 -> v3",
+        "[you · tui] config reloaded: v1 -> v2",
+        "[rpc #2] config reloaded: v2 -> v3",
         "[file watcher] config reload failed",
     ] {
         assert_eq!(tail.matches(notice).count(), 1);
     }
     assert!(!tail.contains("Any other input closes"));
     for notice in [
-        "[you · TUI] config reloaded: v1 -> v2",
-        "[RPC #2] config reloaded: v2 -> v3",
+        "[you · tui] config reloaded: v1 -> v2",
+        "[rpc #2] config reloaded: v2 -> v3",
         "[file watcher] config reload failed",
     ] {
         assert!(surface.model.lines.iter().any(|line| line.text == notice));
@@ -1894,6 +1914,8 @@ async fn notification_filter_hot_reprojects_transcript_and_open_overlay() {
             "HIDDEN-TRANSCRIPT-NOTIFICATION",
             false,
             "config.reload",
+            ActivityStatus::Succeeded,
+            0,
         )
         .await
         .expect("writes typed notification");
@@ -1944,6 +1966,8 @@ async fn notification_filter_hot_reprojects_transcript_and_open_overlay() {
             "HIDDEN-OVERLAY-NOTIFICATION",
             false,
             "config.set",
+            ActivityStatus::Succeeded,
+            0,
         )
         .await
         .expect("writes hidden typed notification to chat");
@@ -1953,6 +1977,8 @@ async fn notification_filter_hot_reprojects_transcript_and_open_overlay() {
             "VISIBLE-OVERLAY-NOTIFICATION",
             false,
             "session.create",
+            ActivityStatus::Succeeded,
+            0,
         )
         .await
         .expect("writes visible typed notification to chat");
@@ -2000,15 +2026,36 @@ async fn global_notifications_group_across_severities_at_content_boundaries() {
         .await
         .expect("writes content before global notifications");
     surface
-        .write_operation(OutputKind::Error, "R-GLOBAL", false, "test.global")
+        .write_operation(
+            OutputKind::Error,
+            "R-GLOBAL",
+            false,
+            "test.global",
+            ActivityStatus::Failed,
+            0,
+        )
         .await
         .expect("writes red global notification");
     surface
-        .write_operation(OutputKind::Notice, "Y-GLOBAL-1", false, "test.global")
+        .write_operation(
+            OutputKind::Notice,
+            "Y-GLOBAL-1",
+            false,
+            "test.global",
+            ActivityStatus::Succeeded,
+            0,
+        )
         .await
         .expect("writes first yellow global notification");
     surface
-        .write_operation(OutputKind::Notice, "Y-GLOBAL-2", false, "test.global")
+        .write_operation(
+            OutputKind::Notice,
+            "Y-GLOBAL-2",
+            false,
+            "test.global",
+            ActivityStatus::Succeeded,
+            0,
+        )
         .await
         .expect("writes second yellow global notification");
     surface
@@ -2055,7 +2102,7 @@ async fn global_notifications_group_across_severities_at_content_boundaries() {
         .cell((red_x, red as u16))
         .expect("red notification start is in the TestBackend buffer");
     assert_eq!(red_cell.symbol(), "R");
-    assert_eq!(red_cell.fg, Color::Red);
+    assert_eq!(red_cell.fg, Color::Indexed(210));
     let yellow_x = screen[yellow_one]
         .find("Y-GLOBAL-1")
         .expect("yellow notification text is rendered") as u16;
@@ -2063,7 +2110,7 @@ async fn global_notifications_group_across_severities_at_content_boundaries() {
         .cell((yellow_x, yellow_one as u16))
         .expect("yellow notification start is in the TestBackend buffer");
     assert_eq!(yellow_cell.symbol(), "Y");
-    assert_eq!(yellow_cell.fg, Color::Yellow);
+    assert_eq!(yellow_cell.fg, Color::Indexed(108));
 }
 
 #[tokio::test]
@@ -2071,15 +2118,36 @@ async fn notification_grouping_hot_reprojects_filtered_rows_and_preserves_author
     let config = CliConfig::default();
     let (mut surface, _sender) = test_surface(&config, 80, 20);
     surface
-        .write_operation(OutputKind::Error, "R-GLOBAL-1", false, "global.visible")
+        .write_operation(
+            OutputKind::Error,
+            "R-GLOBAL-1",
+            false,
+            "global.visible",
+            ActivityStatus::Failed,
+            0,
+        )
         .await
         .expect("writes first global notification");
     surface
-        .write_operation(OutputKind::Notice, "H-HIDDEN-GLOBAL", false, "global.hidden")
+        .write_operation(
+            OutputKind::Notice,
+            "H-HIDDEN-GLOBAL",
+            false,
+            "global.hidden",
+            ActivityStatus::Succeeded,
+            0,
+        )
         .await
         .expect("writes a filterable global notification");
     surface
-        .write_operation(OutputKind::Notice, "Y-GLOBAL-2", false, "global.visible")
+        .write_operation(
+            OutputKind::Notice,
+            "Y-GLOBAL-2",
+            false,
+            "global.visible",
+            ActivityStatus::Succeeded,
+            0,
+        )
         .await
         .expect("writes second global notification");
     surface
@@ -2095,7 +2163,14 @@ async fn notification_grouping_hot_reprojects_filtered_rows_and_preserves_author
         .await
         .expect("writes a normal error notification");
     surface
-        .write_operation(OutputKind::Notice, "Y-GLOBAL-3", false, "global.visible")
+        .write_operation(
+            OutputKind::Notice,
+            "Y-GLOBAL-3",
+            false,
+            "global.visible",
+            ActivityStatus::Succeeded,
+            0,
+        )
         .await
         .expect("writes a final global notification");
 
@@ -2227,6 +2302,8 @@ async fn notification_grouping_reprojection_preserves_manual_transcript_anchor()
                 &format!("GLOBAL-{index:02}"),
                 false,
                 "global.visible",
+                ActivityStatus::Succeeded,
+                0,
             )
             .await
             .expect("writes global notification");
@@ -2308,6 +2385,8 @@ async fn hidden_top_notification_restores_the_requested_transcript_anchor() {
             "TOP-ANCHOR-NOTIFICATION",
             false,
             "config.reload",
+            ActivityStatus::Succeeded,
+            0,
         )
         .await
         .expect("writes typed top notification");
@@ -2401,6 +2480,8 @@ async fn operation_notices_leave_private_popup_reading_unchanged_across_filterin
                 &format!("END-CLAMP-NOTIFICATION-{index:02}"),
                 false,
                 "config.reload",
+                ActivityStatus::Succeeded,
+                0,
             )
             .await
             .expect("writes typed notification to chat");
@@ -3123,6 +3204,7 @@ async fn cli_api_07_subagent_inspection_projects_transcript_and_preserves_parent
         "search",
         "live tool output",
         "child error notice",
+        "[session · llm] child error notice",
         "current child answer",
         "Tab/Shift+Tab",
     ] {
@@ -3188,6 +3270,7 @@ async fn cli_api_07_subagent_inspection_projects_transcript_and_preserves_parent
     );
     assert!(no_tool_output_screen.contains("current child answer"));
     assert!(no_tool_output_screen.contains("child error notice"));
+    assert!(no_tool_output_screen.contains("[session · llm] child error notice"));
 
     apply_tui_test_view(&mut surface, &config, true);
     let restored_screen = rendered(&draw_rows(&mut surface));
@@ -3206,11 +3289,13 @@ async fn cli_api_07_subagent_inspection_projects_transcript_and_preserves_parent
             "INDEPENDENT-NOTIFICATION",
             false,
             "config.reload",
+            ActivityStatus::Succeeded,
+            0,
         )
         .await
         .expect("delivers an independent notification");
     surface.show_subagent(&view);
-    assert!(rendered(&draw_rows(&mut surface)).contains("INDEPENDENT-NOTIFICATION"));
+    assert!(!rendered(&draw_rows(&mut surface)).contains("INDEPENDENT-NOTIFICATION"));
     let mut stopped_view = view.clone();
     stopped_view.summary.running = false;
     surface.set_subagents(std::slice::from_ref(&stopped_view.summary));

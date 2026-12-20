@@ -151,8 +151,8 @@ Complete primary and fallback targets require `provider/model:level`; a suffixle
 For covered actions, Plain and TUI render each safe `operation.message` as a global notice, with the source label computed locally:
 
 ```text
-[you · TUI] Created session sess-1
-[RPC #2] Closed session sess-1
+[you · tui] Created session sess-1
+[rpc #2] Closed session sess-1
 [file watcher] Configuration reloaded: Applied (version 8)
 ```
 

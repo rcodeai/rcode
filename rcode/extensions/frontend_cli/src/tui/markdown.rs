@@ -247,6 +247,39 @@ impl Row {
         );
     }
 
+    /// Recolours the leading source bytes while preserving modifiers and any highlight style.
+    pub(super) fn recolor_prefix(&mut self, prefix_len: usize, color: Color) {
+        let mut end = prefix_len.min(self.text.len());
+        while end > 0 && !self.text.is_char_boundary(end) {
+            end -= 1;
+        }
+        if end == 0 {
+            return;
+        }
+        let old = std::mem::take(&mut self.spans);
+        let mut spans = Vec::with_capacity(old.len() + 1);
+        for span in old {
+            if span.start < end {
+                let mid = span.end.min(end);
+                if span.start < mid {
+                    push_row_span(
+                        &mut spans,
+                        span.start,
+                        mid,
+                        span.base.fg(color),
+                        span.highlighted,
+                    );
+                }
+                if mid < span.end {
+                    push_row_span(&mut spans, mid, span.end, span.base, span.highlighted);
+                }
+            } else {
+                push_row_span(&mut spans, span.start, span.end, span.base, span.highlighted);
+            }
+        }
+        self.spans = spans;
+    }
+
     fn is_empty(&self) -> bool {
         self.text.is_empty()
     }
@@ -296,6 +329,30 @@ fn push_sanitized(output: &mut String, character: char) {
         }
         character => output.push(character),
     }
+}
+
+fn push_row_span(
+    spans: &mut Vec<RowSpan>,
+    start: usize,
+    end: usize,
+    base: Style,
+    highlighted: Option<Style>,
+) {
+    if start >= end {
+        return;
+    }
+    if let Some(last) = spans.last_mut() {
+        if last.end == start && last.base == base && last.highlighted == highlighted {
+            last.end = end;
+            return;
+        }
+    }
+    spans.push(RowSpan {
+        start,
+        end,
+        base,
+        highlighted,
+    });
 }
 
 fn append_row(target: &mut Row, source: Row) {
@@ -350,6 +407,17 @@ impl Table {
             return 0;
         }
         self.heights.iter().sum::<usize>() + 1
+    }
+
+    pub(super) fn recolor_prefix(&mut self, prefix_len: usize, color: Color) {
+        if let Some(row) = self
+            .rows
+            .first_mut()
+            .and_then(|cells| cells.first_mut())
+            .and_then(|rows| rows.first_mut())
+        {
+            row.recolor_prefix(prefix_len, color);
+        }
     }
 
     pub(super) fn layout_row(&self, index: usize, width: usize) -> Vec<Row> {

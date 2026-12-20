@@ -6,7 +6,7 @@ use rcode_core::{CoreResult, ScopeId};
 use rcode_protocol::{CommandSpec, SessionId, SessionMeta, TurnId};
 #[cfg(feature = "tui")]
 use rcode_protocol::{CommandInputs, SubagentSummary, SubagentView};
-use rcode_protocol::{AgentId, ToolPresentation, ToolPresentationDetail};
+use rcode_protocol::{ActivityStatus, AgentId, ToolPresentation, ToolPresentationDetail};
 #[cfg(feature = "tui")]
 use rcode_protocol::{SessionReplay, TurnDisplayAnchor, TurnMetricsView};
 use std::collections::{HashMap, HashSet};
@@ -41,6 +41,56 @@ pub(crate) enum OutputKind {
     Content,
     Notice,
     Error,
+}
+
+/// Source category for a transient session error or turn notice (`CLI-API-06`).
+#[cfg(feature = "tui")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SessionNoticeSource {
+    Llm,
+    Turn,
+}
+
+/// Typed origin of a transient session error or turn notice (`CLI-API-06`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SessionNoticeOrigin {
+    Llm,
+    TurnFailed,
+    TurnCancelled,
+    TurnMaxIterations,
+    TurnShortCircuited,
+}
+
+impl SessionNoticeOrigin {
+    #[cfg(feature = "tui")]
+    pub(crate) fn source(self) -> SessionNoticeSource {
+        match self {
+            Self::Llm => SessionNoticeSource::Llm,
+            Self::TurnFailed
+            | Self::TurnCancelled
+            | Self::TurnMaxIterations
+            | Self::TurnShortCircuited => SessionNoticeSource::Turn,
+        }
+    }
+
+    pub(crate) fn output_kind(self) -> OutputKind {
+        match self {
+            Self::Llm | Self::TurnFailed => OutputKind::Error,
+            Self::TurnCancelled | Self::TurnMaxIterations | Self::TurnShortCircuited => {
+                OutputKind::Notice
+            }
+        }
+    }
+
+    #[cfg(feature = "tui")]
+    pub(crate) fn activity_status(self) -> ActivityStatus {
+        match self {
+            Self::Llm | Self::TurnFailed => ActivityStatus::Failed,
+            Self::TurnCancelled => ActivityStatus::Cancelled,
+            Self::TurnMaxIterations => ActivityStatus::Partial,
+            Self::TurnShortCircuited => ActivityStatus::NoOp,
+        }
+    }
 }
 
 /// Category for local private feedback routed to a result overlay when supported.
@@ -144,6 +194,8 @@ pub(crate) trait Surface: Send {
         content: &str,
         stream_chunk: bool,
         _notification_kind: &'static str,
+        _status: ActivityStatus,
+        _prefix_len: usize,
     ) -> CoreResult<()> {
         self.write(kind, content, stream_chunk).await
     }
@@ -181,6 +233,21 @@ pub(crate) trait Surface: Send {
         stream_chunk: bool,
     ) -> CoreResult<()> {
         self.write(kind, content, stream_chunk).await
+    }
+
+    /// Writes a transient session error or turn notice with its typed origin.
+    ///
+    /// Plain surfaces keep the existing ordinary output unchanged (`CLI-API-06`).
+    async fn write_session_notice(
+        &mut self,
+        session_id: Option<&SessionId>,
+        kind: OutputKind,
+        content: &str,
+        _origin: SessionNoticeOrigin,
+        _standard: bool,
+        stream_chunk: bool,
+    ) -> CoreResult<()> {
+        self.write_session(session_id, kind, content, stream_chunk).await
     }
 
     /// Writes answer output with the originating turn for transcript isolation.

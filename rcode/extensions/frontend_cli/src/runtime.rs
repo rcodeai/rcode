@@ -18,7 +18,8 @@ use crate::state::{lock, new_turn_id, CliState, RetryHandoff};
 #[cfg(feature = "tui")]
 use crate::status::project_tui_status;
 use crate::surface::{
-    AnswerOrigin, AnswerOutputHandle, InputEvent, OutputKind, PrivateNoticeKind, Surface, UiView,
+    AnswerOrigin, AnswerOutputHandle, InputEvent, OutputKind, PrivateNoticeKind,
+    SessionNoticeOrigin, Surface, UiView,
 };
 use crate::FRONTEND_SOURCE;
 use rcode_core::{
@@ -206,8 +207,8 @@ fn default_error_notice_text(
     content: &str,
 ) -> bool {
     let prefix = match source {
-        ErrorNoticeSource::LlmError => "llm error: ",
-        ErrorNoticeSource::TurnCompleted => "turn failed: ",
+        ErrorNoticeSource::LlmError => crate::display::LLM_ERROR_PREFIX,
+        ErrorNoticeSource::TurnCompleted => crate::display::TURN_FAILED_PREFIX,
     };
     content.strip_prefix(prefix) == Some(raw_error)
 }
@@ -4265,6 +4266,29 @@ impl Ui {
             None,
             None,
             None,
+            None,
+        )
+        .await
+    }
+
+    async fn render_session_notice(
+        &mut self,
+        origin: SessionNoticeOrigin,
+        session_id: Option<SessionId>,
+        content: String,
+        publish: bool,
+    ) -> CoreResult<bool> {
+        self.render_content_with_identity(
+            origin.output_kind(),
+            session_id,
+            content,
+            false,
+            publish,
+            None,
+            None,
+            Some(origin),
+            None,
+            None,
         )
         .await
     }
@@ -4287,6 +4311,7 @@ impl Ui {
             publish,
             turn,
             None,
+            None,
             origin,
             answer_scope_context,
         )
@@ -4299,6 +4324,10 @@ impl Ui {
         publish: bool,
         candidate: ErrorNoticeCandidate<'_>,
     ) -> CoreResult<bool> {
+        let origin = match candidate.source {
+            ErrorNoticeSource::LlmError => SessionNoticeOrigin::Llm,
+            ErrorNoticeSource::TurnCompleted => SessionNoticeOrigin::TurnFailed,
+        };
         self.render_content_with_identity(
             OutputKind::Error,
             Some(candidate.session_id.clone()),
@@ -4307,6 +4336,7 @@ impl Ui {
             publish,
             None,
             Some(candidate),
+            Some(origin),
             None,
             None,
         )
@@ -4322,12 +4352,14 @@ impl Ui {
         publish: bool,
         turn: Option<(&SessionId, &TurnId)>,
         error_notice: Option<ErrorNoticeCandidate<'_>>,
+        session_notice: Option<SessionNoticeOrigin>,
         answer_origin: Option<&AnswerOrigin>,
         answer_scope_context: Option<AnswerScopeContext>,
     ) -> CoreResult<bool> {
         if content.is_empty() {
             return Ok(false);
         }
+        let standard_notice_content = session_notice.map(|_| content.clone());
         let mut closed_stream = false;
         if !is_stream_chunk {
             closed_stream = self.finish_stream_for(session_id.as_ref()).await?;
@@ -4345,6 +4377,12 @@ impl Ui {
             return Ok(closed_stream);
         }
         let FrontendOutputHookPayload { session_id, content, is_stream_chunk } = payload;
+        let session_notice = session_notice.map(|origin| {
+            (
+                origin,
+                standard_notice_content.as_deref() == Some(content.as_str()),
+            )
+        });
         let notice_default_text = error_notice.map(|candidate| candidate.is_default_text(&content));
         let notice_destination = error_notice
             .map(|_| self.resolved_error_notice_destination(session_id.as_ref()));
@@ -4410,6 +4448,17 @@ impl Ui {
                         .insert(destination);
                 }
             }
+        } else if let Some((origin, standard)) = session_notice {
+            self.surface
+                .write_session_notice(
+                    session_id.as_ref(),
+                    kind,
+                    &content,
+                    origin,
+                    standard,
+                    is_stream_chunk,
+                )
+                .await?;
         } else {
             self.surface
                 .write_session(session_id.as_ref(), kind, &content, is_stream_chunk)
@@ -4997,42 +5046,38 @@ impl Ui {
                             )
                             .await?;
                         } else {
-                            self.render_content(
-                                OutputKind::Error,
+                            self.render_session_notice(
+                                SessionNoticeOrigin::TurnFailed,
                                 Some(session_id.clone()),
                                 content,
-                                false,
                                 focused,
                             )
                             .await?;
                         }
                     }
                     TurnCompletionStatus::Cancelled => {
-                        self.render_content(
-                            OutputKind::Notice,
+                        self.render_session_notice(
+                            SessionNoticeOrigin::TurnCancelled,
                             Some(session_id.clone()),
                             "turn cancelled.".to_string(),
-                            false,
                             focused,
                         )
                         .await?;
                     }
                     TurnCompletionStatus::MaxIterationsReached => {
-                        self.render_content(
-                            OutputKind::Notice,
+                        self.render_session_notice(
+                            SessionNoticeOrigin::TurnMaxIterations,
                             Some(session_id.clone()),
                             "turn stopped after reaching the iteration limit.".to_string(),
-                            false,
                             focused,
                         )
                         .await?;
                     }
                     TurnCompletionStatus::ShortCircuited => {
-                        self.render_content(
-                            OutputKind::Notice,
+                        self.render_session_notice(
+                            SessionNoticeOrigin::TurnShortCircuited,
                             Some(session_id.clone()),
                             "turn short-circuited.".to_string(),
-                            false,
                             focused,
                         )
                         .await?;
@@ -5422,11 +5467,10 @@ impl Ui {
                 }
                 let text = llm_error_notice(&payload.message, payload.retryable);
                 let wrote = if payload.retryable {
-                    self.render_content(
-                        OutputKind::Error,
+                    self.render_session_notice(
+                        SessionNoticeOrigin::Llm,
                         Some(payload.session_id.clone()),
                         text,
-                        false,
                         focused,
                     )
                     .await?
@@ -5635,11 +5679,9 @@ impl Ui {
         &mut self,
         message: &rcode_protocol::OperationMessage,
     ) -> CoreResult<bool> {
-        let content = format!(
-            "{} {}",
-            self.operation_message_source_label(message.source),
-            message.content
-        );
+        let label = self.operation_message_source_label(message.source);
+        let prefix_len = label.len();
+        let content = format!("{label} {}", message.content);
         let kind = match message.status {
             ActivityStatus::Failed | ActivityStatus::Cancelled => OutputKind::Error,
             ActivityStatus::Succeeded | ActivityStatus::NoOp | ActivityStatus::Partial => {
@@ -5648,7 +5690,14 @@ impl Ui {
         };
         self.finish_stream().await?;
         self.surface
-            .write_operation(kind, &content, false, message.kind)
+            .write_operation(
+                kind,
+                &content,
+                false,
+                message.kind,
+                message.status,
+                prefix_len,
+            )
             .await?;
 
         Ok(true)
@@ -5660,16 +5709,16 @@ impl Ui {
     ) -> String {
         if source == self.operation_source {
             return match source.kind() {
-                "tui" => "[you · TUI]".to_string(),
-                _ => "[you · CLI]".to_string(),
+                "tui" => "[you · tui]".to_string(),
+                _ => "[you · cli]".to_string(),
             };
         }
         let source_id = source.to_string();
         let identity = source_id.split_once(':').map(|(_, id)| id).unwrap_or("");
         match source.kind() {
-            "tui" => format!("[TUI #{identity}]"),
-            "plain" => format!("[CLI #{identity}]"),
-            "rpc" => format!("[RPC #{identity}]"),
+            "tui" => format!("[tui #{identity}]"),
+            "plain" => format!("[cli #{identity}]"),
+            "rpc" => format!("[rpc #{identity}]"),
             "watcher" => "[file watcher]".to_string(),
             "signal" => "[signal]".to_string(),
             _ => "[internal]".to_string(),

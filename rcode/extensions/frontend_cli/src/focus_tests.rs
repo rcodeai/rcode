@@ -32,9 +32,9 @@ const WAIT: Duration = Duration::from_secs(5);
 const RELIABLE_EVENT_CAPACITY: usize = 256;
 fn local_operation_source_label() -> &'static str {
     if cfg!(feature = "tui") {
-        "[you · TUI]"
+        "[you · tui]"
     } else {
-        "[you · CLI]"
+        "[you · cli]"
     }
 }
 

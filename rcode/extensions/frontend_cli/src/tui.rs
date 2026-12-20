@@ -10,7 +10,8 @@ use crate::config::{
 };
 use crate::keys::{KeyAction, ParsedKeybindings};
 use crate::surface::{
-    AnswerOrigin, AnswerOutputHandle, InputEvent, OutputKind, Surface, UiView,
+    AnswerOrigin, AnswerOutputHandle, InputEvent, OutputKind, SessionNoticeOrigin,
+    SessionNoticeSource, Surface, UiView,
 };
 use async_trait::async_trait;
 use crossterm::event::{
@@ -28,8 +29,8 @@ use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use ratatui::{Frame, Terminal};
 use rcode_core::{CoreError, CoreResult, ScopeId};
 use rcode_protocol::{
-    AgentId, CommandCompletionContext, CommandInputs, CompletionSession, CommandOutput,
-    LlmThinkingChunkEvent, PresentationTarget, SessionId, SessionReplay,
+    ActivityStatus, AgentId, CommandCompletionContext, CommandInputs, CompletionSession,
+    CommandOutput, LlmThinkingChunkEvent, PresentationTarget, SessionId, SessionReplay,
     SubagentSummary, SubagentView, ThinkingDisplay, ToolPresentation, ToolPresentationDetail,
     ToolPresentationMode, ToolPresentationStatus, TurnDisplayAnchor, TurnDisplayAnchorKind,
     TurnId, TurnMetricsView, THINKING_DISPLAY_KEY,
@@ -1036,6 +1037,61 @@ impl LineKind {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct OperationMeta {
+    status: ActivityStatus,
+    prefix_len: usize,
+}
+
+fn operation_body_style(status: ActivityStatus) -> Style {
+    let index = match status {
+        ActivityStatus::Succeeded => 108,
+        ActivityStatus::NoOp => 248,
+        ActivityStatus::Partial => 179,
+        ActivityStatus::Failed => 210,
+        ActivityStatus::Cancelled => 139,
+    };
+    Style::default().fg(Color::Indexed(index))
+}
+
+fn transcript_line_style(line: &TuiLine) -> Style {
+    line.operation.map_or_else(
+        || line.kind.style(),
+        |operation| operation_body_style(operation.status),
+    )
+}
+
+fn session_notice_label(origin: SessionNoticeOrigin) -> &'static str {
+    match origin.source() {
+        SessionNoticeSource::Llm => "[session · llm]",
+        SessionNoticeSource::Turn => "[session · turn]",
+    }
+}
+
+fn session_notice_projection(
+    origin: SessionNoticeOrigin,
+    standard: bool,
+    content: &str,
+) -> (String, usize) {
+    let label = session_notice_label(origin);
+    let body = if standard {
+        match origin {
+            SessionNoticeOrigin::Llm => content
+                .strip_prefix(crate::display::LLM_ERROR_PREFIX)
+                .unwrap_or(content),
+            SessionNoticeOrigin::TurnFailed => content
+                .strip_prefix(crate::display::TURN_FAILED_PREFIX)
+                .unwrap_or(content),
+            SessionNoticeOrigin::TurnCancelled
+            | SessionNoticeOrigin::TurnMaxIterations
+            | SessionNoticeOrigin::TurnShortCircuited => content,
+        }
+    } else {
+        content
+    };
+    (format!("{label} {body}"), label.len())
+}
+
 struct TuiLine {
     // The original transcript line is retained independently of its display projection.
     text: String,
@@ -1052,6 +1108,7 @@ struct TuiLine {
     carry: markdown::Carry,
     hidden: bool,
     notification_kind: Option<&'static str>,
+    operation: Option<OperationMeta>,
     formatted: Option<Arc<StyledText>>,
     formatted_range: Option<Range<usize>>,
 
@@ -1080,6 +1137,7 @@ impl TuiLine {
             carry: markdown::Carry::default(),
             hidden: false,
             notification_kind: None,
+            operation: None,
             formatted: None,
             formatted_range: None,
         }
@@ -1100,6 +1158,7 @@ impl TuiLine {
             carry: markdown::Carry::default(),
             hidden: false,
             notification_kind: None,
+            operation: None,
             formatted: None,
             formatted_range: None,
         }
@@ -1979,14 +2038,26 @@ fn refresh_markdown_block(lines: &mut [TuiLine], block: u64, highlight: bool) {
         lines[index].hidden = false;
     }
     let first = &lines[first_index];
-    let base = first.kind.style();
+    let base = transcript_line_style(first);
     let prompt = first.prompt.clone();
+    let operation_prefix = first
+        .operation
+        .filter(|operation| operation.prefix_len > 0)
+        .map(|operation| (operation.prefix_len, first.kind.style().fg));
     let sources = indices
         .iter()
         .map(|&index| &lines[index].text[lines[index].prefix_len..])
         .collect::<Vec<_>>();
     let rendered = markdown::render_block(&sources, base, &first.carry, highlight);
     let mut items = rendered.rows;
+    if let Some((prefix_len, Some(source_color))) = operation_prefix {
+        if let Some(item) = items.first_mut() {
+            match item {
+                markdown::Item::Line(row) => row.recolor_prefix(prefix_len, source_color),
+                markdown::Item::Table(table) => table.recolor_prefix(prefix_len, source_color),
+            }
+        }
+    }
     if let Some(prompt) = prompt {
         if items.is_empty() {
             items.push(markdown::Item::Line(markdown::Row::blank()));
@@ -2032,7 +2103,7 @@ fn seal_pending_code(lines: &mut [TuiLine], block: u64) -> bool {
         .filter(|line| line.block == Some(block))
         .map(|line| &line.text[line.prefix_len..])
         .collect::<Vec<_>>();
-    let carry = markdown::seal_carry(&sources, first.kind.style(), &first.carry);
+    let carry = markdown::seal_carry(&sources, transcript_line_style(first), &first.carry);
     lines[first_index].carry = carry;
     true
 }
@@ -2450,6 +2521,7 @@ fn append_stream_block(
     content: &str,
     answer: bool,
     highlight: bool,
+    operation: Option<OperationMeta>,
 ) -> bool {
     if content.is_empty() {
         return false;
@@ -2481,6 +2553,16 @@ fn append_stream_block(
                 cursor.display_order,
                 answer,
             );
+            if let Some(operation) = operation {
+                line.operation = Some(OperationMeta {
+                    status: operation.status,
+                    prefix_len: if source_line == 0 {
+                        operation.prefix_len
+                    } else {
+                        0
+                    },
+                });
+            }
             if let Some(carry) = pending_carry.take() {
                 line.carry = carry;
             }
@@ -2716,7 +2798,7 @@ fn push_thinking_transcript(
         .thinking
         .remove(turn)
         .expect("thinking cursor exists");
-    let appended = append_stream_block(lines, streams, &mut cursor, content, false, highlight);
+    let appended = append_stream_block(lines, streams, &mut cursor, content, false, highlight, None);
     streams.thinking.insert(turn.clone(), cursor);
     if appended {
         streams.display_order.take();
@@ -2758,7 +2840,7 @@ fn push_answer_transcript(
             .answers
             .remove(&key)
             .expect("answer cursor exists");
-        let appended = append_stream_block(lines, streams, &mut cursor, content, true, highlight);
+        let appended = append_stream_block(lines, streams, &mut cursor, content, true, highlight, None);
         let block = cursor.block;
         let source_complete = cursor.source_complete;
         let source_ends_with_newline = cursor.source_ends_with_newline;
@@ -2773,7 +2855,7 @@ fn push_answer_transcript(
         }
         let mut cursor = streams.new_cursor(LineKind::Text, Some(turn));
         cursor.display_order = (after.unwrap_or(cursor.block), 1);
-        let appended = append_stream_block(lines, streams, &mut cursor, content, true, highlight);
+        let appended = append_stream_block(lines, streams, &mut cursor, content, true, highlight, None);
         let block = cursor.block;
         if appended {
             streams.display_order.take();
@@ -3203,7 +3285,15 @@ fn push_transcript(
     highlight: bool,
 ) {
     push_transcript_with_answer(
-        lines, stream_open, streams, kind, content, stream_chunk, highlight, false,
+        lines,
+        stream_open,
+        streams,
+        kind,
+        content,
+        stream_chunk,
+        highlight,
+        false,
+        None,
     );
 }
 
@@ -3216,6 +3306,7 @@ fn push_transcript_with_answer(
     stream_chunk: bool,
     highlight: bool,
     answer: bool,
+    operation: Option<OperationMeta>,
 ) {
     if content.is_empty() {
         return;
@@ -3234,7 +3325,7 @@ fn push_transcript_with_answer(
             streams.new_cursor(kind, None)
         }
     };
-    if append_stream_block(lines, streams, &mut cursor, content, answer, highlight) {
+    if append_stream_block(lines, streams, &mut cursor, content, answer, highlight, operation) {
         streams.display_order.take();
     }
     *stream_open = stream_chunk && cursor.open_line;
@@ -3571,6 +3662,7 @@ fn append_dialog_message(
                     false,
                     highlight,
                     true,
+                    None,
                 );
             }
         }
@@ -4939,7 +5031,17 @@ impl TuiModel {
     }
 
     fn push(&mut self, kind: OutputKind, content: &str, stream_chunk: bool) {
-        push_transcript(
+        self.push_with_operation(kind, content, stream_chunk, None);
+    }
+
+    fn push_with_operation(
+        &mut self,
+        kind: OutputKind,
+        content: &str,
+        stream_chunk: bool,
+        operation: Option<OperationMeta>,
+    ) {
+        push_transcript_with_answer(
             &mut self.lines,
             &mut self.stream_open,
             &mut self.streams,
@@ -4947,6 +5049,8 @@ impl TuiModel {
             content,
             stream_chunk,
             self.highlight,
+            false,
+            operation,
         );
         if kind == OutputKind::Notice && !stream_chunk && !content.is_empty() {
             finish_transcript_block(&mut self.lines, &mut self.streams, self.highlight);
@@ -4961,6 +5065,8 @@ impl TuiModel {
         content: &str,
         stream_chunk: bool,
         notification_kind: &'static str,
+        status: ActivityStatus,
+        prefix_len: usize,
     ) -> bool {
         if content.is_empty() {
             return false;
@@ -4976,7 +5082,12 @@ impl TuiModel {
             .filter(|cursor| cursor.kind == line_kind)
             .map(|cursor| cursor.block);
         let first_block = existing_block.unwrap_or(self.streams.next_block + 1);
-        self.push(kind, content, stream_chunk);
+        self.push_with_operation(
+            kind,
+            content,
+            stream_chunk,
+            Some(OperationMeta { status, prefix_len }),
+        );
         let last_block = self.streams.next_block;
         for line in &mut self.lines {
             if line.block.is_some_and(|block| (first_block..=last_block).contains(&block))
@@ -4988,6 +5099,47 @@ impl TuiModel {
             }
         }
         true
+    }
+
+    fn push_session_notice(
+        &mut self,
+        session_id: Option<&SessionId>,
+        kind: OutputKind,
+        content: &str,
+        origin: SessionNoticeOrigin,
+        standard: bool,
+        stream_chunk: bool,
+    ) {
+        let (text, prefix_len) = session_notice_projection(origin, standard, content);
+        let metadata = Some(OperationMeta {
+            status: origin.activity_status(),
+            prefix_len,
+        });
+        if session_id.is_none()
+            || session_id.map(|id| id.0.as_str()) == self.focused_session_id.as_deref()
+        {
+            self.push_with_operation(kind, &text, stream_chunk, metadata);
+        } else if let Some(session_id) = session_id {
+            let transcript = self.session_transcripts.entry(session_id.0.clone()).or_default();
+            push_transcript_with_answer(
+                &mut transcript.lines,
+                &mut transcript.stream_open,
+                &mut transcript.streams,
+                kind,
+                &text,
+                stream_chunk,
+                self.highlight,
+                false,
+                metadata,
+            );
+            if kind == OutputKind::Notice && !stream_chunk {
+                finish_transcript_block(
+                    &mut transcript.lines,
+                    &mut transcript.streams,
+                    self.highlight,
+                );
+            }
+        }
     }
 
     fn finish_stream(&mut self) {
@@ -6948,7 +7100,7 @@ impl TuiModel {
                         }
                     }
                     visual_lines.push_source(block, line.source_line, || {
-                        Line::from(vec![Span::styled(text, line.kind.style())])
+                        Line::from(vec![Span::styled(text, transcript_line_style(line))])
                     });
                     *emitted += 1;
                     last_is_layout = false;
@@ -7844,10 +7996,17 @@ impl<B: Backend + Send> Surface for TuiSurface<B> {
         content: &str,
         stream_chunk: bool,
         notification_kind: &'static str,
+        status: ActivityStatus,
+        prefix_len: usize,
     ) -> CoreResult<()> {
-        let pushed = self
-            .model
-            .push_operation(kind, content, stream_chunk, notification_kind);
+        let pushed = self.model.push_operation(
+            kind,
+            content,
+            stream_chunk,
+            notification_kind,
+            status,
+            prefix_len,
+        );
         if pushed && self.model.transcript_overlay_clear() {
             self.draw()?;
         }
@@ -7903,6 +8062,29 @@ impl<B: Backend + Send> Surface for TuiSurface<B> {
                 self.draw()
             }
         }
+    }
+
+    async fn write_session_notice(
+        &mut self,
+        session_id: Option<&SessionId>,
+        kind: OutputKind,
+        content: &str,
+        origin: SessionNoticeOrigin,
+        standard: bool,
+        stream_chunk: bool,
+    ) -> CoreResult<()> {
+        self.model.push_session_notice(
+            session_id,
+            kind,
+            content,
+            origin,
+            standard,
+            stream_chunk,
+        );
+        if self.model.transcript_overlay_clear() && self.model.route_is_focused(session_id) {
+            self.draw()?;
+        }
+        Ok(())
     }
 
     async fn write_session(
@@ -11766,10 +11948,12 @@ mod tests {
             .await
             .expect("finishes the session stream before the error");
         surface
-            .write_session(
+            .write_session_notice(
                 Some(&session_id),
                 OutputKind::Error,
                 "llm error: provider failed",
+                SessionNoticeOrigin::Llm,
+                true,
                 false,
             )
             .await
@@ -11786,7 +11970,7 @@ mod tests {
                 "",
                 "partial answer",
                 "",
-                "llm error: provider failed",
+                "[session · llm] provider failed",
                 "",
             ]
         );
@@ -11819,12 +12003,12 @@ mod tests {
                 "",
                 "partial answer",
                 "",
-                "llm error: provider failed",
+                "[session · llm] provider failed",
                 "",
             ]
         );
         assert_test_backend_tail(&surface, "partial answer");
-        assert_test_backend_tail(&surface, "llm error: provider failed");
+        assert_test_backend_tail(&surface, "[session · llm] provider failed");
 
         let retained = transcript_text(&surface.model, 40);
         surface.model.focus_session(Some(&other_session));
@@ -11863,10 +12047,12 @@ mod tests {
             .await
             .expect("finishes the session stream before the error");
         surface
-            .write_session(
+            .write_session_notice(
                 Some(&session_id),
                 OutputKind::Error,
                 "llm error: LLM call cancelled",
+                SessionNoticeOrigin::Llm,
+                true,
                 false,
             )
             .await
@@ -11883,7 +12069,7 @@ mod tests {
                 "",
                 "partial answer",
                 "",
-                "llm error: LLM call cancelled",
+                "[session · llm] LLM call cancelled",
                 "",
             ]
         );
@@ -11899,10 +12085,12 @@ mod tests {
             .await
             .expect("finishes the session stream");
         surface
-            .write_session(
+            .write_session_notice(
                 Some(&session_id),
                 OutputKind::Notice,
                 "turn cancelled.",
+                SessionNoticeOrigin::TurnCancelled,
+                true,
                 false,
             )
             .await
@@ -11922,15 +12110,155 @@ mod tests {
                 "",
                 "partial answer",
                 "",
-                "llm error: LLM call cancelled",
+                "[session · llm] LLM call cancelled",
                 "",
-                "turn cancelled.",
+                "[session · turn] turn cancelled.",
                 "",
             ]
         );
         assert_test_backend_tail(&surface, "reason");
         assert_test_backend_tail(&surface, "partial answer");
-        assert_test_backend_tail(&surface, "turn cancelled.");
+        assert_test_backend_tail(&surface, "[session · turn] turn cancelled.");
+    }
+
+    #[test]
+    fn session_notices_use_typed_prefix_palette_markdown_and_session_isolation() {
+        let mut config = CliConfig::default();
+        config.hidden_notifications = vec!["*".to_string()];
+        let shared = SharedFrontendTemplates::default();
+        let session = SessionId::new("notice-session");
+        let other = SessionId::new("notice-other");
+        let mut model = TuiModel::new_with_templates(&config, &shared);
+        model.focus_session(Some(&session));
+
+        for (kind, content, origin) in [
+            (
+                OutputKind::Error,
+                "llm error: provider failed",
+                SessionNoticeOrigin::Llm,
+            ),
+            (
+                OutputKind::Error,
+                "llm error: retryable failure (retryable)",
+                SessionNoticeOrigin::Llm,
+            ),
+            (
+                OutputKind::Error,
+                "llm error: hook rewrite",
+                SessionNoticeOrigin::Llm,
+            ),
+            (
+                OutputKind::Error,
+                "turn failed: provider exploded",
+                SessionNoticeOrigin::TurnFailed,
+            ),
+            (
+                OutputKind::Notice,
+                "turn cancelled.",
+                SessionNoticeOrigin::TurnCancelled,
+            ),
+            (
+                OutputKind::Notice,
+                "turn stopped after reaching the iteration limit.",
+                SessionNoticeOrigin::TurnMaxIterations,
+            ),
+            (
+                OutputKind::Notice,
+                "turn short-circuited.",
+                SessionNoticeOrigin::TurnShortCircuited,
+            ),
+            (
+                OutputKind::Error,
+                "llm error: **markdown** error",
+                SessionNoticeOrigin::Llm,
+            ),
+        ] {
+            model.push_session_notice(
+                Some(&session),
+                kind,
+                content,
+                origin,
+                !content.contains("hook rewrite"),
+                false,
+            );
+        }
+        let expected = vec![
+            "[session · llm] provider failed",
+            "",
+            "[session · llm] retryable failure (retryable)",
+            "",
+            "[session · llm] llm error: hook rewrite",
+            "",
+            "[session · turn] provider exploded",
+            "",
+            "[session · turn] turn cancelled.",
+            "",
+            "[session · turn] turn stopped after reaching the iteration limit.",
+            "",
+            "[session · turn] turn short-circuited.",
+            "",
+            "[session · llm] markdown error",
+            "",
+        ];
+        assert_eq!(transcript_text(&model, 120), expected);
+        assert!(model
+            .lines
+            .iter()
+            .filter(|line| line.text.contains("[session ·"))
+            .all(|line| line.notification_kind.is_none()));
+        let styles = transcript_styles(&model);
+        let body = |needle: &str| {
+            styles
+                .iter()
+                .flatten()
+                .find_map(|(text, style)| text.contains(needle).then_some(style.fg))
+                .unwrap_or_else(|| panic!("missing styled body {needle:?}"))
+        };
+        assert_eq!(body("provider failed"), Some(Color::Indexed(210)));
+        assert_eq!(
+            body("retryable failure (retryable)"),
+            Some(Color::Indexed(210))
+        );
+        assert_eq!(body("provider exploded"), Some(Color::Indexed(210)));
+        assert_eq!(body("turn cancelled."), Some(Color::Indexed(139)));
+        assert_eq!(
+            body("iteration limit."),
+            Some(Color::Indexed(179))
+        );
+        assert_eq!(body("short-circuited."), Some(Color::Indexed(248)));
+        assert!(styles
+            .iter()
+            .flatten()
+            .any(|(text, style)| text.contains("markdown")
+                && style.add_modifier.contains(Modifier::BOLD)));
+
+        model.push_session_notice(
+            Some(&other),
+            OutputKind::Error,
+            "llm error: parked failure",
+            SessionNoticeOrigin::Llm,
+            true,
+            false,
+        );
+        assert!(!transcript_text(&model, 120)
+            .iter()
+            .any(|line| line.contains("parked failure")));
+        model.focus_session(Some(&other));
+        assert_eq!(
+            transcript_text(&model, 120),
+            vec!["[session · llm] parked failure", ""]
+        );
+        assert_eq!(
+            transcript_styles(&model)
+                .iter()
+                .flatten()
+                .find_map(|(text, style)| text
+                    .contains("parked failure")
+                    .then_some(style.fg)),
+            Some(Some(Color::Indexed(210)))
+        );
+        model.focus_session(Some(&session));
+        assert_eq!(transcript_text(&model, 120), expected);
     }
 
     #[test]

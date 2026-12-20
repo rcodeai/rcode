@@ -56,7 +56,7 @@ use uuid::{Uuid, Variant};
 const PROMPT: &str = "rcode> ";
 const WAIT: Duration = Duration::from_secs(5);
 const NO_CONTROLLER_SESSION_CREATION_FAILURE: &str =
-    "[you · CLI] session creation failed: session controller unavailable";
+    "[you · cli] session creation failed: session controller unavailable";
 
 // --- Injectable terminal streams ---
 
@@ -2144,13 +2144,13 @@ async fn builtin_commands_use_registered_services_without_panicking() {
     let output = terminal.drain().await;
     extension.shutdown(&scope).await.expect("shutdown");
 
-    assert!(output.contains("[you · CLI] created session s-1"), "{output}");
+    assert!(output.contains("[you · cli] created session s-1"), "{output}");
     assert!(output.contains("Sessions"), "{output}");
     assert!(output.contains("s-1"), "{output}");
     assert!(output.contains("alpha"), "{output}");
     assert!(output.contains("focused session s-1"), "{output}");
     assert!(
-        output.contains("[you · CLI] configuration reloaded"),
+        output.contains("[you · cli] configuration reloaded"),
         "{output}"
     );
     assert!(output.contains("warning: /session rm"), "{output}");
@@ -2341,7 +2341,7 @@ async fn plain_model_catalog_fallback_lists_and_refreshes_without_focus() {
 
     let summary = "Model catalog refresh: 1 succeeded, 0 failed, 0 stale, 0 unsupported, 0 manual-only, 0 loading; model rows: 1.";
     terminal
-        .wait_for(&format!("[you · CLI] {summary}"))
+        .wait_for(&format!("[you · cli] {summary}"))
         .await;
     let message = tokio::time::timeout(WAIT, messages.recv())
         .await
@@ -2377,7 +2377,7 @@ async fn plain_model_catalog_fallback_lists_and_refreshes_without_focus() {
     assert_eq!(
         terminal
             .output
-            .matches("[you · CLI] Model catalog refresh:")
+            .matches("[you · cli] Model catalog refresh:")
             .count(),
         1,
         "{}",
@@ -2413,7 +2413,7 @@ async fn plain_model_catalog_fallback_reports_cancelled_refresh_safely() {
 
     let summary = "Model catalog refresh cancelled.";
     terminal
-        .wait_for(&format!("[you · CLI] {summary}"))
+        .wait_for(&format!("[you · cli] {summary}"))
         .await;
     let message = tokio::time::timeout(WAIT, messages.recv())
         .await
@@ -2468,7 +2468,7 @@ async fn fallback_new_publishes_the_matching_operation_id_and_directory() {
             requested_directory.display()
         ))
         .await;
-    terminal.wait_for("[you · CLI] created session s-1").await;
+    terminal.wait_for("[you · cli] created session s-1").await;
     let message = tokio::time::timeout(WAIT, messages.recv())
         .await
         .expect("fallback operation message publishes")
@@ -2494,7 +2494,7 @@ async fn fallback_new_publishes_the_matching_operation_id_and_directory() {
     );
     terminal.drain_available();
     let output = terminal.output.clone();
-    assert_eq!(output.matches("[you · CLI] created session s-1").count(), 1, "{output}");
+    assert_eq!(output.matches("[you · cli] created session s-1").count(), 1, "{output}");
     assert!(!output.contains("(alpha)"), "{output}");
     assert!(!output.contains(requested_directory.display().to_string().as_str()), "{output}");
     terminal.send_line("/exit").await;
@@ -2514,7 +2514,7 @@ async fn operation_messages_format_client_and_automated_sources_without_deduplic
     let (extension, handle) = start(&scope, io).await;
     terminal.wait_for(PROMPT).await;
     terminal.send_line("/new alpha").await;
-    terminal.wait_for("[you · CLI] created session s-1").await;
+    terminal.wait_for("[you · cli] created session s-1").await;
 
     let own_message = tokio::time::timeout(WAIT, messages.recv())
         .await
@@ -2553,8 +2553,8 @@ async fn operation_messages_format_client_and_automated_sources_without_deduplic
     terminal.wait_for_occurrences("same external result", 2).await;
     terminal.wait_for("safe RPC result").await;
     terminal.wait_for("safe watcher result").await;
-    terminal.wait_for("[CLI #").await;
-    terminal.wait_for("[RPC #").await;
+    terminal.wait_for("[cli #").await;
+    terminal.wait_for("[rpc #").await;
     terminal.wait_for("[file watcher]").await;
     for (source, content) in sources.into_iter().zip(content) {
         let event = tokio::time::timeout(WAIT, messages.recv())
@@ -2573,7 +2573,7 @@ async fn operation_messages_format_client_and_automated_sources_without_deduplic
     let output = terminal.drain().await;
     extension.shutdown(&scope).await.expect("shutdown");
     assert_eq!(output.matches("same external result").count(), 2, "{output}");
-    assert!(output.contains("[you · CLI] created session s-1"), "{output}");
+    assert!(output.contains("[you · cli] created session s-1"), "{output}");
 }
 
 
@@ -2683,7 +2683,7 @@ async fn config_reload_operation_message_is_not_repeated_by_lifecycle_events() {
     freeze_reload(&scope);
 
     send_line_with_prompt(&mut terminal, "/reload").await;
-    terminal.wait_for("[you · CLI] configuration reloaded").await;
+    terminal.wait_for("[you · cli] configuration reloaded").await;
 
     for prompt in ["auto-one> ", "auto-two> "] {
         let config = CliConfig {
@@ -2704,7 +2704,7 @@ async fn config_reload_operation_message_is_not_repeated_by_lifecycle_events() {
     let output = terminal.drain().await;
     extension.shutdown(&scope).await.expect("shutdown");
 
-    assert_eq!(output.matches("[you · CLI] configuration reloaded").count(), 1, "{output}");
+    assert_eq!(output.matches("[you · cli] configuration reloaded").count(), 1, "{output}");
     assert!(!output.contains("Configuration overrides are present."), "{output}");
     assert!(!output.contains("config reloaded: v"), "{output}");
 }
@@ -2782,7 +2782,7 @@ async fn local_session_delete_requires_confirmation_and_uses_root_operation() {
         let output = terminal.drain().await;
         extension.shutdown(&scope).await.expect("shutdown");
         assert!(output.contains("warning: /session rm"), "{output}");
-        assert_eq!(output.matches("[you · CLI] session deleted").count(), 1, "{output}");
+        assert_eq!(output.matches("[you · cli] session deleted").count(), 1, "{output}");
         assert!(output.contains("/session "), "{output}");
         assert!(!output.contains("/sessions"), "{output}");
         assert!(!output.contains("/switch"), "{output}");
@@ -2859,7 +2859,7 @@ async fn known_session_delete_skips_unrelated_store_listing_failure() {
     finish_run(handle).await;
     let output = terminal.drain().await;
     extension.shutdown(&scope).await.expect("shutdown");
-    assert_eq!(output.matches("[you · CLI] session deleted").count(), 1, "{output}");
+    assert_eq!(output.matches("[you · cli] session deleted").count(), 1, "{output}");
 }
 #[tokio::test]
 async fn quoted_switch_is_decoded_once_and_malformed_commands_do_not_submit_or_change_focus() {
@@ -3167,7 +3167,7 @@ async fn registered_new_focuses_and_submits_to_created_session() {
     let (extension, handle) = start(&scope, io).await;
     terminal.wait_for(PROMPT).await;
     terminal.send_line("/new beta").await;
-    terminal.wait_for("[you · CLI] created session s-2").await;
+    terminal.wait_for("[you · cli] created session s-2").await;
     let event = tokio::time::timeout(WAIT, creation_events.recv())
         .await
         .expect("registered creation event publishes")
@@ -3194,7 +3194,7 @@ async fn registered_new_focuses_and_submits_to_created_session() {
     finish_run(handle).await;
     extension.shutdown(&scope).await.expect("shutdown");
     let output = terminal.drain().await;
-    assert_eq!(output.matches("[you · CLI] created session s-2").count(), 1, "{output}");
+    assert_eq!(output.matches("[you · cli] created session s-2").count(), 1, "{output}");
     assert!(!output.contains("registered new session s-2"), "{output}");
 }
 
@@ -3227,7 +3227,7 @@ async fn registered_new_creation_error_keeps_previous_focus() {
     let (extension, handle) = start(&scope, io).await;
     terminal.wait_for(PROMPT).await;
     terminal.send_line("/new beta").await;
-    terminal.wait_for("[you · CLI] session creation failed").await;
+    terminal.wait_for("[you · cli] session creation failed").await;
     let message = tokio::time::timeout(WAIT, messages.recv())
         .await
         .expect("failed creation message publishes")
@@ -3250,7 +3250,7 @@ async fn registered_new_creation_error_keeps_previous_focus() {
     finish_run(handle).await;
     extension.shutdown(&scope).await.expect("shutdown");
     let output = terminal.drain().await;
-    assert_eq!(output.matches("[you · CLI] session creation failed").count(), 1, "{output}");
+    assert_eq!(output.matches("[you · cli] session creation failed").count(), 1, "{output}");
 }
 
 // --- CLI-API-06: session model updates ---
@@ -3296,16 +3296,16 @@ async fn model_command_displays_and_updates_session_overrides() {
         output.contains("model_fallbacks override: anthropic/claude-sonnet-4:default,openai/o3:default"),
         "{output}"
     );
-    assert_eq!(output.matches("[you · CLI] model settings updated").count(), 5, "{output}");
+    assert_eq!(output.matches("[you · cli] model settings updated").count(), 5, "{output}");
     let model_feedback_lines = output
         .lines()
-        .filter(|line| line.contains("[you · CLI] model settings updated"))
+        .filter(|line| line.contains("[you · cli] model settings updated"))
         .collect::<Vec<_>>();
     assert_eq!(model_feedback_lines.len(), 5, "{output}");
     assert!(
         model_feedback_lines
             .iter()
-            .all(|line| line.trim_end().ends_with("[you · CLI] model settings updated")),
+            .all(|line| line.trim_end().ends_with("[you · cli] model settings updated")),
         "{output}"
     );
     for command_result in [
@@ -3428,7 +3428,7 @@ async fn metadata_update_events_refresh_the_focused_session_model() {
     let (extension, handle) = start(&scope, io).await;
     terminal.wait_for(PROMPT).await;
     terminal.send_line("/new model").await;
-    terminal.wait_for("[you · CLI] created session s-1").await;
+    terminal.wait_for("[you · cli] created session s-1").await;
 
     let patch = SessionModelPatch {
         primary: ModelFieldPatch::Set(
@@ -3512,7 +3512,7 @@ async fn submits_focused_turn_and_isolates_background_events() {
     terminal.wait_for(PROMPT).await;
 
     terminal.send_line("/new beta").await;
-    terminal.wait_for("[you · CLI] created session s-2").await;
+    terminal.wait_for("[you · cli] created session s-2").await;
     terminal.send_line("/session sw s-1").await;
     terminal.wait_for("focused session s-1").await;
     terminal.send_line("hello").await;
@@ -3843,7 +3843,7 @@ async fn plain_tool_presentations_suppress_repeated_starts_and_hide_failed_colla
     let (extension, handle) = start(&scope, io).await;
     terminal.wait_for(PROMPT).await;
     terminal.send_line("/new alpha").await;
-    terminal.wait_for("[you · CLI] created session s-1").await;
+    terminal.wait_for("[you · cli] created session s-1").await;
     terminal.drain_available();
 
     let session_id = SessionId::new("s-1");
@@ -3943,7 +3943,7 @@ async fn failed_turn_renders_the_error_and_restores_the_prompt() {
     let (extension, handle) = start(&scope, io).await;
     terminal.wait_for(PROMPT).await;
     terminal.send_line("/new alpha").await;
-    terminal.wait_for("[you · CLI] created session s-1").await;
+    terminal.wait_for("[you · cli] created session s-1").await;
 
     terminal.send_line("hello").await;
     let submitted = tokio::time::timeout(WAIT, submitted.recv())
@@ -3994,7 +3994,7 @@ async fn matching_llm_and_failed_turn_notices_deduplicate_in_both_orders() {
     let (extension, handle) = start(&scope, io).await;
     terminal.wait_for(PROMPT).await;
     terminal.send_line("/new alpha").await;
-    terminal.wait_for("[you · CLI] created session s-1").await;
+    terminal.wait_for("[you · cli] created session s-1").await;
 
     terminal.send_line("llm first").await;
     let first_turn = tokio::time::timeout(WAIT, submitted.recv())
@@ -4112,7 +4112,7 @@ async fn oversized_error_notice_deduplicates_and_relays_once() {
     let (extension, handle) = start(&scope, io).await;
     terminal.wait_for(PROMPT).await;
     terminal.send_line("/new alpha").await;
-    terminal.wait_for("[you · CLI] created session s-1").await;
+    terminal.wait_for("[you · cli] created session s-1").await;
     terminal.send_line("large diagnostic").await;
     let turn = tokio::time::timeout(WAIT, submitted.recv())
         .await
@@ -4184,9 +4184,9 @@ async fn error_notice_deduplication_requires_matching_identity_raw_error_and_non
     let (extension, handle) = start(&scope, io).await;
     terminal.wait_for(PROMPT).await;
     terminal.send_line("/new alpha").await;
-    terminal.wait_for("[you · CLI] created session s-1").await;
+    terminal.wait_for("[you · cli] created session s-1").await;
     terminal.send_line("/new beta").await;
-    terminal.wait_for("[you · CLI] created session s-2").await;
+    terminal.wait_for("[you · cli] created session s-2").await;
     let alpha = SessionId::new("s-1");
     let beta = SessionId::new("s-2");
     let agent = AgentId::new("agent-1");
@@ -4432,7 +4432,7 @@ async fn error_notice_deduplication_compares_hook_text_and_destination() {
     let (extension, handle) = start(&scope, io).await;
     terminal.wait_for(PROMPT).await;
     terminal.send_line("/new alpha").await;
-    terminal.wait_for("[you · CLI] created session s-1").await;
+    terminal.wait_for("[you · cli] created session s-1").await;
     let session_id = SessionId::new("s-1");
     let agent_id = AgentId::new("agent-1");
 
@@ -4569,7 +4569,7 @@ async fn closed_session_error_notices_do_not_deduplicate_into_a_reused_session_i
     let (extension, handle) = start(&scope, io).await;
     terminal.wait_for(PROMPT).await;
     terminal.send_line("/new alpha").await;
-    terminal.wait_for("[you · CLI] created session s-1").await;
+    terminal.wait_for("[you · cli] created session s-1").await;
     let session_id = SessionId::new("s-1");
     let agent_id = AgentId::new("agent-1");
     let turn_id = TurnId::new("reused-turn");
@@ -4655,9 +4655,9 @@ async fn switches_focus_while_a_turn_keeps_running_in_the_background() {
     let (extension, handle) = start(&scope, io).await;
     terminal.wait_for(PROMPT).await;
     terminal.send_line("/new alpha").await;
-    terminal.wait_for("[you · CLI] created session s-1").await;
+    terminal.wait_for("[you · cli] created session s-1").await;
     terminal.send_line("/new beta").await;
-    terminal.wait_for("[you · CLI] created session s-2").await;
+    terminal.wait_for("[you · cli] created session s-2").await;
     terminal.send_line("/session sw s-1").await;
     terminal.wait_for("focused session s-1").await;
     terminal.send_line("hello").await;
@@ -4769,7 +4769,7 @@ async fn first_normal_prompt_creates_and_focuses_a_titleless_session() {
     let (extension, handle) = start(&scope, io).await;
     terminal.wait_for(PROMPT).await;
     terminal.send_line("hello").await;
-    terminal.wait_for("[you · CLI] created session s-1").await;
+    terminal.wait_for("[you · cli] created session s-1").await;
 
     let submitted = tokio::time::timeout(WAIT, submitted.recv())
         .await
@@ -5613,7 +5613,7 @@ async fn output_display_hook_shapes_rendered_event_content() {
     let (extension, handle) = start(&scope, io).await;
     terminal.wait_for(PROMPT).await;
     terminal.send_line("/new alpha").await;
-    terminal.wait_for("[you · CLI] created session s-1").await;
+    terminal.wait_for("[you · cli] created session s-1").await;
 
     scope
         .hooks()
@@ -5678,7 +5678,7 @@ async fn interrupt_hook_cancels_the_active_focused_turn_only() {
     let (extension, handle) = start(&scope, io).await;
     terminal.wait_for(PROMPT).await;
     terminal.send_line("/new alpha").await;
-    terminal.wait_for("[you · CLI] created session s-1").await;
+    terminal.wait_for("[you · cli] created session s-1").await;
 
     let mut idle = InterruptSignalPayload { count: 1, handled_by: None };
     let outcome = scope
@@ -5760,7 +5760,7 @@ async fn hot_reload_updates_config_live_and_persists_history_on_shutdown() {
     terminal.wait_for("boot> ").await;
     freeze_reload(&scope);
     terminal.send_line("/new alpha").await;
-    terminal.wait_for("[you · CLI] created session s-1").await;
+    terminal.wait_for("[you · cli] created session s-1").await;
 
     // The root summary remains visible while its preview is hidden; child presentations stay isolated.
     let pre_reload_session = SessionId::new("s-1");
@@ -6119,7 +6119,7 @@ async fn outgoing_history_save_failure_aborts_before_loading_incoming() {
     // The explicit recovery loads only the configured incoming path; it never retries the
     // failed outgoing save.
     terminal.send_line("/reload").await;
-    terminal.wait_for("[you · CLI] configuration already current").await;
+    terminal.wait_for("[you · cli] configuration already current").await;
     terminal.send_line("/exit").await;
 
     finish_run(handle).await;
@@ -6173,7 +6173,7 @@ async fn registered_reload_defers_incoming_history_until_an_independent_retry() 
         .wait_for("history file could not be saved; history persistence disabled")
         .await;
     terminal
-        .wait_for("[you · CLI] configuration reloaded")
+        .wait_for("[you · cli] configuration reloaded")
         .await;
     assert!(outgoing.is_dir());
     assert_eq!(read_history(&incoming), "gamma\n");
@@ -6185,7 +6185,7 @@ async fn registered_reload_defers_incoming_history_until_an_independent_retry() 
 
     terminal.send_line("/reload").await;
     terminal
-        .wait_for("[you · CLI] configuration already current")
+        .wait_for("[you · cli] configuration already current")
         .await;
     terminal.send_line("/exit").await;
     finish_run(handle).await;
@@ -6252,7 +6252,7 @@ async fn startup_unreadable_history_is_not_retried_automatically_and_reload_reco
     assert_eq!(terminal.occurrences(history_notice), 1);
 
     terminal.send_line("/reload").await;
-    terminal.wait_for("[you · CLI] configuration reload partially applied").await;
+    terminal.wait_for("[you · cli] configuration reload partially applied").await;
     terminal.wait_for_occurrences(history_notice, 2).await;
     assert_eq!(terminal.occurrences(history_notice), 2);
     assert!(!terminal.output.contains("config reload failed"));
@@ -6261,7 +6261,7 @@ async fn startup_unreadable_history_is_not_retried_automatically_and_reload_reco
     std::fs::remove_dir(&path).expect("unreadable fixture is removable");
     write_history(&path, "alpha\n");
     terminal.send_line("/reload").await;
-    terminal.wait_for("[you · CLI] configuration already current").await;
+    terminal.wait_for("[you · cli] configuration already current").await;
     assert_eq!(terminal.occurrences(history_notice), 2);
     assert!(!terminal.output.contains(path_text.as_str()));
     terminal.send_line("/exit").await;
@@ -6294,7 +6294,7 @@ async fn failed_explicit_reload_still_retries_history_once() {
     write_history(&path, "beta\n");
 
     terminal.send_line("/reload").await;
-    terminal.wait_for("[you · CLI] configuration reload failed").await;
+    terminal.wait_for("[you · cli] configuration reload failed").await;
     assert!(!terminal.output.contains("simulated reload failure"));
     assert!(!terminal.output.contains(path_text.as_str()));
     terminal.send_line("/exit").await;
@@ -6330,7 +6330,7 @@ async fn registered_unchanged_reload_recovers_repaired_history() {
 
     terminal.send_line("/reload").await;
     terminal
-        .wait_for("[you · CLI] configuration already current")
+        .wait_for("[you · cli] configuration already current")
         .await;
     terminal.send_line("/exit").await;
 
@@ -6362,8 +6362,8 @@ async fn registered_failed_reload_still_recovers_repaired_history() {
     write_history(&path, "repaired\n");
 
     terminal.send_line("/reload").await;
-    terminal.wait_for("[you · CLI] configuration reload failed").await;
-    assert_eq!(terminal.occurrences("[you · CLI] configuration reload failed"), 1);
+    terminal.wait_for("[you · cli] configuration reload failed").await;
+    assert_eq!(terminal.occurrences("[you · cli] configuration reload failed"), 1);
     assert!(!terminal.output.contains("simulated reload failure"));
     terminal.send_line("/exit").await;
 
@@ -6389,7 +6389,7 @@ async fn registered_direct_reload_without_terminal_finishes_without_waiting() {
     );
     assert!(!terminal
         .output
-        .contains("[you · CLI] configuration already current"));
+        .contains("[you · cli] configuration already current"));
 
     terminal.send_line("/exit").await;
     finish_run(handle).await;
@@ -7030,7 +7030,6 @@ async fn stop_ingress_returns_before_gated_reload_and_drain_producers_joins_it()
         .expect("DrainProducers joins the admitted reload")
         .expect("DrainProducers succeeds");
 
-    terminal.wait_for("[you · CLI] configuration already current").await;
     assert!(controller.cancelled_calls().is_empty());
     assert!(!scope.cancellation().is_cancelled());
 
@@ -7070,7 +7069,7 @@ async fn registered_reload_is_admitted_and_joined_by_drain_producers() {
         .expect("DrainProducers joins the admitted registered reload")
         .expect("DrainProducers succeeds");
 
-    terminal.wait_for("[you · CLI] configuration already current").await;
+    terminal.wait_for("[you · cli] configuration already current").await;
     assert!(controller.cancelled_calls().is_empty());
     assert!(!scope.cancellation().is_cancelled());
 

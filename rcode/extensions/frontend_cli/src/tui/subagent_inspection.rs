@@ -70,14 +70,13 @@ impl SubagentInspection {
                 }
                 SubagentActivity::Error(message) => {
                     let notice = crate::display::llm_error_notice(message, false);
-                    push_transcript(
-                        &mut transcript.lines,
-                        &mut transcript.stream_open,
-                        &mut transcript.streams,
+                    transcript.push_session_notice(
+                        None,
                         OutputKind::Error,
                         &notice,
+                        SessionNoticeOrigin::Llm,
+                        true,
                         false,
-                        transcript.highlight,
                     );
                 }
                 SubagentActivity::ToolStarted {
@@ -589,6 +588,7 @@ fn push_inspector_tool_transcript(
             content,
             false,
             highlight,
+            None,
         );
         transcript.streams.inspector_tools.insert(key, cursor);
         appended
@@ -607,6 +607,7 @@ fn push_inspector_tool_transcript(
                 content,
                 false,
                 highlight,
+                None,
             )
         }
     };

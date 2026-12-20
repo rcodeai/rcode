@@ -9,18 +9,21 @@ use rcode_protocol::{
 };
 use std::collections::HashMap;
 
+pub(crate) const LLM_ERROR_PREFIX: &str = "llm error: ";
+pub(crate) const TURN_FAILED_PREFIX: &str = "turn failed: ";
+
 pub(crate) fn llm_error_notice(message: &str, retryable: bool) -> String {
     if retryable {
-        format!("llm error: {message} (retryable)")
+        format!("{LLM_ERROR_PREFIX}{message} (retryable)")
     } else {
-        format!("llm error: {message}")
+        format!("{LLM_ERROR_PREFIX}{message}")
     }
 }
 
 pub(crate) fn turn_error_notice(message: Option<&str>) -> String {
     match message {
-        Some(message) => format!("turn failed: {message}"),
-        None => "turn failed: unknown error".to_string(),
+        Some(message) => format!("{TURN_FAILED_PREFIX}{message}"),
+        None => format!("{TURN_FAILED_PREFIX}unknown error"),
     }
 }
 
