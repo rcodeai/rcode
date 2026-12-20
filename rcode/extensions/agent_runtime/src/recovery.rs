@@ -43,6 +43,7 @@ pub(crate) struct ChildLaunchParams {
     pub temperature: Option<f32>,
     pub max_tokens: Option<u32>,
     pub request_timeout_ms: u64,
+    pub streaming_timeout_ms: u64,
     pub max_retries: u32,
     pub tool_batch_timeout_ms: u64,
     pub allowed_tools: Option<Vec<String>>,
@@ -55,6 +56,7 @@ pub(crate) struct ChildLaunchParams {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct EffectiveExecutionLimits {
     pub request_timeout_ms: u64,
+    pub streaming_timeout_ms: u64,
     pub max_retries: u32,
     pub tool_batch_timeout_ms: u64,
 }
@@ -63,6 +65,9 @@ impl EffectiveExecutionLimits {
     pub(crate) fn from_settings(settings: &AgentRecoverySettings) -> Self {
         Self {
             request_timeout_ms: settings.request_timeout_ms,
+            streaming_timeout_ms: settings
+                .streaming_timeout_ms
+                .unwrap_or(settings.request_timeout_ms),
             max_retries: settings.max_retries,
             tool_batch_timeout_ms: settings.tool_batch_timeout_ms,
         }
@@ -71,10 +76,17 @@ impl EffectiveExecutionLimits {
     pub(crate) fn from_config(config: &crate::config::AgentRuntimeConfig) -> Self {
         Self {
             request_timeout_ms: config.request_timeout_ms,
+            streaming_timeout_ms: config.streaming_timeout_ms,
             max_retries: config.max_retries,
             tool_batch_timeout_ms: config.tool_batch_timeout_ms,
         }
     }
+}
+
+fn effective_streaming_timeout(settings: &AgentRecoverySettings) -> u64 {
+    settings
+        .streaming_timeout_ms
+        .unwrap_or(settings.request_timeout_ms)
 }
 
 /// Loaded child recovery record plus the per-child inbox and shared artifact snapshots.
@@ -184,6 +196,269 @@ pub(crate) fn history_binding(messages: &[DialogMessage]) -> CoreResult<AgentHis
 
 fn history_digest(messages: &[DialogMessage]) -> CoreResult<String> {
     Ok(history_binding(messages)?.digest)
+}
+
+/// Read-only recovery evidence exposed for child inspection projections.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct RecoveryInspection {
+    pub failed: Option<bool>,
+    pub retryable: Option<bool>,
+}
+
+fn is_initial_input_provenance(
+    anchor: &TurnDisplayAnchor,
+    provenance: &AgentRetryProvenance,
+) -> bool {
+    &provenance.original_input_anchor == anchor
+        && provenance.attempt_record_id == anchor.record_id
+        && provenance.attempt_turn_id == anchor.turn_id
+        && provenance.parent_record_id == anchor.parent_record_id
+        && provenance.parent_agent_id == anchor.parent_agent_id
+}
+
+fn verify_retry_link(
+    record: &AgentRecovery,
+    provenance: &AgentRetryProvenance,
+) -> CoreResult<bool> {
+    record.validate_retry_provenance(provenance)?;
+    let anchor = &provenance.original_input_anchor;
+    if provenance.attempt_record_id == anchor.record_id {
+        if is_initial_input_provenance(anchor, provenance) {
+            return Ok(false);
+        }
+        return Err(recovery_error(
+            "retry link reuses the original input record identity",
+        ));
+    }
+    Ok(true)
+}
+
+/// Returns validated runtime-authored retry links in attempt order.
+///
+/// Explicit `retry_links` are validated strictly; legacy records that carry only the current
+/// `retry.provenance` honor it by appending the validated link when it is an input-free attempt
+/// and not already present. Initial-input provenance is not a retry link.
+pub(crate) fn verified_retry_links(record: &AgentRecovery) -> CoreResult<Vec<AgentRetryProvenance>> {
+    record.validate()?;
+    let mut links = Vec::with_capacity(record.retry_links.len() + 1);
+    let mut seen: BTreeMap<String, AgentRetryProvenance> = BTreeMap::new();
+    for provenance in &record.retry_links {
+        if !verify_retry_link(record, provenance)? {
+            return Err(recovery_error(
+                "retry links must identify input-free attempts",
+            ));
+        }
+        if seen
+            .insert(provenance.attempt_record_id.clone(), provenance.clone())
+            .is_some()
+        {
+            return Err(recovery_error(
+                "retry links must have unique attempt records",
+            ));
+        }
+        links.push(provenance.clone());
+    }
+    if let Some(provenance) = record.retry.provenance.as_ref() {
+        if verify_retry_link(record, provenance)? {
+            match seen.get(&provenance.attempt_record_id) {
+                Some(existing) if existing != provenance => {
+                    return Err(recovery_error(
+                        "current retry provenance conflicts with a retry link",
+                    ))
+                }
+                Some(_) => {}
+                None => {
+                    seen.insert(provenance.attempt_record_id.clone(), provenance.clone());
+                    links.push(provenance.clone());
+                }
+            }
+        }
+    }
+    Ok(links)
+}
+
+fn validate_initial_input_provenance(
+    record: &AgentRecovery,
+    anchor: &TurnDisplayAnchor,
+    provenance: &AgentRetryProvenance,
+) -> CoreResult<()> {
+    record.validate_retry_provenance(provenance)?;
+    if !is_initial_input_provenance(anchor, provenance) {
+        return Err(recovery_error(
+            "input boundary provenance must identify the input execution",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_new_retry_provenance(
+    record: &AgentRecovery,
+    anchor: &TurnDisplayAnchor,
+    provenance: &AgentRetryProvenance,
+    existing: &[AgentRetryProvenance],
+) -> CoreResult<()> {
+    record.validate_retry_provenance(provenance)?;
+    if &provenance.original_input_anchor != anchor
+        || provenance.parent_agent_id != anchor.parent_agent_id
+        || provenance.attempt_turn_id.0.is_empty()
+        || provenance.attempt_record_id.is_empty()
+    {
+        return Err(recovery_error(
+            "retry provenance does not match the original input anchor lineage",
+        ));
+    }
+    if provenance.attempt_record_id == anchor.record_id {
+        return Err(recovery_error(
+            "retry attempt must use a fresh execution record id",
+        ));
+    }
+    if existing
+        .iter()
+        .any(|link| link.original_input_anchor.record_id == provenance.attempt_record_id)
+    {
+        return Err(recovery_error(
+            "retry attempt record reuses a committed input record id",
+        ));
+    }
+    if let Some(existing_link) = existing
+        .iter()
+        .find(|link| link.attempt_record_id == provenance.attempt_record_id)
+    {
+        if existing_link != provenance {
+            return Err(recovery_error(
+                "conflicting retry link for the same attempt record",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn current_provenance_mismatch(
+    record: &AgentRecovery,
+    anchor: &TurnDisplayAnchor,
+    provenance: &AgentRetryProvenance,
+) -> bool {
+    if &provenance.original_input_anchor != anchor
+        || provenance.parent_agent_id != anchor.parent_agent_id
+        || provenance.attempt_turn_id.0.is_empty()
+        || provenance.attempt_record_id.is_empty()
+        || anchor.record_id.is_empty()
+    {
+        return true;
+    }
+    if record.validate_retry_provenance(provenance).is_err() {
+        return true;
+    }
+    let lineage_mismatch = match (
+        anchor.parent_record_id.as_ref(),
+        provenance.parent_record_id.as_ref(),
+    ) {
+        (None, None) => false,
+        (Some(_), Some(parent_record_id)) => parent_record_id.is_empty(),
+        _ => true,
+    };
+    lineage_mismatch
+        || (provenance.attempt_record_id == anchor.record_id
+            && (provenance.attempt_turn_id != anchor.turn_id
+                || provenance.parent_record_id != anchor.parent_record_id))
+}
+
+fn retry_record_preconditions(record: &AgentRecovery) -> bool {
+    if record.retry.block_reason.is_some()
+        || record.phase.is_in_flight()
+        || record.retry.remaining_budget == 0
+        || record.retry.remaining_iterations == 0
+        || !record.retry.eligible
+        || !(record.phase.is_committed_boundary() || record.phase.is_terminal())
+    {
+        return false;
+    }
+    match record.terminal_outcome {
+        Some(outcome) if !outcome.retryable_interruption => return false,
+        Some(_) => {}
+        None if record.phase.is_terminal() => return false,
+        None => {}
+    }
+    let Some(anchor) = record.latest_request_anchor.as_ref() else {
+        return false;
+    };
+    let Some(provenance) = record.retry.provenance.as_ref() else {
+        return false;
+    };
+    !current_provenance_mismatch(record, anchor, provenance)
+        && verified_retry_links(record).is_ok()
+}
+
+fn retry_history_binding_matches(record: &AgentRecovery, history: &[DialogMessage]) -> bool {
+    let Some(anchor) = record.latest_request_anchor.as_ref() else {
+        return false;
+    };
+    if rcode_protocol::validate_tool_history(history).is_err()
+        || !history_contains_anchored_request(history, anchor)
+    {
+        return false;
+    }
+    match history_digest(history) {
+        Ok(digest) => record.history_binding.matches_history(history, &digest),
+        Err(_) => false,
+    }
+}
+
+/// Inspects one loaded recovery record for confirmed failure and advisory retry eligibility.
+///
+/// Missing or invalid evidence yields unknown (`None`) facts. When record-level eligibility
+/// holds, the exact committed-history binding requires `committed_history`; without it the
+/// retryable fact remains unknown rather than implied.
+pub(crate) fn inspect_recovery(
+    record: Option<&AgentRecovery>,
+    committed_history: Option<&[DialogMessage]>,
+) -> RecoveryInspection {
+    let Some(record) = record else {
+        return RecoveryInspection::default();
+    };
+    if record.validate().is_err() {
+        return RecoveryInspection::default();
+    }
+    let failed = match (record.phase, record.terminal_outcome) {
+        (AgentRecoveryPhase::Terminal, Some(outcome)) => Some(!matches!(
+            outcome.status,
+            TurnCompletionStatus::Completed | TurnCompletionStatus::ShortCircuited
+        )),
+        _ => None,
+    };
+    let retryable = if !retry_record_preconditions(record) {
+        Some(false)
+    } else if let Some(history) = committed_history {
+        Some(retry_history_binding_matches(record, history))
+    } else {
+        None
+    };
+    RecoveryInspection { failed, retryable }
+}
+
+/// Loads one child's recovery evidence and inspects it without failing on unknown evidence.
+///
+/// History is loaded only when record-level eligibility holds and binding must be verified.
+pub(crate) async fn inspect_recovery_from_lease(
+    lease: &dyn SessionLease,
+    session_id: &SessionId,
+    agent_id: &AgentId,
+) -> RecoveryInspection {
+    let record = match lease.load_agent_recovery(agent_id).await {
+        Ok(Some(record)) if validate_agent_recovery(&record, session_id, agent_id).is_ok() => {
+            record
+        }
+        _ => return RecoveryInspection::default(),
+    };
+    if record.validate().is_err() {
+        return RecoveryInspection::default();
+    }
+    let history = if retry_record_preconditions(&record) {
+        lease.load_messages(agent_id).await.ok()
+    } else {
+        None
+    };
+    inspect_recovery(Some(&record), history.as_deref())
 }
 
 /// Captures the session-wide shared artifact snapshot with a monotonic revision.
@@ -395,6 +670,7 @@ fn params_from_record(record: &AgentRecovery) -> CoreResult<ChildLaunchParams> {
         temperature: record.settings.temperature.map(FiniteTemperature::as_f32),
         max_tokens: record.settings.max_tokens,
         request_timeout_ms: record.settings.request_timeout_ms,
+        streaming_timeout_ms: effective_streaming_timeout(&record.settings),
         max_retries: record.settings.max_retries,
         tool_batch_timeout_ms: record.settings.tool_batch_timeout_ms,
         allowed_tools: record.ceiling.allowed_tools.clone(),
@@ -438,6 +714,7 @@ fn placeholder_child_record(
             temperature: None,
             max_tokens: None,
             request_timeout_ms: crate::config_bindings::defaults::REQUEST_TIMEOUT_MS,
+            streaming_timeout_ms: Some(crate::config_bindings::defaults::REQUEST_TIMEOUT_MS),
             max_retries: crate::config_bindings::defaults::MAX_RETRIES,
             tool_batch_timeout_ms: crate::config_bindings::defaults::TOOL_BATCH_TIMEOUT_MS,
         },
@@ -462,6 +739,7 @@ fn placeholder_child_record(
             block_reason: None,
             provenance: None,
         },
+        retry_links: Vec::new(),
         terminal_outcome: None,
     };
     record.validate()?;
@@ -527,6 +805,10 @@ pub(crate) async fn register_child_recovery(
         .as_ref()
         .map(|record| record.launch_kind)
         .unwrap_or(params.kind);
+    let retry_links = match existing.as_ref() {
+        Some(record) => verified_retry_links(record)?,
+        None => Vec::new(),
+    };
     mailbox.validate()?;
     let record = AgentRecovery {
         version: AGENT_RECOVERY_VERSION,
@@ -545,6 +827,7 @@ pub(crate) async fn register_child_recovery(
             temperature: FiniteTemperature::optional(params.temperature)?,
             max_tokens: params.max_tokens,
             request_timeout_ms: params.request_timeout_ms,
+            streaming_timeout_ms: Some(params.streaming_timeout_ms),
             max_retries: params.max_retries,
             tool_batch_timeout_ms: params.tool_batch_timeout_ms,
         },
@@ -566,6 +849,7 @@ pub(crate) async fn register_child_recovery(
             block_reason: None,
             provenance: None,
         },
+        retry_links,
         terminal_outcome: None,
     };
     let _ = store_record(lease, session_id, child_agent_id, &record, existing.is_some()).await?;
@@ -604,6 +888,7 @@ pub(crate) async fn consume_child_new_input(
     let Some(mut record) = load_record(lease, session_id, child_agent_id).await? else {
         return Ok(());
     };
+    record.retry_links = verified_retry_links(&record)?;
     record.retry.eligible = false;
     record.retry.block_reason = None;
     record.retry.provenance = None;
@@ -696,6 +981,16 @@ async fn consume_retry_inner(
     if let Some(reason) = reject_reason_for(&record) {
         return reject_retry(lease, session_id, agent_id, record, reason).await;
     }
+    if verified_retry_links(&record).is_err() {
+        return reject_retry(
+            lease,
+            session_id,
+            agent_id,
+            record,
+            AgentRetryBlockReason::Mismatch,
+        )
+        .await;
+    }
     let Some(anchor) = record.latest_request_anchor.as_ref() else {
         return reject_retry(
             lease,
@@ -716,23 +1011,7 @@ async fn consume_retry_inner(
         )
         .await;
     };
-    let provenance_mismatch = &provenance.original_input_anchor != anchor
-        || provenance.parent_agent_id != anchor.parent_agent_id
-        || provenance.attempt_turn_id.0.is_empty()
-        || provenance.attempt_record_id.is_empty()
-        || anchor.record_id.is_empty()
-        || match (
-            anchor.parent_record_id.as_ref(),
-            provenance.parent_record_id.as_ref(),
-        ) {
-            (None, None) => false,
-            (Some(_), Some(parent_record_id)) => parent_record_id.is_empty(),
-            _ => true,
-        }
-        || (provenance.attempt_record_id == anchor.record_id
-            && (provenance.attempt_turn_id != anchor.turn_id
-                || provenance.parent_record_id != anchor.parent_record_id));
-    if provenance_mismatch {
+    if current_provenance_mismatch(&record, anchor, provenance) {
         return reject_retry(
             lease,
             session_id,
@@ -985,6 +1264,17 @@ impl RecoveryExecution {
         let binding = history_binding(history)?;
         let state = self.inner.state.lock().await;
         let mut next = state.record.clone();
+        validate_initial_input_provenance(&state.record, anchor, provenance)?;
+        next.retry_links = verified_retry_links(&state.record)?;
+        if next
+            .retry_links
+            .iter()
+            .any(|link| link.attempt_record_id == anchor.record_id)
+        {
+            return Err(recovery_error(
+                "input anchor record id conflicts with a retry link",
+            ));
+        }
         next.latest_request_anchor = Some(anchor.clone());
         next.history_binding = binding;
         next.retry.provenance = Some(provenance.clone());
@@ -1056,8 +1346,23 @@ impl RecoveryExecution {
             }
         }
         let state = self.inner.state.lock().await;
+        if state.record.latest_request_anchor.as_ref() != Some(anchor) {
+            return Err(recovery_error(
+                "retry request anchor does not match the latest request",
+            ));
+        }
         let mut next = state.record.clone();
+        let mut links = verified_retry_links(&state.record)?;
+        validate_new_retry_provenance(&state.record, anchor, provenance, &links)?;
+        if !links
+            .iter()
+            .any(|link| link.attempt_record_id == provenance.attempt_record_id)
+        {
+            links.push(provenance.clone());
+        }
+        next.retry_links = links;
         next.retry.provenance = Some(provenance.clone());
+        next.retry.eligible = false;
         next.phase = AgentRecoveryPhase::Idle;
         next.terminal_outcome = None;
         next.shared_artifacts =
@@ -1499,6 +1804,7 @@ pub(crate) async fn prepare_root_turn(
     temperature: Option<f32>,
     max_tokens: Option<u32>,
     request_timeout_ms: u64,
+    streaming_timeout_ms: u64,
     max_retries: u32,
     tool_batch_timeout_ms: u64,
     max_iterations: u32,
@@ -1514,6 +1820,10 @@ pub(crate) async fn prepare_root_turn(
             &history,
         )?;
     }
+    let retry_links = match existing.as_ref() {
+        Some(record) => verified_retry_links(record)?,
+        None => Vec::new(),
+    };
     let artifacts = capture_shared_artifacts(scope)?;
     let workspace_policy = scope
         .get_inherited(&keys::WORKSPACE_POLICY)
@@ -1534,6 +1844,7 @@ pub(crate) async fn prepare_root_turn(
             temperature: FiniteTemperature::optional(temperature)?,
             max_tokens,
             request_timeout_ms,
+            streaming_timeout_ms: Some(streaming_timeout_ms),
             max_retries,
             tool_batch_timeout_ms,
         },
@@ -1555,6 +1866,7 @@ pub(crate) async fn prepare_root_turn(
             block_reason: None,
             provenance: None,
         },
+        retry_links,
         terminal_outcome: None,
     };
     record.validate()?;
@@ -1605,6 +1917,7 @@ pub(crate) async fn prepare_child_execution(
     temperature: Option<f32>,
     max_tokens: Option<u32>,
     request_timeout_ms: u64,
+    streaming_timeout_ms: u64,
     max_retries: u32,
     tool_batch_timeout_ms: u64,
     max_iterations: u32,
@@ -1661,6 +1974,7 @@ pub(crate) async fn prepare_child_execution(
             temperature: FiniteTemperature::optional(temperature)?,
             max_tokens,
             request_timeout_ms,
+            streaming_timeout_ms: Some(streaming_timeout_ms),
             max_retries,
             tool_batch_timeout_ms,
         },
@@ -1682,6 +1996,7 @@ pub(crate) async fn prepare_child_execution(
             block_reason: None,
             provenance: None,
         },
+        retry_links: Vec::new(),
         terminal_outcome: None,
     };
     record.validate()?;
@@ -1907,6 +2222,7 @@ mod tests {
             Some("sys".to_string()),
             None,
             None,
+            120_000,
             120_000,
             2,
             120_000,
@@ -2341,6 +2657,7 @@ mod tests {
             Some(0.25),
             Some(128),
             45_000,
+            44_000,
             3,
             90_000,
             4,
@@ -2373,6 +2690,7 @@ mod tests {
         );
         assert_eq!(root.settings.max_tokens, Some(128));
         assert_eq!(root.settings.request_timeout_ms, 45_000);
+        assert_eq!(root.settings.streaming_timeout_ms, Some(44_000));
         assert_eq!(root.settings.max_retries, 3);
         assert_eq!(root.settings.tool_batch_timeout_ms, 90_000);
         assert_eq!(
@@ -2406,6 +2724,7 @@ mod tests {
             temperature: Some(0.5),
             max_tokens: Some(32),
             request_timeout_ms: 30_000,
+            streaming_timeout_ms: 25_000,
             max_retries: 1,
             tool_batch_timeout_ms: 20_000,
             allowed_tools: Some(vec!["read_file".to_string()]),
@@ -2437,12 +2756,14 @@ mod tests {
         assert_eq!(loaded.params.max_iterations, 3);
         assert_eq!(loaded.params.timeout_ms, Some(500));
         assert_eq!(loaded.params.request_timeout_ms, 30_000);
+        assert_eq!(loaded.params.streaming_timeout_ms, 25_000);
         assert_eq!(loaded.params.max_retries, 1);
         assert_eq!(loaded.params.tool_batch_timeout_ms, 20_000);
         assert_eq!(
             EffectiveExecutionLimits::from_settings(&loaded.record.settings),
             EffectiveExecutionLimits {
                 request_timeout_ms: 30_000,
+                streaming_timeout_ms: 25_000,
                 max_retries: 1,
                 tool_batch_timeout_ms: 20_000,
             }
@@ -2762,6 +3083,7 @@ mod tests {
             temperature: None,
             max_tokens: None,
             request_timeout_ms: 120_000,
+            streaming_timeout_ms: 120_000,
             max_retries: 2,
             tool_batch_timeout_ms: 120_000,
             allowed_tools: None,
@@ -2829,9 +3151,517 @@ mod tests {
             parent_lease.recovery().unwrap().retry.block_reason,
             Some(AgentRetryBlockReason::DescendantUncertainty)
         );
-        let parent_lease_dyn = parent_lease.as_lease();
-        assert!(consume_root_retry(&parent_lease_dyn, &parent_session, &parent_id)
+        let lease_dyn = parent_lease.as_lease();
+        assert!(consume_root_retry(&lease_dyn, &parent_session, &parent_id)
             .await
             .is_err());
+    }
+
+    #[tokio::test]
+    async fn streaming_timeout_pins_in_settings_and_legacy_inherits_request_timeout() {
+        let session_id = SessionId::new("session-streaming-timeout");
+        let lease = Arc::new(TestLease::new(session_id.clone()));
+        let lease_dyn = lease.as_lease();
+        let scope = Scope::new_root(ConfigDocument::new());
+        let agent = root_agent(&session_id);
+        let mailbox = Arc::new(AgentMailbox::new(4));
+        let execution = prepare_root_turn(
+            &lease_dyn,
+            &scope,
+            &session_id,
+            &agent,
+            vec![candidate()],
+            None,
+            None,
+            None,
+            45_000,
+            44_000,
+            3,
+            90_000,
+            4,
+            mailbox,
+        )
+        .await
+        .unwrap();
+        let record = execution.snapshot().await;
+        assert_eq!(record.settings.request_timeout_ms, 45_000);
+        assert_eq!(record.settings.streaming_timeout_ms, Some(44_000));
+        assert_eq!(
+            EffectiveExecutionLimits::from_settings(&record.settings).streaming_timeout_ms,
+            44_000
+        );
+
+        let serialized = serde_json::to_value(&record).unwrap();
+        assert_eq!(
+            serialized["settings"]["streaming_timeout_ms"].as_u64(),
+            Some(44_000)
+        );
+        let mut legacy_json = serialized;
+        legacy_json["settings"]
+            .as_object_mut()
+            .unwrap()
+            .remove("streaming_timeout_ms");
+        let legacy: AgentRecovery = serde_json::from_value(legacy_json).unwrap();
+        assert_eq!(legacy.settings.streaming_timeout_ms, None);
+        assert_eq!(
+            EffectiveExecutionLimits::from_settings(&legacy.settings).streaming_timeout_ms,
+            45_000
+        );
+        assert_eq!(
+            EffectiveExecutionLimits::from_settings(&legacy.settings),
+            EffectiveExecutionLimits {
+                request_timeout_ms: 45_000,
+                streaming_timeout_ms: 45_000,
+                max_retries: 3,
+                tool_batch_timeout_ms: 90_000,
+            }
+        );
+
+        let child_lease = Arc::new(TestLease::new(session_id.clone()));
+        let child_lease_dyn = child_lease.as_lease();
+        let child_id = AgentId::new("child-streaming-timeout");
+        reserve_child_launch(
+            &child_lease_dyn,
+            &session_id,
+            &child_id,
+            &agent.agent_id,
+            1,
+            ContextMode::Isolated,
+            None,
+            AgentLaunchKind::Direct,
+        )
+        .await
+        .unwrap();
+        let params = ChildLaunchParams {
+            kind: AgentLaunchKind::Direct,
+            parent_agent_id: agent.agent_id.clone(),
+            depth: 1,
+            context_mode: ContextMode::Isolated,
+            role: None,
+            system_prompt: None,
+            candidates: vec![candidate()],
+            temperature: None,
+            max_tokens: None,
+            request_timeout_ms: 30_000,
+            streaming_timeout_ms: 25_000,
+            max_retries: 1,
+            tool_batch_timeout_ms: 20_000,
+            allowed_tools: None,
+            max_iterations: 2,
+            timeout_ms: None,
+            workspace_policy: None,
+        };
+        register_child_recovery(
+            &child_lease_dyn,
+            &session_id,
+            &child_id,
+            &params,
+            &[],
+            AgentMailboxSnapshot {
+                capacity: 2,
+                unread: Vec::new(),
+            },
+            AgentArtifactSnapshot::default(),
+        )
+        .await
+        .unwrap();
+        let loaded = load_child_recovery(&child_lease_dyn, &session_id, &child_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded.params.streaming_timeout_ms, 25_000);
+        assert_eq!(loaded.record.settings.streaming_timeout_ms, Some(25_000));
+        let mut legacy_child = loaded.record.clone();
+        legacy_child.settings.streaming_timeout_ms = None;
+        assert_eq!(
+            params_from_record(&legacy_child)
+                .unwrap()
+                .streaming_timeout_ms,
+            30_000
+        );
+    }
+
+    #[tokio::test]
+    async fn retry_links_persist_across_attempts_requests_and_fresh_executions() {
+        let session_id = SessionId::new("session-retry-links");
+        let (lease, scope, execution, agent_id, anchor, history, mailbox) =
+            armed_root_execution(&session_id, 3).await;
+        let lease_dyn = lease.as_lease();
+        let first = provenance(&anchor, &TurnId::new("retry-turn-1"), "retry-record-1");
+        execution
+            .record_retry_attempt(
+                &scope,
+                &anchor,
+                &first,
+                &history,
+                AgentArtifactSnapshot::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(execution.snapshot().await.retry_links, vec![first.clone()]);
+
+        // Re-persisting the same trusted attempt is idempotent, never duplicated.
+        execution
+            .record_retry_attempt(
+                &scope,
+                &anchor,
+                &first,
+                &history,
+                AgentArtifactSnapshot::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(execution.snapshot().await.retry_links, vec![first.clone()]);
+
+        let second = provenance(&anchor, &TurnId::new("retry-turn-2"), "retry-record-2");
+        execution
+            .record_retry_attempt(
+                &scope,
+                &anchor,
+                &second,
+                &history,
+                AgentArtifactSnapshot::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            execution.snapshot().await.retry_links,
+            vec![first.clone(), second.clone()]
+        );
+
+        execution.begin_model_dispatch().await.unwrap();
+        execution.note_retryable_interruption().await;
+        execution
+            .finalize(&scope, TurnCompletionStatus::Cancelled, false)
+            .await
+            .unwrap();
+        let consumed = consume_root_retry(&lease_dyn, &session_id, &agent_id)
+            .await
+            .unwrap();
+        assert_eq!(consumed.retry_links, vec![first.clone(), second.clone()]);
+
+        let retry_scope = Scope::new_root(ConfigDocument::new());
+        let retry_execution = prepare_retry_execution(
+            &lease_dyn,
+            &retry_scope,
+            &session_id,
+            &agent_id,
+            Arc::clone(&mailbox),
+            consumed,
+        )
+        .unwrap();
+        assert_eq!(
+            retry_execution.snapshot().await.retry_links,
+            vec![first.clone(), second.clone()]
+        );
+
+        // A later explicit request keeps all previous links.
+        let later_turn = TurnId::new("later-turn");
+        let later_anchor = root_anchor(&session_id, &agent_id, &later_turn, "record-later");
+        lease
+            .append_message(&agent_id, anchored_user(&later_anchor, "later input"))
+            .await
+            .unwrap();
+        let later_history = lease.load_messages(&agent_id).await.unwrap();
+        let later_provenance = provenance(&later_anchor, &later_turn, "record-later");
+        retry_execution
+            .record_input_boundary(
+                &retry_scope,
+                &later_anchor,
+                &later_provenance,
+                &later_history,
+                3,
+                AgentArtifactSnapshot::default(),
+            )
+            .await
+            .unwrap();
+        let boundary = retry_execution.snapshot().await;
+        assert_eq!(
+            boundary.retry_links,
+            vec![first.clone(), second.clone()],
+            "initial input provenance is not a retry link"
+        );
+        assert_eq!(boundary.retry.provenance, Some(later_provenance));
+
+        // A fresh root execution (new turn record) preserves previous links.
+        let fresh_scope = Scope::new_root(ConfigDocument::new());
+        let fresh = prepare_root_turn(
+            &lease_dyn,
+            &fresh_scope,
+            &session_id,
+            &root_agent(&session_id),
+            vec![candidate()],
+            None,
+            None,
+            None,
+            120_000,
+            120_000,
+            3,
+            120_000,
+            4,
+            Arc::clone(&mailbox),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            fresh.snapshot().await.retry_links,
+            vec![first, second]
+        );
+    }
+
+    #[tokio::test]
+    async fn legacy_provenance_is_honored_and_forged_or_duplicate_links_rejected() {
+        let session_id = SessionId::new("session-legacy-links");
+        let (lease, scope, execution, agent_id, anchor, history, mailbox) =
+            armed_root_execution(&session_id, 3).await;
+        let lease_dyn = lease.as_lease();
+        let base_record = execution.snapshot().await;
+        assert!(base_record.retry_links.is_empty());
+        assert_eq!(
+            base_record.retry.provenance,
+            Some(provenance(&anchor, &TurnId::new("turn-1"), "record-1"))
+        );
+
+        // Initial-input provenance is not a retry link.
+        assert!(verified_retry_links(&base_record).unwrap().is_empty());
+
+        let legacy_link = provenance(&anchor, &TurnId::new("legacy-retry"), "legacy-attempt");
+        let mut legacy = base_record.clone();
+        legacy.retry_links.clear();
+        legacy.retry.provenance = Some(legacy_link.clone());
+        assert_eq!(
+            verified_retry_links(&legacy).unwrap(),
+            vec![legacy_link.clone()]
+        );
+
+        // Legacy current provenance already present as a link is not duplicated.
+        let mut legacy_dup = legacy.clone();
+        legacy_dup.retry_links = vec![legacy_link.clone()];
+        assert_eq!(
+            verified_retry_links(&legacy_dup).unwrap(),
+            vec![legacy_link.clone()]
+        );
+
+        // Conflicting current provenance for one attempt record is rejected.
+        let mut legacy_conflict = legacy.clone();
+        legacy_conflict.retry_links = vec![legacy_link.clone()];
+        let mut conflicting = legacy_link.clone();
+        conflicting.attempt_turn_id = TurnId::new("other-turn");
+        legacy_conflict.retry.provenance = Some(conflicting);
+        assert!(verified_retry_links(&legacy_conflict).is_err());
+
+        // Explicit retry links must be input-free attempts, not initial provenance.
+        let mut initial_link = base_record.clone();
+        initial_link.retry_links = vec![provenance(&anchor, &TurnId::new("turn-1"), "record-1")];
+        assert!(verified_retry_links(&initial_link).is_err());
+
+        // Reused original input record identity is forged for an input-free attempt.
+        let forged_initial = provenance(&anchor, &TurnId::new("turn-1"), "record-1");
+        assert!(execution
+            .record_retry_attempt(
+                &scope,
+                &anchor,
+                &forged_initial,
+                &history,
+                AgentArtifactSnapshot::default(),
+            )
+            .await
+            .is_err());
+        assert!(execution.snapshot().await.retry_links.is_empty());
+
+        // Wrong original anchor and incomplete/incorrect parent lineage are forged.
+        let other_anchor =
+            root_anchor(&session_id, &agent_id, &TurnId::new("other"), "record-other");
+        let forged_other = provenance(&other_anchor, &TurnId::new("retry"), "attempt-other");
+        assert!(execution
+            .record_retry_attempt(
+                &scope,
+                &anchor,
+                &forged_other,
+                &history,
+                AgentArtifactSnapshot::default(),
+            )
+            .await
+            .is_err());
+        let mut forged_parent = provenance(&anchor, &TurnId::new("retry"), "attempt-parent");
+        forged_parent.parent_agent_id = Some(AgentId::new("unexpected-parent"));
+        forged_parent.parent_record_id = Some("unexpected-record".to_string());
+        assert!(execution
+            .record_retry_attempt(
+                &scope,
+                &anchor,
+                &forged_parent,
+                &history,
+                AgentArtifactSnapshot::default(),
+            )
+            .await
+            .is_err());
+
+        // A conflicting reuse of an existing attempt record is rejected; exact repeat is not.
+        let first = provenance(&anchor, &TurnId::new("retry-turn"), "retry-record");
+        execution
+            .record_retry_attempt(
+                &scope,
+                &anchor,
+                &first,
+                &history,
+                AgentArtifactSnapshot::default(),
+            )
+            .await
+            .unwrap();
+        let mut conflict = first.clone();
+        conflict.attempt_turn_id = TurnId::new("conflicting-turn");
+        assert!(execution
+            .record_retry_attempt(
+                &scope,
+                &anchor,
+                &conflict,
+                &history,
+                AgentArtifactSnapshot::default(),
+            )
+            .await
+            .is_err());
+        assert_eq!(execution.snapshot().await.retry_links, vec![first.clone()]);
+
+        // A legacy record that carried only current provenance preserves that link when a
+        // fresh execution replaces the current provenance pointer.
+        let mut legacy_for_new_turn = execution.snapshot().await;
+        legacy_for_new_turn.retry_links.clear();
+        legacy_for_new_turn.retry.provenance = Some(legacy_link.clone());
+        *lease.recovery.lock().unwrap() = Some(legacy_for_new_turn);
+        let fresh_scope = Scope::new_root(ConfigDocument::new());
+        let fresh = prepare_root_turn(
+            &lease_dyn,
+            &fresh_scope,
+            &session_id,
+            &root_agent(&session_id),
+            vec![candidate()],
+            None,
+            None,
+            None,
+            120_000,
+            120_000,
+            3,
+            120_000,
+            4,
+            Arc::clone(&mailbox),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            fresh.snapshot().await.retry_links,
+            vec![legacy_link],
+            "legacy current provenance survives a fresh execution"
+        );
+    }
+
+    #[tokio::test]
+    async fn inspection_reports_authoritative_failure_and_advisory_retryable() {
+        let session_id = SessionId::new("session-inspection");
+        let (lease, scope, execution, agent_id, _anchor, history, _mailbox) =
+            armed_root_execution(&session_id, 2).await;
+        let lease_dyn = lease.as_lease();
+
+        // In-flight evidence is not a terminal failure and is not retryable.
+        execution.begin_model_dispatch().await.unwrap();
+        let in_flight = lease.recovery().unwrap();
+        let active = inspect_recovery(Some(&in_flight), Some(&history));
+        assert_eq!(active.failed, None);
+        assert_eq!(active.retryable, Some(false));
+
+        execution.note_retryable_interruption().await;
+        execution
+            .finalize(&scope, TurnCompletionStatus::Cancelled, false)
+            .await
+            .unwrap();
+        let terminal = lease.recovery().unwrap();
+        assert!(terminal.retry.eligible);
+        let confirmed = inspect_recovery(Some(&terminal), Some(&history));
+        assert_eq!(confirmed.failed, Some(true));
+        assert_eq!(confirmed.retryable, Some(true));
+        let unbound = inspect_recovery(Some(&terminal), None);
+        assert_eq!(unbound.failed, Some(true));
+        assert_eq!(unbound.retryable, None);
+
+        let from_lease =
+            inspect_recovery_from_lease(lease_dyn.as_ref(), &session_id, &agent_id).await;
+        assert_eq!(from_lease.failed, Some(true));
+        assert_eq!(from_lease.retryable, Some(true));
+
+        // Binding mismatch disqualifies advisory retryability.
+        let mut changed_history = history.clone();
+        changed_history.push(DialogMessage::assistant("late", Vec::new(), 2));
+        let mismatch = inspect_recovery(Some(&terminal), Some(&changed_history));
+        assert_eq!(mismatch.failed, Some(true));
+        assert_eq!(mismatch.retryable, Some(false));
+
+        // Budget exhaustion disqualifies without needing history.
+        let mut exhausted = terminal.clone();
+        exhausted.retry.remaining_budget = 0;
+        exhausted.retry.eligible = false;
+        exhausted.retry.block_reason = Some(AgentRetryBlockReason::BudgetExhausted);
+        let exhausted_view = inspect_recovery(Some(&exhausted), None);
+        assert_eq!(exhausted_view.retryable, Some(false));
+
+        // Sticky uncertainty disqualifies.
+        let mut uncertain = terminal.clone();
+        uncertain.retry.eligible = false;
+        uncertain.retry.block_reason = Some(AgentRetryBlockReason::DescendantUncertainty);
+        uncertain.terminal_outcome = Some(AgentTerminalOutcome {
+            status: TurnCompletionStatus::Cancelled,
+            retryable_interruption: false,
+        });
+        let uncertain_view = inspect_recovery(Some(&uncertain), None);
+        assert_eq!(uncertain_view.failed, Some(true));
+        assert_eq!(uncertain_view.retryable, Some(false));
+
+        // Completed outcome is confirmed non-failure and non-retryable.
+        let mut completed = terminal.clone();
+        completed.phase = AgentRecoveryPhase::Terminal;
+        completed.terminal_outcome = Some(AgentTerminalOutcome {
+            status: TurnCompletionStatus::Completed,
+            retryable_interruption: false,
+        });
+        completed.retry.eligible = false;
+        completed.retry.block_reason = Some(AgentRetryBlockReason::Completed);
+        let completed_view = inspect_recovery(Some(&completed), None);
+        assert_eq!(completed_view.failed, Some(false));
+        assert_eq!(completed_view.retryable, Some(false));
+
+        let mut max_iterations = terminal.clone();
+        max_iterations.terminal_outcome = Some(AgentTerminalOutcome {
+            status: TurnCompletionStatus::MaxIterationsReached,
+            retryable_interruption: false,
+        });
+        max_iterations.retry.eligible = false;
+        max_iterations.retry.block_reason = Some(AgentRetryBlockReason::MaxIterationsReached);
+        let max_view = inspect_recovery(Some(&max_iterations), None);
+        assert_eq!(max_view.failed, Some(true));
+        assert_eq!(max_view.retryable, Some(false));
+
+        // Missing and invalid evidence remain unknown.
+        assert_eq!(inspect_recovery(None, None), RecoveryInspection::default());
+        let mut invalid = terminal.clone();
+        invalid.version = 99;
+        assert_eq!(
+            inspect_recovery(Some(&invalid), Some(&history)),
+            RecoveryInspection::default()
+        );
+        let empty_lease = Arc::new(TestLease::new(session_id.clone()));
+        let empty_lease_dyn = empty_lease.as_lease();
+        assert_eq!(
+            inspect_recovery_from_lease(empty_lease_dyn.as_ref(), &session_id, &agent_id).await,
+            RecoveryInspection::default()
+        );
+
+        // History changed after terminal persistence is detected from the lease too.
+        lease
+            .append_message(&agent_id, DialogMessage::assistant("late", Vec::new(), 2))
+            .await
+            .unwrap();
+        let from_lease_mismatch =
+            inspect_recovery_from_lease(lease_dyn.as_ref(), &session_id, &agent_id).await;
+        assert_eq!(from_lease_mismatch.failed, Some(true));
+        assert_eq!(from_lease_mismatch.retryable, Some(false));
     }
 }

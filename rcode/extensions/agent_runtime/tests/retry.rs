@@ -567,6 +567,7 @@ async fn retry_uses_recorded_effective_limits_after_reload() {
         default_provider: "fake".to_string(),
         default_model: "model-recorded".to_string(),
         request_timeout_ms: 4_321,
+        streaming_timeout_ms: 6_543,
         max_retries: 1,
         tool_batch_timeout_ms: 5_000,
         ..AgentRuntimeConfig::default()
@@ -620,11 +621,13 @@ async fn retry_uses_recorded_effective_limits_after_reload() {
     .await;
     harness.register_executor(as_executor(executor));
     let (session_id, _) = interrupt_first_turn(&harness, &provider, entered).await;
+    assert_eq!(provider.request(0).streaming_timeout_ms, Some(6_543));
     assert_eq!(provider.request(0).timeout_ms, Some(4_321));
     assert_eq!(provider.request(0).max_retries, Some(1));
 
     let mut reloaded = config.clone();
     reloaded.request_timeout_ms = 9_999;
+    reloaded.streaming_timeout_ms = 8_888;
     reloaded.max_retries = 5;
     reloaded.tool_batch_timeout_ms = 100;
     harness
@@ -653,6 +656,11 @@ async fn retry_uses_recorded_effective_limits_after_reload() {
         retry_request.timeout_ms,
         Some(4_321),
         "retry must keep the recorded provider timeout"
+    );
+    assert_eq!(
+        retry_request.streaming_timeout_ms,
+        Some(6_543),
+        "retry must keep the recorded streaming timeout"
     );
     assert_eq!(
         retry_request.max_retries,

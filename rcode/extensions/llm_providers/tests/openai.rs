@@ -240,6 +240,7 @@ fn request(max_retries: u32) -> LlmRequest {
         temperature: Some(0.2),
         max_tokens: Some(64),
         timeout_ms: Some(5_000),
+        streaming_timeout_ms: None,
         max_retries: Some(max_retries),
         extra: Map::new(),
     }

@@ -571,6 +571,7 @@ impl RuntimeCore {
             temperature,
             max_tokens,
             request_timeout_ms: config.request_timeout_ms,
+            streaming_timeout_ms: config.streaming_timeout_ms,
             max_retries: config.max_retries,
             tool_batch_timeout_ms: config.tool_batch_timeout_ms,
             allowed_tools: allowed_tools.clone(),
@@ -694,7 +695,7 @@ impl RuntimeCore {
                     "subagent resume requires the turn's settlement registry".to_string(),
                 )
             })?
-            .settle_agent(&resume.agent_id)
+            .settle_agent(&resume.agent_id, &self.root)
             .await?;
 
         let loaded = recovery::load_child_recovery(
@@ -966,7 +967,7 @@ impl RuntimeCore {
                     "subagent execution requires the turn's settlement registry".to_string(),
                 )
             })?;
-        settlement.settle_agent(&child_agent_id).await?;
+        settlement.settle_agent(&child_agent_id, &self.root).await?;
 
         // One shared per-session permit pool (`AGT-API-05`, `AGT-ACC-03`, `AGT-DEC-03`).
         // A main-agent spawn waits without holding a permit; a nested spawn must never wait while
@@ -1031,7 +1032,46 @@ impl RuntimeCore {
         }
 
         if let Some(params) = fresh_params {
-            if matches!(child_context.context_mode, ContextMode::ForkedSnapshot) {
+            let named_admission = match title.as_deref() {
+                Some(registered_name) => {
+                    let fork = if matches!(
+                        child_context.context_mode,
+                        ContextMode::ForkedSnapshot
+                    ) {
+                        Some((
+                            &parent.agent_id,
+                            current_batch_call_ids(parent_scope, &parent.agent_id),
+                        ))
+                    } else {
+                        None
+                    };
+                    let registered = lease
+                        .register_named_child_conversation(
+                            &ChildConversation {
+                                child_agent_id: child_agent_id.clone(),
+                                parent_agent_id: parent.agent_id.clone(),
+                                role: child_context.role.clone(),
+                                title: Some(registered_name.to_string()),
+                                context_mode: child_context.context_mode,
+                                created_at: Some(now_ms()),
+                                resumed_at: None,
+                            },
+                            fork,
+                        )
+                        .await?;
+                    if !registered {
+                        return Err(CoreError::Config(
+                            "named subagent conversations are unsupported by this session store"
+                                .to_string(),
+                        ));
+                    }
+                    true
+                }
+                None => false,
+            };
+            if !named_admission
+                && matches!(child_context.context_mode, ContextMode::ForkedSnapshot)
+            {
                 let call_ids = current_batch_call_ids(parent_scope, &parent.agent_id);
                 lease
                     .fork_child_messages(&parent.agent_id, &child_agent_id, call_ids)
@@ -1049,17 +1089,19 @@ impl RuntimeCore {
                 shared_artifacts,
             )
             .await?;
-            let _ = lease
-                .register_child_conversation(&ChildConversation {
-                    child_agent_id: child_agent_id.clone(),
-                    parent_agent_id: parent.agent_id.clone(),
-                    role: child_context.role.clone(),
-                    context_mode: child_context.context_mode,
-                    title: title.clone(),
-                    created_at: Some(now_ms()),
-                    resumed_at: None,
-                })
-                .await?;
+            if !named_admission {
+                let _ = lease
+                    .register_child_conversation(&ChildConversation {
+                        child_agent_id: child_agent_id.clone(),
+                        parent_agent_id: parent.agent_id.clone(),
+                        role: child_context.role.clone(),
+                        context_mode: child_context.context_mode,
+                        title: title.clone(),
+                        created_at: Some(now_ms()),
+                        resumed_at: None,
+                    })
+                    .await?;
+            }
         }
 
         let turn_scope = child_scope.fork_pinned();
@@ -1101,6 +1143,7 @@ impl RuntimeCore {
             temperature,
             max_tokens,
             limits.request_timeout_ms,
+            limits.streaming_timeout_ms,
             limits.max_retries,
             limits.tool_batch_timeout_ms,
             max_iterations,
@@ -1121,13 +1164,8 @@ impl RuntimeCore {
 
         let child_feedback = settlement.enroll_child_diagnostic(
             &child_scope,
-            OperationMessage {
-                operation_id: operation_id.clone(),
-                source,
-                status: ActivityStatus::Cancelled,
-                kind: rcode_protocol::operation_message_kinds::SUBAGENT_CANCELLED,
-                content: "Child cancelled".to_string(),
-            },
+            &child_agent_id,
+            child_cancelled_message(operation_id.clone(), source, title.as_deref()),
         );
 
         if let Some(presentation) = presentation.as_ref() {
@@ -1270,6 +1308,7 @@ impl RuntimeCore {
             operation_id.clone(),
             source,
             metrics_record.as_ref(),
+            title.as_deref(),
         ));
 
         self.publish_logged(
@@ -1392,6 +1431,7 @@ fn child_operation_message(
     operation_id: Option<OperationId>,
     source: OperationSource,
     metrics_record: Option<&TurnMetricsRecord>,
+    title: Option<&str>,
 ) -> Option<OperationMessage> {
     let (kind, status, label) = match terminal_status {
         TurnCompletionStatus::Cancelled => (
@@ -1411,7 +1451,7 @@ fn child_operation_message(
         ),
         TurnCompletionStatus::Completed | TurnCompletionStatus::ShortCircuited => return None,
     };
-    let mut content = format!("Child {label}");
+    let mut content = format!("{} {label}", child_target_label(title));
     if let Some(record) = metrics_record {
         let totals = &record.totals;
         content.push_str(&format!(
@@ -1426,6 +1466,29 @@ fn child_operation_message(
         kind,
         content,
     })
+}
+
+/// Spec: PROTO-API-12
+fn child_cancelled_message(
+    operation_id: Option<OperationId>,
+    source: OperationSource,
+    title: Option<&str>,
+) -> OperationMessage {
+    OperationMessage {
+        operation_id,
+        source,
+        status: ActivityStatus::Cancelled,
+        kind: rcode_protocol::operation_message_kinds::SUBAGENT_CANCELLED,
+        content: format!("{} cancelled", child_target_label(title)),
+    }
+}
+
+/// Safe public target for a child diagnostic; includes only the registered public name.
+fn child_target_label(title: Option<&str>) -> String {
+    match title.map(str::trim).filter(|name| !name.is_empty()) {
+        Some(name) => format!("Child '{name}'"),
+        None => "Child".to_string(),
+    }
 }
 
 

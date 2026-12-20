@@ -38,6 +38,11 @@ pub struct LlmRequest {
     /// provider has none); `Some(0)` explicitly disables the deadline. Timeout enforcement is
     /// owned by provider implementations, not by this contract crate.
     pub timeout_ms: Option<u64>,
+    /// Streaming idle-timeout override. `None` inherits the effective request timeout;
+    /// `Some(0)` disables the idle deadline. Timeout enforcement is owned by provider
+    /// implementations, not by this contract crate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub streaming_timeout_ms: Option<u64>,
     /// Retry-budget override. `None` uses the provider default (and no retries when the provider
     /// has none); `Some(0)` explicitly disables retries. Retry execution is owned by provider
     /// implementations, not by this contract crate.
@@ -59,6 +64,7 @@ impl std::fmt::Debug for LlmRequest {
             .field("temperature", &self.temperature)
             .field("max_tokens", &self.max_tokens)
             .field("timeout_ms", &self.timeout_ms)
+            .field("streaming_timeout_ms", &self.streaming_timeout_ms)
             .field("max_retries", &self.max_retries)
             .field("thinking_level", &self.thinking_level)
             .field("extra", &DebugSafeExtra(&self.extra))

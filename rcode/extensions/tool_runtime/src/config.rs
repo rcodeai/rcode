@@ -192,7 +192,7 @@ impl Default for ToolRuntimeConfig {
     fn default() -> Self {
         Self {
             workspace_root: PathBuf::from("."),
-            default_timeout_ms: 30_000,
+            default_timeout_ms: 1_800_000,
             max_output_bytes: 64 * 1024,
             allowed_commands: Vec::new(),
             max_parallel_calls: 8,
@@ -332,7 +332,7 @@ mod tests {
         let configuration =
             read_snapshot(&scope.config(), &context(None)).expect("defaults resolve");
         assert_eq!(configuration.workspace_root, PathBuf::from("."));
-        assert_eq!(configuration.default_timeout_ms, 30_000);
+        assert_eq!(configuration.default_timeout_ms, 1_800_000);
         assert_eq!(configuration.max_output_bytes, 64 * 1024);
         assert_eq!(configuration.max_parallel_calls, 8);
         assert!(!configuration.enable_custom_subagent);

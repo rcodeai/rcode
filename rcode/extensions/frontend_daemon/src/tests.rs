@@ -7213,7 +7213,9 @@ fn api_subagent_summary(child_agent_id: &str, parent_agent_id: &str) -> Subagent
         role: Some("reviewer".to_string()),
         title: Some("Registered reviewer".to_string()),
         context_mode: ContextMode::ForkedSnapshot,
-        running: true,
+        running: false,
+        failed: Some(true),
+        retryable: Some(false),
         task_summary: Some("Review inherited context".to_string()),
         created_at: Some(1_234),
         resumed_at: Some(5_678),
@@ -7289,6 +7291,8 @@ async fn session_subagents_reads_return_live_snapshots_without_side_effects() {
         serde_json::to_value(vec![summary.clone()]).expect("serialize child summary")
     );
     assert_eq!(list["result"][0]["title"], json!("Registered reviewer"));
+    assert_eq!(list["result"][0]["failed"], json!(true));
+    assert_eq!(list["result"][0]["retryable"], json!(false));
     assert_eq!(list["result"][0]["created_at"], json!(1_234));
     assert_eq!(list["result"][0]["resumed_at"], json!(5_678));
 
@@ -7310,6 +7314,14 @@ async fn session_subagents_reads_return_live_snapshots_without_side_effects() {
     assert_eq!(
         view_response["result"]["summary"]["title"],
         json!("Registered reviewer")
+    );
+    assert_eq!(
+        view_response["result"]["summary"]["failed"],
+        json!(true)
+    );
+    assert_eq!(
+        view_response["result"]["summary"]["retryable"],
+        json!(false)
     );
     assert_eq!(
         view_response["result"]["summary"]["created_at"],
@@ -7483,6 +7495,8 @@ async fn session_subagents_reads_accept_legacy_summaries_without_titles() {
     }))
     .expect("deserialize legacy summary without title");
     assert!(summary.title.is_none());
+    assert!(summary.failed.is_none());
+    assert!(summary.retryable.is_none());
     assert!(summary.created_at.is_none());
     assert!(summary.resumed_at.is_none());
     controller.set_subagents(session_id, Some(vec![summary.clone()]));
@@ -7513,6 +7527,8 @@ async fn session_subagents_reads_accept_legacy_summaries_without_titles() {
     assert!(notifications.is_empty());
     assert_eq!(list["result"].as_array().map(Vec::len), Some(1));
     assert!(list["result"][0].get("title").is_none());
+    assert!(list["result"][0].get("failed").is_none());
+    assert!(list["result"][0].get("retryable").is_none());
     assert!(list["result"][0].get("created_at").is_none());
     assert!(list["result"][0].get("resumed_at").is_none());
 
@@ -7528,6 +7544,8 @@ async fn session_subagents_reads_accept_legacy_summaries_without_titles() {
     let (view, notifications) = client.read_until_response(view_id).await;
     assert!(notifications.is_empty());
     assert!(view["result"]["summary"].get("title").is_none());
+    assert!(view["result"]["summary"].get("failed").is_none());
+    assert!(view["result"]["summary"].get("retryable").is_none());
     assert!(view["result"]["summary"].get("created_at").is_none());
     assert!(view["result"]["summary"].get("resumed_at").is_none());
 

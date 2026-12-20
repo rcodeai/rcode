@@ -1506,6 +1506,7 @@ impl RuntimeCore {
             config.temperature,
             config.max_tokens,
             config.request_timeout_ms,
+            config.streaming_timeout_ms,
             config.max_retries,
             config.tool_batch_timeout_ms,
             config.max_tool_iterations,
@@ -1920,6 +1921,7 @@ impl RuntimeCore {
                     temperature,
                     max_tokens,
                     timeout_ms: Some(limits.request_timeout_ms),
+                    streaming_timeout_ms: Some(limits.streaming_timeout_ms),
                     max_retries: Some(limits.max_retries),
                     thinking_level: candidate.thinking_level.clone(),
                     extra: serde_json::Map::new(),
@@ -2584,7 +2586,7 @@ impl RuntimeCore {
                 Some(batch) => batch,
                 None => return TurnOutcome::failed("tool batch settlement state is missing"),
             };
-            let tool_results = match self
+            let tool_results = self
                 .invoke_tools(
                     turn_scope,
                     batch_id,
@@ -2594,8 +2596,13 @@ impl RuntimeCore {
                     presentations,
                     limits.tool_batch_timeout_ms,
                 )
-                .await
-            {
+                .await;
+            if let Some(settlement) = turn_scope.service::<SettlementRegistry>() {
+                settlement
+                    .settle_abandoned_diagnostics(&self.root)
+                    .await;
+            }
+            let tool_results = match tool_results {
                 Ok(results) => (results, true),
                 Err(ToolFailure::Cancelled) => {
                     if let Some(recovery) = recovery.as_ref() {
@@ -3047,20 +3054,25 @@ impl RuntimeCore {
                 };
                 match event {
                     LlmStreamEvent::TextDelta(delta) => {
-                        crate::child_display::record(turn_scope, ChildDisplayEvent::Answer(&delta));
-                        emitted_progress = true;
-                        self.publish_logged(
-                            turn_scope,
-                            &topics::LLM_RESPONSE_CHUNK,
-                            LlmResponseChunkEvent {
-                                session_id: session.session_id.clone(),
-                                agent_id: agent.agent_id.clone(),
-                                turn_id: turn_id.clone(),
-                                llm_call_id: Some(llm_call_id),
-                                delta,
-                            },
-                        )
-                        .await;
+                        if !delta.is_empty() {
+                            crate::child_display::record(
+                                turn_scope,
+                                ChildDisplayEvent::Answer(&delta),
+                            );
+                            emitted_progress = true;
+                            self.publish_logged(
+                                turn_scope,
+                                &topics::LLM_RESPONSE_CHUNK,
+                                LlmResponseChunkEvent {
+                                    session_id: session.session_id.clone(),
+                                    agent_id: agent.agent_id.clone(),
+                                    turn_id: turn_id.clone(),
+                                    llm_call_id: Some(llm_call_id),
+                                    delta,
+                                },
+                            )
+                            .await;
+                        }
                     }
                     LlmStreamEvent::ThinkingDelta(delta) => {
                         if !delta.is_empty() {
@@ -3091,27 +3103,18 @@ impl RuntimeCore {
             Ok::<Option<LlmResponse>, CoreError>(None)
         };
 
-        let collection_result = tokio::select! {
+        let collected = tokio::select! {
             biased;
             _ = turn_scope.cancellation().cancelled() => {
                 return Err(LlmFailure::Cancelled);
             }
-            result = tokio::time::timeout(Duration::from_millis(timeout_ms), collect) => result,
+            collected = collect => collected,
         };
-        let collected = match collection_result {
-            Ok(Ok(collected)) => collected,
-            Ok(Err(error)) => {
+        let collected = match collected {
+            Ok(collected) => collected,
+            Err(error) => {
                 return Err(LlmFailure::Error {
                     error,
-                    emitted_progress,
-                });
-            }
-            Err(_) => {
-                return Err(LlmFailure::Error {
-                    error: CoreError::Timeout {
-                        operation: "llm.stream".to_string(),
-                        timeout_ms,
-                    },
                     emitted_progress,
                 });
             }
@@ -3331,6 +3334,7 @@ mod tests {
             temperature: None,
             max_tokens: None,
             timeout_ms: None,
+            streaming_timeout_ms: None,
             max_retries: None,
             thinking_level: None,
             extra: serde_json::Map::new(),

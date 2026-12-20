@@ -168,6 +168,7 @@ fn debug_redacts_continuation_payloads_without_changing_serialization() {
         temperature: None,
         max_tokens: None,
         timeout_ms: None,
+        streaming_timeout_ms: None,
         max_retries: None,
         thinking_level: None,
         extra: request_extra,
@@ -332,6 +333,7 @@ fn prefix_request(reverse_map_order: bool) -> LlmRequest {
         temperature: Some(0.25),
         max_tokens: Some(32),
         timeout_ms: Some(15),
+        streaming_timeout_ms: Some(16),
         max_retries: Some(4),
         thinking_level: Some(ThinkingLevel::High),
         extra: object_map(
@@ -466,6 +468,7 @@ fn prefix_bytes_are_domain_separated_canonical_and_exclude_unbound_fields() {
 
     let mut ignored_changes = request.clone();
     ignored_changes.timeout_ms = Some(900);
+    ignored_changes.streaming_timeout_ms = Some(901);
     ignored_changes.max_retries = Some(90);
     ignored_changes
         .extra

@@ -80,14 +80,15 @@ enum ChildDiagnosticState {
     Running,
     Ready(Option<OperationMessage>),
     Abandoned,
-    Settling,
     Settled,
 }
 
 struct ChildDiagnosticEntry {
+    agent_id: AgentId,
     scope_lineage: Arc<[ScopeId]>,
     cancellation_message: OperationMessage,
     state: Mutex<ChildDiagnosticState>,
+    publish: tokio::sync::Mutex<()>,
 }
 
 pub(crate) struct ChildDiagnostic {
@@ -303,14 +304,17 @@ impl SettlementRegistry {
     pub(crate) fn enroll_child_diagnostic(
         self: &Arc<Self>,
         child_scope: &Scope,
+        agent_id: &AgentId,
         cancellation_message: OperationMessage,
     ) -> ChildDiagnostic {
         let entry = Arc::new(ChildDiagnosticEntry {
+            agent_id: agent_id.clone(),
             // Exclude the child's own Turn Scope so its pre-hook settlement leaves this entry
             // pending; ancestor scope-tree settlement still includes it.
             scope_lineage: child_scope.lineage(),
             cancellation_message,
             state: Mutex::new(ChildDiagnosticState::Running),
+            publish: tokio::sync::Mutex::new(()),
         });
         lock_or_recover(&self.child_diagnostics).push(Arc::clone(&entry));
         ChildDiagnostic {
@@ -352,7 +356,11 @@ impl SettlementRegistry {
         result.and(recovery_result)
     }
 
-    pub(crate) async fn settle_agent(&self, agent_id: &AgentId) -> CoreResult<()> {
+    pub(crate) async fn settle_agent(
+        &self,
+        agent_id: &AgentId,
+        root_scope: &Scope,
+    ) -> CoreResult<()> {
         let subtree_lineages: Vec<Arc<[ScopeId]>> = lock_or_recover(&self.child_recoveries)
             .iter()
             .filter(|entry| &entry.agent_id == agent_id)
@@ -379,7 +387,36 @@ impl SettlementRegistry {
                 result.is_err(),
             )
             .await;
+        self.settle_child_diagnostics(
+            |entry| {
+                &entry.agent_id == agent_id
+                    || subtree_lineages.iter().any(|prefix| {
+                        entry.scope_lineage.starts_with(prefix.as_ref())
+                            || prefix.starts_with(entry.scope_lineage.as_ref())
+                    })
+            },
+            root_scope,
+        )
+        .await;
         result.and(recovery_result)
+    }
+
+    /// Publishes cancellation diagnostics for child executions whose owning future was dropped.
+    ///
+    /// Only explicitly abandoned entries are settled here; running or ready children remain with
+    /// their owners. Each entry publishes at most once, and distinct children with identical
+    /// content are never coalesced.
+    pub(crate) async fn settle_abandoned_diagnostics(&self, root_scope: &Scope) {
+        self.settle_child_diagnostics(
+            |entry| {
+                matches!(
+                    *lock_or_recover(&entry.state),
+                    ChildDiagnosticState::Abandoned
+                )
+            },
+            root_scope,
+        )
+        .await;
     }
 
     pub(crate) async fn settle_scope_tree(
@@ -584,12 +621,11 @@ impl SettlementRegistry {
         matches_child: impl Fn(&ChildDiagnosticEntry) -> bool + Send,
         root_scope: &Scope,
     ) {
-        let entries = lock_or_recover(&self.child_diagnostics)
-            .iter()
-            .filter(|entry| matches_child(entry))
-            .cloned()
-            .collect::<Vec<_>>();
+        let entries = lock_or_recover(&self.child_diagnostics).clone();
         for entry in entries {
+            if !matches_child(&entry) {
+                continue;
+            }
             self.settle_child_diagnostic_entry(&entry, root_scope).await;
         }
     }
@@ -599,17 +635,14 @@ impl SettlementRegistry {
         entry: &Arc<ChildDiagnosticEntry>,
         root_scope: &Scope,
     ) {
+        let _publish = entry.publish.lock().await;
         let message = {
-            let mut state = lock_or_recover(&entry.state);
-            let message = match &*state {
-                ChildDiagnosticState::Running
-                | ChildDiagnosticState::Settling
-                | ChildDiagnosticState::Settled => return,
+            let state = lock_or_recover(&entry.state);
+            match &*state {
+                ChildDiagnosticState::Running | ChildDiagnosticState::Settled => return,
                 ChildDiagnosticState::Ready(message) => message.clone(),
                 ChildDiagnosticState::Abandoned => Some(entry.cancellation_message.clone()),
-            };
-            *state = ChildDiagnosticState::Settling;
-            message
+            }
         };
         if let Some(message) = message {
             if let Err(error) = message.publish(root_scope).await {
@@ -1664,5 +1697,70 @@ mod tests {
             .await
             .expect("repeat drain");
         assert_eq!(lease.records().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn abandoned_child_diagnostics_settle_once_without_content_dedup() {
+        let root_scope = Scope::new_root(ConfigDocument::new());
+        let registry = install_root_state(&root_scope, None).expect("root state");
+        let mut receiver = root_scope
+            .event_bus()
+            .subscribe(&topics::OPERATION_MESSAGE, ScopeFilter::All)
+            .expect("subscribe");
+        let cancellation = || OperationMessage {
+            operation_id: None,
+            source: rcode_protocol::OperationSource::Internal,
+            status: rcode_protocol::ActivityStatus::Cancelled,
+            kind: rcode_protocol::operation_message_kinds::SUBAGENT_CANCELLED,
+            content: "Child cancelled".to_string(),
+        };
+        let child_a_scope = root_scope.fork();
+        let child_a = registry.enroll_child_diagnostic(
+            &child_a_scope,
+            &AgentId::new("child-a"),
+            cancellation(),
+        );
+        let child_b_scope = root_scope.fork();
+        let child_b = registry.enroll_child_diagnostic(
+            &child_b_scope,
+            &AgentId::new("child-b"),
+            cancellation(),
+        );
+        let live_scope = root_scope.fork();
+        let live = registry.enroll_child_diagnostic(
+            &live_scope,
+            &AgentId::new("child-live"),
+            cancellation(),
+        );
+
+        child_a.settle(&root_scope).await;
+        assert!(receiver.recv().now_or_never().is_none());
+        drop(child_a);
+        drop(child_b);
+
+        registry.settle_abandoned_diagnostics(&root_scope).await;
+        let first = receiver
+            .recv()
+            .now_or_never()
+            .expect("first abandoned notice")
+            .expect("receiver open");
+        let second = receiver
+            .recv()
+            .now_or_never()
+            .expect("second identical-content notice is not deduplicated")
+            .expect("receiver open");
+        assert_eq!(first.payload.content, "Child cancelled");
+        assert_eq!(second.payload.content, "Child cancelled");
+        assert!(
+            receiver.recv().now_or_never().is_none(),
+            "live child remains with its owner"
+        );
+
+        registry.settle_abandoned_diagnostics(&root_scope).await;
+        assert!(
+            receiver.recv().now_or_never().is_none(),
+            "abandoned notices settle once"
+        );
+        drop(live);
     }
 }

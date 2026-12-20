@@ -517,6 +517,7 @@ pub fn direct_child_recovery(
             temperature: None,
             max_tokens: None,
             request_timeout_ms: 120_000,
+            streaming_timeout_ms: None,
             max_retries: 2,
             tool_batch_timeout_ms: 120_000,
         },
@@ -541,6 +542,7 @@ pub fn direct_child_recovery(
             block_reason: None,
             provenance: None,
         },
+        retry_links: Vec::new(),
         terminal_outcome: None,
     }
 }
@@ -656,6 +658,7 @@ struct StoreInner {
     recovery_store_gate: Mutex<Option<(AgentId, Gate, Gate)>>,
     recovery_store_error: Mutex<Option<(AgentId, String)>>,
     metrics_unsupported: AtomicBool,
+    named_child_registration_unsupported: AtomicBool,
     metrics_error: Mutex<Option<String>>,
     metrics_read_error: Mutex<Option<String>>,
     forks: Mutex<Vec<(SessionId, AgentId, AgentId)>>,
@@ -713,6 +716,23 @@ impl MemoryStore {
             .unwrap()
             .get(&(session.clone(), child_agent_id.clone()))
             .cloned()
+    }
+    pub fn child_conversations(&self, session: &SessionId) -> Vec<ChildConversation> {
+        let mut children: Vec<ChildConversation> = self
+            .inner
+            .children
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|((stored_session, _), _)| stored_session == session)
+            .map(|(_, child)| child.clone())
+            .collect();
+        children.sort_by(|left, right| {
+            left.child_agent_id
+                .0
+                .cmp(&right.child_agent_id.0)
+        });
+        children
     }
     pub fn seed_agent_recovery(
         &self,
@@ -887,6 +907,12 @@ impl MemoryStore {
     pub fn set_metrics_unsupported(&self, unsupported: bool) {
         self.inner
             .metrics_unsupported
+            .store(unsupported, Ordering::SeqCst);
+    }
+
+    pub fn set_named_child_registration_unsupported(&self, unsupported: bool) {
+        self.inner
+            .named_child_registration_unsupported
             .store(unsupported, Ordering::SeqCst);
     }
 
@@ -1532,6 +1558,84 @@ impl rcode_protocol::SessionLease for MemoryLease {
                 Ok(true)
             }
         }
+    }
+
+    async fn register_named_child_conversation(
+        &self,
+        child: &ChildConversation,
+        fork: Option<(&AgentId, Option<Arc<[String]>>)>,
+    ) -> CoreResult<bool> {
+        self.ensure_active()?;
+        if self
+            .inner
+            .named_child_registration_unsupported
+            .load(Ordering::SeqCst)
+        {
+            return Ok(false);
+        }
+        let key = (self.session_id.clone(), child.child_agent_id.clone());
+        let mut children = self.inner.children.lock().unwrap();
+        if let Some(existing) = children.get(&key) {
+            if existing.child_agent_id == child.child_agent_id
+                && existing.parent_agent_id == child.parent_agent_id
+                && existing.role == child.role
+                && existing.title == child.title
+                && existing.context_mode == child.context_mode
+                && existing.created_at == child.created_at
+            {
+                return Ok(true);
+            }
+            return Err(store_external("conflicting child registration".to_string()));
+        }
+        let title = child
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|title| !title.is_empty());
+        if let Some(title) = title {
+            let conflict = children.iter().any(|((session_id, _), existing)| {
+                session_id == &self.session_id
+                    && existing
+                        .title
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|title| !title.is_empty())
+                        == Some(title)
+            });
+            if conflict {
+                return Err(store_external("conflicting child title".to_string()));
+            }
+        }
+        if let Some((source, active_call_ids)) = fork {
+            if source == &child.child_agent_id {
+                return Err(store_external(
+                    "child fork source and target must differ".to_string(),
+                ));
+            }
+            let mut messages = self.inner.messages.lock().unwrap();
+            let source_history = messages
+                .get(&(self.session_id.clone(), source.clone()))
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let prefix =
+                rcode_protocol::child_history_prefix(source_history, active_call_ids.as_deref())
+                    .map_err(store_external)?
+                    .to_vec();
+            messages.insert(
+                (self.session_id.clone(), child.child_agent_id.clone()),
+                prefix,
+            );
+            drop(messages);
+            self.record("fork-source", source);
+            self.record("fork-target", &child.child_agent_id);
+            self.inner.forks.lock().unwrap().push((
+                self.session_id.clone(),
+                source.clone(),
+                child.child_agent_id.clone(),
+            ));
+        }
+        children.insert(key, child.clone());
+        Ok(true)
     }
     async fn record_child_resume(
         &self,

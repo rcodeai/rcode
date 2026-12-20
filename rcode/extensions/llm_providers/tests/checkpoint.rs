@@ -193,6 +193,7 @@ fn request(provider: &str) -> LlmRequest {
         max_tokens: None,
         // No deadline and no retries; the test releases the gates explicitly.
         timeout_ms: Some(0),
+        streaming_timeout_ms: None,
         max_retries: Some(0),
         extra: Map::new(),
     }

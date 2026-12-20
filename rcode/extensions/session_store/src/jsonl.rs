@@ -57,9 +57,9 @@
 //! before releasing that state lock (`STR-ACC-09`).
 
 use crate::common::{
-    child_registration_matches, data_error, duplicate_session, model_metadata_is_valid,
-    patch_session_model_meta, prune_messages, released, released_lease, sort_sessions,
-    unknown_session, validate_recovery_record,
+    child_name_conflicts, child_registration_matches, data_error, duplicate_session,
+    model_metadata_is_valid, patch_session_model_meta, prune_messages, released, released_lease,
+    sort_sessions, unknown_session, validate_recovery_record,
 };
 use crate::id;
 use crate::locks::{shared_session_gate, KeyedLocks};
@@ -270,6 +270,14 @@ impl JsonlSessionStore {
 
     fn child_conversations_path(&self, session_id: &SessionId) -> PathBuf {
         self.layout.session_dir(session_id).join("children.jsonl")
+    }
+
+    fn named_admission_marker_path(
+        &self,
+        session_id: &SessionId,
+        agent_id: &AgentId,
+    ) -> PathBuf {
+        named_admission_marker_path(&self.layout.session_dir(session_id), agent_id)
     }
 
     fn prompt_cache_path(&self, session_id: &SessionId) -> PathBuf {
@@ -826,84 +834,144 @@ impl JsonlSessionLease {
         target_agent: &AgentId,
         history: ForkHistory,
     ) -> CoreResult<()> {
-        let operation = self.begin_operation().await?;
         id::validate_agent_id(source_agent)?;
         id::validate_agent_id(target_agent)?;
         let store = Arc::clone(&self.store);
         let source_key = self.context_key(source_agent);
         let target_key = self.context_key(target_agent);
-        if source_key == target_key {
-            let context_lock = store.context_locks.lock(&source_key);
-            let context_guard = context_lock.lock_owned().await;
+        let source_marker = store.named_admission_marker_path(&self.session_id, source_agent);
+        let target_marker = store.named_admission_marker_path(&self.session_id, target_agent);
+        loop {
+            let operation = self.begin_operation().await?;
+            self.resolve_pending_named_admission_markers(&[
+                source_marker.clone(),
+                target_marker.clone(),
+            ])
+            .await?;
+            if source_key == target_key {
+                let context_lock = store.context_locks.lock(&source_key);
+                let context_guard = context_lock.lock_owned().await;
+                if marker_exists(&source_marker)? || marker_exists(&target_marker)? {
+                    drop(context_guard);
+                    continue;
+                }
+                let source_path = store.agent_path(&self.session_id, source_agent);
+                let target_path = store.agent_path(&self.session_id, target_agent);
+                let source_agent = source_agent.clone();
+                let target_agent = target_agent.clone();
+                let fsync = store.runtime.hot().fsync_on_append;
+                #[cfg(test)]
+                let pause = store.test_pause();
+                return run_blocking(operation, move || {
+                    let _context_guard = context_guard;
+                    #[cfg(test)]
+                    let replaced = replace_folded_history_sync(
+                        &source_path,
+                        &target_path,
+                        &source_agent,
+                        &target_agent,
+                        fsync,
+                        history,
+                        &pause,
+                    );
+                    #[cfg(not(test))]
+                    let replaced = replace_folded_history_sync(
+                        &source_path,
+                        &target_path,
+                        &source_agent,
+                        &target_agent,
+                        fsync,
+                        history,
+                    );
+                    replaced
+                })
+                .await;
+            }
+            let source_lock = store.context_locks.lock(&source_key);
+            let target_lock = store.context_locks.lock(&target_key);
             let source_path = store.agent_path(&self.session_id, source_agent);
             let target_path = store.agent_path(&self.session_id, target_agent);
-            let source_agent = source_agent.clone();
-            let target_agent = target_agent.clone();
             let fsync = store.runtime.hot().fsync_on_append;
             #[cfg(test)]
             let pause = store.test_pause();
-            return run_blocking(operation, move || {
-                let _context_guard = context_guard;
-                #[cfg(test)]
-                let replaced = replace_folded_history_sync(
-                    &source_path,
-                    &target_path,
-                    &source_agent,
-                    &target_agent,
-                    fsync,
-                    history,
-                    &pause,
-                );
-                #[cfg(not(test))]
-                let replaced = replace_folded_history_sync(
-                    &source_path,
-                    &target_path,
-                    &source_agent,
-                    &target_agent,
-                    fsync,
-                    history,
-                );
-                replaced
-            })
-            .await;
-        }
-        let source_lock = store.context_locks.lock(&source_key);
-        let target_lock = store.context_locks.lock(&target_key);
-        let source_path = store.agent_path(&self.session_id, source_agent);
-        let target_path = store.agent_path(&self.session_id, target_agent);
-        let fsync = store.runtime.hot().fsync_on_append;
-        #[cfg(test)]
-        let pause = store.test_pause();
 
-        if lock_order(&source_key) < lock_order(&target_key) {
-            let source_guard = source_lock.lock_owned().await;
-            let target_guard = target_lock.lock_owned().await;
-            run_blocking(operation, move || {
-                let _source_guard = source_guard;
-                let _target_guard = target_guard;
-                #[cfg(test)]
-                let replaced =
-                    replace_history_sync(&source_path, &target_path, fsync, history, &pause);
-                #[cfg(not(test))]
-                let replaced = replace_history_sync(&source_path, &target_path, fsync, history);
-                replaced
-            })
-            .await
-        } else {
-            let target_guard = target_lock.lock_owned().await;
-            let source_guard = source_lock.lock_owned().await;
-            run_blocking(operation, move || {
-                let _target_guard = target_guard;
-                let _source_guard = source_guard;
-                #[cfg(test)]
-                let replaced =
-                    replace_history_sync(&source_path, &target_path, fsync, history, &pause);
-                #[cfg(not(test))]
-                let replaced = replace_history_sync(&source_path, &target_path, fsync, history);
-                replaced
-            })
-            .await
+            if lock_order(&source_key) < lock_order(&target_key) {
+                let source_guard = source_lock.lock_owned().await;
+                let target_guard = target_lock.lock_owned().await;
+                if marker_exists(&source_marker)? || marker_exists(&target_marker)? {
+                    drop(source_guard);
+                    drop(target_guard);
+                    continue;
+                }
+                return run_blocking(operation, move || {
+                    let _source_guard = source_guard;
+                    let _target_guard = target_guard;
+                    #[cfg(test)]
+                    let replaced =
+                        replace_history_sync(&source_path, &target_path, fsync, history, &pause);
+                    #[cfg(not(test))]
+                    let replaced = replace_history_sync(&source_path, &target_path, fsync, history);
+                    replaced
+                })
+                .await;
+            } else {
+                let target_guard = target_lock.lock_owned().await;
+                let source_guard = source_lock.lock_owned().await;
+                if marker_exists(&source_marker)? || marker_exists(&target_marker)? {
+                    drop(target_guard);
+                    drop(source_guard);
+                    continue;
+                }
+                return run_blocking(operation, move || {
+                    let _target_guard = target_guard;
+                    let _source_guard = source_guard;
+                    #[cfg(test)]
+                    let replaced =
+                        replace_history_sync(&source_path, &target_path, fsync, history, &pause);
+                    #[cfg(not(test))]
+                    let replaced = replace_history_sync(&source_path, &target_path, fsync, history);
+                    replaced
+                })
+                .await;
+            }
         }
+    }
+
+    /// Resolves any interrupted named child admission markers among `marker_paths` under the
+    /// lease's registry serialization boundary before affected state is exposed.
+    async fn resolve_pending_named_admission_markers(
+        &self,
+        marker_paths: &[PathBuf],
+    ) -> CoreResult<()> {
+        let mut existing = Vec::new();
+        for path in marker_paths {
+            if marker_exists(path)? && !existing.iter().any(|seen| seen == path) {
+                existing.push(path.clone());
+            }
+        }
+        if existing.is_empty() {
+            return Ok(());
+        }
+        let operation = self.begin_operation().await?;
+        let journal_guard = Arc::clone(&self.journal_lock).lock_owned().await;
+        let session_dir = self.store.layout.session_dir(&self.session_id);
+        let fsync = self.store.runtime.hot().fsync_on_append;
+        run_blocking(operation, move || {
+            let _journal_guard = journal_guard;
+            for marker_path in existing {
+                if marker_exists(&marker_path)? {
+                    #[cfg(test)]
+                    let rolled_back =
+                        rollback_named_admission_sync(&session_dir, &marker_path, fsync, None);
+                    #[cfg(not(test))]
+                    let rolled_back =
+                        rollback_named_admission_sync(&session_dir, &marker_path, fsync);
+                    rolled_back?;
+                }
+            }
+            Ok(())
+        })
+        .await
     }
 
     /// Reads and fingerprints the complete authoritative session state under this lease
@@ -938,48 +1006,63 @@ impl SessionLease for JsonlSessionLease {
     }
 
     async fn append_message(&self, agent_id: &AgentId, message: DialogMessage) -> CoreResult<()> {
-        let operation = self.begin_operation().await?;
         id::validate_agent_id(agent_id)?;
         let store = Arc::clone(&self.store);
         let key = self.context_key(agent_id);
         let context_lock = store.context_locks.lock(&key);
-        let context_guard = context_lock.lock_owned().await;
-
+        let marker_path = store.named_admission_marker_path(&self.session_id, agent_id);
         let agents_dir = store.agents_dir(&self.session_id);
         let path = store.agent_path(&self.session_id, agent_id);
         let encoded = serialize_messages(std::slice::from_ref(&message))?;
         let hot = store.runtime.hot();
-        #[cfg(test)]
-        let pause = store.test_pause();
-
-        // One blocking transaction owns the fresh handle, its flush/fsync, and any retention
-        // rewrite, so no writer can survive a lease gap or a rename performed while no lease
-        // is held (`STR-API-05`, `STR-ACC-10`).
-        run_blocking(operation, move || {
-            let _context_guard = context_guard;
+        loop {
+            let operation = self.begin_operation().await?;
+            self.resolve_pending_named_admission_markers(std::slice::from_ref(&marker_path))
+                .await?;
+            let context_guard = Arc::clone(&context_lock).lock_owned().await;
+            if marker_exists(&marker_path)? {
+                drop(context_guard);
+                continue;
+            }
             #[cfg(test)]
-            let appended = append_message_sync(&path, &agents_dir, &encoded, hot, &pause, None);
-            #[cfg(not(test))]
-            let appended = append_message_sync(&path, &agents_dir, &encoded, hot);
-            appended
-        })
-        .await
+            let pause = store.test_pause();
+            // One blocking transaction owns the fresh handle, its flush/fsync, and any retention
+            // rewrite, so no writer can survive a lease gap or a rename performed while no lease
+            // is held (`STR-API-05`, `STR-ACC-10`).
+            return run_blocking(operation, move || {
+                let _context_guard = context_guard;
+                #[cfg(test)]
+                let appended = append_message_sync(&path, &agents_dir, &encoded, hot, &pause, None);
+                #[cfg(not(test))]
+                let appended = append_message_sync(&path, &agents_dir, &encoded, hot);
+                appended
+            })
+            .await;
+        }
     }
 
     async fn load_messages(&self, agent_id: &AgentId) -> CoreResult<Vec<DialogMessage>> {
-        let operation = self.begin_operation().await?;
         id::validate_agent_id(agent_id)?;
         let store = Arc::clone(&self.store);
         let key = self.context_key(agent_id);
         let context_lock = store.context_locks.lock(&key);
-        let context_guard = context_lock.lock_owned().await;
+        let marker_path = store.named_admission_marker_path(&self.session_id, agent_id);
         let path = store.agent_path(&self.session_id, agent_id);
-
-        run_blocking(operation, move || {
-            let _context_guard = context_guard;
-            read_messages_sync(&path)
-        })
-        .await
+        loop {
+            let operation = self.begin_operation().await?;
+            self.resolve_pending_named_admission_markers(std::slice::from_ref(&marker_path))
+                .await?;
+            let context_guard = Arc::clone(&context_lock).lock_owned().await;
+            if marker_exists(&marker_path)? {
+                drop(context_guard);
+                continue;
+            }
+            return run_blocking(operation, move || {
+                let _context_guard = context_guard;
+                read_messages_sync(&path)
+            })
+            .await;
+        }
     }
 
     async fn fork_messages(
@@ -1208,12 +1291,14 @@ impl SessionLease for JsonlSessionLease {
         id::validate_agent_id(&conversation.parent_agent_id)?;
         let journal_guard = Arc::clone(&self.journal_lock).lock_owned().await;
         let path = self.store.child_conversations_path(&self.session_id);
+        let session_dir = self.store.layout.session_dir(&self.session_id);
         let encoded = serde_json::to_vec(conversation)
             .map_err(|error| data_error(format!("failed to encode child conversation: {error}")))?;
         let conversation = conversation.clone();
         let fsync = self.store.runtime.hot().fsync_on_append;
         run_blocking(operation, move || {
             let _journal_guard = journal_guard;
+            resolve_pending_named_admissions_sync(&session_dir, fsync)?;
             #[cfg(test)]
             let appended =
                 append_child_conversation_sync(&path, &encoded, &conversation, fsync, None);
@@ -1222,6 +1307,166 @@ impl SessionLease for JsonlSessionLease {
             appended
         })
         .await
+    }
+
+    // Spec: PROTO-API-06, STR-API-05
+    async fn register_named_child_conversation(
+        &self,
+        child: &ChildConversation,
+        fork: Option<(&AgentId, Option<Arc<[String]>>)>,
+    ) -> CoreResult<bool> {
+        let operation = self.begin_operation().await?;
+        id::validate_agent_id(&child.child_agent_id)?;
+        id::validate_agent_id(&child.parent_agent_id)?;
+        if let Some((source_agent, _)) = fork {
+            id::validate_agent_id(source_agent)?;
+        }
+        let store = Arc::clone(&self.store);
+        let session_id = self.session_id.clone();
+        let session_dir = store.layout.session_dir(&session_id);
+        let agents_dir = store.agents_dir(&session_id);
+        let children_path = store.child_conversations_path(&session_id);
+        let encoded = serde_json::to_vec(child)
+            .map_err(|error| data_error(format!("failed to encode child conversation: {error}")))?;
+        let conversation = child.clone();
+        let fsync = store.runtime.hot().fsync_on_append;
+        let journal_guard = Arc::clone(&self.journal_lock).lock_owned().await;
+        #[cfg(test)]
+        let pause = store.test_pause();
+
+        let fork_owned = fork.map(|(source_agent, active_call_ids)| {
+            (source_agent.clone(), active_call_ids.clone())
+        });
+        match fork_owned {
+            None => {
+                run_blocking(operation, move || {
+                    let _journal_guard = journal_guard;
+                    #[cfg(test)]
+                    let result = register_named_child_sync(
+                        &session_dir,
+                        &agents_dir,
+                        &children_path,
+                        &conversation,
+                        &encoded,
+                        None,
+                        fsync,
+                        &pause,
+                    );
+                    #[cfg(not(test))]
+                    let result = register_named_child_sync(
+                        &session_dir,
+                        &agents_dir,
+                        &children_path,
+                        &conversation,
+                        &encoded,
+                        None,
+                        fsync,
+                    );
+                    result
+                })
+                .await
+            }
+            Some((source_agent, active_call_ids)) => {
+                let source_key = context_lock_key(&session_id, &source_agent);
+                let target_key = context_lock_key(&session_id, &conversation.child_agent_id);
+                if source_key == target_key {
+                    let context_lock = store.context_locks.lock(&source_key);
+                    let context_guard = context_lock.lock_owned().await;
+                    return run_blocking(operation, move || {
+                        let _journal_guard = journal_guard;
+                        let _context_guard = context_guard;
+                        #[cfg(test)]
+                        let result = register_named_child_sync(
+                            &session_dir,
+                            &agents_dir,
+                            &children_path,
+                            &conversation,
+                            &encoded,
+                            Some((&source_agent, active_call_ids.as_deref())),
+                            fsync,
+                            &pause,
+                        );
+                        #[cfg(not(test))]
+                        let result = register_named_child_sync(
+                            &session_dir,
+                            &agents_dir,
+                            &children_path,
+                            &conversation,
+                            &encoded,
+                            Some((&source_agent, active_call_ids.as_deref())),
+                            fsync,
+                        );
+                        result
+                    })
+                    .await;
+                }
+                let source_lock = store.context_locks.lock(&source_key);
+                let target_lock = store.context_locks.lock(&target_key);
+                if lock_order(&source_key) < lock_order(&target_key) {
+                    let source_guard = source_lock.lock_owned().await;
+                    let target_guard = target_lock.lock_owned().await;
+                    return run_blocking(operation, move || {
+                        let _journal_guard = journal_guard;
+                        let _source_guard = source_guard;
+                        let _target_guard = target_guard;
+                        #[cfg(test)]
+                        let result = register_named_child_sync(
+                            &session_dir,
+                            &agents_dir,
+                            &children_path,
+                            &conversation,
+                            &encoded,
+                            Some((&source_agent, active_call_ids.as_deref())),
+                            fsync,
+                            &pause,
+                        );
+                        #[cfg(not(test))]
+                        let result = register_named_child_sync(
+                            &session_dir,
+                            &agents_dir,
+                            &children_path,
+                            &conversation,
+                            &encoded,
+                            Some((&source_agent, active_call_ids.as_deref())),
+                            fsync,
+                        );
+                        result
+                    })
+                    .await;
+                } else {
+                    let target_guard = target_lock.lock_owned().await;
+                    let source_guard = source_lock.lock_owned().await;
+                    return run_blocking(operation, move || {
+                        let _journal_guard = journal_guard;
+                        let _target_guard = target_guard;
+                        let _source_guard = source_guard;
+                        #[cfg(test)]
+                        let result = register_named_child_sync(
+                            &session_dir,
+                            &agents_dir,
+                            &children_path,
+                            &conversation,
+                            &encoded,
+                            Some((&source_agent, active_call_ids.as_deref())),
+                            fsync,
+                            &pause,
+                        );
+                        #[cfg(not(test))]
+                        let result = register_named_child_sync(
+                            &session_dir,
+                            &agents_dir,
+                            &children_path,
+                            &conversation,
+                            &encoded,
+                            Some((&source_agent, active_call_ids.as_deref())),
+                            fsync,
+                        );
+                        result
+                    })
+                    .await;
+                }
+            }
+        }
     }
 
     // Spec: PROTO-API-06, STR-API-05
@@ -1234,6 +1479,7 @@ impl SessionLease for JsonlSessionLease {
         id::validate_agent_id(child_agent_id)?;
         let journal_guard = Arc::clone(&self.journal_lock).lock_owned().await;
         let path = self.store.child_conversations_path(&self.session_id);
+        let session_dir = self.store.layout.session_dir(&self.session_id);
         let child_agent_id = child_agent_id.clone();
         let encoded = serde_json::to_vec(&ChildConversationJournalRecord::Resume {
             child_agent_id: child_agent_id.clone(),
@@ -1243,6 +1489,7 @@ impl SessionLease for JsonlSessionLease {
         let fsync = self.store.runtime.hot().fsync_on_append;
         run_blocking(operation, move || {
             let _journal_guard = journal_guard;
+            resolve_pending_named_admissions_sync(&session_dir, fsync)?;
             #[cfg(test)]
             let appended = append_child_resume_sync(
                 &path,
@@ -1267,9 +1514,12 @@ impl SessionLease for JsonlSessionLease {
         id::validate_agent_id(child_agent_id)?;
         let journal_guard = Arc::clone(&self.journal_lock).lock_owned().await;
         let path = self.store.child_conversations_path(&self.session_id);
+        let session_dir = self.store.layout.session_dir(&self.session_id);
+        let fsync = self.store.runtime.hot().fsync_on_append;
         let child_agent_id = child_agent_id.clone();
         run_blocking(operation, move || {
             let _journal_guard = journal_guard;
+            resolve_pending_named_admissions_sync(&session_dir, fsync)?;
             let mut found = None;
             scan_child_conversations_sync(&path, false, |conversation| {
                 if conversation.child_agent_id == child_agent_id {
@@ -1287,8 +1537,11 @@ impl SessionLease for JsonlSessionLease {
         let operation = self.begin_operation().await?;
         let journal_guard = Arc::clone(&self.journal_lock).lock_owned().await;
         let path = self.store.child_conversations_path(&self.session_id);
+        let session_dir = self.store.layout.session_dir(&self.session_id);
+        let fsync = self.store.runtime.hot().fsync_on_append;
         run_blocking(operation, move || {
             let _journal_guard = journal_guard;
+            resolve_pending_named_admissions_sync(&session_dir, fsync)?;
 
             let mut conversations = Vec::new();
             scan_child_conversations_sync(&path, false, |conversation| {
@@ -1309,39 +1562,51 @@ impl SessionLease for JsonlSessionLease {
         &self,
         agent_id: &AgentId,
     ) -> CoreResult<Option<AgentRecovery>> {
-        let operation = self.begin_operation().await?;
         id::validate_agent_id(agent_id)?;
         let store = Arc::clone(&self.store);
         let key = self.context_key(agent_id);
         let context_lock = store.context_locks.lock(&key);
-        let context_guard = context_lock.lock_owned().await;
+        let marker_path = store.named_admission_marker_path(&self.session_id, agent_id);
         let path = store.recovery_path(&self.session_id, agent_id);
         let history_path = store.agent_path(&self.session_id, agent_id);
         let session_id = self.session_id.clone();
         let agent_id = agent_id.clone();
         let configured_strong_sync = store.runtime.hot().fsync_on_append;
         let replacement_durable = store.recovery_replacement_is_durable();
-        run_blocking(operation, move || {
-            let _context_guard = context_guard;
-            ensure_no_history_pending(&history_path)?;
-            let encoded = match std::fs::read(&path) {
-                Ok(encoded) => encoded,
-                Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-                Err(error) => return Err(error.into()),
-            };
-            let (record, durability) = decode_stored_agent_recovery(&encoded)?;
-            validate_recovery_record(&session_id, &agent_id, &record)?;
-            let durable_write = durability == RecoveryDurability::Verified
-                && configured_strong_sync
-                && replacement_durable;
-            if !durable_write
-                && !store.recovery_write_matches(&session_id, &agent_id, &encoded)
-            {
-                return Ok(Some(crate::common::invalidate_restored_recovery(record)));
+        loop {
+            let operation = self.begin_operation().await?;
+            self.resolve_pending_named_admission_markers(std::slice::from_ref(&marker_path))
+                .await?;
+            let context_guard = Arc::clone(&context_lock).lock_owned().await;
+            if marker_exists(&marker_path)? {
+                drop(context_guard);
+                continue;
             }
-            Ok(Some(record))
-        })
-        .await
+            let recovery_store = Arc::clone(&store);
+            let session_id = session_id.clone();
+            let agent_id = agent_id.clone();
+            return run_blocking(operation, move || {
+                let _context_guard = context_guard;
+                ensure_no_history_pending(&history_path)?;
+                let encoded = match std::fs::read(&path) {
+                    Ok(encoded) => encoded,
+                    Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+                    Err(error) => return Err(error.into()),
+                };
+                let (record, durability) = decode_stored_agent_recovery(&encoded)?;
+                validate_recovery_record(&session_id, &agent_id, &record)?;
+                let durable_write = durability == RecoveryDurability::Verified
+                    && configured_strong_sync
+                    && replacement_durable;
+                if !durable_write
+                    && !recovery_store.recovery_write_matches(&session_id, &agent_id, &encoded)
+                {
+                    return Ok(Some(crate::common::invalidate_restored_recovery(record)));
+                }
+                Ok(Some(record))
+            })
+            .await;
+        }
     }
 
     // Spec: PROTO-API-06, STR-API-03
@@ -1350,7 +1615,6 @@ impl SessionLease for JsonlSessionLease {
         agent_id: &AgentId,
         recovery: &AgentRecovery,
     ) -> CoreResult<bool> {
-        let operation = self.begin_operation().await?;
         id::validate_agent_id(agent_id)?;
         validate_recovery_record(&self.session_id, agent_id, recovery)?;
         // Durability is explicit typed store-local metadata. Weak-configured or legacy records
@@ -1365,32 +1629,46 @@ impl SessionLease for JsonlSessionLease {
         let store = Arc::clone(&self.store);
         let key = self.context_key(agent_id);
         let context_lock = store.context_locks.lock(&key);
-        let context_guard = context_lock.lock_owned().await;
+        let marker_path = store.named_admission_marker_path(&self.session_id, agent_id);
         let path = store.recovery_path(&self.session_id, agent_id);
         let history_path = store.agent_path(&self.session_id, agent_id);
         let agents_dir = store.agents_dir(&self.session_id);
         let session_id = self.session_id.clone();
         let agent_id = agent_id.clone();
-        #[cfg(test)]
-        let pause = store.test_pause();
-        run_blocking(operation, move || {
-            let _context_guard = context_guard;
-            ensure_no_history_pending(&history_path)?;
-            std::fs::create_dir_all(&agents_dir)?;
-            // No-replay barriers and the history they bind are synchronized independently of
-            // hot configuration. The history is durable before the barrier becomes visible.
+        loop {
+            let operation = self.begin_operation().await?;
+            self.resolve_pending_named_admission_markers(std::slice::from_ref(&marker_path))
+                .await?;
+            let context_guard = Arc::clone(&context_lock).lock_owned().await;
+            if marker_exists(&marker_path)? {
+                drop(context_guard);
+                continue;
+            }
             #[cfg(test)]
-            sync_recovery_required_history_sync(&history_path, &pause)?;
-            #[cfg(not(test))]
-            sync_recovery_required_history_sync(&history_path)?;
-            #[cfg(test)]
-            write_recovery_atomic_sync(&path, &encoded, &pause)?;
-            #[cfg(not(test))]
-            write_recovery_atomic_sync(&path, &encoded)?;
-            store.remember_recovery_write(&session_id, &agent_id, &encoded);
-            Ok(true)
-        })
-        .await
+            let pause = store.test_pause();
+            let recovery_store = Arc::clone(&store);
+            let encoded = encoded.clone();
+            let session_id = session_id.clone();
+            let agent_id = agent_id.clone();
+            return run_blocking(operation, move || {
+                let _context_guard = context_guard;
+                ensure_no_history_pending(&history_path)?;
+                std::fs::create_dir_all(&agents_dir)?;
+                // No-replay barriers and the history they bind are synchronized independently of
+                // hot configuration. The history is durable before the barrier becomes visible.
+                #[cfg(test)]
+                sync_recovery_required_history_sync(&history_path, &pause)?;
+                #[cfg(not(test))]
+                sync_recovery_required_history_sync(&history_path)?;
+                #[cfg(test)]
+                write_recovery_atomic_sync(&path, &encoded, &pause)?;
+                #[cfg(not(test))]
+                write_recovery_atomic_sync(&path, &encoded)?;
+                recovery_store.remember_recovery_write(&session_id, &agent_id, &encoded);
+                Ok(true)
+            })
+            .await;
+        }
     }
 
     async fn release(&self) -> CoreResult<()> {
@@ -1808,6 +2086,9 @@ fn capture_checkpoint_sync(
     turn_metrics_path: &Path,
     child_conversations_path: &Path,
 ) -> CoreResult<CapturedJsonlSession> {
+    if let Some(session_dir) = child_conversations_path.parent() {
+        ensure_no_named_admission_pending_sync(session_dir)?;
+    }
     let meta_bytes = match std::fs::read(meta_path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == ErrorKind::NotFound => {
@@ -2156,6 +2437,573 @@ fn append_child_resume_sync(
         scan_contents,
     );
     appended
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NamedAdmissionFileState {
+    byte_len: u64,
+    sha256: [u8; 32],
+}
+
+impl NamedAdmissionFileState {
+    fn from_bytes(bytes: &[u8]) -> Self {
+        let sha256: [u8; 32] = Sha256::digest(bytes).into();
+        Self { byte_len: bytes.len() as u64, sha256 }
+    }
+
+    fn matches(&self, bytes: &[u8]) -> bool {
+        let Ok(byte_len) = u64::try_from(bytes.len()) else {
+            return false;
+        };
+        if byte_len != self.byte_len {
+            return false;
+        }
+        let sha256: [u8; 32] = Sha256::digest(bytes).into();
+        sha256 == self.sha256
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NamedAdmissionPending {
+    version: u32,
+    child_agent_id: AgentId,
+    original_target: Option<NamedAdmissionFileState>,
+    original_children: Option<NamedAdmissionFileState>,
+}
+
+fn named_admission_marker_path(session_dir: &Path, agent_id: &AgentId) -> PathBuf {
+    session_dir.join(format!(
+        ".named-admission-{}.pending",
+        agent_id.0.to_ascii_lowercase()
+    ))
+}
+
+fn named_admission_backup_path_from_marker(marker_path: &Path) -> CoreResult<PathBuf> {
+    let name = marker_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| data_error("named child admission: invalid pending marker path"))?;
+    let stem = name
+        .strip_suffix(".pending")
+        .ok_or_else(|| data_error("named child admission: invalid pending marker path"))?;
+    Ok(marker_path.with_file_name(format!("{stem}.backup")))
+}
+
+fn marker_exists(path: &Path) -> CoreResult<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+        Err(_) => Err(data_error(
+            "named child admission: cannot inspect pending marker",
+        )),
+    }
+}
+
+fn pending_named_admission_marker_paths(session_dir: &Path) -> CoreResult<Vec<PathBuf>> {
+    let entries = match std::fs::read_dir(session_dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
+    };
+    let mut markers = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let file_name = entry.file_name();
+        let Some(file_name) = file_name.to_str() else {
+            continue;
+        };
+        if file_name.starts_with(".named-admission-") && file_name.ends_with(".pending") {
+            markers.push(entry.path());
+        }
+    }
+    markers.sort();
+    Ok(markers)
+}
+
+fn ensure_no_named_admission_pending_sync(session_dir: &Path) -> CoreResult<()> {
+    if !pending_named_admission_marker_paths(session_dir)?.is_empty() {
+        return Err(data_error("named child admission is pending"));
+    }
+    Ok(())
+}
+
+fn resolve_pending_named_admissions_sync(session_dir: &Path, fsync: bool) -> CoreResult<()> {
+    for marker_path in pending_named_admission_marker_paths(session_dir)? {
+        #[cfg(test)]
+        let rolled_back = rollback_named_admission_sync(session_dir, &marker_path, fsync, None);
+        #[cfg(not(test))]
+        let rolled_back = rollback_named_admission_sync(session_dir, &marker_path, fsync);
+        rolled_back?;
+    }
+    Ok(())
+}
+
+fn remove_file_if_exists(path: &Path) -> CoreResult<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn write_atomic_restore_sync(path: &Path, encoded: &[u8], fsync: bool) -> CoreResult<()> {
+    #[cfg(test)]
+    {
+        write_atomic_sync(path, encoded, fsync, &TestPause { gate: None })
+    }
+    #[cfg(not(test))]
+    {
+        write_atomic_sync(path, encoded, fsync)
+    }
+}
+
+fn restore_children_registry_sync(
+    children_path: &Path,
+    original: Option<&NamedAdmissionFileState>,
+    fsync: bool,
+) -> CoreResult<()> {
+    let pending_path = journal_pending_path(children_path, CHILD_CONVERSATIONS_PENDING_FILE);
+    let mut changed = false;
+    match original {
+        None => match std::fs::remove_file(children_path) {
+            Ok(()) => changed = true,
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        },
+        Some(original) => {
+            let encoded = match std::fs::read(children_path) {
+                Ok(encoded) => encoded,
+                Err(error) if error.kind() == ErrorKind::NotFound => {
+                    return Err(data_error(
+                        "children.jsonl: cannot restore missing registry",
+                    ))
+                }
+                Err(error) => return Err(error.into()),
+            };
+            if (encoded.len() as u64) < original.byte_len {
+                return Err(data_error(
+                    "children.jsonl: cannot restore truncated registry",
+                ));
+            }
+            let len = usize::try_from(original.byte_len)
+                .map_err(|_| data_error("children.jsonl: invalid registry length"))?;
+            let digest: [u8; 32] = Sha256::digest(&encoded[..len]).into();
+            if digest != original.sha256 {
+                return Err(data_error(
+                    "children.jsonl: cannot restore changed registry prefix",
+                ));
+            }
+            if (encoded.len() as u64) > original.byte_len {
+                let mut file =
+                    std::fs::OpenOptions::new().write(true).open(children_path)?;
+                file.set_len(original.byte_len)?;
+                file.flush()?;
+                if fsync {
+                    file.sync_data()?;
+                }
+                changed = true;
+            }
+        }
+    }
+    match std::fs::remove_file(&pending_path) {
+        Ok(()) => changed = true,
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    if fsync && changed {
+        sync_append_transaction_parent_directory_sync(children_path)?;
+    }
+    Ok(())
+}
+
+fn restore_named_target_history_sync(
+    target_path: &Path,
+    backup_path: &Path,
+    original: Option<&NamedAdmissionFileState>,
+    fsync: bool,
+) -> CoreResult<()> {
+    match original {
+        None => {
+            let removed = match std::fs::remove_file(target_path) {
+                Ok(()) => true,
+                Err(error) if error.kind() == ErrorKind::NotFound => false,
+                Err(error) => return Err(error.into()),
+            };
+            if fsync && removed {
+                sync_append_transaction_parent_directory_sync(target_path)?;
+            }
+        }
+        Some(original) => {
+            let backup = match std::fs::read(backup_path) {
+                Ok(bytes) => Some(bytes),
+                Err(error) if error.kind() == ErrorKind::NotFound => None,
+                Err(error) => return Err(error.into()),
+            };
+            let Some(backup) = backup else {
+                let current = std::fs::read(target_path).map_err(|_| {
+                    data_error("named child admission: backup history is missing")
+                })?;
+                if !original.matches(&current) {
+                    return Err(data_error(
+                        "named child admission: backup history is missing",
+                    ));
+                }
+                return Ok(());
+            };
+            if !original.matches(&backup) {
+                return Err(data_error(
+                    "named child admission: backup history does not match marker",
+                ));
+            }
+            let current = match std::fs::read(target_path) {
+                Ok(bytes) => Some(bytes),
+                Err(error) if error.kind() == ErrorKind::NotFound => None,
+                Err(error) => return Err(error.into()),
+            };
+            if current.as_deref() != Some(backup.as_slice()) {
+                if let Some(parent) = target_path.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                write_atomic_restore_sync(target_path, &backup, fsync)?;
+                if fsync {
+                    sync_append_transaction_parent_directory_sync(target_path)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn cleanup_named_admission_marker_sync(
+    marker_path: &Path,
+    backup_path: &Path,
+    pending: &NamedAdmissionPending,
+    fsync: bool,
+    #[cfg(test)] pause: Option<&TestPause>,
+) -> CoreResult<()> {
+    remove_file_if_exists(marker_path)
+        .map_err(|_| data_error("named child admission: cannot clear pending marker"))?;
+    if fsync {
+        #[cfg(test)]
+        let sync_failed = pause.is_some_and(|pause| pause.fail_cleanup_directory_sync())
+            || sync_append_transaction_parent_directory_sync(marker_path).is_err();
+        #[cfg(not(test))]
+        let sync_failed = sync_append_transaction_parent_directory_sync(marker_path).is_err();
+        if sync_failed {
+            // Keep the backup and restore the pending marker so the transaction stays visibly
+            // unresolved and fails closed on later access. No fsync is needed because the
+            // restored state itself was already synchronized before cleanup.
+            let _ = write_named_admission_marker_sync(marker_path, pending, false);
+            return Err(data_error(
+                "named child admission: cannot durably clear pending marker",
+            ));
+        }
+    }
+    let _ = remove_file_if_exists(backup_path);
+    Ok(())
+}
+
+fn rollback_named_admission_sync(
+    session_dir: &Path,
+    marker_path: &Path,
+    fsync: bool,
+    #[cfg(test)] pause: Option<&TestPause>,
+) -> CoreResult<()> {
+    let encoded = match std::fs::read(marker_path) {
+        Ok(encoded) => encoded,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Err(data_error("named child admission: cannot read pending marker")),
+    };
+    let pending = serde_json::from_slice::<NamedAdmissionPending>(&encoded).map_err(|_| {
+        data_error("named child admission: pending marker is malformed")
+    })?;
+    if pending.version != 1 {
+        return Err(data_error(
+            "named child admission: pending marker version is unsupported",
+        ));
+    }
+    id::validate_agent_id(&pending.child_agent_id)
+        .map_err(|_| data_error("named child admission: pending marker has invalid child id"))?;
+    let expected_name = format!(
+        ".named-admission-{}.pending",
+        pending.child_agent_id.0.to_ascii_lowercase()
+    );
+    if marker_path.file_name().and_then(|name| name.to_str()) != Some(expected_name.as_str()) {
+        return Err(data_error(
+            "named child admission: pending marker identity mismatch",
+        ));
+    }
+    let backup_path = named_admission_backup_path_from_marker(marker_path)?;
+    let children_path = session_dir.join("children.jsonl");
+    let target_path = session_dir
+        .join("agents")
+        .join(format!("{}.jsonl", pending.child_agent_id.0));
+    restore_children_registry_sync(
+        &children_path,
+        pending.original_children.as_ref(),
+        fsync,
+    )?;
+    restore_named_target_history_sync(
+        &target_path,
+        &backup_path,
+        pending.original_target.as_ref(),
+        fsync,
+    )?;
+    #[cfg(test)]
+    let cleanup = cleanup_named_admission_marker_sync(
+        marker_path,
+        &backup_path,
+        &pending,
+        fsync,
+        pause,
+    );
+    #[cfg(not(test))]
+    let cleanup =
+        cleanup_named_admission_marker_sync(marker_path, &backup_path, &pending, fsync);
+    cleanup
+}
+
+#[cfg(test)]
+pub(crate) fn write_interrupted_named_admission_for_test(
+    session_dir: &Path,
+    child_agent_id: &AgentId,
+    original_target: Option<&[u8]>,
+    original_children: Option<&[u8]>,
+) -> CoreResult<PathBuf> {
+    let marker_path = named_admission_marker_path(session_dir, child_agent_id);
+    let backup_path = named_admission_backup_path_from_marker(&marker_path)?;
+    if let Some(bytes) = original_target {
+        std::fs::write(&backup_path, bytes)?;
+    }
+    let pending = NamedAdmissionPending {
+        version: 1,
+        child_agent_id: child_agent_id.clone(),
+        original_target: original_target.map(NamedAdmissionFileState::from_bytes),
+        original_children: original_children.map(NamedAdmissionFileState::from_bytes),
+    };
+    write_named_admission_marker_sync(&marker_path, &pending, false)?;
+    Ok(marker_path)
+}
+
+fn write_named_admission_marker_sync(
+    path: &Path,
+    pending: &NamedAdmissionPending,
+    fsync: bool,
+) -> CoreResult<()> {
+    let encoded = serde_json::to_vec(pending)
+        .map_err(|_| data_error("named child admission: cannot encode pending marker"))?;
+    let mut marker = match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+    {
+        Ok(marker) => marker,
+        Err(_) => {
+            return Err(data_error(
+                "named child admission: cannot create pending marker",
+            ))
+        }
+    };
+    let written = (|| -> std::io::Result<()> {
+        marker.write_all(&encoded)?;
+        marker.flush()?;
+        if fsync {
+            marker.sync_all()?;
+        }
+        Ok(())
+    })();
+    drop(marker);
+    if written.is_err() {
+        let _ = std::fs::remove_file(path);
+        return Err(data_error("named child admission: cannot write pending marker"));
+    }
+    if fsync && sync_append_transaction_parent_directory_sync(path).is_err() {
+        let _ = std::fs::remove_file(path);
+        return Err(data_error(
+            "named child admission: cannot sync pending marker directory",
+        ));
+    }
+    Ok(())
+}
+
+fn register_named_child_sync(
+    session_dir: &Path,
+    agents_dir: &Path,
+    children_path: &Path,
+    conversation: &ChildConversation,
+    encoded_registration: &[u8],
+    fork: Option<(&AgentId, Option<&[String]>)>,
+    fsync: bool,
+    #[cfg(test)] pause: &TestPause,
+) -> CoreResult<bool> {
+    resolve_pending_named_admissions_sync(session_dir, fsync)?;
+    let mut registered = Vec::new();
+    let original_children =
+        scan_child_conversations_sync(children_path, true, |conversation| {
+            registered.push(conversation);
+            Ok(())
+        })?;
+    if let Some(existing) = registered
+        .iter()
+        .find(|existing| existing.child_agent_id == conversation.child_agent_id)
+    {
+        if child_registration_matches(existing, conversation) {
+            return Ok(true);
+        }
+        return Err(data_error(format!(
+            "conflicting child conversation registration for '{}'",
+            conversation.child_agent_id.0
+        )));
+    }
+    if registered
+        .iter()
+        .any(|existing| child_name_conflicts(existing, conversation))
+    {
+        return Err(data_error(
+            "child conversation name conflicts with an existing registration",
+        ));
+    }
+
+    let Some((source_agent, active_call_ids)) = fork else {
+        #[cfg(test)]
+        let appended =
+            append_child_conversation_sync(children_path, encoded_registration, conversation, fsync, None);
+        #[cfg(not(test))]
+        let appended =
+            append_child_conversation_sync(children_path, encoded_registration, conversation, fsync);
+        return appended;
+    };
+
+    let source_path = agents_dir.join(format!("{}.jsonl", source_agent.0));
+    let target_path = agents_dir.join(format!("{}.jsonl", conversation.child_agent_id.0));
+    ensure_no_history_pending(&source_path)?;
+    ensure_no_history_pending(&target_path)?;
+    if source_agent.0.eq_ignore_ascii_case(&conversation.child_agent_id.0) {
+        if source_agent == &conversation.child_agent_id {
+            return Err(data_error("child history cannot be forked onto itself"));
+        }
+        let source_metadata = history_metadata_sync(&source_path)?;
+        let target_metadata = history_metadata_sync(&target_path)?;
+        if source_metadata.is_none() && target_metadata.is_none() {
+            return Err(data_error("case-variant agent histories are both missing"));
+        }
+        if let (Some(source_metadata), Some(target_metadata)) =
+            (source_metadata.as_ref(), target_metadata.as_ref())
+        {
+            if same_history_entry_sync(
+                &source_path,
+                &target_path,
+                source_metadata,
+                target_metadata,
+            )? {
+                return Err(data_error("child history cannot be forked onto itself"));
+            }
+        }
+    }
+    let messages = read_messages_contents_sync(&source_path)?;
+    let retained = child_history_prefix(&messages, active_call_ids).map_err(data_error)?;
+    let encoded_target = serialize_messages(retained)?;
+    let original_target_bytes = match std::fs::read(&target_path) {
+        Ok(bytes) => Some(bytes),
+        Err(error) if error.kind() == ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
+    };
+    let original_target = original_target_bytes
+        .as_deref()
+        .map(NamedAdmissionFileState::from_bytes);
+    let original_children_state = original_children.map(|file| NamedAdmissionFileState {
+        byte_len: file.byte_len,
+        sha256: file.sha256,
+    });
+    let marker_path = named_admission_marker_path(session_dir, &conversation.child_agent_id);
+    let backup_path = named_admission_backup_path_from_marker(&marker_path)?;
+    std::fs::create_dir_all(agents_dir)?;
+    remove_file_if_exists(&backup_path)?;
+    if let Some(bytes) = original_target_bytes.as_deref() {
+        #[cfg(test)]
+        let backed_up = write_atomic_sync(&backup_path, bytes, fsync, pause);
+        #[cfg(not(test))]
+        let backed_up = write_atomic_sync(&backup_path, bytes, fsync);
+        backed_up?;
+    }
+    let pending = NamedAdmissionPending {
+        version: 1,
+        child_agent_id: conversation.child_agent_id.clone(),
+        original_target,
+        original_children: original_children_state,
+    };
+    if let Err(error) = write_named_admission_marker_sync(&marker_path, &pending, fsync) {
+        let _ = remove_file_if_exists(&backup_path);
+        return Err(error);
+    }
+    let outcome = (|| -> CoreResult<()> {
+        #[cfg(test)]
+        write_atomic_sync(&target_path, &encoded_target, fsync, pause)?;
+        #[cfg(not(test))]
+        write_atomic_sync(&target_path, &encoded_target, fsync)?;
+        if fsync {
+            #[cfg(test)]
+            let sync_failed = pause.fail_parent_directory_sync()
+                || sync_append_transaction_parent_directory_sync(&target_path).is_err();
+            #[cfg(not(test))]
+            let sync_failed = sync_append_transaction_parent_directory_sync(&target_path).is_err();
+            if sync_failed {
+                return Err(data_error(
+                    "named child admission: cannot sync target history directory",
+                ));
+            }
+        }
+        #[cfg(test)]
+        let appended = append_child_conversation_sync(
+            children_path,
+            encoded_registration,
+            conversation,
+            fsync,
+            None,
+        );
+        #[cfg(not(test))]
+        let appended = append_child_conversation_sync(
+            children_path,
+            encoded_registration,
+            conversation,
+            fsync,
+        );
+        appended?;
+        #[cfg(test)]
+        let cleanup = cleanup_named_admission_marker_sync(
+            &marker_path,
+            &backup_path,
+            &pending,
+            fsync,
+            Some(pause),
+        );
+        #[cfg(not(test))]
+        let cleanup = cleanup_named_admission_marker_sync(
+            &marker_path,
+            &backup_path,
+            &pending,
+            fsync,
+        );
+        cleanup
+    })();
+    match outcome {
+        Ok(()) => Ok(true),
+        Err(error) => {
+            #[cfg(test)]
+            let rolled_back =
+                rollback_named_admission_sync(session_dir, &marker_path, fsync, Some(pause));
+            #[cfg(not(test))]
+            let rolled_back = rollback_named_admission_sync(session_dir, &marker_path, fsync);
+            match rolled_back {
+                Ok(()) => Err(error),
+                Err(_) => Err(data_error(
+                    "named child admission failed; state unresolved",
+                )),
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -3133,6 +3981,10 @@ impl TestPause {
     fn fail_parent_directory_sync(&self) -> bool {
         self.gate.as_ref().is_some_and(|gate| gate.directory_sync_should_fail())
     }
+
+    fn fail_cleanup_directory_sync(&self) -> bool {
+        self.gate.as_ref().is_some_and(|gate| gate.cleanup_directory_sync_should_fail())
+    }
 }
 
 #[cfg(test)]
@@ -3285,6 +4137,7 @@ pub(crate) struct TransactionGate {
     changed: std::sync::Condvar,
     watch: watch::Sender<TransactionGateState>,
     fail_directory_sync: std::sync::atomic::AtomicBool,
+    fail_cleanup_directory_sync: std::sync::atomic::AtomicBool,
 }
 
 #[cfg(test)]
@@ -3296,6 +4149,7 @@ impl TransactionGate {
             changed: std::sync::Condvar::new(),
             watch,
             fail_directory_sync: std::sync::atomic::AtomicBool::new(false),
+            fail_cleanup_directory_sync: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -3304,8 +4158,17 @@ impl TransactionGate {
         self.fail_directory_sync.store(true, Ordering::Relaxed);
     }
 
+    pub(crate) fn fail_cleanup_directory_sync(&self) {
+        self.fail_cleanup_directory_sync
+            .store(true, Ordering::Relaxed);
+    }
+
     fn directory_sync_should_fail(&self) -> bool {
         self.fail_directory_sync.load(Ordering::Relaxed)
+    }
+
+    fn cleanup_directory_sync_should_fail(&self) -> bool {
+        self.fail_cleanup_directory_sync.load(Ordering::Relaxed)
     }
 
     /// Waits until a transaction reaches the seam (or the gate was already released).

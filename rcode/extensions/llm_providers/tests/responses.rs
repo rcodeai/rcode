@@ -205,6 +205,7 @@ fn request(provider: &str, messages: Vec<DialogMessage>, tools: Vec<ToolDefiniti
         temperature: Some(0.2),
         max_tokens: Some(64),
         timeout_ms: Some(5_000),
+        streaming_timeout_ms: None,
         max_retries: Some(0),
         thinking_level: None,
         extra: Map::new(),

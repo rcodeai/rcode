@@ -434,6 +434,7 @@ fn agent_recovery(
             temperature: Some(FiniteTemperature::from_f32(0.5).expect("finite temperature")),
             max_tokens: Some(512),
             request_timeout_ms: 120_000,
+            streaming_timeout_ms: None,
             max_retries: 2,
             tool_batch_timeout_ms: 120_000,
         },
@@ -455,6 +456,7 @@ fn agent_recovery(
             block_reason: None,
             provenance: None,
         },
+        retry_links: Vec::new(),
         terminal_outcome: None,
     }
 }

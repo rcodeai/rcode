@@ -2957,6 +2957,10 @@ async fn configured_role_applies_routing_limits_prompt_and_tool_narrowing() {
         assert_eq!(max_iterations.payload.status, ActivityStatus::Failed);
 
         assert_eq!(parent.request(0).thinking_level, Some(ThinkingLevel::High));
+        assert_eq!(
+            parent.request(0).streaming_timeout_ms,
+            Some(config.streaming_timeout_ms)
+        );
         let primary_request = primary.request(0);
         assert_eq!(primary_request.provider, "role-primary");
         assert_eq!(primary_request.model, "role-model");
@@ -2973,6 +2977,10 @@ async fn configured_role_applies_routing_limits_prompt_and_tool_narrowing() {
         assert_eq!(fallback_request.system_prompt.as_deref(), Some("Review changes carefully"));
         assert_eq!(fallback_request.temperature, Some(0.75));
         assert_eq!(fallback_request.max_tokens, Some(321));
+        assert_eq!(
+            fallback_request.streaming_timeout_ms,
+            Some(config.streaming_timeout_ms)
+        );
 
         let child_context = fallback
             .scope(0)

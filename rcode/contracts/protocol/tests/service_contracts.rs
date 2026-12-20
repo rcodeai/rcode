@@ -110,6 +110,7 @@ fn recovery_fixture(session_id: &SessionId, agent_id: &AgentId) -> AgentRecovery
             temperature: None,
             max_tokens: None,
             request_timeout_ms: 120_000,
+            streaming_timeout_ms: Some(120_000),
             max_retries: 2,
             tool_batch_timeout_ms: 120_000,
         },
@@ -140,6 +141,7 @@ fn recovery_fixture(session_id: &SessionId, agent_id: &AgentId) -> AgentRecovery
             block_reason: None,
             provenance: None,
         },
+        retry_links: Vec::new(),
         terminal_outcome: None,
     }
 }
@@ -381,6 +383,7 @@ fn llm_request() -> LlmRequest {
         temperature: None,
         max_tokens: Some(64),
         timeout_ms: Some(1_000),
+        streaming_timeout_ms: Some(2_000),
         max_retries: Some(0),
         thinking_level: None,
         extra: Map::new(),
@@ -1249,6 +1252,26 @@ fn session_lease_child_conversation_methods_default_to_unsupported() {
         !poll_ready(lease.register_child_conversation(&child))
             .expect("default child registration result"),
         "the default method reports unsupported registration"
+    );
+    let parent_agent_id = child.parent_agent_id.clone();
+    let active_call_ids: Arc<[String]> = Arc::from(vec!["call-1".to_string()]);
+    assert!(
+        !poll_ready(lease.register_named_child_conversation(
+            &child,
+            Some((&parent_agent_id, Some(active_call_ids)))
+        ))
+        .expect("default named child registration result"),
+        "the default named registration reports unsupported without effects"
+    );
+    assert!(
+        !poll_ready(lease.register_named_child_conversation(&child, None))
+            .expect("default anonymous named registration result"),
+        "the default named registration is always unsupported"
+    );
+    assert_eq!(
+        poll_ready(lease.load_child_conversation(&child.child_agent_id))
+            .expect("default named registration must not create a child"),
+        None
     );
     assert!(
         !poll_ready(lease.record_child_resume(&child.child_agent_id, 42))

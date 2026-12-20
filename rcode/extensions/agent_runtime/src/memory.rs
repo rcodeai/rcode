@@ -34,6 +34,28 @@ fn external(message: String) -> CoreError {
     }
 }
 
+fn apply_child_fork_locked(
+    messages: &mut HashMap<AgentId, Vec<DialogMessage>>,
+    source_agent: &AgentId,
+    target_agent: &AgentId,
+    active_call_ids: Option<Arc<[String]>>,
+) -> CoreResult<()> {
+    if source_agent == target_agent {
+        return Err(external(
+            "child fork source and target must differ".to_string(),
+        ));
+    }
+    let source_history = messages
+        .get(source_agent)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let child_history = child_history_prefix(source_history, active_call_ids.as_deref())
+        .map_err(external)?
+        .to_vec();
+    messages.insert(target_agent.clone(), child_history);
+    Ok(())
+}
+
 /// One process-local session's mutable state. Its exclusive lease is keyed by `SessionId` in the
 /// store, so deletion and recreation cannot replace the lock while an operation is waiting.
 struct SessionSlot {
@@ -484,21 +506,8 @@ impl SessionLease for InMemorySessionLease {
         active_call_ids: Option<Arc<[String]>>,
     ) -> CoreResult<()> {
         self.with_active(|| {
-            if source_agent == target_agent {
-                return Err(external(
-                    "child fork source and target must differ".to_string(),
-                ));
-            }
             let mut messages = lock_or_recover(&self.slot.messages);
-            let source_history = messages
-                .get(source_agent)
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
-            let child_history = child_history_prefix(source_history, active_call_ids.as_deref())
-                .map_err(external)?
-                .to_vec();
-            messages.insert(target_agent.clone(), child_history);
-            Ok(())
+            apply_child_fork_locked(&mut messages, source_agent, target_agent, active_call_ids)
         })
     }
     async fn record_turn_metrics(&self, record: &TurnMetricsRecord) -> CoreResult<bool> {
@@ -627,6 +636,61 @@ impl SessionLease for InMemorySessionLease {
                     Ok(true)
                 }
             }
+        })
+    }
+
+    async fn register_named_child_conversation(
+        &self,
+        child: &ChildConversation,
+        fork: Option<(&AgentId, Option<Arc<[String]>>)>,
+    ) -> CoreResult<bool> {
+        self.with_active(|| {
+            let mut children = lock_or_recover(&self.slot.child_conversations);
+            if let Some(existing) = children.get(&child.child_agent_id) {
+                if existing.child_agent_id == child.child_agent_id
+                    && existing.parent_agent_id == child.parent_agent_id
+                    && existing.role == child.role
+                    && existing.title == child.title
+                    && existing.context_mode == child.context_mode
+                    && existing.created_at == child.created_at
+                {
+                    return Ok(true);
+                }
+                return Err(external(
+                    "child conversation registration conflicts".to_string(),
+                ));
+            }
+            let title = child
+                .title
+                .as_deref()
+                .map(str::trim)
+                .filter(|title| !title.is_empty());
+            if let Some(title) = title {
+                let conflict = children.values().any(|existing| {
+                    existing
+                        .title
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|title| !title.is_empty())
+                        == Some(title)
+                });
+                if conflict {
+                    return Err(external(
+                        "child conversation title conflicts".to_string(),
+                    ));
+                }
+            }
+            if let Some((source_agent, active_call_ids)) = fork {
+                let mut messages = lock_or_recover(&self.slot.messages);
+                apply_child_fork_locked(
+                    &mut messages,
+                    source_agent,
+                    &child.child_agent_id,
+                    active_call_ids,
+                )?;
+            }
+            children.insert(child.child_agent_id.clone(), child.clone());
+            Ok(true)
         })
     }
     async fn record_child_resume(
@@ -2144,6 +2208,176 @@ mod tests {
                 limit: MAX_TURN_METRICS_RECORD_IDS
             } if resource == "turn_metrics_record_ids"
         ));
+        lease.release().await.expect("release lease");
+    }
+
+    #[tokio::test]
+    async fn named_admission_commits_fork_and_enforces_unique_trimmed_titles() {
+        let store = InMemorySessionStore::new();
+        let session_id = SessionId::new("named-admission");
+        store
+            .create_session(session_meta(&session_id.0))
+            .await
+            .expect("create session");
+        let parent = AgentId::new("agent-parent");
+        let active_call = ToolCallRequest {
+            id: "active-1".to_string(),
+            name: "lookup".to_string(),
+            arguments: serde_json::Map::new(),
+        };
+        let lease = store
+            .lease_session(&session_id)
+            .await
+            .expect("lease session");
+        lease
+            .append_message(&parent, DialogMessage::user("parent input", 1))
+            .await
+            .expect("append parent input");
+        lease
+            .append_message(
+                &parent,
+                DialogMessage::assistant("calling", vec![active_call], 2),
+            )
+            .await
+            .expect("append active batch");
+
+        let first = ChildConversation {
+            child_agent_id: AgentId::new("child-first"),
+            parent_agent_id: parent.clone(),
+            role: None,
+            title: Some("Alpha Beta".to_string()),
+            context_mode: rcode_protocol::ContextMode::ForkedSnapshot,
+            created_at: Some(1),
+            resumed_at: None,
+        };
+        let active_call_ids: Arc<[String]> = vec!["active-1".to_string()].into();
+        assert!(lease
+            .register_named_child_conversation(
+                &first,
+                Some((&parent, Some(Arc::clone(&active_call_ids)))),
+            )
+            .await
+            .expect("atomic named admission"));
+        assert_eq!(
+            lease
+                .load_messages(&first.child_agent_id)
+                .await
+                .expect("load forked child"),
+            vec![DialogMessage::user("parent input", 1)]
+        );
+        assert!(lease
+            .record_child_resume(&first.child_agent_id, 5)
+            .await
+            .expect("record resume"));
+        assert!(lease
+            .register_named_child_conversation(&first, None)
+            .await
+            .expect("identical named registration remains idempotent"));
+        let preserved = lease
+            .load_child_conversation(&first.child_agent_id)
+            .await
+            .expect("load child")
+            .expect("child registered");
+        assert_eq!(preserved.resumed_at, Some(5));
+
+        let duplicate = ChildConversation {
+            child_agent_id: AgentId::new("child-duplicate"),
+            title: Some("  Alpha Beta  ".to_string()),
+            ..first.clone()
+        };
+        assert!(lease
+            .register_named_child_conversation(
+                &duplicate,
+                Some((&parent, Some(Arc::clone(&active_call_ids)))),
+            )
+            .await
+            .is_err());
+        assert!(lease
+            .load_child_conversation(&duplicate.child_agent_id)
+            .await
+            .expect("load rejected child")
+            .is_none());
+        assert!(lease
+            .load_messages(&duplicate.child_agent_id)
+            .await
+            .expect("rejected child history")
+            .is_empty());
+
+        let case_variant = ChildConversation {
+            child_agent_id: AgentId::new("child-lower"),
+            title: Some("alpha beta".to_string()),
+            ..first.clone()
+        };
+        assert!(lease
+            .register_named_child_conversation(&case_variant, None)
+            .await
+            .expect("title comparison is case-sensitive"));
+
+        let rejected_fork = ChildConversation {
+            child_agent_id: AgentId::new("child-rejected-fork"),
+            title: Some("Rejected Fork".to_string()),
+            ..first.clone()
+        };
+        let wrong_ids: Arc<[String]> = vec!["wrong-id".to_string()].into();
+        assert!(lease
+            .register_named_child_conversation(
+                &rejected_fork,
+                Some((&parent, Some(wrong_ids))),
+            )
+            .await
+            .is_err());
+        assert!(lease
+            .load_child_conversation(&rejected_fork.child_agent_id)
+            .await
+            .expect("load fork-rejected child")
+            .is_none());
+        assert!(lease
+            .load_messages(&rejected_fork.child_agent_id)
+            .await
+            .expect("fork-rejected child history")
+            .is_empty());
+
+        let legacy_a = ChildConversation {
+            child_agent_id: AgentId::new("legacy-a"),
+            parent_agent_id: parent.clone(),
+            role: None,
+            title: Some("Legacy Shared".to_string()),
+            context_mode: rcode_protocol::ContextMode::Isolated,
+            created_at: Some(10),
+            resumed_at: None,
+        };
+        let legacy_b = ChildConversation {
+            child_agent_id: AgentId::new("legacy-b"),
+            ..legacy_a.clone()
+        };
+        assert!(lease.register_child_conversation(&legacy_a).await.expect("legacy a"));
+        assert!(lease.register_child_conversation(&legacy_b).await.expect("legacy b"));
+        let listed = lease
+            .list_child_conversations()
+            .await
+            .expect("list children")
+            .expect("supported");
+        assert_eq!(
+            listed
+                .iter()
+                .filter(|child| child.title.as_deref() == Some("Legacy Shared"))
+                .count(),
+            2,
+            "readable legacy duplicates stay listable"
+        );
+        let legacy_conflict = ChildConversation {
+            child_agent_id: AgentId::new("legacy-new"),
+            parent_agent_id: parent,
+            role: None,
+            title: Some(" Legacy Shared ".to_string()),
+            context_mode: rcode_protocol::ContextMode::Isolated,
+            created_at: Some(11),
+            resumed_at: None,
+        };
+        assert!(lease
+            .register_named_child_conversation(&legacy_conflict, None)
+            .await
+            .is_err());
         lease.release().await.expect("release lease");
     }
 }

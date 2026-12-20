@@ -224,8 +224,8 @@ impl ResponsesProvider {
             candidate,
             redirect_mode,
         } = self.prepare_request(req, true, cache, &capability)?;
-        let idle_timeout_ms = self.wire.effective_timeout_ms(req);
-        let (response, dispatched_at) = self
+        let idle_timeout_ms = self.wire.effective_streaming_timeout_ms(req);
+        let (response, dispatched_at, request_deadline) = self
             .wire
             .send_stream_with_redirect_mode(
                 &credential,
@@ -249,6 +249,7 @@ impl ResponsesProvider {
             scope.clone(),
             self.wire.provider_id().to_string(),
             response,
+            request_deadline,
             idle_timeout_ms,
             ResponsesAssembler::new(
                 self.wire.provider_id().to_string(),
@@ -3122,6 +3123,7 @@ mod prompt_cache_tests {
             temperature: Some(0.2),
             max_tokens: Some(64),
             timeout_ms: Some(5_000),
+            streaming_timeout_ms: None,
             max_retries: Some(0),
             thinking_level: None,
             extra: Map::new(),

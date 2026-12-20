@@ -26,13 +26,14 @@ pub(crate) mod defaults {
     pub(crate) const DEFAULT_PROVIDER: &str = "openai";
     pub(crate) const DEFAULT_MODEL: &str = "gpt-4o-mini";
     pub(crate) const REQUEST_TIMEOUT_MS: u64 = 120_000;
+    pub(crate) const STREAMING_TIMEOUT_MS: u64 = 120_000;
     pub(crate) const MAX_RETRIES: u32 = 2;
     pub(crate) const STREAM_RESPONSES: bool = true;
-    pub(crate) const MAX_TOOL_ITERATIONS: u32 = 8;
+    pub(crate) const MAX_TOOL_ITERATIONS: u32 = 128;
     pub(crate) const MAX_CONCURRENT_SESSIONS: usize = 8;
     pub(crate) const MAX_SUBAGENT_DEPTH: u32 = 3;
     pub(crate) const MAX_CONCURRENT_SUBAGENTS: usize = 4;
-    pub(crate) const TOOL_BATCH_TIMEOUT_MS: u64 = 120_000;
+    pub(crate) const TOOL_BATCH_TIMEOUT_MS: u64 = 3_600_000;
     pub(crate) const AUTO_CREATE_SESSION: bool = false;
     pub(crate) const MAILBOX_CAPACITY: usize = 32;
 }
@@ -187,6 +188,17 @@ define_field!(
     DisclosurePolicy::OwnerSafeProjection,
     PersistenceSensitivity::Ordinary,
     decode_duration, "set the timeout for each model request"
+);
+define_field!(
+    streaming_timeout_ms,
+    streaming_timeout_ms,
+    u64,
+    defaults::STREAMING_TIMEOUT_MS,
+    FieldNull::Reject,
+    ApplyTiming::NextTurn,
+    DisclosurePolicy::OwnerSafeProjection,
+    PersistenceSensitivity::Ordinary,
+    decode_duration, "set the idle timeout between streamed response chunks"
 );
 define_field!(
     max_retries,
@@ -366,6 +378,7 @@ fn owner_declaration() -> OwnerDeclaration {
             declare_field!(temperature),
             declare_field!(max_tokens),
             declare_field!(request_timeout_ms),
+            declare_field!(streaming_timeout_ms),
             declare_field!(max_retries),
             declare_field!(stream_responses),
             declare_field!(max_tool_iterations),
@@ -446,6 +459,7 @@ impl AgentRuntimeBindings {
             temperature: *evaluation.get(&temperature::FINAL)?,
             max_tokens: *evaluation.get(&max_tokens::FINAL)?,
             request_timeout_ms: *evaluation.get(&request_timeout_ms::FINAL)?,
+            streaming_timeout_ms: *evaluation.get(&streaming_timeout_ms::FINAL)?,
             max_retries: *evaluation.get(&max_retries::FINAL)?,
             stream_responses: *evaluation.get(&stream_responses::FINAL)?,
             max_tool_iterations: *evaluation.get(&max_tool_iterations::FINAL)?,
@@ -472,6 +486,7 @@ pub(crate) fn register(scope: &Scope) -> CoreResult<Arc<AgentRuntimeBindings>> {
     register_field!(owner, temperature)?;
     register_field!(owner, max_tokens)?;
     register_field!(owner, request_timeout_ms)?;
+    register_field!(owner, streaming_timeout_ms)?;
     register_field!(owner, max_retries)?;
     register_field!(owner, stream_responses)?;
     register_field!(owner, max_tool_iterations)?;
@@ -488,6 +503,7 @@ pub(crate) fn register(scope: &Scope) -> CoreResult<Arc<AgentRuntimeBindings>> {
     register_presentation!(owner, temperature);
     register_presentation!(owner, max_tokens);
     register_presentation!(owner, request_timeout_ms);
+    register_presentation!(owner, streaming_timeout_ms);
     register_presentation!(owner, max_retries);
     register_presentation!(owner, stream_responses);
     register_presentation!(owner, max_tool_iterations);
@@ -546,6 +562,7 @@ fn project_owner_payload(
     project_if_requested!(payload, owner, key, temperature);
     project_if_requested!(payload, owner, key, max_tokens);
     project_if_requested!(payload, owner, key, request_timeout_ms);
+    project_if_requested!(payload, owner, key, streaming_timeout_ms);
     project_if_requested!(payload, owner, key, max_retries);
     project_if_requested!(payload, owner, key, stream_responses);
     project_if_requested!(payload, owner, key, max_tool_iterations);
@@ -627,6 +644,7 @@ mod tests {
             json!({
                 "default_model": "pinned-model",
                 "request_timeout_ms": "2m",
+                "streaming_timeout_ms": "1h",
                 "subagent_roles": {
                     "worker": {
                         "description": "Worker role",
@@ -677,6 +695,7 @@ mod tests {
 
         assert_eq!(pinned_config.default_model, "pinned-model");
         assert_eq!(pinned_config.request_timeout_ms, 120_000);
+        assert_eq!(pinned_config.streaming_timeout_ms, 3_600_000);
         assert_eq!(
             pinned_config.subagent_roles["worker"]
                 .system_prompt
@@ -687,6 +706,14 @@ mod tests {
         assert_eq!(
             effective_config.request_timeout_ms,
             defaults::REQUEST_TIMEOUT_MS
+        );
+        assert_eq!(
+            effective_config.streaming_timeout_ms,
+            defaults::STREAMING_TIMEOUT_MS
+        );
+        assert_eq!(
+            pinned.raw_section(SECTION).expect("raw pinned section")["streaming_timeout_ms"],
+            json!("1h")
         );
         assert_eq!(
             pinned.raw_section(SECTION).expect("raw pinned section")["request_timeout_ms"],

@@ -1224,14 +1224,12 @@ async fn operation_receipts_remain_global_and_distinct_while_private_overlay_is_
         None
     );
     let end_screen = rendered(&draw_rows(&mut surface));
-    let result_end = end_screen
-        .find("END-23")
-        .expect("the private result tail remains visible");
-    let first_receipt = end_screen
-        .find(receipt)
-        .expect("operation receipts appear below the private result");
-    assert!(result_end < first_receipt);
-    assert_eq!(end_screen.matches(receipt).count(), 2);
+    assert!(end_screen.contains("END-23"), "the private result tail remains visible");
+    assert!(
+        !end_screen.contains(receipt),
+        "operation receipts are never copied into the private overlay:\n{end_screen}"
+    );
+    assert_eq!(end_screen.matches(receipt).count(), 0);
     assert_eq!(surface.model.cursor, before_cursor);
 
     assert_eq!(
@@ -1827,6 +1825,7 @@ async fn notification_filter_hot_reprojects_transcript_and_open_overlay() {
         long_unicode_output("FILTER-OVERLAY", 24).text,
     )
     .await;
+    let overlay_before = draw_rows(&mut surface);
     surface
         .write_operation(
             OutputKind::Notice,
@@ -1835,7 +1834,7 @@ async fn notification_filter_hot_reprojects_transcript_and_open_overlay() {
             "config.set",
         )
         .await
-        .expect("writes hidden typed notification below overlay");
+        .expect("writes hidden typed notification to chat");
     surface
         .write_operation(
             OutputKind::Notice,
@@ -1844,43 +1843,39 @@ async fn notification_filter_hot_reprojects_transcript_and_open_overlay() {
             "session.create",
         )
         .await
-        .expect("writes visible typed notification below overlay");
+        .expect("writes visible typed notification to chat");
     let rows = draw_rows(&mut surface);
+    assert_eq!(rows, overlay_before, "operation notices never redraw the overlay");
     assert!(rendered(&rows).contains("FILTER-OVERLAY"));
     assert!(!rendered(&rows).contains("HIDDEN-OVERLAY-NOTIFICATION"));
-    assert_eq!(
-        surface
-            .model
-            .private_feedback
-            .as_ref()
-            .expect("overlay stays open")
-            .operation_messages
-            .len(),
-        2,
-        "filtered overlay messages remain retained"
-    );
+    assert!(!rendered(&rows).contains("VISIBLE-OVERLAY-NOTIFICATION"));
     let feedback = surface.model.private_feedback.as_mut().expect("overlay stays open");
     feedback.navigate(ScrollMotion::First);
     let reading_anchor = feedback.current_anchor();
+    let overlay_after_navigation = draw_rows(&mut surface);
 
     surface
         .model
         .set_config(&config, &SharedFrontendTemplates::default(), false);
     let rows = draw_rows(&mut surface);
     let feedback = surface.model.private_feedback.as_ref().expect("overlay stays open");
+    assert!(feedback.pending_anchor.is_none());
     assert!(matches!(
         (feedback.current_anchor(), reading_anchor),
         (Some(current), Some(reading))
             if current.source == reading.source && current.byte == reading.byte
     ));
-    assert!(rendered(&rows).contains("FILTER-OVERLAY"));
+    assert_eq!(rows, overlay_after_navigation);
+    assert!(!rendered(&rows).contains("HIDDEN-OVERLAY-NOTIFICATION"));
+    assert!(!rendered(&rows).contains("VISIBLE-OVERLAY-NOTIFICATION"));
     assert_eq!(
-        process_inputs_again(&mut surface, vec![key(KeyCode::End, KeyModifiers::NONE)]).await,
+        process_inputs_again(&mut surface, vec![key(KeyCode::Esc, KeyModifiers::NONE)]).await,
         None
     );
-    let overlay_tail = rendered(&draw_rows(&mut surface));
-    assert!(overlay_tail.contains("HIDDEN-OVERLAY-NOTIFICATION"));
-    assert!(overlay_tail.contains("VISIBLE-OVERLAY-NOTIFICATION"));
+    let chat = rendered(&draw_rows(&mut surface));
+    assert!(chat.contains("HIDDEN-OVERLAY-NOTIFICATION"));
+    assert!(chat.contains("VISIBLE-OVERLAY-NOTIFICATION"));
+    assert!(chat.contains("HIDDEN-TRANSCRIPT-NOTIFICATION"));
 }
 
 #[tokio::test]
@@ -2268,7 +2263,7 @@ async fn hidden_top_notification_restores_the_requested_transcript_anchor() {
 }
 
 #[tokio::test]
-async fn hidden_notifications_restore_private_popup_anchor_after_end_clamp() {
+async fn operation_notices_leave_private_popup_reading_unchanged_across_filtering() {
     let config = CliConfig::default();
     let (mut surface, _sender) = test_surface(&config, 80, 20);
     write_popup(
@@ -2277,6 +2272,16 @@ async fn hidden_notifications_restore_private_popup_anchor_after_end_clamp() {
     )
     .await;
     let _ = draw_rows(&mut surface);
+    let requested = {
+        let feedback = surface
+            .model
+            .private_feedback
+            .as_mut()
+            .expect("private popup is open");
+        while feedback.navigate(ScrollMotion::LineDown) {}
+        feedback.current_anchor().expect("popup result anchor is visible")
+    };
+    let baseline = draw_rows(&mut surface);
     for index in 0..24 {
         surface
             .write_operation(
@@ -2286,50 +2291,18 @@ async fn hidden_notifications_restore_private_popup_anchor_after_end_clamp() {
                 "config.reload",
             )
             .await
-            .expect("writes typed notification below popup result");
+            .expect("writes typed notification to chat");
     }
-    let _ = draw_rows(&mut surface);
+    let rows = draw_rows(&mut surface);
+    assert_eq!(rows, baseline, "chat notices never enter the popup");
+    let feedback = surface
+        .model
+        .private_feedback
+        .as_ref()
+        .expect("private popup stays open");
+    assert!(feedback.pending_anchor.is_none());
+    assert_eq!(feedback.current_anchor(), Some(requested));
 
-    let requested = {
-        let feedback = surface
-            .model
-            .private_feedback
-            .as_mut()
-            .expect("private popup stays open");
-        let result_end = feedback
-            .rows
-            .iter()
-            .rposition(|row| row.source == PrivateFeedbackSource::Result)
-            .expect("popup result has projected rows");
-        let hidden_max = result_end
-            .saturating_add(1)
-            .saturating_sub(feedback.height);
-        let target = result_end.saturating_sub(1);
-        assert!(
-            target > hidden_max,
-            "selected result anchor will be clamped when notifications are hidden"
-        );
-        assert!(
-            target <= visual_scroll_max(feedback.rows.len(), feedback.height),
-            "notifications keep the result anchor within the current scroll range"
-        );
-        while feedback.scroll < target {
-            assert!(feedback.navigate(ScrollMotion::LineDown));
-        }
-        let anchor = feedback.current_anchor().expect("result anchor is visible");
-        assert!(matches!(anchor.source, PrivateFeedbackSource::Result));
-        anchor
-    };
-
-    surface
-        .write_operation(
-            OutputKind::Notice,
-            "END-CLAMP-NOTIFICATION-LATEST",
-            false,
-            "config.reload",
-        )
-        .await
-        .expect("captures popup anchor before projection changes");
     let mut filtered = config.clone();
     filtered.hidden_notifications = vec!["config.*".to_string()];
     surface
@@ -2341,11 +2314,8 @@ async fn hidden_notifications_restore_private_popup_anchor_after_end_clamp() {
         .private_feedback
         .as_ref()
         .expect("private popup stays open after filtering");
-    assert!(feedback.pending_anchor == Some(requested));
-    assert!(
-        feedback.current_anchor() != Some(requested),
-        "hiding below-result rows clamps the visible top without replacing the request"
-    );
+    assert!(feedback.pending_anchor.is_none());
+    assert_eq!(feedback.current_anchor(), Some(requested));
 
     surface
         .model
@@ -2356,7 +2326,8 @@ async fn hidden_notifications_restore_private_popup_anchor_after_end_clamp() {
         .private_feedback
         .as_ref()
         .expect("private popup stays open after restoring notifications");
-    assert!(feedback.current_anchor() == Some(requested));
+    assert!(feedback.pending_anchor.is_none());
+    assert_eq!(feedback.current_anchor(), Some(requested));
 }
 fn subagent_summary(id: &str, running: bool) -> rcode_protocol::SubagentSummary {
     rcode_protocol::SubagentSummary {
@@ -2369,6 +2340,8 @@ fn subagent_summary(id: &str, running: bool) -> rcode_protocol::SubagentSummary 
         resumed_at: None,
         running,
         task_summary: Some("inspect inherited context".to_string()),
+        failed: None,
+        retryable: None,
     }
 }
 
@@ -2516,6 +2489,51 @@ async fn cli_api_06_subagent_completion_tracks_live_children_and_preserves_bare_
     );
     assert_eq!(surface.model.input.trim_end(), "/subagent child-two");
 }
+#[tokio::test]
+async fn subagent_completion_shows_failed_and_retryable_independently() {
+    let config = CliConfig::default();
+    let (mut surface, _) = test_surface(&config, 100, 20);
+    let mut failed_retryable = subagent_summary("child-failed-retryable", false);
+    failed_retryable.failed = Some(true);
+    failed_retryable.retryable = Some(true);
+    let mut retryable_only = subagent_summary("child-retryable-only", false);
+    retryable_only.failed = Some(false);
+    retryable_only.retryable = Some(true);
+    let mut failed_only = subagent_summary("child-failed-only", false);
+    failed_only.failed = Some(true);
+    failed_only.retryable = Some(false);
+    surface.set_subagents(&[
+        failed_retryable,
+        retryable_only,
+        failed_only,
+    ]);
+    surface.model.input = "/subagent ".to_string();
+    surface.model.cursor = surface.model.input.chars().count();
+    let popup = surface
+        .model
+        .completion_popup()
+        .expect("subagent completion remains available");
+    let description = |id: &str| {
+        popup
+            .candidates
+            .iter()
+            .find(|candidate| candidate.insert_text == id)
+            .unwrap_or_else(|| panic!("candidate for {id} is present"))
+            .description
+            .clone()
+    };
+    assert_eq!(
+        description("child-failed-retryable"),
+        "researcher · failed · retryable"
+    );
+    assert_eq!(
+        description("child-retryable-only"),
+        "researcher · not running · retryable"
+    );
+    assert_eq!(description("child-failed-only"), "researcher · failed");
+    assert!(!description("child-failed-only").contains("retryable"));
+}
+
 #[tokio::test]
 async fn cli_api_06_subagent_completion_keeps_children_without_valid_task_summaries() {
     let config = CliConfig::default();
@@ -3743,6 +3761,110 @@ async fn cli_api_10_child_inspector_shows_typed_references_without_bridge_conten
 }
 
 #[tokio::test]
+async fn child_inspector_summary_refresh_preserves_reading_and_draws_once() {
+    let config = CliConfig::default();
+    let (mut surface, _) = test_surface(&config, 80, 14);
+    let summary = subagent_summary("child-refresh", true);
+    let mut view = rcode_protocol::SubagentView {
+        summary,
+        messages: (0..40)
+            .map(|index| {
+                subagent_message(
+                    rcode_protocol::Role::System,
+                    &format!("CHILD-REFRESH-ENTRY-{index:02}"),
+                )
+            })
+            .collect(),
+        live: Vec::new(),
+        metrics: Vec::new(),
+        truncated: false,
+    };
+    surface.set_subagents(std::slice::from_ref(&view.summary));
+    surface.begin_subagent(&view.summary.child_agent_id);
+    surface.show_subagent(&view);
+    assert_eq!(
+        process_inputs_again(&mut surface, vec![key(KeyCode::PageUp, KeyModifiers::NONE)]).await,
+        None
+    );
+    let reading = surface
+        .model
+        .subagent_inspection
+        .as_ref()
+        .expect("child inspector is open")
+        .transcript
+        .reading
+        .clone();
+    let lines_ptr = surface
+        .model
+        .subagent_inspection
+        .as_ref()
+        .expect("child inspector is open")
+        .transcript
+        .lines
+        .as_ptr();
+
+    view.summary.running = false;
+    view.summary.failed = Some(true);
+    view.summary.retryable = Some(true);
+    let before_refresh = surface.model.render_count;
+    surface.refresh_subagent(std::slice::from_ref(&view.summary), Some(&view));
+    assert_eq!(
+        surface.model.render_count,
+        before_refresh + 1,
+        "combined list and view refresh draws once"
+    );
+    let inspection = surface
+        .model
+        .subagent_inspection
+        .as_ref()
+        .expect("child inspector stays mounted");
+    assert_eq!(inspection.transcript.reading, reading);
+    assert_eq!(inspection.transcript.lines.as_ptr(), lines_ptr);
+    assert_eq!(inspection.summary.as_ref(), Some(&view.summary));
+    let screen = rendered(&draw_rows(&mut surface));
+    assert!(screen.contains("Status: failed · retryable"), "{screen}");
+    assert!(!screen.contains("Status: running"), "{screen}");
+
+    let unchanged_render_count = surface.model.render_count;
+    surface.refresh_subagent(std::slice::from_ref(&view.summary), Some(&view));
+    assert_eq!(
+        surface.model.render_count, unchanged_render_count,
+        "unchanged child refresh does not redraw"
+    );
+    assert_eq!(
+        surface
+            .model
+            .subagent_inspection
+            .as_ref()
+            .expect("child inspector stays mounted")
+            .transcript
+            .lines
+            .as_ptr(),
+        lines_ptr
+    );
+
+    view.summary.title = Some("Renamed child".to_string());
+    let title_refresh = surface.model.render_count;
+    surface.show_subagent(&view);
+    assert_eq!(
+        surface.model.render_count,
+        title_refresh + 1,
+        "summary-only direct view refresh draws once"
+    );
+    let inspection = surface
+        .model
+        .subagent_inspection
+        .as_ref()
+        .expect("child inspector stays mounted");
+    assert_eq!(inspection.transcript.reading, reading);
+    assert_eq!(inspection.transcript.lines.as_ptr(), lines_ptr);
+    assert_eq!(inspection.summary.as_ref(), Some(&view.summary));
+    let screen = rendered(&draw_rows(&mut surface));
+    assert!(screen.contains("Renamed child"), "{screen}");
+    assert!(screen.contains("Status: failed · retryable"), "{screen}");
+}
+
+#[tokio::test]
 async fn cli_api_07_subagent_inspection_preserves_scroll_and_routes_readonly_keys() {
     let config = CliConfig::default();
     let (mut surface, _) = test_surface(&config, 80, 18);
@@ -3979,20 +4101,15 @@ async fn cli_api_07_pending_subagent_inspection_stays_modal_and_preserves_shared
     let first_id = first_summary.child_agent_id.clone();
     let second_id = second_summary.child_agent_id.clone();
     surface.set_subagents(&[first_summary.clone(), second_summary.clone()]);
+    let pending_notices = std::iter::once("SHARED-PENDING-NOTICE".to_string())
+        .chain((0..12).map(|index| format!("PENDING-NOTICE-{index:02}")))
+        .collect::<Vec<_>>()
+        .join("\n");
     surface
-        .write_private_notice(PrivateNoticeKind::HistoryFailure, "SHARED-PENDING-NOTICE")
+        .write_private_notice(PrivateNoticeKind::HistoryFailure, &pending_notices)
         .await
         .expect("writes a shared private notice");
     surface.begin_subagent(&first_id);
-    for index in 0..12 {
-        let message = format!("PENDING-NOTICE-{index:02}");
-        surface
-            .model
-            .private_feedback
-            .as_mut()
-            .expect("pending inspector uses the shared notice buffer")
-            .push_operation_message(OutputKind::Notice, &message, "subagent.pending");
-    }
     let first_screen = rendered(&draw_rows(&mut surface));
     assert!(first_screen.contains("pending-child-one"));
     assert!(first_screen.contains("not running"));
@@ -4087,8 +4204,11 @@ async fn cli_api_07_pending_subagent_inspection_stays_modal_and_preserves_shared
         .expect("cycling keeps the shared notice buffer");
     assert_eq!(
         feedback.notices.first().map(|notice| notice.output.text.as_str()),
-        Some("SHARED-PENDING-NOTICE")
+        Some(pending_notices.as_str())
     );
+    assert!(feedback.notices.first().is_some_and(|notice| {
+        notice.output.text.starts_with("SHARED-PENDING-NOTICE")
+    }));
     assert_eq!(
         feedback_address,
         surface

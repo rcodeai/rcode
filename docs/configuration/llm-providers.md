@@ -70,7 +70,9 @@ HTTP failures show the provider ID, API operation, and status. For `401` or `403
 
 For security, prefer `api_key_env` or a command that retrieves a key from a secret manager over hardcoding a raw key in `config.toml`, especially in a committed file. `!command` values are resolved during configuration loading; see the [configuration overview](/configuration/) for details.
 
-The provider timeout and retry fields are fallbacks. During normal agent turns, `agent_runtime` sends `request_timeout_ms` and `max_retries` as explicit per-request values, so those settings normally take precedence over `default_timeout_ms` and `default_max_retries`. Provider defaults remain useful to other callers that leave the corresponding request field unset. See [Agent runtime](/configuration/agent-runtime) for the turn-level settings.
+The provider timeout and retry fields are fallbacks. During normal agent turns, `agent_runtime` sends `request_timeout_ms`, `streaming_timeout_ms`, and `max_retries` as explicit per-request values, so those settings normally take precedence over the provider's `default_timeout_ms` and `default_max_retries` for requests that use them. Provider defaults remain useful to other callers that leave the corresponding request field unset. See [Agent runtime](/configuration/agent-runtime) for the turn-level settings.
+
+For streaming providers, one request deadline covers connection, retry, and response-header acquisition through the first nonempty body bytes. Each later nonempty read—including partial frames and heartbeats—resets the separate streaming idle timeout; inter-frame gaps individually below that idle limit may accumulate beyond it and still deliver, while one idle gap exceeding it fails the attempt with a timeout. For direct `LlmRequest` callers, an absent `streaming_timeout_ms` inherits the effective request timeout and a zero value disables the idle deadline; non-streaming `complete` calls apply the request deadline to the whole response, and a zero request timeout disables that deadline. The agent runtime's `streaming_timeout_ms` is validated to be at least `100` ms.
 
 ## Readable thinking output
 

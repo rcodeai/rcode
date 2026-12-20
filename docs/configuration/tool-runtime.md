@@ -12,7 +12,7 @@ description: Configure workspace access, built-in tools, command allowlists, and
 | Field | Default | Behavior and constraints |
 | --- | --- | --- |
 | `workspace_root` | `"."` | Filesystem boundary for file tools and the allowed working-directory boundary for commands. Relative roots use a session's recorded directory when available; legacy sessions and calls without a session use the process working directory. Absolute roots stay fixed. Paths outside the root, including paths reached through symlinks, are rejected by the built-in file tools. It must be a non-empty path without an interior NUL byte. |
-| `default_timeout_ms` | `30000` | Maximum duration for a tool call, in milliseconds. Must be at least `50`. A call already in progress keeps its captured timeout after a reload. |
+| `default_timeout_ms` | `1800000` | Maximum duration for a tool call, in milliseconds (30 minutes by default). Must be at least `50`. A call already in progress keeps its captured timeout after a reload. |
 | `max_output_bytes` | `65536` | Maximum returned output for a tool call; excess output is truncated. For `execute_command`, stdout and stderr share the bounded capture. Must be at least `256`. |
 | `allowed_commands` | `[]` | Exact executable strings permitted for `execute_command`. An empty list denies every external command. Matching is verbatim against the tool's `program` argument; no wildcard, prefix, or basename matching is applied. |
 | `max_parallel_calls` | `8` | Maximum number of tool calls executed concurrently in a batch. Must be at least `1`. A batch already running retains the limit it captured. |
@@ -36,11 +36,13 @@ This is per-call path resolution only: rcode never changes the process working d
 | `read_file` | `path: string` | — | Reads a UTF-8 text file. `path` can be relative to `workspace_root` or absolute inside it. A path or symlink that escapes the workspace is rejected. |
 | `write_file` | `path: string`, `content: string` | `create_parents: boolean` (default `true`) | Writes the complete UTF-8 content atomically to a file inside the workspace. Missing parent directories are created by default; set `create_parents = false` to require them to exist. |
 | `execute_command` | `program: string` | `args: array of strings` (default `[]`), `cwd: string` (defaults to the workspace root) | Runs one allowlisted executable with arguments passed directly as an argv array. `cwd` must resolve to a directory inside the workspace. It does not run a shell or interpret shell syntax. Output is bounded and a non-zero exit is reported as a tool error. |
-| `spawn_subagent` | `role: string`, `task: string` | `context_mode: string` (default `"isolated"`), `allowed_tools: array of strings`, `name: string` | Spawns a new child agent using a configured role from `[agent_runtime.subagent_roles]` (or the default `task` role when none are configured). `allowed_tools`, when supplied, only narrows the role and parent's effective allowlist. The tool is create-only and accepts no resume target. |
-| `spawn_custom_subagent` | `task: string` | `context_mode: string` (default `"isolated"`), `allowed_tools: array of strings`, `name: string`, `model: string`, `system_prompt: string`, `max_iterations: integer` | Optional custom subagent tool (visible only when `enable_custom_subagent = true`) that allows ad-hoc complete `provider/model:level` targets and prompt overrides. The tool is create-only and accepts no resume target. |
+| `spawn_subagent` | `role: string`, `task: string` | `context_mode: string` (default `"isolated"`), `allowed_tools: array of strings`, `name: string` (public display title; must be unique after trimming among registered children) | Spawns a new child agent using a configured role from `[agent_runtime.subagent_roles]` (or the default `task` role when none are configured). `allowed_tools`, when supplied, only narrows the role and parent's effective allowlist. The tool is create-only and accepts no resume target. |
+| `spawn_custom_subagent` | `task: string` | `context_mode: string` (default `"isolated"`), `allowed_tools: array of strings`, `name: string` (public display title; must be unique after trimming among registered children), `model: string`, `system_prompt: string`, `max_iterations: integer` | Optional custom subagent tool (visible only when `enable_custom_subagent = true`) that allows ad-hoc complete `provider/model:level` targets and prompt overrides. The tool is create-only and accepts no resume target. |
 | `resume_subagent` | `agent_id: string` | `task: string` | Resumes one directly owned, registered child of the current session. Supplying a nonblank `task` appends it once and continues the existing child conversation, including after a completed turn; omitting `task` requests a safe input-free retry of the child's latest proven interrupted request. Visible while either `enable_builtin_subagent_tool` or `enable_custom_subagent` is enabled; the child's original launch kind must match an enabled switch. See [Resuming a child](#resuming-a-child). |
 
 `spawn_custom_subagent.model` requires a nonempty provider, model, and final level suffix; suffixless legacy targets are rejected before spawning. `:default` and `:auto` mean unspecified upstream thinking and clear inherited thinking, while `:none` is an explicit level. Catalog entries are suggestions only: this tool does not discover models, enforce a model whitelist, or depend on a provider extension (`TOOL-API-03`, `TOOL-API-12`). See [Agent runtime model target syntax](/configuration/agent-runtime#model-target-syntax-and-thinking-levels).
+
+A supplied nonblank `name` is the child's immutable public display title. A new child launch uses it as the initial tool presentation title; `resume_subagent` uses the registered name at admission and never accepts or changes it. Fresh named spawns are admitted atomically and compared case-sensitively after trimming against every registered descendant of the session, including stopped and restored children; a conflict fails as a tool error without replacing an existing registration. Names confer no authority, and legacy or directly registered duplicate titles remain readable (`PROTO-API-06`).
 
 `spawn_subagent.context_mode` accepts exactly:
 
@@ -72,7 +74,7 @@ A safe deny-by-default command setup uses the built-in defaults. File tools and 
 ```toml
 [tool_runtime]
 workspace_root = "."
-default_timeout_ms = 30000
+default_timeout_ms = 1800000
 max_output_bytes = 65536
 allowed_commands = []
 max_parallel_calls = 4
@@ -87,7 +89,7 @@ To permit `git` and `rg`, keep the complete table and change only the allowlist:
 ```toml
 [tool_runtime]
 workspace_root = "."
-default_timeout_ms = 30000
+default_timeout_ms = 1800000
 max_output_bytes = 65536
 allowed_commands = ["git", "rg"]
 max_parallel_calls = 4

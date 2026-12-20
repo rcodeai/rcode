@@ -979,7 +979,7 @@ mod tests {
             .evaluate_snapshot(absent_scope.config())
             .expect("absent section resolves owner defaults");
         assert_eq!(defaults.workspace_root, PathBuf::from("."));
-        assert_eq!(defaults.default_timeout_ms, 30_000);
+        assert_eq!(defaults.default_timeout_ms, 1_800_000);
         assert_eq!(defaults.max_output_bytes, 64 * 1024);
         assert!(defaults.enable_builtin_fs);
         assert!(!defaults.enable_custom_subagent);

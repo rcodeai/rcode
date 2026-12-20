@@ -5,7 +5,7 @@ use rcode_protocol::{ContextMode, SubagentActivity, SubagentView};
 /// CLI-API-07: keep child metadata pinned over the shared transcript projection.
 pub(super) struct SubagentInspection {
     child_agent_id: AgentId,
-    summary: Option<SubagentSummary>,
+    pub(super) summary: Option<SubagentSummary>,
     view: Option<SubagentView>,
     pub(super) transcript: Box<TuiModel>,
 }
@@ -163,7 +163,7 @@ impl SubagentInspection {
                 }
             }
         }
-        hydrate_metrics_in(
+        let _ = hydrate_metrics_in(
             &transcript.lines,
             &mut transcript.streams,
             &session_id,
@@ -231,6 +231,35 @@ impl SubagentInspection {
         true
     }
 
+    pub(super) fn matches_view(&self, view: &SubagentView) -> bool {
+        self.view.as_ref() == Some(view)
+    }
+
+    pub(super) fn has_same_view_content(&self, view: &SubagentView) -> bool {
+        self.view.as_ref().is_some_and(|current| {
+            current.messages == view.messages
+                && current.live == view.live
+                && current.metrics == view.metrics
+                && current.truncated == view.truncated
+        })
+    }
+
+    pub(super) fn sync_view_summary(&mut self, view: &SubagentView) -> bool {
+        if !self.has_same_view_content(view) {
+            return false;
+        }
+        let changed = self.summary.as_ref() != Some(&view.summary)
+            || self
+                .view
+                .as_ref()
+                .is_some_and(|current| current.summary != view.summary);
+        self.summary = Some(view.summary.clone());
+        if let Some(current) = self.view.as_mut() {
+            current.summary = view.summary.clone();
+        }
+        changed
+    }
+
     pub(super) fn header_lines(&self, width: usize) -> Vec<Line<'static>> {
         let width = width.max(1);
         let child_id = safe_status_value(&self.child_agent_id.0);
@@ -264,11 +293,7 @@ impl SubagentInspection {
                 ContextMode::ForkedSnapshot => "forked snapshot",
                 ContextMode::SharedWorkspace => "shared workspace",
             };
-            let status = if summary.running {
-                "running"
-            } else {
-                "not running"
-            };
+            let status = crate::display::subagent_status_with_retry(summary);
             let descriptor = format!(
                 "Parent: {} · Context: {} · Status: {}",
                 parent_id, context, status
@@ -325,20 +350,25 @@ impl SubagentInspection {
         notification_grouping: NotificationGrouping,
         hidden_notifications: &[String],
         turn_footer: &[String],
-    ) {
+    ) -> bool {
+        let mut changed = false;
         let show_tool_output_changed = self.transcript.show_tool_output != show_tool_output;
+        changed |= show_tool_output_changed;
         if self.transcript.highlight != highlight {
             self.transcript.highlight = highlight;
             self.transcript.refresh_projection_highlight();
+            changed = true;
         }
         if self.transcript.show_thinking != show_thinking {
             self.transcript.show_thinking = show_thinking;
             self.transcript.projection.invalidate();
+            changed = true;
         }
         self.transcript.show_tool_output = show_tool_output;
         if self.transcript.notification_grouping != notification_grouping {
             self.transcript.notification_grouping = notification_grouping;
             self.transcript.projection.invalidate();
+            changed = true;
         }
         if self.transcript.hidden_notifications.as_slice() != hidden_notifications {
             self.transcript.hidden_notifications.clear();
@@ -346,11 +376,13 @@ impl SubagentInspection {
                 .hidden_notifications
                 .extend_from_slice(hidden_notifications);
             self.transcript.projection.invalidate();
+            changed = true;
         }
         if self.transcript.turn_footer.as_slice() != turn_footer {
             self.transcript.turn_footer.clear();
             self.transcript.turn_footer.extend_from_slice(turn_footer);
             self.transcript.refresh_all_turn_footers();
+            changed = true;
         }
         if show_tool_output_changed {
             let mut parent = TuiModel::new_with_templates(
@@ -374,6 +406,7 @@ impl SubagentInspection {
                 *self = Self::new(&parent, &view, Some(self));
             }
         }
+        changed
     }
 
 }
@@ -410,7 +443,7 @@ fn seed_inspected_history(
     transcript.current_history_seeded = true;
     if transcript.lines.is_empty() {
         let roots = root_input_anchors(session_id, dialogs);
-        let root_finals = unique_root_final_anchors(session_id, dialogs, &roots);
+        let root_finals = unique_root_final_anchors(session_id, dialogs, &roots, &[]);
         for (index, message) in messages.iter().enumerate() {
             let dialog = &dialogs[index];
             let final_anchor = root_finals.get(&index).cloned().or_else(|| {

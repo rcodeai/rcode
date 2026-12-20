@@ -19,7 +19,9 @@ use rcode_config_contract::{
 use crate::checkpoint::SessionStoreCheckpointParticipant;
 use crate::common::{recovery_binds_history, recovery_is_monotonic_progress};
 use crate::home::HomeReader;
-use crate::jsonl::{JsonlSessionStore, ListingGate, TransactionGate};
+use crate::jsonl::{
+    write_interrupted_named_admission_for_test, JsonlSessionStore, ListingGate, TransactionGate,
+};
 use crate::memory::MemorySessionStore;
 use crate::locks::shared_session_gate;
 use crate::runtime::{HotSettings, StoreRuntime};
@@ -673,6 +675,832 @@ async fn exercise_child_resume(
     );
     lease.release().await.expect("release child resume lease");
     expected
+}
+
+fn named_child_conversation(
+    child_id: &str,
+    parent_id: &str,
+    title: Option<&str>,
+    created_at: Option<u64>,
+) -> ChildConversation {
+    ChildConversation {
+        child_agent_id: AgentId::new(child_id),
+        parent_agent_id: AgentId::new(parent_id),
+        role: Some("worker".to_string()),
+        title: title.map(str::to_string),
+        context_mode: ContextMode::ForkedSnapshot,
+        created_at,
+        resumed_at: None,
+    }
+}
+
+async fn exercise_named_child_admission_rules(
+    store: &dyn SessionStore,
+    session_id: &SessionId,
+) {
+    store
+        .create_session(rich_meta(session_id, 10))
+        .await
+        .expect("create named admission session");
+    let lease = store
+        .lease_session(session_id)
+        .await
+        .expect("lease named admission session");
+
+    let first = named_child_conversation("named-first", "parent", Some("  Alpha  "), Some(10));
+    assert!(lease
+        .register_named_child_conversation(&first, None)
+        .await
+        .expect("register first named child"));
+    assert!(lease
+        .register_named_child_conversation(&first, None)
+        .await
+        .expect("idempotent named registration"));
+
+    let trimmed_duplicate =
+        named_child_conversation("named-second", "parent", Some("Alpha"), Some(11));
+    assert!(
+        lease
+            .register_named_child_conversation(&trimmed_duplicate, None)
+            .await
+            .is_err(),
+        "trimmed names must be unique within a session"
+    );
+    assert_eq!(
+        lease
+            .load_child_conversation(&trimmed_duplicate.child_agent_id)
+            .await
+            .expect("load rejected named child"),
+        None,
+        "a conflicting name must not be registered"
+    );
+
+    let case_distinct =
+        named_child_conversation("named-third", "parent", Some("alpha"), Some(12));
+    assert!(lease
+        .register_named_child_conversation(&case_distinct, None)
+        .await
+        .expect("name comparison is case-sensitive"));
+
+    let blank_one =
+        named_child_conversation("named-blank-one", "parent", Some(" \t "), Some(13));
+    let blank_two =
+        named_child_conversation("named-blank-two", "parent", Some(""), Some(14));
+    assert!(lease
+        .register_named_child_conversation(&blank_one, None)
+        .await
+        .expect("blank named child remains anonymous"));
+    assert!(lease
+        .register_named_child_conversation(&blank_two, None)
+        .await
+        .expect("distinct blank named child remains anonymous"));
+
+    let conflicting = ChildConversation {
+        title: Some("Renamed".to_string()),
+        ..first.clone()
+    };
+    assert!(lease
+        .register_named_child_conversation(&conflicting, None)
+        .await
+        .is_err());
+    assert_eq!(
+        lease
+            .load_child_conversation(&first.child_agent_id)
+            .await
+            .expect("load original named child"),
+        Some(first.clone()),
+        "the immutable original title and identity remain committed"
+    );
+    let listed = lease
+        .list_child_conversations()
+        .await
+        .expect("list named children")
+        .expect("official store supports child listing");
+    assert_eq!(listed.len(), 4);
+    lease.release().await.expect("release named admission lease");
+}
+
+#[tokio::test]
+async fn memory_named_child_admission_is_trimmed_case_sensitive_and_idempotent() {
+    let harness = setup(memory_config()).await;
+    let session = SessionId::new("memory-named-admission");
+    exercise_named_child_admission_rules(&*harness.store, &session).await;
+}
+
+#[tokio::test]
+async fn jsonl_named_child_admission_is_trimmed_case_sensitive_and_idempotent() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let harness = setup(jsonl_config(temp.path())).await;
+    let session = SessionId::new("jsonl-named-admission");
+    exercise_named_child_admission_rules(&*harness.store, &session).await;
+}
+
+async fn exercise_concurrent_named_admission(
+    store: Arc<dyn SessionStore>,
+    session_id: SessionId,
+) {
+    store
+        .create_session(rich_meta(&session_id, 20))
+        .await
+        .expect("create concurrent named session");
+    let lease = store
+        .lease_session(&session_id)
+        .await
+        .expect("lease concurrent named session");
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let first = named_child_conversation("concurrent-a", "parent", Some("  Shared Name "), Some(21));
+    let second = named_child_conversation("concurrent-b", "parent", Some("Shared Name"), Some(22));
+    let first_lease = Arc::clone(&lease);
+    let second_lease = Arc::clone(&lease);
+    let first_barrier = Arc::clone(&barrier);
+    let second_barrier = Arc::clone(&barrier);
+    let first_task = tokio::spawn(async move {
+        first_barrier.wait().await;
+        first_lease.register_named_child_conversation(&first, None).await
+    });
+    let second_task = tokio::spawn(async move {
+        second_barrier.wait().await;
+        second_lease.register_named_child_conversation(&second, None).await
+    });
+    let (first_result, second_result) = tokio::join!(first_task, second_task);
+    let first_result = first_result.expect("join first concurrent admission");
+    let second_result = second_result.expect("join second concurrent admission");
+    let first_ok = matches!(&first_result, Ok(true));
+    let second_ok = matches!(&second_result, Ok(true));
+    let ok_count =
+        (if first_ok { 1 } else { 0 }) + (if second_ok { 1 } else { 0 });
+    assert_eq!(ok_count, 1, "exactly one concurrent trimmed name wins");
+    let error_count = (if first_result.is_err() { 1 } else { 0 })
+        + (if second_result.is_err() { 1 } else { 0 });
+    assert_eq!(error_count, 1, "the conflicting concurrent admission fails");
+    let listed = lease
+        .list_child_conversations()
+        .await
+        .expect("list concurrent named children")
+        .expect("official store supports child listing");
+    assert_eq!(listed.len(), 1);
+    lease.release().await.expect("release concurrent named lease");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn memory_named_child_admission_serializes_concurrent_duplicates() {
+    let harness = setup(memory_config()).await;
+    exercise_concurrent_named_admission(
+        Arc::clone(&harness.store),
+        SessionId::new("memory-concurrent-named"),
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn jsonl_named_child_admission_serializes_concurrent_duplicates() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let harness = setup(jsonl_config(temp.path())).await;
+    exercise_concurrent_named_admission(
+        Arc::clone(&harness.store),
+        SessionId::new("jsonl-concurrent-named"),
+    )
+    .await;
+}
+
+async fn exercise_named_fork_admission(store: &dyn SessionStore, session_id: &SessionId) {
+    store
+        .create_session(rich_meta(session_id, 30))
+        .await
+        .expect("create named fork session");
+    let lease = store
+        .lease_session(session_id)
+        .await
+        .expect("lease named fork session");
+    let source = AgentId::new("named-parent");
+    let existing_target = AgentId::new("named-target");
+    let source_messages = vec![
+        DialogMessage::user("source task", 31),
+        DialogMessage::assistant(
+            "",
+            vec![ToolCallRequest {
+                id: "active-call".to_string(),
+                name: "shell".to_string(),
+                arguments: json_map(&[("command", json!("echo active"))]),
+            }],
+            32,
+        ),
+    ];
+    for message in &source_messages {
+        lease
+            .append_message(&source, message.clone())
+            .await
+            .expect("append named fork source");
+    }
+    let old_target = DialogMessage::user("existing target", 33);
+    lease
+        .append_message(&existing_target, old_target.clone())
+        .await
+        .expect("append existing target");
+
+    let failed = named_child_conversation(
+        existing_target.0.as_str(),
+        "parent",
+        Some("Reserved Name"),
+        Some(34),
+    );
+    let mismatched_batch = Some(Arc::<[String]>::from(vec!["wrong-call".to_string()]));
+    assert!(
+        lease
+            .register_named_child_conversation(&failed, Some((&source, mismatched_batch)))
+            .await
+            .is_err(),
+        "a mismatched active batch rejects the named fork"
+    );
+    assert_eq!(
+        lease
+            .load_child_conversation(&existing_target)
+            .await
+            .expect("load target after failed named fork"),
+        None,
+        "failed named fork leaves no registration"
+    );
+    assert_eq!(
+        lease
+            .load_messages(&existing_target)
+            .await
+            .expect("load target history after failed named fork"),
+        vec![old_target.clone()],
+        "failed named fork preserves existing target history"
+    );
+
+    let name_owner =
+        named_child_conversation("name-owner", "parent", Some(" Reserved Name "), Some(35));
+    assert!(lease
+        .register_named_child_conversation(&name_owner, None)
+        .await
+        .expect("a failed fork does not occupy its name"));
+
+    let active_call_ids = Some(Arc::<[String]>::from(vec!["active-call".to_string()]));
+    let forked =
+        named_child_conversation("forked-child", "parent", Some("Forked Child"), Some(36));
+    assert!(lease
+        .register_named_child_conversation(&forked, Some((&source, active_call_ids)))
+        .await
+        .expect("validated named fork commits"));
+    assert_eq!(
+        lease
+            .load_child_conversation(&forked.child_agent_id)
+            .await
+            .expect("load forked registration"),
+        Some(forked.clone())
+    );
+    assert_eq!(
+        lease
+            .load_messages(&forked.child_agent_id)
+            .await
+            .expect("load forked history"),
+        vec![source_messages[0].clone()],
+        "the validated prefix is the only retained history"
+    );
+    lease.release().await.expect("release named fork lease");
+}
+
+#[tokio::test]
+async fn memory_named_fork_admission_commits_atomically_and_failure_leaves_no_state() {
+    let harness = setup(memory_config()).await;
+    let session = SessionId::new("memory-named-fork");
+    exercise_named_fork_admission(&*harness.store, &session).await;
+}
+
+#[tokio::test]
+async fn jsonl_named_fork_admission_commits_atomically_and_failure_leaves_no_state() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let harness = setup(jsonl_config(temp.path())).await;
+    let session = SessionId::new("jsonl-named-fork");
+    exercise_named_fork_admission(&*harness.store, &session).await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn jsonl_named_fork_target_history_sync_failure_rolls_back_cleanly() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let session = SessionId::new("jsonl-named-target-sync");
+    let source = AgentId::new("target-sync-source");
+    let target = AgentId::new("target-sync-target");
+    let mut store = Arc::new(direct_jsonl_store_with_fsync(temp.path()).await);
+    store
+        .create_session(rich_meta(&session, 70))
+        .await
+        .expect("create target sync session");
+    let lease = store.lease_session(&session).await.expect("seed lease");
+    lease
+        .append_message(&source, DialogMessage::user("source", 71))
+        .await
+        .expect("append source");
+    let old_target = DialogMessage::user("old target", 72);
+    lease
+        .append_message(&target, old_target.clone())
+        .await
+        .expect("append old target");
+    lease.release().await.expect("release seed lease");
+    drop(lease);
+
+    let session_dir = temp.path().join("sessions").join(&session.0);
+    let target_path = session_dir
+        .join("agents")
+        .join(format!("{}.jsonl", target.0));
+    let original_target = std::fs::read(&target_path).expect("read original target");
+    let gate = Arc::new(TransactionGate::new());
+    gate.fail_next_directory_sync();
+    attach_test_gate(&mut store, &gate);
+    let lease = store.lease_session(&session).await.expect("fault lease");
+    let child = named_child_conversation(
+        target.0.as_str(),
+        "parent",
+        Some("Target Sync Rollback"),
+        Some(73),
+    );
+    let admission_lease = Arc::clone(&lease);
+    let source_for_task = source.clone();
+    let admission = tokio::spawn(async move {
+        admission_lease
+            .register_named_child_conversation(&child, Some((&source_for_task, None)))
+            .await
+    });
+    must_complete(gate.wait_entered()).await;
+    gate.release();
+    assert!(
+        must_complete(admission)
+            .await
+            .expect("join target sync admission")
+            .is_err(),
+        "failed target history directory sync rejects the admission"
+    );
+    assert_eq!(
+        std::fs::read(&target_path).expect("read restored target"),
+        original_target,
+        "rollback restores target history before returning the sync error"
+    );
+    assert_eq!(
+        lease
+            .load_child_conversation(&target)
+            .await
+            .expect("load child after sync rollback"),
+        None
+    );
+    assert_eq!(
+        lease
+            .load_messages(&target)
+            .await
+            .expect("load target after sync rollback"),
+        vec![old_target]
+    );
+    assert!(
+        !session_dir
+            .join(format!(
+                ".named-admission-{}.pending",
+                target.0.to_ascii_lowercase()
+            ))
+            .exists(),
+        "clean rollback removes the pending marker"
+    );
+    assert!(
+        !session_dir
+            .join(format!(
+                ".named-admission-{}.backup",
+                target.0.to_ascii_lowercase()
+            ))
+            .exists(),
+        "clean rollback discards the backup after marker removal"
+    );
+    let owner = named_child_conversation(
+        "target-sync-name-owner",
+        "parent",
+        Some("Target Sync Rollback"),
+        Some(74),
+    );
+    assert!(lease
+        .register_named_child_conversation(&owner, None)
+        .await
+        .expect("failed target sync does not occupy the name"));
+    lease.release().await.expect("release fault lease");
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn jsonl_named_fork_marker_cleanup_sync_failure_stays_unresolved() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let session = SessionId::new("jsonl-named-cleanup-sync");
+    let source = AgentId::new("cleanup-sync-source");
+    let target = AgentId::new("cleanup-sync-target");
+    let mut store = Arc::new(direct_jsonl_store_with_fsync(temp.path()).await);
+    store
+        .create_session(rich_meta(&session, 80))
+        .await
+        .expect("create cleanup sync session");
+    let lease = store.lease_session(&session).await.expect("seed lease");
+    lease
+        .append_message(&source, DialogMessage::user("source", 81))
+        .await
+        .expect("append source");
+    let old_target = DialogMessage::user("cleanup old target", 82);
+    lease
+        .append_message(&target, old_target.clone())
+        .await
+        .expect("append cleanup old target");
+    lease.release().await.expect("release seed lease");
+    drop(lease);
+
+    let session_dir = temp.path().join("sessions").join(&session.0);
+    let target_path = session_dir
+        .join("agents")
+        .join(format!("{}.jsonl", target.0));
+    let children_path = session_dir.join("children.jsonl");
+    let original_target = std::fs::read(&target_path).expect("read cleanup target");
+    assert!(!children_path.exists());
+    let marker_path = session_dir.join(format!(
+        ".named-admission-{}.pending",
+        target.0.to_ascii_lowercase()
+    ));
+    let backup_path = session_dir.join(format!(
+        ".named-admission-{}.backup",
+        target.0.to_ascii_lowercase()
+    ));
+
+    let gate = Arc::new(TransactionGate::new());
+    gate.fail_cleanup_directory_sync();
+    attach_test_gate(&mut store, &gate);
+    let lease = store.lease_session(&session).await.expect("cleanup lease");
+    let child = named_child_conversation(
+        target.0.as_str(),
+        "parent",
+        Some("Cleanup Sync Unresolved"),
+        Some(83),
+    );
+    let admission_lease = Arc::clone(&lease);
+    let source_for_task = source.clone();
+    let admission = tokio::spawn(async move {
+        admission_lease
+            .register_named_child_conversation(&child, Some((&source_for_task, None)))
+            .await
+    });
+    must_complete(gate.wait_entered()).await;
+    gate.release();
+    assert!(
+        must_complete(admission)
+            .await
+            .expect("join cleanup sync admission")
+            .is_err(),
+        "unconfirmed marker removal must not acknowledge success"
+    );
+    assert!(
+        marker_path.exists(),
+        "sync failure after marker unlink leaves the admission visibly unresolved"
+    );
+    assert!(
+        backup_path.exists(),
+        "backup is retained until pending marker removal is durable"
+    );
+    assert_eq!(
+        std::fs::read(&target_path).expect("read durable rollback target"),
+        original_target,
+        "rollback state becomes durable before marker cleanup is attempted"
+    );
+    assert!(
+        !children_path.exists(),
+        "rollback restores the absent registry before marker cleanup"
+    );
+    lease.release().await.expect("release unresolved lease");
+    drop(lease);
+
+    let preflight = store
+        .existing_lease(&session)
+        .await
+        .expect("lease unresolved checkpoint preflight");
+    assert!(
+        preflight.capture_checkpoint().await.is_err(),
+        "checkpoint preflight fails closed while the admission is unresolved"
+    );
+    assert!(marker_path.exists());
+    assert!(backup_path.exists());
+    preflight.release().await.expect("release preflight lease");
+
+    let resolved = store
+        .existing_lease(&session)
+        .await
+        .expect("lease resolution");
+    assert_eq!(
+        resolved
+            .load_child_conversation(&target)
+            .await
+            .expect("resolve interrupted cleanup"),
+        None
+    );
+    assert_eq!(
+        resolved
+            .load_messages(&target)
+            .await
+            .expect("load restored target after cleanup resolution"),
+        vec![old_target]
+    );
+    assert!(!marker_path.exists(), "resolution clears pending marker");
+    assert!(!backup_path.exists(), "resolution discards backup last");
+    let owner = named_child_conversation(
+        "cleanup-sync-name-owner",
+        "parent",
+        Some("Cleanup Sync Unresolved"),
+        Some(84),
+    );
+    assert!(resolved
+        .register_named_child_conversation(&owner, None)
+        .await
+        .expect("resolved failed admission does not occupy its name"));
+    resolved.release().await.expect("release resolution lease");
+}
+
+async fn exercise_legacy_named_duplicates(store: &dyn SessionStore, session_id: &SessionId) {
+    store
+        .create_session(rich_meta(session_id, 40))
+        .await
+        .expect("create legacy duplicate session");
+    let lease = store
+        .lease_session(session_id)
+        .await
+        .expect("lease legacy duplicate session");
+    let first = named_child_conversation("legacy-a", "parent", Some("Legacy Name"), Some(41));
+    let second = named_child_conversation("legacy-b", "parent", Some("Legacy Name"), Some(42));
+    assert!(lease
+        .register_child_conversation(&first)
+        .await
+        .expect("legacy registration one"));
+    assert!(lease
+        .register_child_conversation(&second)
+        .await
+        .expect("legacy duplicate registration remains accepted"));
+    assert_eq!(
+        lease
+            .list_child_conversations()
+            .await
+            .expect("list legacy duplicates")
+            .expect("official store supports child listing")
+            .len(),
+        2,
+        "restored legacy duplicates remain readable"
+    );
+    assert!(lease
+        .register_named_child_conversation(&first, None)
+        .await
+        .expect("idempotent named re-registration of a legacy duplicate"));
+    let conflicting = named_child_conversation("new-a", "parent", Some("  Legacy Name  "), Some(43));
+    assert!(
+        lease
+            .register_named_child_conversation(&conflicting, None)
+            .await
+            .is_err(),
+        "new named admission conflicts with a legacy duplicate title"
+    );
+    lease.release().await.expect("release legacy duplicate lease");
+}
+
+#[tokio::test]
+async fn memory_named_admission_preserves_readable_legacy_duplicates() {
+    let harness = setup(memory_config()).await;
+    exercise_legacy_named_duplicates(&*harness.store, &SessionId::new("memory-legacy-duplicates"))
+        .await;
+}
+
+#[tokio::test]
+async fn jsonl_named_admission_preserves_readable_legacy_duplicates() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let harness = setup(jsonl_config(temp.path())).await;
+    exercise_legacy_named_duplicates(&*harness.store, &SessionId::new("jsonl-legacy-duplicates"))
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn jsonl_named_admission_cancellation_leaves_no_partial_state() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let session = SessionId::new("jsonl-named-cancel");
+    let source = AgentId::new("cancel-source");
+    let target = AgentId::new("cancel-target");
+    let mut store = Arc::new(direct_jsonl_store(temp.path()).await);
+    store
+        .create_session(rich_meta(&session, 50))
+        .await
+        .expect("create cancel session");
+    let lease = store
+        .lease_session(&session)
+        .await
+        .expect("lease cancel session");
+    lease
+        .append_message(&source, DialogMessage::user("cancel source", 51))
+        .await
+        .expect("append cancel source");
+    lease.release().await.expect("release initial cancel lease");
+    drop(lease);
+
+    let gate = Arc::new(TransactionGate::new());
+    attach_test_gate(&mut store, &gate);
+    let lease = store
+        .lease_session(&session)
+        .await
+        .expect("lease cancel admission");
+    let child = named_child_conversation(
+        target.0.as_str(),
+        "parent",
+        Some("Cancelled Child"),
+        Some(52),
+    );
+    let admission_lease = Arc::clone(&lease);
+    let source_for_task = source.clone();
+    let admission = tokio::spawn(async move {
+        admission_lease
+            .register_named_child_conversation(&child, Some((&source_for_task, None)))
+            .await
+    });
+    must_complete(gate.wait_entered()).await;
+    admission.abort();
+    assert!(
+        admission
+            .await
+            .expect_err("named admission caller is cancelled")
+            .is_cancelled(),
+        "the caller future is cancelled while the blocking transaction owns the lease"
+    );
+    gate.release();
+    must_complete(lease.release()).await.expect("release waits for admission transaction");
+
+    let confirmed = store
+        .existing_lease(&session)
+        .await
+        .expect("lease after cancelled named admission");
+    let listed = confirmed
+        .list_child_conversations()
+        .await
+        .expect("list after cancelled named admission")
+        .expect("official store supports child listing");
+    let history = confirmed
+        .load_messages(&target)
+        .await
+        .expect("load history after cancelled named admission");
+    let committed = listed.len() == 1
+        && listed[0].child_agent_id == target
+        && history.len() == 1
+        && history[0].content == "cancel source";
+    let rolled_back = listed.is_empty() && history.is_empty();
+    assert!(
+        committed || rolled_back,
+        "cancelled admission either commits fully or leaves nothing, never partial state"
+    );
+    let session_dir = temp.path().join("sessions").join(&session.0);
+    assert!(
+        !session_dir
+            .read_dir()
+            .expect("read session directory")
+            .filter_map(|entry| entry.ok())
+            .any(|entry| entry.file_name().to_string_lossy().starts_with(".named-admission-")),
+        "no named-admission marker or backup remains after cancellation"
+    );
+    confirmed.release().await.expect("release confirmed cancel lease");
+}
+
+#[tokio::test]
+async fn jsonl_interrupted_named_admission_resolves_consistently_and_preflight_is_read_only() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let session = SessionId::new("jsonl-named-interrupted");
+    let source = AgentId::new("interrupt-source");
+    let target = AgentId::new("interrupt-target");
+    let sibling = AgentId::new("interrupt-sibling");
+    let store = Arc::new(direct_jsonl_store(temp.path()).await);
+    store
+        .create_session(rich_meta(&session, 60))
+        .await
+        .expect("create interrupted session");
+    let lease = store
+        .lease_session(&session)
+        .await
+        .expect("lease interrupted session");
+    lease
+        .append_message(&source, DialogMessage::user("interrupted source", 61))
+        .await
+        .expect("append interrupted source");
+    let original_target = vec![DialogMessage::user("original target", 62)];
+    lease
+        .append_message(&target, original_target[0].clone())
+        .await
+        .expect("append original target");
+    let sibling_registration =
+        named_child_conversation(sibling.0.as_str(), "parent", Some("Sibling"), Some(63));
+    assert!(lease
+        .register_child_conversation(&sibling_registration)
+        .await
+        .expect("register sibling before interruption"));
+    lease.release().await.expect("release interrupted setup lease");
+    drop(lease);
+
+    let session_dir = temp.path().join("sessions").join(&session.0);
+    let agents_dir = session_dir.join("agents");
+    let target_path = agents_dir.join(format!("{}.jsonl", target.0));
+    let children_path = session_dir.join("children.jsonl");
+    let original_target_bytes = std::fs::read(&target_path).expect("read original target bytes");
+    let original_children_bytes = std::fs::read(&children_path).expect("read original children bytes");
+
+    let marker_path = write_interrupted_named_admission_for_test(
+        &session_dir,
+        &target,
+        Some(&original_target_bytes),
+        Some(&original_children_bytes),
+    )
+    .expect("write interrupted admission marker");
+    let backup_path = session_dir.join(format!(
+        ".named-admission-{}.backup",
+        target.0.to_ascii_lowercase()
+    ));
+    assert!(backup_path.exists());
+    let interrupted_child =
+        named_child_conversation(target.0.as_str(), "parent", Some("Interrupted"), Some(64));
+    std::fs::write(
+        &target_path,
+        [&b"{\"interrupted\":true}\n"[..]].concat(),
+    )
+    .expect("simulate partial target history");
+    let mut interrupted_children = original_children_bytes.clone();
+    interrupted_children.extend_from_slice(
+        &serde_json::to_vec(&interrupted_child).expect("encode interrupted registration"),
+    );
+    interrupted_children.push(b'\n');
+    std::fs::write(&children_path, &interrupted_children)
+        .expect("simulate partial child registration");
+    let pending_children =
+        session_dir.join(".children.jsonl.pending");
+    std::fs::write(&pending_children, b"").expect("simulate interrupted registry append");
+
+    // Checkpoint capture/preflight must fail closed without modifying any file.
+    let checkpoint_lease = store
+        .existing_lease(&session)
+        .await
+        .expect("lease for read-only preflight");
+    assert!(
+        checkpoint_lease.capture_checkpoint().await.is_err(),
+        "checkpoint capture rejects a pending named admission"
+    );
+    checkpoint_lease.release().await.expect("release preflight lease");
+    assert!(marker_path.exists());
+    assert!(backup_path.exists());
+    assert_eq!(
+        std::fs::read(&target_path).expect("reread interrupted target"),
+        [&b"{\"interrupted\":true}\n"[..]].concat()
+    );
+    assert_eq!(
+        std::fs::read(&children_path).expect("reread interrupted children"),
+        interrupted_children
+    );
+    assert!(pending_children.exists());
+
+    // A normal lease-bound operation resolves the interrupted admission by rolling it back.
+    let resolved = store
+        .existing_lease(&session)
+        .await
+        .expect("lease to resolve interrupted admission");
+    assert_eq!(
+        resolved
+            .load_child_conversation(&target)
+            .await
+            .expect("load target after interrupted resolution"),
+        None
+    );
+    assert_eq!(
+        resolved
+            .load_messages(&target)
+            .await
+            .expect("load target history after interrupted resolution"),
+        original_target
+    );
+    assert_eq!(
+        resolved
+            .list_child_conversations()
+            .await
+            .expect("list children after interrupted resolution")
+            .expect("official store supports child listing"),
+        vec![sibling_registration]
+    );
+    assert!(!marker_path.exists(), "resolution clears the pending marker");
+    assert!(!backup_path.exists(), "resolution clears the backup history");
+    assert!(
+        !pending_children.exists(),
+        "resolution clears the interrupted registry marker"
+    );
+    assert_eq!(
+        std::fs::read(&target_path).expect("read restored target"),
+        original_target_bytes
+    );
+    assert_eq!(
+        std::fs::read(&children_path).expect("read restored children"),
+        original_children_bytes
+    );
+    let name_owner =
+        named_child_conversation("interrupted-name-owner", "parent", Some("Interrupted"), Some(65));
+    assert!(resolved
+        .register_named_child_conversation(&name_owner, None)
+        .await
+        .expect("interrupted name was rolled back and remains free"));
+    resolved.release().await.expect("release resolved lease");
 }
 
 #[tokio::test]
@@ -7050,6 +7878,7 @@ fn sample_recovery(
             temperature: Some(FiniteTemperature::from_f32(0.75).expect("finite temperature")),
             max_tokens: Some(1024),
             request_timeout_ms: 45_000,
+            streaming_timeout_ms: None,
             max_retries: 2,
             tool_batch_timeout_ms: 30_000,
         },
@@ -7092,6 +7921,7 @@ fn sample_recovery(
             },
             provenance: None,
         },
+        retry_links: Vec::new(),
         terminal_outcome: None,
     }
 }

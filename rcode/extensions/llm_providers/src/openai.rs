@@ -194,8 +194,8 @@ impl OpenAiCompatProvider {
             self.chat_protocol,
             capability.as_ref(),
         )?;
-        let idle_timeout_ms = self.wire.effective_timeout_ms(req);
-        let (response, dispatched_at) = self
+        let idle_timeout_ms = self.wire.effective_streaming_timeout_ms(req);
+        let (response, dispatched_at, request_deadline) = self
             .wire
             .send_stream_with_redirect_mode(
                 &credential,
@@ -214,6 +214,7 @@ impl OpenAiCompatProvider {
             scope.clone(),
             self.wire.provider_id().to_string(),
             response,
+            request_deadline,
             idle_timeout_ms,
             OpenAiAssembler::new(
                 self.wire.provider_id().to_string(),

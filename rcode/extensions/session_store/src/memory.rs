@@ -11,9 +11,9 @@
 //! internally and release it before returning (`STR-API-05`).
 
 use crate::common::{
-    data_error, duplicate_session, model_metadata_is_valid, patch_session_model_meta,
-    prune_messages, released, released_lease, sort_sessions, unknown_session,
-    validate_recovery_record,
+    child_name_conflicts, data_error, duplicate_session, model_metadata_is_valid,
+    patch_session_model_meta, prune_messages, released, released_lease, sort_sessions,
+    unknown_session, validate_recovery_record,
 };
 use crate::id;
 use crate::locks::KeyedLocks;
@@ -594,6 +594,59 @@ impl SessionLease for MemorySessionLease {
     }
 
     // Spec: PROTO-API-06, STR-API-05
+    async fn register_named_child_conversation(
+        &self,
+        conversation: &ChildConversation,
+        fork: Option<(&AgentId, Option<Arc<[String]>>)>,
+    ) -> CoreResult<bool> {
+        let _state = self.open().await?;
+        id::validate_agent_id(&conversation.child_agent_id)?;
+        id::validate_agent_id(&conversation.parent_agent_id)?;
+        if let Some((source_agent, _)) = fork {
+            id::validate_agent_id(source_agent)?;
+        }
+        let session = self.store.session(&self.session_id)?;
+        let mut conversations = crate::locks::lock_or_recover(&session.child_conversations);
+        if let Some(existing) = conversations.get(&conversation.child_agent_id) {
+            if crate::common::child_registration_matches(existing, conversation) {
+                return Ok(true);
+            }
+            return Err(crate::common::data_error(format!(
+                "conflicting child conversation registration for '{}'",
+                conversation.child_agent_id.0
+            )));
+        }
+        if conversations
+            .values()
+            .any(|existing| child_name_conflicts(existing, conversation))
+        {
+            return Err(data_error(
+                "child conversation name conflicts with an existing registration",
+            ));
+        }
+        match fork {
+            Some((source_agent, active_call_ids)) => {
+                fork_child_admit_contexts(
+                    &session,
+                    source_agent,
+                    &conversation.child_agent_id,
+                    active_call_ids.as_deref(),
+                    conversation,
+                    &mut conversations,
+                )?;
+                Ok(true)
+            }
+            None => {
+                conversations.insert(
+                    conversation.child_agent_id.clone(),
+                    conversation.clone(),
+                );
+                Ok(true)
+            }
+        }
+    }
+
+    // Spec: PROTO-API-06, STR-API-05
     async fn record_child_resume(
         &self,
         child_agent_id: &AgentId,
@@ -752,6 +805,88 @@ fn is_cache_digest(digest: &str) -> bool {
         && digest
             .bytes()
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn fork_child_admit_contexts(
+    session: &MemorySession,
+    source_agent: &AgentId,
+    target_agent: &AgentId,
+    active_call_ids: Option<&[String]>,
+    registration: &ChildConversation,
+    conversations: &mut HashMap<AgentId, ChildConversation>,
+) -> CoreResult<()> {
+    if source_agent == target_agent {
+        return Err(crate::common::data_error(
+            "child fork source and target must differ",
+        ));
+    }
+    let mut contexts = crate::locks::lock_or_recover(&session.contexts);
+    let source = contexts.get(source_agent).cloned();
+    let target = contexts.get(target_agent).cloned();
+    match (source, target) {
+        (Some(source), Some(target)) => {
+            drop(contexts);
+            let (source_messages, mut target_messages) =
+                if source_agent.0.as_str() < target_agent.0.as_str() {
+                    let source_messages = crate::locks::lock_or_recover(&source);
+                    let target_messages = crate::locks::lock_or_recover(&target);
+                    (source_messages, target_messages)
+                } else {
+                    let target_messages = crate::locks::lock_or_recover(&target);
+                    let source_messages = crate::locks::lock_or_recover(&source);
+                    (source_messages, target_messages)
+                };
+            let retained = child_history_prefix(&source_messages, active_call_ids)
+                .map_err(crate::common::data_error)?
+                .to_vec();
+            *target_messages = retained;
+            conversations.insert(
+                registration.child_agent_id.clone(),
+                registration.clone(),
+            );
+            Ok(())
+        }
+        (Some(source), None) => {
+            let source_messages = crate::locks::lock_or_recover(&source);
+            let retained = child_history_prefix(&source_messages, active_call_ids)
+                .map_err(crate::common::data_error)?
+                .to_vec();
+            drop(source_messages);
+            let target_context = Arc::new(Mutex::new(retained));
+            conversations.insert(
+                registration.child_agent_id.clone(),
+                registration.clone(),
+            );
+            contexts.insert(target_agent.clone(), target_context);
+            Ok(())
+        }
+        (None, Some(target)) => {
+            let mut target_messages = crate::locks::lock_or_recover(&target);
+            let retained = child_history_prefix(&[], active_call_ids)
+                .map_err(crate::common::data_error)?
+                .to_vec();
+            *target_messages = retained;
+            conversations.insert(
+                registration.child_agent_id.clone(),
+                registration.clone(),
+            );
+            Ok(())
+        }
+        (None, None) => {
+            let retained = child_history_prefix(&[], active_call_ids)
+                .map_err(crate::common::data_error)?
+                .to_vec();
+            conversations.insert(
+                registration.child_agent_id.clone(),
+                registration.clone(),
+            );
+            contexts.insert(
+                target_agent.clone(),
+                Arc::new(Mutex::new(retained)),
+            );
+            Ok(())
+        }
+    }
 }
 
 fn fork_child_contexts(

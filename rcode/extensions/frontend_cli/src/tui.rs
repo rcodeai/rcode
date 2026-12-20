@@ -310,7 +310,7 @@ fn format_turn_footer(
     if templates.is_empty() {
         return None;
     }
-    let base_style = Style::default().fg(Color::DarkGray);
+    let base_style = Style::default().fg(Color::Indexed(103));
     let mut substitutions = Vec::with_capacity(templates.len());
     let mut needs_metrics = Vec::with_capacity(templates.len());
     let mut has_metric = false;
@@ -689,17 +689,25 @@ fn hydrate_metrics_in(
     session_id: &SessionId,
     metrics: &[TurnMetricsView],
     templates: &[String],
-) {
+) -> bool {
     let retained_blocks = lines
         .iter()
         .filter_map(|line| line.block)
         .collect::<HashSet<_>>();
+    let mut changed = false;
     for (block, answer) in &mut streams.answer_blocks {
         if !retained_blocks.contains(block) || !answer.source_complete {
-            answer.source_complete = false;
-            answer.anchor = None;
-            answer.metrics = None;
-            answer.footer = None;
+            if answer.source_complete
+                || answer.anchor.is_some()
+                || answer.metrics.is_some()
+                || answer.footer.is_some()
+            {
+                answer.source_complete = false;
+                answer.anchor = None;
+                answer.metrics = None;
+                answer.footer = None;
+                changed = true;
+            }
             continue;
         }
         if let Some(anchor) = answer.anchor.as_ref() {
@@ -707,28 +715,43 @@ fn hydrate_metrics_in(
                 .iter()
                 .find(|metric| metric_matches_anchor(session_id, anchor, metric))
             {
-                answer.metrics = Some(metric.clone());
+                if answer.metrics.as_ref() != Some(metric) {
+                    answer.metrics = Some(metric.clone());
+                    answer.footer = answer
+                        .metrics
+                        .as_ref()
+                        .and_then(|metric| format_answer_footer(metric, templates));
+                    changed = true;
+                }
             }
         }
-        answer.footer = answer
-            .metrics
-            .as_ref()
-            .and_then(|metric| format_answer_footer(metric, templates));
     }
     for state in streams.tool_executions.values_mut() {
         if !retained_blocks.contains(&state.block) {
             continue;
         }
         match interval_metrics_for_tool(metrics, session_id, &state.presentation) {
-            ToolIntervalMetrics::Matched(metrics) => state.metrics = Some(metrics),
-            ToolIntervalMetrics::Invalid => state.metrics = None,
+            ToolIntervalMetrics::Matched(metric) => {
+                if state.metrics.as_ref() != Some(&metric) {
+                    state.metrics = Some(metric);
+                    state.footer = state
+                        .metrics
+                        .as_ref()
+                        .and_then(|metric| format_turn_footer(metric, templates));
+                    changed = true;
+                }
+            }
+            ToolIntervalMetrics::Invalid => {
+                if state.metrics.is_some() || state.footer.is_some() {
+                    state.metrics = None;
+                    state.footer = None;
+                    changed = true;
+                }
+            }
             ToolIntervalMetrics::Absent => {}
         }
-        state.footer = state
-            .metrics
-            .as_ref()
-            .and_then(|metric| format_turn_footer(metric, templates));
     }
+    changed
 }
 
 fn hydrate_tool_intervals_in(
@@ -772,9 +795,21 @@ fn retained_replay_record_ids(
     streams: &TranscriptStreams,
     session_id: &SessionId,
     messages: &[rcode_protocol::DialogMessage],
+    root_retries: &[rcode_protocol::SessionReplayRootRetry],
 ) -> Vec<String> {
     let roots = root_input_anchors(session_id, messages);
     let mut tool_records_by_turn: HashMap<(String, String), Vec<String>> = HashMap::new();
+    for (attempt_record_id, target) in validated_root_retries(session_id, &roots, root_retries) {
+        let record_ids = tool_records_by_turn
+            .entry((
+                target.root.agent_id.0.clone(),
+                target.attempt_turn_id.0.clone(),
+            ))
+            .or_default();
+        if !record_ids.contains(&attempt_record_id) {
+            record_ids.push(attempt_record_id);
+        }
+    }
     for message in messages {
         if message.role != rcode_protocol::Role::User {
             continue;
@@ -1515,11 +1550,10 @@ impl ScrollMotion {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PrivateFeedbackSource {
     Result,
     Notice(usize),
-    OperationMessage(usize),
 }
 
 struct PrivateFeedbackRow {
@@ -1527,7 +1561,7 @@ struct PrivateFeedbackRow {
     range: Range<usize>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PrivateFeedbackAnchor {
     source: PrivateFeedbackSource,
     byte: usize,
@@ -1537,10 +1571,6 @@ struct PrivateNotice {
     kind: crate::surface::PrivateNoticeKind,
     output: StyledText,
     separated: bool,
-}
-struct PrivateOperationMessage {
-    kind: &'static str,
-    output: StyledText,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1651,7 +1681,6 @@ struct PrivateFeedback {
     header: Option<StyledText>,
     output: StyledText,
     notices: Vec<PrivateNotice>,
-    operation_messages: Vec<PrivateOperationMessage>,
     rows: Vec<PrivateFeedbackRow>,
     width: usize,
     height: usize,
@@ -1659,7 +1688,6 @@ struct PrivateFeedback {
     policy: OverlayPolicy,
     layout_dirty: bool,
     pending_anchor: Option<PrivateFeedbackAnchor>,
-    hidden_notifications: Vec<String>,
 }
 
 impl PrivateFeedback {
@@ -1671,7 +1699,6 @@ impl PrivateFeedback {
             header: None,
             output,
             notices: Vec::new(),
-            operation_messages: Vec::new(),
             rows: Vec::new(),
             width: 0,
             height: 0,
@@ -1679,18 +1706,6 @@ impl PrivateFeedback {
             policy,
             layout_dirty: false,
             pending_anchor: None,
-            hidden_notifications: Vec::new(),
-        }
-    }
-
-    fn set_hidden_notifications(&mut self, patterns: &[String]) {
-        if self.hidden_notifications != patterns {
-            if self.pending_anchor.is_none() {
-                self.pending_anchor = self.current_anchor();
-            }
-            self.hidden_notifications.clear();
-            self.hidden_notifications.extend_from_slice(patterns);
-            self.layout_dirty = true;
         }
     }
 
@@ -1713,29 +1728,6 @@ impl PrivateFeedback {
                 separated,
             });
         }
-        self.layout_dirty = true;
-    }
-    fn push_operation_message(
-        &mut self,
-        kind: OutputKind,
-        text: &str,
-        notification_kind: &'static str,
-    ) {
-        if text.is_empty() {
-            return;
-        }
-        let line_kind = match kind {
-            OutputKind::Content => LineKind::Text,
-            OutputKind::Notice => LineKind::Notice,
-            OutputKind::Error => LineKind::Error,
-        };
-        if self.pending_anchor.is_none() {
-            self.pending_anchor = self.current_anchor();
-        }
-        self.operation_messages.push(PrivateOperationMessage {
-            kind: notification_kind,
-            output: styled_plain_text(text, line_kind.style()),
-        });
         self.layout_dirty = true;
     }
 
@@ -1801,19 +1793,6 @@ impl PrivateFeedback {
                         }),
                 );
             }
-            for (index, message) in self.operation_messages.iter().enumerate() {
-                if notification_is_hidden(&self.hidden_notifications, message.kind) {
-                    continue;
-                }
-                self.rows.extend(
-                    wrap_private_text(&message.output.text, width)
-                        .into_iter()
-                        .map(|range| PrivateFeedbackRow {
-                            source: PrivateFeedbackSource::OperationMessage(index),
-                            range,
-                        }),
-                );
-            }
             self.width = width;
             self.layout_dirty = false;
             if let Some(anchor) = anchor {
@@ -1853,7 +1832,6 @@ fn private_feedback_source_order(source: PrivateFeedbackSource) -> (u8, usize) {
     match source {
         PrivateFeedbackSource::Result => (0, 0),
         PrivateFeedbackSource::Notice(index) => (1, index),
-        PrivateFeedbackSource::OperationMessage(index) => (2, index),
     }
 }
 
@@ -3393,10 +3371,75 @@ fn root_input_anchors(
     anchors
 }
 
+struct RootRetryTarget {
+    root: TurnDisplayAnchor,
+    attempt_turn_id: TurnId,
+}
+
+fn validated_root_retries(
+    session_id: &SessionId,
+    roots: &HashMap<String, TurnDisplayAnchor>,
+    root_retries: &[rcode_protocol::SessionReplayRootRetry],
+) -> HashMap<String, RootRetryTarget> {
+    let mut proposed = Vec::new();
+    for link in root_retries {
+        if link.original_record_id.is_empty()
+            || link.attempt_record_id.is_empty()
+            || link.attempt_turn_id.0.is_empty()
+        {
+            continue;
+        }
+        let Some(root) = roots.get(&link.original_record_id) else {
+            continue;
+        };
+        if !valid_root_input_anchor(root, session_id)
+            || link.attempt_record_id == link.original_record_id
+            || roots.contains_key(&link.attempt_record_id)
+        {
+            continue;
+        }
+        if roots.values().any(|existing| {
+            existing.agent_id == root.agent_id && existing.turn_id == link.attempt_turn_id
+        }) {
+            continue;
+        }
+        proposed.push((link, root.clone()));
+    }
+    let mut record_counts = HashMap::<String, usize>::new();
+    let mut turn_counts = HashMap::<(String, String), usize>::new();
+    for (link, root) in &proposed {
+        *record_counts
+            .entry(link.attempt_record_id.clone())
+            .or_default() += 1;
+        *turn_counts
+            .entry((root.agent_id.0.clone(), link.attempt_turn_id.0.clone()))
+            .or_default() += 1;
+    }
+    proposed
+        .into_iter()
+        .filter_map(|(link, root)| {
+            if record_counts.get(&link.attempt_record_id) != Some(&1)
+                || turn_counts.get(&(root.agent_id.0.clone(), link.attempt_turn_id.0.clone()))
+                    != Some(&1)
+            {
+                return None;
+            }
+            Some((
+                link.attempt_record_id.clone(),
+                RootRetryTarget {
+                    root,
+                    attempt_turn_id: link.attempt_turn_id.clone(),
+                },
+            ))
+        })
+        .collect()
+}
+
 fn unique_root_final_anchors(
     session_id: &SessionId,
     messages: &[rcode_protocol::DialogMessage],
     roots: &HashMap<String, TurnDisplayAnchor>,
+    root_retries: &[rcode_protocol::SessionReplayRootRetry],
 ) -> HashMap<usize, TurnDisplayAnchor> {
     let mut input_positions = HashMap::new();
     for (index, message) in messages.iter().enumerate() {
@@ -3412,6 +3455,7 @@ fn unique_root_final_anchors(
             input_positions.entry(anchor.record_id).or_insert(index);
         }
     }
+    let retry_targets = validated_root_retries(session_id, roots, root_retries);
 
     let mut candidates = Vec::new();
     let mut counts = HashMap::<String, usize>::new();
@@ -3425,19 +3469,27 @@ fn unique_root_final_anchors(
         let Some(anchor) = message.turn_display_anchor() else {
             continue;
         };
-        let Some(input_index) = input_positions.get(&anchor.record_id) else {
-            continue;
-        };
-        if !valid_root_final_anchor(&anchor, session_id)
-            || !roots.contains_key(&anchor.record_id)
-        {
+        let (input_index, root, expected_turn) =
+            if let Some(target) = retry_targets.get(&anchor.record_id) {
+                let Some(&input_index) = input_positions.get(&target.root.record_id) else {
+                    continue;
+                };
+                (input_index, &target.root, &target.attempt_turn_id)
+            } else if let Some(root) = roots.get(&anchor.record_id) {
+                let Some(&input_index) = input_positions.get(&anchor.record_id) else {
+                    continue;
+                };
+                (input_index, root, &root.turn_id)
+            } else {
+                continue;
+            };
+        if !valid_root_final_anchor(&anchor, session_id) {
             continue;
         }
         *counts.entry(anchor.record_id.clone()).or_default() += 1;
-        let root = &roots[&anchor.record_id];
-        if *input_index < index
+        if input_index < index
             && anchor.agent_id == root.agent_id
-            && anchor.turn_id == root.turn_id
+            && anchor.turn_id == *expected_turn
         {
             candidates.push((index, anchor));
         }
@@ -3763,6 +3815,7 @@ fn seed_transcript_history(
     prompt: &Arc<StyledText>,
     session_id: &SessionId,
     messages: &[rcode_protocol::DialogMessage],
+    root_retries: &[rcode_protocol::SessionReplayRootRetry],
     highlight: bool,
     show_tool_output: bool,
     templates: &[String],
@@ -3775,6 +3828,7 @@ fn seed_transcript_history(
         prompt,
         session_id,
         messages,
+        root_retries,
         highlight,
         None,
         show_tool_output,
@@ -3790,6 +3844,7 @@ fn seed_transcript_history_with_child_agent(
     prompt: &Arc<StyledText>,
     session_id: &SessionId,
     messages: &[rcode_protocol::DialogMessage],
+    root_retries: &[rcode_protocol::SessionReplayRootRetry],
     highlight: bool,
     child_agent_id: Option<&AgentId>,
     show_tool_output: bool,
@@ -3801,7 +3856,7 @@ fn seed_transcript_history_with_child_agent(
     *history_seeded = true;
     if lines.is_empty() {
         let roots = root_input_anchors(session_id, messages);
-        let root_finals = unique_root_final_anchors(session_id, messages, &roots);
+        let root_finals = unique_root_final_anchors(session_id, messages, &roots, root_retries);
         let mut tool_presentations = ToolPresentation::history(session_id, messages).into_iter();
         for (message_index, message) in messages.iter().enumerate() {
             let final_anchor = root_finals.get(&message_index).cloned().or_else(|| {
@@ -3848,6 +3903,7 @@ fn seed_transcript_history_with_child_agent(
             prompt,
             session_id,
             messages,
+            root_retries,
             highlight,
             child_agent_id,
             show_tool_output,
@@ -4142,6 +4198,9 @@ struct TuiModel {
     filter_anchor: Option<transcript_reading::TranscriptAnchor>,
     tool_spinner_frame: usize,
     tool_spinner_visible: bool,
+    has_rendered: bool,
+    #[cfg(test)]
+    render_count: usize,
 }
 
 impl TuiModel {
@@ -4211,6 +4270,9 @@ impl TuiModel {
             filter_anchor: None,
             tool_spinner_frame: 0,
             tool_spinner_visible: false,
+            has_rendered: false,
+            #[cfg(test)]
+            render_count: 0,
         };
         model.set_config(config, shared, false);
         model.refresh_status_bars();
@@ -4221,8 +4283,13 @@ impl TuiModel {
         config: &CliConfig,
         shared: &SharedFrontendTemplates,
         prompt_explicit: bool,
-    ) -> bool {
+    ) -> (bool, bool) {
+        let transcript_hidden_by_overlay =
+            self.private_feedback.is_some() && self.subagent_inspection.is_none();
+        let mut visual_changed = false;
+        let prompt_changed = self.prompt != config.prompt || self.prompt_explicit != prompt_explicit;
         self.set_prompt(&config.prompt, prompt_explicit);
+        visual_changed |= prompt_changed;
         let hidden_notifications_changed = self.hidden_notifications != config.hidden_notifications;
         let notification_grouping_changed =
             self.notification_grouping != config.notification_grouping;
@@ -4237,15 +4304,13 @@ impl TuiModel {
         if hidden_notifications_changed {
             self.hidden_notifications
                 .clone_from(&config.hidden_notifications);
-            if let Some(feedback) = self.private_feedback.as_mut() {
-                feedback.set_hidden_notifications(&self.hidden_notifications);
-            }
         }
         if notification_grouping_changed {
             self.notification_grouping = config.notification_grouping;
         }
         if hidden_notifications_changed || notification_grouping_changed {
             self.projection.invalidate();
+            visual_changed |= !transcript_hidden_by_overlay;
         }
         let highlight_changed = self.highlight != config.enable_syntax_highlighting;
         self.highlight = config.enable_syntax_highlighting;
@@ -4254,6 +4319,7 @@ impl TuiModel {
         self.show_tool_output = config.show_tool_output;
         if show_tool_output_changed {
             self.refresh_tool_output_blocks();
+            visual_changed |= !transcript_hidden_by_overlay;
         }
         let top_status_bar_changed = self.top_status_bar != shared.top_status_bar;
         if top_status_bar_changed {
@@ -4267,16 +4333,25 @@ impl TuiModel {
         if turn_footer_changed {
             self.turn_footer.clone_from(&shared.turn_footer);
             self.refresh_all_turn_footers();
+            visual_changed |= !transcript_hidden_by_overlay;
         }
-        self.divider_color = validated_divider_color(config);
+        let divider_color = validated_divider_color(config);
+        if self.divider_color != divider_color {
+            self.divider_color = divider_color;
+            visual_changed = true;
+        }
         if self.bindings_source.as_ref() != Some(&config.keybindings) {
             self.bindings_source = Some(config.keybindings.clone());
             self.bindings = ParsedKeybindings::parse(&config.keybindings).unwrap_or_default();
+            visual_changed = true;
         }
         if highlight_changed {
             self.refresh_projection_highlight();
+            visual_changed |= !transcript_hidden_by_overlay;
         }
-        top_status_bar_changed || status_bar_changed
+        let status_bars_changed = top_status_bar_changed || status_bar_changed;
+        visual_changed |= status_bars_changed;
+        (status_bars_changed, visual_changed)
     }
 
 
@@ -4349,7 +4424,8 @@ impl TuiModel {
         }
     }
 
-    fn apply_view(&mut self, view: &UiView<'_>) {
+    fn apply_view(&mut self, view: &UiView<'_>) -> bool {
+        let mut changed = false;
         let history_file_changed = self.history_file != view.config.cli.history_file;
         let mut history = view.history.iter();
         let history_prefix_matches = history
@@ -4370,13 +4446,19 @@ impl TuiModel {
                 .history_index
                 .is_some_and(|index| index >= self.history.len())
         {
+            let had_history_navigation = self.history_index.is_some();
             self.reset_history_navigation();
+            changed |= had_history_navigation;
         }
         if self.completion_specs.as_slice() != view.command_specs {
             self.completion_specs.clear();
             self.completion_specs.extend_from_slice(view.command_specs);
+            changed = true;
         }
-        self.command_inputs = Arc::clone(&view.command_inputs);
+        if !Arc::ptr_eq(&self.command_inputs, &view.command_inputs) {
+            self.command_inputs = Arc::clone(&view.command_inputs);
+            changed = true;
+        }
         if !self
             .registered_caller_spellings
             .eq(view.registered_caller_spellings)
@@ -4384,14 +4466,18 @@ impl TuiModel {
             self.registered_caller_spellings
                 .clone_from(view.registered_caller_spellings);
             self.input_is_caller = self.current_input_is_registered_caller();
+            changed = true;
         }
-        self.completion_context.session_id = view.focused.cloned();
-        self.completion_context.sessions.clear();
+        if self.completion_context.session_id.as_ref() != view.focused {
+            self.completion_context.session_id = view.focused.cloned();
+            changed = true;
+        }
+        let mut completion_sessions = Vec::with_capacity(view.sessions.len());
         for meta in view.sessions {
             let focused = view.focused == Some(&meta.session_id);
             let busy = view.busy.contains(&meta.session_id)
                 || view.active_turns.contains_key(&meta.session_id);
-            self.completion_context.sessions.push(CompletionSession {
+            completion_sessions.push(CompletionSession {
                 id: meta.session_id.clone(),
                 title: meta.title.clone(),
                 directory: meta.directory.clone(),
@@ -4400,7 +4486,7 @@ impl TuiModel {
             });
         }
         let preferred_directory = view.preferred_session_directory;
-        self.completion_context.sessions.sort_by(|left, right| {
+        completion_sessions.sort_by(|left, right| {
             let priority = |session: &CompletionSession| match session.directory.as_deref() {
                 Some(directory) if Some(directory) == preferred_directory => 0,
                 Some(_) => 1,
@@ -4410,26 +4496,38 @@ impl TuiModel {
                 .cmp(&priority(right))
                 .then_with(|| left.id.0.cmp(&right.id.0))
         });
+        if self.completion_context.sessions != completion_sessions {
+            self.completion_context.sessions = completion_sessions;
+            changed = true;
+        }
         let status_items_changed = self.status_items != *view.status_items;
         if status_items_changed {
             self.status_items.clone_from(view.status_items);
         }
-        self.input_blocked = view.focused.map_or(false, |session_id| {
+        let input_blocked = view.focused.map_or(false, |session_id| {
             view.active_turns.contains_key(session_id) || view.busy.contains(session_id)
         });
+        if self.input_blocked != input_blocked {
+            self.input_blocked = input_blocked;
+            changed = true;
+        }
         if self.show_thinking != view.show_thinking {
             self.show_thinking = view.show_thinking;
             self.projection.invalidate();
+            changed = true;
         }
-        let status_bars_changed =
+        let (status_bars_changed, config_changed) =
             self.set_config(&view.config.cli, &view.config.shared, view.prompt_explicit);
+        changed |= config_changed;
         if status_items_changed || status_bars_changed {
             self.refresh_status_bars();
+            changed = true;
         }
         if self.focused_session_id.as_deref()
             != view.focused.map(|session_id| session_id.0.as_str())
         {
             self.focus_session(view.focused);
+            changed = true;
         }
         let model_provider_key = "model.providers";
         let provider_candidates = &view.model_catalog.providers;
@@ -4441,18 +4539,24 @@ impl TuiModel {
                     model_provider_key.to_string(),
                     provider_candidates.clone(),
                 );
+                changed = true;
             }
-        } else if !self.model_catalog.providers.is_empty() {
-            self.completion_context
+        } else if !self.model_catalog.providers.is_empty()
+            && self
+                .completion_context
                 .contextual_candidates
-                .remove(model_provider_key);
+                .remove(model_provider_key)
+                .is_some()
+        {
+            changed = true;
         }
         if !Arc::ptr_eq(&self.model_catalog, &view.model_catalog) {
             self.model_catalog = Arc::clone(&view.model_catalog);
+            changed = true;
         }
-        self.set_tool_summaries(view.tool_summaries);
+        changed |= self.set_tool_summaries(view.tool_summaries);
         if let Some(inspection) = self.subagent_inspection.as_mut() {
-            inspection.sync_display_options(
+            changed |= inspection.sync_display_options(
                 self.highlight,
                 self.show_thinking,
                 self.show_tool_output,
@@ -4461,22 +4565,10 @@ impl TuiModel {
                 &self.turn_footer,
             );
         }
+        changed
     }
     fn set_subagents(&mut self, summaries: &[SubagentSummary]) -> bool {
-        let selected = self
-            .is_subagent_completion_input()
-            .then(|| self.completion_popup())
-            .flatten()
-            .and_then(|popup| {
-                popup
-                    .candidates
-                    .get(self.selected_index)
-                    .map(|candidate| candidate.insert_text.clone())
-            });
-        if self.subagent_summaries.as_slice() != summaries {
-            self.subagent_summaries.clear();
-            self.subagent_summaries.extend_from_slice(summaries);
-        }
+        let summaries_changed = self.subagent_summaries.as_slice() != summaries;
         let inspector_summary_changed = self
             .subagent_inspection
             .as_mut()
@@ -4487,7 +4579,21 @@ impl TuiModel {
                     .map(|summary| inspection.sync_summary(summary))
             })
             .unwrap_or(false);
-
+        if !summaries_changed {
+            return inspector_summary_changed;
+        }
+        let selected = self
+            .is_subagent_completion_input()
+            .then(|| self.completion_popup())
+            .flatten()
+            .and_then(|popup| {
+                popup
+                    .candidates
+                    .get(self.selected_index)
+                    .map(|candidate| candidate.insert_text.clone())
+            });
+        self.subagent_summaries.clear();
+        self.subagent_summaries.extend_from_slice(summaries);
         let candidates = summaries
             .iter()
             .map(|summary| {
@@ -4506,11 +4612,7 @@ impl TuiModel {
                     .as_deref()
                     .and_then(crate::display::single_line_display_text)
                     .unwrap_or_else(|| "subagent".to_string());
-                let status = if summary.running {
-                    "running"
-                } else {
-                    "not running"
-                };
+                let status = crate::display::subagent_status_with_retry(summary);
                 let label = rcode_protocol::completion_id_label(
                     &summary.child_agent_id.0,
                     title.as_deref(),
@@ -4660,7 +4762,7 @@ impl TuiModel {
                 Some(Box::new(|_| {})),
             )
         };
-        let mut feedback = match self.private_feedback.take() {
+        let feedback = match self.private_feedback.take() {
             Some(mut feedback) => {
                 feedback.output = StyledText::default();
                 feedback.rows.clear();
@@ -4674,7 +4776,6 @@ impl TuiModel {
             }
             None => PrivateFeedback::new(StyledText::default(), policy()),
         };
-        feedback.set_hidden_notifications(&self.hidden_notifications);
         self.private_feedback = Some(feedback);
     }
 
@@ -4708,8 +4809,17 @@ impl TuiModel {
         let Some(selected) = self.subagent_inspection.as_ref() else {
             return false;
         };
-        if selected.child_agent_id() != &view.summary.child_agent_id {
+        if selected.child_agent_id() != &view.summary.child_agent_id
+            || selected.matches_view(view)
+        {
             return false;
+        }
+        if selected.has_same_view_content(view) {
+            self.ensure_subagent_feedback();
+            return self
+                .subagent_inspection
+                .as_mut()
+                .is_some_and(|selected| selected.sync_view_summary(view));
         }
         let inspection =
             subagent_inspection::SubagentInspection::new(self, view, self.subagent_inspection.as_ref());
@@ -4851,9 +4961,9 @@ impl TuiModel {
         content: &str,
         stream_chunk: bool,
         notification_kind: &'static str,
-    ) {
+    ) -> bool {
         if content.is_empty() {
-            return;
+            return false;
         }
         let line_kind = match kind {
             OutputKind::Content => LineKind::Text,
@@ -4877,6 +4987,7 @@ impl TuiModel {
                 line.notification_kind = Some(notification_kind);
             }
         }
+        true
     }
 
     fn finish_stream(&mut self) {
@@ -5221,7 +5332,7 @@ impl TuiModel {
         &mut self,
         session_id: &SessionId,
         messages: &[rcode_protocol::DialogMessage],
-    ) {
+    ) -> bool {
         let prompt = Arc::clone(&self.prompt_text);
         let show_tool_output = self.show_tool_output;
         if self.focused_session_id.as_deref() == Some(session_id.0.as_str()) {
@@ -5235,15 +5346,20 @@ impl TuiModel {
                 &prompt,
                 session_id,
                 messages,
+                &[],
                 self.highlight,
                 show_tool_output,
                 &self.turn_footer,
             );
-            if !was_seeded || self.lines.len() != previous_len {
+            let changed = !was_seeded || self.lines.len() != previous_len;
+            if changed {
                 self.projection.invalidate();
             }
+            changed
         } else {
             let transcript = self.session_transcripts.entry(session_id.0.clone()).or_default();
+            let previous_len = transcript.lines.len();
+            let was_seeded = transcript.history_seeded;
             seed_transcript_history(
                 &mut transcript.lines,
                 &mut transcript.stream_open,
@@ -5252,10 +5368,12 @@ impl TuiModel {
                 &prompt,
                 session_id,
                 messages,
+                &[],
                 self.highlight,
                 show_tool_output,
                 &self.turn_footer,
             );
+            !was_seeded || transcript.lines.len() != previous_len
         }
     }
 
@@ -5278,6 +5396,7 @@ impl TuiModel {
                 &prompt,
                 session_id,
                 root_messages,
+                &replay.root_retries,
                 self.highlight,
                 show_tool_output,
                 &self.turn_footer,
@@ -5290,6 +5409,7 @@ impl TuiModel {
                 &self.streams,
                 session_id,
                 root_messages,
+                &replay.root_retries,
             )
         } else {
             let transcript = self.session_transcripts.entry(session_id.0.clone()).or_default();
@@ -5301,6 +5421,7 @@ impl TuiModel {
                 &prompt,
                 session_id,
                 root_messages,
+                &replay.root_retries,
                 self.highlight,
                 show_tool_output,
                 &self.turn_footer,
@@ -5310,6 +5431,7 @@ impl TuiModel {
                 &transcript.streams,
                 session_id,
                 root_messages,
+                &replay.root_retries,
             )
         }
     }
@@ -5362,16 +5484,19 @@ impl TuiModel {
         &mut self,
         session_id: &SessionId,
         metrics: Vec<TurnMetricsView>,
-    ) {
+    ) -> bool {
         if self.focused_session_id.as_deref() == Some(session_id.0.as_str()) {
-            hydrate_metrics_in(
+            let changed = hydrate_metrics_in(
                 &self.lines,
                 &mut self.streams,
                 session_id,
                 &metrics,
                 &self.turn_footer,
             );
-            self.projection.invalidate();
+            if changed {
+                self.projection.invalidate();
+            }
+            changed
         } else if let Some(transcript) = self.session_transcripts.get_mut(&session_id.0) {
             hydrate_metrics_in(
                 &transcript.lines,
@@ -5379,7 +5504,9 @@ impl TuiModel {
                 session_id,
                 &metrics,
                 &self.turn_footer,
-            );
+            )
+        } else {
+            false
         }
     }
 
@@ -5387,17 +5514,19 @@ impl TuiModel {
         &mut self,
         session_id: &SessionId,
         presentations: &[ToolPresentation],
-    ) {
+    ) -> bool {
         if self.focused_session_id.as_deref() == Some(session_id.0.as_str()) {
-            if hydrate_tool_intervals_in(
+            let changed = hydrate_tool_intervals_in(
                 &self.lines,
                 &mut self.streams,
                 session_id,
                 presentations,
                 &self.turn_footer,
-            ) {
+            );
+            if changed {
                 self.projection.invalidate();
             }
+            changed
         } else if let Some(transcript) = self.session_transcripts.get_mut(&session_id.0) {
             hydrate_tool_intervals_in(
                 &transcript.lines,
@@ -5405,7 +5534,9 @@ impl TuiModel {
                 session_id,
                 presentations,
                 &self.turn_footer,
-            );
+            )
+        } else {
+            false
         }
     }
 
@@ -6173,6 +6304,18 @@ impl TuiModel {
         input
     }
 
+    fn transcript_overlay_clear(&self) -> bool {
+        self.private_feedback.is_none()
+            && self.subagent_inspection.is_none()
+            && self.tool_overlay.is_none()
+    }
+
+    fn route_is_focused(&self, session_id: Option<&SessionId>) -> bool {
+        session_id.is_none()
+            || session_id.map(|session_id| session_id.0.as_str())
+                == self.focused_session_id.as_deref()
+    }
+
     fn echo_submitted(&mut self, line: &str) {
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -6204,9 +6347,7 @@ impl TuiModel {
     fn show_overlay(&mut self, output: StyledText, policy: OverlayPolicy) {
         self.subagent_inspection = None;
         self.tool_overlay = None;
-        let mut feedback = PrivateFeedback::new(output, policy);
-        feedback.set_hidden_notifications(&self.hidden_notifications);
-        self.private_feedback = Some(feedback);
+        self.private_feedback = Some(PrivateFeedback::new(output, policy));
     }
 
     fn show_overlay_notice(
@@ -6235,7 +6376,6 @@ impl TuiModel {
         );
         let mut feedback = PrivateFeedback::new(output, policy);
         feedback.header = header;
-        feedback.set_hidden_notifications(&self.hidden_notifications);
         self.private_feedback = Some(feedback);
         true
     }
@@ -6487,6 +6627,10 @@ impl TuiModel {
     }
 
     fn render(&mut self, frame: &mut Frame) {
+        #[cfg(test)]
+        {
+            self.render_count += 1;
+        }
         let area = frame.area();
         self.tool_spinner_visible = false;
         self.viewport_width = usize::from(area.width);
@@ -6989,9 +7133,6 @@ impl TuiModel {
                             PrivateFeedbackSource::Notice(index) => {
                                 &feedback.notices[index].output
                             }
-                            PrivateFeedbackSource::OperationMessage(index) => {
-                                &feedback.operation_messages[index].output
-                            }
                         };
                         private_feedback_line(output, &row.range)
                     })
@@ -7126,9 +7267,6 @@ impl TuiModel {
                     let output = match row.source {
                         PrivateFeedbackSource::Result => &feedback.output,
                         PrivateFeedbackSource::Notice(index) => &feedback.notices[index].output,
-                        PrivateFeedbackSource::OperationMessage(index) => {
-                            &feedback.operation_messages[index].output
-                        }
                     };
                     private_feedback_line(output, &row.range)
                 })
@@ -7600,7 +7738,11 @@ impl<B: Backend + Send> TuiSurface<B> {
     fn draw_io(&mut self) -> std::io::Result<()> {
         let terminal = &mut self.terminal;
         let model = &mut self.model;
-        terminal.draw(|frame| model.render(frame)).map(|_| ())
+        let result = terminal.draw(|frame| model.render(frame)).map(|_| ());
+        if result.is_ok() {
+            self.model.has_rendered = true;
+        }
+        result
     }
 }
 
@@ -7620,7 +7762,11 @@ impl<B: Backend + Send> Surface for TuiSurface<B> {
     }
     fn echo_submitted(&mut self, input: &str) -> std::io::Result<()> {
         self.model.echo_submitted(input);
-        self.draw_io()
+        if self.model.transcript_overlay_clear() {
+            self.draw_io()
+        } else {
+            Ok(())
+        }
     }
 
 
@@ -7661,6 +7807,16 @@ impl<B: Backend + Send> Surface for TuiSurface<B> {
         }
     }
 
+    fn refresh_subagent(&mut self, children: &[SubagentSummary], view: Option<&SubagentView>) {
+        let mut changed = self.model.set_subagents(children);
+        if let Some(view) = view {
+            changed |= self.model.show_subagent(view);
+        }
+        if changed {
+            let _ = self.draw_io();
+        }
+    }
+
     fn close_subagent(&mut self) {
         if self.model.close_subagent() {
             let _ = self.draw_io();
@@ -7674,7 +7830,10 @@ impl<B: Backend + Send> Surface for TuiSurface<B> {
         stream_chunk: bool,
     ) -> CoreResult<()> {
         self.model.push(kind, content, stream_chunk);
-        self.draw()
+        if self.model.transcript_overlay_clear() {
+            self.draw()?;
+        }
+        Ok(())
     }
 
     async fn write_operation(
@@ -7684,14 +7843,13 @@ impl<B: Backend + Send> Surface for TuiSurface<B> {
         stream_chunk: bool,
         notification_kind: &'static str,
     ) -> CoreResult<()> {
-        self.model
+        let pushed = self
+            .model
             .push_operation(kind, content, stream_chunk, notification_kind);
-        if !stream_chunk && kind != OutputKind::Content {
-            if let Some(feedback) = self.model.private_feedback.as_mut() {
-                feedback.push_operation_message(kind, content, notification_kind);
-            }
+        if pushed && self.model.transcript_overlay_clear() {
+            self.draw()?;
         }
-        self.draw()
+        Ok(())
     }
 
     async fn write_private(&mut self, text: &str) -> CoreResult<()> {
@@ -7716,7 +7874,10 @@ impl<B: Backend + Send> Surface for TuiSurface<B> {
         let Some(presentation) = output.presentation.as_ref() else {
             self.model
                 .push_for_session(session_id, OutputKind::Notice, &output.content, false);
-            return self.draw();
+            if self.model.transcript_overlay_clear() && self.model.route_is_focused(session_id) {
+                self.draw()?;
+            }
+            return Ok(());
         };
         match &presentation.target {
             PresentationTarget::Message => {
@@ -7724,7 +7885,10 @@ impl<B: Backend + Send> Surface for TuiSurface<B> {
                     session_id,
                     Arc::new(parse_presentation(&presentation.template)),
                 );
-                self.draw()
+                if self.model.transcript_overlay_clear() && self.model.route_is_focused(session_id) {
+                    self.draw()?;
+                }
+                Ok(())
             }
             PresentationTarget::Popup => {
                 if session_id.is_some_and(|session_id| {
@@ -7748,7 +7912,10 @@ impl<B: Backend + Send> Surface for TuiSurface<B> {
     ) -> CoreResult<()> {
         self.model
             .push_for_session(session_id, kind, content, stream_chunk);
-        self.draw()
+        if self.model.transcript_overlay_clear() && self.model.route_is_focused(session_id) {
+            self.draw()?;
+        }
+        Ok(())
     }
 
     async fn write_session_turn(
@@ -7760,7 +7927,10 @@ impl<B: Backend + Send> Surface for TuiSurface<B> {
         stream_chunk: bool,
     ) -> CoreResult<()> {
         self.model.push_turn_for_session(session_id, turn_id, kind, content, stream_chunk);
-        self.draw()
+        if self.model.transcript_overlay_clear() && self.model.route_is_focused(session_id) {
+            self.draw()?;
+        }
+        Ok(())
     }
 
     async fn write_answer(
@@ -7770,6 +7940,12 @@ impl<B: Backend + Send> Surface for TuiSurface<B> {
         content: &str,
         stream_chunk: bool,
     ) -> CoreResult<Option<AnswerOutputHandle>> {
+        let focused_touched = if destination != Some(&origin.session_id) {
+            self.model.route_is_focused(destination)
+        } else {
+            self.model.focused_session_id.as_deref() == Some(origin.session_id.0.as_str())
+        };
+        let visible = focused_touched && self.model.transcript_overlay_clear();
         let handle = self
             .model
             .write_answer(origin, destination, content, stream_chunk)
@@ -7778,7 +7954,9 @@ impl<B: Backend + Send> Surface for TuiSurface<B> {
                 transcript_id,
                 block_id,
             });
-        self.draw()?;
+        if visible {
+            self.draw()?;
+        }
         Ok(handle)
     }
     async fn reconcile_answer_stream(
@@ -7815,12 +7993,18 @@ impl<B: Backend + Send> Surface for TuiSurface<B> {
         presentation: &ToolPresentation,
         show_tool_output: bool,
     ) -> CoreResult<()> {
-        self.model.write_tool_presentation(
+        let changed = self.model.write_tool_presentation(
             session_id,
             presentation,
             show_tool_output,
         );
-        self.draw()
+        if changed
+            && self.model.transcript_overlay_clear()
+            && self.model.route_is_focused(session_id)
+        {
+            self.draw()?;
+        }
+        Ok(())
     }
 
     async fn show_tool_list(&mut self, rows: &[ToolPresentation]) -> CoreResult<()> {
@@ -7834,9 +8018,15 @@ impl<B: Backend + Send> Surface for TuiSurface<B> {
     }
 
     async fn write_thinking(&mut self, event: &LlmThinkingChunkEvent) -> CoreResult<()> {
+        let visible = !event.delta.is_empty()
+            && self.model.transcript_overlay_clear()
+            && self.model.focused_session_id.as_deref() == Some(event.session_id.0.as_str());
         self.model
             .push_thinking_for_session(&event.session_id, &event.turn_id, &event.delta);
-        self.draw()
+        if visible {
+            self.draw()?;
+        }
+        Ok(())
     }
 
     async fn seed_session_history(
@@ -7844,8 +8034,14 @@ impl<B: Backend + Send> Surface for TuiSurface<B> {
         session_id: &SessionId,
         messages: &[rcode_protocol::DialogMessage],
     ) -> CoreResult<()> {
-        self.model.seed_session_history(session_id, messages);
-        self.draw()
+        let changed = self.model.seed_session_history(session_id, messages);
+        if changed
+            && self.model.transcript_overlay_clear()
+            && self.model.focused_session_id.as_deref() == Some(session_id.0.as_str())
+        {
+            self.draw()?;
+        }
+        Ok(())
     }
 
     async fn seed_session_replay(
@@ -7854,7 +8050,11 @@ impl<B: Backend + Send> Surface for TuiSurface<B> {
         replay: SessionReplay,
     ) -> CoreResult<Vec<String>> {
         let record_ids = self.model.seed_session_replay(session_id, replay);
-        self.draw()?;
+        if self.model.transcript_overlay_clear()
+            && self.model.focused_session_id.as_deref() == Some(session_id.0.as_str())
+        {
+            self.draw()?;
+        }
         Ok(record_ids)
     }
 
@@ -7863,8 +8063,16 @@ impl<B: Backend + Send> Surface for TuiSurface<B> {
         session_id: &SessionId,
         metrics: Vec<TurnMetricsView>,
     ) -> CoreResult<()> {
-        self.model.hydrate_turn_footer_metrics(session_id, metrics);
-        self.draw()
+        let changed = self
+            .model
+            .hydrate_turn_footer_metrics(session_id, metrics);
+        if changed
+            && self.model.transcript_overlay_clear()
+            && self.model.focused_session_id.as_deref() == Some(session_id.0.as_str())
+        {
+            self.draw()?;
+        }
+        Ok(())
     }
 
     async fn hydrate_tool_interval_presentations(
@@ -7872,9 +8080,16 @@ impl<B: Backend + Send> Surface for TuiSurface<B> {
         session_id: &SessionId,
         presentations: &[ToolPresentation],
     ) -> CoreResult<()> {
-        self.model
+        let changed = self
+            .model
             .hydrate_tool_interval_presentations(session_id, presentations);
-        self.draw()
+        if changed
+            && self.model.transcript_overlay_clear()
+            && self.model.focused_session_id.as_deref() == Some(session_id.0.as_str())
+        {
+            self.draw()?;
+        }
+        Ok(())
     }
 
 
@@ -7901,8 +8116,16 @@ impl<B: Backend + Send> Surface for TuiSurface<B> {
         origin: &AnswerOrigin,
         destination: Option<&SessionId>,
     ) -> CoreResult<()> {
+        let focused_touched = self.model.focused_session_id.as_deref()
+            == Some(origin.session_id.0.as_str())
+            || (destination != Some(&origin.session_id)
+                && self.model.route_is_focused(destination));
+        let visible = focused_touched && self.model.transcript_overlay_clear();
         self.model.finish_answer_stream(origin, destination);
-        self.draw()
+        if visible {
+            self.draw()?;
+        }
+        Ok(())
     }
 
     async fn finish_turn_stream(
@@ -7918,14 +8141,23 @@ impl<B: Backend + Send> Surface for TuiSurface<B> {
         &mut self,
         session_id: Option<&SessionId>,
     ) -> CoreResult<()> {
+        let visible =
+            self.model.transcript_overlay_clear() && self.model.route_is_focused(session_id);
         self.model.finish_session_block(session_id);
-        self.draw()
+        if visible {
+            self.draw()?;
+        }
+        Ok(())
     }
 
     async fn show_prompt(&mut self, prompt: &str) -> CoreResult<()> {
         let prompt_explicit = self.model.prompt_explicit;
+        let changed = self.model.prompt != prompt;
         self.model.set_prompt(prompt, prompt_explicit);
-        self.draw()
+        if changed && self.model.transcript_overlay_clear() {
+            self.draw()?;
+        }
+        Ok(())
     }
 
     fn set_input_preview_generation(&mut self, generation: Option<u64>) {
@@ -8000,8 +8232,11 @@ impl<B: Backend + Send> Surface for TuiSurface<B> {
             }
             self.mouse_capture_enabled = mouse_capture_enabled;
         }
-        self.model.apply_view(view);
-        self.draw()
+        let changed = self.model.apply_view(view) || !self.model.has_rendered;
+        if changed {
+            self.draw()?;
+        }
+        Ok(())
     }
 }
 
@@ -9942,6 +10177,7 @@ mod tests {
                     anchor: nested_child.clone(),
                 },
             ],
+            root_retries: Vec::new(),
         };
         let mut model = TuiModel::new_with_templates(&config, &shared);
         model.focus_session(Some(&session_id));
@@ -10163,6 +10399,7 @@ mod tests {
                 content: "nested child reply".to_string(),
                 anchor: nested_child.clone(),
             }],
+            root_retries: Vec::new(),
         };
         let mut model = TuiModel::new_with_templates(&config, &shared);
         model.focus_session(Some(&session_id));
@@ -10375,6 +10612,38 @@ mod tests {
             transcript_text(&model, 18),
             vec!["answer", "", "out 7 · 1 s", ""]
         );
+        let styles = transcript_styles(&model);
+        let footer_styles = styles
+            .iter()
+            .find(|row| {
+                row.iter().map(|(text, _)| text.as_str()).collect::<String>().starts_with("out 7")
+            })
+            .expect("unstyled footer style row is projected");
+        assert!(
+            footer_styles
+                .iter()
+                .all(|(_, style)| style.fg == Some(Color::Indexed(103))),
+            "unstyled footer spans use ANSI index 103: {footer_styles:?}"
+        );
+        let explicit_footer = format_turn_footer(
+            &footer_metrics(&anchor, 7),
+            &["{#FF0000}explicit {turn_output_tokens}{reset} plain".to_string()],
+        )
+        .expect("explicit footer template renders");
+        let spans = explicit_footer.spans().collect::<Vec<_>>();
+        assert!(
+            spans.iter().any(|span| {
+                span.content.as_ref().contains("explicit")
+                    && span.style.fg == Some(Color::Rgb(255, 0, 0))
+            }),
+            "explicit footer style is preserved: {spans:?}"
+        );
+        assert!(
+            spans.iter().any(|span| {
+                span.content.as_ref().contains("plain") && span.style.fg.is_none()
+            }),
+            "explicit reset clears the base footer color: {spans:?}"
+        );
         let unmeasured_buffer = render_buffer_at(&mut model, 18, 12);
         for (row, expected) in ["answer", "", "out 7 · 1 s", ""].into_iter().enumerate() {
             assert_eq!(
@@ -10537,6 +10806,7 @@ mod tests {
             SessionReplay {
                 root_messages,
                 child_replies: Vec::new(),
+                root_retries: Vec::new(),
             },
         );
         assert!(retained_ids.len() < 700);
@@ -11072,6 +11342,7 @@ mod tests {
                     ),
                 ],
                 child_replies: Vec::new(),
+                root_retries: Vec::new(),
             },
         );
         assert_eq!(retained_ids, vec!["root-record"]);
@@ -11147,6 +11418,117 @@ mod tests {
     }
 
     #[test]
+    fn replay_root_retry_uses_attempt_anchor_metrics_and_keeps_child_history_out() {
+        let config = CliConfig::default();
+        let mut shared = SharedFrontendTemplates::default();
+        shared.top_status_bar.clear();
+        shared.status_bar.clear();
+        shared.turn_footer = vec!["out {turn_output_tokens}".to_string()];
+        let session_id = SessionId::new("retry-replay-session");
+        let root_agent = AgentId::new("retry-replay-root");
+        let root_turn = TurnId::new("retry-replay-root-turn");
+        let attempt_turn = TurnId::new("retry-replay-attempt-turn");
+        let root_input = root_anchor(
+            &session_id,
+            &root_agent,
+            &root_turn,
+            "retry-original-record",
+            TurnDisplayAnchorKind::ExecutionInput,
+        );
+        let retry_final = root_anchor(
+            &session_id,
+            &root_agent,
+            &attempt_turn,
+            "retry-attempt-record",
+            TurnDisplayAnchorKind::FinalReply,
+        );
+        let retry_tool = footer_tool_presentation(
+            &session_id,
+            &root_agent,
+            &attempt_turn,
+            "retry-exec",
+            "retry-call",
+            "Retry tool",
+            "retry-tool",
+            ToolPresentationStatus::Succeeded,
+            1,
+        );
+        let mut retry_tool_message = rcode_protocol::DialogMessage {
+            role: rcode_protocol::Role::Tool,
+            content: "retry tool result".to_string(),
+            tool_calls: Vec::new(),
+            tool_call_id: Some("retry-call".to_string()),
+            timestamp_ms: 1,
+            extra: serde_json::Map::new(),
+        };
+        retry_tool.write_metadata(&mut retry_tool_message);
+        let child_reply = SessionReplayChildReply {
+            content: "child retry history must stay out".to_string(),
+            anchor: child_anchor(
+                &session_id,
+                &AgentId::new("retry-child"),
+                &TurnId::new("retry-child-turn"),
+                "retry-child-record",
+                &retry_final.record_id,
+                &root_agent,
+                1,
+            ),
+        };
+        let replay = SessionReplay {
+            root_messages: vec![
+                replay_message(
+                    rcode_protocol::Role::User,
+                    "retry prompt",
+                    Some(root_input.clone()),
+                ),
+                retry_tool_message,
+                replay_message(
+                    rcode_protocol::Role::Assistant,
+                    "retry final answer",
+                    Some(retry_final.clone()),
+                ),
+            ],
+            child_replies: vec![child_reply],
+            root_retries: vec![rcode_protocol::SessionReplayRootRetry {
+                original_record_id: root_input.record_id.clone(),
+                attempt_record_id: retry_final.record_id.clone(),
+                attempt_turn_id: attempt_turn.clone(),
+            }],
+        };
+        let mut model = TuiModel::new_with_templates(&config, &shared);
+        model.focus_session(Some(&session_id));
+        let retained = model.seed_session_replay(&session_id, replay);
+        assert_eq!(retained, vec![retry_final.record_id.clone()]);
+        let transcript = transcript_text(&model, 80);
+        assert!(transcript.iter().any(|line| line.contains("retry final answer")));
+        assert!(transcript
+            .iter()
+            .any(|line| line == "✓ Retry tool · retry-tool · succeeded"));
+        assert!(!transcript
+            .iter()
+            .any(|line| line.contains("child retry history must stay out")));
+
+        model.hydrate_turn_footer_metrics(
+            &session_id,
+            vec![
+                footer_metrics(&retry_final, 77),
+                interval_metrics(
+                    &retry_final.record_id,
+                    None,
+                    &root_agent,
+                    &attempt_turn,
+                    vec![turn_interval(&retry_final.record_id, 0, Some("retry-exec"), 33, 400)],
+                    99,
+                ),
+            ],
+        );
+        let projected = transcript_text(&model, 80);
+        assert!(projected.iter().any(|line| line == "out 77"), "{projected:?}");
+        assert!(projected.iter().any(|line| line == "out 33"), "{projected:?}");
+        assert!(!projected.iter().any(|line| line == "out 99"), "{projected:?}");
+    }
+
+    #[test]
     fn replay_retains_tool_execution_record_ids_without_final_anchor() {
         let config = CliConfig::default();
         let mut shared = SharedFrontendTemplates::default();
@@ -11189,6 +11571,7 @@ mod tests {
                 tool_message.clone(),
             ],
             child_replies: Vec::new(),
+            root_retries: Vec::new(),
         };
         let mut model = TuiModel::new_with_templates(&config, &shared);
         model.focus_session(Some(&session_id));
@@ -11230,6 +11613,7 @@ mod tests {
             SessionReplay {
                 root_messages: vec![tool_message],
                 child_replies: Vec::new(),
+                root_retries: Vec::new(),
             },
         );
         assert!(retained_without_anchor.is_empty());
@@ -13337,6 +13721,7 @@ mod tests {
                 durable_tool_message,
             ],
             child_replies: Vec::new(),
+            root_retries: Vec::new(),
         };
         let mut live_shared = durable_shared.clone();
         live_shared.revision = 2;

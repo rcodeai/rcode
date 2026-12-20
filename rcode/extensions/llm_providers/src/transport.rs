@@ -13,6 +13,7 @@ pub(crate) use model_listing::test_support as model_listing_test_support;
 
 use crate::config::{ApiKeySource, EnvSource, PromptCacheConfig, ProviderSettings};
 use crate::native_scope::NativeKey;
+use crate::sse::RequestDeadline;
 use crate::{external, now_ms};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT};
 use reqwest::{Client, Method, Response, StatusCode, Url};
@@ -710,8 +711,8 @@ impl WireClient {
     /// Opens a successful streaming response, retrying only before any event is consumed.
     ///
     /// The effective timeout bounds connection establishment, retries/backoff, and header
-    /// acquisition; `effective_timeout_ms` supplies the same duration for the caller's SSE
-    /// per-read idle timeout. Automatic native identity disables redirects on every attempt.
+    /// acquisition; the returned deadline continues through the first nonempty body bytes.
+    /// Automatic native identity disables redirects on every attempt.
     pub(crate) async fn send_stream_with_redirect_mode(
         &self,
         credential: &DispatchCredential,
@@ -721,10 +722,18 @@ impl WireClient {
         body: &Value,
         operation: &'static str,
         redirect_mode: RedirectMode,
-    ) -> CoreResult<(Response, Instant)> {
+    ) -> CoreResult<(Response, Instant, Option<RequestDeadline>)> {
         let timeout_ms = self.effective_timeout_ms(req);
         let max_retries = self.effective_retries(req);
         let operation_started = tokio::time::Instant::now();
+        let request_deadline = timeout_ms.and_then(|ms| {
+            operation_started
+                .checked_add(Duration::from_millis(ms))
+                .map(|at| RequestDeadline {
+                    at,
+                    timeout_ms: ms,
+                })
+        });
         let result = self
             .with_deadline("stream", timeout_ms, async {
                 let mut retries = 0;
@@ -759,7 +768,7 @@ impl WireClient {
             })
             .await?;
         match result {
-            Ok(response) => Ok(response),
+            Ok((response, dispatched_at)) => Ok((response, dispatched_at, request_deadline)),
             Err(failure) => Err(
                 self.failure_error(scope, failure, req, body, timeout_ms, operation_started)
                     .await,
@@ -774,6 +783,17 @@ impl WireClient {
             Some(0) => None,
             Some(ms) => Some(ms),
             None => self.default_timeout_ms.filter(|ms| *ms > 0),
+        }
+    }
+
+    /// Resolves the independent streaming idle deadline after the first nonempty body bytes:
+    /// `None` inherits the effective request deadline, `Some(0)` disables it, and positive
+    /// values override it.
+    pub(crate) fn effective_streaming_timeout_ms(&self, req: &LlmRequest) -> Option<u64> {
+        match req.streaming_timeout_ms {
+            Some(0) => None,
+            Some(ms) => Some(ms),
+            None => self.effective_timeout_ms(req),
         }
     }
 
@@ -2286,6 +2306,7 @@ mod prompt_cache_tests {
             temperature: None,
             max_tokens: None,
             timeout_ms: Some(5_000),
+            streaming_timeout_ms: None,
             max_retries: Some(0),
             extra: Map::new(),
         }
@@ -2887,7 +2908,7 @@ mod prompt_cache_tests {
 
         let failed_attempt_before_response = failure_ready.await.expect("first request reached server");
         continue_failure.send(()).expect("release first response");
-        let (response, dispatched_at) = send
+        let (response, dispatched_at, _) = send
             .await
             .expect("stream request task")
             .expect("retry succeeds");
@@ -2942,7 +2963,7 @@ mod prompt_cache_tests {
         let (base_url, server) = redirect_server(2, true).await;
         let wire = loopback_wire(&base_url);
         let scope = Scope::new_root(ConfigDocument::new());
-        let (response, _) = wire
+        let (response, _, _) = wire
             .send_stream_with_redirect_mode(
                 &dispatch(&wire),
                 false,
@@ -3000,7 +3021,7 @@ mod prompt_cache_tests {
         let (base_url, server) = redirect_server(1, false).await;
         let wire = loopback_wire(&base_url);
         let scope = Scope::new_root(ConfigDocument::new());
-        let (response, _) = wire
+        let (response, _, _) = wire
             .send_stream_with_redirect_mode(
                 &dispatch(&wire),
                 false,
@@ -3021,7 +3042,7 @@ mod prompt_cache_tests {
         let (base_url, server) = same_url_303_server().await;
         let wire = loopback_wire(&base_url);
         let scope = Scope::new_root(ConfigDocument::new());
-        let (response, _) = wire
+        let (response, _, _) = wire
             .send_stream_with_redirect_mode(
                 &dispatch(&wire),
                 false,

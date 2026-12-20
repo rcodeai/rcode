@@ -49,6 +49,7 @@ fn child_recovery() -> AgentRecovery {
             temperature: Some(FiniteTemperature::new(0.25).expect("finite temperature")),
             max_tokens: Some(2048),
             request_timeout_ms: 45_000,
+            streaming_timeout_ms: Some(90_000),
             max_retries: 3,
             tool_batch_timeout_ms: 90_000,
         },
@@ -100,6 +101,7 @@ fn child_recovery() -> AgentRecovery {
             block_reason: None,
             provenance: None,
         },
+        retry_links: Vec::new(),
         terminal_outcome: None,
     }
 }
@@ -251,6 +253,128 @@ fn agent_recovery_settings_require_persisted_effective_limits() {
         serde_json::from_value::<AgentRecovery>(legacy).is_err(),
         "records without effective batch limits fail closed"
     );
+}
+
+#[test]
+fn recovery_streaming_timeout_and_retry_links_are_backward_compatible_and_validated() {
+    let recovery = child_recovery();
+    let encoded = serde_json::to_value(&recovery).expect("serialize recovery");
+    assert_eq!(encoded["settings"]["streaming_timeout_ms"], json!(90_000));
+    assert!(
+        encoded.get("retry_links").is_none(),
+        "empty retry links are omitted"
+    );
+
+    let mut legacy = encoded.clone();
+    legacy["settings"]
+        .as_object_mut()
+        .expect("settings object")
+        .remove("streaming_timeout_ms");
+    legacy
+        .as_object_mut()
+        .expect("recovery object")
+        .remove("retry_links");
+    let decoded: AgentRecovery =
+        serde_json::from_value(legacy).expect("legacy recovery without new fields decodes");
+    assert_eq!(decoded.settings.streaming_timeout_ms, None);
+    assert!(decoded.retry_links.is_empty());
+    decoded
+        .validate()
+        .expect("legacy record inherits its recorded request timeout");
+    let reencoded = serde_json::to_value(&decoded).expect("serialize legacy recovery");
+    assert!(reencoded["settings"].get("streaming_timeout_ms").is_none());
+    assert!(reencoded.get("retry_links").is_none());
+
+    let mut invalid_streaming = child_recovery();
+    invalid_streaming.settings.streaming_timeout_ms = Some(99);
+    assert!(invalid_streaming.validate().is_err());
+    invalid_streaming.settings.streaming_timeout_ms = Some(100);
+    invalid_streaming
+        .validate()
+        .expect("minimum persisted streaming timeout is valid");
+
+    let anchor = child_anchor(&SessionId::new("session-1"), &AgentId::new("agent-child"));
+    let link = AgentRetryProvenance {
+        original_input_anchor: anchor.clone(),
+        attempt_turn_id: TurnId::new("turn-retry-1"),
+        attempt_record_id: "child-record-2".to_string(),
+        parent_record_id: Some("parent-record-1".to_string()),
+        parent_agent_id: Some(AgentId::new("agent-parent")),
+    };
+    let mut with_link = child_recovery();
+    with_link.retry_links.push(link.clone());
+    with_link.validate().expect("coherent retry link validates");
+    validate_agent_retry_provenance(&with_link, &link).expect("helper validates coherent link");
+    let encoded = serde_json::to_value(&with_link).expect("serialize retry link");
+    assert_eq!(
+        encoded["retry_links"][0]["attempt_record_id"],
+        json!("child-record-2")
+    );
+    assert_eq!(
+        serde_json::from_value::<AgentRecovery>(encoded).expect("roundtrip retry link"),
+        with_link
+    );
+
+    let mut wrong_session = with_link.clone();
+    wrong_session.retry_links[0]
+        .original_input_anchor
+        .session_id = SessionId::new("other-session");
+    assert!(wrong_session.validate().is_err());
+
+    let mut wrong_agent = with_link.clone();
+    wrong_agent.retry_links[0].original_input_anchor.agent_id = AgentId::new("agent-other");
+    assert!(wrong_agent.validate().is_err());
+
+    let mut wrong_kind = with_link.clone();
+    wrong_kind.retry_links[0].original_input_anchor.kind = TurnDisplayAnchorKind::FinalReply;
+    assert!(wrong_kind.validate().is_err());
+
+    let mut empty_turn = with_link.clone();
+    empty_turn.retry_links[0].attempt_turn_id = TurnId::new("");
+    assert!(empty_turn.validate().is_err());
+
+    let mut empty_record = with_link.clone();
+    empty_record.retry_links[0].attempt_record_id = String::new();
+    assert!(empty_record.validate().is_err());
+
+    let mut missing_parent = with_link.clone();
+    missing_parent.retry_links[0].parent_record_id = None;
+    missing_parent.retry_links[0].parent_agent_id = None;
+    assert!(missing_parent.validate().is_err());
+
+    let mut empty_parent_record = with_link.clone();
+    empty_parent_record.retry_links[0].parent_record_id = Some(String::new());
+    assert!(empty_parent_record.validate().is_err());
+
+    let mut wrong_parent_agent = with_link.clone();
+    wrong_parent_agent.retry_links[0].parent_agent_id = Some(AgentId::new("agent-other"));
+    assert!(wrong_parent_agent.validate().is_err());
+
+    let mut reused_record_identity = with_link.clone();
+    reused_record_identity.retry_links[0].attempt_record_id = anchor.record_id.clone();
+    reused_record_identity.retry_links[0].attempt_turn_id = TurnId::new("turn-different");
+    assert!(reused_record_identity.validate().is_err());
+
+    let mut duplicate_links = with_link.clone();
+    duplicate_links.retry_links.push(link.clone());
+    assert!(duplicate_links.validate().is_err());
+
+    let mut next = with_link.clone();
+    next.retry_links.push(AgentRetryProvenance {
+        attempt_turn_id: TurnId::new("turn-retry-2"),
+        attempt_record_id: "child-record-3".to_string(),
+        ..link
+    });
+    next.validate_progress_from(&with_link)
+        .expect("appending retry links is monotonic progress");
+
+    let mut dropped = with_link.clone();
+    dropped.retry_links.clear();
+    assert!(dropped.validate_progress_from(&with_link).is_err());
+
+    let mut rewritten = with_link.clone();
+    rewritten.retry_links[0].attempt_record_id = "child-record-rewritten".to_string();
+    assert!(rewritten.validate_progress_from(&with_link).is_err());
 }
 
 #[test]

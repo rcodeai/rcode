@@ -1125,7 +1125,7 @@ contract rather than a mechanically enforced capability model:
   bytes and rejects all other drift (`CLI-ACC-12`); JSONL captures only process-local live
   sessions with leases held through capture; restore validation is point-in-time at
   participant preflight, acquiring leases ascending, verifying metadata/history and
-  fingerprints, failing closed only on missing/corrupt/drifted data observed then, and
+  fingerprints, failing closed only on missing/corrupt/unverified drift in data observed then, and
   releasing every held lease before `prepare_restore` returns; `apply_restore` retains no
   lease and modifies no external JSONL. Later appends, deletes, or delete/recreates by
   cooperating processes before overall restore completes, including during other

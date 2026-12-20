@@ -209,8 +209,8 @@ impl AnthropicProvider {
             native_continuation,
             redirect_mode,
         } = prepared;
-        let idle_timeout_ms = self.wire.effective_timeout_ms(req);
-        let (response, dispatched_at) = self
+        let idle_timeout_ms = self.wire.effective_streaming_timeout_ms(req);
+        let (response, dispatched_at, request_deadline) = self
             .wire
             .send_stream_with_redirect_mode(
                 &credential,
@@ -227,6 +227,7 @@ impl AnthropicProvider {
             scope.clone(),
             self.wire.provider_id().to_string(),
             response,
+            request_deadline,
             idle_timeout_ms,
             AnthropicAssembler::new(
                 self.wire.provider_id().to_string(),
@@ -1741,6 +1742,7 @@ mod prompt_cache_tests {
             temperature: None,
             max_tokens: Some(64),
             timeout_ms: None,
+            streaming_timeout_ms: None,
             max_retries: Some(0),
             extra: Map::new(),
         }

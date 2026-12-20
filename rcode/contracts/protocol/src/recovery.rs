@@ -157,6 +157,10 @@ pub struct AgentRecoverySettings {
     pub max_tokens: Option<u32>,
     /// Effective per-request provider timeout in milliseconds (at least `100`).
     pub request_timeout_ms: u64,
+    /// Effective streaming idle timeout in milliseconds. Older records without this field
+    /// inherit the recorded request timeout.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub streaming_timeout_ms: Option<u64>,
     /// Effective provider request retry budget, counting retries after the initial attempt.
     pub max_retries: u32,
     /// Effective tool-batch timeout in milliseconds (at least `100`).
@@ -510,6 +514,10 @@ pub struct AgentRecovery {
     pub history_binding: AgentHistoryBinding,
     pub phase: AgentRecoveryPhase,
     pub retry: AgentRetryState,
+    /// Runtime-authored durable links from input-free attempts to their original input anchors,
+    /// in attempt order. Omitted when empty; older records may carry only `retry.provenance`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retry_links: Vec<AgentRetryProvenance>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terminal_outcome: Option<AgentTerminalOutcome>,
 }
@@ -575,6 +583,13 @@ impl AgentRecovery {
             return Err(recovery_error(
                 "request_timeout_ms must be at least 100",
             ));
+        }
+        if let Some(streaming_timeout_ms) = self.settings.streaming_timeout_ms {
+            if streaming_timeout_ms < 100 {
+                return Err(recovery_error(
+                    "streaming_timeout_ms must be at least 100",
+                ));
+            }
         }
         if self.settings.tool_batch_timeout_ms < 100 {
             return Err(recovery_error(
@@ -661,29 +676,15 @@ impl AgentRecovery {
             ));
         }
         if let Some(provenance) = &self.retry.provenance {
-            self.validate_input_anchor(&provenance.original_input_anchor)?;
-            if provenance.attempt_record_id.is_empty() {
+            self.validate_retry_provenance(provenance)?;
+        }
+        let mut attempt_record_ids = std::collections::HashSet::new();
+        for provenance in &self.retry_links {
+            self.validate_retry_provenance(provenance)?;
+            if !attempt_record_ids.insert(provenance.attempt_record_id.as_str()) {
                 return Err(recovery_error(
-                    "retry attempt record id must not be empty",
+                    "retry provenance links must have unique attempt records",
                 ));
-            }
-            match (
-                provenance.parent_record_id.as_ref(),
-                provenance.parent_agent_id.as_ref(),
-            ) {
-                (Some(_), Some(_)) | (None, None) => {}
-                _ => {
-                    return Err(recovery_error(
-                        "retry provenance parent lineage must be complete or absent",
-                    ))
-                }
-            }
-            if let Some(parent_agent_id) = &provenance.parent_agent_id {
-                if Some(parent_agent_id) != self.parent_agent_id.as_ref() {
-                    return Err(recovery_error(
-                        "retry provenance parent agent does not match the recovery parent",
-                    ));
-                }
             }
         }
 
@@ -768,6 +769,76 @@ impl AgentRecovery {
         Ok(())
     }
 
+    /// Validates one retry provenance link against this recovery record's identity and fields.
+    ///
+    /// Coherent identity requires the original input anchor to be a persisted execution input
+    /// for this session and agent, the attempt turn and record identities to be non-empty, the
+    /// parent lineage to mirror the original anchor, and the parent agent (when present) to match
+    /// this recovery's parent. Errors are value-free.
+    ///
+    /// Spec: PROTO-API-06
+    pub fn validate_retry_provenance(
+        &self,
+        provenance: &AgentRetryProvenance,
+    ) -> CoreResult<()> {
+        let anchor = &provenance.original_input_anchor;
+        self.validate_input_anchor(anchor)?;
+        if anchor.record_id.is_empty() || anchor.root_record_id.is_empty() {
+            return Err(recovery_error(
+                "retry original input anchor record identities must not be empty",
+            ));
+        }
+        if provenance.attempt_turn_id.0.is_empty() {
+            return Err(recovery_error(
+                "retry attempt turn id must not be empty",
+            ));
+        }
+        if provenance.attempt_record_id.is_empty() {
+            return Err(recovery_error(
+                "retry attempt record id must not be empty",
+            ));
+        }
+        match (
+            anchor.parent_record_id.as_ref(),
+            provenance.parent_record_id.as_ref(),
+        ) {
+            (None, None) => {}
+            (Some(_), Some(parent_record_id)) => {
+                if parent_record_id.is_empty() {
+                    return Err(recovery_error(
+                        "retry provenance parent record id must not be empty",
+                    ));
+                }
+            }
+            _ => {
+                return Err(recovery_error(
+                    "retry provenance parent lineage must match the original input anchor",
+                ))
+            }
+        }
+        if provenance.parent_agent_id != anchor.parent_agent_id {
+            return Err(recovery_error(
+                "retry provenance parent agent does not match the original input anchor",
+            ));
+        }
+        if let Some(parent_agent_id) = &provenance.parent_agent_id {
+            if Some(parent_agent_id) != self.parent_agent_id.as_ref() {
+                return Err(recovery_error(
+                    "retry provenance parent agent does not match the recovery parent",
+                ));
+            }
+        }
+        if provenance.attempt_record_id == anchor.record_id
+            && (provenance.attempt_turn_id != anchor.turn_id
+                || provenance.parent_record_id != anchor.parent_record_id)
+        {
+            return Err(recovery_error(
+                "retry provenance reuses the original record identity with a different attempt",
+            ));
+        }
+        Ok(())
+    }
+
     /// Validates this record and that its identity matches the expected session and agent.
     pub fn validate_for(&self, session_id: &SessionId, agent_id: &AgentId) -> CoreResult<()> {
         self.validate()?;
@@ -838,6 +909,13 @@ impl AgentRecovery {
         {
             return Err(recovery_error(
                 "committed history binding changed without additional messages",
+            ));
+        }
+        if self.retry_links.len() < previous.retry_links.len()
+            || self.retry_links[..previous.retry_links.len()] != previous.retry_links[..]
+        {
+            return Err(recovery_error(
+                "retry provenance links regressed or were rewritten",
             ));
         }
         self.shared_artifacts
@@ -954,6 +1032,14 @@ pub fn validate_agent_recovery_record(
     recovery.validate_for(expected_session, expected_agent)
 }
 
+/// Validates one retry provenance link against a stored recovery record's identity and fields.
+pub fn validate_agent_retry_provenance(
+    recovery: &AgentRecovery,
+    provenance: &AgentRetryProvenance,
+) -> CoreResult<()> {
+    recovery.validate_retry_provenance(provenance)
+}
+
 fn recovery_error(message: &str) -> CoreError {
     CoreError::Config(format!("invalid agent recovery record: {message}"))
 }
@@ -986,6 +1072,7 @@ mod tests {
                 temperature: None,
                 max_tokens: None,
                 request_timeout_ms: 100,
+                streaming_timeout_ms: None,
                 max_retries: 1,
                 tool_batch_timeout_ms: 100,
             },
@@ -1017,6 +1104,7 @@ mod tests {
                 block_reason: None,
                 provenance: None,
             },
+            retry_links: Vec::new(),
             terminal_outcome: None,
         }
     }

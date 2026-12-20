@@ -1530,6 +1530,10 @@ async fn llm_errors_retry_then_succeed_and_fail_with_events_and_hooks() {
         assert_eq!(records[0].totals.completed_responses, 1);
         let request = provider.request(0);
         assert_eq!(request.timeout_ms, Some(config.request_timeout_ms));
+        assert_eq!(
+            request.streaming_timeout_ms,
+            Some(config.streaming_timeout_ms)
+        );
         assert_eq!(request.max_retries, Some(1));
         harness.stop().await;
     })
@@ -1591,6 +1595,10 @@ async fn llm_errors_retry_then_succeed_and_fail_with_events_and_hooks() {
         assert_eq!(records[0].totals.completed_responses, 0);
         let request = provider.request(0);
         assert_eq!(request.timeout_ms, Some(config.request_timeout_ms));
+        assert_eq!(
+            request.streaming_timeout_ms,
+            Some(config.streaming_timeout_ms)
+        );
         assert_eq!(
             request.max_retries,
             Some(0),
@@ -1753,6 +1761,60 @@ async fn thinking_only_stream_progress_blocks_retry_and_candidate_fallback() {
                 .iter()
                 .any(|id| *id == created_event.payload.scope_id),
             "thinking event escaped the session scope"
+        );
+        harness.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn empty_text_deltas_do_not_close_retry_or_candidate_fallback() {
+    within(async {
+        let config = AgentRuntimeConfig {
+            default_provider: "empty-primary".to_string(),
+            default_model: "primary-model".to_string(),
+            fallback_models: vec!["fallback/fallback-model:default".to_string()],
+            max_retries: 1,
+            ..AgentRuntimeConfig::default()
+        };
+        let primary = ScriptedStreamProvider::new(
+            "empty-primary",
+            Arc::new(|_index: usize| {
+                vec![
+                    Ok(LlmStreamEvent::TextDelta(String::new())),
+                    Err(CoreError::External {
+                        extension: "thinking-tests".to_string(),
+                        message: "failed after empty text".to_string(),
+                    }),
+                ]
+            }),
+        );
+        let fallback = FakeProvider::new("fallback", text_responder("fallback:"));
+        let primary_for_setup: Arc<dyn LlmProvider> = primary.clone();
+        let fallback_for_setup = Arc::clone(&fallback);
+        let harness = Harness::start(&config, move |_root, providers, _tools| {
+            providers.declare_provider(primary_for_setup);
+            providers.declare_provider(as_provider(fallback_for_setup));
+        })
+        .await;
+        let meta = harness.create_session().await;
+        let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+        harness
+            .submit(&meta.session_id, "empty-text-gate", "try")
+            .await;
+        let done =
+            Harness::next_completion(&mut completed, &TurnId::new("empty-text-gate")).await;
+        assert_eq!(done.status, TurnCompletionStatus::Completed);
+        assert_eq!(done.final_content.as_deref(), Some("fallback:try"));
+        assert_eq!(
+            primary.call_count(),
+            2,
+            "empty text must not close the retry gate"
+        );
+        assert_eq!(
+            fallback.call_count(),
+            1,
+            "empty text must not close the candidate fallback gate"
         );
         harness.stop().await;
     })

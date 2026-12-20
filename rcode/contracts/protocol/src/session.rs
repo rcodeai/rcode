@@ -688,6 +688,18 @@ pub trait SessionLease: Send + Sync {
     async fn register_child_conversation(&self, _child: &ChildConversation) -> CoreResult<bool> {
         Ok(false)
     }
+    /// Opt-in atomic named admission under the bound session, default `Ok(false)` without
+    /// effects. `Some` supplies the source and active call batch for a validated child fork;
+    /// conflicts are errors.
+    ///
+    /// Spec: PROTO-API-06
+    async fn register_named_child_conversation(
+        &self,
+        _child: &ChildConversation,
+        _fork: Option<(&AgentId, Option<Arc<[String]>>)>,
+    ) -> CoreResult<bool> {
+        Ok(false)
+    }
     /// Updates only the last resume time of an existing registration under this session lease.
     /// Returns `false` when resume-time updates are unsupported; never creates or authorizes a
     /// child.
@@ -1048,6 +1060,16 @@ pub struct SessionReplayChildReply {
     pub anchor: TurnDisplayAnchor,
 }
 
+/// One validated root retry link preserving its original and attempt identities.
+///
+/// Spec: PROTO-API-06
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionReplayRootRetry {
+    pub original_record_id: String,
+    pub attempt_record_id: String,
+    pub attempt_turn_id: TurnId,
+}
+
 /// Optional additive replay of root history and validated registered child final answers.
 ///
 /// Root messages remain unchanged; child replies are kept separate so they cannot enter model
@@ -1058,6 +1080,7 @@ pub struct SessionReplayChildReply {
 pub struct SessionReplay {
     pub root_messages: Vec<DialogMessage>,
     pub child_replies: Vec<SessionReplayChildReply>,
+    pub root_retries: Vec<SessionReplayRootRetry>,
 }
 
 /// Requested configuration of one subagent run.

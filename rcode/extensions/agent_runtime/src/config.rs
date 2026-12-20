@@ -18,6 +18,7 @@ pub const SECTION: &str = "agent_runtime";
 
 /// Native millisecond duration fields resolved by the owner before ordinary numeric serde.
 const REQUEST_TIMEOUT_FIELD: &str = "request_timeout_ms";
+const STREAMING_TIMEOUT_FIELD: &str = "streaming_timeout_ms";
 const TOOL_BATCH_TIMEOUT_FIELD: &str = "tool_batch_timeout_ms";
 
 /// Configuration for one named subagent role.
@@ -56,6 +57,7 @@ pub struct AgentRuntimeConfig {
     pub temperature: Option<f32>,
     pub max_tokens: Option<u32>,
     pub request_timeout_ms: u64,
+    pub streaming_timeout_ms: u64,
     pub max_retries: u32,
     pub stream_responses: bool,
     pub max_tool_iterations: u32,
@@ -81,6 +83,7 @@ impl Default for AgentRuntimeConfig {
             temperature: None,
             max_tokens: None,
             request_timeout_ms: defaults::REQUEST_TIMEOUT_MS,
+            streaming_timeout_ms: defaults::STREAMING_TIMEOUT_MS,
             max_retries: defaults::MAX_RETRIES,
             stream_responses: defaults::STREAM_RESPONSES,
             max_tool_iterations: defaults::MAX_TOOL_ITERATIONS,
@@ -113,6 +116,10 @@ impl AgentRuntimeConfig {
             (
                 self.request_timeout_ms >= 100,
                 "request_timeout_ms must be >= 100",
+            ),
+            (
+                self.streaming_timeout_ms >= 100,
+                "streaming_timeout_ms must be >= 100",
             ),
             (
                 self.tool_batch_timeout_ms >= 100,
@@ -183,7 +190,11 @@ fn resolve_section(snapshot: &ConfigSnapshot) -> CoreResult<AgentRuntimeConfig> 
     let mut resolved = section.clone();
     if let Some(object) = resolved.as_object_mut() {
         let resolver = DurationResolver::new(DurationUnit::Milliseconds);
-        for field in [REQUEST_TIMEOUT_FIELD, TOOL_BATCH_TIMEOUT_FIELD] {
+        for field in [
+            REQUEST_TIMEOUT_FIELD,
+            STREAMING_TIMEOUT_FIELD,
+            TOOL_BATCH_TIMEOUT_FIELD,
+        ] {
             if let Some(value) = object.get(field) {
                 let milliseconds = resolver.resolve(value, field).map_err(CoreError::from)?;
                 object.insert(field.to_string(), Value::from(milliseconds));
@@ -253,16 +264,22 @@ mod tests {
     fn duration_strings_resolve_to_native_milliseconds_without_touching_the_raw_snapshot() {
         let scope = Scope::new_root(document(json!({
             "request_timeout_ms": "2m",
+            "streaming_timeout_ms": "100ms",
             "tool_batch_timeout_ms": "100ms",
         })));
         let config = resolve_section(&scope.config()).expect("valid duration strings");
         assert_eq!(config.request_timeout_ms, 120_000);
+        assert_eq!(config.streaming_timeout_ms, 100);
         assert_eq!(config.tool_batch_timeout_ms, 100);
 
         let raw = scope.config();
         assert_eq!(
             raw.raw_section(SECTION).expect("raw section")["request_timeout_ms"],
             json!("2m")
+        );
+        assert_eq!(
+            raw.raw_section(SECTION).expect("raw section")["streaming_timeout_ms"],
+            json!("100ms")
         );
         assert_eq!(
             raw.raw_section(SECTION).expect("raw section")["tool_batch_timeout_ms"],
@@ -278,6 +295,10 @@ mod tests {
         let config = resolve_section(&scope.config()).expect("integer duration");
         assert_eq!(config.request_timeout_ms, 250);
         assert_eq!(
+            config.streaming_timeout_ms,
+            super::AgentRuntimeConfig::default().streaming_timeout_ms
+        );
+        assert_eq!(
             config.tool_batch_timeout_ms,
             super::AgentRuntimeConfig::default().tool_batch_timeout_ms
         );
@@ -285,53 +306,63 @@ mod tests {
 
     #[test]
     fn invalid_duration_syntax_and_bounds_are_rejected() {
-        for value in [
-            json!("1.5s"),
-            json!("1 s"),
-            json!("+1s"),
-            json!("1e3ms"),
-            json!("1ms2s"),
-            json!("120000"),
-            json!("1w"),
-            json!(-1),
-            json!("0ms"),
-            json!("99ms"),
+        for field in [
+            "request_timeout_ms",
+            "streaming_timeout_ms",
+            "tool_batch_timeout_ms",
         ] {
-            let rendered = value.clone();
-            let scope = Scope::new_root(document(json!({ "request_timeout_ms": value })));
-            let error = resolve_section(&scope.config());
-            let rejected = match error {
-                Ok(config) => config.validate().is_err(),
-                Err(_) => true,
-            };
-            assert!(rejected, "value must be rejected: {rendered}");
+            for value in [
+                json!("1.5s"),
+                json!("1 s"),
+                json!("+1s"),
+                json!("1e3ms"),
+                json!("1ms2s"),
+                json!("120000"),
+                json!("1w"),
+                json!(-1),
+                json!("0ms"),
+                json!("99ms"),
+            ] {
+                let rendered = value.clone();
+                let mut section = serde_json::Map::new();
+                section.insert(field.to_string(), value);
+                let scope = Scope::new_root(document(Value::Object(section)));
+                let error = resolve_section(&scope.config());
+                let rejected = match error {
+                    Ok(config) => config.validate().is_err(),
+                    Err(_) => true,
+                };
+                assert!(rejected, "{field} value must be rejected: {rendered}");
+            }
         }
     }
 
     #[tokio::test]
     async fn hook_rejects_invalid_duration_with_a_value_free_reason() {
-        let current = Scope::new_root(ConfigDocument::new()).config();
-        let candidate = Scope::new_root(document(json!({
-            "request_timeout_ms": "1.5s",
-        })))
-        .config();
-        let mut payload = ConfigValidationPayload {
-            current,
-            candidate,
-            changed_sections: vec![SECTION.to_string()],
-            rejection_reason: None,
-        };
-        let hook_scope = Scope::new_root(ConfigDocument::new());
-        let bindings = crate::config_bindings::register(&hook_scope)
-            .expect("register agent runtime config bindings");
-        let outcome = validate_section(&mut payload, bindings)
-            .await
-            .expect("hook must not return an arbitrary error");
-        assert_eq!(outcome, HookOutcome::ShortCircuit);
-        let reason = payload.rejection_reason.expect("rejection reason");
-        assert!(reason.contains("request_timeout_ms"));
-        assert!(reason.contains("invalid_syntax"));
-        assert!(!reason.contains("1.5s"));
+        for field in ["request_timeout_ms", "streaming_timeout_ms"] {
+            let current = Scope::new_root(ConfigDocument::new()).config();
+            let mut section = serde_json::Map::new();
+            section.insert(field.to_string(), json!("1.5s"));
+            let candidate =
+                Scope::new_root(document(Value::Object(section))).config();
+            let mut payload = ConfigValidationPayload {
+                current,
+                candidate,
+                changed_sections: vec![SECTION.to_string()],
+                rejection_reason: None,
+            };
+            let hook_scope = Scope::new_root(ConfigDocument::new());
+            let bindings = crate::config_bindings::register(&hook_scope)
+                .expect("register agent runtime config bindings");
+            let outcome = validate_section(&mut payload, bindings)
+                .await
+                .expect("hook must not return an arbitrary error");
+            assert_eq!(outcome, HookOutcome::ShortCircuit);
+            let reason = payload.rejection_reason.expect("rejection reason");
+            assert!(reason.contains(field), "unexpected reason for {field}: {reason}");
+            assert!(reason.contains("invalid_syntax"));
+            assert!(!reason.contains("1.5s"));
+        }
     }
 
     #[test]
@@ -339,6 +370,8 @@ mod tests {
         let config = resolve_section(&Scope::new_root(ConfigDocument::new()).config())
             .expect("absent section");
         assert_eq!(config.request_timeout_ms, 120_000);
-        assert_eq!(config.tool_batch_timeout_ms, 120_000);
+        assert_eq!(config.streaming_timeout_ms, 120_000);
+        assert_eq!(config.tool_batch_timeout_ms, 3_600_000);
+        assert_eq!(config.max_tool_iterations, 128);
     }
 }

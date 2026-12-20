@@ -385,6 +385,14 @@ pub(crate) trait Surface: Send {
     /// Displays or refreshes the private child inspector (`CLI-API-06`, `DIR-INV-07`).
     fn show_subagent(&mut self, _view: &SubagentView) {}
     #[cfg(feature = "tui")]
+    /// Refreshes child summaries and the selected child view as one visible update (`CLI-API-06`).
+    fn refresh_subagent(&mut self, children: &[SubagentSummary], view: Option<&SubagentView>) {
+        self.set_subagents(children);
+        if let Some(view) = view {
+            self.show_subagent(view);
+        }
+    }
+    #[cfg(feature = "tui")]
     /// Removes the private child inspector and its retained child content (`CLI-API-06`).
     fn close_subagent(&mut self) {}
 }

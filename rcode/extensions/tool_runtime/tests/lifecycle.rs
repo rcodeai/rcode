@@ -89,7 +89,7 @@ async fn absent_section_uses_fallback_defaults() {
     let policy = workspace_policy(&root);
     assert!(policy.ancestor_roots.is_empty());
     assert_eq!(policy.workspace_root, std::path::PathBuf::from("."));
-    assert_eq!(policy.default_timeout_ms, 30_000);
+    assert_eq!(policy.default_timeout_ms, 1_800_000);
     assert_eq!(policy.max_output_bytes, 64 * 1024);
     assert!(policy.allowed_commands.is_empty());
 

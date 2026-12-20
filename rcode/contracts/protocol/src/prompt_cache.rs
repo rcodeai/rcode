@@ -1239,6 +1239,7 @@ mod tests {
             temperature: None,
             max_tokens: None,
             timeout_ms: None,
+            streaming_timeout_ms: None,
             max_retries: None,
             thinking_level: None,
             extra: serde_json::Map::new(),

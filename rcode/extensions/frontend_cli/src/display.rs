@@ -79,6 +79,30 @@ pub(crate) fn tool_mode_label(mode: ToolPresentationMode) -> &'static str {
     }
 }
 
+pub(crate) fn subagent_status_label(summary: &rcode_protocol::SubagentSummary) -> &'static str {
+    if summary.running {
+        "running"
+    } else if summary.failed == Some(true) {
+        "failed"
+    } else {
+        "not running"
+    }
+}
+
+pub(crate) fn subagent_retryable(summary: &rcode_protocol::SubagentSummary) -> bool {
+    summary.retryable == Some(true)
+}
+
+pub(crate) fn subagent_status_with_retry(
+    summary: &rcode_protocol::SubagentSummary,
+) -> String {
+    let mut status = subagent_status_label(summary).to_string();
+    if subagent_retryable(summary) {
+        status.push_str(" · retryable");
+    }
+    status
+}
+
 pub(crate) fn tool_display_title(presentation: &ToolPresentation) -> String {
     single_line_display_text(&presentation.title)
         .or_else(|| single_line_display_text(&presentation.name))
@@ -350,18 +374,17 @@ pub(crate) fn plain_subagent_summary(summary: &rcode_protocol::SubagentSummary) 
         .as_deref()
         .and_then(single_line_display_text)
         .unwrap_or_else(|| "subagent".to_string());
-    let status = if summary.running {
-        "running"
-    } else {
-        "not running"
-    };
+    let status = subagent_status_label(summary);
     let child_id = single_line_display_text(&summary.child_agent_id.0);
-    let mut parts = Vec::with_capacity(4);
+    let mut parts = Vec::with_capacity(5);
     if let Some(title) = title {
         parts.push(title);
     }
     parts.push(role);
     parts.push(status.to_string());
+    if subagent_retryable(summary) {
+        parts.push("retryable".to_string());
+    }
     if let Some(child_id) = child_id {
         parts.push(child_id);
     }
@@ -491,7 +514,7 @@ pub(crate) fn plain_subagent_view(
         ContextMode::ForkedSnapshot => "forked snapshot",
         ContextMode::SharedWorkspace => "shared workspace",
     };
-    let status = if summary.running { "running" } else { "not running" };
+    let status = subagent_status_with_retry(summary);
     let mut lines = vec![
         format!("{role} · {}", summary.child_agent_id.0),
         format!(
@@ -643,6 +666,8 @@ mod tests {
             resumed_at: None,
             running: true,
             task_summary: Some("task summary".to_string()),
+            failed: None,
+            retryable: None,
         }
     }
 
@@ -667,6 +692,55 @@ mod tests {
             plain_subagent_summary(&summary),
             "writer role · running · child-1"
         );
+    }
+
+    #[test]
+    fn subagent_status_shows_failed_and_retryable_independently() {
+        let mut summary = test_summary();
+        summary.running = false;
+        summary.failed = Some(true);
+        summary.retryable = None;
+        assert_eq!(
+            plain_subagent_summary(&summary),
+            "Child title · writer role · failed · child-1"
+        );
+
+        summary.retryable = Some(true);
+        assert!(
+            plain_subagent_summary(&summary).contains("writer role · failed · retryable"),
+            "{}",
+            plain_subagent_summary(&summary)
+        );
+        let view = SubagentView {
+            summary: summary.clone(),
+            messages: Vec::new(),
+            live: Vec::new(),
+            metrics: Vec::new(),
+            truncated: false,
+        };
+        let output = plain_subagent_view(&view, false, true);
+        assert!(output.contains("Status: failed · retryable"), "{output}");
+        assert!(!output.contains("not running"), "{output}");
+
+        summary.failed = Some(false);
+        summary.retryable = Some(true);
+        let summary_line = plain_subagent_summary(&summary);
+        assert!(summary_line.contains("writer role · not running · retryable"));
+        assert!(!summary_line.contains("failed"));
+
+        summary.failed = None;
+        summary.retryable = Some(false);
+        let summary_line = plain_subagent_summary(&summary);
+        assert!(summary_line.contains("writer role · not running"));
+        assert!(!summary_line.contains("retryable"));
+        assert!(!summary_line.contains("failed"));
+
+        summary.running = true;
+        summary.failed = Some(true);
+        summary.retryable = Some(true);
+        let summary_line = plain_subagent_summary(&summary);
+        assert!(summary_line.contains("writer role · running · retryable"));
+        assert!(!summary_line.contains("failed"));
     }
 
     #[test]

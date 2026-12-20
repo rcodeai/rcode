@@ -28,6 +28,14 @@ pub struct SubagentSummary {
     pub created_at: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resumed_at: Option<u64>,
+    /// Whether the latest authoritative terminal recovery outcome reports failure; `None`
+    /// means unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed: Option<bool>,
+    /// Whether input-free retry is currently eligible for an inactive child; `None` means
+    /// unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retryable: Option<bool>,
 }
 
 /// Bounded display projection for one registered child conversation.

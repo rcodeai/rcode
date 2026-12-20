@@ -91,6 +91,29 @@ pub(crate) fn child_registration_matches(
         && existing.created_at == candidate.created_at
 }
 
+/// Returns the comparison key for optional user-facing child names: nonblank titles after
+/// trimming, compared case-sensitively within one session (`PROTO-API-06`).
+pub(crate) fn child_name_key(conversation: &ChildConversation) -> Option<&str> {
+    conversation
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|title| !title.is_empty())
+}
+
+/// Reports whether `candidate` would reuse `existing`'s trimmed nonblank name for a different
+/// child identity. Anonymous and legacy duplicate registrations remain readable.
+pub(crate) fn child_name_conflicts(
+    existing: &ChildConversation,
+    candidate: &ChildConversation,
+) -> bool {
+    let Some(candidate_name) = child_name_key(candidate) else {
+        return false;
+    };
+    existing.child_agent_id != candidate.child_agent_id
+        && child_name_key(existing) == Some(candidate_name)
+}
+
 /// Checks reserved model-selection fields without changing metadata (`PROTO-API-01`, `STR-API-06`).
 pub(crate) fn model_metadata_is_valid(meta: &SessionMeta) -> bool {
     rcode_protocol::SessionModelConfig::from_metadata(&meta.metadata).is_ok()

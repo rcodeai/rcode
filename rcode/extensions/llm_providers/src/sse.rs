@@ -234,14 +234,26 @@ pub(crate) trait SseAssembler: Send {
     }
 }
 
+/// One absolute request deadline shared by stream acquisition and the first body bytes.
+///
+/// Spec: PROTO-API-05, LLM-API-03
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RequestDeadline {
+    pub(crate) at: tokio::time::Instant,
+    pub(crate) timeout_ms: u64,
+}
+
 /// Builds the public `LlmEventStream` over a successful HTTP response.
 ///
-/// `idle_timeout_ms` is applied independently to every SSE body read, so continued progress
-/// resets the deadline instead of accumulating against one stream-wide timer (`LLM-API-03`).
+/// `request_deadline` bounds the remaining request deadline through the first nonempty body
+/// bytes; after that, `idle_timeout_ms` is reset independently by each nonempty body chunk
+/// (including partial frames and heartbeats), never by headers or empty reads (`PROTO-API-05`,
+/// `LLM-API-03`).
 pub(crate) fn stream_response<A>(
     scope: Scope,
     provider_id: String,
     response: reqwest::Response,
+    request_deadline: Option<RequestDeadline>,
     idle_timeout_ms: Option<u64>,
     assembler: A,
     dispatched_at: Instant,
@@ -259,7 +271,10 @@ where
         terminal: None,
         pending_error: None,
         finished: false,
+        request_deadline,
         idle_timeout_ms,
+        idle_deadline: None,
+        first_nonempty_body_received: false,
         dispatched_at,
         terminal_received_at: None,
     };
@@ -279,7 +294,10 @@ struct StreamDriver<A: SseAssembler> {
     terminal: Option<LlmResponse>,
     pending_error: Option<CoreError>,
     finished: bool,
+    request_deadline: Option<RequestDeadline>,
     idle_timeout_ms: Option<u64>,
+    idle_deadline: Option<tokio::time::Instant>,
+    first_nonempty_body_received: bool,
     dispatched_at: Instant,
     terminal_received_at: Option<Instant>,
 }
@@ -312,26 +330,45 @@ impl<A: SseAssembler> StreamDriver<A> {
                 return None;
             }
 
+            let (deadline, deadline_operation) = if self.first_nonempty_body_received {
+                (self.idle_deadline.zip(self.idle_timeout_ms), "stream idle")
+            } else {
+                (
+                    self.request_deadline
+                        .map(|deadline| (deadline.at, deadline.timeout_ms)),
+                    "stream",
+                )
+            };
             let mut timed_out_ms = None;
+            let mut cancelled = false;
             let chunk = {
                 let Some(response) = self.response.as_mut() else {
                     self.finished = true;
                     return None;
                 };
-                match self.idle_timeout_ms {
-                    None => self
-                        .scope
-                        .cancellation()
-                        .run_until_cancelled(response.chunk())
-                        .await,
-                    Some(ms) => {
-                        let read = tokio::time::timeout(
-                            Duration::from_millis(ms),
-                            response.chunk(),
-                        );
+                match deadline {
+                    None => {
+                        match self
+                            .scope
+                            .cancellation()
+                            .run_until_cancelled(response.chunk())
+                            .await
+                        {
+                            Some(result) => Some(result),
+                            None => {
+                                cancelled = true;
+                                None
+                            }
+                        }
+                    }
+                    Some((at, ms)) => {
+                        let read = tokio::time::timeout_at(at, response.chunk());
                         match self.scope.cancellation().run_until_cancelled(read).await {
-                            None => None,
-                            Some(Ok(chunk)) => Some(chunk),
+                            None => {
+                                cancelled = true;
+                                None
+                            }
+                            Some(Ok(result)) => Some(result),
                             Some(Err(_)) => {
                                 timed_out_ms = Some(ms);
                                 None
@@ -343,9 +380,14 @@ impl<A: SseAssembler> StreamDriver<A> {
             if let Some(ms) = timed_out_ms {
                 self.response = None;
                 self.pending_error = Some(CoreError::Timeout {
-                    operation: format!("{} stream idle", self.provider_id),
+                    operation: format!("{} {deadline_operation}", self.provider_id),
                     timeout_ms: ms,
                 });
+                continue;
+            }
+            if cancelled {
+                self.response = None;
+                self.pending_error = Some(CoreError::Cancelled);
                 continue;
             }
             match chunk {
@@ -398,6 +440,14 @@ impl<A: SseAssembler> StreamDriver<A> {
                 }
                 Some(Ok(Some(bytes))) => {
                     let read_at = Instant::now();
+                    if bytes.is_empty() {
+                        // Empty reads are not stream progress and never reset a deadline.
+                        continue;
+                    }
+                    self.first_nonempty_body_received = true;
+                    self.idle_deadline = self.idle_timeout_ms.and_then(|ms| {
+                        tokio::time::Instant::now().checked_add(Duration::from_millis(ms))
+                    });
                     let (events, parse_error) = if self.assembler.requires_eof() {
                         self.decoder.push_preserving_complete_frames(&bytes)
                     } else {

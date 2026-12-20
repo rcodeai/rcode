@@ -44,6 +44,14 @@ fn completion() -> Value {
 }
 
 fn request(timeout_ms: Option<u64>, max_retries: Option<u32>) -> LlmRequest {
+    streaming_request(timeout_ms, None, max_retries)
+}
+
+fn streaming_request(
+    timeout_ms: Option<u64>,
+    streaming_timeout_ms: Option<u64>,
+    max_retries: Option<u32>,
+) -> LlmRequest {
     LlmRequest {
         provider: "openai_compat".to_string(),
         model: "gpt-test".to_string(),
@@ -54,6 +62,7 @@ fn request(timeout_ms: Option<u64>, max_retries: Option<u32>) -> LlmRequest {
         temperature: None,
         max_tokens: None,
         timeout_ms,
+        streaming_timeout_ms,
         max_retries,
         extra: Map::new(),
     }
@@ -470,6 +479,147 @@ async fn stream_idle_gap_yields_timeout_event() {
     drop(gate_tx);
 }
 
+#[tokio::test]
+async fn stream_delayed_first_byte_uses_request_deadline() {
+    let (gate_tx, gate_rx) = oneshot::channel();
+    let server = MockServer::start(vec![Reply::sse_gated(
+        Vec::new(),
+        gate_rx,
+        vec![frame("late", Some("stop")), done()],
+    )])
+    .await;
+    let provider = build_provider(&server, None, None);
+    let scope = scope();
+    // A long streaming idle timeout must not extend the shared request deadline that covers
+    // connection, headers, and the first nonempty body bytes.
+    let req = streaming_request(Some(STREAM_IDLE_TIMEOUT_MS), Some(5_000), None);
+
+    let mut stream = provider
+        .stream(&scope, &req)
+        .await
+        .expect("open Chat Completions stream");
+    let event = tokio::time::timeout(SAFETY_TIMEOUT, stream.next())
+        .await
+        .expect("delayed first byte must resolve")
+        .expect("timeout event");
+    let error = event.expect_err("delayed first body bytes must use the request deadline");
+    assert_timeout(error, STREAM_IDLE_TIMEOUT_MS);
+    assert!(stream.next().await.is_none());
+    assert_chat_requests(&server, 1);
+    drop(gate_tx);
+}
+
+#[tokio::test]
+async fn stream_stall_after_first_bytes_uses_streaming_timeout() {
+    let (gate_tx, gate_rx) = oneshot::channel();
+    let server = MockServer::start(vec![Reply::sse_gated(
+        vec![frame("first", None)],
+        gate_rx,
+        vec![frame("late", Some("stop")), done()],
+    )])
+    .await;
+    let provider = build_provider(&server, None, None);
+    let scope = scope();
+    let req = streaming_request(Some(5_000), Some(FAST_TIMEOUT_MS), None);
+
+    let mut stream = provider
+        .stream(&scope, &req)
+        .await
+        .expect("open Chat Completions stream");
+    let first = tokio::time::timeout(SAFETY_TIMEOUT, stream.next())
+        .await
+        .expect("first delta must resolve")
+        .expect("first delta event")
+        .expect("valid first delta");
+    assert_eq!(first, LlmStreamEvent::TextDelta("first".to_string()));
+
+    let event = tokio::time::timeout(SAFETY_TIMEOUT, stream.next())
+        .await
+        .expect("streaming idle timeout must resolve")
+        .expect("timeout event");
+    let error = event.expect_err("stalled stream read must use the streaming idle timeout");
+    assert_timeout(error, FAST_TIMEOUT_MS);
+    assert!(stream.next().await.is_none());
+    assert_chat_requests(&server, 1);
+    drop(gate_tx);
+}
+
+#[tokio::test]
+async fn stream_stall_after_first_bytes_inherits_request_timeout() {
+    let (gate_tx, gate_rx) = oneshot::channel();
+    let server = MockServer::start(vec![Reply::sse_gated(
+        vec![frame("first", None)],
+        gate_rx,
+        vec![frame("late", Some("stop")), done()],
+    )])
+    .await;
+    let provider = build_provider(&server, None, None);
+    let scope = scope();
+    let req = request(Some(STREAM_IDLE_TIMEOUT_MS), None);
+
+    let mut stream = provider
+        .stream(&scope, &req)
+        .await
+        .expect("open Chat Completions stream");
+    let first = tokio::time::timeout(SAFETY_TIMEOUT, stream.next())
+        .await
+        .expect("first delta must resolve")
+        .expect("first delta event")
+        .expect("valid first delta");
+    assert_eq!(first, LlmStreamEvent::TextDelta("first".to_string()));
+
+    let event = tokio::time::timeout(SAFETY_TIMEOUT, stream.next())
+        .await
+        .expect("inherited idle timeout must resolve")
+        .expect("timeout event");
+    let error = event.expect_err("absent streaming timeout must inherit the request deadline");
+    assert_timeout(error, STREAM_IDLE_TIMEOUT_MS);
+    assert!(stream.next().await.is_none());
+    assert_chat_requests(&server, 1);
+    drop(gate_tx);
+}
+
+#[tokio::test]
+async fn streaming_timeout_zero_disables_idle_after_first_bytes() {
+    let (gate_tx, gate_rx) = oneshot::channel();
+    let server = MockServer::start(vec![Reply::sse_gated(
+        vec![frame("a", None)],
+        gate_rx,
+        vec![frame("b", Some("stop")), done()],
+    )])
+    .await;
+    let provider = build_provider(&server, None, None);
+    let scope = scope();
+    let req = streaming_request(Some(STREAM_IDLE_TIMEOUT_MS), Some(0), None);
+
+    let mut stream = provider
+        .stream(&scope, &req)
+        .await
+        .expect("open Chat Completions stream");
+    let first = stream
+        .next()
+        .await
+        .expect("first delta event")
+        .expect("valid first delta");
+    assert_eq!(first, LlmStreamEvent::TextDelta("a".to_string()));
+
+    // The request deadline still bounded the first bytes; a disabled idle deadline leaves the
+    // much longer inter-frame gap unconstrained.
+    let next = next_delta_after_gap(&mut stream, gate_tx, Duration::from_millis(600)).await;
+    assert_eq!(next, LlmStreamEvent::TextDelta("b".to_string()));
+    let completed = stream
+        .next()
+        .await
+        .expect("completed event")
+        .expect("valid completed event");
+    match completed {
+        LlmStreamEvent::Completed(response) => assert_eq!(response.message.content, "ab"),
+        other => panic!("expected Completed event, got {other:?}"),
+    }
+    assert!(stream.next().await.is_none());
+    assert_chat_requests(&server, 1);
+}
+
 async fn assert_stream_has_no_idle_deadline(
     default_timeout_ms: Option<u64>,
     request_timeout_ms: Option<u64>,
@@ -604,6 +754,59 @@ async fn stream_idle_timeout_resets_per_read() {
         .await
         .expect("open Chat Completions stream");
 
+    let first = stream
+        .next()
+        .await
+        .expect("first delta event")
+        .expect("valid delta");
+    assert_eq!(first, LlmStreamEvent::TextDelta("a".to_string()));
+
+    for (gate, expected) in [(gate_b_tx, "b"), (gate_c_tx, "c"), (gate_d_tx, "d")] {
+        let event = next_delta_after_gap(&mut stream, gate, gap).await;
+        assert_eq!(event, LlmStreamEvent::TextDelta(expected.to_string()));
+    }
+
+    let completed = stream
+        .next()
+        .await
+        .expect("completed event")
+        .expect("valid completed event");
+    match completed {
+        LlmStreamEvent::Completed(response) => assert_eq!(response.message.content, "abcd"),
+        other => panic!("expected Completed event, got {other:?}"),
+    }
+    assert!(stream.next().await.is_none());
+    assert_chat_requests(&server, 1);
+}
+
+#[tokio::test]
+async fn healthy_long_stream_exceeds_request_deadline_when_idle_gaps_fit() {
+    // Each gated gap stays below the streaming idle timeout, while all three gaps together
+    // exceed the much shorter request deadline that governed only the first body bytes.
+    const REQUEST_TIMEOUT_MS: u64 = 500;
+    const STREAMING_IDLE_MS: u64 = 1_500;
+    let gap = Duration::from_millis(550);
+
+    let (gate_b_tx, gate_b_rx) = oneshot::channel();
+    let (gate_c_tx, gate_c_rx) = oneshot::channel();
+    let (gate_d_tx, gate_d_rx) = oneshot::channel();
+    let server = MockServer::start(vec![Reply::sse_staged(
+        vec![frame("a", None)],
+        vec![
+            (gate_b_rx, vec![frame("b", None)]),
+            (gate_c_rx, vec![frame("c", None)]),
+            (gate_d_rx, vec![frame("d", Some("stop")), done()]),
+        ],
+    )])
+    .await;
+    let provider = build_provider(&server, None, None);
+    let scope = scope();
+    let req = streaming_request(Some(REQUEST_TIMEOUT_MS), Some(STREAMING_IDLE_MS), None);
+
+    let mut stream = provider
+        .stream(&scope, &req)
+        .await
+        .expect("open Chat Completions stream");
     let first = stream
         .next()
         .await

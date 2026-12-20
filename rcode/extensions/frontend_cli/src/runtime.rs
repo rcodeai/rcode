@@ -2232,18 +2232,23 @@ impl Ui {
         } else {
             None
         };
-        self.surface.set_subagents(&self.subagent_summaries);
+        let selected_view = request
+            .selected_child
+            .as_ref()
+            .and_then(|child_agent_id| {
+                matches!(result.view_status, Some(SubagentReadStatus::Available))
+                    .then_some(result.view.as_ref())
+                    .flatten()
+                    .filter(|view| &view.summary.child_agent_id == child_agent_id)
+            });
+        self.surface
+            .refresh_subagent(&self.subagent_summaries, selected_view);
+        if selected_view.is_some() {
+            return Ok(());
+        }
         let Some(child_agent_id) = request.selected_child.as_ref() else {
             return Ok(());
         };
-        if let (Some(SubagentReadStatus::Available), Some(view)) =
-            (result.view_status, result.view.as_ref())
-        {
-            if &view.summary.child_agent_id == child_agent_id {
-                self.surface.show_subagent(view);
-                return Ok(());
-            }
-        }
         let error = match result.view_status {
             Some(SubagentReadStatus::Unsupported) => "child inspection is not supported",
             Some(SubagentReadStatus::Missing) => "subagent not found in the focused session",
@@ -10274,6 +10279,8 @@ mod transcript_isolation_tests {
             resumed_at: None,
             running: false,
             task_summary: Some("inspect the requested files".to_string()),
+            failed: None,
+            retryable: None,
         }
     }
 

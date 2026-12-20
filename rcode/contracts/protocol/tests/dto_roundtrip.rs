@@ -1250,6 +1250,7 @@ fn tool_llm_subagent_and_metrics_dtos_roundtrip() {
         temperature: Some(0.5),
         max_tokens: Some(4096),
         timeout_ms: Some(60_000),
+        streaming_timeout_ms: Some(12_000),
         max_retries: Some(3),
         thinking_level: None,
         extra: args(&[("reasoning_effort", json!("medium"))]),
@@ -1267,6 +1268,10 @@ fn tool_llm_subagent_and_metrics_dtos_roundtrip() {
     );
     assert_eq!(decoded.max_tokens, request.max_tokens);
     assert_eq!(decoded.timeout_ms, request.timeout_ms);
+    assert_eq!(
+        decoded.streaming_timeout_ms,
+        request.streaming_timeout_ms
+    );
     assert_eq!(decoded.max_retries, request.max_retries);
     assert_eq!(decoded.extra, request.extra);
     assert_eq!(decoded.thinking_level, request.thinking_level);
@@ -1444,6 +1449,8 @@ fn child_titles_are_optional_and_legacy_wire_compatible() {
     assert_eq!(legacy_summary.title, None);
     assert_eq!(legacy_summary.created_at, None);
     assert_eq!(legacy_summary.resumed_at, None);
+    assert_eq!(legacy_summary.failed, None);
+    assert_eq!(legacy_summary.retryable, None);
     assert_eq!(
         serde_json::to_value(&legacy_summary).expect("serialize legacy subagent summary"),
         legacy_summary_wire
@@ -1451,7 +1458,7 @@ fn child_titles_are_optional_and_legacy_wire_compatible() {
 
     let titled_summary = SubagentSummary {
         title: Some("Writer".to_string()),
-        ..legacy_summary
+        ..legacy_summary.clone()
     };
     let populated_summary_wire = json!({
         "child_agent_id": "agent-child",
@@ -1501,6 +1508,21 @@ fn child_titles_are_optional_and_legacy_wire_compatible() {
         serde_json::from_value::<SubagentSummary>(timestamped_summary_wire)
             .expect("deserialize timestamped summary"),
         timestamped_summary
+    );
+
+    let outcome_summary = SubagentSummary {
+        failed: Some(true),
+        retryable: Some(false),
+        ..legacy_summary
+    };
+    let outcome_summary_wire =
+        serde_json::to_value(&outcome_summary).expect("serialize outcome summary");
+    assert_eq!(outcome_summary_wire["failed"], json!(true));
+    assert_eq!(outcome_summary_wire["retryable"], json!(false));
+    assert_eq!(
+        serde_json::from_value::<SubagentSummary>(outcome_summary_wire)
+            .expect("deserialize outcome summary"),
+        outcome_summary
     );
 }
 
@@ -1574,6 +1596,7 @@ fn llm_request_timeout_and_retry_overrides_roundtrip_as_options() {
         temperature: None,
         max_tokens: None,
         timeout_ms: None,
+        streaming_timeout_ms: None,
         max_retries: None,
         thinking_level: None,
         extra: Map::new(),
@@ -1581,6 +1604,7 @@ fn llm_request_timeout_and_retry_overrides_roundtrip_as_options() {
 
     let encoded = serde_json::to_value(&base).expect("LlmRequest must serialize");
     assert!(encoded.get("thinking_level").is_none());
+    assert!(encoded.get("streaming_timeout_ms").is_none());
     assert!(encoded["timeout_ms"].is_null());
     assert!(encoded["max_retries"].is_null());
     let decoded: LlmRequest = serde_json::from_value(encoded).expect("LlmRequest must deserialize");
@@ -1592,18 +1616,40 @@ fn llm_request_timeout_and_retry_overrides_roundtrip_as_options() {
         decoded.max_retries, None,
         "None must represent the provider default"
     );
+    let mut missing_streaming = serde_json::to_value(&base).expect("serialize request");
+    assert!(missing_streaming.get("streaming_timeout_ms").is_none());
+    assert_eq!(
+        serde_json::from_value::<LlmRequest>(missing_streaming.clone())
+            .expect("legacy request without streaming timeout remains readable")
+            .streaming_timeout_ms,
+        None
+    );
+    missing_streaming["streaming_timeout_ms"] = json!(0);
+    assert_eq!(
+        serde_json::from_value::<LlmRequest>(missing_streaming)
+            .expect("explicit zero streaming timeout deserializes")
+            .streaming_timeout_ms,
+        Some(0)
+    );
 
     let disabled = LlmRequest {
         timeout_ms: Some(0),
+        streaming_timeout_ms: Some(0),
         max_retries: Some(0),
         ..base.clone()
     };
     let encoded = serde_json::to_value(&disabled).expect("LlmRequest must serialize");
     assert_eq!(encoded["timeout_ms"].as_u64(), Some(0));
+    assert_eq!(encoded["streaming_timeout_ms"].as_u64(), Some(0));
     assert_eq!(encoded["max_retries"].as_u64(), Some(0));
     let decoded: LlmRequest = serde_json::from_value(encoded).expect("LlmRequest must deserialize");
     assert_eq!(
         decoded.timeout_ms,
+        Some(0),
+        "Some(0) must survive as an explicit disable"
+    );
+    assert_eq!(
+        decoded.streaming_timeout_ms,
         Some(0),
         "Some(0) must survive as an explicit disable"
     );
@@ -1615,14 +1661,17 @@ fn llm_request_timeout_and_retry_overrides_roundtrip_as_options() {
 
     let explicit = LlmRequest {
         timeout_ms: Some(30_000),
+        streaming_timeout_ms: Some(12_000),
         max_retries: Some(5),
         ..base
     };
     let encoded = serde_json::to_value(&explicit).expect("LlmRequest must serialize");
     assert_eq!(encoded["timeout_ms"].as_u64(), Some(30_000));
+    assert_eq!(encoded["streaming_timeout_ms"].as_u64(), Some(12_000));
     assert_eq!(encoded["max_retries"].as_u64(), Some(5));
     let decoded: LlmRequest = serde_json::from_value(encoded).expect("LlmRequest must deserialize");
     assert_eq!(decoded.timeout_ms, Some(30_000));
+    assert_eq!(decoded.streaming_timeout_ms, Some(12_000));
     assert_eq!(decoded.max_retries, Some(5));
 }
 
@@ -2513,6 +2562,8 @@ fn child_display_dtos_are_safe_and_roundtrip() {
         task_summary: Some("Draft a concise report".to_string()),
         created_at: None,
         resumed_at: None,
+        failed: Some(false),
+        retryable: Some(true),
     };
     let view = SubagentView {
         summary: summary.clone(),

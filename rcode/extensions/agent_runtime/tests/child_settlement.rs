@@ -533,6 +533,16 @@ impl SessionLease for GatedLease {
         self.inner.register_child_conversation(child).await
     }
 
+    async fn register_named_child_conversation(
+        &self,
+        child: &ChildConversation,
+        fork: Option<(&AgentId, Option<Arc<[String]>>)>,
+    ) -> CoreResult<bool> {
+        self.inner
+            .register_named_child_conversation(child, fork)
+            .await
+    }
+
     async fn record_child_resume(
         &self,
         child_agent_id: &AgentId,
@@ -1825,12 +1835,16 @@ async fn outer_call_timeout_abandoned_child_resumes_omitted_task_under_same_leas
         let child_entered = Gate::new();
         let child_dropped = Gate::new();
         let hold_child = Gate::new();
+        let resume_started = Gate::new();
+        let release_resume = Gate::new();
         let child_id = Arc::new(Mutex::new(None::<AgentId>));
         let child_attempts = Arc::new(AtomicUsize::new(0));
         let responder: Respond = Arc::new({
             let child_entered = child_entered.clone();
             let child_dropped = child_dropped.clone();
             let hold_child = hold_child.clone();
+            let resume_started = resume_started.clone();
+            let release_resume = release_resume.clone();
             let child_id = Arc::clone(&child_id);
             let child_attempts = Arc::clone(&child_attempts);
             move |scope: Scope, request: LlmRequest, _index: usize| -> BoxFuture<
@@ -1858,6 +1872,8 @@ async fn outer_call_timeout_abandoned_child_resumes_omitted_task_under_same_leas
                 let child_entered = child_entered.clone();
                 let child_dropped = child_dropped.clone();
                 let hold_child = hold_child.clone();
+                let resume_started = resume_started.clone();
+                let release_resume = release_resume.clone();
                 let child_id = Arc::clone(&child_id);
                 let child_attempts = Arc::clone(&child_attempts);
                 Box::pin(async move {
@@ -1869,6 +1885,8 @@ async fn outer_call_timeout_abandoned_child_resumes_omitted_task_under_same_leas
                         hold_child.wait().await;
                         Ok(common::text_response("late unreachable answer"))
                     } else {
+                        resume_started.open();
+                        release_resume.wait().await;
                         Ok(common::text_response("outer-retried answer"))
                     }
                 })
@@ -1889,7 +1907,8 @@ async fn outer_call_timeout_abandoned_child_resumes_omitted_task_under_same_leas
                 Box::pin(async move {
                     let _keep_hold = hold_child;
                     let spawner = scope.require_service::<dyn SubagentSpawner>()?;
-                    let spec = subagent_spec("outer timeout child", ContextMode::Isolated);
+                    let mut spec = subagent_spec("outer timeout child", ContextMode::Isolated);
+                    spec.name = Some("Prompt Keeper".to_string());
                     let timed = tokio::time::timeout(
                         std::time::Duration::from_millis(100),
                         spawner.run_subagent(&scope, None, spec),
@@ -1922,15 +1941,49 @@ async fn outer_call_timeout_abandoned_child_resumes_omitted_task_under_same_leas
         .await;
         let session = harness.create_session().await;
         let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+        let mut operation_messages = harness.subscribe(&topics::OPERATION_MESSAGE);
+        let submitted_operation_id = common::operation_id();
         harness
-            .submit(&session.session_id, "outer-call-timeout", "outer timeout parent")
+            .submit_with_operation_id(
+                &session.session_id,
+                "outer-call-timeout",
+                "outer timeout parent",
+                Some(submitted_operation_id.clone()),
+            )
             .await;
+        resume_started.wait().await;
+        let notice = tokio::time::timeout(
+            std::time::Duration::from_millis(300),
+            operation_messages.recv(),
+        )
+        .await
+        .expect("abandoned child notice publishes before same-child resume")
+        .expect("operation message receiver remains open");
+        assert_eq!(notice.payload.kind, "subagent.cancelled");
+        assert_eq!(notice.payload.status, ActivityStatus::Cancelled);
+        assert_eq!(notice.payload.source, OperationSource::Internal);
+        assert_eq!(notice.payload.operation_id, Some(submitted_operation_id));
+        let summary = notice.payload.content.to_ascii_lowercase();
+        assert!(
+            summary.contains("prompt keeper"),
+            "notice includes original registered name: {summary}"
+        );
+        assert!(summary.contains("child"));
+        assert!(summary.contains("cancel"));
+        assert!(!summary.contains("outer timeout child"));
+        assert!(!summary.contains("outer-retried answer"));
+        assert!(!summary.contains("late unreachable answer"));
+        release_resume.open();
         let parent = Harness::next_completion(
             &mut completed,
             &TurnId::new("outer-call-timeout"),
         )
         .await;
         assert_eq!(parent.status, TurnCompletionStatus::Completed);
+        assert!(
+            operation_messages.recv().now_or_never().is_none(),
+            "resumed child finalization must not repeat the abandoned diagnosis"
+        );
 
         let child_agent = child_id.lock().unwrap().clone().expect("child id captured");
         let child_messages = store.messages(&session.session_id, &child_agent);
@@ -1957,6 +2010,367 @@ async fn outer_call_timeout_abandoned_child_resumes_omitted_task_under_same_leas
             .collect();
         assert!(!lease_ids.is_empty());
         assert!(lease_ids.iter().all(|lease_id| *lease_id == lease_ids[0]));
+        harness.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn named_child_spawns_require_unique_trimmed_case_sensitive_titles() {
+    within(async {
+        let config = AgentRuntimeConfig {
+            default_provider: "fake".to_string(),
+            stream_responses: false,
+            ..AgentRuntimeConfig::default()
+        };
+        let responder: Respond = Arc::new(
+            |scope: Scope, request: LlmRequest, _index: usize| -> BoxFuture<
+                'static,
+                CoreResult<LlmResponse>,
+            > {
+                let (_, depth, _) = request_context(&scope);
+                let last_is_tool_result = request
+                    .messages
+                    .last()
+                    .is_some_and(|message| message.role == Role::Tool);
+                Box::pin(async move {
+                    if depth == 0 {
+                        Ok(if last_is_tool_result {
+                            common::text_response("parent done")
+                        } else {
+                            common::tool_response(
+                                "delegate",
+                                vec![
+                                    common::tool_call("named-first", "delegate", &[]),
+                                    common::tool_call("named-duplicate", "delegate", &[]),
+                                    common::tool_call("named-variant", "delegate", &[]),
+                                ],
+                            )
+                        })
+                    } else {
+                        Ok(common::text_response("child done"))
+                    }
+                })
+            },
+        );
+        let first_id = Arc::new(Mutex::new(None::<AgentId>));
+        let variant_id = Arc::new(Mutex::new(None::<AgentId>));
+        let duplicate_rejections = Arc::new(AtomicUsize::new(0));
+        let executor = FakeExecutor::new(Arc::new({
+            let first_id = Arc::clone(&first_id);
+            let variant_id = Arc::clone(&variant_id);
+            let duplicate_rejections = Arc::clone(&duplicate_rejections);
+            move |scope: Scope,
+                  _batch_id: String,
+                  calls: Vec<ToolCallRequest>|
+                  -> BoxFuture<'static, CoreResult<Vec<ToolCallResult>>> {
+                let first_id = Arc::clone(&first_id);
+                let variant_id = Arc::clone(&variant_id);
+                let duplicate_rejections = Arc::clone(&duplicate_rejections);
+                Box::pin(async move {
+                    let spawner = scope.require_service::<dyn SubagentSpawner>()?;
+                    for call in &calls {
+                        let (task, name) = match call.id.as_str() {
+                            "named-first" => ("first named task", "Unique Child"),
+                            "named-duplicate" => ("duplicate named task", "  Unique Child  "),
+                            "named-variant" => ("variant named task", "unique child"),
+                            other => panic!("unexpected tool call {other}"),
+                        };
+                        let mut spec = subagent_spec(task, ContextMode::Isolated);
+                        spec.name = Some(name.to_string());
+                        let result = spawner.run_subagent(&scope, None, spec).await;
+                        match call.id.as_str() {
+                            "named-duplicate" => {
+                                let error = result.expect_err("trimmed duplicate title must reject");
+                                match error {
+                                    CoreError::External { message, .. } => {
+                                        assert!(message.contains("conflict"), "{message}");
+                                    }
+                                    other => panic!("unexpected duplicate error: {other}"),
+                                }
+                                duplicate_rejections.fetch_add(1, Ordering::SeqCst);
+                            }
+                            "named-first" => {
+                                let result = result?;
+                                assert_eq!(result.status, TurnCompletionStatus::Completed);
+                                *first_id.lock().unwrap() = Some(result.child_agent_id);
+                            }
+                            "named-variant" => {
+                                let result = result?;
+                                assert_eq!(result.status, TurnCompletionStatus::Completed);
+                                *variant_id.lock().unwrap() = Some(result.child_agent_id);
+                            }
+                            _ => unreachable!(),
+                        }
+                    }
+                    Ok(common::ok_results(&calls))
+                })
+            }
+        }));
+        let provider = FakeProvider::new("fake", responder);
+        let store = MemoryStore::new();
+        let harness = Harness::start(&config, {
+            let provider = Arc::clone(&provider);
+            let executor = Arc::clone(&executor);
+            let store = Arc::clone(&store);
+            move |root, providers, _tools| {
+                providers.declare_provider(as_provider(provider));
+                root.register_service::<dyn rcode_protocol::ToolExecutor>(as_executor(executor))
+                    .unwrap();
+                root.register_service::<dyn SessionStore>(as_store(store)).unwrap();
+            }
+        })
+        .await;
+        let session = harness.create_session().await;
+        let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+        harness
+            .submit(
+                &session.session_id,
+                "named-unique",
+                "named child uniqueness parent",
+            )
+            .await;
+        let parent =
+            Harness::next_completion(&mut completed, &TurnId::new("named-unique")).await;
+        assert_eq!(parent.status, TurnCompletionStatus::Completed);
+        assert_eq!(duplicate_rejections.load(Ordering::SeqCst), 1);
+
+        let first_id = first_id.lock().unwrap().clone().expect("first child id");
+        let variant_id = variant_id
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("case-variant child id");
+        let children = store.child_conversations(&session.session_id);
+        assert_eq!(children.len(), 2, "rejected duplicate registers no child");
+        assert_eq!(
+            store
+                .child_conversation(&session.session_id, &first_id)
+                .and_then(|child| child.title),
+            Some("Unique Child".to_string())
+        );
+        assert_eq!(
+            store
+                .child_conversation(&session.session_id, &variant_id)
+                .and_then(|child| child.title),
+            Some("unique child".to_string())
+        );
+        harness.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn named_admission_rejects_malformed_fork_without_registration_or_history() {
+    within(async {
+        let config = AgentRuntimeConfig {
+            default_provider: "fake".to_string(),
+            ..AgentRuntimeConfig::default()
+        };
+        let store = MemoryStore::new();
+        let harness = Harness::start(&config, {
+            let store = Arc::clone(&store);
+            move |root, _providers, _tools| {
+                root.register_service::<dyn SessionStore>(as_store(store)).unwrap();
+            }
+        })
+        .await;
+        let session = harness.create_session().await;
+        let lease = store
+            .lease_session(&session.session_id)
+            .await
+            .expect("lease session");
+        let parent = AgentId::new("fork-parent");
+        lease
+            .append_message(&parent, DialogMessage::user("parent input", 1))
+            .await
+            .expect("append parent input");
+        lease
+            .append_message(
+                &parent,
+                DialogMessage::assistant(
+                    "calling",
+                    vec![common::tool_call("active-call", "delegate", &[])],
+                    2,
+                ),
+            )
+            .await
+            .expect("append active batch");
+        let child = ChildConversation {
+            child_agent_id: AgentId::new("atomic-fork-child"),
+            parent_agent_id: parent.clone(),
+            role: None,
+            title: Some("Atomic Fork Child".to_string()),
+            context_mode: ContextMode::ForkedSnapshot,
+            created_at: Some(10),
+            resumed_at: None,
+        };
+        let wrong_ids: Arc<[String]> = vec!["wrong-call".to_string()].into();
+        let error = lease
+            .register_named_child_conversation(&child, Some((&parent, Some(wrong_ids))))
+            .await
+            .expect_err("mismatched active call IDs must reject the fork");
+        assert!(matches!(error, CoreError::External { .. }));
+        assert!(lease
+            .load_child_conversation(&child.child_agent_id)
+            .await
+            .expect("load rejected child")
+            .is_none());
+        assert!(lease
+            .load_messages(&child.child_agent_id)
+            .await
+            .expect("rejected child history")
+            .is_empty());
+        assert!(store.forks().is_empty(), "rejected fork records no fork history");
+
+        let active_ids: Arc<[String]> = vec!["active-call".to_string()].into();
+        assert!(lease
+            .register_named_child_conversation(&child, Some((&parent, Some(active_ids))))
+            .await
+            .expect("matching active call IDs commit atomically"));
+        assert_eq!(store.forks().len(), 1, "committed named fork records one fork");
+        assert_eq!(
+            lease
+                .load_messages(&child.child_agent_id)
+                .await
+                .expect("load forked history"),
+            vec![DialogMessage::user("parent input", 1)]
+        );
+        assert_eq!(
+            lease
+                .load_child_conversation(&child.child_agent_id)
+                .await
+                .expect("load registered child")
+                .and_then(|child| child.title),
+            Some("Atomic Fork Child".to_string())
+        );
+        lease.release().await.expect("release lease");
+        harness.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn unsupported_named_registration_rejects_named_fresh_child_but_allows_anonymous() {
+    within(async {
+        let config = AgentRuntimeConfig {
+            default_provider: "fake".to_string(),
+            stream_responses: false,
+            ..AgentRuntimeConfig::default()
+        };
+        let responder: Respond = Arc::new(
+            |scope: Scope, request: LlmRequest, _index: usize| -> BoxFuture<
+                'static,
+                CoreResult<LlmResponse>,
+            > {
+                let (_, depth, _) = request_context(&scope);
+                let last_is_tool_result = request
+                    .messages
+                    .last()
+                    .is_some_and(|message| message.role == Role::Tool);
+                Box::pin(async move {
+                    if depth == 0 {
+                        Ok(if last_is_tool_result {
+                            common::text_response("parent done")
+                        } else {
+                            common::tool_response(
+                                "delegate",
+                                vec![
+                                    common::tool_call("named-unsupported", "delegate", &[]),
+                                    common::tool_call("anonymous-supported", "delegate", &[]),
+                                ],
+                            )
+                        })
+                    } else {
+                        Ok(common::text_response("child done"))
+                    }
+                })
+            },
+        );
+        let named_rejected = Arc::new(AtomicUsize::new(0));
+        let anonymous_id = Arc::new(Mutex::new(None::<AgentId>));
+        let executor = FakeExecutor::new(Arc::new({
+            let named_rejected = Arc::clone(&named_rejected);
+            let anonymous_id = Arc::clone(&anonymous_id);
+            move |scope: Scope,
+                  _batch_id: String,
+                  calls: Vec<ToolCallRequest>|
+                  -> BoxFuture<'static, CoreResult<Vec<ToolCallResult>>> {
+                let named_rejected = Arc::clone(&named_rejected);
+                let anonymous_id = Arc::clone(&anonymous_id);
+                Box::pin(async move {
+                    let spawner = scope.require_service::<dyn SubagentSpawner>()?;
+                    for call in &calls {
+                        match call.id.as_str() {
+                            "named-unsupported" => {
+                                let mut spec =
+                                    subagent_spec("named task", ContextMode::Isolated);
+                                spec.name = Some("Unsupported Child".to_string());
+                                let error = spawner
+                                    .run_subagent(&scope, None, spec)
+                                    .await
+                                    .expect_err("named spawn must reject unsupported stores");
+                                match error {
+                                    CoreError::Config(message) => {
+                                        assert!(message.contains("unsupported"), "{message}");
+                                    }
+                                    other => panic!("unexpected unsupported error: {other}"),
+                                }
+                                named_rejected.fetch_add(1, Ordering::SeqCst);
+                            }
+                            "anonymous-supported" => {
+                                let spec = subagent_spec("anonymous task", ContextMode::Isolated);
+                                let result = spawner.run_subagent(&scope, None, spec).await?;
+                                assert_eq!(result.status, TurnCompletionStatus::Completed);
+                                *anonymous_id.lock().unwrap() = Some(result.child_agent_id);
+                            }
+                            other => panic!("unexpected tool call {other}"),
+                        }
+                    }
+                    Ok(common::ok_results(&calls))
+                })
+            }
+        }));
+        let provider = FakeProvider::new("fake", responder);
+        let store = MemoryStore::new();
+        let harness = Harness::start(&config, {
+            let provider = Arc::clone(&provider);
+            let executor = Arc::clone(&executor);
+            let store = Arc::clone(&store);
+            move |root, providers, _tools| {
+                providers.declare_provider(as_provider(provider));
+                root.register_service::<dyn rcode_protocol::ToolExecutor>(as_executor(executor))
+                    .unwrap();
+                root.register_service::<dyn SessionStore>(as_store(store)).unwrap();
+            }
+        })
+        .await;
+        let session = harness.create_session().await;
+        store.set_named_child_registration_unsupported(true);
+        let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+        harness
+            .submit(
+                &session.session_id,
+                "named-unsupported-parent",
+                "unsupported named parent",
+            )
+            .await;
+        let parent = Harness::next_completion(
+            &mut completed,
+            &TurnId::new("named-unsupported-parent"),
+        )
+        .await;
+        assert_eq!(parent.status, TurnCompletionStatus::Completed);
+        assert_eq!(named_rejected.load(Ordering::SeqCst), 1);
+        let anonymous_id = anonymous_id
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("anonymous child succeeded");
+        let children = store.child_conversations(&session.session_id);
+        assert_eq!(children.len(), 1);
+        assert_eq!(children[0].child_agent_id, anonymous_id);
+        assert_eq!(children[0].title, None);
         harness.stop().await;
     })
     .await;
