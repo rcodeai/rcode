@@ -1836,6 +1836,22 @@ fn install_reload_registry(scope: &Scope) {
         .expect("command registry service registers once");
 }
 
+fn install_new_and_reload_registry(scope: &Scope) {
+    let registry = Arc::new(CommandRegistry::new());
+    registry
+        .register(Arc::new(NewSessionCommand {
+            spec: rcode_command_contract::new_command_spec(),
+            fail: false,
+        }))
+        .expect("new command registers");
+    registry
+        .register_caller(Arc::new(RegisteredReloadCommand::new()))
+        .expect("reload command registers");
+    scope
+        .register_service::<CommandRegistry>(registry)
+        .expect("command registry service registers once");
+}
+
 fn install_direct_reload_registry(scope: &Scope) {
     let registry = Arc::new(CommandRegistry::new());
     registry
@@ -2118,7 +2134,7 @@ async fn builtin_commands_use_registered_services_without_panicking() {
     let config = CliConfig::default();
     let (scope, authority) = scope_with_authority(&config);
     let controller = install_controller(&scope);
-    install_reload_registry(&scope);
+    install_new_and_reload_registry(&scope);
     install_outcome_reloader(
         &scope,
         &authority,

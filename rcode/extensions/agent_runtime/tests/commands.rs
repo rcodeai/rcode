@@ -6,13 +6,13 @@ use async_trait::async_trait;
 use common::{within, Gate, Harness};
 use rcode_agent_runtime::AgentRuntimeConfig;
 use rcode_core::{
-    CheckpointBackend, CheckpointData, CoreError, CoreResult, HookOutcome,
-    InMemoryCheckpointBackend, ParticipantSnapshot, QuiescePhase, CHECKPOINT_FORMAT_VERSION,
+    CheckpointBackend, CheckpointData, CoreError, CoreResult, HookOutcome, ParticipantSnapshot,
+    QuiescePhase, CHECKPOINT_FORMAT_VERSION,
 };
 use rcode_protocol::{
-    hooks, keys, session_metadata_keys, topics, AgentContextState, AgentId, ArtifactStore,
-    CommandContext, CommandRegistry, ContextMode, DialogMessage, SessionId, SessionLease,
-    SessionMeta, SessionStore, TurnCompletionStatus, TurnId,
+    hooks, keys, session_metadata_keys, topics, AgentId, CommandContext, CommandRegistry,
+    ContextMode, DialogMessage, SessionId, SessionLease, SessionMeta, SessionStore,
+    TurnCompletionStatus, TurnId,
 };
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -1214,14 +1214,15 @@ async fn failed_worker_delete_never_attempts_store_deletion() {
 async fn held_lease_and_cancelled_caller_still_finish_before_checkpoint_drain() {
     within(async {
         let store = ObservedStore::new();
-        let backend = Arc::new(InMemoryCheckpointBackend::new());
         let harness = Harness::start(&AgentRuntimeConfig::default(), |root, _, _| {
             let service: Arc<dyn SessionStore> = store.clone();
             root.register_service::<dyn SessionStore>(service).unwrap();
-            let checkpoint: Arc<dyn CheckpointBackend> = backend.clone();
-            root.register_service::<dyn CheckpointBackend>(checkpoint).unwrap();
         })
         .await;
+        let backend: Arc<dyn CheckpointBackend> = harness
+            .root
+            .require_service::<dyn CheckpointBackend>()
+            .expect("harness checkpoint backend service");
         let stored = stored_meta("held-session");
         store.create_session(stored.clone()).await.unwrap();
         let holder = store.lease_session(&stored.session_id).await.unwrap();
@@ -1436,23 +1437,27 @@ async fn confirmed_delete_waits_for_detached_subagent_and_store_lease() {
         let captured_parent_scope = Arc::new(std::sync::Mutex::new(
             None::<rcode_core::Scope>,
         ));
+        let captured_child_agent = Arc::new(std::sync::Mutex::new(None::<AgentId>));
         let provider = common::FakeProvider::new(
             "fake",
             Arc::new({
                 let parent_scope_ready = parent_scope_ready.clone();
                 let parent_release = parent_release.clone();
                 let captured_parent_scope = Arc::clone(&captured_parent_scope);
+                let captured_child_agent = Arc::clone(&captured_child_agent);
                 let entered = entered.clone();
                 let release = release.clone();
                 move |scope, _request, _index| {
-                    let depth = scope
+                    let context = scope
                         .get_inherited(&keys::AGENT_CONTEXT)
                         .expect("provider runs with agent context")
-                        .expect("agent context is installed")
-                        .depth;
+                        .expect("agent context is installed");
+                    let depth = context.depth;
+                    let child_agent_id = context.agent_id.clone();
                     let parent_scope_ready = parent_scope_ready.clone();
                     let parent_release = parent_release.clone();
                     let captured_parent_scope = Arc::clone(&captured_parent_scope);
+                    let captured_child_agent = Arc::clone(&captured_child_agent);
                     let entered = entered.clone();
                     let release = release.clone();
                     Box::pin(async move {
@@ -1462,6 +1467,7 @@ async fn confirmed_delete_waits_for_detached_subagent_and_store_lease() {
                             parent_release.wait().await;
                             Ok(common::text_response("parent turn finished"))
                         } else {
+                            *captured_child_agent.lock().unwrap() = Some(child_agent_id);
                             entered.open();
                             release.wait().await;
                             Ok(common::text_response("child finished"))
@@ -1481,12 +1487,10 @@ async fn confirmed_delete_waits_for_detached_subagent_and_store_lease() {
         })
         .await;
         let target = harness.create_session().await;
-        let parent_session = harness.create_session().await;
-        let lease = store.lease_session(&target.session_id).await.unwrap();
         let mut parent_completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
         let parent_turn_id = TurnId::new("detached-parent");
         harness
-            .submit(&parent_session.session_id, &parent_turn_id.0, "hold parent turn")
+            .submit(&target.session_id, &parent_turn_id.0, "hold parent turn")
             .await;
         tokio::select! {
             biased;
@@ -1501,20 +1505,12 @@ async fn confirmed_delete_waits_for_detached_subagent_and_store_lease() {
             .unwrap()
             .take()
             .expect("parent provider captured its turn scope");
+        parent_release.open();
+        let parent_result =
+            Harness::next_completion(&mut parent_completed, &parent_turn_id).await;
+        assert_eq!(parent_result.status, TurnCompletionStatus::Completed);
+        let lease = store.lease_session(&target.session_id).await.unwrap();
         let parent_scope = turn_scope.fork();
-        parent_scope.set_local(
-            &keys::AGENT_CONTEXT,
-            AgentContextState {
-                session_id: target.session_id.clone(),
-                agent_id: AgentId::new(format!("{}.agent-0", target.session_id.0)),
-                parent_agent_id: None,
-                depth: 0,
-                context_mode: ContextMode::Isolated,
-                role: None,
-                allowed_tools: None,
-            },
-        );
-        parent_scope.set_local(&keys::SHARED_ARTIFACTS, Arc::new(ArtifactStore::new()));
         let lease_key: rcode_core::StateKey<Arc<dyn SessionLease>> =
             rcode_core::StateKey::new("agent_runtime.session_lease");
         parent_scope.set_local(&lease_key, Arc::clone(&lease));
@@ -1537,6 +1533,26 @@ async fn confirmed_delete_waits_for_detached_subagent_and_store_lease() {
             }
             _ = entered.wait() => {}
         }
+        let child_agent = captured_child_agent
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("child provider captured its agent id");
+        let recovery_entered = Gate::new();
+        let recovery_release = Gate::new();
+        store.inner.gate_recovery_store(
+            &child_agent,
+            recovery_entered.clone(),
+            recovery_release.clone(),
+        );
+        release.open();
+        tokio::select! {
+            biased;
+            result = &mut child => {
+                panic!("detached subagent exited before its terminal recovery write: {result:?}")
+            }
+            _ = recovery_entered.wait() => {}
+        }
         let mut closed = harness.subscribe(&topics::SESSION_CLOSED);
         let (operation, operation_id) = common::operation_context_with_id();
         let mut deletion_task = tokio::spawn({
@@ -1547,23 +1563,26 @@ async fn confirmed_delete_waits_for_detached_subagent_and_store_lease() {
         tokio::select! {
             biased;
             result = &mut deletion_task => {
-                panic!("confirmed delete returned before publishing SESSION_CLOSED: {result:?}")
+                panic!("confirmed delete returned while the detached subagent was settling: {result:?}")
             }
-            event = closed.recv() => {
-                assert_eq!(event.unwrap().payload.session_id, target.session_id);
+            _ = closed.recv() => {
+                panic!("session.closed preceded the detached subagent settlement")
             }
+            _ = tokio::task::yield_now() => {}
         }
         for _ in 0..32 {
             tokio::task::yield_now().await;
             assert_eq!(store.delete_calls.load(Ordering::SeqCst), 0);
             assert!(!deletion_task.is_finished());
         }
-        release.open();
+        recovery_release.open();
         let child_result = child.await.unwrap().unwrap();
         assert_eq!(child_result.status, TurnCompletionStatus::Completed);
-        parent_release.open();
-        let parent_result = Harness::next_completion(&mut parent_completed, &parent_turn_id).await;
-        assert_eq!(parent_result.status, TurnCompletionStatus::Completed);
+        let close_event = closed
+            .recv()
+            .await
+            .expect("session.closed after detached subagent settlement");
+        assert_eq!(close_event.payload.session_id, target.session_id);
         tokio::select! {
             biased;
             result = &mut deletion_task => {
@@ -1571,9 +1590,8 @@ async fn confirmed_delete_waits_for_detached_subagent_and_store_lease() {
             }
             _ = store.delete_entered.wait() => {}
         }
-        assert!(
-            !deletion_task.is_finished(),
-        );
+        assert!(!deletion_task.is_finished());
+        assert_eq!(store.delete_calls.load(Ordering::SeqCst), 1);
         lease.release().await.unwrap();
         let deleted = deletion_task.await.unwrap().unwrap();
         assert_eq!(deleted.operation_id, operation_id);

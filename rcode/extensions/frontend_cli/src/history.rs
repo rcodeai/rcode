@@ -443,6 +443,22 @@ mod tests {
     #[test]
     fn raw_command_bytes_survive_recall_file_and_checkpoint_import() {
         let input = "  /help path\\ ";
+        let mut help = descriptor(
+            "/help",
+            policy(CommandHistory::Persistent, true),
+            None,
+        );
+        help.grammar.alternatives[0]
+            .arguments
+            .push(rcode_protocol::CommandArgSpec {
+                name: "topic".to_string(),
+                syntax_label: None,
+                kind: rcode_protocol::CommandArgKind::FreeTextRemainder,
+                cardinality: rcode_protocol::CommandArgCardinality::Optional,
+                candidate_source: None,
+                raw_syntax: None,
+            });
+        let commands = [help];
         let mut history = History::default();
         history.push(input, CommandHistory::Persistent);
 
@@ -452,11 +468,11 @@ mod tests {
         let directory = tempfile::tempdir().expect("temporary directory");
         let path = directory.path().join("cli-history");
         history.save(&path).expect("history is writable");
-        let loaded = History::load(&path, &[]).expect("history loads");
+        let loaded = History::load(&path, &commands).expect("history loads");
         assert_eq!(text(loaded.entries()), vec![input]);
         assert_eq!(text(loaded.persistent_entries()), vec![input]);
 
-        let restored = History::from_entries(vec![input.to_string()], &[]);
+        let restored = History::from_entries(vec![input.to_string()], &commands);
         assert_eq!(text(restored.entries()), vec![input]);
         assert_eq!(text(restored.persistent_entries()), vec![input]);
     }
