@@ -44,9 +44,13 @@ Write each binding as optional modifiers followed by one key name, separated by 
 
 Supported key names are any single-character key; `space`; `enter` or `return`; `esc` or `escape`; `tab`; `backspace`; `delete` or `del`; `insert` or `ins`; `up`, `down`, `left`, or `right`; `home`; `end`; `pageup` or `page-up`; `pagedown` or `page-down`; and `f1` through `f12`.
 
-Keybindings run in two priority tiers. `clear_input` has highest priority and clears the draft only when it is non-empty. The second tier contains `cancel_turn`, `quit`, `submit`, `newline`, `next_session`, `scroll_up`, and `scroll_down`. Actions in the same tier must use distinct chords, but chords may be shared across tiers. By default, `clear_input` and `cancel_turn` both use `"ctrl+c"`: a non-empty draft is cleared first, while an empty draft lets `cancel_turn` run.
+Keybindings run in two priority tiers. `clear_input` has highest priority and clears the draft only when it is non-empty. The second tier contains `cancel_turn`, `quit`, `submit`, `newline`, `next_session`, `scroll_up`, and `scroll_down`.
 
-Empty, unsupported, or same-tier duplicate bindings make a configuration candidate invalid; on reload, rcode keeps the active bindings. The `newline` default is `"shift+enter"` unless `submit` is overridden to something other than `"enter"` or `"return"`, in which case it is `"enter"`. For build instructions and the plain CLI/TUI distinction, see the [chatbot preset guide](/presets/chatbot).
+Actions in the same tier must use distinct chords, but chords may be shared across tiers. By default, `clear_input` and `cancel_turn` both use `"ctrl+c"`: a non-empty draft is cleared first, while an empty draft lets `cancel_turn` run.
+
+Empty, unsupported, or same-tier duplicate bindings make a configuration candidate invalid; on reload, rcode keeps the active bindings. The `newline` default is `"shift+enter"` unless `submit` is overridden to something other than `"enter"` or `"return"`, in which case it is `"enter"`.
+
+For build instructions and the plain CLI/TUI distinction, see the [chatbot preset guide](/presets/chatbot).
 
 ```toml
 [frontend.cli]
@@ -74,40 +78,72 @@ quit = "ctrl+q"
 
 ## TUI notification grouping
 
-`notification_grouping` affects spacing in the TUI transcript only. Visible `operation.message` rows are global notifications regardless of severity; other notice and error blocks, including replayed blocks, are normal notifications. Visibility filtering happens first, including `hidden_notifications` for operation-message kinds. The four values group adjacent eligible notifications as follows:
+`notification_grouping` affects spacing in the TUI transcript only. Visible `operation.message` rows are global notifications regardless of severity; other notice and error blocks, including replayed blocks, are normal notifications.
+
+Visibility filtering happens first, including `hidden_notifications` for operation-message kinds. The four values group adjacent eligible notifications as follows:
 
 - `global` (default): adjacent global notifications.
 - `normal`: adjacent normal notifications.
 - `all`: adjacent global and normal notifications, including mixed pairs.
 - `none`: no adjacent notifications are grouped; each is a separate group.
 
-Notifications outside the selected category remain individual groups. Group members have no generated blank between them. Add one generated blank where a group meets other visible content or another group; the final group has one trailing blank, with no synthetic leading blank at the start. Grouping changes generated spacing only: it preserves authored blank rows, message content, order, colors, and the reading anchor. A hot-reload change immediately reprojects retained TUI rows while preserving the reading position. It does not alter filtering or retention, result-overlay layout, Plain output, or daemon delivery. For example, set `notification_grouping = "all"` to group adjacent notifications across both categories. (`CLI-API-02`, `CLI-API-07`.)
+Notifications outside the selected category remain individual groups. Group members have no generated blank between them. Add one generated blank where a group meets other visible content or another group; the final group has one trailing blank, with no synthetic leading blank at the start.
 
-Transient session errors and turn notices are rendered in the TUI as `[session · <source>] <message>`, where `<source>` is `llm` or `turn`, using the global notification prefix and body palette and Markdown rules. The same projection applies to child LLM errors in subagent inspection. The label is local TUI presentation only: it does not publish a global message or make session content eligible for `hidden_notifications` or other global kind filtering. Session routing, hook input, error deduplication, ordinary notification grouping, and Plain text are unchanged.
+Grouping changes generated spacing only: it preserves authored blank rows, message content, order, colors, and the reading anchor. A hot-reload change immediately reprojects retained TUI rows while preserving the reading position. It does not alter filtering or retention, result-overlay layout, Plain output, or daemon delivery.
+
+For example, set `notification_grouping = "all"` to group adjacent notifications across both categories. (`CLI-API-02`, `CLI-API-07`.)
+
+Transient session errors and turn notices are rendered in the TUI as `[session · <source>] <message>`, where `<source>` is `llm` or `turn`, using the global notification prefix and body palette and Markdown rules. The same projection applies to child LLM errors in subagent inspection.
+
+The label is local TUI presentation only: it does not publish a global message or make session content eligible for `hidden_notifications` or other global kind filtering. Session routing, hook input, error deduplication, ordinary notification grouping, and Plain text are unchanged.
 
 ## Thinking display
 
-Some providers can return readable reasoning text (thinking) separately from answer text. TUI builds retain that text in the per-session transcript, including for background sessions and turns that are still running, and they restore completed thinking when a stored session is reopened. The plain line-oriented CLI does not display thinking.
+Some providers can return readable reasoning text (thinking) separately from answer text. TUI builds retain that text in the per-session transcript, including for background sessions and turns that are still running, and they restore completed thinking when a stored session is reopened.
 
-With `show_thinking = false` (the default), each turn that produced thinking shows one `thinking` hint, no matter how many streamed fragments or model calls contributed. With `show_thinking = true`, the TUI renders the retained text literally as it arrives. Changing the setting applies immediately to retained live and replayed content.
+The plain line-oriented CLI does not display thinking.
 
-When a successful response includes completed readable thinking, rcode saves it with the assistant message as display-only history metadata: the reserved `thinking_display` field records the generating turn ID and the thinking text. Because it belongs to the message, it is preserved by stored conversation history and by checkpoints that capture that history, and it is visible to history readers and to subscribers of the completed-response event. It is not a separate output or transcript record, and the completed-response event does not add a second copy to the live transcript.
+With `show_thinking = false` (the default), each turn that produced thinking shows one `thinking` hint, no matter how many streamed fragments or model calls contributed.
 
-When the TUI reopens a stored session, it seeds replayed thinking from valid `thinking_display` metadata before the associated answer and applies the current `show_thinking` value and any temporary `/thinking` choice. Only completed responses that were stored can be restored; streamed fragments from unfinished, failed, or otherwise uncompleted attempts are not recoverable, and messages with missing, malformed, or empty metadata show nothing. Replay uses the stored turn ID to group thinking and does not reconstruct the original order of stream fragments.
+With `show_thinking = true`, the TUI renders the retained text literally as it arrives. Changing the setting applies immediately to retained live and replayed content.
 
-Thinking is display-only. The runtime strips `thinking_display` from request-message copies before the `LLM_BEFORE_REQUEST` hook and the provider request, so it is never sent back to the provider or used as provider-native continuation state. Provider-native signatures and `redacted_thinking` blocks are not rendered as readable thinking; when an adapter returns them in native continuation, they may be retained separately in the `provider_continuation` payload. The setting does not change the model, the requested reasoning effort, request encoding, or conversation context. Neither the hint nor the thinking text enters the generic output hook or the daemon output relay. Live thinking retention remains subject to the normal transcript retention limit.
+When a successful response includes completed readable thinking, rcode saves it with the assistant message as display-only history metadata: the reserved `thinking_display` field records the generating turn ID and the thinking text.
 
-Native provider continuation is separate from thinking display: `show_thinking` never renders the opaque `provider_continuation` payload. When a supported adapter returns native payload, it remains attached to the assistant message in history, checkpoints, and completed-response events, and may contain sensitive provider-returned data. It follows existing history and checkpoint retention behavior. `LLM_BEFORE_REQUEST` receives message copies without `provider_continuation`, and `LLM_AFTER_RESPONSE` does not receive the native envelope.
+Because it belongs to the message, it is preserved by stored conversation history and by checkpoints that capture that history, and it is visible to history readers and to subscribers of the completed-response event.
+
+It is not a separate output or transcript record, and the completed-response event does not add a second copy to the live transcript.
+
+When the TUI reopens a stored session, it seeds replayed thinking from valid `thinking_display` metadata before the associated answer and applies the current `show_thinking` value and any temporary `/thinking` choice.
+
+Only completed responses that were stored can be restored; streamed fragments from unfinished, failed, or otherwise uncompleted attempts are not recoverable, and messages with missing, malformed, or empty metadata show nothing. Replay uses the stored turn ID to group thinking and does not reconstruct the original order of stream fragments.
+
+Thinking is display-only. The runtime strips `thinking_display` from request-message copies before the `LLM_BEFORE_REQUEST` hook and the provider request, so it is never sent back to the provider or used as provider-native continuation state.
+
+Provider-native signatures and `redacted_thinking` blocks are not rendered as readable thinking; when an adapter returns them in native continuation, they may be retained separately in the `provider_continuation` payload.
+
+The setting does not change the model, the requested reasoning effort, request encoding, or conversation context. Neither the hint nor the thinking text enters the generic output hook or the daemon output relay. Live thinking retention remains subject to the normal transcript retention limit.
+
+Native provider continuation is separate from thinking display: `show_thinking` never renders the opaque `provider_continuation` payload.
+
+When a supported adapter returns native payload, it remains attached to the assistant message in history, checkpoints, and completed-response events, and may contain sensitive provider-returned data.
+
+It follows existing history and checkpoint retention behavior. `LLM_BEFORE_REQUEST` receives message copies without `provider_continuation`, and `LLM_AFTER_RESPONSE` does not receive the native envelope.
 
 ### `/thinking` command
 
-In TUI builds, `/thinking on` expands retained thinking and `/thinking off` collapses it back to the hint. Bare `/thinking` toggles the current display preference. The command accepts no argument or exactly `on` or `off`; invalid or surplus arguments print usage without changing the preference. It works while a turn is active, affects only the current frontend instance, and never writes configuration; it is not available in the plain CLI.
+In TUI builds, `/thinking on` expands retained thinking and `/thinking off` collapses it back to the hint. Bare `/thinking` toggles the current display preference.
 
-The `/thinking` choice is temporary. Whenever rcode applies a newer effective configuration version, the configured `show_thinking` value replaces the temporary choice, even if `show_thinking` itself did not change. Rejected reloads and reloads that apply no new effective version (an `Unchanged` result, or a pending-only `Partial` with no effective change) leave the temporary choice in place. Set `show_thinking` in configuration to persist a preference across such reloads and restarts.
+The command accepts no argument or exactly `on` or `off`; invalid or surplus arguments print usage without changing the preference. It works while a turn is active, affects only the current frontend instance, and never writes configuration; it is not available in the plain CLI.
+
+The `/thinking` choice is temporary. Whenever rcode applies a newer effective configuration version, the configured `show_thinking` value replaces the temporary choice, even if `show_thinking` itself did not change.
+
+Rejected reloads and reloads that apply no new effective version (an `Unchanged` result, or a pending-only `Partial` with no effective change) leave the temporary choice in place. Set `show_thinking` in configuration to persist a preference across such reloads and restarts.
 
 ## Tool presentation
 
-Tool activity in the focused session is rendered from display-only `ToolPresentation` snapshots (`PROTO-API-13`), both while a turn runs and when a stored session is reopened (`CLI-API-10`). Each invocation has a stable `execution_id`; updates replace its single TUI row or block in place by increasing `revision`, and a terminal snapshot seals it. Presentation state is display-only: it never changes tool execution, model-facing results, hooks, or feedback ownership.
+Tool activity in the focused session is rendered from display-only `ToolPresentation` snapshots (`PROTO-API-13`), both while a turn runs and when a stored session is reopened (`CLI-API-10`).
+
+Each invocation has a stable `execution_id`; updates replace its single TUI row or block in place by increasing `revision`, and a terminal snapshot seals it. Presentation state is display-only: it never changes tool execution, model-facing results, hooks, or feedback ownership.
 
 | Mode | Display |
 | --- | --- |
@@ -116,18 +152,54 @@ Tool activity in the focused session is rendered from display-only `ToolPresenta
 | `stream` | Shows the summary plus a bounded rolling preview of live output (up to 4096 UTF-8 bytes), replaced by the final body when the call completes. |
 | `reference` | Links to typed child detail without repeating its body. Child references resolve only through the private child inspector (`/subagent`); a missing detail remains explicitly unavailable. |
 
-Statuses are `running`, `succeeded`, `failed`, `cancelled`, and `outcome_unknown`. `outcome_unknown` is a display-only terminal state for interrupted work whose outcome was not observed; it does not fabricate a raw completion event or metric. `truncated` marks a bounded body, and `duration_ms` appears when known.
-In TUI headers, visible live `running` executions show a one-cell Braille spinner at 100 ms intervals; animation stops when no running marker is visible. Replay and terminal rows are static. Status markers are `✓` (succeeded), `✗` (failed), `⊘` (cancelled), and `?` (`outcome_unknown`); non-success statuses retain explicit text. Each header shows the distinct nonblank presentation title immediately after the marker, then the actual tool name separated by ` · `; identical names appear once, and a blank title falls back to the tool name alone. The marker, bold title and tool name, and bold status use state colors: accent for running, green for success, red for failure, gray for cancellation, and yellow for unknown. Summaries stay neutral and elapsed time subdued. Spinner frames are local paint only and do not change transcript identity, wrapping, history, Plain output, or daemon events.
+Statuses are `running`, `succeeded`, `failed`, `cancelled`, and `outcome_unknown`. `outcome_unknown` is a display-only terminal state for interrupted work whose outcome was not observed; it does not fabricate a raw completion event or metric.
 
-Built-in `execute_command` calls use `stream`; `spawn_subagent` and `spawn_custom_subagent` use `reference` with the launched child's ID; other built-in tools use the generic `collapsible` projection. A stored tool message without valid presentation metadata uses the same generic `collapsible` projection in message order with a stable session-local `legacy-…` execution ID; tool result text is never parsed to infer a name, status, or reference.
+`truncated` marks a bounded body, and `duration_ms` appears when known.
+In TUI headers, visible live `running` executions show a one-cell Braille spinner at 100 ms intervals; animation stops when no running marker is visible. Replay and terminal rows are static.
 
-Only the focused session's root execution text, thinking, and root tool presentations enter the main transcript. Child chunks, child tool rows, and child answer bodies are never appended to the parent; inspect a child separately with `/subagent`. A child view renders its own tool presentations from typed child metadata and keeps nested `reference` links for explicit follow-up without bridge text. Plain prints at most one start and one terminal summary per execution; a failed `collapsible` body is not shown automatically and requires explicit inspection. Live and replayed transcripts use the same projection, ordering, and spacing, and replay restores stored presentation metadata even when a session was reopened. `show_tool_output = false` suppresses inline bodies and stream previews in both live and replayed transcripts while keeping concise tool summaries and explicit `/tools` and `/subagent` inspection available. In the TUI, `/tools` opens a local scrollable result popup: in the list, `Tab`/`Shift+Tab` selects entries and `Enter` inspects the selected execution; in detail, `Space` toggles expansion, `Left` collapses, and `Right` expands. When references exist, `Tab`/`Shift+Tab` selects a child and `Enter` follows it; without a child reference, `Enter` toggles expansion. `Up`/`Down`, `PageUp`/`PageDown`, `Home`, and `End` scroll the popup; `Esc` closes it. Configured scroll actions take precedence over their corresponding default scroll keys. These actions stay local, never submit input or change focus, and never infer tool policy from a tool name.
+Status markers are `✓` (succeeded), `✗` (failed), `⊘` (cancelled), and `?` (`outcome_unknown`); non-success statuses retain explicit text.
 
-`/tools` lists the focused session's root tool executions in invocation order, including current live work and settled history; `/tools <execution_id>` shows one private detail. Both are CLI-local reads available while the session is busy, do not attach a session or change focus, and are not written to the conversation, model input, or input history. Reference detail points to child inspection (`/subagent <child_agent_id>`) and never exposes the bridge body. Tool presentation titles, summaries, references, and bodies are inert user-visible data, never interpreted or executed as markup or terminal commands.
+Each header shows the distinct nonblank presentation title immediately after the marker, then the actual tool name separated by ` · `; identical names appear once, and a blank title falls back to the tool name alone.
+
+The marker, bold title and tool name, and bold status use state colors: accent for running, green for success, red for failure, gray for cancellation, and yellow for unknown. Summaries stay neutral and elapsed time subdued.
+
+Spinner frames are local paint only and do not change transcript identity, wrapping, history, Plain output, or daemon events.
+
+Built-in `execute_command` calls use `stream`; `spawn_subagent` and `spawn_custom_subagent` use `reference` with the launched child's ID; other built-in tools use the generic `collapsible` projection.
+
+A stored tool message without valid presentation metadata uses the same generic `collapsible` projection in message order with a stable session-local `legacy-…` execution ID; tool result text is never parsed to infer a name, status, or reference.
+
+Only the focused session's root execution text, thinking, and root tool presentations enter the main transcript. Child chunks, child tool rows, and child answer bodies are never appended to the parent; inspect a child separately with `/subagent`.
+
+A child view renders its own tool presentations from typed child metadata and keeps nested `reference` links for explicit follow-up without bridge text.
+
+Plain prints at most one start and one terminal summary per execution; a failed `collapsible` body is not shown automatically and requires explicit inspection. Live and replayed transcripts use the same projection, ordering, and spacing, and replay restores stored presentation metadata even when a session was reopened.
+
+`show_tool_output = false` suppresses inline bodies and stream previews in both live and replayed transcripts while keeping concise tool summaries and explicit `/tools` and `/subagent` inspection available.
+
+In the TUI, `/tools` opens a local scrollable result popup: in the list, `Tab`/`Shift+Tab` selects entries and `Enter` inspects the selected execution; in detail, `Space` toggles expansion, `Left` collapses, and `Right` expands.
+
+When references exist, `Tab`/`Shift+Tab` selects a child and `Enter` follows it; without a child reference, `Enter` toggles expansion. `Up`/`Down`, `PageUp`/`PageDown`, `Home`, and `End` scroll the popup; `Esc` closes it. Configured scroll actions take precedence over their corresponding default scroll keys.
+
+These actions stay local, never submit input or change focus, and never infer tool policy from a tool name.
+
+`/tools` lists the focused session's root tool executions in invocation order, including current live work and settled history; `/tools <execution_id>` shows one private detail.
+
+Both are CLI-local reads available while the session is busy, do not attach a session or change focus, and are not written to the conversation, model input, or input history.
+
+Reference detail points to child inspection (`/subagent <child_agent_id>`) and never exposes the bridge body. Tool presentation titles, summaries, references, and bodies are inert user-visible data, never interpreted or executed as markup or terminal commands.
 
 ## TUI prompt formatting
 
-In TUI builds, the prompt supports the shared style tags and literal-brace escapes described in [shared frontend configuration](/configuration/frontend#template-syntax); it does not interpolate placeholders, so an unknown `{name}` remains literal. The prompt starts bold. When `prompt` is omitted, the default `"rcode> "` also receives an implicit `{rust}` foreground; an explicitly configured prompt does not. For submissions whose input policy enables echo, its formatted prefix appears in the input bar, submitted-input echoes, and replayed user messages, but styling applies only to the prompt prefix, never to the message text; continuation lines align with the prefix's visible width. Rendered output keeps the same spacing live and in replay: a submitted-input echo and each completed turn end with one generated trailing blank, while notice and error output follows [TUI notification grouping](#tui-notification-grouping); adjacent generated spacing requests coalesce to one blank. Replay does not add notices absent from the stored messages.
+In TUI builds, the prompt supports the shared style tags and literal-brace escapes described in [shared frontend configuration](/configuration/frontend#template-syntax); it does not interpolate placeholders, so an unknown `{name}` remains literal.
+
+The prompt starts bold. When `prompt` is omitted, the default `"rcode> "` also receives an implicit `{rust}` foreground; an explicitly configured prompt does not.
+
+For submissions whose input policy enables echo, its formatted prefix appears in the input bar, submitted-input echoes, and replayed user messages, but styling applies only to the prompt prefix, never to the message text; continuation lines align with the prefix's visible width.
+
+Rendered output keeps the same spacing live and in replay: a submitted-input echo and each completed turn end with one generated trailing blank, while notice and error output follows [TUI notification grouping](#tui-notification-grouping). Adjacent generated spacing requests coalesce to one blank.
+
+Replay does not add notices absent from the stored messages.
 
 ```toml
 [frontend.cli]
@@ -135,7 +207,9 @@ prompt = "{bold}{rust}rcode> {reset}"
 divider_color = "rust"
 ```
 
-`divider_color` sets both one-row separators: the top sits immediately below the shared `frontend.top_status_bar` and the bottom immediately above the shared `frontend.status_bar`. An empty `frontend.top_status_bar` hides only the top bar and its divider. In compact layouts, the bottom divider is omitted first; in very short layouts, both dividers are omitted to preserve the status bars, input, and transcript. Both separators are shown when space permits.
+`divider_color` sets both one-row separators: the top sits immediately below the shared `frontend.top_status_bar` and the bottom immediately above the shared `frontend.status_bar`. An empty `frontend.top_status_bar` hides only the top bar and its divider.
+
+In compact layouts, the bottom divider is omitted first; in very short layouts, both dividers are omitted to preserve the status bars, input, and transcript. Both separators are shown when space permits.
 
 ## TUI code syntax highlighting
 
@@ -152,7 +226,9 @@ Fenced code is highlighted only when its language label is recognized; the rende
 
 Unknown or missing labels and indented code are not guessed or syntax-highlighted. Inline code appearance is unchanged by this setting.
 
-Token styles use the existing foreground-only palette: keywords and storage are magenta; comments are dim dark gray; strings are green; numbers and constants are yellow; functions are bold cyan; types are light cyan; tags are blue; attributes are yellow; and variables are blue. Markdown and code rendering add no background color or reverse video. Explicit formatting such as `{bg:#202020}` remains available for the prompt and shared status bars.
+Token styles use the existing foreground-only palette: keywords and storage are magenta; comments are dim dark gray; strings are green; numbers and constants are yellow; functions are bold cyan; types are light cyan; tags are blue; attributes are yellow; and variables are blue.
+
+Markdown and code rendering add no background color or reverse video. Explicit formatting such as `{bg:#202020}` remains available for the prompt and shared status bars.
 
 For the shared template grammar, built-in bar placeholders, safe TUI display projection, and provider behavior, see [shared frontend configuration](/configuration/frontend). The TUI passes the focused session ID to registered status-bar providers.
 
@@ -160,18 +236,34 @@ The TUI refreshes both bars after `status_bar.updated` and relevant session, tur
 
 ### Per-turn reply footer
 
-`frontend.turn_footer` is independent of `frontend.top_status_bar` and `frontend.status_bar`; only TUI builds render it. The shared default arrays and complete placeholder semantics are in [shared frontend configuration](/configuration/frontend#per-turn-footer-placeholders). Set it to `[]` to hide all per-turn footers. To restore the default, omit the field or set a non-empty custom template. The field remains hot-reloadable, and changes reproject retained live and replayed footers.
+`frontend.turn_footer` is independent of `frontend.top_status_bar` and `frontend.status_bar`; only TUI builds render it. The shared default arrays and complete placeholder semantics are in [shared frontend configuration](/configuration/frontend#per-turn-footer-placeholders).
 
-Use the common template grammar documented in [shared frontend configuration](/configuration/frontend#template-syntax). The shared default uses `turn_uncached_input_tokens` for the input field, excluding cache-read tokens but retaining cache-write input. The full input total remains available as the optional custom placeholder `turn_input_tokens`, and `turn_total_tokens` remains the optional checked input-plus-output total; neither is in the default. For example:
+Set it to `[]` to hide all per-turn footers. To restore the default, omit the field or set a non-empty custom template. The field remains hot-reloadable, and changes reproject retained live and replayed footers.
+
+Use the common template grammar documented in [shared frontend configuration](/configuration/frontend#template-syntax). The shared default uses `turn_uncached_input_tokens` for the input field, excluding cache-read tokens but retaining cache-write input.
+
+The full input total remains available as the optional custom placeholder `turn_input_tokens`, and `turn_total_tokens` remains the optional checked input-plus-output total; neither is in the default. For example:
 
 ```toml
 [frontend]
 turn_footer = ["in {turn_input_tokens}", "total {turn_total_tokens}"]
 ```
 
-The footer is ordinary transcript text beneath each accepted final root or registered child reply, and it also appears once after each fully settled tool batch on the last invocation in request order, not completion order. There is exactly one blank line before and after a visible footer. A final reply uses only its own final interval, and a batch footer uses only its matching settled-batch interval; render no duplicate when answer text precedes tool calls. Partial streams, partial batches, tool-call intermediates, failed replies, and replies without an exact accepted anchor and matching execution/interval identity do not get a footer. Correlate by exact execution identity, never by tool name, call ID, or display position alone.
+The footer is ordinary transcript text beneath each accepted final root or registered child reply, and it also appears once after each fully settled tool batch on the last invocation in request order, not completion order. There is exactly one blank line before and after a visible footer.
 
-A live batch interval is carried on the last ordered live `ToolPresentation` as the live-only `turn_interval`; replay and footer hydration use the ordered `intervals` from the durable journal record. When a stored session is reopened, registered child final replies are replayed under their exact originating root input, before that root turn's final answer when one exists. Each root retry attempt keeps its own display anchor and metric identity and is associated with the original input through trusted retry provenance rather than a duplicated user message. A footer is restored only for the exact anchored reply or batch with its matching execution record and interval; legacy answers may use whole-execution fallback, while legacy or unanchored replies are never guessed into place. If a metric record, interval, or identity match is missing, unsupported, or malformed, the answer remains and only its footer is omitted.
+A final reply uses only its own final interval, and a batch footer uses only its matching settled-batch interval; render no duplicate when answer text precedes tool calls.
+
+Partial streams, partial batches, tool-call intermediates, failed replies, and replies without an exact accepted anchor and matching execution/interval identity do not get a footer. Correlate by exact execution identity, never by tool name, call ID, or display position alone.
+
+A live batch interval is carried on the last ordered live `ToolPresentation` as the live-only `turn_interval`; replay and footer hydration use the ordered `intervals` from the durable journal record.
+
+When a stored session is reopened, registered child final replies are replayed under their exact originating root input, before that root turn's final answer when one exists.
+
+Each root retry attempt keeps its own display anchor and metric identity and is associated with the original input through trusted retry provenance rather than a duplicated user message.
+
+A footer is restored only for the exact anchored reply or batch with its matching execution record and interval; legacy answers may use whole-execution fallback, while legacy or unanchored replies are never guessed into place.
+
+If a metric record, interval, or identity match is missing, unsupported, or malformed, the answer remains and only its footer is omitted.
 
 For the complete built-in footer placeholder list, value formats, availability rules, interval duration and estimated-throughput semantics, and missing-data/legacy rules, see [per-turn footer placeholders](/configuration/frontend#per-turn-footer-placeholders).
 
@@ -179,59 +271,184 @@ For the complete built-in footer placeholder list, value formats, availability r
 
 ## TUI prompt completion and history
 
-Command recognition and completion require an unquoted, unescaped literal `/` after any leading Unicode whitespace (`PROTO-API-08`). Typing `/` opens floating command completions and hints above the prompt, with compact labels generated from the active command grammar; a prefix such as `/session sw ` shows matching completions. `/help` shows the complete grammar alternatives with the matched visible spelling; for multi-alternative commands it puts the visible name, aliases when applicable, and summary on one group heading followed by indented full usage alternatives, while single-form commands retain one line. TUI semantic coloring applies only to rendered completion labels, hints, and `/help` and never adds terminal controls or ANSI styling to plain output or RPC. Press `Tab` to insert a completion, including known session IDs for `/session sw` and the explicit-target form of `/session rm`. Candidate labels may abbreviate IDs, but insertion always uses the full ID. `/session rm ` offers `confirm` for the focused-session form, and after an explicit ID it can offer the required final `confirm`. `/session ls` presents its result in the scrollable popup with full session IDs; Plain output also shows full IDs, for both `current` and `all` scopes. While the completion popup is open, `Up` and `Down` select candidates; `Esc` dismisses it. Use the `newline` binding to enter multi-line input (`Shift+Enter` by default, or `Enter` if `submit` is set to something other than `enter` or `return`). With the completion popup closed and no result overlay visible, `Up` and `Down` move between input lines before navigating input history; moving past the newest entry restores the unsent draft. While a result overlay is visible, its navigation keys do not navigate input history or move the transcript.
+Command recognition and completion require an unquoted, unescaped literal `/` after any leading Unicode whitespace (`PROTO-API-08`). Typing `/` opens floating command completions and hints above the prompt, with compact labels generated from the active command grammar; a prefix such as `/session sw ` shows matching completions.
 
-`/subagent ` completion lists only children of the focused session. Each label uses the shared completion-ID format: a safe short ID followed by an optional title in parentheses; a usable task summary supplies the title when the registered title is missing or unusable. Candidates with identical display labels remain distinct, with no collision ordinals. The description shows role and status joined by ` · `, separated from the label by ` — `, without repeating the ID. Status shows `running` first, then `failed` for a confirmed failure, otherwise `not running`; confirmed input-free retry eligibility is distinguished separately when known. Missing title and summary text is omitted, and child-supplied display text is kept to one safe line. Plain discovery uses the same title preference and retains full IDs. Candidates update as children change, and `Tab` inserts the full exact child ID. This completion is independent of `show_subagent_tree` notices and does not open a separate picker.
+`/help` shows the complete grammar alternatives with the matched visible spelling; for multi-alternative commands it puts the visible name, aliases when applicable, and summary on one group heading followed by indented full usage alternatives, while single-form commands retain one line.
+
+TUI semantic coloring applies only to rendered completion labels, hints, and `/help` and never adds terminal controls or ANSI styling to plain output or RPC.
+
+Press `Tab` to insert a completion, including known session IDs for `/session sw` and the explicit-target form of `/session rm`. Candidate labels may abbreviate IDs, but insertion always uses the full ID.
+
+`/session rm ` offers `confirm` for the focused-session form, and after an explicit ID it can offer the required final `confirm`. `/session ls` presents its result in the scrollable popup with full session IDs; Plain output also shows full IDs, for both `current` and `all` scopes.
+
+While the completion popup is open, `Up` and `Down` select candidates; `Esc` dismisses it. Use the `newline` binding to enter multi-line input (`Shift+Enter` by default, or `Enter` if `submit` is set to something other than `enter` or `return`).
+
+With the completion popup closed and no result overlay visible, `Up` and `Down` move between input lines before navigating input history; moving past the newest entry restores the unsent draft. While a result overlay is visible, its navigation keys do not navigate input history or move the transcript.
+
+`/subagent ` completion lists only children of the focused session. Each label uses the shared completion-ID format: a safe short ID followed by an optional title in parentheses; a usable task summary supplies the title when the registered title is missing or unusable.
+
+Candidates with identical display labels remain distinct, with no collision ordinals.
+
+The description shows role and status joined by ` · `, separated from the label by ` — `, without repeating the ID. Status shows `running` first, then `failed` for a confirmed failure, otherwise `not running`; confirmed input-free retry eligibility is distinguished separately when known.
+
+Missing title and summary text is omitted, and child-supplied display text is kept to one safe line.
+
+Plain discovery uses the same title preference and retains full IDs. Candidates update as children change, and `Tab` inserts the full exact child ID. This completion is independent of `show_subagent_tree` notices and does not open a separate picker.
+
 Candidates, Plain discovery, and inspector cycling use a stable descending sort by the single key `resumed_at.or(created_at)`; summaries with neither timestamp sort last, and ties keep their input order.
 
-The child inspector leads its pinned header with the registered child title when present, followed by role and child ID. Its observed status uses the same `running`, then `failed` for confirmed failure, otherwise `not running` projection, with confirmed input-free retry eligibility shown separately when known; historical projection is not retry authority and admission rechecks it. Inside the inspector, `Tab` and `Shift+Tab` cycle forward and backward through running children only in the current order, skipping completed entries and wrapping; with no other running target, stay on the current view. Direct `/subagent <child_agent_id>` selection still opens any child, including stopped children.
+The child inspector leads its pinned header with the registered child title when present, followed by role and child ID.
+
+Its observed status uses the same `running`, then `failed` for confirmed failure, otherwise `not running` projection, with confirmed input-free retry eligibility shown separately when known; historical projection is not retry authority and admission rechecks it.
+
+Inside the inspector, `Tab` and `Shift+Tab` cycle forward and backward through running children only in the current order, skipping completed entries and wrapping; with no other running target, stay on the current view.
+
+Direct `/subagent <child_agent_id>` selection still opens any child, including stopped children.
 
 `/tools ` completion lists root tool execution IDs of the focused session with short descriptions; selecting a candidate inserts the full exact `execution_id`. Candidates stay within the focused session and reflect its current live and settled tool presentations.
 
 ### Model catalog and model-target completion
 
-`/model ls` shows enabled-provider model counts; `/model ls <provider>` lists one provider, and `/model ls --all` lists all enabled providers. These are session-independent reads of the committed catalog snapshot, so listing does not start provider discovery or require a focused session. TUI displays the result in a scrollable popup; Plain prints text.
+`/model ls` shows enabled-provider model counts; `/model ls <provider>` lists one provider, and `/model ls --all` lists all enabled providers.
 
-`/model refresh [<provider>]` explicitly refreshes one enabled provider or all enabled providers when omitted. It is session-independent and may make authenticated network requests through providers that support model discovery; the automatic-discovery defaults are described in [LLM provider configuration](/configuration/llm-providers#model-catalog-and-discovery). An admitted refresh has one global summary with kind `model.catalog.refresh`.
+These are session-independent reads of the committed catalog snapshot, so listing does not start provider discovery or require a focused session. TUI displays the result in a scrollable popup; Plain prints text.
 
-TUI `Tab` completion uses the same pure catalog projection as daemon `command.complete`: it advances through provider, model, and level, using `provider/` and `model:` as intermediate stops without inserting a premature space. Repeated fallback completion replaces only the comma-separated item under the cursor. For a model, completion offers `auto`, `default`, and distinct valid advertised `thinking_levels`, including custom tokens. When no usable levels are advertised—including an empty list—it offers both aliases and all seven built-in levels, with support marked unknown for those built-ins; it never guesses support from a model name. Completion reads the cached snapshot and performs no per-keystroke network request. Catalog rows are suggestions, not a whitelist; a manually entered valid target need not appear in the catalog. See [Agent runtime](/configuration/agent-runtime#model-target-syntax-and-levels) for the complete target syntax, aliases, and custom-token rules.
+`/model refresh [<provider>]` explicitly refreshes one enabled provider or all enabled providers when omitted.
 
-For `/config show [path]`, `/config set <path> <raw TOML>`, and `/config unset <path>`, `Tab` advances through one owner-provided dotted path component at a time, including the following `.` when another component exists. Press `Tab` again to continue; `Up` and `Down` select among sibling suggestions. Completion uses the decoded path argument, so dots inside a quoted key are not component boundaries. Exact eligible leaf suggestions carry their owner's static purpose description; branch stops carry navigation help only. Descriptions are display metadata, not authorization, and completion never supplies actual configured values, invokes owner callbacks, or enumerates dynamic collection members (such as provider IDs, role names, or schedule entries).
+It is session-independent and may make authenticated network requests through providers that support model discovery; the automatic-discovery defaults are described in [LLM provider configuration](/configuration/llm-providers#model-catalog-and-discovery).
 
-`/config show` also accepts one optional trailing separator outside quotes as a prefix filter (for example `/config show llm_providers.`), matching verified registered keys by complete decoded path-segment prefix; `/config set` and `/config unset` do not expand prefixes. Exact keys and their registered descendants are selected; unknown or unsafe paths never disclose values, and protected entries are never suggested. Dynamic collection members are not registered paths and are never offered by completion; an owner may project approved members only at the collection's static key for `show`. Completion and `/config status` never expand hidden or dynamic child names.
+An admitted refresh has one global summary with kind `model.catalog.refresh`.
 
-For `/config set`, completion after the decoded path uses the static `config_values` syntax source: owner-approved booleans (`true`/`false`), paired quotes whose cursor is placed inside, explicitly allowed quoted enum choices, and paired brackets with matching array element suggestions. A candidate may include a relative UTF-8 byte `cursor_offset` into its `insert_text` to place the cursor inside empty pairs or quoted choices; it is omitted for ordinary end placement. Completion preserves surrounding quotes, spaces, suffix text, and quoted commas inside arrays, never shell-encodes inserted embedded syntax, and never reveals configured values, dynamic state, or inferred schemas. Without a hint, enter the raw TOML value after the path normally; the same grammar and sources apply in the daemon.
+TUI `Tab` completion uses the same pure catalog projection as daemon `command.complete`: it advances through provider, model, and level, using `provider/` and `model:` as intermediate stops without inserting a premature space. Repeated fallback completion replaces only the comma-separated item under the cursor.
+
+For a model, completion offers `auto`, `default`, and distinct valid advertised `thinking_levels`, including custom tokens. When no usable levels are advertised—including an empty list—it offers both aliases and all seven built-in levels, with support marked unknown for those built-ins; it never guesses support from a model name.
+
+Completion reads the cached snapshot and performs no per-keystroke network request.
+
+Catalog rows are suggestions, not a whitelist; a manually entered valid target need not appear in the catalog. See [Agent runtime](/configuration/agent-runtime#model-target-syntax-and-levels) for the complete target syntax, aliases, and custom-token rules.
+
+For `/config show [path]`, `/config set <path> <raw TOML>`, and `/config unset <path>`, `Tab` advances through one owner-provided dotted path component at a time, including the following `.` when another component exists. Press `Tab` again to continue; `Up` and `Down` select among sibling suggestions.
+
+Completion uses the decoded path argument, so dots inside a quoted key are not component boundaries.
+
+Exact eligible leaf suggestions carry their owner's static purpose description; branch stops carry navigation help only.
+
+Descriptions are display metadata, not authorization, and completion never supplies actual configured values, invokes owner callbacks, or enumerates dynamic collection members (such as provider IDs, role names, or schedule entries).
+
+`/config show` also accepts one optional trailing separator outside quotes as a prefix filter (for example `/config show llm_providers.`), matching verified registered keys by complete decoded path-segment prefix; `/config set` and `/config unset` do not expand prefixes.
+
+Exact keys and their registered descendants are selected; unknown or unsafe paths never disclose values, and protected entries are never suggested.
+
+Dynamic collection members are not registered paths and are never offered by completion; an owner may project approved members only at the collection's static key for `show`. Completion and `/config status` never expand hidden or dynamic child names.
+
+For `/config set`, completion after the decoded path uses the static `config_values` syntax source: owner-approved booleans (`true`/`false`), paired quotes whose cursor is placed inside, explicitly allowed quoted enum choices, and paired brackets with matching array element suggestions.
+
+A candidate may include a relative UTF-8 byte `cursor_offset` into its `insert_text` to place the cursor inside empty pairs or quoted choices; it is omitted for ordinary end placement.
+
+Completion preserves surrounding quotes, spaces, suffix text, and quoted commas inside arrays, never shell-encodes inserted embedded syntax, and never reveals configured values, dynamic state, or inferred schemas. Without a hint, enter the raw TOML value after the path normally; the same grammar and sources apply in the daemon.
 
 Quoting does not change decoded values: `/session rm \"confirm\" confirm` explicitly targets a session whose ID is `confirm`, while `/session rm confirm` targets the focused session (`AGT-API-09`).
 
-On TUI startup, `rcode` enables Kitty keyboard disambiguation (`DISAMBIGUATE_ESCAPE_CODES`), so terminals supporting the Kitty keyboard protocol—such as Kitty, Ghostty, WezTerm, Alacritty, iTerm2 with CSI-u, and Windows Terminal—can distinguish `Shift+Enter` from `Enter`. If your terminal or multiplexer does not forward modified `Enter` chords (for example, macOS Terminal.app or `tmux` without `extended-keys`), rebind `submit` (for example, `submit = "ctrl+s"`), which automatically defaults `newline` to `"enter"`, or set an explicit chord for `newline`.
+On TUI startup, `rcode` enables Kitty keyboard disambiguation (`DISAMBIGUATE_ESCAPE_CODES`), so terminals supporting the Kitty keyboard protocol—such as Kitty, Ghostty, WezTerm, Alacritty, iTerm2 with CSI-u, and Windows Terminal—can distinguish `Shift+Enter` from `Enter`.
 
-Transcript scrolling uses `PageUp` and `PageDown` by default. When a result overlay is open, and no configured action takes precedence, unmodified `Up` and `Down` scroll it by one visual row, `PageUp` and `PageDown` page it, and `Home` and `End` jump to its first and last viewport. Repeated arrow-key events from a held key each scroll one row. Configured `scroll_up` and `scroll_down` bindings page the currently visible surface with one row of overlap; while an overlay is open, they scroll only that result and leave the transcript position unchanged. Mouse-wheel capture is disabled by default; set `enable_mouse_scroll = true` to enable it, and wheel events then scroll the open result or, if none is open, the transcript by one row. If your terminal sends arrow-key events rather than mouse-wheel events, use `Up` and `Down` to inspect an open result without enabling mouse capture.
+If your terminal or multiplexer does not forward modified `Enter` chords (for example, macOS Terminal.app or `tmux` without `extended-keys`), rebind `submit` (for example, `submit = "ctrl+s"`), which automatically defaults `newline` to `"enter"`, or set an explicit chord for `newline`.
 
-Some terminal emulators, including xterm.js as used by Orca (Stably AI), may translate wheel or trackpad deltas (including momentum) into `Up`/`Down` events on the alternate screen even when `enable_mouse_scroll` is false; these are distinct from `MouseScroll` events. Behavior varies by terminal/version: `/config` uses arrow keys to scroll, while bare chat does not. Outside history, `Down` does nothing; after popup/draft handling, `Up` may recall entries allowed by their input-history policy. See [Orca PR #19956](https://github.com/stablyai/orca/pull/19956).
+Transcript scrolling uses `PageUp` and `PageDown` by default. When a result overlay is open, and no configured action takes precedence, unmodified `Up` and `Down` scroll it by one visual row, `PageUp` and `PageDown` page it, and `Home` and `End` jump to its first and last viewport. Repeated arrow-key events from a held key each scroll one row.
+
+Configured `scroll_up` and `scroll_down` bindings page the currently visible surface with one row of overlap; while an overlay is open, they scroll only that result and leave the transcript position unchanged.
+
+Mouse-wheel capture is disabled by default; set `enable_mouse_scroll = true` to enable it, and wheel events then scroll the open result or, if none is open, the transcript by one row. If your terminal sends arrow-key events rather than mouse-wheel events, use `Up` and `Down` to inspect an open result without enabling mouse capture.
+
+Some terminal emulators, including xterm.js as used by Orca (Stably AI), may translate wheel or trackpad deltas (including momentum) into `Up`/`Down` events on the alternate screen even when `enable_mouse_scroll` is false; these are distinct from `MouseScroll` events.
+
+Behavior varies by terminal/version: `/config` uses arrow keys to scroll, while bare chat does not. Outside history, `Down` does nothing; after popup/draft handling, `Up` may recall entries allowed by their input-history policy. See [Orca PR #19956](https://github.com/stablyai/orca/pull/19956).
 
 ### CLI input history and privacy
 
-Input-history policy applies in both the plain CLI and TUI. With an active persistent history sink, rcode maintains two input histories: an in-process recall list and the persistent subset in `history_file`. The recall list includes eligible `Process` and `Persistent` submissions; only `Persistent` submissions are written to the file. Ordinary prompts and commands default to persistent history and submitted-input echo. Process-only submissions remain recallable in memory but are excluded from the input-history file and checkpoints; private editor input is not echoed into the transcript or sent through generic output hooks or events. `None` omits a submission from both histories, independently of its echo setting.
+Input-history policy applies in both the plain CLI and TUI. With an active persistent history sink, rcode maintains two input histories: an in-process recall list and the persistent subset in `history_file`. The recall list includes eligible `Process` and `Persistent` submissions; only `Persistent` submissions are written to the file.
 
-`/config` input is never echoed. Valid `/config` shorthand, `/config show` without a path, `/config status`, `/config reload`, and `/config save`/`/config save confirm` forms are eligible for both histories when a persistent sink is available. A path-bearing `/config show <path>` or `/config unset <path>` form is persistent only when its decoded path is an exact verified safe leaf; a prefix selector or trailing separator for show is process-only unless it names an exact safe canonical leaf. `/config set`, including its raw TOML value, and malformed or ambiguous editor submissions are process-only. The live draft and process-local recall can still expose sensitive text to anyone viewing or recalling the terminal session. These rules govern rcode-managed input handling only: terminal and operating-system echo, scrollback, and history are outside the application's control. They do not change the explicit `/config save` operation or its normal confirmation rules.
+Ordinary prompts and commands default to persistent history and submitted-input echo. Process-only submissions remain recallable in memory but are excluded from the input-history file and checkpoints; private editor input is not echoed into the transcript or sent through generic output hooks or events.
+
+`None` omits a submission from both histories, independently of its echo setting.
+
+`/config` input is never echoed. Valid `/config` shorthand, `/config show` without a path, `/config status`, `/config reload`, and `/config save`/`/config save confirm` forms are eligible for both histories when a persistent sink is available.
+
+A path-bearing `/config show <path>` or `/config unset <path>` form is persistent only when its decoded path is an exact verified safe leaf; a prefix selector or trailing separator for show is process-only unless it names an exact safe canonical leaf.
+
+`/config set`, including its raw TOML value, and malformed or ambiguous editor submissions are process-only. The live draft and process-local recall can still expose sensitive text to anyone viewing or recalling the terminal session.
+
+These rules govern rcode-managed input handling only: terminal and operating-system echo, scrollback, and history are outside the application's control. They do not change the explicit `/config save` operation or its normal confirmation rules.
 
 Successful history loads, file switches, and recovery/retry replace the active histories rather than merging with old in-memory entries. Imported legacy entries are reclassified under current input policies; excluding an entry from current persistent history does not erase bytes already present in its source file or an older checkpoint.
 
 At the bottom, the transcript follows new output. Scrolling up switches the focused session to manual reading: its position stays anchored through streamed output, turn completion, footer updates, session switches, and reflow when possible. Scroll back to the bottom or submit a new prompt to resume following.
 
-Private `/config` inspection and status results, save-warning and confirmation previews, potentially sensitive, lengthy, or unclassified results, and fixed history I/O failure notices open the local scrollable viewer. It starts at the first wrapped row. Its contents are not transcript or input-history entries. The first non-navigation key press, bracketed paste, or captured mouse-button press dismisses a `/config` viewer and continues through normal input handling exactly once; a paste remains one draft edit and never submits automatically. There is no public setting for `/config` dismissal behavior. The viewer styles headings, paths, labels, values, warnings, and errors by role; displayed text remains literal and is never interpreted as markup.
+Private `/config` inspection and status results, save-warning and confirmation previews, potentially sensitive, lengthy, or unclassified results, and fixed history I/O failure notices open the local scrollable viewer. It starts at the first wrapped row. Its contents are not transcript or input-history entries.
 
-`/config show` groups verified entries by TOML parent section, with escaped keys and effective values on assignment lines, leaving one blank line after each group heading and between protected TOML sections; scalar assignments stay consecutive. Tables and arrays of tables in an assignment or annotation are replaced with unnumbered `<table>` and `<array of tables>` markers, followed by nested Markdown blockquotes (one additional level per descent) with full escaped TOML section paths, one `[[path]]` section per table-array element in order, and gray view/source labels using only independently proven flags; scalar arrays stay inline and empty collections are preserved. In the TUI, headings use muted blue-gray, keys are bold lavender, strings green, numbers orange, booleans purple, values subdued, and annotations use gray `(default: …; apply: …; source: …)` text, distinguishing apply and source in blue tones; `pending` (the accepted desired value for an admitted restart difference) and `origin` (the next lower supplying layer's value, omitting implicit built-in defaults and absent layers) are private inspection annotations shown only when applicable. The private inspection popup opts into `Presentation.quote_blocks = true`; nested blocks use leading Markdown `> ` markers (with muted vertical bars in the TUI, repeated on visual wraps), and the same markers remain in plain content and RPC while the boolean is omitted from wire JSON when false. Withheld and absent states remain withheld or absent rather than being replaced by an invented effective value. Settings are public by default inside each owner's declared typed schema; an owner may explicitly hide a named field or an entire subtree. Declared hidden names and unrecognized paths are grouped under `Protected settings`; leaf names are displayed as `key = <hidden>` under their TOML parent section, while an opaque hidden subtree is shown as its own `[path]` section followed by `<hidden>`, with no hidden counts and no child names below an opaque node; visibility is decided by the registering owner alone, never hardcoded by the shared configuration layer or a domain-specific frontend rule. For dynamic collections the owner instantiates its schema under authorized public identifiers and may project typed members only at the static key; excluded members reveal no presence and do not affect public values. Selected inputs whose own evidence is command-tainted or unproven, secrets, and rows with hidden or unproven provenance remain withheld; unknown or unsafe paths return fixed value-free feedback. Prompt and template literals are public for private inspection even when personally sensitive; inspection never executes `!command` or displays command text or results. The frontend owner's public fields are the shared `frontend.top_status_bar`, `frontend.status_bar`, and `frontend.turn_footer` templates and the `frontend.cli` fields `prompt`, `history_file`, `local_state_dir`, `enable_syntax_highlighting`, `enable_mouse_scroll`, `show_subagent_tree`, `show_tool_output`, `show_thinking`, `divider_color`, `hidden_notifications`, `notification_grouping`, and TUI keybindings when built with TUI. The same selector and protected policy apply with or without the Loader, and without the Loader only owner-attested source-independent built-in defaults can be shown.
+The first non-navigation key press, bracketed paste, or captured mouse-button press dismisses a `/config` viewer and continues through normal input handling exactly once; a paste remains one draft edit and never submits automatically. There is no public setting for `/config` dismissal behavior.
 
-`/config status` remains value-free and lists only authorized public names and visible counts for pending restart-required paths, unsaved overlay entries, and saved-but-masked entries, using a fixed notice independent of hidden membership. Its source-participation hint is generic (`none`, `present`, or `unknown`) and contains no source name, path, environment variable name, or value; unknown provenance is reported as `unknown`, not `none`, and no reload hint is shown when none applies or provenance is unknown. A confirmable save preview lists every staged path and identifies the masked subset. Private diagnostics may identify the affected field path and source category, with actionable guidance when known, but never expose configuration values, `!command` output, or raw underlying errors. These details stay in the local viewer and are not sent through global notifications, generic output hooks, or logs.
+The viewer styles headings, paths, labels, values, warnings, and errors by role; displayed text remains literal and is never interpreted as markup.
+
+`/config show` groups verified entries by TOML parent section, with escaped keys and effective values on assignment lines, leaving one blank line after each group heading and between protected TOML sections; scalar assignments stay consecutive.
+
+Tables and arrays of tables in an assignment or annotation are replaced with unnumbered `<table>` and `<array of tables>` markers.
+
+These markers are followed by nested Markdown blockquotes (one additional level per descent) with full escaped TOML section paths, one `[[path]]` section per table-array element in order, and gray view/source labels using only independently proven flags.
+
+Scalar arrays stay inline and empty collections are preserved.
+
+In the TUI, headings use muted blue-gray, keys are bold lavender, strings green, numbers orange, booleans purple, values subdued, and annotations use gray `(default: …; apply: …; source: …)` text, distinguishing apply and source in blue tones.
+
+`pending` (the accepted desired value for an admitted restart difference) and `origin` (the next lower supplying layer's value, omitting implicit built-in defaults and absent layers) are private inspection annotations shown only when applicable.
+
+The private inspection popup opts into `Presentation.quote_blocks = true`. Nested blocks use leading Markdown `> ` markers (with muted vertical bars in the TUI, repeated on visual wraps), and the same markers remain in plain content and RPC while the boolean is omitted from wire JSON when false.
+
+Withheld and absent states remain withheld or absent rather than being replaced by an invented effective value.
+
+Settings are public by default inside each owner's declared typed schema; an owner may explicitly hide a named field or an entire subtree.
+
+Declared hidden names and unrecognized paths are grouped under `Protected settings`; leaf names are displayed as `key = <hidden>` under their TOML parent section, while an opaque hidden subtree is shown as its own `[path]` section followed by `<hidden>`, with no hidden counts and no child names below an opaque node.
+
+Visibility is decided by the registering owner alone, never hardcoded by the shared configuration layer or a domain-specific frontend rule.
+
+For dynamic collections the owner instantiates its schema under authorized public identifiers and may project typed members only at the static key; excluded members reveal no presence and do not affect public values.
+
+Selected inputs whose own evidence is command-tainted or unproven, secrets, and rows with hidden or unproven provenance remain withheld; unknown or unsafe paths return fixed value-free feedback.
+
+Prompt and template literals are public for private inspection even when personally sensitive; inspection never executes `!command` or displays command text or results.
+
+The frontend owner's public fields are:
+
+- the shared `frontend.top_status_bar`, `frontend.status_bar`, and `frontend.turn_footer` templates;
+- the `frontend.cli` fields `prompt`, `history_file`, `local_state_dir`, `enable_syntax_highlighting`, `enable_mouse_scroll`, `show_subagent_tree`, `show_tool_output`, `show_thinking`, `divider_color`, `hidden_notifications`, `notification_grouping`;
+- TUI keybindings when built with TUI.
+
+The same selector and protected policy apply with or without the Loader, and without the Loader only owner-attested source-independent built-in defaults can be shown.
+
+`/config status` remains value-free and lists only authorized public names and visible counts for pending restart-required paths, unsaved overlay entries, and saved-but-masked entries, using a fixed notice independent of hidden membership.
+
+Its source-participation hint is generic (`none`, `present`, or `unknown`) and contains no source name, path, environment variable name, or value; unknown provenance is reported as `unknown`, not `none`, and no reload hint is shown when none applies or provenance is unknown.
+
+A confirmable save preview lists every staged path and identifies the masked subset. Private diagnostics may identify the affected field path and source category, with actionable guidance when known, but never expose configuration values, `!command` output, or raw underlying errors.
+
+These details stay in the local viewer and are not sent through global notifications, generic output hooks, or logs.
 
 
-With no viewer open, value-free reload notices and short, fixed private receipts for `/config set`, `/config unset`, and `/config save` appear as local system rows in the active TUI chat view. Fixed syntax errors and safe failure or unavailable notices use the same rows. They contain no supplied names, values, paths, raw diagnostics, or capabilities. These rows are visible only in the local TUI transcript, follow its per-session in-memory retention and manual-reading behavior, and remain available after switching away and back only while retained. They are not dialog messages or model input, are not added to CLI input history, are not persisted or replayed after restart, and are not emitted through generic output hooks, events, or logs.
+With no viewer open, value-free reload notices and short, fixed private receipts for `/config set`, `/config unset`, and `/config save` appear as local system rows in the active TUI chat view.
 
-The CLI handles a direct command presentation only in the invoking frontend. A `frontend.presentation` event is separately targeted to its exact live session: a popup appears only while that session is focused and is cleared on a switch; a background-session message stays in that session's isolated transcript. Neither route mirrors private command output to generic hooks or other sessions.
+Fixed syntax errors and safe failure or unavailable notices use the same rows. They contain no supplied names, values, paths, raw diagnostics, or capabilities.
 
-Reload and history notices arriving while the viewer is open appear separately below its current result without replacing it or moving the reading position. Global operation messages remain in the chat transcript only and are never inserted into the viewer or another result overlay. Repeated background notices are coalesced by kind in bounded space, with failures kept separate from successes.
+These rows are visible only in the local TUI transcript, follow its per-session in-memory retention and manual-reading behavior, and remain available after switching away and back only while retained.
+
+They are not dialog messages or model input, are not added to CLI input history, are not persisted or replayed after restart, and are not emitted through generic output hooks, events, or logs.
+
+The CLI handles a direct command presentation only in the invoking frontend.
+
+A `frontend.presentation` event is separately targeted to its exact live session: a popup appears only while that session is focused and is cleared on a switch; a background-session message stays in that session's isolated transcript. Neither route mirrors private command output to generic hooks or other sessions.
+
+Reload and history notices arriving while the viewer is open appear separately below its current result without replacing it or moving the reading position. Global operation messages remain in the chat transcript only and are never inserted into the viewer or another result overlay.
+
+Repeated background notices are coalesced by kind in bounded space, with failures kept separate from successes.
 
 ### Terminal-native mouse selection
 

@@ -5,9 +5,15 @@ description: How rcode finds, merges, and reloads configuration.
 
 # Configuration overview
 
-`rcode-chatbot` and `rcode-daemon` load the default `~/.rcode/shared/config.toml` or a higher-priority selected file, together with structured `RCODE__*` environment overrides and owner-scoped extension overrides through `rcode-config-loader`. `rcode-minimal` does not include the config loader, so it does not read a TOML file or these rcode configuration overrides.
+`rcode-chatbot` and `rcode-daemon` load the default `~/.rcode/shared/config.toml` or a higher-priority selected file, together with structured `RCODE__*` environment overrides and owner-scoped extension overrides through `rcode-config-loader`.
 
-The `/config` command comes from the separate optional `rcode-config-command` extension, not from the Loader. The standard chatbot and daemon include both; without the command extension a custom composition has no `/config` command, while with the extension but without Loader only owner-attested built-in defaults can be shown and status, editing, saving, and reload are unavailable. `/config` supports inspection, value-free status, temporary edits, save confirmation, and `/config reload`; `/reload` is not an alias or command. See the [preset comparison](/presets/) for composition details (`CCM-API-01`).
+`rcode-minimal` does not include the config loader, so it does not read a TOML file or these rcode configuration overrides.
+
+The `/config` command comes from the separate optional `rcode-config-command` extension, not from the Loader.
+
+The standard chatbot and daemon include both; without the command extension a custom composition has no `/config` command, while with the extension but without Loader only owner-attested built-in defaults can be shown and status, editing, saving, and reload are unavailable.
+
+`/config` supports inspection, value-free status, temporary edits, save confirmation, and `/config reload`; `/reload` is not an alias or command. See the [preset comparison](/presets/) for composition details (`CCM-API-01`).
 
 This page explains where configuration comes from and how changes take effect. Each configuration section is documented below on its own page or linked section (`vault` is documented in the chatbot and daemon preset guides).
 
@@ -22,7 +28,13 @@ At startup, rcode selects a single TOML path using these sources in priority ord
 5. The default home path: `~/.rcode/shared/config.toml` (Unix: `$HOME/.rcode/shared/config.toml`; Windows: `%USERPROFILE%\.rcode\shared\config.toml`). If missing at startup and no explicit selector was chosen, the loader creates a comment-only starter.
 6. No TOML file, if the default home path is unavailable or fallback-file creation fails.
 
-The default path is a startup fallback: when its file is missing, startup creates parent directories and a comment-only template without overwriting an existing file. If home resolution or file creation fails, rcode logs a warning and continues without a config file using preset/built-in defaults. By contrast, an explicit selector (items 1–4) is tried as-is; a missing explicitly selected file fails startup and is never auto-created. The chosen path is fixed for the lifetime of the process. A reload rereads that same file and does not create a missing one or search for a different path. The selected TOML file cannot set its own `config_loader.path`: rcode has to know which file to open before it can read TOML. Choose the path with one of the earlier sources instead. Not finding a TOML file does not disable preset defaults or environment overrides.
+The default path is a startup fallback: when its file is missing, startup creates parent directories and a comment-only template without overwriting an existing file.
+
+If home resolution or file creation fails, rcode logs a warning and continues without a config file using preset/built-in defaults. By contrast, an explicit selector (items 1–4) is tried as-is; a missing explicitly selected file fails startup and is never auto-created.
+
+The chosen path is fixed for the lifetime of the process. A reload rereads that same file and does not create a missing one or search for a different path.
+
+The selected TOML file cannot set its own `config_loader.path`: rcode has to know which file to open before it can read TOML. Choose the path with one of the earlier sources instead. Not finding a TOML file does not disable preset defaults or environment overrides.
 
 ## How configuration layers combine
 
@@ -32,7 +44,17 @@ From lowest to highest priority, the layers are:
 
 For the same setting, a higher-priority layer wins. Nested tables merge by key, so overriding one nested value does not discard its sibling values. Arrays and scalar values are replaced as a whole. A per-session runtime override applies only to that session and only to settings that support it.
 
-Within the combined extension layer, identical leaves coalesce and arrays are atomic. Disagreeing contributions omit only the conflicting field, allowing lower layers to supply that field while nonconflicting siblings remain eligible; the Loader reports conflicts with one `config.extension.conflict` kind. Extension contributions cannot change restart-required configuration: a runtime batch that would change such a field is rejected without partial installation, and repeat preparation discards only the offending owner's contribution for that pass (retaining its prior accepted contribution) and reports one internal background `config.extension.restart_rejected` warning. Only the explicitly selected configuration source coordinator (the Loader in the standard presets) can write configuration, using its privately bound authority for startup replacement and full source-mode proposals that recompute pending restart paths. All public whole-document `ConfigStore` write entry points are removed, including for hot settings and startup; there is no direct write path, compatibility shim, or hot-only fallback. See [extension override behavior](/configuration/config-loader#extension-provided-configuration) and the [operation-message report](/configuration/frontend#operation-message-notifications).
+Within the combined extension layer, identical leaves coalesce and arrays are atomic. Disagreeing contributions omit only the conflicting field, allowing lower layers to supply that field while nonconflicting siblings remain eligible; the Loader reports conflicts with one `config.extension.conflict` kind.
+
+Extension contributions cannot change restart-required configuration. A runtime batch that would change such a field is rejected without partial installation.
+
+Repeat preparation discards only the offending owner's contribution for that pass (retaining its prior accepted contribution) and reports one internal background `config.extension.restart_rejected` warning.
+
+Only the explicitly selected configuration source coordinator (the Loader in the standard presets) can write configuration, using its privately bound authority for startup replacement and full source-mode proposals that recompute pending restart paths.
+
+All public whole-document `ConfigStore` write entry points are removed, including for hot settings and startup; there is no direct write path, compatibility shim, or hot-only fallback.
+
+See [extension override behavior](/configuration/config-loader#extension-provided-configuration) and the [operation-message report](/configuration/frontend#operation-message-notifications).
 
 The `rcode-chatbot` and `rcode-daemon` presets seed these values through `PresetDefaults`:
 
@@ -62,9 +84,15 @@ The `RCODE__FRONTEND__TOP_STATUS_BAR` variable targets `frontend.top_status_bar`
 
 ## Command-based string values
 
-In `config.toml` and structured `RCODE__*` overrides, any string field whose value starts with `!` is resolved by running the text after `!` through the platform shell (`sh -c` on Unix, `cmd /C` on Windows). The command runs when startup configuration is loaded, for each reload candidate, and when an ordinary `/config set` or `/config unset` builds a candidate; it does not run each time the setting is used. Inspection and saving do not run this resolver. The loader trims trailing `\r` and `\n` characters from the output and keeps the result in the accepted configuration snapshot.
+In `config.toml` and structured `RCODE__*` overrides, any string field whose value starts with `!` is resolved by running the text after `!` through the platform shell (`sh -c` on Unix, `cmd /C` on Windows).
 
-Commands have a 10-second timeout. An empty command, spawn failure, non-zero exit status, or timeout rejects startup or the reload candidate; a failed reload leaves the active configuration unchanged. To use a literal leading `!` without running a command, prefix it with `\!`: write `"\\!..."` in a TOML basic string or `'\!...'` in a TOML literal string. The same `\!` escape works for string values supplied through `RCODE__*` overrides.
+The command runs when startup configuration is loaded, for each reload candidate, and when an ordinary `/config set` or `/config unset` builds a candidate; it does not run each time the setting is used.
+
+Inspection and saving do not run this resolver. The loader trims trailing `\r` and `\n` characters from the output and keeps the result in the accepted configuration snapshot.
+
+Commands have a 10-second timeout. An empty command, spawn failure, non-zero exit status, or timeout rejects startup or the reload candidate; a failed reload leaves the active configuration unchanged.
+
+To use a literal leading `!` without running a command, prefix it with `\!`: write `"\\!..."` in a TOML basic string or `'\!...'` in a TOML literal string. The same `\!` escape works for string values supplied through `RCODE__*` overrides.
 
 `config_loader.path` and `config_loader.env_prefix` are resolved before normal configuration merging and do not run `!command`. See the [config loader page](/configuration/config-loader) for details.
 
@@ -83,11 +111,17 @@ These sections support partial TOML tables: include only the values you want to 
 
 `[tool_runtime]` uses built-in defaults when omitted and requires all 8 fields when present. `[frontend.daemon]` uses built-in defaults when omitted; if present, it requires `transport` and all four limit fields, while `schedules` is optional. See the individual pages for copyable complete examples.
 
-`[session_store]` has a different rule: the effective configuration must contain both `backend` and `fsync_on_append`. The chatbot and daemon `PresetDefaults` provide `backend = "jsonl"` and `fsync_on_append = true`, so a table in either preset can change only optional settings. A custom preset without those preset values must provide both fields itself; this section does not have a whole-section built-in default.
+`[session_store]` has a different rule: the effective configuration must contain both `backend` and `fsync_on_append`. The chatbot and daemon `PresetDefaults` provide `backend = "jsonl"` and `fsync_on_append = true`, so a table in either preset can change only optional settings.
+
+A custom preset without those preset values must provide both fields itself; this section does not have a whole-section built-in default.
 
 ## Reloading and restart requirements
 
-When file watching is enabled, changes to the selected TOML file can reload automatically. You can also request a reload with `SIGHUP` on supported Unix systems, `/config reload` in the chatbot CLI, or the daemon's direct `config.reload` JSON-RPC request. `/config reload` is the shared explicit reload action; `/reload` is not an alias or command, and the daemon's direct `config.reload` RPC remains unchanged. Disabling file watching does not remove these manual reload options.
+When file watching is enabled, changes to the selected TOML file can reload automatically. You can also request a reload with `SIGHUP` on supported Unix systems, `/config reload` in the chatbot CLI, or the daemon's direct `config.reload` JSON-RPC request.
+
+`/config reload` is the shared explicit reload action; `/reload` is not an alias or command, and the daemon's direct `config.reload` RPC remains unchanged.
+
+Disabling file watching does not remove these manual reload options.
 
 A reload candidate that fails to parse or validate is rejected, leaving the last valid configuration active. Reloadable settings generally affect new work; an in-progress turn or operation may finish with the settings it already captured.
 
@@ -106,7 +140,11 @@ These settings require a process restart to take effect:
 | `observability.format` | The logging output format is initialized for the process. |
 | `observability.log_file` | The active log destination is already open/configured. |
 
-`[vault]` settings are captured at startup without storage I/O; the vault opens lazily on its first operation after startup validation, so no database is created and no credential prompt occurs while nothing uses it. An explicit `system_storage` mismatch with stored custody is resolved only at that first use after restart, by migrating the vault automatically. See the [chatbot vault section](/presets/chatbot#local-encrypted-vault-and-macos-keychain) and [daemon vault section](/presets/daemon#vault-and-macos-keychain) for paths, defaults, tri-state custody, warnings, and migration behavior.
+`[vault]` settings are captured at startup without storage I/O; the vault opens lazily on its first operation after startup validation, so no database is created and no credential prompt occurs while nothing uses it.
+
+An explicit `system_storage` mismatch with stored custody is resolved only at that first use after restart, by migrating the vault automatically.
+
+See the [chatbot vault section](/presets/chatbot#local-encrypted-vault-and-macos-keychain) and [daemon vault section](/presets/daemon#vault-and-macos-keychain) for paths, defaults, tri-state custody, warnings, and migration behavior.
 
 Other settings documented on the configuration pages are hot-reloadable. Some have creation-time or in-flight semantics: for example, an active agent turn keeps its existing settings, `mailbox_capacity` applies to newly created agent contexts, and daemon rate-limit changes also update existing connections.
 

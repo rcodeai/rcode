@@ -5,7 +5,11 @@ description: Configure shared TUI status bars and per-turn footer templates.
 
 # `[frontend]` configuration
 
-`[frontend]` contains the templates shared by the CLI TUI and the daemon status APIs. The shared scanner, defaults, and safe placeholder projections are specified by `PROTO-API-09`. Its fields support partial TOML overrides: omitted fields use the defaults below, while an explicitly empty array stays empty. The shared `top_status_bar`, `status_bar`, and `turn_footer` templates are public typed settings declared by the frontend owner for private `/config show` inspection. The component-specific settings are documented in [CLI frontend configuration](/configuration/frontend-cli) and [daemon frontend configuration](/configuration/frontend-daemon).
+`[frontend]` contains the templates shared by the CLI TUI and the daemon status APIs. The shared scanner, defaults, and safe placeholder projections are specified by `PROTO-API-09`.
+
+Its fields support partial TOML overrides: omitted fields use the defaults below, while an explicitly empty array stays empty. The shared `top_status_bar`, `status_bar`, and `turn_footer` templates are public typed settings declared by the frontend owner for private `/config show` inspection.
+
+The component-specific settings are documented in [CLI frontend configuration](/configuration/frontend-cli) and [daemon frontend configuration](/configuration/frontend-daemon).
 
 | Setting | Type and default | Behavior |
 | --- | --- | --- |
@@ -50,13 +54,23 @@ Recognized style tags are:
 | `{bg:#RRGGBB}` | Background RGB color, with the same six-digit requirement. |
 | `{reset}` | Reset to the default style. |
 
-A tag that looks like a style but is invalid (for example, `{#12}`) is treated as a placeholder. An unresolved placeholder disappears in a status bar or footer; in the prompt it remains literal. There is no percent or dollar interpolation or escape syntax: `%`, `$`, backslashes, and shell-looking characters are ordinary template text. There is no precision directive or configurable item-separator grammar: for example, `{value:.2}` is the placeholder named `value:.2`, not a request to format to two decimal places. TOML quoting and the configuration loader's separate leading-`!` command-string handling happen before template rendering; see [Command-based string values](/configuration/#command-based-string-values).
+A tag that looks like a style but is invalid (for example, `{#12}`) is treated as a placeholder. An unresolved placeholder disappears in a status bar or footer; in the prompt it remains literal.
+
+There is no percent or dollar interpolation or escape syntax: `%`, `$`, backslashes, and shell-looking characters are ordinary template text. There is no precision directive or configurable item-separator grammar: for example, `{value:.2}` is the placeholder named `value:.2`, not a request to format to two decimal places.
+
+TOML quoting and the configuration loader's separate leading-`!` command-string handling happen before template rendering; see [Command-based string values](/configuration/#command-based-string-values).
 
 Status-bar items that render to empty text are omitted; remaining items are joined by ` · `. Text around an unavailable placeholder remains, so `model: {model}` can render as `model: `.
 
 ## Command presentation templates
 
-Shared command presentations use the same recognized style tags and brace escapes as status templates; they are generated command output, not a `[frontend]` setting, and do not resolve status placeholders. A complete nonempty expression such as `{session}` or `{unknown}` remains literal, including its braces; <span v-pre>`{{`</span> and <span v-pre>`}}`</span> each produce one literal brace. `Presentation::plain_text()` removes recognized style tags, unescapes braces once, preserves line breaks, and neutralizes unsafe controls. Use `push_literal(&str)` when appending projected text so its braces and controls remain literal rather than becoming markup or terminal commands. `Presentation.quote_blocks: bool` defaults to false and is omitted from wire JSON when false; when true on a popup, leading Markdown `> ` markers denote nested quotes, stay in plain content and RPC, and may render as bars in styled clients. No other Markdown interpretation is implied.
+Shared command presentations use the same recognized style tags and brace escapes as status templates; they are generated command output, not a `[frontend]` setting, and do not resolve status placeholders.
+
+A complete nonempty expression such as `{session}` or `{unknown}` remains literal, including its braces; <span v-pre>`{{`</span> and <span v-pre>`}}`</span> each produce one literal brace.
+
+`Presentation::plain_text()` removes recognized style tags, unescapes braces once, preserves line breaks, and neutralizes unsafe controls. Use `push_literal(&str)` when appending projected text so its braces and controls remain literal rather than becoming markup or terminal commands.
+
+`Presentation.quote_blocks: bool` defaults to false and is omitted from wire JSON when false; when true on a popup, leading Markdown `> ` markers denote nested quotes, stay in plain content and RPC, and may render as bars in styled clients. No other Markdown interpretation is implied.
 
 ## Built-in top and bottom bar placeholders
 
@@ -92,11 +106,19 @@ Top and bottom bars resolve the built-in values below. The focused session means
 | `subagent_cache_read_input_tokens` | Cache-read input-token total for subagent turns only, read from `subagent_totals`. |
 | `subagent_cache_write_input_tokens` | Cache-write input-token total for subagent turns only, read from `subagent_totals`. |
 
-Summary-backed values require a focused session and an available summary. A missing summary, last record, child total, or unreported token dimension is unknown, not zero. Token totals with incomplete coverage or overflow render as `≥<known_sum>`; saturated counters render as `≥<value>`. An exactly reported zero remains `0`. These are recorded totals or lower bounds, not billing totals. Summary data is requested only when a selected bar template uses a summary-backed placeholder.
+Summary-backed values require a focused session and an available summary. A missing summary, last record, child total, or unreported token dimension is unknown, not zero. Token totals with incomplete coverage or overflow render as `≥<known_sum>`; saturated counters render as `≥<value>`.
+
+An exactly reported zero remains `0`. These are recorded totals or lower bounds, not billing totals. Summary data is requested only when a selected bar template uses a summary-backed placeholder.
 
 ## Per-turn footer placeholders
 
-Footer values refer to one exact display interval of an accepted root or registered child execution, not to an aggregate session summary. Each execution freezes one ordered interval for each fully settled tool batch—attached to the last invocation in call order—and one final interval for the anchored final reply. The first interval starts at the execution's metrics origin; each later interval starts at the previous boundary. Interval `duration_ms` is contiguous monotonic wall time from that boundary, including retries, waits, and tool work and counting parallel wall time once; `completed_at_ms` is the freeze timestamp. Interval totals are exclusive and include only that agent's accepted measurements and tool outcomes; whole-execution totals and `total_tokens` remain unchanged alongside the intervals. A batch footer uses only that batch's interval, and a final reply uses only its own final interval. Values are numeric strings without labels or units; put labels and units in the template. `≥` marks a truthful lower bound.
+Footer values refer to one exact display interval of an accepted root or registered child execution, not to an aggregate session summary. Each execution freezes one ordered interval for each fully settled tool batch—attached to the last invocation in call order—and one final interval for the anchored final reply.
+
+The first interval starts at the execution's metrics origin; each later interval starts at the previous boundary. Interval `duration_ms` is contiguous monotonic wall time from that boundary, including retries, waits, and tool work and counting parallel wall time once; `completed_at_ms` is the freeze timestamp.
+
+Interval totals are exclusive and include only that agent's accepted measurements and tool outcomes; whole-execution totals and `total_tokens` remain unchanged alongside the intervals. A batch footer uses only that batch's interval, and a final reply uses only its own final interval.
+
+Values are numeric strings without labels or units; put labels and units in the template. `≥` marks a truthful lower bound.
 
 | Placeholder | Value and availability |
 | --- | --- |
@@ -111,13 +133,39 @@ Footer values refer to one exact display interval of an accepted root or registe
 | `turn_duration_seconds` | The same interval duration converted to seconds, with up to three fractional digits and trailing zeros removed; `≥` if saturated. |
 | `turn_estimated_output_tokens_per_second` | Estimated request-throughput rate for the selected interval: paired normalized provider-reported output tokens divided by successful streamed request durations, rounded to one decimal place with ties upward. |
 
-The shared default intentionally uses `turn_uncached_input_tokens` for input; `turn_input_tokens`, `turn_cache_write_input_tokens`, `turn_total_tokens`, and `turn_completed_at_ms` remain recognized placeholders for custom templates. A token dimension with no reporting responses is unavailable. Incomplete coverage, overflow, or saturation produces a lower bound; an exact reported zero remains `0`. `turn_total_tokens` is unavailable if either dimension is not exact or their sum overflows. A response missing either normalized input or cache-read tokens, or reporting cache-read greater than input, leaves uncached input unreported for that response without changing acceptance or any other dimension; legacy records are never backfilled by subtracting aggregate totals. `turn_output_tokens_per_second` is obsolete, is not an alias, and is not a recognized placeholder.
+The shared default intentionally uses `turn_uncached_input_tokens` for input; `turn_input_tokens`, `turn_cache_write_input_tokens`, `turn_total_tokens`, and `turn_completed_at_ms` remain recognized placeholders for custom templates. A token dimension with no reporting responses is unavailable.
 
-Execution records without `intervals` are legacy data. An omitted interval selector may project their whole-execution totals; an explicit interval selector is unavailable. New or malformed interval data never falls back to partial cumulative figures or substitutes whole-execution totals for a missing interval, and malformed interval sequences are rejected.
+Incomplete coverage, overflow, or saturation produces a lower bound; an exact reported zero remains `0`. `turn_total_tokens` is unavailable if either dimension is not exact or their sum overflows.
 
-The estimated rate uses positive normalized provider-reported output-token counts paired with positive successful-request durations for the same accepted provider completions. It is available only when every accepted provider completion has a pair, the completion count is nonzero and nonsaturated, both paired sums are positive, and neither sum overflowed. Accepted non-streaming completions and streamed completions without a positive output-and-duration pair remain in the coverage denominator and make the rate unavailable; failed attempts and synthetic completions are excluded. The duration runs from dispatch of the successful HTTP attempt (after request preparation and retry backoff) through the body read that completes its accepted native terminal frame. It includes network delivery, provider queueing and prefill, hidden work, and proxy delivery; it excludes failed attempts and their retry backoff, runtime admission-queue waits, and tool execution between requests. This is a request-level measure, not a sum of visible fragment gaps. For Responses, clean-EOF/tail validation must still succeed before completion is accepted, but its post-terminal time is excluded. The estimate approximates client-side request throughput, not model decode speed or whole-execution time, and it never falls back to `turn_duration_ms`. For an interval projection, these pairs and completed-response counts come only from that interval's exclusive totals; for legacy whole-execution fallback, they come from the execution's totals. Historical raw `stream_output` metrics are not converted or backfilled into request-output pairs; records without those pairs have no estimated rate.
+A response missing either normalized input or cache-read tokens, or reporting cache-read greater than input, leaves uncached input unreported for that response without changing acceptance or any other dimension; legacy records are never backfilled by subtracting aggregate totals.
 
-A footer item containing recognized turn-metric placeholders is omitted when none of those placeholders has a value. The whole footer is omitted unless at least one recognized turn metric is available; once one is available, literal-only items may appear. Unknown footer placeholders substitute nothing. Nonempty rendered footer items are joined by ` · `.
+`turn_output_tokens_per_second` is obsolete, is not an alias, and is not a recognized placeholder.
+
+Execution records without `intervals` are legacy data. An omitted interval selector may project their whole-execution totals; an explicit interval selector is unavailable.
+
+New or malformed interval data never falls back to partial cumulative figures or substitutes whole-execution totals for a missing interval, and malformed interval sequences are rejected.
+
+The estimated rate uses positive normalized provider-reported output-token counts paired with positive successful-request durations for the same accepted provider completions.
+
+It is available only when every accepted provider completion has a pair, the completion count is nonzero and nonsaturated, both paired sums are positive, and neither sum overflowed.
+
+Accepted non-streaming completions and streamed completions without a positive output-and-duration pair remain in the coverage denominator and make the rate unavailable; failed attempts and synthetic completions are excluded.
+
+The duration runs from dispatch of the successful HTTP attempt (after request preparation and retry backoff) through the body read that completes its accepted native terminal frame.
+
+It includes network delivery, provider queueing and prefill, hidden work, and proxy delivery; it excludes failed attempts and their retry backoff, runtime admission-queue waits, and tool execution between requests.
+
+This is a request-level measure, not a sum of visible fragment gaps. For Responses, clean-EOF/tail validation must still succeed before completion is accepted, but its post-terminal time is excluded.
+
+The estimate approximates client-side request throughput, not model decode speed or whole-execution time, and it never falls back to `turn_duration_ms`.
+
+For an interval projection, these pairs and completed-response counts come only from that interval's exclusive totals; for legacy whole-execution fallback, they come from the execution's totals.
+
+Historical raw `stream_output` metrics are not converted or backfilled into request-output pairs; records without those pairs have no estimated rate.
+
+A footer item containing recognized turn-metric placeholders is omitted when none of those placeholders has a value. The whole footer is omitted unless at least one recognized turn metric is available; once one is available, literal-only items may appear.
+
+Unknown footer placeholders substitute nothing. Nonempty rendered footer items are joined by ` · `.
 
 ## Operation-message notifications
 
@@ -142,22 +190,52 @@ A footer item containing recognized turn-metric placeholders is omitted when non
 | `config.extension.conflict` |
 | `config.extension.restart_rejected` |
 
-For each evaluation with conflicting extension fields, the Loader publishes one best-effort global warning with kind `config.extension.conflict`, listing sorted public conflict paths only, never values or owner IDs. Startup publication is deferred until `run` so the CLI subscription is ready; later subscribers receive no replay (`CFG-API-10`, [PROTO-API-12](https://github.com/rcodeai/rcode/blob/main/rcode/contracts/protocol/spec.md)). After a successful pass with rejected restart-violating extension contributions, the Loader publishes one best-effort internal background warning with kind `config.extension.restart_rejected`, without an operation ID, paths, values, owner IDs, or raw errors. TUI builds can filter both kinds with `hidden_notifications`; Plain output is unaffected.
+For each evaluation with conflicting extension fields, the Loader publishes one best-effort global warning with kind `config.extension.conflict`, listing sorted public conflict paths only, never values or owner IDs.
 
-The Vault extension emits `vault.key_file_fallback` only in automatic custody, on first use of its private key file per vault per process, including reopen; the warning states that copying both `vault.db` and `vault.key` defeats at-rest protection. Explicit file custody is silent. After each completed explicit custody migration, the Vault emits `vault.key_migrated` with the same startup queue, internal background source, `partial` status, and no operation ID, stating the migration direction and backup implications, including the two-file risk when migrating to file. Neither warning exposes paths, credentials, or backend errors, and neither waits for a receiver, retries, or replays to late subscribers. TUI builds can filter both kinds with `hidden_notifications`; Plain output is unaffected.
+Startup publication is deferred until `run` so the CLI subscription is ready; later subscribers receive no replay (`CFG-API-10`, [PROTO-API-12](https://github.com/rcodeai/rcode/blob/main/rcode/contracts/protocol/spec.md)).
 
-In TUI builds, `[frontend.cli].hidden_notifications` filters these messages from the chat transcript only. Global operation messages appear only in chat and never inside a result overlay or child-view overlay. Each entry is either an exact, case-sensitive kind ID or a single trailing `*` prefix; bare `*` matches every kind. Empty entries and embedded or repeated `*` are invalid. The setting defaults to `[]` and is hot-reloadable: changes reproject retained chat rows without deleting or re-emitting them, or moving the manual reading position, while overlay content and layout remain unaffected.
+After a successful pass with rejected restart-violating extension contributions, the Loader publishes one best-effort internal background warning with kind `config.extension.restart_rejected`, without an operation ID, paths, values, owner IDs, or raw errors. TUI builds can filter both kinds with `hidden_notifications`; Plain output is unaffected.
 
-This filter changes only TUI presentation. It does not change event subscriptions or producer delivery. Plain CLI output is unaffected, and daemon delivery is unaffected; daemon clients receive global notifications only when they explicitly subscribe to the corresponding event. Transient session errors and turn notices are separate local TUI notification rows, not `operation.message` events; they use a local session prefix and are not eligible for `hidden_notifications` or global kind filtering. See [TUI notification grouping](/configuration/frontend-cli#tui-notification-grouping).
+The Vault extension emits `vault.key_file_fallback` only in automatic custody, on first use of its private key file per vault per process, including reopen; the warning states that copying both `vault.db` and `vault.key` defeats at-rest protection. Explicit file custody is silent.
 
-For catalog discovery, a successful provider result is merged into and committed to the safe snapshot before `models.updated` is published. For an admitted explicit refresh, the single aggregate `operation.message` with kind `model.catalog.refresh` follows the selected providers' successful `models.updated` publication attempts. An automatic successful provider load likewise publishes its per-provider update before its summary. Failed, cancelled, stale, or superseded discovery does not publish `models.updated`; an admitted explicit refresh still has one terminal summary. These are publisher-attempt ordering rules, not a replay or cross-topic delivery guarantee. `models.updated` is only a wake-up hint; read the catalog again to get model rows.
+After each completed explicit custody migration, the Vault emits `vault.key_migrated` with the same startup queue, internal background source, `partial` status, and no operation ID, stating the migration direction and backup implications, including the two-file risk when migrating to file.
+
+Neither warning exposes paths, credentials, or backend errors, and neither waits for a receiver, retries, or replays to late subscribers. TUI builds can filter both kinds with `hidden_notifications`; Plain output is unaffected.
+
+In TUI builds, `[frontend.cli].hidden_notifications` filters these messages from the chat transcript only. Global operation messages appear only in chat and never inside a result overlay or child-view overlay.
+
+Each entry is either an exact, case-sensitive kind ID or a single trailing `*` prefix; bare `*` matches every kind. Empty entries and embedded or repeated `*` are invalid.
+
+The setting defaults to `[]` and is hot-reloadable: changes reproject retained chat rows without deleting or re-emitting them, or moving the manual reading position, while overlay content and layout remain unaffected.
+
+This filter changes only TUI presentation. It does not change event subscriptions or producer delivery. Plain CLI output is unaffected, and daemon delivery is unaffected; daemon clients receive global notifications only when they explicitly subscribe to the corresponding event.
+
+Transient session errors and turn notices are separate local TUI notification rows, not `operation.message` events; they use a local session prefix and are not eligible for `hidden_notifications` or global kind filtering. See [TUI notification grouping](/configuration/frontend-cli#tui-notification-grouping).
+
+For catalog discovery, a successful provider result is merged into and committed to the safe snapshot before `models.updated` is published. For an admitted explicit refresh, the single aggregate `operation.message` with kind `model.catalog.refresh` follows the selected providers' successful `models.updated` publication attempts.
+
+An automatic successful provider load likewise publishes its per-provider update before its summary.
+
+Failed, cancelled, stale, or superseded discovery does not publish `models.updated`; an admitted explicit refresh still has one terminal summary. These are publisher-attempt ordering rules, not a replay or cross-topic delivery guarantee. `models.updated` is only a wake-up hint; read the catalog again to get model rows.
 
 ## TUI providers, daemon status APIs, and prompt distinction
 
-The top and bottom status bars are rendered in TUI builds. The plain line-oriented CLI does not render the status bars or per-turn footer. TUI bars can also use dynamic keys registered by extensions through the root `StatusBarRegistry`; callbacks are synchronous, receive the current `Scope` and optional focused `SessionId`, and must not perform I/O. Extensions publish `STATUS_BAR_UPDATED` when a provider value changes. See [Status bar providers](/developer/extensions#status-bar-providers).
+The top and bottom status bars are rendered in TUI builds. The plain line-oriented CLI does not render the status bars or per-turn footer.
 
-TUI built-in display values are a safe projection and are not always identical to a provider's return value. In particular, TUI `{session}` uses an ID-free display title or generic label, and TUI `{turn_status}` never includes a session ID. Both are empty without a focused session, and `turn_status` is empty when the focused session is idle. The runtime `session` provider can return an untitled session's ID, and its `turn_status` provider can include a label; those provider values do not change the TUI display rules.
+TUI bars can also use dynamic keys registered by extensions through the root `StatusBarRegistry`; callbacks are synchronous, receive the current `Scope` and optional focused `SessionId`, and must not perform I/O.
 
-The daemon's `status.top.get` and `status.bottom.get` methods select these shared templates and return only recognized, safe built-in keys selected by the template in a `values` map. They do not return arbitrary `StatusBarRegistry` values or pre-rendered/style-applied text. Unknown, unsupported, or unavailable keys are omitted rather than guessed as zero. The daemon's separate legacy `status.get` method queries registered status providers; it is not the safe typed projection used by the bar methods. See the [daemon JSON-RPC reference](/presets/daemon#methods).
+Extensions publish `STATUS_BAR_UPDATED` when a provider value changes. See [Status bar providers](/developer/extensions#status-bar-providers).
 
-The CLI prompt is separate: configure it as `frontend.cli.prompt` in [CLI frontend configuration](/configuration/frontend-cli). In the TUI, the prompt shares style tags and literal-brace escapes, but it does **not** interpolate placeholders; an unknown `{name}` remains literal. The prompt starts bold, and the omitted default prompt `rcode> ` also receives an implicit rust foreground. An explicitly configured prompt does not receive that implicit color. Its formatted prefix appears in the input bar, submitted-input echoes, and replayed user messages; styling never extends into the message body.
+TUI built-in display values are a safe projection and are not always identical to a provider's return value. In particular, TUI `{session}` uses an ID-free display title or generic label, and TUI `{turn_status}` never includes a session ID. Both are empty without a focused session, and `turn_status` is empty when the focused session is idle.
+
+The runtime `session` provider can return an untitled session's ID, and its `turn_status` provider can include a label; those provider values do not change the TUI display rules.
+
+The daemon's `status.top.get` and `status.bottom.get` methods select these shared templates and return only recognized, safe built-in keys selected by the template in a `values` map.
+
+They do not return arbitrary `StatusBarRegistry` values or pre-rendered/style-applied text. Unknown, unsupported, or unavailable keys are omitted rather than guessed as zero.
+
+The daemon's separate legacy `status.get` method queries registered status providers; it is not the safe typed projection used by the bar methods. See the [daemon JSON-RPC reference](/presets/daemon#methods).
+
+The CLI prompt is separate: configure it as `frontend.cli.prompt` in [CLI frontend configuration](/configuration/frontend-cli). In the TUI, the prompt shares style tags and literal-brace escapes, but it does **not** interpolate placeholders; an unknown `{name}` remains literal.
+
+The prompt starts bold, and the omitted default prompt `rcode> ` also receives an implicit rust foreground. An explicitly configured prompt does not receive that implicit color. Its formatted prefix appears in the input bar, submitted-input echoes, and replayed user messages; styling never extends into the message body.

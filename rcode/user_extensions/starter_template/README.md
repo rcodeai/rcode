@@ -1,6 +1,8 @@
 # User Extension Starter Template
 
-This crate is a copy-ready example of a statically discovered `rcode_core::Extension`. It includes a `starter_template` config namespace, config validation and turn-input hooks, a no-I/O `echo_note` tool, explicit `CheckpointParticipation::Stateless`, and isolated unit tests. See the parent [user extension authoring guide](../README.md) for the full `UEXT-INV-01..06` and `UEXT-EXC-01..03` contract.
+This crate is a copy-ready example of a statically discovered `rcode_core::Extension`. It includes a `starter_template` config namespace, config validation and turn-input hooks, a no-I/O `echo_note` tool, explicit `CheckpointParticipation::Stateless`, and isolated unit tests.
+
+See the parent [user extension authoring guide](../README.md) for the full `UEXT-INV-01..06` and `UEXT-EXC-01..03` contract.
 
 ## Copy and Rename
 
@@ -17,13 +19,19 @@ Update `Cargo.toml`'s package name and description. Keep the static factory meta
 entry = "create_extension"
 ```
 
-Rename the extension identity (`StarterTemplateExtension::name()` and `EXTENSION_NAME`), `NAMESPACE`, the public config type, and the tool name if `echo_note` is not the right unique name. Keep the config namespace, validator, and every config read consistent. Replace the copied root `spec.md`, `tasks.md`, and README with documents for the behavior you actually ship. The copied crate must continue to export `create_extension() -> CoreResult<Arc<dyn Extension>>` and to declare checkpoint participation explicitly.
+Rename the extension identity (`StarterTemplateExtension::name()` and `EXTENSION_NAME`), `NAMESPACE`, the public config type, and the tool name if `echo_note` is not the right unique name. Keep the config namespace, validator, and every config read consistent.
 
-The in-repository manifest inherits the workspace Rust version and dependency versions. If you move the crate outside this workspace, adapt those inherited manifest entries to the destination workspace; keep runtime dependencies limited to public `rcode-core`, `rcode-protocol`, and any thin feature `*-contract` crates.
+Replace the copied root `spec.md`, `tasks.md`, and README with documents for the behavior you actually ship. The copied crate must continue to export `create_extension() -> CoreResult<Arc<dyn Extension>>` and to declare checkpoint participation explicitly.
+
+The in-repository manifest inherits the workspace Rust version and dependency versions. If you move the crate outside this workspace, adapt those inherited manifest entries to the destination workspace.
+
+Keep runtime dependencies limited to public `rcode-core`, `rcode-protocol`, and any thin feature `*-contract` crates.
 
 ## Add It to a Preset
 
-From the workspace root (`rcode/`), include the original template without editing upstream preset files by copying `presets/minimal/` or `presets/chatbot/` to your own standalone preset (for example, `presets/my_preset/`) as described in [User Presets](../../presets/spec.md#user-presets), or use your own custom composition (`DIR-INV-04`). Add a path dependency under `[dependencies]` in the copied preset's or custom composition's `Cargo.toml`. The examples below assume a preset at `presets/my_preset/`; adjust relative paths for other locations, including the preset's existing dependencies if needed:
+From the workspace root (`rcode/`), include the original template without editing upstream preset files by copying `presets/minimal/` or `presets/chatbot/` to your own standalone preset (for example, `presets/my_preset/`) as described in [User Presets](../../presets/spec.md#user-presets), or use your own custom composition (`DIR-INV-04`).
+
+Add a path dependency under `[dependencies]` in the copied preset's or custom composition's `Cargo.toml`. The examples below assume a preset at `presets/my_preset/`; adjust relative paths for other locations, including the preset's existing dependencies if needed:
 
 ```toml
 rcode-user-starter-template = { path = "../../user_extensions/starter_template" }
@@ -35,7 +43,9 @@ For a renamed copy, use its package name and path, for example:
 my-guard = { path = "../../user_extensions/my_guard" }
 ```
 
-`rcode-build` discovers the dependency's `[package.metadata.rcode]` factory and links the extension into the preset. No manual factory call or edits to `core/`, `contracts/protocol/`, or official extension source are needed. The preset composition already owns checkpoint-backend setup; a user extension must not register or replace that backend. For a custom binary, explicitly register one checkpoint backend and choose root participation as described in the [authoring guide](../README.md#checkpoint-ownership-and-composition-setup).
+`rcode-build` discovers the dependency's `[package.metadata.rcode]` factory and links the extension into the preset. No manual factory call or edits to `core/`, `contracts/protocol/`, or official extension source are needed.
+
+The preset composition already owns checkpoint-backend setup; a user extension must not register or replace that backend. For a custom binary, explicitly register one checkpoint backend and choose root participation as described in the [authoring guide](../README.md#checkpoint-ownership-and-composition-setup).
 
 ## What to Customize
 

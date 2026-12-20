@@ -37,4 +37,6 @@ track_tool_latency = true
 track_subagent_tree = true
 ```
 
-`format` and `log_file` do not switch during a live reload; restart the process to apply changes to either. `log_filter` and the metric-tracking switches are hot-reloadable. With `stdio_ndjson`, keep stdout exclusively for JSON-RPC frames; the default stderr destination or a separate `log_file` keeps logs out of the protocol stream. See the [daemon preset guide](/presets/daemon) for transport details and the [configuration overview](/configuration/) for reload behavior.
+`format` and `log_file` do not switch during a live reload; restart the process to apply changes to either. `log_filter` and the metric-tracking switches are hot-reloadable.
+
+With `stdio_ndjson`, keep stdout exclusively for JSON-RPC frames; the default stderr destination or a separate `log_file` keeps logs out of the protocol stream. See the [daemon preset guide](/presets/daemon) for transport details and the [configuration overview](/configuration/) for reload behavior.

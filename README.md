@@ -25,7 +25,9 @@ Read the [rcode documentation site](https://rcodeai.github.io/rcode/) for config
 
 Configure the default file at `~/.rcode/shared/config.toml` (`$HOME/.rcode/shared/config.toml` on Unix, `%USERPROFILE%\.rcode\shared\config.toml` on Windows).
 
-When `rcode-chatbot` or `rcode-daemon` starts without a higher-priority path selector, it creates the parent directories and a comment-only starter file if this default file is missing. Add the provider below to the file; the generated template contains no active settings. If home lookup or file creation fails, startup logs a warning and continues without a config file using preset/built-in defaults.
+When `rcode-chatbot` or `rcode-daemon` starts without a higher-priority path selector, it creates the parent directories and a comment-only starter file if this default file is missing.
+
+Add the provider below to the file; the generated template contains no active settings. If home lookup or file creation fails, startup logs a warning and continues without a config file using preset/built-in defaults.
 
 `RCODE_CONFIG=/path/to/custom-config.toml` overrides the default and has the highest selector precedence. Other explicit selectors include `RCODE__CONFIG_LOADER__PATH` and preset-supplied `config_loader.path`; a missing explicitly selected file fails startup rather than being auto-created.
 
@@ -41,11 +43,39 @@ export OPENAI_API_KEY="sk-..."
 cargo rcode-preset run chatbot
 ```
 
-`cargo rcode-preset <command> <preset>` supports `build`, `run`, `check`, `test`, `clippy`, `doc`, `tree`, and `clean`. It composes local `user_extensions/` crates into a generated variant under `rcode/presets/.local/<preset>/` with an independent Cargo lockfile; a missing local lock is seeded once from the source preset lock when present, and an existing local lock is never refreshed from the source preset lock. Direct stock builds remain available with `cargo run --release --manifest-path rcode/presets/chatbot/Cargo.toml` (add `--features tui` for the TUI). `cargo rcode-preset build` and `run` default to `--release`; pass `--dev` before `--` for the dev profile (equivalent to Cargo's standard `--profile dev`; artifacts remain under `target/debug`). Explicit Cargo `--release`, `-r`, or `--profile` selections are honored (do not combine `--dev` with another profile). Arguments after `--` are never profile selectors. Direct stock Cargo commands and `cargo rcode-<command>` workspace aliases do not inject a profile and remain unchanged. Repository-root workspace aliases such as `cargo rcode-test` and `cargo rcode-build` target `rcode/Cargo.toml` and preserve Cargo options. See the [development guide](docs/developer/development.md) for commands and stock versus local test semantics.
+`cargo rcode-preset <command> <preset>` supports `build`, `run`, `check`, `test`, `clippy`, `doc`, `tree`, and `clean`.
+
+It composes local `user_extensions/` crates into a generated variant under `rcode/presets/.local/<preset>/` with an independent Cargo lockfile. A missing local lock is seeded once from the source preset lock when present, and an existing local lock is never refreshed from the source preset lock.
+
+Direct stock builds remain available with `cargo run --release --manifest-path rcode/presets/chatbot/Cargo.toml` (add `--features tui` for the TUI).
+
+`cargo rcode-preset build` and `run` default to `--release`; pass `--dev` before `--` for the dev profile (equivalent to Cargo's standard `--profile dev`; artifacts remain under `target/debug`).
+
+Explicit Cargo `--release`, `-r`, or `--profile` selections are honored (do not combine `--dev` with another profile). Arguments after `--` are never profile selectors. Direct stock Cargo commands and `cargo rcode-<command>` workspace aliases do not inject a profile and remain unchanged.
+
+Repository-root workspace aliases such as `cargo rcode-test` and `cargo rcode-build` target `rcode/Cargo.toml` and preserve Cargo options. See the [development guide](docs/developer/development.md) for commands and stock versus local test semantics.
 
 ## Configuration Editor
 
-The `rcode-config-command` extension registers the shared caller-bound `/config` command. In `rcode-chatbot` it is available in Plain and optional TUI mode; daemon clients use `command.list`, `command.complete`, and `command.execute` rather than a separate editor RPC. `/config` is shorthand for `/config show`; the command also supports `/config show [path]`, `/config status`, `/config set <path> <raw TOML>`, `/config unset <path>`, `/config save [confirm]`, and `/config reload`. `/config reload` is the shared reload action (the daemon's direct `config.reload` JSON-RPC method is unchanged); `/reload` is not an alias or registered command. `/config show` selects verified registered keys by complete decoded path-segment prefix and accepts one optional trailing separator, displays only owner-approved safe values in sectioned TOML style with `default`/`apply`/`source` annotations plus `pending` and `origin` when applicable, and masks protected rows using fixed `<hidden>` markers. `/config status` is value-free and lists only authorized public names and visible counts for pending restarts, unsaved overlay entries, and saved-but-masked entries. For `/config set`, completion offers only static owner syntax hints (booleans, quoted values, explicitly allowed quoted enum choices, and matching array forms, placing the cursor inside empty pairs) and never actual configured values or dynamically enumerated collection members. `/config show` visibility is owner-decided: approved typed dynamic collections appear only at their static key, excluded members never hide public values, and selected inputs derived from `!command` or otherwise unproven remain withheld. With the command extension but no configuration loader, `/config show` can display only owner-attested built-in defaults; status, editing, saving, and reload are unavailable. If a custom composition omits the command extension, no `/config` command is registered. See the [chatbot guide](rcode/presets/chatbot/README.md#interactive-configuration) for show examples, path quoting, temporary edits, save confirmation, and privacy limits.
+The `rcode-config-command` extension registers the shared caller-bound `/config` command. In `rcode-chatbot` it is available in Plain and optional TUI mode; daemon clients use `command.list`, `command.complete`, and `command.execute` rather than a separate editor RPC.
+
+`/config` is shorthand for `/config show`; the command also supports `/config show [path]`, `/config status`, `/config set <path> <raw TOML>`, `/config unset <path>`, `/config save [confirm]`, and `/config reload`.
+
+`/config reload` is the shared reload action (the daemon's direct `config.reload` JSON-RPC method is unchanged); `/reload` is not an alias or registered command.
+
+`/config show` selects verified registered keys by complete decoded path-segment prefix and accepts one optional trailing separator.
+
+It displays only owner-approved safe values in sectioned TOML style with `default`/`apply`/`source` annotations plus `pending` and `origin` when applicable, and masks protected rows using fixed `<hidden>` markers.
+
+`/config status` is value-free and lists only authorized public names and visible counts for pending restarts, unsaved overlay entries, and saved-but-masked entries.
+
+For `/config set`, completion offers only static owner syntax hints (booleans, quoted values, explicitly allowed quoted enum choices, and matching array forms, placing the cursor inside empty pairs) and never actual configured values or dynamically enumerated collection members.
+
+`/config show` visibility is owner-decided: approved typed dynamic collections appear only at their static key, excluded members never hide public values, and selected inputs derived from `!command` or otherwise unproven remain withheld.
+
+With the command extension but no configuration loader, `/config show` can display only owner-attested built-in defaults; status, editing, saving, and reload are unavailable. If a custom composition omits the command extension, no `/config` command is registered.
+
+See the [chatbot guide](rcode/presets/chatbot/README.md#interactive-configuration) for show examples, path quoting, temporary edits, save confirmation, and privacy limits.
 
 ## Presets
 

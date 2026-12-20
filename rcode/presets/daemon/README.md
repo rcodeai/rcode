@@ -2,13 +2,58 @@
 
 `rcode-daemon` is a standalone, headless multi-session agent service. Its build script auto-discovers the configured extensions: `agent_runtime`, `session_store`, `vault`, `llm_providers`, `tool_runtime`, `config_loader`, `config_command`, `frontend_daemon`, `observability`, and `checkpoint_support`. It has no CLI or TUI dependency.
 
-`/config` is registered by the separately discovered `rcode-config-command` extension and is the same shared caller-bound command used by the chatbot. It is exposed through `command.list`, `command.complete`, and `command.execute` on every accepted daemon stream, whether configured or injected; it is not a separate configuration-editor RPC. The shared command includes `/config reload`; `/reload` is not an alias or command, while the direct `config.reload` JSON-RPC method remains unchanged. The daemon does not authenticate peers or grant access by connection origin. Every accepted caller can edit the process-wide overlay and save the complete accepted batch, including other callers' changes, so expose configured endpoints and injected streams only to processes you trust.
+`/config` is registered by the separately discovered `rcode-config-command` extension and is the same shared caller-bound command used by the chatbot. It is exposed through `command.list`, `command.complete`, and `command.execute` on every accepted daemon stream, whether configured or injected; it is not a separate configuration-editor RPC.
 
-`/config show [path]` filters verified registered keys by complete decoded path-segment prefix and accepts one optional trailing separator outside quotes for inspection only. Declared typed settings are public by default inside each owner's schema; an owner may explicitly hide a named field or an entire subtree. Show output groups rows by TOML parent section with escaped keys and effective values on assignment lines, one blank line after each group heading and between protected TOML sections; tables and arrays of tables use unnumbered `<table>` and `<array of tables>` markers followed by nested Markdown blockquotes with full escaped TOML section paths and one `[[path]]` section per table-array element, while scalar arrays stay inline. Annotations carry `default`, `apply`, and `source`, adding `pending` (the accepted desired value for an admitted restart difference) and `origin` (the next lower supplying layer's value, omitting implicit built-in defaults and absent layers) only in private inspection when applicable. Declared hidden fields/subtrees and unrecognized paths are grouped under `Protected settings`; leaf names are shown as `key = <hidden>` under their TOML parent section and an opaque hidden subtree as its own `[path]` section followed by `<hidden>`, with no hidden counts and no child names below an opaque node; unrecognized keys are listed by name only from the admitted effective snapshot without values or descendants. Withheld or absent values stay withheld or absent rather than being synthesized. Visibility is decided by the registering owner alone, never hardcoded by the shared configuration layer or a domain-specific rule; for dynamic collections the owner instantiates its schema under independently authorized public identifiers and shows typed members only at the static owner key, without revealing excluded members or letting them affect public values. An excluded provider credential supplied through `!command` does not hide the public `llm_providers.providers` map, while selected public inputs whose own evidence is command-tainted or unproven remain withheld. Secrets, provider headers, opaque subtrees, and unproven rows are withheld; prompt literals are public for private inspection even when personally sensitive, and inspection never executes `!command` or displays command text or results. `/config status` is value-free and privately lists only authorized public names and visible counts for pending restart-required settings, unsaved overlay entries, and saved-but-masked entries, with a fixed notice independent of hidden membership and no hidden or dynamic expansion; its source-participation hint is generic (`none`, `present`, or `unknown`) with no source name, path, environment variable name, or value. A confirmable save preview lists all staged paths and its masked subset. Private diagnostics may identify a field path, source category, and actionable reason when known, but never expose configuration values, `!command` output, or raw underlying errors. These details are returned only to the invoking connection and are not broadcast in global notifications.
+The shared command includes `/config reload`; `/reload` is not an alias or command, while the direct `config.reload` JSON-RPC method remains unchanged.
 
-Save confirmation uses no client-supplied token. After a confirmable preview's full response has been flushed, the daemon sends the invoking connection a private reliable `command.confirmation_ready` notification with the preview request ID in `params.request_id`. Wait for that notification, then send the ordinary `/config save confirm` input via `command.execute` on the same stream. No event subscription is needed. With the command extension but no Loader, only owner-attested built-in defaults can be shown; status, editing, saving, and reload are unavailable. A custom composition without the command extension has no `/config` command.
+The daemon does not authenticate peers or grant access by connection origin. Every accepted caller can edit the process-wide overlay and save the complete accepted batch, including other callers' changes, so expose configured endpoints and injected streams only to processes you trust.
 
-`command.complete` for `/config` returns only verified static path metadata and owner-approved `set` syntax hints: booleans (`true`/`false`), paired quotes whose cursor is placed inside, explicitly allowed quoted enum choices, and paired brackets with matching array element suggestions. A candidate may include a relative UTF-8 `cursor_offset` into `insert_text` for cursor placement inside the insertion with no trailing space, preserving surrounding quotes, spaces, suffix text, and quoted commas; it never returns actual configured values, dynamic state, inferred schemas, or dynamically enumerated collection members (provider IDs, role names, or schedule entries). `/config status` output stays value-free; global `config.extension.conflict` and `config.extension.restart_rejected` Loader warnings require an explicit global `events.subscribe` before publication and are not replayed to later connections (see [operation-message notifications](/configuration/frontend#operation-message-notifications)).
+`/config show [path]` filters verified registered keys by complete decoded path-segment prefix and accepts one optional trailing separator outside quotes for inspection only. Declared typed settings are public by default inside each owner's schema; an owner may explicitly hide a named field or an entire subtree.
+
+Show output groups rows by TOML parent section with escaped keys and effective values on assignment lines, one blank line after each group heading and between protected TOML sections.
+
+Tables and arrays of tables use unnumbered `<table>` and `<array of tables>` markers followed by nested Markdown blockquotes with full escaped TOML section paths. Each table-array element gets one `[[path]]` section, while scalar arrays stay inline.
+
+Annotations carry `default`, `apply`, and `source`, adding `pending` (the accepted desired value for an admitted restart difference) and `origin` (the next lower supplying layer's value, omitting implicit built-in defaults and absent layers) only in private inspection when applicable.
+
+Declared hidden fields/subtrees and unrecognized paths are grouped under `Protected settings`. Leaf names are shown as `key = <hidden>` under their TOML parent section and an opaque hidden subtree as its own `[path]` section followed by `<hidden>`, with no hidden counts and no child names below an opaque node.
+
+Unrecognized keys are listed by name only from the admitted effective snapshot without values or descendants.
+
+Withheld or absent values stay withheld or absent rather than being synthesized. Visibility is decided by the registering owner alone, never hardcoded by the shared configuration layer or a domain-specific rule.
+
+For dynamic collections the owner instantiates its schema under independently authorized public identifiers and shows typed members only at the static owner key, without revealing excluded members or letting them affect public values.
+
+An excluded provider credential supplied through `!command` does not hide the public `llm_providers.providers` map, while selected public inputs whose own evidence is command-tainted or unproven remain withheld.
+
+Secrets, provider headers, opaque subtrees, and unproven rows are withheld. Prompt literals are public for private inspection even when personally sensitive, and inspection never executes `!command` or displays command text or results.
+
+`/config status` is value-free and privately lists only authorized public names and visible counts for pending restart-required settings, unsaved overlay entries, and saved-but-masked entries.
+
+Its notice is fixed and independent of hidden membership, with no hidden or dynamic expansion. Its source-participation hint is generic (`none`, `present`, or `unknown`) with no source name, path, environment variable name, or value.
+
+A confirmable save preview lists all staged paths and its masked subset.
+
+Private diagnostics may identify a field path, source category, and actionable reason when known, but never expose configuration values, `!command` output, or raw underlying errors. These details are returned only to the invoking connection and are not broadcast in global notifications.
+
+Save confirmation uses no client-supplied token. After a confirmable preview's full response has been flushed, the daemon sends the invoking connection a private reliable `command.confirmation_ready` notification with the preview request ID in `params.request_id`.
+
+Wait for that notification, then send the ordinary `/config save confirm` input via `command.execute` on the same stream. No event subscription is needed.
+
+With the command extension but no Loader, only owner-attested built-in defaults can be shown; status, editing, saving, and reload are unavailable. A custom composition without the command extension has no `/config` command.
+
+`command.complete` for `/config` returns only verified static path metadata and owner-approved `set` syntax hints:
+
+- booleans (`true`/`false`)
+- paired quotes whose cursor is placed inside
+- explicitly allowed quoted enum choices
+- paired brackets with matching array element suggestions
+
+A candidate may include a relative UTF-8 `cursor_offset` into `insert_text` for cursor placement inside the insertion with no trailing space, preserving surrounding quotes, spaces, suffix text, and quoted commas.
+
+It never returns actual configured values, dynamic state, inferred schemas, or dynamically enumerated collection members (provider IDs, role names, or schedule entries).
+
+`/config status` output stays value-free. Global `config.extension.conflict` and `config.extension.restart_rejected` Loader warnings require an explicit global `events.subscribe` before publication and are not replayed to later connections (see [operation-message notifications](/configuration/frontend#operation-message-notifications)).
 
 The daemon frontend defaults to `TcpLoopback { port: 7878 }`. Configure another transport in `~/.rcode/shared/config.toml` (or select a file explicitly with `RCODE_CONFIG`) when needed:
 
@@ -25,15 +70,27 @@ max_request_burst = 40
 
 With `StdioNdjson`, stdout is reserved exclusively for newline-delimited JSON-RPC frames. Keep application and tracing logs on stderr (the default) or configure `observability.log_file`; never write logs to stdout.
 
-Before lifecycle initialization, the preset registers `PresetDefaults` with only `session_store.backend = "jsonl"` and `session_store.fsync_on_append = true`. It leaves `data_dir` unset, so TOML and environment overrides remain authoritative. The preset explicitly selects the discovered `config_loader` instance as the configuration source coordinator with `EngineBuilder::with_config_source_coordinator("config_loader")`; only that instance receives the private store-bound source authority for startup replacement and full source-mode reloads. All public whole-document `ConfigStore` write entry points are removed, even for hot settings, with no compatibility shim or hot-only fallback; extension contributions also cannot change restart-required configuration. The preset auto-discovers `rcode-checkpoint-support` and supplies `CheckpointNamespace::new("daemon")` before initialization. Its default checkpoint root is `~/.rcode/local/checkpoints/daemon`.
+Before lifecycle initialization, the preset registers `PresetDefaults` with only `session_store.backend = "jsonl"` and `session_store.fsync_on_append = true`. It leaves `data_dir` unset, so TOML and environment overrides remain authoritative.
+
+The preset explicitly selects the discovered `config_loader` instance as the configuration source coordinator with `EngineBuilder::with_config_source_coordinator("config_loader")`. Only that instance receives the private store-bound source authority for startup replacement and full source-mode reloads.
+
+All public whole-document `ConfigStore` write entry points are removed, even for hot settings, with no compatibility shim or hot-only fallback. Extension contributions also cannot change restart-required configuration.
+
+The preset auto-discovers `rcode-checkpoint-support` and supplies `CheckpointNamespace::new("daemon")` before initialization. Its default checkpoint root is `~/.rcode/local/checkpoints/daemon`.
 
 Checkpoint preparation has a 30,000 ms deadline, separate from the 5,000 ms ordinary run-task shutdown timeout. A missing checkpoint backend fails startup with `CoreError::ServiceMissing`; initialization restores the newest complete generation before the daemon admits requests.
 
-Restoring a checkpoint never automatically retries interrupted turns or resumes children. Clients trigger explicit retry with `turn.retry` for an idle live session whose latest request is a proven interrupted request; it appends no duplicate user input and rejects ineligible targets without dispatch. Child conversations continue only through the model's `resume_subagent` tool under its original launch-kind switch. See the [lifecycle guide](../../../docs/guide/lifecycle.md), [daemon preset guide](../../../docs/presets/daemon.md), and [agent runtime documentation](../../../docs/configuration/agent-runtime.md#recovery-and-explicit-retry).
+Restoring a checkpoint never automatically retries interrupted turns or resumes children. Clients trigger explicit retry with `turn.retry` for an idle live session whose latest request is a proven interrupted request; it appends no duplicate user input and rejects ineligible targets without dispatch.
+
+Child conversations continue only through the model's `resume_subagent` tool under its original launch-kind switch. See the [lifecycle guide](../../../docs/guide/lifecycle.md), [daemon preset guide](../../../docs/presets/daemon.md), and [agent runtime documentation](../../../docs/configuration/agent-runtime.md#recovery-and-explicit-retry).
 
 ## Local encrypted vault
 
-The preset replaces the discovered zero-argument `rcode-vault` factory with `VaultExtension::new(home)` before engine initialization, using the process home (`HOME` on Unix, `USERPROFILE` on Windows). Startup registers the typed service and captures the optional `[vault]` configuration without opening storage, creating keys, or prompting the credential store. Storage is created or opened only on the first vault operation; no consumer means no database bootstrap, and provider reload does not reinitialize the vault. Existing provider `api_key` configuration is not imported or migrated.
+The preset replaces the discovered zero-argument `rcode-vault` factory with `VaultExtension::new(home)` before engine initialization, using the process home (`HOME` on Unix, `USERPROFILE` on Windows).
+
+Startup registers the typed service and captures the optional `[vault]` configuration without opening storage, creating keys, or prompting the credential store.
+
+Storage is created or opened only on the first vault operation; no consumer means no database bootstrap, and provider reload does not reinitialize the vault. Existing provider `api_key` configuration is not imported or migrated.
 
 `[vault]` is optional; unknown fields and invalid types are rejected, and all fields require restart. Paths accept only absolute paths or injected-home `~/` paths, are validated lexically before use, and must not be identical.
 
@@ -45,9 +102,31 @@ The preset replaces the discovered zero-argument `rcode-vault` factory with `Vau
 
 A path change selects a location; it never moves, searches for, or deletes files. Existing databases and records remain readable.
 
-In automatic custody (omitted `system_storage`), first initialization prefers the noninteractive OS credential service and permits the private key file only when the OS credential backend is confirmed unavailable; locked, denied, cancelled, timed-out, or failed access does not trigger fallback. Automatic custody pins existing custody even when system availability later changes. On the first use of file custody per vault per process, including reopen, automatic mode emits the best-effort `vault.key_file_fallback` operation message and a value-free diagnostic warning. Explicit file custody (`false`) is silent, emitting no fallback diagnostic or notification. Copying both `vault.db` and `vault.key` defeats the file-custody protection.
+In automatic custody (omitted `system_storage`), first initialization prefers the noninteractive OS credential service and permits the private key file only when the OS credential backend is confirmed unavailable; locked, denied, cancelled, timed-out, or failed access does not trigger fallback.
 
-Only an explicit `system_storage` value that conflicts with existing custody at first use starts a custody migration; a process already activated in an explicit mode rejects a conflicting change instead of repeatedly migrating. Migration generates a fresh master key, salt, and destination locator, re-encrypts every record in one durable database commit, verifies destination custody, and then deletes only the matching old OS credential or verified private key file, including directory synchronization. Old data stays authoritative until the commit; an uncertain commit deletes neither key, and interrupted migration is recovered and reconciled before normal access without losing committed data, silently reversing direction, or deleting unrelated or replacement key material. After each completed migration the vault emits a best-effort `operation.message` with kind `vault.key_migrated` (same startup queue, internal source, `partial` status, no operation ID, and value-free diagnostic) stating the migration direction and backup implications, including that older backups are not deleted, an earlier database backup may remain readable with a backup or copy of the previous key, and a file-custody backup containing both `vault.db` and `vault.key` defeats protection. It never reports success while cleanup is unresolved.
+Automatic custody pins existing custody even when system availability later changes.
+
+On the first use of file custody per vault per process, including reopen, automatic mode emits the best-effort `vault.key_file_fallback` operation message and a value-free diagnostic warning. Explicit file custody (`false`) is silent, emitting no fallback diagnostic or notification.
+
+Copying both `vault.db` and `vault.key` defeats the file-custody protection.
+
+Only an explicit `system_storage` value that conflicts with existing custody at first use starts a custody migration; a process already activated in an explicit mode rejects a conflicting change instead of repeatedly migrating.
+
+Migration proceeds in order:
+
+1. Generates a fresh master key, salt, and destination locator.
+2. Re-encrypts every record in one durable database commit and verifies destination custody.
+3. Deletes only the matching old OS credential or verified private key file, including directory synchronization.
+
+Old data stays authoritative until the commit; an uncertain commit deletes neither key. Interrupted migration is recovered and reconciled before normal access without losing committed data, silently reversing direction, or deleting unrelated or replacement key material.
+
+After each completed migration the vault emits a best-effort `operation.message` with kind `vault.key_migrated` (same startup queue, internal source, `partial` status, no operation ID, and value-free diagnostic). The message states the migration direction and backup implications:
+
+- Older backups are not deleted.
+- An earlier database backup may remain readable with a backup or copy of the previous key.
+- A file-custody backup containing both `vault.db` and `vault.key` defeats protection.
+
+It never reports success while cleanup is unresolved.
 
 The encrypted database protects a database copy that is separated from its key. It does not hide record counts, approximate sizes, or update patterns, and does not provide rollback detection, whole-record deletion detection, or secure deletion. It does not protect against a compromised process or local account.
 
@@ -81,4 +160,6 @@ cargo rcode-preset build daemon
 cargo build --release --manifest-path rcode/presets/daemon/Cargo.toml
 ```
 
-`cargo rcode-preset build` and `run` default to `--release`; pass `--dev` before `--` for the dev profile (equivalent to Cargo's standard `--profile dev`; artifacts remain under `target/debug`). Explicit Cargo `--release`, `-r`, or `--profile` selections are honored (do not combine `--dev` with another profile), and arguments after `--` are never profile selectors. Direct stock commands do not inject a profile.
+`cargo rcode-preset build` and `run` default to `--release`; pass `--dev` before `--` for the dev profile (equivalent to Cargo's standard `--profile dev`; artifacts remain under `target/debug`).
+
+Explicit Cargo `--release`, `-r`, or `--profile` selections are honored (do not combine `--dev` with another profile), and arguments after `--` are never profile selectors. Direct stock commands do not inject a profile.

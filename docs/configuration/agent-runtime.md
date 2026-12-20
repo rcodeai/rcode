@@ -70,32 +70,95 @@ max_iterations = 6
 
 ## Private configuration inspection
 
-For private `/config show` inspection, the `agent_runtime` owner's declared typed fields are public by default: `default_provider`, `default_model`, `fallback_models`, `system_prompt`, `temperature`, `max_tokens`, `request_timeout_ms`, `streaming_timeout_ms`, `max_retries`, `stream_responses`, `max_tool_iterations`, `max_concurrent_sessions`, `max_subagent_depth`, `max_concurrent_subagents`, `tool_batch_timeout_ms`, `auto_create_session`, `mailbox_capacity`, and the `subagent_roles` map. For each authorized role, the owner exposes the role identifier and known typed fields `description`, `model`, `fallback_models`, `system_prompt`, `allowed_tools`, `max_iterations`, `temperature`, and `max_tokens`; unrecognized role members are listed by name only from the admitted effective snapshot under `Protected settings` as `key = <hidden>` under their TOML parent section, without values or descendants. Prompt literals are public even when personally sensitive; selected values whose evidence comes from `!command` or is otherwise unproven remain withheld, and inspection never executes commands or displays command text or results. Role identifiers are not dynamically completed or expanded through `/config status`, and `/config status` never expands hidden or dynamic names.
+For private `/config show` inspection, the `agent_runtime` owner's declared typed fields are public by default: `default_provider`, `default_model`, `fallback_models`, `system_prompt`, `temperature`, `max_tokens`, `request_timeout_ms`, `streaming_timeout_ms`, `max_retries`, and `stream_responses`.
+
+The declared typed fields also include `max_tool_iterations`, `max_concurrent_sessions`, `max_subagent_depth`, `max_concurrent_subagents`, `tool_batch_timeout_ms`, `auto_create_session`, `mailbox_capacity`, and the `subagent_roles` map.
+
+For each authorized role, the owner exposes the role identifier and known typed fields `description`, `model`, `fallback_models`, `system_prompt`, `allowed_tools`, `max_iterations`, `temperature`, and `max_tokens`.
+
+Unrecognized role members are listed by name only from the admitted effective snapshot under `Protected settings` as `key = <hidden>` under their TOML parent section, without values or descendants.
+
+Prompt literals are public even when personally sensitive. Selected values whose evidence comes from `!command` or is otherwise unproven remain withheld, and inspection never executes commands or displays command text or results.
+
+Role identifiers are not dynamically completed or expanded through `/config status`, and `/config status` never expands hidden or dynamic names.
 
 ## Model target syntax and thinking levels
 
-Every complete model target uses `provider/model:level`. The parser splits at the first `/` and the final `:`, and requires a nonempty provider, model, and level; a target without the final colon and level is invalid. This applies to global and role fallback entries, role overrides, session model metadata, command and RPC inputs, and custom-subagent inputs.
+Every complete model target uses `provider/model:level`. The parser splits at the first `/` and the final `:`, and requires a nonempty provider, model, and level; a target without the final colon and level is invalid.
 
-The built-in levels are `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, and `max`. A custom level is any other exact, case-sensitive token that is nonempty and contains no whitespace, control characters, `:`, or `,`; it is preserved verbatim, without normalization or name-based guessing. For example, `provider/model:reasoning_v2` is a custom level. `auto` and `default` are reserved aliases for an unspecified upstream thinking level and are canonicalized as `:default`; they are not custom levels or aliases for `none`. An explicit `:default` on a subagent target clears inherited thinking instead of inheriting the parent's level. The typed request field remains `Option<ThinkingLevel>`: unspecified/default and explicit `none` stay distinct. Custom tokens pass through provider-native request fields unchanged where the selected adapter supports thinking levels; see [LLM providers](/configuration/llm-providers#readable-thinking-output).
+This applies to global and role fallback entries, role overrides, session model metadata, command and RPC inputs, and custom-subagent inputs.
 
-The split `default_provider` and `default_model` fields retain their existing defaults and semantics; the runtime combines them without an explicit thinking level. They are not changed into a single target string. Model catalog rows can help discover names but do not authorize or reject targets. Suffixless legacy values in stored session metadata or restored checkpoints are rejected; rcode does not migrate them or infer a model whitelist (`PROTO-API-01`, `AGT-API-02`).
+The built-in levels are `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, and `max`.
+
+A custom level is any other exact, case-sensitive token that is nonempty and contains no whitespace, control characters, `:`, or `,`; it is preserved verbatim, without normalization or name-based guessing. For example, `provider/model:reasoning_v2` is a custom level.
+
+`auto` and `default` are reserved aliases for an unspecified upstream thinking level and are canonicalized as `:default`; they are not custom levels or aliases for `none`. An explicit `:default` on a subagent target clears inherited thinking instead of inheriting the parent's level.
+
+The typed request field remains `Option<ThinkingLevel>`: unspecified/default and explicit `none` stay distinct.
+
+Custom tokens pass through provider-native request fields unchanged where the selected adapter supports thinking levels; see [LLM providers](/configuration/llm-providers#readable-thinking-output).
+
+The split `default_provider` and `default_model` fields retain their existing defaults and semantics; the runtime combines them without an explicit thinking level. They are not changed into a single target string.
+
+Model catalog rows can help discover names but do not authorize or reject targets. Suffixless legacy values in stored session metadata or restored checkpoints are rejected; rcode does not migrate them or infer a model whitelist (`PROTO-API-01`, `AGT-API-02`).
 
 ## Reload behavior
 
-All `agent_runtime` fields are hot-reloadable; none require a process restart. A turn uses one pinned configuration snapshot, so a reload affects subsequent turns rather than changing a request or tool loop already in progress. New session creation and subagent work use the newly effective limits. Existing live sessions are not terminated just because a limit is lowered.
+All `agent_runtime` fields are hot-reloadable; none require a process restart. A turn uses one pinned configuration snapshot, so a reload affects subsequent turns rather than changing a request or tool loop already in progress.
+
+New session creation and subagent work use the newly effective limits. Existing live sessions are not terminated just because a limit is lowered.
 
 `mailbox_capacity` is also hot-reloadable, but it is a creation-time setting: active agents' mailboxes are not resized. New main-agent contexts and subagents created after the reload use the new capacity; a subagent spawned by an already-running turn uses that turn's pinned value.
 
 ## Recovery and explicit retry
 
-Each root and child agent keeps per-agent recovery state under its session lease. It holds the typed state needed to rebuild the agent without credentials, raw configuration, or persisted permission grants: effective behavioral settings (models and fallbacks, thinking levels, prompts, temperature, max tokens, request, streaming-idle, and tool-batch timeouts, `max_retries`, iteration ceiling), original role, context mode, launch kind, title, inbox contents and capacity, shared artifact state, and enough recorded request identity, committed-history binding, and retry budget to decide whether an explicit retry is safe. The effective `streaming_timeout_ms` is pinned across retry and resume; older recovery records without it inherit the recorded request timeout. Current authorization is re-checked whenever state is restored or resumed; hooks cannot retarget or elevate a child, and current parent, role, and workspace restrictions are intersected with the recorded original ceilings.
+Each root and child agent keeps per-agent recovery state under its session lease. It holds the typed state needed to rebuild the agent without credentials, raw configuration, or persisted permission grants, including:
 
-Root and child share the same safe retry contract. An input-free retry is admitted only for the latest proven interrupted request at a committed model boundary with remaining budget, such as an observed cancellation, a settled model-request timeout or failure, or process loss at a safe boundary. A timeout is not proof by itself when a model or tool effect remains in flight or unproven: recovery fails closed when the persisted phase or effect outcome is ambiguous, including an abandoned model wait left in an in-flight phase. Completed or short-circuited requests, requests that reached the iteration ceiling, exhausted budgets, requests with unknown tool outcomes (including ordinary errors after tool timeouts) or uncertain descendants, unsafe phases, history mismatches, and unverified freshness after restore are rejected before dispatch, hook execution, or recency changes. The retry consumes its budget and clears old eligibility before any new attempt or side effect, never reruns input hooks, replays committed history without re-executing previously dispatched tool calls, appends no duplicate user input, and fails closed if recovery state cannot be persisted. Pending inbox messages and the one session-wide artifact store are preserved; live claims, quota permits, active turns, and leases are not restored.
+- effective behavioral settings (models and fallbacks, thinking levels, prompts, temperature, max tokens, request, streaming-idle, and tool-batch timeouts, `max_retries`, iteration ceiling)
+- original role, context mode, launch kind, title, inbox contents and capacity, shared artifact state
+- enough recorded request identity, committed-history binding, and retry budget to decide whether an explicit retry is safe
 
-No retry runs automatically on startup, checkpoint restore, cancellation, or process loss. Each input-free retry records trusted provenance linking the attempt to the original input anchor and its own parent lineage. Those links are retained across later attempts, continuation tasks, checkpoints, and replay without duplicating user input, and each attempt keeps its own display anchors and metric identity. Replay authenticates retried attempts and their descendants from those links or a validated current provenance; missing, ambiguous, or untrusted provenance is rejected. Root retry is explicit through `/retry` in the CLI or `turn.retry` on the daemon and requires an idle live session; it never creates or attaches a session, queues behind active work, or fabricates a prompt or turn event on rejection. Child retry or continuation is explicit through `resume_subagent`: omitting `task` requests the input-free retry contract, while supplying a nonblank `task` appends that task once and continues the same registered child conversation even after a completed turn. Resume keeps the child's identity, original role and context mode, effective settings, ceilings, inbox, title, and shared artifact access, and never forks or recopies parent history. Current authorization, an available role, and current parent/workspace constraints still apply and can only narrow the original ceilings.
+The effective `streaming_timeout_ms` is pinned across retry and resume; older recovery records without it inherit the recorded request timeout.
 
-The `resume_subagent` tool is visible while either `tool_runtime.enable_builtin_subagent_tool` or `tool_runtime.enable_custom_subagent` is enabled, but the original launch kind selects the required switch: a child launched by `spawn_subagent` requires `enable_builtin_subagent_tool`, and one launched by `spawn_custom_subagent` requires `enable_custom_subagent`. Both switches are sampled together at resume admission, and the original launch kind is kept from the first launch. `spawn_subagent` and `spawn_custom_subagent` are create-only and accept no resume target.
+Current authorization is re-checked whenever state is restored or resumed; hooks cannot retarget or elevate a child, and current parent, role, and workspace restrictions are intersected with the recorded original ceilings.
 
-A nonblank spawn `name` is stored as the child's immutable public title. Fresh named child registration is atomic and compares titles after trimming, case-sensitively, across all registered descendants of the session, including stopped and restored children; a conflicting name is rejected without replacing an existing registration. Resume preserves the registered title and never accepts a replacement. Existing or legacy duplicate titles remain readable, and names confer no authority (`PROTO-API-06`).
+Root and child share the same safe retry contract. An input-free retry is admitted only for the latest proven interrupted request at a committed model boundary with remaining budget, such as an observed cancellation, a settled model-request timeout or failure, or process loss at a safe boundary.
+
+A timeout is not proof by itself when a model or tool effect remains in flight or unproven: recovery fails closed when the persisted phase or effect outcome is ambiguous, including an abandoned model wait left in an in-flight phase.
+
+Requests in the following cases are rejected before dispatch, hook execution, or recency changes:
+
+- completed or short-circuited requests
+- requests that reached the iteration ceiling or exhausted budgets
+- requests with unknown tool outcomes (including ordinary errors after tool timeouts) or uncertain descendants
+- unsafe phases
+- history mismatches
+- unverified freshness after restore
+
+The retry consumes its budget and clears old eligibility before any new attempt or side effect. It never reruns input hooks, replays committed history without re-executing previously dispatched tool calls, appends no duplicate user input, and fails closed if recovery state cannot be persisted.
+
+Pending inbox messages and the one session-wide artifact store are preserved; live claims, quota permits, active turns, and leases are not restored.
+
+No retry runs automatically on startup, checkpoint restore, cancellation, or process loss. Each input-free retry records trusted provenance linking the attempt to the original input anchor and its own parent lineage.
+
+Those links are retained across later attempts, continuation tasks, checkpoints, and replay without duplicating user input, and each attempt keeps its own display anchors and metric identity.
+
+Replay authenticates retried attempts and their descendants from those links or a validated current provenance; missing, ambiguous, or untrusted provenance is rejected.
+
+Root retry is explicit through `/retry` in the CLI or `turn.retry` on the daemon and requires an idle live session; it never creates or attaches a session, queues behind active work, or fabricates a prompt or turn event on rejection.
+
+Child retry or continuation is explicit through `resume_subagent`: omitting `task` requests the input-free retry contract, while supplying a nonblank `task` appends that task once and continues the same registered child conversation even after a completed turn.
+
+Resume keeps the child's identity, original role and context mode, effective settings, ceilings, inbox, title, and shared artifact access, and never forks or recopies parent history. Current authorization, an available role, and current parent/workspace constraints still apply and can only narrow the original ceilings.
+
+The `resume_subagent` tool is visible while either `tool_runtime.enable_builtin_subagent_tool` or `tool_runtime.enable_custom_subagent` is enabled.
+
+The original launch kind selects the required switch: a child launched by `spawn_subagent` requires `enable_builtin_subagent_tool`, and one launched by `spawn_custom_subagent` requires `enable_custom_subagent`.
+
+Both switches are sampled together at resume admission, and the original launch kind is kept from the first launch. `spawn_subagent` and `spawn_custom_subagent` are create-only and accept no resume target.
+
+A nonblank spawn `name` is stored as the child's immutable public title. Fresh named child registration is atomic and compares titles after trimming, case-sensitively, across all registered descendants of the session, including stopped and restored children; a conflicting name is rejected without replacing an existing registration.
+
+Resume preserves the registered title and never accepts a replacement. Existing or legacy duplicate titles remain readable, and names confer no authority (`PROTO-API-06`).
 
 For restart behavior, see the durability limits in [Session store](/configuration/session-store#recovery-state-and-crash-durability) and the compatibility rules in [Checkpoint configuration](/configuration/checkpoint).

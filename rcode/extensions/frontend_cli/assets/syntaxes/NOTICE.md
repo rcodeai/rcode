@@ -1,6 +1,8 @@
 # Syntax asset provenance and licenses
 
-The three grammar files in this directory are unmodified copies of the corresponding raw files in [`sharkdp/bat`](https://github.com/sharkdp/bat/tree/73dc3258bec83bd7c66334f05b13c2d8221859f9/assets/syntaxes/02_Extra) at immutable commit `73dc3258bec83bd7c66334f05b13c2d8221859f9`. The local filename changes below do not alter grammar contents. SHA-256 checksums are over the vendored file bytes; the Bat Git blob IDs are included as provenance cross-checks.
+The three grammar files in this directory are unmodified copies of the corresponding raw files in [`sharkdp/bat`](https://github.com/sharkdp/bat/tree/73dc3258bec83bd7c66334f05b13c2d8221859f9/assets/syntaxes/02_Extra) at immutable commit `73dc3258bec83bd7c66334f05b13c2d8221859f9`. The local filename changes below do not alter grammar contents.
+
+SHA-256 checksums are over the vendored file bytes; the Bat Git blob IDs are included as provenance cross-checks.
 
 | Local file | Pinned Bat source file | Bat Git blob | SHA-256 | Upstream grammar source and license scope |
 | --- | --- | --- | --- | --- |
@@ -17,6 +19,10 @@ The three grammar files in this directory are unmodified copies of the correspon
 
 ## Conversion and coverage notes
 
-Bat's [`doc/assets.md`](https://github.com/sharkdp/bat/blob/73dc3258bec83bd7c66334f05b13c2d8221859f9/doc/assets.md) documents converting `.tmLanguage` definitions to `.sublime-syntax` with Sublime Text and converting YAML TextMate definitions with PackageDev as needed. Bat's Babel source repository contains both YAML and plist/TextMate forms, so this notice identifies the pinned upstream project and available grammar sources without asserting which equivalent source form was used for that conversion. This directory vendors Bat's final `.sublime-syntax` assets verbatim; no local grammar conversion or content edits were made.
+Bat's [`doc/assets.md`](https://github.com/sharkdp/bat/blob/73dc3258bec83bd7c66334f05b13c2d8221859f9/doc/assets.md) documents converting `.tmLanguage` definitions to `.sublime-syntax` with Sublime Text and converting YAML TextMate definitions with PackageDev as needed.
+
+Bat's Babel source repository contains both YAML and plist/TextMate forms, so this notice identifies the pinned upstream project and available grammar sources without asserting which equivalent source form was used for that conversion.
+
+This directory vendors Bat's final `.sublime-syntax` assets verbatim; no local grammar conversion or content edits were made.
 
 The Babel grammar contains an upstream GraphQL context, but these assets do **not** make or imply a GraphQL fenced-language coverage claim.

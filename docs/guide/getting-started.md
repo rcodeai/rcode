@@ -7,16 +7,29 @@ description: Install the toolchain, configure an LLM provider, choose a frontend
 
 ## Prerequisites
 
-- **Rust toolchain:** use the `stable` channel, Rust **1.99+**, and edition `2021`, as configured in [`rcode/rust-toolchain.toml`](https://github.com/rcodeai/rcode/blob/main/rcode/rust-toolchain.toml) and [`rcode/Cargo.toml`](https://github.com/rcodeai/rcode/blob/main/rcode/Cargo.toml). Run repository-root Cargo aliases (`cargo rcode-preset`, `cargo rcode-<command>`) from the repository root; they are defined in the repository-root `.cargo/config.toml`. Direct stock Cargo commands target `rcode/Cargo.toml` or a preset with `--manifest-path rcode/presets/<preset>/Cargo.toml` from the repository root.
+- **Rust toolchain:** use the `stable` channel, Rust **1.99+**, and edition `2021`, as configured in [`rcode/rust-toolchain.toml`](https://github.com/rcodeai/rcode/blob/main/rcode/rust-toolchain.toml) and [`rcode/Cargo.toml`](https://github.com/rcodeai/rcode/blob/main/rcode/Cargo.toml).
+- **Cargo commands:** run repository-root Cargo aliases (`cargo rcode-preset`, `cargo rcode-<command>`) from the repository root; they are defined in the repository-root `.cargo/config.toml`. Direct stock Cargo commands target `rcode/Cargo.toml` or a preset with `--manifest-path rcode/presets/<preset>/Cargo.toml` from the repository root.
 - **LLM credentials:** when `rcode-chatbot` or `rcode-daemon` invokes an LLM, provide an API key environment variable such as `OPENAI_API_KEY` or `ANTHROPIC_API_KEY`, or configure an `openai_compat` endpoint such as a local server.
 
-> **Offline build note:** `rcode-build` runs `cargo metadata --offline --locked` during preset builds, which inspects `[dev-dependencies]` as well as runtime dependencies. On a fresh Cargo cache, run `cargo fetch --locked --manifest-path rcode/presets/<preset>/Cargo.toml` from the repository root once before `cargo build` or `cargo run` so `Cargo.lock` dependencies (including dev-dependencies) are cached locally before `build.rs` runs. Keep each authored preset's `Cargo.lock` under `rcode/presets/` up to date when modifying dependencies. `cargo rcode-preset` variants use an independent lockfile under `rcode/presets/.local/<preset>/`: a missing local lock is initialized from the source preset lock when present, and an existing local lock is never refreshed from the source. Cargo flags such as `--offline`, `--locked`, and `--frozen` after the preset apply to that local copy.
+> **Offline build note:** `rcode-build` runs `cargo metadata --offline --locked` during preset builds, which inspects `[dev-dependencies]` as well as runtime dependencies.
+>
+> On a fresh Cargo cache, run `cargo fetch --locked --manifest-path rcode/presets/<preset>/Cargo.toml` from the repository root once before `cargo build` or `cargo run`. This caches `Cargo.lock` dependencies (including dev-dependencies) locally before `build.rs` runs.
+>
+> Keep each authored preset's `Cargo.lock` under `rcode/presets/` up to date when modifying dependencies.
+>
+> `cargo rcode-preset` variants use an independent lockfile under `rcode/presets/.local/<preset>/`: a missing local lock is initialized from the source preset lock when present, and an existing local lock is never refreshed from the source.
+>
+> Cargo flags such as `--offline`, `--locked`, and `--frozen` after the preset apply to that local copy.
 
 ## Configure `~/.rcode/shared/config.toml`
 
 `rcode-chatbot` and `rcode-daemon` do **not** auto-register an LLM provider just because `OPENAI_API_KEY` is set. Declare at least one provider under `[llm_providers.providers.<id>]`. The default agent model uses provider `"openai"` and model `"gpt-4o-mini"`.
 
-By default, `rcode-chatbot` and `rcode-daemon` read `~/.rcode/shared/config.toml` (`$HOME/.rcode/shared/config.toml` on Unix; `%USERPROFILE%\.rcode\shared\config.toml` on Windows). If no explicit path selector is set and the file is missing, startup creates the parent directories and a comment-only starter without overwriting existing files. Add the provider shown below to that file—the starter has no active settings. If home lookup or default-file creation fails, startup logs a warning and continues without a config file using preset/built-in defaults.
+By default, `rcode-chatbot` and `rcode-daemon` read `~/.rcode/shared/config.toml` (`$HOME/.rcode/shared/config.toml` on Unix; `%USERPROFILE%\.rcode\shared\config.toml` on Windows).
+
+If no explicit path selector is set and the file is missing, startup creates the parent directories and a comment-only starter without overwriting existing files. Add the provider shown below to that file—the starter has no active settings.
+
+If home lookup or default-file creation fails, startup logs a warning and continues without a config file using preset/built-in defaults.
 
 `RCODE_CONFIG` is the highest-priority path selector; it overrides `RCODE__CONFIG_LOADER__PATH` and preset-supplied `config_loader.path`. Explicitly selected missing files fail startup rather than being auto-created.
 
@@ -42,7 +55,9 @@ kind = "openai"
 # base_url = "http://127.0.0.1:11434/v1"
 ```
 
-`api_key` is an optional fallback. The environment variable named by `api_key_env`—or `OPENAI_API_KEY` for `openai` and `ANTHROPIC_API_KEY` for `anthropic` when that field is omitted—always overrides `api_key` when set and non-empty. If that variable is unset or empty, rcode uses `api_key`. You can set it to a literal such as `"sk-..."` or a secret-manager command such as `"!op read ..."` or `"!pass show ..."`. For security, prefer `api_key_env` or a secret-manager command over hardcoding raw keys in `config.toml`.
+`api_key` is an optional fallback. The environment variable named by `api_key_env`—or `OPENAI_API_KEY` for `openai` and `ANTHROPIC_API_KEY` for `anthropic` when that field is omitted—always overrides `api_key` when set and non-empty. If that variable is unset or empty, rcode uses `api_key`.
+
+You can set it to a literal such as `"sk-..."` or a secret-manager command such as `"!op read ..."` or `"!pass show ..."`. For security, prefer `api_key_env` or a secret-manager command over hardcoding raw keys in `config.toml`.
 
 For file discovery and precedence, see the [configuration overview](/configuration/). Provider and model settings are in [LLM providers](/configuration/llm-providers); agent model selection and behavior are covered in [agent runtime](/configuration/agent-runtime).
 
@@ -71,14 +86,30 @@ cargo run --release --manifest-path rcode/presets/chatbot/Cargo.toml
 cargo run --release --manifest-path rcode/presets/chatbot/Cargo.toml --features tui
 ```
 
-`cargo rcode-preset build` and `run` default to the `--release` profile. Use `--dev` before `--` to select the dev profile (equivalent to Cargo's standard `--profile dev`; artifacts remain under `target/debug`); explicit Cargo `--release`, `-r`, or `--profile` selections are honored without injecting another profile, and combining `--dev` with another profile selection is rejected. Arguments after `--` are never profile selectors. Direct stock Cargo commands and `cargo rcode-<command>` workspace aliases do not inject a profile and remain unchanged.
+`cargo rcode-preset build` and `run` default to the `--release` profile. Use `--dev` before `--` to select the dev profile (equivalent to Cargo's standard `--profile dev`; artifacts remain under `target/debug`).
+
+Explicit Cargo `--release`, `-r`, or `--profile` selections are honored without injecting another profile, and combining `--dev` with another profile selection is rejected.
+
+Arguments after `--` are never profile selectors. Direct stock Cargo commands and `cargo rcode-<command>` workspace aliases do not inject a profile and remain unchanged.
 
 ## Default data locations
 
 The chatbot preset uses JSONL session storage by default. Session data is stored under `~/.rcode/local/sessions/<session_id>/data/`; its checkpoints are stored under `~/.rcode/local/checkpoints/chatbot/`. The daemon and minimal presets use their own checkpoint namespace directories under `~/.rcode/local/checkpoints/`.
 
-The chatbot and daemon presets also compose the optional Vault service. Its single `redb` database defaults to `~/.rcode/local/vault.db`, and its private master-key file, used only in file custody, defaults to `~/.rcode/local/vault.key`; the master key otherwise lives in the OS credential service. Startup registers Vault without storage I/O, so these files are created or opened only on the first vault operation and may not exist while nothing uses the vault. Configure `[vault]` with `store_path`, `key_path`, and tri-state `system_storage`; all vault fields require a restart, and an explicit `system_storage` mismatch at first use migrates custody automatically. See the [chatbot vault section](/presets/chatbot#local-encrypted-vault-and-macos-keychain) and [daemon vault section](/presets/daemon#vault-and-macos-keychain).
+The chatbot and daemon presets also compose the optional Vault service. Its single `redb` database defaults to `~/.rcode/local/vault.db`, and its private master-key file, used only in file custody, defaults to `~/.rcode/local/vault.key`; the master key otherwise lives in the OS credential service.
 
-For these default `~` paths, rcode uses `HOME` on Unix and `USERPROFILE` on Windows. Change the session-data and checkpoint roots with `session_store.data_dir` and `checkpoint.directory`; both take effect after a restart. See [session store configuration](/configuration/session-store), [checkpoint configuration](/configuration/checkpoint), and the [lifecycle guide](/guide/lifecycle) for restore and shutdown behavior. Restoring saved state does not automatically resume or retry interrupted work; explicit retry, child resume, and crash durability rules are in the lifecycle guide.
+Startup registers Vault without storage I/O, so these files are created or opened only on the first vault operation and may not exist while nothing uses the vault.
 
-`rcode-chatbot` and `rcode-daemon` have no CLI flags or subcommands; they use `~/.rcode/shared/config.toml` by default (or the explicitly selected file) plus structured environment overrides. `RCODE_CONFIG` is the highest-priority path selector. `rcode-minimal` has no configuration loader. See the [presets overview](/presets/) for commands and the [lifecycle guide](/guide/lifecycle) for startup restore, signals, reloads, and shutdown behavior.
+Configure `[vault]` with `store_path`, `key_path`, and tri-state `system_storage`; all vault fields require a restart, and an explicit `system_storage` mismatch at first use migrates custody automatically.
+
+See the [chatbot vault section](/presets/chatbot#local-encrypted-vault-and-macos-keychain) and [daemon vault section](/presets/daemon#vault-and-macos-keychain).
+
+For these default `~` paths, rcode uses `HOME` on Unix and `USERPROFILE` on Windows. Change the session-data and checkpoint roots with `session_store.data_dir` and `checkpoint.directory`; both take effect after a restart.
+
+See [session store configuration](/configuration/session-store), [checkpoint configuration](/configuration/checkpoint), and the [lifecycle guide](/guide/lifecycle) for restore and shutdown behavior.
+
+Restoring saved state does not automatically resume or retry interrupted work; explicit retry, child resume, and crash durability rules are in the lifecycle guide.
+
+`rcode-chatbot` and `rcode-daemon` have no CLI flags or subcommands; they use `~/.rcode/shared/config.toml` by default (or the explicitly selected file) plus structured environment overrides. `RCODE_CONFIG` is the highest-priority path selector. `rcode-minimal` has no configuration loader.
+
+See the [presets overview](/presets/) for commands and the [lifecycle guide](/guide/lifecycle) for startup restore, signals, reloads, and shutdown behavior.

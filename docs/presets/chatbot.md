@@ -26,9 +26,17 @@ cargo run --release --manifest-path rcode/presets/chatbot/Cargo.toml
 cargo run --release --manifest-path rcode/presets/chatbot/Cargo.toml --features tui
 ```
 
-For `cargo rcode-preset build` and `run`, the default is `--release`; pass `--dev` before `--` for the dev profile (equivalent to Cargo's standard `--profile dev`; artifacts remain under `target/debug`). Explicit Cargo `--release`, `-r`, or `--profile` selections are honored, and combining `--dev` with another profile is rejected. Arguments after `--` are never profile selectors. Direct stock commands do not inject a profile.
+For `cargo rcode-preset build` and `run`, the default is `--release`; pass `--dev` before `--` for the dev profile (equivalent to Cargo's standard `--profile dev`; artifacts remain under `target/debug`). Explicit Cargo `--release`, `-r`, or `--profile` selections are honored, and combining `--dev` with another profile is rejected.
 
-The binary does not accept runtime flags or subcommands. It reads the selected TOML file and structured environment variables; by default, the file is `~/.rcode/shared/config.toml` (`$HOME/.rcode/shared/config.toml` on Unix; `%USERPROFILE%\.rcode\shared\config.toml` on Windows). If this default is missing and no higher-priority selector is set, startup creates its parent directories and a comment-only starter. If home lookup or creation fails, startup logs a warning and continues without a config file using preset/built-in defaults. `RCODE_CONFIG` has highest selector priority, followed by `RCODE__CONFIG_LOADER__PATH` and preset-supplied `config_loader.path`; explicit selections do not auto-create missing files and fail startup if absent. See [LLM provider settings](/configuration/llm-providers) and [CLI frontend settings](/configuration/frontend-cli) for the settings used by this preset.
+Arguments after `--` are never profile selectors. Direct stock commands do not inject a profile.
+
+The binary does not accept runtime flags or subcommands. It reads the selected TOML file and structured environment variables. By default, the file is `~/.rcode/shared/config.toml` (`$HOME/.rcode/shared/config.toml` on Unix; `%USERPROFILE%\.rcode\shared\config.toml` on Windows).
+
+If this default is missing and no higher-priority selector is set, startup creates its parent directories and a comment-only starter. If home lookup or creation fails, startup logs a warning and continues without a config file using preset/built-in defaults.
+
+`RCODE_CONFIG` has highest selector priority, followed by `RCODE__CONFIG_LOADER__PATH` and preset-supplied `config_loader.path`. Explicit selections do not auto-create missing files and fail startup if absent.
+
+See [LLM provider settings](/configuration/llm-providers) and [CLI frontend settings](/configuration/frontend-cli) for the settings used by this preset.
 
 ### Plain CLI and TUI selection
 
@@ -56,9 +64,15 @@ The chatbot preset already supplies the JSONL session-store defaults (`backend =
 
 ## Local encrypted vault and macOS Keychain
 
-`rcode-chatbot` composes `rcode-vault` and replaces its zero-argument factory before engine initialization with `VaultExtension::new(home)`, using the process home (`HOME` on Unix, `USERPROFILE` on Windows). Startup registers the typed `Vault` service and captures the optional `[vault]` configuration without opening files, creating keys, or prompting the credential store. Storage is created or opened only on the first vault operation; if no consumer uses the vault, no database is created. Provider reload does not reinitialize the vault. Existing provider `api_key` configuration is not imported or migrated.
+`rcode-chatbot` composes `rcode-vault` and replaces its zero-argument factory before engine initialization with `VaultExtension::new(home)`, using the process home (`HOME` on Unix, `USERPROFILE` on Windows).
 
-All `[vault]` fields are optional, unknown fields and invalid types are rejected, and every field requires a process restart; a reload cannot change the active vault. Paths accept only absolute paths or `~/` paths resolved against the injected home; they are validated lexically before use, and `store_path` and `key_path` must differ. A path change selects a location; it never moves, searches for, or deletes files.
+Startup registers the typed `Vault` service and captures the optional `[vault]` configuration without opening files, creating keys, or prompting the credential store. Storage is created or opened only on the first vault operation; if no consumer uses the vault, no database is created.
+
+Provider reload does not reinitialize the vault. Existing provider `api_key` configuration is not imported or migrated.
+
+All `[vault]` fields are optional, unknown fields and invalid types are rejected, and every field requires a process restart; a reload cannot change the active vault.
+
+Paths accept only absolute paths or `~/` paths resolved against the injected home. They are validated lexically before use, and `store_path` and `key_path` must differ. A path change selects a location; it never moves, searches for, or deletes files.
 
 | Field | Type | Omitted | Meaning |
 | --- | --- | --- | --- |
@@ -73,22 +87,40 @@ store_path = "~/.rcode/local/vault.db"
 key_path = "~/.rcode/local/vault.key"
 ```
 
-In automatic custody (omit `system_storage`), first initialization prefers the noninteractive OS credential service and uses the private key file only when the OS credential backend is confirmed unavailable; locked, denied, cancelled, timed-out, or failed access does not trigger fallback. Automatic custody pins the selected custody mode: later changes in system availability do not migrate it. On the first use of file custody per vault per process, including reopen, automatic mode emits the best-effort `vault.key_file_fallback` warning through operation messages. It never exposes paths, credentials, or backend errors; copying both `vault.db` and `vault.key` defeats protection.
+In automatic custody (omit `system_storage`), first initialization prefers the noninteractive OS credential service. It uses the private key file only when the OS credential backend is confirmed unavailable; locked, denied, cancelled, timed-out, or failed access does not trigger fallback.
+
+Automatic custody pins the selected custody mode: later changes in system availability do not migrate it.
+
+On the first use of file custody per vault per process, including reopen, automatic mode emits the best-effort `vault.key_file_fallback` warning through operation messages. It never exposes paths, credentials, or backend errors; copying both `vault.db` and `vault.key` defeats protection.
 
 Explicit file custody (`system_storage = false`) is silent: it emits no `vault.key_file_fallback` warning or fallback diagnostic. Explicit system custody (`system_storage = true`) requires the OS credential service and fails closed when it is unavailable instead of falling back to a file.
 
-Only an explicit `system_storage` value that conflicts with existing custody at first use starts a custody migration (`true` for a file-custody vault, or `false` for a system-custody vault). A process already activated in an explicit mode rejects a conflicting change instead of migrating again; restart to apply a changed setting. Migration generates a fresh master key, salt, and destination locator, re-encrypts every record in one durable database commit, verifies destination custody, and then automatically deletes only the matching old OS credential or verified private key file, including directory synchronization. Old data remains authoritative until that commit; an uncertain commit deletes neither key, and interrupted migration is recovered and reconciled before normal access without losing committed data, silently reversing direction, or deleting unrelated or replacement key material. After each completed migration, the vault emits the best-effort `vault.key_migrated` warning with the same routing and status; it never reports success while cleanup is unresolved. The warning states the migration direction and backup impact: migration does not delete older backups, an earlier database backup can remain readable with a backup or copy of the previous key, and after migrating to file custody a backup containing both `vault.db` and `vault.key` defeats at-rest protection.
+Only an explicit `system_storage` value that conflicts with existing custody at first use starts a custody migration (`true` for a file-custody vault, or `false` for a system-custody vault). A process already activated in an explicit mode rejects a conflicting change instead of migrating again; restart to apply a changed setting.
 
-`rcode-chatbot` enables interactive Keychain access only on macOS when both stdin and stdout are attached to terminals. This is independent from the daemon preset, which may allow a GUI authorization prompt without a terminal check. If Keychain Access asks to authorize the executable accessing a vault item, review the named executable's identity and code signature, and authorize only that specific trusted executable; do not widen access to all applications or trust executables automatically.
+Migration generates a fresh master key, salt, and destination locator. It re-encrypts every record in one durable database commit, verifies destination custody, and then automatically deletes only the matching old OS credential or verified private key file, including directory synchronization.
 
-Redirected or piped input/output does not enable prompts; if Keychain access requires interaction, the chatbot fails closed. An enabled prompt may wait for authorization. Denied or cancelled access, a locked keychain, or another access failure does not widen the Keychain ACL or trigger file custody. File custody is permitted only when the OS credential backend is confirmed unavailable in automatic mode or when explicitly selected with `system_storage = false`; copying both `vault.db` and `vault.key` defeats protection.
+Old data remains authoritative until that commit; an uncertain commit deletes neither key. Interrupted migration is recovered and reconciled before normal access without losing committed data, silently reversing direction, or deleting unrelated or replacement key material.
+
+After each completed migration, the vault emits the best-effort `vault.key_migrated` warning with the same routing and status; it never reports success while cleanup is unresolved.
+
+The warning states the migration direction and backup impact: migration does not delete older backups, and an earlier database backup can remain readable with a backup or copy of the previous key. After migrating to file custody, a backup containing both `vault.db` and `vault.key` defeats at-rest protection.
+
+`rcode-chatbot` enables interactive Keychain access only on macOS when both stdin and stdout are attached to terminals. This is independent from the daemon preset, which may allow a GUI authorization prompt without a terminal check.
+
+If Keychain Access asks to authorize the executable accessing a vault item, review the named executable's identity and code signature, and authorize only that specific trusted executable; do not widen access to all applications or trust executables automatically.
+
+Redirected or piped input/output does not enable prompts; if Keychain access requires interaction, the chatbot fails closed. An enabled prompt may wait for authorization.
+
+Denied or cancelled access, a locked keychain, or another access failure does not widen the Keychain ACL or trigger file custody.
+
+File custody is permitted only when the OS credential backend is confirmed unavailable in automatic mode or when explicitly selected with `system_storage = false`. Copying both `vault.db` and `vault.key` defeats protection.
 
 ## Slash commands
 
 | Command | Action |
 | --- | --- |
 | `/help` | Show the command list in Plain and TUI. Multi-alternative commands group the visible name, aliases when applicable, and summary on one heading followed by indented full usage alternatives; single-form commands stay one line. |
-| `/config`<br>`/config show [path]`<br>`/config status`<br>`/config set <path> <raw TOML>`<br>`/config unset <path>`<br>`/config save [confirm]`<br>`/config reload` | Shared caller-bound command registered by `rcode-config-command`, available in the chatbot and through daemon `command.list`, `command.complete`, and `command.execute` on every accepted connection. It inspects only owner-declared typed public values plus protected names under `Protected settings`, reports value-free status, manages a temporary overlay, saves that overlay to the selected TOML file, and requests a configuration reload; saving may require confirmation. Bare `/config` is shorthand for `/config show`. `/reload` is not an alias or command; the daemon's direct `config.reload` JSON-RPC method remains unchanged. With the command extension but no Loader, only `/config show` of owner-attested built-in defaults is available; status, editing, saving, and reload are unavailable, and a custom composition without the extension has no `/config` fallback (`CCM-API-01`). See [CLI frontend configuration](/configuration/frontend-cli#tui-prompt-completion-and-history) for TUI feedback, path completion, and syntax hints, and the [daemon guide](/presets/daemon) for remote command access. |
+| `/config`<br>`/config show [path]`<br>`/config status`<br>`/config set <path> <raw TOML>`<br>`/config unset <path>`<br>`/config save [confirm]`<br>`/config reload` | Shared caller-bound configuration command for the chatbot and daemon; inspect, edit, save, or reload settings. |
 | `/new [--dir <directory>] [title]` | Create and focus a session. `--dir` (or `-d`) selects an existing directory to record with the session; relative paths use the process working directory, and omission defaults to it. The stored directory is canonical and absolute. |
 | `/session ls [current\|all]` | List sessions in the preferred directory by default (`current`), or list all known sessions grouped by recorded directory. In TUI mode the result opens in a scrollable popup; plain mode prints it. |
 | `/session sw <id>` | Focus a known session by its exact ID; stored-only sessions are attached when selected. A successful switch updates the preferred directory. |
@@ -103,16 +135,39 @@ Redirected or piped input/output does not enable prompts; if Keychain access req
 
 ### Read-only subagent inspection
 
-`/subagent` inspects only the currently focused session. In Plain mode, the bare command prints a one-shot list of its registered child agents; `/subagent <child_agent_id>` prints a one-shot view. In TUI, type `/subagent ` and use the dynamic completion candidates for the focused session, then submit the full child ID. The candidates update as children appear or finish; there is no separate child picker. The Query is available while the session is busy and does not attach a session, change focus, send child input, or run a child. Inspection never resumes or executes a child; explicit continuation is available only through the model's `resume_subagent` tool under the switch rules in [Tool runtime](/configuration/tool-runtime#resuming-a-child). The `show_subagent_tree` setting controls spawn/completion notices, not inspection or completion.
+`/subagent` inspects only the currently focused session. In Plain mode, the bare command prints a one-shot list of its registered child agents; `/subagent <child_agent_id>` prints a one-shot view.
+
+In TUI, type `/subagent ` and use the dynamic completion candidates for the focused session, then submit the full child ID. The candidates update as children appear or finish; there is no separate child picker.
+
+The Query is available while the session is busy and does not attach a session, change focus, send child input, or run a child.
+
+Inspection never resumes or executes a child; explicit continuation is available only through the model's `resume_subagent` tool under the switch rules in [Tool runtime](/configuration/tool-runtime#resuming-a-child). The `show_subagent_tree` setting controls spawn/completion notices, not inspection or completion.
+
 Plain discovery and TUI completion candidates are stably sorted descending by the single key `resumed_at.or(created_at)`; summaries with neither timestamp sort last, and ties keep their input order.
 
-A child view shows a display-only snapshot of that child, including inherited parent context. Plain prints a one-shot plain representation. The TUI opens the view in the existing private scrollable result overlay and uses the main chat's transcript renderer and visibility rules: tasks, answers, errors, tool presentations and results, thinking according to the current TUI thinking-display setting, and anchored turn footers. Tool arguments and arbitrary message metadata are not part of the display projection. Child tool presentations retain typed child references without bridge text; open a linked child only by explicit inspection. Its pinned header shows the role, exact child and parent IDs, context mode, and observed status: `running` first, then `failed` for confirmed failure, otherwise `not running`. Confirmed input-free retry eligibility is shown separately when known; historical status is a projection and retry admission rechecks it. The registered public title comes from the child's nonblank spawn name, was admitted uniquely per session after trimming, and survives resume and restore. Global operation messages remain in the chat transcript only and never appear inside this child-view overlay. While a view is loading or you are cycling children, the inspector remains modal and keeps input out of the prompt. While a child is running, the inspector follows new output until you scroll manually; refreshes preserve your reading position. Use `Tab`/`Shift+Tab` to cycle to the next/previous child; scroll with `Up`/`Down`, `PageUp`/`PageDown`, or `Home`/`End`; press `Esc` to close the inspector.
+A child view shows a display-only snapshot of that child, including inherited parent context. Plain prints a one-shot plain representation.
+
+The TUI opens the view in the existing private scrollable result overlay and uses the main chat's transcript renderer and visibility rules: tasks, answers, errors, tool presentations and results, thinking according to the current TUI thinking-display setting, and anchored turn footers.
+
+Tool arguments and arbitrary message metadata are not part of the display projection.
+
+Child tool presentations retain typed child references without bridge text. Open a linked child only by explicit inspection.
+
+The child view's pinned header shows the role, exact child and parent IDs, context mode, and observed status: `running` first, then `failed` for confirmed failure, otherwise `not running`. Confirmed input-free retry eligibility is shown separately when known. Historical status is a projection, and retry admission rechecks it.
+
+The registered public title comes from the child's nonblank spawn name, was admitted uniquely per session after trimming, and survives resume and restore. Global operation messages remain in the chat transcript only and never appear inside this child-view overlay.
+
+While a view is loading or you are cycling children, the inspector remains modal and keeps input out of the prompt. While a child is running, the inspector follows new output until you scroll manually; refreshes preserve your reading position.
+
+Use `Tab`/`Shift+Tab` to cycle to the next/previous child; scroll with `Up`/`Down`, `PageUp`/`PageDown`, or `Home`/`End`; press `Esc` to close the inspector.
 
 This read-only output is not appended to the parent conversation or sent as model input. Large views may be marked as truncated. A tool presentation that references a child, including one inside another child view, points here: `/subagent <child_agent_id>` opens that child view and never exposes the bridge text.
 
 ### Tool presentation and `/tools`
 
-Tool calls in the focused session's root transcript render from display-only `ToolPresentation` snapshots (`PROTO-API-13`, `CLI-API-10`), both live and when a stored session is reopened. Each execution has a stable `execution_id` and updates one TUI row or block in place; stale or duplicate revisions are ignored, and a terminal snapshot seals the execution. Presentation is display-only: it never changes tool execution, model-facing results, hooks, or feedback.
+Tool calls in the focused session's root transcript render from display-only `ToolPresentation` snapshots (`PROTO-API-13`, `CLI-API-10`), both live and when a stored session is reopened.
+
+Each execution has a stable `execution_id` and updates one TUI row or block in place; stale or duplicate revisions are ignored, and a terminal snapshot seals the execution. Presentation is display-only: it never changes tool execution, model-facing results, hooks, or feedback.
 
 The display modes are:
 
@@ -121,11 +176,29 @@ The display modes are:
 - `stream`: show the summary plus a bounded rolling preview of live output (up to 4096 UTF-8 bytes), replaced by the final body at completion.
 - `reference`: link to typed child detail without repeating its body. The child detail resolves only through `/subagent`; a missing detail remains explicitly unavailable.
 
-Statuses are `running`, `succeeded`, `failed`, `cancelled`, and `outcome_unknown`. `outcome_unknown` is a display-only terminal state for interrupted work whose outcome was not observed; it does not create a raw completion event or metric. `truncated` marks a bounded body, and `duration_ms` appears when known. Built-in `execute_command` calls use `stream`; `spawn_subagent` and `spawn_custom_subagent` use `reference` with the launched child's ID; other built-in tools use the generic `collapsible` projection. Legacy stored tool messages without valid presentation metadata use the same generic `collapsible` projection in message order with a stable session-local `legacy-…` execution ID; result text is never parsed to infer a name, status, or reference. See [CLI frontend configuration](/configuration/frontend-cli#tool-presentation) for the full display and replay rules.
+Statuses are `running`, `succeeded`, `failed`, `cancelled`, and `outcome_unknown`. `outcome_unknown` is a display-only terminal state for interrupted work whose outcome was not observed; it does not create a raw completion event or metric.
 
-Only the focused session's root execution text, thinking, and root tool presentations enter the main transcript. Child chunks, child tool rows, and child answer bodies are never appended to the parent. `show_tool_output = false` hides inline bodies and stream previews in both live and replayed transcripts while keeping concise tool summaries; explicit inspection with `/tools` and `/subagent` remains available. Plain prints at most one start and one terminal summary per execution; a failed `collapsible` body is not shown automatically and requires explicit inspection. In the TUI `/tools` result popup, `Tab`/`Shift+Tab` selects list entries and `Enter` inspects; in detail, `Space` toggles expansion, `Left` collapses, and `Right` expands. When child references exist, `Tab`/`Shift+Tab` selects a child and `Enter` follows it; otherwise `Enter` toggles expansion. `Up`/`Down`, `PageUp`/`PageDown`, `Home`, and `End` scroll the popup, and `Esc` closes it. These actions remain local, do not submit input or change focus, and do not infer tool policy from a tool name.
+`truncated` marks a bounded body, and `duration_ms` appears when known.
 
-`/tools` lists the focused session's root tool executions in invocation order, including current live work and settled history. `/tools <execution_id>` shows one private detail. In Plain mode the result is one-shot text; in the TUI it is shown locally in the result popup. TUI `/tools ` completion offers the focused session's execution IDs with short-ID/title labels and status, mode, and optional-summary descriptions; `Tab` inserts the full exact ID. Both forms are available while the session is busy, do not attach a session or change focus, and do not write to the conversation, model input, or input history. Reference detail points to child inspection (`/subagent <child_agent_id>`) and never exposes the bridge body.
+Built-in `execute_command` calls use `stream`; `spawn_subagent` and `spawn_custom_subagent` use `reference` with the launched child's ID; other built-in tools use the generic `collapsible` projection.
+
+Legacy stored tool messages without valid presentation metadata use the same generic `collapsible` projection in message order with a stable session-local `legacy-…` execution ID. Result text is never parsed to infer a name, status, or reference. See [CLI frontend configuration](/configuration/frontend-cli#tool-presentation) for the full display and replay rules.
+
+Only the focused session's root execution text, thinking, and root tool presentations enter the main transcript. Child chunks, child tool rows, and child answer bodies are never appended to the parent.
+
+`show_tool_output = false` hides inline bodies and stream previews in both live and replayed transcripts while keeping concise tool summaries. Explicit inspection with `/tools` and `/subagent` remains available.
+
+Plain prints at most one start and one terminal summary per execution. A failed `collapsible` body is not shown automatically and requires explicit inspection.
+
+In the TUI `/tools` result popup, `Tab`/`Shift+Tab` selects list entries and `Enter` inspects; in detail, `Space` toggles expansion, `Left` collapses, and `Right` expands. When child references exist, `Tab`/`Shift+Tab` selects a child and `Enter` follows it; otherwise `Enter` toggles expansion.
+
+`Up`/`Down`, `PageUp`/`PageDown`, `Home`, and `End` scroll the popup, and `Esc` closes it. These actions remain local, do not submit input or change focus, and do not infer tool policy from a tool name.
+
+`/tools` lists the focused session's root tool executions in invocation order, including current live work and settled history. `/tools <execution_id>` shows one private detail. In Plain mode the result is one-shot text; in the TUI it is shown locally in the result popup.
+
+TUI `/tools ` completion offers the focused session's execution IDs with short-ID/title labels and status, mode, and optional-summary descriptions. `Tab` inserts the full exact ID.
+
+Both forms are available while the session is busy, do not attach a session or change focus, and do not write to the conversation, model input, or input history. Reference detail points to child inspection (`/subagent <child_agent_id>`) and never exposes the bridge body.
 
 ```text
 /tools
@@ -134,9 +207,13 @@ Only the focused session's root execution text, thinking, and root tool presenta
 
 ### Model catalog and target syntax
 
-`/model ls` reads the committed catalog snapshot and shows enabled-provider counts; `/model ls <provider>` lists one configured provider, and `/model ls --all` lists all enabled providers. These queries do not need a focused session and do not start network discovery. `/model refresh [<provider>]` is an explicit session-independent action that may contact an enabled provider whose adapter supports discovery. Automatic network discovery defaults are described in [LLM provider configuration](/configuration/llm-providers#model-catalog-and-discovery).
+`/model ls` reads the committed catalog snapshot and shows enabled-provider counts; `/model ls <provider>` lists one configured provider, and `/model ls --all` lists all enabled providers. These queries do not need a focused session and do not start network discovery.
 
-Complete primary and fallback targets require `provider/model:level`; a suffixless target is rejected. `auto` and `default` are aliases for unspecified upstream thinking and canonicalize to `:default`; `:none` is a distinct explicit level. The global `default_provider` and `default_model` remain separate fields. Catalog rows help find model names but are not a whitelist.
+`/model refresh [<provider>]` is an explicit session-independent action that may contact an enabled provider whose adapter supports discovery. Automatic network discovery defaults are described in [LLM provider configuration](/configuration/llm-providers#model-catalog-and-discovery).
+
+Complete primary and fallback targets require `provider/model:level`; a suffixless target is rejected. `auto` and `default` are aliases for unspecified upstream thinking and canonicalize to `:default`; `:none` is a distinct explicit level.
+
+The global `default_provider` and `default_model` remain separate fields. Catalog rows help find model names but are not a whitelist.
 
 ```text
 /model ls --all
@@ -155,24 +232,44 @@ For covered actions, Plain and TUI render each safe `operation.message` as a glo
 [file watcher] Configuration reloaded: Applied (version 8)
 ```
 
-The labels are client-side presentation; every subscriber receives the same event. The CLI compares `source_id` locally only to label its own source, never to authorize, filter, or deduplicate messages. Keep each message as a separate notice. Global operation messages appear only in the chat transcript, never inside a result overlay or child inspector; TUI `hidden_notifications` hides their chat rows only and does not affect Plain output or delivery. Summaries omit private input, configuration values, and raw errors (`CTR-EVT-02/03`, `PROTO-API-03/12`, `CLI-API-03`).
+The labels are client-side presentation; every subscriber receives the same event. The CLI compares `source_id` locally only to label its own source, never to authorize, filter, or deduplicate messages. Keep each message as a separate notice.
 
-Only in automatic custody, when the vault confirms that the OS credential service is unavailable and uses its private key file, it attempts a best-effort global notice with kind `vault.key_file_fallback`, status `partial`, internal source, and no operation ID. The notice warns that copying both `vault.db` and `vault.key` defeats protection. Explicit file custody is silent. After each completed explicit custody migration, the vault attempts the same best-effort global notice with kind `vault.key_migrated`, status `partial`, internal source, and no operation ID, stating the migration direction and backup implications without paths or secrets. Both notices are queued until the vault's `run` boundary when published early; TUI `hidden_notifications` can hide their display, but does not suppress Plain output or delivery.
+Global operation messages appear only in the chat transcript, never inside a result overlay or child inspector; TUI `hidden_notifications` hides their chat rows only and does not affect Plain output or delivery. Summaries omit private input, configuration values, and raw errors (`CTR-EVT-02/03`, `PROTO-API-03/12`, `CLI-API-03`).
 
-An operation notice and `activity.completed` describe an outcome, not state. For example, `/new` does not establish session state or focus: the CLI updates those only after accepting the matching authoritative `session.created` event. A direct operation result is independent and is not printed as a second action notice. Queries, previews, and pre-admission feedback remain private/direct (`CTR-EVT-03`, `PROTO-API-08/12`).
+Only in automatic custody, when the vault confirms that the OS credential service is unavailable and uses its private key file, it attempts a best-effort global notice with kind `vault.key_file_fallback`, status `partial`, internal source, and no operation ID.
+
+The notice warns that copying both `vault.db` and `vault.key` defeats protection. Explicit file custody is silent.
+
+After each completed explicit custody migration, the vault attempts the same best-effort global notice with kind `vault.key_migrated`, status `partial`, internal source, and no operation ID, stating the migration direction and backup implications without paths or secrets.
+
+Both notices are queued until the vault's `run` boundary when published early; TUI `hidden_notifications` can hide their display, but does not suppress Plain output or delivery.
+
+An operation notice and `activity.completed` describe an outcome, not state. For example, `/new` does not establish session state or focus: the CLI updates those only after accepting the matching authoritative `session.created` event.
+
+A direct operation result is independent and is not printed as a second action notice. Queries, previews, and pre-admission feedback remain private/direct (`CTR-EVT-03`, `PROTO-API-08/12`).
 
 
 ### Session selection and directories
 
-The preferred directory is initialized from the first focused session's recorded directory; if there is no focused session or its directory is unknown (as with a legacy session), the CLI startup working directory is used. A successful local `/session sw` changes the preference to the selected session's recorded directory, or back to the startup working directory when it has none. Automatic fallback focus after deletion does not change the preference.
+The preferred directory is initialized from the first focused session's recorded directory; if there is no focused session or its directory is unknown (as with a legacy session), the CLI startup working directory is used.
 
-`/session ls` and `/session ls current` show known live and stored sessions in the preferred directory; `/session ls all` shows all known live and stored sessions grouped by recorded directory, with unknown-directory sessions kept separate. Both scopes show full session IDs in both Plain output and the TUI popup. Listing is passive and does not attach stored sessions. Only session-completion labels may abbreviate IDs; selecting a completion inserts the full session ID, which remains the exact identity to use.
+A successful local `/session sw` changes the preference to the selected session's recorded directory, or back to the startup working directory when it has none. Automatic fallback focus after deletion does not change the preference.
+
+`/session ls` and `/session ls current` show known live and stored sessions in the preferred directory; `/session ls all` shows all known live and stored sessions grouped by recorded directory, with unknown-directory sessions kept separate.
+
+Both scopes show full session IDs in both Plain output and the TUI popup. Listing is passive and does not attach stored sessions. Only session-completion labels may abbreviate IDs; selecting a completion inserts the full session ID, which remains the exact identity to use.
 
 ### Command input syntax
 
-After any leading Unicode whitespace, a line starts a slash command only when its source begins with an unquoted, unescaped literal `/` (`PROTO-API-08`). Quoting or escaping the slash does not invoke a command. Commands accept one line. Arguments are separated by Unicode whitespace outside quotes; adjacent unquoted, single-quoted, and double-quoted segments form one token. Single-quoted text is literal. Outside quotes, a backslash escapes the next character. Inside double quotes, `\"` and `\\` escape a quote and a backslash; a backslash before another character is kept literally. Empty quotes make an empty argument, while an unfinished quote or trailing escape is an error.
+After any leading Unicode whitespace, a line starts a slash command only when its source begins with an unquoted, unescaped literal `/` (`PROTO-API-08`). Quoting or escaping the slash does not invoke a command. Commands accept one line.
 
-The parser does not run a shell or perform variable, command, wildcard, pipe, redirect, or comment processing. For example, `$HOME` remains literal text. Extra arguments are rejected rather than ignored; a command accepts additional arguments only where its listed grammar allows them. `/new` accepts a multiword title and at most one `--dir <directory>` (or `-d <directory>`) option before or after the title. Quote or escape paths containing whitespace. An unquoted standalone `--` ends option parsing for `/new`, so following option-looking text is part of the title. `/model` accepts the optional fallback arguments shown above.
+Arguments are separated by Unicode whitespace outside quotes; adjacent unquoted, single-quoted, and double-quoted segments form one token. Single-quoted text is literal.
+
+Outside quotes, a backslash escapes the next character. Inside double quotes, `\"` and `\\` escape a quote and a backslash; a backslash before another character is kept literally. Empty quotes make an empty argument, while an unfinished quote or trailing escape is an error.
+
+The parser does not run a shell or perform variable, command, wildcard, pipe, redirect, or comment processing. For example, `$HOME` remains literal text. Extra arguments are rejected rather than ignored; a command accepts additional arguments only where its listed grammar allows them.
+
+`/new` accepts a multiword title and at most one `--dir <directory>` (or `-d <directory>`) option before or after the title. Quote or escape paths containing whitespace. An unquoted standalone `--` ends option parsing for `/new`, so following option-looking text is part of the title. `/model` accepts the optional fallback arguments shown above.
 
 ```text
 /new Sprint notes
@@ -190,16 +287,53 @@ The parser does not run a shell or perform variable, command, wildcard, pipe, re
 /session rm "confirm" confirm
 ```
 
-`/session rm` without an argument only warns. `/session rm confirm` targets the focused session; with an explicit ID, the exact ID must precede the final case-sensitive `confirm`. `/session rm "confirm" confirm` therefore targets a session whose ID is `confirm`. An invalid explicit target is never replaced with the focused session, and confirmation prefixes or alternate argument orders are not accepted.
-When a live session is closed, `session.closed` reports only that live-state change; it does not confirm stored-data deletion. If deletion then fails, no `session.deleted` event is published. A stored-only session can be deleted without `session.closed`. The CLI changes known-session state, cached metadata, transcript, and focus only from accepted owner-published lifecycle events; `/new` focuses only on the `session.created` event correlated to that invocation. Returned IDs, `CommandOutput.content`, `is_error`, `extra`, direct results/errors, and publication receipts are inert informational data, not lifecycle evidence or triggers for follow-up actions. Plain text may still be displayed as inert output (`AGT-API-09`, `CLI-API-03`).
+`/session rm` without an argument only warns. `/session rm confirm` targets the focused session; with an explicit ID, the exact ID must precede the final case-sensitive `confirm`. `/session rm "confirm" confirm` therefore targets a session whose ID is `confirm`.
+
+An invalid explicit target is never replaced with the focused session, and confirmation prefixes or alternate argument orders are not accepted.
+
+When a live session is closed, `session.closed` reports only that live-state change; it does not confirm stored-data deletion. If deletion then fails, no `session.deleted` event is published. A stored-only session can be deleted without `session.closed`.
+
+The CLI changes known-session state, cached metadata, transcript, and focus only from accepted owner-published lifecycle events. `/new` focuses only on the `session.created` event correlated to that invocation.
+
+Returned IDs, `CommandOutput.content`, `is_error`, `extra`, direct results/errors, and publication receipts are inert informational data, not lifecycle evidence or triggers for follow-up actions. Plain text may still be displayed as inert output (`AGT-API-09`, `CLI-API-03`).
 
 ### Shared `/config` command
 
-The standard chatbot and daemon include the optional `rcode-config-command` extension, which registers the same `/config` caller-bound command and grammar. The daemon does not add a separate configuration-editor JSON-RPC method: use its shared command APIs. `/config reload` is the shared explicit reload action and transfers the caller's operation context to the Loader; `/reload` is not an alias or command. The daemon's direct `config.reload` JSON-RPC method remains unchanged. Without Loader, `/config reload` returns fixed unavailable feedback. Status is value-free, and `/config show` is not a raw configuration dump.
+The standard chatbot and daemon include the optional `rcode-config-command` extension, which registers the same `/config` caller-bound command and grammar. The command is available in the chatbot and through daemon `command.list`, `command.complete`, and `command.execute` on every accepted connection. The daemon does not add a separate configuration-editor JSON-RPC method: use its shared command APIs.
 
-`/config show [path]` selects verified registered keys by complete decoded path-segment prefix, including the exact key and all registered descendants, and accepts one optional trailing separator outside quotes for inspection only. Show output groups rows by TOML parent section with escaped keys and effective values on assignment lines, leaving one blank line after each group heading and between protected TOML sections; scalar assignments stay consecutive. Tables and arrays of tables in an assignment or annotation become unnumbered `<table>` and `<array of tables>` markers followed by nested Markdown blockquotes (one level deeper per descent) with full escaped TOML section paths, one `[[path]]` section per table-array element in order, and gray view/source labels using only independently proven flags; scalar arrays stay inline and empty collections are preserved. In the TUI, headings are muted blue-gray, keys are bold lavender, strings green, numbers orange, booleans purple, values are subdued, and annotations are gray `(default: …; apply: …; source: …)`, distinguishing apply and source in blue tones; `pending` (the accepted desired value for an admitted restart difference) and `origin` (the next lower supplying layer's value, omitting implicit built-in defaults and absent layers) are private inspection annotations shown only when applicable. Private inspection opts into `Presentation.quote_blocks = true`; nested blocks keep leading Markdown `> ` markers in plain content and RPC, render with muted bars in the TUI, and the boolean is omitted from wire JSON when false. Withheld and absent states stay withheld or absent without inventing effective values.
+The command inspects only owner-declared typed public values plus protected names under `Protected settings`, and reports value-free status. It manages a temporary overlay, saves that overlay to the selected TOML file, and requests a configuration reload; saving may require confirmation. Bare `/config` is shorthand for `/config show`.
 
-Settings are public by default inside each owner's declared typed schema; an owner may explicitly hide a named field or an entire subtree. Declared hidden fields/subtrees and unrecognized paths are grouped under `Protected settings`; leaf names are displayed as `key = <hidden>` under their TOML parent section, while an opaque hidden subtree is shown as its own `[path]` section followed by `<hidden>`, with no hidden counts and no child names below an opaque node. Visibility is decided by the registering owner alone, never hardcoded by the shared configuration layer or a domain-specific rule. For dynamic collections the owner instantiates its schema under independently authorized public identifiers and shows typed members only at the static owner key; excluded members are not revealed and do not affect public values. An excluded provider credential supplied through `!command` does not hide the public `llm_providers.providers` map, while selected public inputs whose own evidence is command-tainted or unproven remain withheld. Secrets, provider headers, opaque subtrees, and rows with hidden or unproven source evidence are withheld; prompt and template literals are public for private inspection even when personally sensitive; inspection never executes `!command` or displays command text or results. Unknown or unsafe paths produce fixed value-free feedback. The same selector and protected policy apply with or without the Loader; without Loader, only owner-attested built-in defaults can be shown. Plain output carries the same content without color styling.
+See [CLI frontend configuration](/configuration/frontend-cli#tui-prompt-completion-and-history) for TUI feedback, path completion, and syntax hints, and the [daemon guide](/presets/daemon) for remote command access.
+
+`/config reload` is the shared explicit reload action and transfers the caller's operation context to the Loader; `/reload` is not an alias or command. The daemon's direct `config.reload` JSON-RPC method remains unchanged.
+
+Without Loader, `/config reload` returns fixed unavailable feedback. Status is value-free, and `/config show` is not a raw configuration dump.
+
+`/config show [path]` selects verified registered keys by complete decoded path-segment prefix, including the exact key and all registered descendants, and accepts one optional trailing separator outside quotes for inspection only.
+
+Show output groups rows by TOML parent section with escaped keys and effective values on assignment lines, leaving one blank line after each group heading and between protected TOML sections; scalar assignments stay consecutive.
+
+Tables and arrays of tables in an assignment or annotation become unnumbered `<table>` and `<array of tables>` markers followed by nested Markdown blockquotes (one level deeper per descent) with full escaped TOML section paths and one `[[path]]` section per table-array element in order.
+
+Gray view/source labels use only independently proven flags; scalar arrays stay inline and empty collections are preserved.
+
+In the TUI, headings are muted blue-gray, keys are bold lavender, strings green, numbers orange, booleans purple, values are subdued, and annotations are gray `(default: …; apply: …; source: …)`, distinguishing apply and source in blue tones.
+
+`pending` (the accepted desired value for an admitted restart difference) and `origin` (the next lower supplying layer's value, omitting implicit built-in defaults and absent layers) are private inspection annotations shown only when applicable.
+
+Private inspection opts into `Presentation.quote_blocks = true`; nested blocks keep leading Markdown `> ` markers in plain content and RPC, render with muted bars in the TUI, and the boolean is omitted from wire JSON when false. Withheld and absent states stay withheld or absent without inventing effective values.
+
+Settings are public by default inside each owner's declared typed schema; an owner may explicitly hide a named field or an entire subtree. Declared hidden fields/subtrees and unrecognized paths are grouped under `Protected settings`.
+
+Leaf names are displayed as `key = <hidden>` under their TOML parent section, while an opaque hidden subtree is shown as its own `[path]` section followed by `<hidden>`, with no hidden counts and no child names below an opaque node. Visibility is decided by the registering owner alone, never hardcoded by the shared configuration layer or a domain-specific rule.
+
+For dynamic collections the owner instantiates its schema under independently authorized public identifiers and shows typed members only at the static owner key; excluded members are not revealed and do not affect public values.
+
+An excluded provider credential supplied through `!command` does not hide the public `llm_providers.providers` map, while selected public inputs whose own evidence is command-tainted or unproven remain withheld.
+
+Secrets, provider headers, opaque subtrees, and rows with hidden or unproven source evidence are withheld; prompt and template literals are public for private inspection even when personally sensitive; inspection never executes `!command` or displays command text or results. Unknown or unsafe paths produce fixed value-free feedback.
+
+The same selector and protected policy apply with or without the Loader; without Loader, only owner-attested built-in defaults can be shown. Plain output carries the same content without color styling.
 
 For example, where the selected composition declares these settings:
 
@@ -252,26 +386,54 @@ api_key = <hidden>
 <hidden>
 ```
 
-`/config status` is value-free and lists only authorized public names and their visible counts for pending restart-required settings, unsaved overlay entries, and saved-but-masked entries, with a fixed notice independent of hidden membership and no expansion of hidden or dynamic names. Its source-participation hint is generic (`none`, `present`, or `unknown`) and includes no source name, path, environment variable name, or value; unknown provenance is not treated as `none`. A confirmable save preview lists all staged paths and the masked subset. Private diagnostics may identify a field path and affected source category, with actionable guidance when known, but not configuration values, `!command` output, or raw underlying errors. These replies remain private to the invoking CLI or daemon connection and do not publish their paths or diagnostics through global notifications. A custom composition without the extension has no `/config` command; with the extension but without Loader, only owner-attested built-in defaults can be shown and status, editing, saving, and reload are unavailable.
+`/config status` is value-free and lists only authorized public names and their visible counts for pending restart-required settings, unsaved overlay entries, and saved-but-masked entries, with a fixed notice independent of hidden membership and no expansion of hidden or dynamic names.
 
-Accepted edits form one process-wide overlay above environment values, not a per-session or per-connection draft. Every accepted daemon connection, whether from a configured listener or an injected stream, can use the shared command and save the complete accepted batch, including changes made by other callers. The daemon does not authenticate peers; expose its endpoints only to processes you trust.
+Its source-participation hint is generic (`none`, `present`, or `unknown`) and includes no source name, path, environment variable name, or value; unknown provenance is not treated as `none`.
 
-`/config set` rejects newly supplied executable `!command` values. Existing executable string sources are still resolved during startup and reload, and may be resolved again while a `set` or `unset` candidate is built. Inspection and saving do not run the resolver; saving writes the accepted overlay to the active selected TOML file but does not reload it.
+A confirmable save preview lists all staged paths and the masked subset. Private diagnostics may identify a field path and affected source category, with actionable guidance when known, but not configuration values, `!command` output, or raw underlying errors.
 
-For `set` completion, the static `config_values` syntax source keyed by the decoded path offers only owner-approved typed syntax: `true`/`false`, paired quotes with the cursor placed inside, explicitly allowed quoted enum choices, and paired brackets with matching array element suggestions. Completion preserves surrounding quotes, spaces, suffix text, and quoted commas, places the cursor inside empty pairs using the candidate's relative `cursor_offset` when present, and never supplies actual configured values, dynamic state, inferred schemas, or dynamic collection members (provider IDs, role names, or schedule entries). Path completion for show and unset advances one decoded dotted component at a time; exact eligible leaves carry their owner's static purpose description and branch stops carry navigation help only.
+These replies remain private to the invoking CLI or daemon connection and do not publish their paths or diagnostics through global notifications.
 
-CLI save confirmation remains private to the invoking CLI instance. On the daemon, a confirmable `/config save` preview has no wire token: after its full response is flushed, the same connection receives a private reliable `command.confirmation_ready` notification whose `params.request_id` is the preview request's JSON-RPC ID. Wait for that notification, then send `/config save confirm` as ordinary `command.execute` input on the same connection; no event subscription is required. The request ID is correlation only, and an admitted mutation's `operation_id` is not confirmation authority.
+A custom composition without the extension has no `/config` command; with the extension but without Loader, only owner-attested built-in defaults can be shown and status, editing, saving, and reload are unavailable.
 
-Without the configuration loader, `/config show` may display only built-in defaults explicitly attested by their owners. Status, editing, saving, and reload are unavailable; there is no raw-snapshot fallback. This behavior applies only when `rcode-config-command` is included; if a composition omits that optional extension, the command is absent rather than synthesized by the CLI or daemon.
+Accepted edits form one process-wide overlay above environment values, not a per-session or per-connection draft. Every accepted daemon connection, whether from a configured listener or an injected stream, can use the shared command and save the complete accepted batch, including changes made by other callers.
 
-In the CLI, `/config` input is never echoed. History policy is narrower than syntax validity: path-bearing `/config show` and `/config unset` forms are persistent only when the decoded path is an exact verified safe leaf; a show prefix selector or trailing separator is process-only unless it names an exact safe canonical leaf. `/config set` and malformed or ambiguous editor input are process-only. `/config reload` is eligible for both histories without echo. See [CLI input history and privacy](/configuration/frontend-cli#cli-input-history-and-privacy).
+The daemon does not authenticate peers; expose its endpoints only to processes you trust.
 
-The Loader's extension warnings are global `operation.message` notifications: `config.extension.conflict` reports conflicting extension fields with sorted public conflict paths only, and `config.extension.restart_rejected` is an internal background warning after a successful pass with rejected restart-violating extension contributions, with no operation ID, paths, values, owner IDs, or raw errors. Startup conflict publication is deferred until `run`; later subscribers receive no replay. See [operation-message notifications](/configuration/frontend#operation-message-notifications).
+`/config set` rejects newly supplied executable `!command` values. Existing executable string sources are still resolved during startup and reload, and may be resolved again while a `set` or `unset` candidate is built.
+
+Inspection and saving do not run the resolver; saving writes the accepted overlay to the active selected TOML file but does not reload it.
+
+For `set` completion, the static `config_values` syntax source keyed by the decoded path offers only owner-approved typed syntax: `true`/`false`, paired quotes with the cursor placed inside, explicitly allowed quoted enum choices, and paired brackets with matching array element suggestions.
+
+Completion preserves surrounding quotes, spaces, suffix text, and quoted commas, places the cursor inside empty pairs using the candidate's relative `cursor_offset` when present, and never supplies actual configured values, dynamic state, inferred schemas, or dynamic collection members (provider IDs, role names, or schedule entries).
+
+Path completion for show and unset advances one decoded dotted component at a time; exact eligible leaves carry their owner's static purpose description and branch stops carry navigation help only.
+
+CLI save confirmation remains private to the invoking CLI instance. On the daemon, a confirmable `/config save` preview has no wire token: after its full response is flushed, the same connection receives a private reliable `command.confirmation_ready` notification whose `params.request_id` is the preview request's JSON-RPC ID.
+
+Wait for that notification, then send `/config save confirm` as ordinary `command.execute` input on the same connection; no event subscription is required. The request ID is correlation only, and an admitted mutation's `operation_id` is not confirmation authority.
+
+Without the configuration loader, `/config show` may display only built-in defaults explicitly attested by their owners. Status, editing, saving, and reload are unavailable; there is no raw-snapshot fallback.
+
+This behavior applies only when `rcode-config-command` is included. A custom composition without that optional extension has no `/config` fallback; the command is absent rather than synthesized by the CLI or daemon (`CCM-API-01`).
+
+In the CLI, `/config` input is never echoed. History policy is narrower than syntax validity: path-bearing `/config show` and `/config unset` forms are persistent only when the decoded path is an exact verified safe leaf; a show prefix selector or trailing separator is process-only unless it names an exact safe canonical leaf.
+
+`/config set` and malformed or ambiguous editor input are process-only. `/config reload` is eligible for both histories without echo. See [CLI input history and privacy](/configuration/frontend-cli#cli-input-history-and-privacy).
+
+The Loader's extension warnings are global `operation.message` notifications. `config.extension.conflict` reports conflicting extension fields with sorted public conflict paths only.
+
+`config.extension.restart_rejected` is an internal background warning after a successful pass with rejected restart-violating extension contributions, with no operation ID, paths, values, owner IDs, or raw errors.
+
+Startup conflict publication is deferred until `run`; later subscribers receive no replay. See [operation-message notifications](/configuration/frontend#operation-message-notifications).
 
 
 ## Interrupts and shutdown
 
-In the plain line-oriented CLI, `Ctrl+C` sends `SIGINT`: if a turn is running in the focused session, the CLI cancels that turn and stays open; if idle, the interrupt requests a graceful shutdown instead. In TUI mode, the default `Ctrl+C` binding first clears a non-empty draft without interrupting. When the draft is empty, it cancels the focused session's active turn, or requests graceful shutdown if idle. The preset completes checkpoint preparation and commits the checkpoint before exiting.
+In the plain line-oriented CLI, `Ctrl+C` sends `SIGINT`: if a turn is running in the focused session, the CLI cancels that turn and stays open; if idle, the interrupt requests a graceful shutdown instead.
+
+In TUI mode, the default `Ctrl+C` binding first clears a non-empty draft without interrupting. When the draft is empty, it cancels the focused session's active turn, or requests graceful shutdown if idle. The preset completes checkpoint preparation and commits the checkpoint before exiting.
 
 `/exit` (also available as `/q`), end-of-file (EOF) on stdin, and `SIGTERM` also request graceful shutdown and checkpointing. In TUI mode, the default `Ctrl+Q` binding requests the same graceful exit.
 
@@ -279,9 +441,29 @@ After a cancelled turn settles, the session returns to idle. Nothing retries it 
 
 ## Recovery and explicit retry
 
-Startup restore and checkpoint loading never automatically retry an interrupted turn, resume a child, or replay dispatched work. After a turn is cancelled or fails at a proven safe boundary (a timeout is not proof by itself while a model or tool effect remains in flight or unproven), `/retry` explicitly retries the latest interrupted request in the focused live session. It succeeds only when the request is proven retryable: completed or short-circuited turns, iteration-ceiling or retry-budget exhaustion (`agent_runtime.max_retries`), unknown tool effects or uncertain descendants, unsafe phases, history mismatches, busy or stored-only sessions, and unverified restore state are rejected before dispatch. `/retry` takes no input, appends no duplicate user message, never reruns previously dispatched tool calls, and uses a fresh turn ID with normal turn lifecycle, cancellation, and source correlation. Each input-free retry retains trusted provenance to the original input anchor, keeps that attempt's own display anchor and metric identity, and is preserved across later attempts, continuation tasks, checkpoints, and replay. Rejection is reported as private feedback without changing the conversation transcript; CLI input recall is separate from conversation history.
+Startup restore and checkpoint loading never automatically retry an interrupted turn, resume a child, or replay dispatched work.
 
-The CLI has no slash command for resuming subagents. The model continues a registered child through the `resume_subagent` tool: supplying `task` continues the child's conversation even after a completed turn, while omitting `task` requests the same safe interrupted-request retry. The tool is available only while the matching subagent switch is enabled for the child's original launch kind. See [Agent runtime](/configuration/agent-runtime#recovery-and-explicit-retry) and [Tool runtime](/configuration/tool-runtime#resuming-a-child) for preserved child context and switch rules. `/subagent` inspection remains read-only.
+After a turn is cancelled or fails at a proven safe boundary (a timeout is not proof by itself while a model or tool effect remains in flight or unproven), `/retry` explicitly retries the latest interrupted request in the focused live session.
+
+It succeeds only when the request is proven retryable. Each of the following is rejected before dispatch:
+
+- completed or short-circuited turns;
+- iteration-ceiling or retry-budget exhaustion (`agent_runtime.max_retries`);
+- unknown tool effects or uncertain descendants;
+- unsafe phases;
+- history mismatches;
+- busy or stored-only sessions;
+- unverified restore state.
+
+`/retry` takes no input, appends no duplicate user message, never reruns previously dispatched tool calls, and uses a fresh turn ID with normal turn lifecycle, cancellation, and source correlation.
+
+Each input-free retry retains trusted provenance to the original input anchor, keeps that attempt's own display anchor and metric identity, and is preserved across later attempts, continuation tasks, checkpoints, and replay.
+
+Rejection is reported as private feedback without changing the conversation transcript; CLI input recall is separate from conversation history.
+
+The CLI has no slash command for resuming subagents. The model continues a registered child through the `resume_subagent` tool: supplying `task` continues the child's conversation even after a completed turn, while omitting `task` requests the same safe interrupted-request retry.
+
+The tool is available only while the matching subagent switch is enabled for the child's original launch kind. See [Agent runtime](/configuration/agent-runtime#recovery-and-explicit-retry) and [Tool runtime](/configuration/tool-runtime#resuming-a-child) for preserved child context and switch rules. `/subagent` inspection remains read-only.
 
 ## TUI keybindings
 
@@ -314,17 +496,43 @@ scroll_down = "pagedown"
 quit = "ctrl+q"
 ```
 
-Key chords support single characters, `f1` through `f12`, arrow keys (`up`, `down`, `left`, `right`), and named keys such as `enter`, `esc`, `tab`, `backspace`, `delete`, `insert`, `home`, `end`, `pageup`, `pagedown`, and `space`. Add `ctrl`, `alt`, or `shift` modifiers with `+`, for example `ctrl+s` or `alt+left`. The aliases `control`, `option`, and `opt` are also accepted for modifiers. Keybindings run in two priority tiers: `clear_input` runs first and clears a non-empty draft; `cancel_turn`, `quit`, `submit`, `newline`, `next_session`, `scroll_up`, and `scroll_down` are in the second tier. Actions in the same tier must use distinct chords; chords may be shared across tiers. By default, `clear_input` and `cancel_turn` both use `ctrl+c`.
+Key chords support single characters, `f1` through `f12`, arrow keys (`up`, `down`, `left`, `right`), and named keys such as `enter`, `esc`, `tab`, `backspace`, `delete`, `insert`, `home`, `end`, `pageup`, `pagedown`, and `space`.
+
+Add `ctrl`, `alt`, or `shift` modifiers with `+`, for example `ctrl+s` or `alt+left`. The aliases `control`, `option`, and `opt` are also accepted for modifiers.
+
+Keybindings run in two priority tiers: `clear_input` runs first and clears a non-empty draft; `cancel_turn`, `quit`, `submit`, `newline`, `next_session`, `scroll_up`, and `scroll_down` are in the second tier.
+
+Actions in the same tier must use distinct chords; chords may be shared across tiers. By default, `clear_input` and `cancel_turn` both use `ctrl+c`.
 
 The TUI keybindings are available only when the binary is built with `--features tui`. See the [presets overview](/presets/) and [lifecycle guide](/guide/lifecycle) for shared preset behavior.
 
 ### Prompt completion and history
 
-The TUI provides floating slash-command completions and hints above the prompt, using compact grammar-generated syntax with descriptions from the shared descriptors, while `/help` shows complete alternatives: multi-alternative commands put the visible name, aliases when applicable, and summary on one group heading followed by indented full usage alternatives, while single-form commands retain one line; Plain mode has no interactive completion. Type `/` to browse commands, then press `Tab` to complete the selected candidate; after `/session sw ` or `/session rm `, `Tab` can complete a known session ID, and `/session rm ` offers the focused-session `confirm` form. After an explicit ID, completion can offer the required final `confirm`. Session IDs may be shortened in candidate labels, but the inserted ID is always complete. `/session ls` opens its result in the scrollable popup. While the popup is open, `Up` / `Down` selects candidates and `Esc` dismisses it. Use `Shift+Enter` (`newline`) to enter multi-line prompts. With the popup closed, `Up` / `Down` first move between input lines, then navigate input history and restore an unsent draft when moving past the newest entry. Each session has its own transcript, and focusing or switching sessions loads its persisted history; `PageUp` / `PageDown` browse the focused session's transcript.
+The TUI provides floating slash-command completions and hints above the prompt, using compact grammar-generated syntax with descriptions from the shared descriptors.
 
-Input history is separate from each session's stored conversation transcript. In both CLI modes, ordinary prompts and commands default to persistent history and submitted-input echo; `history_file` stores only inputs eligible for persistent history. `/config` inputs are never echoed. Valid `/config`, `/config show` without a path, `/config status`, `/config reload`, and pathless `/config save` or `/config save confirm` forms may enter both histories. A path-bearing `/config show <path>` or `/config unset <path>` form is persistent only when its decoded path is an exact verified safe leaf; a show prefix selector or trailing separator is process-only unless it names an exact safe canonical leaf. `/config set`, including its raw TOML value, and malformed or ambiguous editor input are process-only. Process-only inputs remain recallable during the process but are excluded from history files and checkpoints, so a sensitive live or recalled draft may still be visible to someone viewing the terminal. Terminal and operating-system echo, scrollback, and history are outside rcode's control. See [CLI input history and privacy](/configuration/frontend-cli#cli-input-history-and-privacy) for import, recovery, and `/config save` details.
+`/help` shows complete alternatives: multi-alternative commands put the visible name, aliases when applicable, and summary on one group heading followed by indented full usage alternatives, while single-form commands retain one line. Plain mode has no interactive completion.
 
-On TUI startup, `rcode` enables Kitty keyboard disambiguation (`DISAMBIGUATE_ESCAPE_CODES`), so terminals supporting the Kitty keyboard protocol—such as Kitty, Ghostty, WezTerm, Alacritty, iTerm2 with CSI-u, and Windows Terminal—can distinguish `Shift+Enter` from `Enter`. If your terminal or multiplexer does not forward modified `Enter` chords (for example, macOS Terminal.app or `tmux` without `extended-keys`), rebind `submit` (for example, `submit = "ctrl+s"`), which automatically defaults `newline` to `"enter"`, or set an explicit chord for `newline`.
+Type `/` to browse commands, then press `Tab` to complete the selected candidate; after `/session sw ` or `/session rm `, `Tab` can complete a known session ID, and `/session rm ` offers the focused-session `confirm` form.
+
+After an explicit ID, completion can offer the required final `confirm`. Session IDs may be shortened in candidate labels, but the inserted ID is always complete.
+
+`/session ls` opens its result in the scrollable popup. While the popup is open, `Up` / `Down` selects candidates and `Esc` dismisses it. Use `Shift+Enter` (`newline`) to enter multi-line prompts.
+
+With the popup closed, `Up` / `Down` first move between input lines, then navigate input history and restore an unsent draft when moving past the newest entry. Each session has its own transcript, and focusing or switching sessions loads its persisted history; `PageUp` / `PageDown` browse the focused session's transcript.
+
+Input history is separate from each session's stored conversation transcript. In both CLI modes, ordinary prompts and commands default to persistent history and submitted-input echo; `history_file` stores only inputs eligible for persistent history. `/config` inputs are never echoed.
+
+Valid `/config`, `/config show` without a path, `/config status`, `/config reload`, and pathless `/config save` or `/config save confirm` forms may enter both histories.
+
+A path-bearing `/config show <path>` or `/config unset <path>` form is persistent only when its decoded path is an exact verified safe leaf; a show prefix selector or trailing separator is process-only unless it names an exact safe canonical leaf. `/config set`, including its raw TOML value, and malformed or ambiguous editor input are process-only.
+
+Process-only inputs remain recallable during the process but are excluded from history files and checkpoints, so a sensitive live or recalled draft may still be visible to someone viewing the terminal.
+
+Terminal and operating-system echo, scrollback, and history are outside rcode's control. See [CLI input history and privacy](/configuration/frontend-cli#cli-input-history-and-privacy) for import, recovery, and `/config save` details.
+
+On TUI startup, `rcode` enables Kitty keyboard disambiguation (`DISAMBIGUATE_ESCAPE_CODES`), so terminals supporting the Kitty keyboard protocol—such as Kitty, Ghostty, WezTerm, Alacritty, iTerm2 with CSI-u, and Windows Terminal—can distinguish `Shift+Enter` from `Enter`.
+
+If your terminal or multiplexer does not forward modified `Enter` chords (for example, macOS Terminal.app or `tmux` without `extended-keys`), rebind `submit` (for example, `submit = "ctrl+s"`), which automatically defaults `newline` to `"enter"`, or set an explicit chord for `newline`.
 
 Mouse-wheel transcript scrolling is optional and disabled by default. Set `enable_mouse_scroll = true` in `[frontend.cli]` to enable it; the setting hot-reloads.
 

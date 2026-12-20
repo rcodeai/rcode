@@ -7,9 +7,25 @@ description: Choose the TOML file and control automatic and manual configuration
 
 The loader selects the TOML file at startup, merges it with preset, environment, and owner-scoped extension settings, and can reload the selected file while rcode is running. The chatbot and daemon presets include the loader; the minimal preset does not read TOML or rcode configuration environment overrides by default.
 
-The shared `/config` command is registered separately by the optional `rcode-config-command` extension; the Loader does not register it, and frontends do not synthesize it. The standard chatbot and daemon include both components. With the command extension but no Loader, `/config show` can display only owner-attested built-in defaults; status, editing, saving, and reload are unavailable. A custom composition without the command extension has no `/config` command (`CCM-API-01`).
+The shared `/config` command is registered separately by the optional `rcode-config-command` extension; the Loader does not register it, and frontends do not synthesize it. The standard chatbot and daemon include both components.
 
-With no path selector, the default is `~/.rcode/shared/config.toml` (`$HOME/.rcode/shared/config.toml` on Unix; `%USERPROFILE%\.rcode\shared\config.toml` on Windows). Selection happens before TOML is read, in this order: `RCODE_CONFIG`, fixed bootstrap `RCODE__CONFIG_LOADER__PATH`, `config_loader.path` in preset-initial overrides, `config_loader.path` in `PresetDefaults`, then the default path. Empty values for the first two environment selectors count as unset and fall through; an empty preset-supplied path is invalid rather than a fallback. On chatbot/daemon startup, the loader creates the default file's parent directories and writes a comment-only starter only when using that default and the file is missing; if home lookup or creation fails, it warns and continues without TOML. Explicitly selected files are never auto-created and fail startup if missing or unreadable. Reload never creates a missing file and keeps reading the active file; a changed selected path remains restart-pending until restart.
+With the command extension but no Loader, `/config show` can display only owner-attested built-in defaults; status, editing, saving, and reload are unavailable. A custom composition without the command extension has no `/config` command (`CCM-API-01`).
+
+With no path selector, the default is `~/.rcode/shared/config.toml` (`$HOME/.rcode/shared/config.toml` on Unix; `%USERPROFILE%\.rcode\shared\config.toml` on Windows).
+
+Selection happens before TOML is read, in this order:
+
+1. `RCODE_CONFIG`
+2. fixed bootstrap `RCODE__CONFIG_LOADER__PATH`
+3. `config_loader.path` in preset-initial overrides
+4. `config_loader.path` in `PresetDefaults`
+5. the default path
+
+Empty values for the first two environment selectors count as unset and fall through; an empty preset-supplied path is invalid rather than a fallback.
+
+On chatbot/daemon startup, the loader creates the default file's parent directories and writes a comment-only starter only when using that default and the file is missing; if home lookup or creation fails, it warns and continues without TOML.
+
+Explicitly selected files are never auto-created and fail startup if missing or unreadable. Reload never creates a missing file and keeps reading the active file; a changed selected path remains restart-pending until restart.
 
 The `[config_loader]` table supports partial TOML overrides. Omitted values keep their defaults.
 
@@ -41,15 +57,23 @@ export RCODE__FRONTEND__CLI__SHOW_TOOL_OUTPUT=false
 export RCODE__CONFIG_LOADER__PATH="/path/to/custom-config.toml"
 ```
 
-The selected TOML file must not contain a `config_loader.path` value. Attempts to set `config_loader.env_prefix` through a normal structured environment override (for example `RCODE__CONFIG_LOADER__ENV_PREFIX`) are rejected. Because `env_prefix` controls bootstrap environment parsing, it may be supplied only by TOML or preset configuration (`PresetDefaults` or preset initial overrides), not by an environment or extension override. See [extension-provided configuration](#extension-provided-configuration) for the protected bootstrap fields.
+The selected TOML file must not contain a `config_loader.path` value. Attempts to set `config_loader.env_prefix` through a normal structured environment override (for example `RCODE__CONFIG_LOADER__ENV_PREFIX`) are rejected.
+
+Because `env_prefix` controls bootstrap environment parsing, it may be supplied only by TOML or preset configuration (`PresetDefaults` or preset initial overrides), not by an environment or extension override. See [extension-provided configuration](#extension-provided-configuration) for the protected bootstrap fields.
 
 ## Resolving string values with commands
 
 `LowerConfig::layer` and `LowerConfig::merged` expose original raw source values. Reading them never executes `!command` or unescapes `\!`, even when the inspected string is masked in the completed candidate. They are not a resolved configuration view.
 
-When the Loader builds a candidate, it merges its applicable sources—preset defaults, TOML, preset-initial overrides, structured `RCODE__*` overrides, accepted extension contributions, and the process-root temporary overlay—then resolves winning string leaves beginning with `!` through the platform shell (`sh -c` on Unix or `cmd /C` on Windows). This includes strings nested in objects or arrays. A leading `\!` is unescaped to a literal `!`. `config_loader.path` and `config_loader.env_prefix` are bootstrap settings and are not command-resolved.
+When the Loader builds a candidate, it merges its applicable sources—preset defaults, TOML, preset-initial overrides, structured `RCODE__*` overrides, accepted extension contributions, and the process-root temporary overlay—then resolves winning string leaves beginning with `!` through the platform shell (`sh -c` on Unix or `cmd /C` on Windows).
 
-Resolution runs during startup and full reloads, and when ordinary `/config set` or `/config unset` builds a candidate. Runtime extension batches do not re-run `prepare_sources` or re-execute unchanged active command expressions; newly exposed source expressions use the Loader's normal resolution policy. Resolved output is kept in the accepted configuration snapshot and is never written back to raw source layers. Inspection, saving, and lower-source reads never run this resolver. Extension contributions must be plain configuration data: newly supplied executable `!` expressions are rejected recursively rather than executed.
+This includes strings nested in objects or arrays. A leading `\!` is unescaped to a literal `!`.
+
+`config_loader.path` and `config_loader.env_prefix` are bootstrap settings and are not command-resolved.
+
+Resolution runs during startup and full reloads, and when ordinary `/config set` or `/config unset` builds a candidate. Runtime extension batches do not re-run `prepare_sources` or re-execute unchanged active command expressions; newly exposed source expressions use the Loader's normal resolution policy.
+
+Resolved output is kept in the accepted configuration snapshot and is never written back to raw source layers. Inspection, saving, and lower-source reads never run this resolver. Extension contributions must be plain configuration data: newly supplied executable `!` expressions are rejected recursively rather than executed.
 
 Commands have a 10-second timeout and no stdin. An empty command (`!` or `!   `), spawn failure, non-zero exit status, timeout, or invalid UTF-8 stdout rejects startup or the candidate. Rejected reloads keep the last accepted configuration and lower-source view. Errors and logs must not include command text, stdout, stderr, or raw values.
 
@@ -64,30 +88,99 @@ Both values are read raw as `\!literal`; the Loader unescapes them to `!literal`
 
 ## Reloading safely
 
-A reload can be triggered by a watched file change when `watch_enabled = true`, `SIGHUP` on supported Unix systems, the chatbot's `/config reload` command, or the daemon's `config.reload` JSON-RPC method. `/config reload` is the shared explicit reload action and `/reload` is not an alias or command; the daemon's direct `config.reload` RPC remains unchanged. Disabling the watcher does not disable these explicit triggers. See the [chatbot commands](/presets/chatbot) and [daemon JSON-RPC reference](/presets/daemon) for their reload interfaces.
+A reload can be triggered by a watched file change when `watch_enabled = true`, `SIGHUP` on supported Unix systems, the chatbot's `/config reload` command, or the daemon's `config.reload` JSON-RPC method.
 
-Each reload reads the selected file and current environment overrides again. If the TOML cannot be read or parsed, or a candidate fails configuration validation, rcode rejects that candidate and keeps the last valid active configuration. The watcher continues running. A valid change to `path` is restart-pending: it does not switch the file being read or watched until the process restarts.
+`/config reload` is the shared explicit reload action and `/reload` is not an alias or command; the daemon's direct `config.reload` RPC remains unchanged.
 
-For `/config show [path]`, the optional selector filters verified registered keys by complete decoded path-segment prefix, includes the exact key and all registered descendants, and accepts one optional trailing separator outside quotes for inspection only. Show output groups rows by TOML parent section with escaped keys and effective values on assignment lines, leaving one blank line after each group heading and between protected TOML sections; scalar assignments stay consecutive. Tables and arrays of tables in an assignment or annotation are replaced with unnumbered `<table>` and `<array of tables>` markers, followed by nested Markdown blockquotes (one additional level per descent) containing full escaped TOML section paths and one `[[path]]` section per table-array element in order, labeled with the view (`effective`, `default`, `pending`, or `origin`) and only independently proven source flags; scalar arrays stay inline and empty collections are preserved. Private inspection opts into `Presentation.quote_blocks = true`: leading `> ` markers stay in plain content and RPC, styled clients may render bars, and the boolean is omitted from wire JSON when false. Styling uses muted blue-gray headings, bold lavender keys, green strings, orange numbers, purple booleans, subdued values, and gray `(default: …; apply: …; source: …)` annotations, distinguishing apply and source in blue tones; `pending` (the accepted desired value for an admitted restart difference) and `origin` (the next lower supplying layer's value, omitting implicit built-in defaults and absent layers) are private inspection annotations shown only when applicable. Withheld and absent values stay withheld or absent rather than being replaced by synthesized defaults. Settings are public by default inside each owner's declared typed schema; an explicit hide masks a named field or an entire subtree. Declared hidden names and unrecognized paths are grouped under `Protected settings`; leaf names are shown as `key = <hidden>` under their TOML parent section, while an opaque hidden subtree is shown as its own `[path]` section followed by `<hidden>`, with no hidden counts and no child names below an opaque node. `/config status` is value-free: it lists only authorized public names and their visible counts for pending restart-required paths, unsaved overlay entries, and saved-but-masked entries, with a fixed notice independent of hidden membership and no expansion of hidden or dynamic names. Its source-participation hint is generic (`none`, `present`, or `unknown`) and includes no source name, path, or value; there is no hint when no override applies or provenance is unknown. For `/config set`, completion offers only owner-approved static syntax hints—booleans, paired quotes, explicitly allowed quoted enum choices, and matching array brackets with element suggestions—placing the cursor inside empty pairs; it never returns actual configured values or invokes callbacks. See the [CLI frontend configuration](/configuration/frontend-cli#tui-prompt-completion-and-history) and [daemon guide](/presets/daemon) for details.
+Disabling the watcher does not disable these explicit triggers. See the [chatbot commands](/presets/chatbot) and [daemon JSON-RPC reference](/presets/daemon) for their reload interfaces.
+
+Each reload reads the selected file and current environment overrides again. If the TOML cannot be read or parsed, or a candidate fails configuration validation, rcode rejects that candidate and keeps the last valid active configuration. The watcher continues running.
+
+A valid change to `path` is restart-pending: it does not switch the file being read or watched until the process restarts.
+
+For `/config show [path]`, the optional selector filters verified registered keys by complete decoded path-segment prefix, includes the exact key and all registered descendants, and accepts one optional trailing separator outside quotes for inspection only.
+
+Show output groups rows by TOML parent section with escaped keys and effective values on assignment lines, leaving one blank line after each group heading and between protected TOML sections; scalar assignments stay consecutive.
+
+Tables and arrays of tables in an assignment or annotation are replaced with unnumbered `<table>` and `<array of tables>` markers.
+
+They are followed by nested Markdown blockquotes (one additional level per descent) containing full escaped TOML section paths and one `[[path]]` section per table-array element in order, labeled with the view (`effective`, `default`, `pending`, or `origin`) and only independently proven source flags.
+
+Scalar arrays stay inline and empty collections are preserved.
+
+Private inspection opts into `Presentation.quote_blocks = true`: leading `> ` markers stay in plain content and RPC, styled clients may render bars, and the boolean is omitted from wire JSON when false.
+
+Styling uses muted blue-gray headings, bold lavender keys, green strings, orange numbers, purple booleans, subdued values, and gray `(default: …; apply: …; source: …)` annotations, distinguishing apply and source in blue tones.
+
+`pending` (the accepted desired value for an admitted restart difference) and `origin` (the next lower supplying layer's value, omitting implicit built-in defaults and absent layers) are private inspection annotations shown only when applicable.
+
+Withheld and absent values stay withheld or absent rather than being replaced by synthesized defaults.
+
+Settings are public by default inside each owner's declared typed schema; an explicit hide masks a named field or an entire subtree.
+
+Declared hidden names and unrecognized paths are grouped under `Protected settings`. Leaf names are shown as `key = <hidden>` under their TOML parent section, while an opaque hidden subtree is shown as its own `[path]` section followed by `<hidden>`, with no hidden counts and no child names below an opaque node.
+
+`/config status` is value-free: it lists only authorized public names and their visible counts for pending restart-required paths, unsaved overlay entries, and saved-but-masked entries, with a fixed notice independent of hidden membership and no expansion of hidden or dynamic names.
+
+Its source-participation hint is generic (`none`, `present`, or `unknown`) and includes no source name, path, or value; there is no hint when no override applies or provenance is unknown.
+
+For `/config set`, completion offers only owner-approved static syntax hints—booleans, paired quotes, explicitly allowed quoted enum choices, and matching array brackets with element suggestions—placing the cursor inside empty pairs; it never returns actual configured values or invokes callbacks.
+
+See the [CLI frontend configuration](/configuration/frontend-cli#tui-prompt-completion-and-history) and [daemon guide](/presets/daemon) for details.
 
 For the complete file discovery order, environment override syntax, and configuration-layer precedence, see the [configuration overview](/configuration/).
 
 ## Private configuration inspection
 
-Settings are public by default through each registering owner's declared typed schema, and an owner explicitly marks any hidden field or opaque subtree; hide takes precedence over value disclosure. Shared configuration code and frontends do not hardcode visibility by field, path, owner, or domain. Declared hidden names and unrecognized paths are grouped under `Protected settings`; leaf names are shown as `key = <hidden>` under their TOML parent section, while an opaque hidden subtree is shown as its own `[path]` section followed by `<hidden>`, with no hidden counts and no child names below an opaque node; unrecognized keys are listed by name only from the admitted effective snapshot, never their values. For dynamic collections the owner instantiates its schema under independently authorized public identifiers; excluded members do not reveal their presence or affect public values, and no dynamic child is enumerated for completion or callback lookup. For this loader owner, the public fields are `path`, `watch_enabled`, `debounce_ms`, and `env_prefix` (the configured prefix string only; environment variable names and values are never enumerated). Each linked section page describes its owner's typed public and explicitly protected fields. `/config show` never executes `!command` or displays command text or results, and `/config set` still rejects newly supplied executable `!command` values. Save protections are unchanged: only explicitly submitted raw overlay literals are written to the active selected TOML file, with sensitive/credential/unknown warnings and confirmation; `!command`, environment-derived, default/source/effective-derived values are never serialized.
+Settings are public by default through each registering owner's declared typed schema, and an owner explicitly marks any hidden field or opaque subtree; hide takes precedence over value disclosure. Shared configuration code and frontends do not hardcode visibility by field, path, owner, or domain.
+
+Declared hidden names and unrecognized paths are grouped under `Protected settings`. Leaf names are shown as `key = <hidden>` under their TOML parent section, while an opaque hidden subtree is shown as its own `[path]` section followed by `<hidden>`, with no hidden counts and no child names below an opaque node.
+
+Unrecognized keys are listed by name only from the admitted effective snapshot, never their values.
+
+For dynamic collections the owner instantiates its schema under independently authorized public identifiers; excluded members do not reveal their presence or affect public values, and no dynamic child is enumerated for completion or callback lookup.
+
+For this loader owner, the public fields are `path`, `watch_enabled`, `debounce_ms`, and `env_prefix` (the configured prefix string only; environment variable names and values are never enumerated). Each linked section page describes its owner's typed public and explicitly protected fields.
+
+`/config show` never executes `!command` or displays command text or results, and `/config set` still rejects newly supplied executable `!command` values.
+
+Save protections are unchanged: only explicitly submitted raw overlay literals are written to the active selected TOML file, with sensitive/credential/unknown warnings and confirmation; `!command`, environment-derived, default/source/effective-derived values are never serialized.
 
 ## Extension-provided configuration
 
-The Loader collects extension overrides through Core's asynchronous `prepare_sources` pass, before any extension's `init` and once on every full reload. An extension acquires its owner-bound `ConfigOverrides` handle with `ConfigOverrides::for_source` and stages typed batches with `ConfigOverrides::stage`. Multiple staged batches preserve their order and share one validation and commit; use staging during preparation rather than awaiting a re-entrant runtime write.
+The Loader collects extension overrides through Core's asynchronous `prepare_sources` pass, before any extension's `init` and once on every full reload.
 
-A composition that includes the Loader explicitly selects that one trusted registered instance as the configuration source coordinator with `EngineBuilder::with_config_source_coordinator("config_loader")` before building the engine. Core privately binds the store's opaque `ConfigSourceAuthority` to that instance exactly once before `init`; the authority is not a service, is not published through `Scope`, services, source passes, or discovery metadata, cannot be minted from an existing scope, and no other extension receives it. Loader uses the authority for startup replacement and full source-mode reload proposals so transactions can recompute pending restart-required paths. All public whole-document `ConfigStore` write entry points are removed, including for hot settings and startup; there is no direct write path, compatibility shim, or hot-only fallback. The authority provides `replace_initial(&self, scope, merged)` during startup and `propose_reload(scope, desired)` or `propose_reload_with_snapshot(scope, desired)` for reload proposals.
+An extension acquires its owner-bound `ConfigOverrides` handle with `ConfigOverrides::for_source` and stages typed batches with `ConfigOverrides::stage`. Multiple staged batches preserve their order and share one validation and commit; use staging during preparation rather than awaiting a re-entrant runtime write.
 
-Every full reload starts with each owner's last accepted contribution. If an extension stages no operations, its contribution is retained; `Remove` and `Clear` withdraw only that owner's fields. Source-preparation errors abort startup or reject a reload, and a rejected reload leaves the active configuration unchanged. At runtime, `apply_batch` applies a non-empty ordered batch atomically; `set`, `remove`, and `clear` are convenience operations through the same Loader path. Runtime writes do not rerun `prepare_sources`, reread TOML or environment, or re-resolve unchanged command expressions. Extension contributions cannot change restart-required configuration: a runtime batch that would change a restart-required raw subtree is rejected without partial installation, and on a repeat preparation pass only the violating owner's contribution for that pass is discarded while its prior accepted contribution is retained and other owners and user inputs continue. Other preparation and validation errors remain atomic. After a successful pass with restart violations, the Loader publishes one best-effort internal background `config.extension.restart_rejected` warning with no operation ID, paths, values, owner IDs, or raw errors.
-Extension contributions cannot set `config_loader.path` or `config_loader.env_prefix`, including by replacing an ancestor with a scalar; such a contribution is rejected, while unrelated fields in the same contribution remain eligible. The Loader uses these values during source selection and environment parsing, before owner-scoped extension overrides are merged.
+A composition that includes the Loader explicitly selects that one trusted registered instance as the configuration source coordinator with `EngineBuilder::with_config_source_coordinator("config_loader")` before building the engine.
+
+Core privately binds the store's opaque `ConfigSourceAuthority` to that instance exactly once before `init`; the authority is not a service, is not published through `Scope`, services, source passes, or discovery metadata, cannot be minted from an existing scope, and no other extension receives it.
+
+Loader uses the authority for startup replacement and full source-mode reload proposals so transactions can recompute pending restart-required paths. All public whole-document `ConfigStore` write entry points are removed, including for hot settings and startup; there is no direct write path, compatibility shim, or hot-only fallback.
+
+The authority provides `replace_initial(&self, scope, merged)` during startup and `propose_reload(scope, desired)` or `propose_reload_with_snapshot(scope, desired)` for reload proposals.
+
+Every full reload starts with each owner's last accepted contribution. If an extension stages no operations, its contribution is retained; `Remove` and `Clear` withdraw only that owner's fields.
+
+Source-preparation errors abort startup or reject a reload, and a rejected reload leaves the active configuration unchanged.
+
+At runtime, `apply_batch` applies a non-empty ordered batch atomically; `set`, `remove`, and `clear` are convenience operations through the same Loader path. Runtime writes do not rerun `prepare_sources`, reread TOML or environment, or re-resolve unchanged command expressions.
+
+Extension contributions cannot change restart-required configuration. A runtime batch that would change a restart-required raw subtree is rejected without partial installation.
+
+On a repeat preparation pass only the violating owner's contribution for that pass is discarded while its prior accepted contribution is retained and other owners and user inputs continue. Other preparation and validation errors remain atomic.
+
+After a successful pass with restart violations, the Loader publishes one best-effort internal background `config.extension.restart_rejected` warning with no operation ID, paths, values, owner IDs, or raw errors.
+
+Extension contributions cannot set `config_loader.path` or `config_loader.env_prefix`, including by replacing an ancestor with a scalar; such a contribution is rejected, while unrelated fields in the same contribution remain eligible.
+
+The Loader uses these values during source selection and environment parsing, before owner-scoped extension overrides are merged.
 
 ### Reading raw lower configuration
 
-The Loader captures raw source documents before Core starts the first `prepare_sources` call. `LowerConfig::for_source(ctx)` returns `Some(Arc<LowerConfig>)` for that immutable preparation-pass view, or `None` when no Loader is composed. Every extension in the pass sees the same view regardless of hook order. During `init`, and later at runtime, `LowerConfig::current(scope)` selects the startup view or the latest accepted lower sources. An earlier `Arc` remains an immutable view; obtain `current` again to see later accepted sources.
+The Loader captures raw source documents before Core starts the first `prepare_sources` call. `LowerConfig::for_source(ctx)` returns `Some(Arc<LowerConfig>)` for that immutable preparation-pass view, or `None` when no Loader is composed. Every extension in the pass sees the same view regardless of hook order.
+
+During `init`, and later at runtime, `LowerConfig::current(scope)` selects the startup view or the latest accepted lower sources. An earlier `Arc` remains an immutable view; obtain `current` again to see later accepted sources.
 
 `LowerConfig` contains only these lower source layers; its merge precedence is shown from lowest to highest:
 
@@ -99,19 +192,49 @@ The Loader captures raw source documents before Core starts the first `prepare_s
 | `ConfigLayer::Environment` | Structured environment overrides selected by `env_prefix`. |
 | `LowerSource::Bootstrap` | The selected `config_loader.path`; it is supplied by path selection, not an ordinary source layer. |
 
-The merged lower view uses `PresetDefaults < Toml < PresetInitial < Environment`: objects merge recursively, while a higher-priority scalar or array replaces the lower value. `layer(layer, path)` returns that one layer's original parsed value without merging; `merged(path)` returns the merged raw value and its `LowerSource`. A single-source value reports `Layer(layer)`, an object assembled from multiple layers reports `Mixed`, and the selected path reports `Bootstrap`. A missing path returns `None`; an explicitly present TOML `null` returns `Some(&ConfigValue::Null)`.
+The merged lower view uses `PresetDefaults < Toml < PresetInitial < Environment`: objects merge recursively, while a higher-priority scalar or array replaces the lower value.
 
-This API deliberately excludes each extension's Rust defaults, extension/user-extension contributions, the Loader's temporary overlay, and runtime session/agent overrides. It performs no source selection, I/O, defaulting, type conversion, presentation, or command resolution. The selected TOML file follows the selector order above; it cannot set its own `config_loader.path`, and normal structured environment overrides cannot set that bootstrap field.
+`layer(layer, path)` returns that one layer's original parsed value without merging; `merged(path)` returns the merged raw value and its `LowerSource`. A single-source value reports `Layer(layer)`, an object assembled from multiple layers reports `Mixed`, and the selected path reports `Bootstrap`.
 
-For example, if `PresetDefaults` supplies `{"example":{"enabled":false,"label":"preset"}}`, TOML supplies `{"example":{"label":"file"}}`, preset-initial overrides supply `{"example":{"enabled":true}}`, and environment supplies `{"example":{"label":"env"}}`, then a `merged` lookup for `ConfigPath::new(["example", "enabled"])` returns `true` with `Layer(PresetInitial)`. A lookup for `ConfigPath::new(["example"])` returns an object assembled from multiple layers with source `Mixed`. A key explicitly set to `null` is present; an absent key is not.
+A missing path returns `None`; an explicitly present TOML `null` returns `Some(&ConfigValue::Null)`.
 
-Raw values may contain credentials, command expressions, unknown keys, or other private data. Do not format or emit them in logs, errors, command output, events, diagnostics, or serialized data. The `LowerConfig` handle is not a secret-safe presentation API. Plaintext environment secrets such as `OPENAI_API_KEY` are not imported into the configuration document; only applicable structured configuration overrides are lower sources.
+This API deliberately excludes each extension's Rust defaults, extension/user-extension contributions, the Loader's temporary overlay, and runtime session/agent overrides. It performs no source selection, I/O, defaulting, type conversion, presentation, or command resolution.
+
+The selected TOML file follows the selector order above; it cannot set its own `config_loader.path`, and normal structured environment overrides cannot set that bootstrap field.
+
+For example, suppose `PresetDefaults` supplies `{"example":{"enabled":false,"label":"preset"}}`, TOML supplies `{"example":{"label":"file"}}`, preset-initial overrides supply `{"example":{"enabled":true}}`, and environment supplies `{"example":{"label":"env"}}`.
+
+Then a `merged` lookup for `ConfigPath::new(["example", "enabled"])` returns `true` with `Layer(PresetInitial)`.
+
+A lookup for `ConfigPath::new(["example"])` returns an object assembled from multiple layers with source `Mixed`.
+
+A key explicitly set to `null` is present; an absent key is not.
+
+Raw values may contain credentials, command expressions, unknown keys, or other private data. Do not format or emit them in logs, errors, command output, events, diagnostics, or serialized data. The `LowerConfig` handle is not a secret-safe presentation API.
+
+Plaintext environment secrets such as `OPENAI_API_KEY` are not imported into the configuration document; only applicable structured configuration overrides are lower sources.
 
 
-Extension contributions contain plain configuration data and are never persisted by the Loader to TOML or checkpoints. `/config save` writes the process-root temporary overlay, not extension contributions. Because extension contributions have higher priority than TOML, they can mask overlay entries when those entries are saved to TOML: an ordinary save warns and writes nothing; a confirmed save may write the raw overlay value but retains the masked live overlay entry. See [configuration precedence](/configuration/#how-configuration-layers-combine).
+Extension contributions contain plain configuration data and are never persisted by the Loader to TOML or checkpoints. `/config save` writes the process-root temporary overlay, not extension contributions.
 
-Saving covers all accepted process-root overlay entries as one all-or-nothing operation and writes only the active selected TOML file. It does not create a missing file, write to a pending desired path, or choose a fallback destination. If no active file is selected, the file is unavailable, TOML equivalence cannot be proven, or a safety check/publication fails, the save fails without partially publishing the plan, clearing overlay entries, or changing the effective snapshot. Save does not run validation or `!command` resolution and emits no reload event. A confirmation is bound to the exact save plan; a stale or reused confirmation cannot authorize a changed plan.
+Because extension contributions have higher priority than TOML, they can mask overlay entries when those entries are saved to TOML: an ordinary save warns and writes nothing; a confirmed save may write the raw overlay value but retains the masked live overlay entry.
 
-Disagreeing extension contributions omit only the incompatible fields; nonconflicting contributions remain eligible and arrays are atomic. For each evaluation with conflicts, the Loader publishes one best-effort global `operation.message` with kind `config.extension.conflict`, listing sorted public conflict paths only—not values or owner IDs. The startup warning is deferred until `run` so the CLI subscription is ready; later subscribers receive no replay. After a successful pass with rejected restart-violating contributions, the Loader publishes one best-effort internal background warning with kind `config.extension.restart_rejected`, without an operation ID, paths, values, owner IDs, or raw errors. See the [operation-message report](/configuration/frontend#operation-message-notifications).
+See [configuration precedence](/configuration/#how-configuration-layers-combine).
 
-These rules are defined by the public [CQC-API-04](https://github.com/rcodeai/rcode/blob/main/rcode/contracts/config/spec.md), [CORE-API-01/02](https://github.com/rcodeai/rcode/blob/main/rcode/core.spec.md), and [CFG-API-10](https://github.com/rcodeai/rcode/blob/main/rcode/extensions/config_loader/spec.md) contracts. Warning kind and delivery follow [PROTO-API-12](https://github.com/rcodeai/rcode/blob/main/rcode/contracts/protocol/spec.md).
+Saving covers all accepted process-root overlay entries as one all-or-nothing operation and writes only the active selected TOML file.
+
+It does not create a missing file, write to a pending desired path, or choose a fallback destination. If no active file is selected, the file is unavailable, TOML equivalence cannot be proven, or a safety check/publication fails, the save fails without partially publishing the plan, clearing overlay entries, or changing the effective snapshot.
+
+Save does not run validation or `!command` resolution and emits no reload event. A confirmation is bound to the exact save plan; a stale or reused confirmation cannot authorize a changed plan.
+
+Disagreeing extension contributions omit only the incompatible fields; nonconflicting contributions remain eligible and arrays are atomic.
+
+For each evaluation with conflicts, the Loader publishes one best-effort global `operation.message` with kind `config.extension.conflict`, listing sorted public conflict paths only—not values or owner IDs. The startup warning is deferred until `run` so the CLI subscription is ready; later subscribers receive no replay.
+
+After a successful pass with rejected restart-violating contributions, the Loader publishes one best-effort internal background warning with kind `config.extension.restart_rejected`, without an operation ID, paths, values, owner IDs, or raw errors.
+
+See the [operation-message report](/configuration/frontend#operation-message-notifications).
+
+These rules are defined by the public [CQC-API-04](https://github.com/rcodeai/rcode/blob/main/rcode/contracts/config/spec.md), [CORE-API-01/02](https://github.com/rcodeai/rcode/blob/main/rcode/core.spec.md), and [CFG-API-10](https://github.com/rcodeai/rcode/blob/main/rcode/extensions/config_loader/spec.md) contracts.
+
+Warning kind and delivery follow [PROTO-API-12](https://github.com/rcodeai/rcode/blob/main/rcode/contracts/protocol/spec.md).

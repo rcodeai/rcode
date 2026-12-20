@@ -5,17 +5,37 @@ description: Compare the standalone rcode binary presets and choose one for your
 
 # Presets
 
-`rcode/presets/` contains ready-to-build, pre-composed Cargo binary projects. Each preset has its own `Cargo.toml` and `Cargo.lock` and is excluded from the `rcode/` root Cargo workspace (`exclude = ["presets/*"]` in the [workspace manifest](https://github.com/rcodeai/rcode/blob/main/rcode/Cargo.toml)). This keeps each preset's dependency resolution and lockfile independent from the root workspace.
+`rcode/presets/` contains ready-to-build, pre-composed Cargo binary projects. Each preset has its own `Cargo.toml` and `Cargo.lock` and is excluded from the `rcode/` root Cargo workspace (`exclude = ["presets/*"]` in the [workspace manifest](https://github.com/rcodeai/rcode/blob/main/rcode/Cargo.toml)).
+
+This keeps each preset's dependency resolution and lockfile independent from the root workspace.
 
 ## Building and testing presets
 
 Run Cargo commands from the repository root. The repository-root aliases live in `.cargo/config.toml` and are root-only; do not `cd rcode` before using them. Direct stock commands use `--manifest-path rcode/presets/<preset>/Cargo.toml` instead.
 
-- **Local composition:** `cargo rcode-preset <command> <preset> [Cargo options] [-- arguments]` supports `build`, `run`, `check`, `test`, `clippy`, `doc`, `tree`, and `clean`. It selects an immediate authored preset by name and composes direct `user_extensions/*` crates that declare `[package.metadata.rcode]` (excluding `starter_template`) into a generated variant under `rcode/presets/.local/<preset>/`. The generated manifest is fixed, and the command forwards the working directory, arguments, diagnostics, and child exit status. Each variant has an independent Cargo lockfile: a missing local lock is initialized from the source preset lock when present, while an existing local lock is never refreshed from the source preset lock; Cargo flags after the preset (`--offline`, `--locked`, `--frozen`, features, target) apply to that local copy. The workspace alias bootstrap runs first and may update `rcode/Cargo.lock`; authored presets and their lockfiles are never modified (`BLD-API-03`, `BLD-INV-05`, `PRE-INV-06`).
-- **Direct stock build:** `cargo build --release --manifest-path rcode/presets/<preset>/Cargo.toml` builds the authored preset without local composition. Stock preset guarantees—including `minimal`'s empty generated registry—describe those direct builds. Stock workspace aliases (`cargo rcode-build`, `cargo rcode-test`, and related `cargo rcode-<command>` commands) target `rcode/Cargo.toml` instead and preserve Cargo options.
-- **Stock versus local tests:** `cargo rcode-preset test <preset>` runs against the actual local composition and preserves explicit and automatically discovered integration test targets and their options. Assumptions about stock-only registration may fail and are never silently skipped; for example, `minimal`'s stock empty-registry test can fail when local user extensions are present. Use direct stock `cargo test --manifest-path rcode/presets/<preset>/Cargo.toml` when you need stock-only behavior.
+- **Local composition:** `cargo rcode-preset <command> <preset> [Cargo options] [-- arguments]` supports `build`, `run`, `check`, `test`, `clippy`, `doc`, `tree`, and `clean`.
 
-For `cargo rcode-preset build` and `run` only, the helper defaults to `--release`. Pass `--dev` before the `--` program separator to select the dev profile (equivalent to Cargo's standard `--profile dev`; artifacts remain under `target/debug`). An explicit Cargo `--release`, `-r`, or `--profile` selection is honored without injecting a second profile, and combining `--dev` with another profile selection is rejected. Arguments after `--` are never profile selectors. Other `cargo rcode-preset` commands, direct stock Cargo commands, and `cargo rcode-<command>` workspace aliases do not inject a release profile and remain unchanged.
+  It selects an immediate authored preset by name and composes direct `user_extensions/*` crates that declare `[package.metadata.rcode]` (excluding `starter_template`) into a generated variant under `rcode/presets/.local/<preset>/`.
+
+  The generated manifest is fixed, and the command forwards the working directory, arguments, diagnostics, and child exit status.
+
+  Each variant has an independent Cargo lockfile: a missing local lock is initialized from the source preset lock when present, while an existing local lock is never refreshed from the source preset lock. Cargo flags after the preset (`--offline`, `--locked`, `--frozen`, features, target) apply to that local copy.
+
+  The workspace alias bootstrap runs first and may update `rcode/Cargo.lock`; authored presets and their lockfiles are never modified (`BLD-API-03`, `BLD-INV-05`, `PRE-INV-06`).
+- **Direct stock build:** `cargo build --release --manifest-path rcode/presets/<preset>/Cargo.toml` builds the authored preset without local composition. Stock preset guarantees—including `minimal`'s empty generated registry—describe those direct builds.
+
+  Stock workspace aliases (`cargo rcode-build`, `cargo rcode-test`, and related `cargo rcode-<command>` commands) target `rcode/Cargo.toml` instead and preserve Cargo options.
+- **Stock versus local tests:** `cargo rcode-preset test <preset>` runs against the actual local composition and preserves explicit and automatically discovered integration test targets and their options.
+
+  Assumptions about stock-only registration may fail and are never silently skipped; for example, `minimal`'s stock empty-registry test can fail when local user extensions are present.
+
+  Use direct stock `cargo test --manifest-path rcode/presets/<preset>/Cargo.toml` when you need stock-only behavior.
+
+For `cargo rcode-preset build` and `run` only, the helper defaults to `--release`. Pass `--dev` before the `--` program separator to select the dev profile (equivalent to Cargo's standard `--profile dev`; artifacts remain under `target/debug`).
+
+An explicit Cargo `--release`, `-r`, or `--profile` selection is honored without injecting a second profile, and combining `--dev` with another profile selection is rejected. Arguments after `--` are never profile selectors.
+
+Other `cargo rcode-preset` commands, direct stock Cargo commands, and `cargo rcode-<command>` workspace aliases do not inject a release profile and remain unchanged.
 
 | Preset | Binary | Purpose | Cargo features | Configuration loader | Shared `/config` | Checkpoint namespace |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -25,13 +45,31 @@ For `cargo rcode-preset build` and `run` only, the helper defaults to `--release
 
 ## Shared behavior
 
-None of the preset binaries accepts command-line flags or subcommands. `rcode-chatbot` and `rcode-daemon` read `~/.rcode/shared/config.toml` by default (Unix: `$HOME/.rcode/shared/config.toml`; Windows: `%USERPROFILE%\.rcode\shared\config.toml`) and structured environment overrides. If the default file is missing at startup and no explicit selector is set, they create a comment-only starter and its parent directories; if home lookup or creation fails, they warn and continue without a file using preset/built-in defaults. `RCODE_CONFIG` is the highest-priority selector and overrides the default; explicitly selected missing files fail startup rather than being created. `rcode-minimal` has no configuration loader and reads neither source. See the [configuration overview](/configuration/) for full selector precedence. For common settings, see [LLM providers](/configuration/llm-providers), [agent runtime](/configuration/agent-runtime), [chatbot CLI](/configuration/frontend-cli), [daemon frontend](/configuration/frontend-daemon), and [observability](/configuration/observability).
+None of the preset binaries accepts command-line flags or subcommands. `rcode-chatbot` and `rcode-daemon` read `~/.rcode/shared/config.toml` by default (Unix: `$HOME/.rcode/shared/config.toml`; Windows: `%USERPROFILE%\.rcode\shared\config.toml`) and structured environment overrides.
 
-The shared `/config` command is registered only by the optional `rcode-config-command` extension, which the chatbot and daemon include. Frontends do not synthesize it: a custom composition without the extension has no `/config` command. The extension does not require `rcode-config-loader`; without the Loader, `/config show` can display only owner-attested built-in defaults, while status, editing, saving, and reload are unavailable (`CCM-API-01`). `/config reload` is the shared explicit reload action and `/reload` is not an alias or command; a daemon's direct `config.reload` RPC remains unchanged. Compositions using the Loader explicitly select that registered instance as the configuration source coordinator with `EngineBuilder::with_config_source_coordinator("config_loader")`; only that instance receives the private source authority for startup replacement and full source-mode reloads. All public whole-document `ConfigStore` write entry points are removed, even for hot settings, with no compatibility shim or hot-only fallback; extension contributions likewise cannot change restart-required configuration.
+If the default file is missing at startup and no explicit selector is set, they create a comment-only starter and its parent directories; if home lookup or creation fails, they warn and continue without a file using preset/built-in defaults.
 
-All three presets use `rcode-checkpoint-support`. Chatbot and daemon auto-discover the extension and provide the `chatbot` or `daemon` `CheckpointNamespace` before initialization; minimal excludes the exact package name `rcode-checkpoint-support` from discovery and registers `CheckpointSupport` manually with the `minimal` namespace. Startup restores the latest complete generation before normal work begins; it fails rather than silently starting with empty state if the backend is missing, another process holds the same namespace lock, or the latest generation is corrupt or incompatible (`CSP-API-01`, `PRE-INV-02`, `BLD-API-02`).
+`RCODE_CONFIG` is the highest-priority selector and overrides the default; explicitly selected missing files fail startup rather than being created. `rcode-minimal` has no configuration loader and reads neither source.
 
-Restoring persisted state is passive: startup never automatically retries interrupted turns, resumes child conversations, or replays dispatched work. Explicit retry and resume use `/retry`, daemon `turn.retry`, and the `resume_subagent` tool where supported; see the [lifecycle guide](/guide/lifecycle) and [agent runtime configuration](/configuration/agent-runtime#recovery-and-explicit-retry).
+See the [configuration overview](/configuration/) for full selector precedence. For common settings, see [LLM providers](/configuration/llm-providers), [agent runtime](/configuration/agent-runtime), [chatbot CLI](/configuration/frontend-cli), [daemon frontend](/configuration/frontend-daemon), and [observability](/configuration/observability).
+
+The shared `/config` command is registered only by the optional `rcode-config-command` extension, which the chatbot and daemon include. Frontends do not synthesize it: a custom composition without the extension has no `/config` command.
+
+The extension does not require `rcode-config-loader`; without the Loader, `/config show` can display only owner-attested built-in defaults, while status, editing, saving, and reload are unavailable (`CCM-API-01`).
+
+`/config reload` is the shared explicit reload action and `/reload` is not an alias or command; a daemon's direct `config.reload` RPC remains unchanged.
+
+Compositions using the Loader explicitly select that registered instance as the configuration source coordinator with `EngineBuilder::with_config_source_coordinator("config_loader")`. Only that instance receives the private source authority for startup replacement and full source-mode reloads.
+
+All public whole-document `ConfigStore` write entry points are removed, even for hot settings, with no compatibility shim or hot-only fallback. Extension contributions likewise cannot change restart-required configuration.
+
+All three presets use `rcode-checkpoint-support`. Chatbot and daemon auto-discover the extension and provide the `chatbot` or `daemon` `CheckpointNamespace` before initialization; minimal excludes the exact package name `rcode-checkpoint-support` from discovery and registers `CheckpointSupport` manually with the `minimal` namespace.
+
+Startup restores the latest complete generation before normal work begins; it fails rather than silently starting with empty state if the backend is missing, another process holds the same namespace lock, or the latest generation is corrupt or incompatible (`CSP-API-01`, `PRE-INV-02`, `BLD-API-02`).
+
+Restoring persisted state is passive: startup never automatically retries interrupted turns, resumes child conversations, or replays dispatched work.
+
+Explicit retry and resume use `/retry`, daemon `turn.retry`, and the `resume_subagent` tool where supported; see the [lifecycle guide](/guide/lifecycle) and [agent runtime configuration](/configuration/agent-runtime#recovery-and-explicit-retry).
 
 For details about when checkpoints are restored and saved during a normal shutdown, see the [lifecycle guide](/guide/lifecycle).
 

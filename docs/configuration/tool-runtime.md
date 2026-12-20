@@ -25,7 +25,11 @@ The runtime rejects values below the numeric minimums above. Workspace policy an
 
 ## Session-relative workspaces
 
-For a tool call belonging to a session with a recorded `SessionMeta.directory`, each relative workspace boundary—including `workspace_root` and relative ancestor roots—is resolved against that canonical absolute session directory. The default `"."` therefore gives each such session a workspace rooted in its own directory. Absolute roots remain fixed and are not moved with the session. Legacy sessions without a recorded directory, and calls without a session, retain the process working directory as their relative base. Existing canonicalization, ancestor-containment, and symlink checks still apply; relative `execute_command.cwd` remains constrained to the resulting workspace.
+For a tool call belonging to a session with a recorded `SessionMeta.directory`, each relative workspace boundary—including `workspace_root` and relative ancestor roots—is resolved against that canonical absolute session directory. The default `"."` therefore gives each such session a workspace rooted in its own directory.
+
+Absolute roots remain fixed and are not moved with the session.
+
+Legacy sessions without a recorded directory, and calls without a session, retain the process working directory as their relative base. Existing canonicalization, ancestor-containment, and symlink checks still apply; relative `execute_command.cwd` remains constrained to the resulting workspace.
 
 This is per-call path resolution only: rcode never changes the process working directory. Configuration files, session-store data, log destinations, daemon sockets, and other global paths keep their owner-defined bases and are not rebased to the session directory.
 
@@ -40,9 +44,15 @@ This is per-call path resolution only: rcode never changes the process working d
 | `spawn_custom_subagent` | `task: string` | `context_mode: string` (default `"isolated"`), `allowed_tools: array of strings`, `name: string` (public display title; must be unique after trimming among registered children), `model: string`, `system_prompt: string`, `max_iterations: integer` | Optional custom subagent tool (visible only when `enable_custom_subagent = true`) that allows ad-hoc complete `provider/model:level` targets and prompt overrides. The tool is create-only and accepts no resume target. |
 | `resume_subagent` | `agent_id: string` | `task: string` | Resumes one directly owned, registered child of the current session. Supplying a nonblank `task` appends it once and continues the existing child conversation, including after a completed turn; omitting `task` requests a safe input-free retry of the child's latest proven interrupted request. Visible while either `enable_builtin_subagent_tool` or `enable_custom_subagent` is enabled; the child's original launch kind must match an enabled switch. See [Resuming a child](#resuming-a-child). |
 
-`spawn_custom_subagent.model` requires a nonempty provider, model, and final level suffix; suffixless legacy targets are rejected before spawning. `:default` and `:auto` mean unspecified upstream thinking and clear inherited thinking, while `:none` is an explicit level. Catalog entries are suggestions only: this tool does not discover models, enforce a model whitelist, or depend on a provider extension (`TOOL-API-03`, `TOOL-API-12`). See [Agent runtime model target syntax](/configuration/agent-runtime#model-target-syntax-and-thinking-levels).
+`spawn_custom_subagent.model` requires a nonempty provider, model, and final level suffix; suffixless legacy targets are rejected before spawning. `:default` and `:auto` mean unspecified upstream thinking and clear inherited thinking, while `:none` is an explicit level.
 
-A supplied nonblank `name` is the child's immutable public display title. A new child launch uses it as the initial tool presentation title; `resume_subagent` uses the registered name at admission and never accepts or changes it. Fresh named spawns are admitted atomically and compared case-sensitively after trimming against every registered descendant of the session, including stopped and restored children; a conflict fails as a tool error without replacing an existing registration. Names confer no authority, and legacy or directly registered duplicate titles remain readable (`PROTO-API-06`).
+Catalog entries are suggestions only: this tool does not discover models, enforce a model whitelist, or depend on a provider extension (`TOOL-API-03`, `TOOL-API-12`). See [Agent runtime model target syntax](/configuration/agent-runtime#model-target-syntax-and-thinking-levels).
+
+A supplied nonblank `name` is the child's immutable public display title. A new child launch uses it as the initial tool presentation title; `resume_subagent` uses the registered name at admission and never accepts or changes it.
+
+Fresh named spawns are admitted atomically and compared case-sensitively after trimming against every registered descendant of the session, including stopped and restored children; a conflict fails as a tool error without replacing an existing registration.
+
+Names confer no authority, and legacy or directly registered duplicate titles remain readable (`PROTO-API-06`).
 
 `spawn_subagent.context_mode` accepts exactly:
 
@@ -54,18 +64,35 @@ The optional `allowed_tools` value is a list of tool names such as `["read_file"
 
 ### Resuming a child
 
-`resume_subagent` is an independent bridge; `spawn_subagent` and `spawn_custom_subagent` remain create-only and accept no resume target. A resume call is valid only when the caller directly owns the child in the current session and the child is registered with a matching role and context mode. Unknown, unowned, or unavailable children are rejected without reading their history or changing recency.
+`resume_subagent` is an independent bridge; `spawn_subagent` and `spawn_custom_subagent` remain create-only and accept no resume target.
 
-- A supplied nonblank `task` continues the existing conversation and appends that task once, even when the child's previous turn completed. Omitting `task` requests the same input-free safe retry contract as root retry: only the latest proven interrupted request at a committed model boundary with remaining budget is eligible; a settled model-request timeout or failure may qualify, but a timeout is not proof by itself when model or tool effects remain in flight or unproven. Completed or short-circuited requests, iteration-ceiling or retry-budget exhaustion, unknown tool outcomes (including ordinary errors after tool timeouts), uncertain descendants, history mismatches, unsafe phases, and unverified freshness after restore are rejected before dispatch, hook execution, or recency changes.
+A resume call is valid only when the caller directly owns the child in the current session and the child is registered with a matching role and context mode. Unknown, unowned, or unavailable children are rejected without reading their history or changing recency.
+
+- A supplied nonblank `task` continues the existing conversation and appends that task once, even when the child's previous turn completed.
+- Omitting `task` requests the same input-free safe retry contract as root retry. Only the latest proven interrupted request at a committed model boundary with remaining budget is eligible; a settled model-request timeout or failure may qualify, but a timeout is not proof by itself when model or tool effects remain in flight or unproven.
+- The following cases are rejected before dispatch, hook execution, or recency changes:
+  - completed or short-circuited requests
+  - iteration-ceiling or retry-budget exhaustion
+  - unknown tool outcomes (including ordinary errors after tool timeouts)
+  - uncertain descendants
+  - history mismatches
+  - unsafe phases
+  - unverified freshness after restore
 - Input-free retry never reruns input hooks, replays committed history without re-executing previously dispatched tool calls, never replays a call with unknown effects, and consumes its budget before any new attempt or side effect. A rejected resume changes no conversation history and adds no user message.
-- Resume never forks or recopies parent history. The child keeps its ID, original role and context mode, title, effective model and settings, limits, ceilings, inbox, and shared artifact access. `shared_workspace` access is reconciled with the session-wide artifact store rather than overwriting newer shared data. Current authorization, an available role, and current parent/workspace restrictions are intersected with the original ceilings; hooks cannot retarget or elevate the child. A supplied task passes through the before-spawn gate again and may be denied; an input-free retry does not rerun input hooks.
-- The tool is visible while either `enable_builtin_subagent_tool` or `enable_custom_subagent` is enabled. The original launch kind selects the required switch: a child launched by `spawn_subagent` requires `enable_builtin_subagent_tool`, and a child launched by `spawn_custom_subagent` requires `enable_custom_subagent`. Both switches are sampled together when a resume is admitted; enabling only the other switch rejects the resume, and a later switch change does not change a child's original launch kind. Children launched directly through the runtime service, not through either tool bridge, are not resumable by this tool.
+- Resume never forks or recopies parent history. The child keeps its ID, original role and context mode, title, effective model and settings, limits, ceilings, inbox, and shared artifact access. `shared_workspace` access is reconciled with the session-wide artifact store rather than overwriting newer shared data.
+- Current authorization, an available role, and current parent/workspace restrictions are intersected with the original ceilings; hooks cannot retarget or elevate the child. A supplied task passes through the before-spawn gate again and may be denied; an input-free retry does not rerun input hooks.
+- The tool is visible while either `enable_builtin_subagent_tool` or `enable_custom_subagent` is enabled. The original launch kind selects the required switch: a child launched by `spawn_subagent` requires `enable_builtin_subagent_tool`, and a child launched by `spawn_custom_subagent` requires `enable_custom_subagent`.
+- Both switches are sampled together when a resume is admitted; enabling only the other switch rejects the resume, and a later switch change does not change a child's original launch kind. Children launched directly through the runtime service, not through either tool bridge, are not resumable by this tool.
 
 ## Command allowlist safety
 
-`allowed_commands` matches the `program` value exactly. For example, allowing `"git"` permits `program = "git"`, but does not permit `program = "/usr/bin/git"`; add the exact string you intend to allow. The same applies to `rg` and any other executable. An empty array is deny-by-default.
+`allowed_commands` matches the `program` value exactly. For example, allowing `"git"` permits `program = "git"`, but does not permit `program = "/usr/bin/git"`; add the exact string you intend to allow.
 
-The allowlist controls which executable can be launched, not every effect of that executable. Arguments are passed directly without shell expansion, and `cwd` is kept inside the workspace, but an allowed program still runs with the operating system permissions of the rcode process. Only allow executables and arguments you trust. Allowing `"sh"` or another shell also lets the model ask that shell to interpret its own arguments, so do not add a shell unless that is intentional.
+The same applies to `rg` and any other executable. An empty array is deny-by-default.
+
+The allowlist controls which executable can be launched, not every effect of that executable. Arguments are passed directly without shell expansion, and `cwd` is kept inside the workspace, but an allowed program still runs with the operating system permissions of the rcode process.
+
+Only allow executables and arguments you trust. Allowing `"sh"` or another shell also lets the model ask that shell to interpret its own arguments, so do not add a shell unless that is intentional.
 
 ## TOML examples
 
@@ -103,4 +130,6 @@ In the second example the `program` arguments must be exactly `"git"` or `"rg"`;
 
 ## Reload behavior
 
-Every `tool_runtime` field is hot-reloadable; no process restart is required. Changes affect calls and batches that capture policy after the reload commits. A call already running keeps its original workspace boundary, allowlist, timeout, and output limit. The two subagent switches commit visibility and resume limits together; a resume call samples them together at admission, while the child's original launch kind still selects the required switch. Hiding a built-in prevents future calls from resolving it but does not kill an already-started command or subagent.
+Every `tool_runtime` field is hot-reloadable; no process restart is required. Changes affect calls and batches that capture policy after the reload commits. A call already running keeps its original workspace boundary, allowlist, timeout, and output limit.
+
+The two subagent switches commit visibility and resume limits together; a resume call samples them together at admission, while the child's original launch kind still selects the required switch. Hiding a built-in prevents future calls from resolving it but does not kill an already-started command or subagent.

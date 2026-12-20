@@ -5,7 +5,11 @@ description: Configure daemon transports, request limits, and scheduled prompts.
 
 # Daemon frontend configuration
 
-`[frontend.daemon]` controls the daemon's JSON-RPC transport, connection and request limits, and optional scheduled prompts. If the section is absent, the daemon uses its built-in defaults. **If you include `[frontend.daemon]`, you must provide `transport` and all four limit fields below; only `schedules` is optional.** This is a whole-section rule, not a partial-table override. Shared status-bar and turn-footer templates are configured in `[frontend]`; see [shared frontend configuration](/configuration/frontend).
+`[frontend.daemon]` controls the daemon's JSON-RPC transport, connection and request limits, and optional scheduled prompts. If the section is absent, the daemon uses its built-in defaults.
+
+**If you include `[frontend.daemon]`, you must provide `transport` and all four limit fields below; only `schedules` is optional.** This is a whole-section rule, not a partial-table override.
+
+Shared status-bar and turn-footer templates are configured in `[frontend]`; see [shared frontend configuration](/configuration/frontend).
 
 | Setting | Type and default | Behavior and constraints | Reload |
 | --- | --- | --- | --- |
@@ -85,18 +89,42 @@ prompt = "Review the latest activity and summarize anything that needs attention
 enabled = true
 ```
 
-Each schedule requires `id` (string), `session_id` (string), `interval_secs` (integer of at least `1`), `prompt` (string), and `enabled` (boolean). A scheduled prompt normally targets an existing session. If its `session_id` does not exist, behavior follows `agent_runtime.auto_create_session`, which defaults to `false`; create the session first or enable automatic session creation in the agent runtime configuration.
+Each schedule requires `id` (string), `session_id` (string), `interval_secs` (integer of at least `1`), `prompt` (string), and `enabled` (boolean). A scheduled prompt normally targets an existing session.
+
+If its `session_id` does not exist, behavior follows `agent_runtime.auto_create_session`, which defaults to `false`; create the session first or enable automatic session creation in the agent runtime configuration.
 
 ## Private configuration inspection
 
-For private `/config show` inspection, the daemon owner's declared typed fields are public by default: the configured `transport` type with its applicable path or port (never a live resolved endpoint), `max_connections`, `max_frame_bytes`, `max_requests_per_second`, `max_request_burst`, and each `schedules` entry's known typed fields `id`, `session_id`, `interval_secs`, `prompt`, and `enabled`. Unrecognized schedule members are listed by name only from the admitted effective snapshot under `Protected settings` as `key = <hidden>` under their TOML parent section, without values or descendants; an opaque hidden subtree is shown as its own `[path]` section followed by `<hidden>`, with no hidden counts and no child names below the opaque node. Schedule prompt literals are public even when personally sensitive; selected values whose evidence comes from `!command` or is otherwise unproven remain withheld, and inspection never executes commands or displays command text or results. Schedule entries and other dynamic members are not dynamically completed, and `/config status` expands no hidden or dynamic names.
+For private `/config show` inspection, the daemon owner's declared typed fields are public by default: the configured `transport` type with its applicable path or port (never a live resolved endpoint), `max_connections`, `max_frame_bytes`, `max_requests_per_second`, and `max_request_burst`.
+
+Each `schedules` entry's known typed fields `id`, `session_id`, `interval_secs`, `prompt`, and `enabled` are also public.
+
+Unrecognized schedule members are listed by name only from the admitted effective snapshot under `Protected settings` as `key = <hidden>` under their TOML parent section, without values or descendants.
+
+An opaque hidden subtree is shown as its own `[path]` section followed by `<hidden>`, with no hidden counts and no child names below the opaque node.
+
+Schedule prompt literals are public even when personally sensitive. Selected values whose evidence comes from `!command` or is otherwise unproven remain withheld, and inspection never executes commands or displays command text or results.
+
+Schedule entries and other dynamic members are not dynamically completed, and `/config status` expands no hidden or dynamic names.
 
 For daemon startup instructions, JSON-RPC methods, and client examples, see the [daemon preset guide](/presets/daemon). The [configuration overview](/configuration/) explains environment overrides and reload behavior.
 
-The standard daemon exposes `/config` through `command.list`, `command.complete`, and `command.execute` because it includes the optional `rcode-config-command` extension. Custom compositions must include that extension to register the command; the daemon does not synthesize a fallback. It is caller-bound, not a separate editor RPC, and the daemon does not authenticate peers, so expose endpoints only to trusted processes. The shared command includes `/config reload`; the daemon's direct `config.reload` JSON-RPC method remains unchanged, and `/reload` is not an alias or command. A confirmable save preview becomes confirmable only after its full reply is flushed; the invoking connection then receives private `command.confirmation_ready` with the preview request ID. Clients wait for it, then send the ordinary confirmation input on that same connection. No client token or event subscription is involved; see the [daemon preset guide](/presets/daemon) for the exchange.
+The standard daemon exposes `/config` through `command.list`, `command.complete`, and `command.execute` because it includes the optional `rcode-config-command` extension. Custom compositions must include that extension to register the command; the daemon does not synthesize a fallback.
 
-The Loader's `config.extension.conflict` startup warning is a global `operation.message`. After a successful pass with rejected restart-violating extension contributions, the Loader also publishes one best-effort internal background `config.extension.restart_rejected` warning without an operation ID, paths, values, owner IDs, or raw errors. Daemon clients must explicitly subscribe to the global notification scope before publication; warnings are not replayed to later connections. See [operation-message notifications](/configuration/frontend#operation-message-notifications) for the canonical kinds and delivery details.
+It is caller-bound, not a separate editor RPC, and the daemon does not authenticate peers, so expose endpoints only to trusted processes.
+
+The shared command includes `/config reload`; the daemon's direct `config.reload` JSON-RPC method remains unchanged, and `/reload` is not an alias or command.
+
+A confirmable save preview becomes confirmable only after its full reply is flushed; the invoking connection then receives private `command.confirmation_ready` with the preview request ID. Clients wait for it, then send the ordinary confirmation input on that same connection.
+
+No client token or event subscription is involved; see the [daemon preset guide](/presets/daemon) for the exchange.
+
+The Loader's `config.extension.conflict` startup warning is a global `operation.message`. After a successful pass with rejected restart-violating extension contributions, the Loader also publishes one best-effort internal background `config.extension.restart_rejected` warning without an operation ID, paths, values, owner IDs, or raw errors.
+
+Daemon clients must explicitly subscribe to the global notification scope before publication; warnings are not replayed to later connections. See [operation-message notifications](/configuration/frontend#operation-message-notifications) for the canonical kinds and delivery details.
 
 ## Model catalog RPC
 
-Catalog access does not add any `[frontend.daemon]` settings. `provider.list` and `model.list` read the committed catalog without contacting providers; `model.refresh` is an explicit, session-independent action that may contact enabled providers whose adapters support discovery. It can reach a configured custom endpoint, so expose the daemon only to trusted clients. Background discovery is controlled by each provider's `auto_discover` policy. See the [daemon JSON-RPC reference](/presets/daemon#model-catalog-methods) and [LLM provider discovery configuration](/configuration/llm-providers#model-catalog-and-discovery).
+Catalog access does not add any `[frontend.daemon]` settings. `provider.list` and `model.list` read the committed catalog without contacting providers; `model.refresh` is an explicit, session-independent action that may contact enabled providers whose adapters support discovery.
+
+It can reach a configured custom endpoint, so expose the daemon only to trusted clients. Background discovery is controlled by each provider's `auto_discover` policy. See the [daemon JSON-RPC reference](/presets/daemon#model-catalog-methods) and [LLM provider discovery configuration](/configuration/llm-providers#model-catalog-and-discovery).

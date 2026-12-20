@@ -5,9 +5,15 @@ description: Official extension crates and the custom extension workflow.
 
 # Extending rcode
 
-`rcode` supports custom tools, hooks, providers, and configuration namespaces without modifying `rcode/core/`, `rcode/contracts/protocol/`, or `rcode/extensions/`. Official extensions live under `rcode/extensions/` and export `create_extension` through `[package.metadata.rcode]`; user-authored and external extensions follow the same rules. An extension's directory, package prefix, and authorship grant no runtime authority or priority (`CTR-INV-11`).
+`rcode` supports custom tools, hooks, providers, and configuration namespaces without modifying `rcode/core/`, `rcode/contracts/protocol/`, or `rcode/extensions/`. Official extensions live under `rcode/extensions/` and export `create_extension` through `[package.metadata.rcode]`; user-authored and external extensions follow the same rules.
 
-`rcode-build` inspects active direct normal Cargo dependencies that declare `[package.metadata.rcode]` and generates deterministic static registration code at build time. Dev and build dependencies are not discovered; optional and feature/target selection are honored. `BuildOptions.excluded_packages` omits packages by exact Cargo package name, not by dependency alias or Rust crate identifier (`BLD-API-02`). Extensions are linked at compile time; discovery uses neither `dlopen` nor a scripting runtime. Discovery is build-time registration only: it does not select an extension for a role or authorize registering a checkpoint backend.
+An extension's directory, package prefix, and authorship grant no runtime authority or priority (`CTR-INV-11`).
+
+`rcode-build` inspects active direct normal Cargo dependencies that declare `[package.metadata.rcode]` and generates deterministic static registration code at build time. Dev and build dependencies are not discovered; optional and feature/target selection are honored.
+
+`BuildOptions.excluded_packages` omits packages by exact Cargo package name, not by dependency alias or Rust crate identifier (`BLD-API-02`).
+
+Extensions are linked at compile time; discovery uses neither `dlopen` nor a scripting runtime. Discovery is build-time registration only: it does not select an extension for a role or authorize registering a checkpoint backend.
 
 ## Official extensions
 
@@ -27,9 +33,17 @@ description: Official extension crates and the custom extension workflow.
 
 The named tools, commands, and adapters column lists built-ins and provider adapters from the project overview; `—` means none are named there.
 
-The table lists 11 official first-party extension crates. Every `Engine` composition explicitly selects exactly one checkpoint backend, independent of extension origin and of checkpoint participation (`CTR-INV-08`, `CTR-INV-11`); only the selected provider may register the backend on its behalf, discovery alone is not authorization, and ordinary extensions must not install or replace it. The chatbot and daemon presets discover both `rcode-checkpoint-support` and `rcode-config-command` and inject the `chatbot` or `daemon` checkpoint namespace before initialization. Minimal excludes the exact Cargo package name `rcode-checkpoint-support` with `BuildOptions.excluded_packages` and registers that extension explicitly with the `minimal` namespace (`CSP-API-01`, `PRE-INV-02`, `BLD-API-02`).
+The table lists 11 official first-party extension crates. Every `Engine` composition explicitly selects exactly one checkpoint backend, independent of extension origin and of checkpoint participation (`CTR-INV-08`, `CTR-INV-11`).
 
-`rcode-config-command` is optional and does not depend on a frontend or configuration loader. The standard chatbot and daemon include it. The CLI, daemon, and Loader do not link its implementation crate; they use the shared root `CommandRegistry` and caller route. Without this extension, a custom composition has no `/config` handler or frontend fallback. With the extension but no Loader, `/config show` can return only owner-attested built-in defaults; status, editing, saving, and reload are unavailable (`CCM-API-01`, `PROTO-API-08`).
+Only the selected provider may register the backend on its behalf, discovery alone is not authorization, and ordinary extensions must not install or replace it.
+
+The chatbot and daemon presets discover both `rcode-checkpoint-support` and `rcode-config-command` and inject the `chatbot` or `daemon` checkpoint namespace before initialization.
+
+Minimal excludes the exact Cargo package name `rcode-checkpoint-support` with `BuildOptions.excluded_packages` and registers that extension explicitly with the `minimal` namespace (`CSP-API-01`, `PRE-INV-02`, `BLD-API-02`).
+
+`rcode-config-command` is optional and does not depend on a frontend or configuration loader. The standard chatbot and daemon include it. The CLI, daemon, and Loader do not link its implementation crate; they use the shared root `CommandRegistry` and caller route.
+
+Without this extension, a custom composition has no `/config` handler or frontend fallback. With the extension but no Loader, `/config show` can return only owner-attested built-in defaults; status, editing, saving, and reload are unavailable (`CCM-API-01`, `PROTO-API-08`).
 
 ## Author a user extension
 
@@ -46,21 +60,57 @@ The table lists 11 official first-party extension crates. Every `Engine` composi
    pub fn create_extension() -> CoreResult<Arc<dyn Extension>>
    ```
 
-4. From the repository root, copy a standalone preset, such as `rcode/presets/minimal/` (see the [minimal template guide](/presets/minimal)) or `rcode/presets/chatbot/`, to `rcode/presets/my_preset/`. Add the extension crate as a normal dependency under `[dependencies]` in `rcode/presets/my_preset/Cargo.toml`. `rcode-build` discovers and links it automatically; discovery registers it but does not select a checkpoint backend.
+4. From the repository root, copy a standalone preset, such as `rcode/presets/minimal/` (see the [minimal template guide](/presets/minimal)) or `rcode/presets/chatbot/`, to `rcode/presets/my_preset/`.
+   - Add the extension crate as a normal dependency under `[dependencies]` in `rcode/presets/my_preset/Cargo.toml`.
+   - `rcode-build` discovers and links it automatically; discovery registers it but does not select a checkpoint backend.
 
 ## Local composition with `cargo rcode-preset`
 
-From the repository root, `cargo rcode-preset <command> <preset> [Cargo options] [-- arguments]` supports `build`, `run`, `check`, `test`, `clippy`, `doc`, `tree`, and `clean` (`BLD-API-03`). For `build` and `run` only, the helper defaults to `--release`; pass `--dev` before `--` for the dev profile (equivalent to Cargo's standard `--profile dev`; artifacts remain under `target/debug`), while explicit Cargo `--release`, `-r`, or `--profile` selections are honored without injecting a second profile, and `--dev` combined with another profile is rejected. Arguments after `--` are never profile selectors. Other `cargo rcode-preset` commands, direct stock Cargo commands, and `cargo rcode-<command>` workspace aliases do not inject a profile and remain unchanged. The aliases are root-only and must be invoked from the repository root; the command forwards the working directory, arguments, diagnostics, and child exit status. Repository-root `cargo rcode-<command>` aliases target the source workspace (`rcode/Cargo.toml`) instead of generating a composition: `build`, `check`, `test`, `fmt`, `clippy`, `doc`, `tree`, and `clean`. They preserve Cargo options.
+From the repository root, `cargo rcode-preset <command> <preset> [Cargo options] [-- arguments]` supports `build`, `run`, `check`, `test`, `clippy`, `doc`, `tree`, and `clean` (`BLD-API-03`).
 
-Each `cargo rcode-preset` invocation deterministically enumerates direct `user_extensions/` child crates that declare `[package.metadata.rcode]`, excluding the copyable `starter_template`, and adds them as normal direct path dependencies by package name (`BLD-INV-05`). Existing equivalent dependencies and options are preserved; ambiguous names, collisions, malformed metadata, and unsupported layouts produce actionable diagnostics and never silently replace a provider. A removed local extension disappears on the next invocation. Inclusion is discovery only: it does not authorize replacing the composition-selected checkpoint backend (`CTR-INV-11`), and the generated manifest is fixed (`--manifest-path` cannot be overridden before the `--` program separator).
+For `build` and `run` only, the helper defaults to `--release`. Pass `--dev` before `--` for the dev profile (equivalent to Cargo's standard `--profile dev`; artifacts remain under `target/debug`).
 
-Local extensions are trusted native code compiled into the binary. The generated project is written under `rcode/presets/.local/<preset>/` with an independent Cargo lockfile; authored presets and their lockfiles remain unchanged (`PRE-INV-06`). A missing local lock is initialized from the source preset lock when present, and an existing local lock is never refreshed from the source preset lock. Cargo options after the preset (`--offline`, `--locked`, `--frozen`, features, target) constrain only the inner Cargo invocation and apply to that local copy; the workspace alias bootstrap runs first and may update `rcode/Cargo.lock`.
+Explicit Cargo `--release`, `-r`, or `--profile` selections are honored without injecting a second profile, and `--dev` combined with another profile is rejected. Arguments after `--` are never profile selectors.
 
-Stock `cargo build`, `cargo run`, and `cargo test` commands with `--manifest-path rcode/presets/<preset>/Cargo.toml` are unchanged: a direct stock preset build discovers only the dependencies declared in its own manifest, and the stock preset guarantees (including `minimal`'s empty discovery set) apply to those direct builds. Local-variant tests (`cargo rcode-preset test <preset>`) run against the actual local composition, preserve explicit and automatically discovered integration test targets and their options, and never silently skip stock-only assertions; for example, `minimal`'s empty-registry test can fail when local user extensions are present. Custom presets passed to `cargo rcode-preset` must be compatible with the standalone single-entry layout (`PRE-INV-01`, `PRE-INV-03`): a standalone binary crate with `[workspace]`, `src/main.rs`, and `build.rs`, not an arbitrary Cargo workspace, and must tolerate relocation. Cargo evaluates the build script working directory and `CARGO_MANIFEST_DIR` against the generated project; source-relative Rust paths remain relative to the original source files, and the command does not mirror package assets.
+Other `cargo rcode-preset` commands, direct stock Cargo commands, and `cargo rcode-<command>` workspace aliases do not inject a profile and remain unchanged. The aliases are root-only and must be invoked from the repository root; the command forwards the working directory, arguments, diagnostics, and child exit status.
+
+Repository-root `cargo rcode-<command>` aliases target the source workspace (`rcode/Cargo.toml`) instead of generating a composition: `build`, `check`, `test`, `fmt`, `clippy`, `doc`, `tree`, and `clean`. They preserve Cargo options.
+
+Each `cargo rcode-preset` invocation deterministically enumerates direct `user_extensions/` child crates that declare `[package.metadata.rcode]`, excluding the copyable `starter_template`, and adds them as normal direct path dependencies by package name (`BLD-INV-05`).
+
+Existing equivalent dependencies and options are preserved; ambiguous names, collisions, malformed metadata, and unsupported layouts produce actionable diagnostics and never silently replace a provider. A removed local extension disappears on the next invocation.
+
+Inclusion is discovery only: it does not authorize replacing the composition-selected checkpoint backend (`CTR-INV-11`), and the generated manifest is fixed (`--manifest-path` cannot be overridden before the `--` program separator).
+
+Local extensions are trusted native code compiled into the binary. The generated project is written under `rcode/presets/.local/<preset>/` with an independent Cargo lockfile; authored presets and their lockfiles remain unchanged (`PRE-INV-06`).
+
+A missing local lock is initialized from the source preset lock when present, and an existing local lock is never refreshed from the source preset lock.
+
+Cargo options after the preset (`--offline`, `--locked`, `--frozen`, features, target) constrain only the inner Cargo invocation and apply to that local copy; the workspace alias bootstrap runs first and may update `rcode/Cargo.lock`.
+
+Stock `cargo build`, `cargo run`, and `cargo test` commands with `--manifest-path rcode/presets/<preset>/Cargo.toml` are unchanged: a direct stock preset build discovers only the dependencies declared in its own manifest, and the stock preset guarantees (including `minimal`'s empty discovery set) apply to those direct builds.
+
+Local-variant tests (`cargo rcode-preset test <preset>`) run against the actual local composition, preserve explicit and automatically discovered integration test targets and their options, and never silently skip stock-only assertions; for example, `minimal`'s empty-registry test can fail when local user extensions are present.
+
+Custom presets passed to `cargo rcode-preset` must be compatible with the standalone single-entry layout (`PRE-INV-01`, `PRE-INV-03`): a standalone binary crate with `[workspace]`, `src/main.rs`, and `build.rs`, not an arbitrary Cargo workspace, and must tolerate relocation.
+
+Cargo evaluates the build script working directory and `CARGO_MANIFEST_DIR` against the generated project; source-relative Rust paths remain relative to the original source files, and the command does not mirror package assets.
 
 ## Extension-provided configuration overrides
 
-With `rcode-config-loader` in the composition, an extension can contribute a configuration layer without adding a callback or resolver to the Loader. A composition using the Loader explicitly selects that trusted registered instance as the configuration source coordinator with `EngineBuilder::with_config_source_coordinator("config_loader")` before `build()`. Core privately binds the store's opaque `ConfigSourceAuthority` to that one instance exactly once before `init`; it is not a service, is not published through `Scope`, services, source passes, or discovery metadata, cannot be minted from an existing scope, and no other extension receives it. Authority provides `replace_initial(&self, scope, merged)` for startup replacement and `propose_reload(scope, desired)` / `propose_reload_with_snapshot(scope, desired)` for source-mode reload proposals that recompute pending restart-required paths. All public whole-document `ConfigStore` write entry points are removed, including for hot settings and startup; there is no direct write path, compatibility shim, hot-only fallback, or sandbox bypass. Core completes all `prepare_source_inputs` hooks before starting the asynchronous `prepare_sources` pass; Loader captures its raw lower source documents during that input phase. Each extension can therefore read the same immutable lower view from its first `prepare_sources` call and again on each full reload. Use `ConfigOverrides::for_source` to acquire an owner-bound runtime handle and `ConfigOverrides::stage` to add typed operations to the current preparation pass:
+With `rcode-config-loader` in the composition, an extension can contribute a configuration layer without adding a callback or resolver to the Loader.
+
+A composition using the Loader explicitly selects that trusted registered instance as the configuration source coordinator with `EngineBuilder::with_config_source_coordinator("config_loader")` before `build()`.
+
+Core privately binds the store's opaque `ConfigSourceAuthority` to that one instance exactly once before `init`; it is not a service, is not published through `Scope`, services, source passes, or discovery metadata, cannot be minted from an existing scope, and no other extension receives it.
+
+Authority provides `replace_initial(&self, scope, merged)` for startup replacement and `propose_reload(scope, desired)` / `propose_reload_with_snapshot(scope, desired)` for source-mode reload proposals that recompute pending restart-required paths.
+
+All public whole-document `ConfigStore` write entry points are removed, including for hot settings and startup; there is no direct write path, compatibility shim, hot-only fallback, or sandbox bypass.
+
+Core completes all `prepare_source_inputs` hooks before starting the asynchronous `prepare_sources` pass; Loader captures its raw lower source documents during that input phase. Each extension can therefore read the same immutable lower view from its first `prepare_sources` call and again on each full reload.
+
+Use `ConfigOverrides::for_source` to acquire an owner-bound runtime handle and `ConfigOverrides::stage` to add typed operations to the current preparation pass:
 
 ```rust
 use rcode_config_contract::{ConfigOverrides, OverrideOp};
@@ -89,7 +139,19 @@ async fn prepare_sources(
 }
 ```
 
-Retain the handle in extension-owned state for runtime changes. `handle.apply_batch(...)` submits one ordered atomic batch; for one-operation writes use `handle.set(path, value).await?`, `handle.remove(path).await?`, or `handle.clear().await?`. Each operation affects only this extension's contribution, so removing a value reveals the next lower-priority source and `clear` cannot erase another extension's data. Extension contributions accept plain configuration data; executable `!command` expressions are rejected recursively, not run. Runtime writes do not invoke `prepare_sources`; empty runtime batches and invalid batches are rejected without partial changes. Extension contributions cannot change restart-required configuration: a runtime batch that would change a restart-required raw subtree is rejected without partial installation, and on a repeat preparation pass only the violating owner's contribution for that pass is discarded while its prior accepted contribution is retained and other owners and user inputs continue. Other preparation and validation errors remain atomic. After a successful pass with restart violations, the Loader publishes one best-effort internal background `config.extension.restart_rejected` warning with no operation ID, paths, values, owner IDs, or raw errors.
+Retain the handle in extension-owned state for runtime changes. `handle.apply_batch(...)` submits one ordered atomic batch; for one-operation writes use `handle.set(path, value).await?`, `handle.remove(path).await?`, or `handle.clear().await?`.
+
+Each operation affects only this extension's contribution, so removing a value reveals the next lower-priority source and `clear` cannot erase another extension's data.
+
+Extension contributions accept plain configuration data; executable `!command` expressions are rejected recursively, not run. Runtime writes do not invoke `prepare_sources`; empty runtime batches and invalid batches are rejected without partial changes.
+
+Extension contributions cannot change restart-required configuration. A runtime batch that would change a restart-required raw subtree is rejected without partial installation.
+
+On a repeat preparation pass, only the violating owner's contribution for that pass is discarded while its prior accepted contribution is retained and other owners and user inputs continue.
+
+Other preparation and validation errors remain atomic.
+
+After a successful pass with restart violations, the Loader publishes one best-effort internal background `config.extension.restart_rejected` warning with no operation ID, paths, values, owner IDs, or raw errors.
 
 ```rust
 async fn update_config(&self) -> CoreResult<()> {
@@ -114,19 +176,39 @@ async fn update_config(&self) -> CoreResult<()> {
 }
 ```
 
-On full reload, the previous accepted contribution is the starting point for each owner. Staging no operations keeps that contribution; stage `Remove` or `Clear` to withdraw owned values. Contributions are not persisted to TOML or checkpoints. The Loader's temporary overlay is a separate, higher-priority layer; when an extension value would mask an overlay entry in the TOML save target, ordinary `/config save` warns and writes nothing, while a confirmed save retains the masked live overlay entry. Conflicting extension contributions omit only the conflicting fields and produce one `config.extension.conflict` warning listing sorted public conflict paths only. See [configuration precedence](/configuration/#how-configuration-layers-combine) and the [Loader's save and override behavior](/configuration/config-loader#extension-provided-configuration).
+On full reload, the previous accepted contribution is the starting point for each owner. Staging no operations keeps that contribution; stage `Remove` or `Clear` to withdraw owned values. Contributions are not persisted to TOML or checkpoints.
 
-The public [CQC-API-04](https://github.com/rcodeai/rcode/blob/main/rcode/contracts/config/spec.md) owner-scoped override contract and [CORE-API-01/02](https://github.com/rcodeai/rcode/blob/main/rcode/core.spec.md) source-preparation contract define this API; Loader behavior is specified by [CFG-API-10](https://github.com/rcodeai/rcode/blob/main/rcode/extensions/config_loader/spec.md).
+The Loader's temporary overlay is a separate, higher-priority layer; when an extension value would mask an overlay entry in the TOML save target, ordinary `/config save` warns and writes nothing, while a confirmed save retains the masked live overlay entry.
+
+Conflicting extension contributions omit only the conflicting fields and produce one `config.extension.conflict` warning listing sorted public conflict paths only.
+
+See [configuration precedence](/configuration/#how-configuration-layers-combine) and the [Loader's save and override behavior](/configuration/config-loader#extension-provided-configuration).
+
+The public [CQC-API-04](https://github.com/rcodeai/rcode/blob/main/rcode/contracts/config/spec.md) owner-scoped override contract and [CORE-API-01/02](https://github.com/rcodeai/rcode/blob/main/rcode/core.spec.md) source-preparation contract define this API.
+
+Loader behavior is specified by [CFG-API-10](https://github.com/rcodeai/rcode/blob/main/rcode/extensions/config_loader/spec.md).
 
 ### Reading raw lower configuration
 
-`LowerConfig::for_source(ctx)` returns `Option<Arc<LowerConfig>>`: `None` means no Loader is composed. Within a preparation pass, every call selects the same immutable raw view regardless of extension order. During `init`, and later at runtime, `LowerConfig::current(scope)` selects the startup view or the latest accepted lower sources. A held `Arc` does not refresh; call `current` again to read a later accepted view.
+`LowerConfig::for_source(ctx)` returns `Option<Arc<LowerConfig>>`: `None` means no Loader is composed. Within a preparation pass, every call selects the same immutable raw view regardless of extension order.
 
-The lower view consists only of `ConfigLayer::{PresetDefaults, Toml, PresetInitial, Environment}`, merged in that low-to-high order. Objects merge recursively; higher-priority scalars and arrays replace lower values. `layer(layer, path)` returns the original structured value from one source, including a value hidden by a higher source. `merged(path)` returns the merged raw value and provenance: `LowerSource::Layer(layer)` for one source, `Mixed` for an object assembled from multiple sources, or `Bootstrap` for the selected `config_loader.path`. `None` means the path is absent; `Some(&ConfigValue::Null)` means it is explicitly null.
+During `init`, and later at runtime, `LowerConfig::current(scope)` selects the startup view or the latest accepted lower sources. A held `Arc` does not refresh; call `current` again to read a later accepted view.
 
-This is not the full runtime configuration: built-in extension defaults, extension/user-extension contributions, the process-root temporary overlay, and session/agent overrides are excluded. The Loader selects the TOML source before reading it, in order `RCODE_CONFIG`, `RCODE__CONFIG_LOADER__PATH`, preset-initial `config_loader.path`, `PresetDefaults.config_loader.path`, then the default home path. Empty values in the first two environment selectors fall through; an empty preset-supplied path is invalid rather than a fallback. A TOML file cannot select itself. See the [Loader guide](/configuration/config-loader#reading-raw-lower-configuration) for source details.
+The lower view consists only of `ConfigLayer::{PresetDefaults, Toml, PresetInitial, Environment}`, merged in that low-to-high order. Objects merge recursively; higher-priority scalars and arrays replace lower values.
 
-Read raw values only inside trusted extension logic. The API does not execute or unescape `!command` strings, even when reading a value that will later be masked; it performs no defaulting, presentation, or secret-safe filtering. Raw values can contain credentials, command expressions, or unknown entries. Never format or emit them in logs, errors, command output, events, diagnostics, or serialized data. Plaintext secret environment variables are not imported into the configuration document; only matching `RCODE__*` variables are merged as configuration. Fixed path selectors are used only for bootstrap path selection.
+`layer(layer, path)` returns the original structured value from one source, including a value hidden by a higher source.
+
+`merged(path)` returns the merged raw value and provenance: `LowerSource::Layer(layer)` for one source, `Mixed` for an object assembled from multiple sources, or `Bootstrap` for the selected `config_loader.path`. `None` means the path is absent; `Some(&ConfigValue::Null)` means it is explicitly null.
+
+This is not the full runtime configuration: built-in extension defaults, extension/user-extension contributions, the process-root temporary overlay, and session/agent overrides are excluded.
+
+The Loader selects the TOML source before reading it, in order `RCODE_CONFIG`, `RCODE__CONFIG_LOADER__PATH`, preset-initial `config_loader.path`, `PresetDefaults.config_loader.path`, then the default home path.
+
+Empty values in the first two environment selectors fall through; an empty preset-supplied path is invalid rather than a fallback. A TOML file cannot select itself. See the [Loader guide](/configuration/config-loader#reading-raw-lower-configuration) for source details.
+
+Read raw values only inside trusted extension logic. The API does not execute or unescape `!command` strings, even when reading a value that will later be masked; it performs no defaulting, presentation, or secret-safe filtering. Raw values can contain credentials, command expressions, or unknown entries.
+
+Never format or emit them in logs, errors, command output, events, diagnostics, or serialized data. Plaintext secret environment variables are not imported into the configuration document; only matching `RCODE__*` variables are merged as configuration. Fixed path selectors are used only for bootstrap path selection.
 
 For example, inside `prepare_sources`, query one layer and the merged view without exposing either value:
 
@@ -169,56 +251,172 @@ fn inspect_current_sources(scope: &Scope) -> CoreResult<()> {
 }
 ```
 
-Each full reload refreshes lower sources once before `prepare_sources`. The view changes only when the source transaction is accepted, including an accepted unchanged or pending-only reload; source-read, preparation, command-resolution, or validation failures retain the previously accepted view. A preparation failure aborts startup or rejects the reload. Runtime `ConfigOverrides` writes do not rerun preparation or alter what `LowerConfig` reads; they update only that owner's higher-priority contribution. See [configuration precedence](/configuration/#how-configuration-layers-combine).
+Each full reload refreshes lower sources once before `prepare_sources`. The view changes only when the source transaction is accepted, including an accepted unchanged or pending-only reload; source-read, preparation, command-resolution, or validation failures retain the previously accepted view.
 
-`LowerConfig` is not a persistence API. Extension contributions are never saved to TOML or checkpoints. `/config save` writes the temporary overlay only, covering all accepted overlay entries as one all-or-nothing plan and targeting only the active selected TOML file; it does not create a missing file, use a pending desired path, or choose a fallback. If the file is unavailable or a safety/equivalence/publication check fails, save leaves the overlay and effective snapshot unchanged. An extension contribution that masks an overlay entry causes ordinary save to warn and write nothing; a confirmed save may persist the raw overlay value but leaves that masked live entry in place. Save does not resolve commands or emit reload events.
+A preparation failure aborts startup or rejects the reload.
+
+Runtime `ConfigOverrides` writes do not rerun preparation or alter what `LowerConfig` reads; they update only that owner's higher-priority contribution. See [configuration precedence](/configuration/#how-configuration-layers-combine).
+
+`LowerConfig` is not a persistence API. Extension contributions are never saved to TOML or checkpoints.
+
+`/config save` writes the temporary overlay only, covering all accepted overlay entries as one all-or-nothing plan and targeting only the active selected TOML file; it does not create a missing file, use a pending desired path, or choose a fallback.
+
+If the file is unavailable or a safety/equivalence/publication check fails, save leaves the overlay and effective snapshot unchanged.
+
+An extension contribution that masks an overlay entry causes ordinary save to warn and write nothing; a confirmed save may persist the raw overlay value but leaves that masked live entry in place. Save does not resolve commands or emit reload events.
 
 ### Safe configuration presentation
 
-Owners register static `PresentationDeclaration`s and fixed `CONFIG_CONTRACT_PRESENTATION` callbacks during `init` (`CQC-API-02`). Declared typed settings are public by default through owner-projected typed values; owners explicitly hide a named field or an opaque subtree, and hide takes precedence over disclosure. Shared configuration code and frontends do not hardcode visibility by field, path, owner, or domain. Unrecognized keys are listed by name only from the admitted effective snapshot; protected and unrecognized leaf names are grouped under `Protected settings` as `key = <hidden>` under their TOML parent section, and an opaque hidden subtree is shown as its own `[path]` section followed by `<hidden>`, with no hidden counts and no child names below an opaque node.
+Owners register static `PresentationDeclaration`s and fixed `CONFIG_CONTRACT_PRESENTATION` callbacks during `init` (`CQC-API-02`). Declared typed settings are public by default through owner-projected typed values; owners explicitly hide a named field or an opaque subtree, and hide takes precedence over disclosure.
 
-For an ordinary pre-existing typed owner composite fact, `PresentationDeclaration::with_member_schema(MemberSelection)` classifies known versus unknown members; `MemberSelection::Hidden` is rejected on this ordinary path. Member-selected views use their own tree and may use `MemberSelection::Hidden` as a static terminal that masks an arbitrary value or subtree without reads or taint contribution. `SafeDisplayValue` preserves `as_str()` and `spans()` and also exposes `table_entries() -> Option<&[(String, SafeDisplayValue)]>` (raw key names) and `array_items() -> Option<&[SafeDisplayValue]>` for typed traversal; never parse rendered text to infer types. `PresentationRow` carries independently disclosed `pending` and `origin` values with their `pending_source` and `origin_source` `Disclosure<SourceFlags>`, shown only in private inspection when applicable.
+Shared configuration code and frontends do not hardcode visibility by field, path, owner, or domain.
 
-Private `/config show` renders tables and arrays of tables as unnumbered `<table>` and `<array of tables>` markers followed by nested Markdown blockquotes with full escaped TOML section paths and one `[[path]]` section per table-array element; use `Presentation.quote_blocks = true` for this private inspection popup. `Presentation.quote_blocks: bool` defaults to false and is omitted from wire JSON when false. Dynamic collection members are never enumerated for completion or callback lookup, and `/config status` expands no hidden or dynamic names.
+Unrecognized keys are listed by name only from the admitted effective snapshot.
+
+Protected and unrecognized leaf names are grouped under `Protected settings` as `key = <hidden>` under their TOML parent section. An opaque hidden subtree is shown as its own `[path]` section followed by `<hidden>`, with no hidden counts and no child names below an opaque node.
+
+For an ordinary pre-existing typed owner composite fact, `PresentationDeclaration::with_member_schema(MemberSelection)` classifies known versus unknown members; `MemberSelection::Hidden` is rejected on this ordinary path.
+
+Member-selected views use their own tree and may use `MemberSelection::Hidden` as a static terminal that masks an arbitrary value or subtree without reads or taint contribution.
+
+`SafeDisplayValue` preserves `as_str()` and `spans()` and also exposes `table_entries() -> Option<&[(String, SafeDisplayValue)]>` (raw key names) and `array_items() -> Option<&[SafeDisplayValue]>` for typed traversal; never parse rendered text to infer types.
+
+`PresentationRow` carries independently disclosed `pending` and `origin` values with their `pending_source` and `origin_source` `Disclosure<SourceFlags>`, shown only in private inspection when applicable.
+
+Private `/config show` renders tables and arrays of tables as unnumbered `<table>` and `<array of tables>` markers followed by nested Markdown blockquotes with full escaped TOML section paths and one `[[path]]` section per table-array element; use `Presentation.quote_blocks = true` for this private inspection popup.
+
+`Presentation.quote_blocks: bool` defaults to false and is omitted from wire JSON when false. Dynamic collection members are never enumerated for completion or callback lookup, and `/config status` expands no hidden or dynamic names.
 
 ## Status bar providers
 
-In `init`, a custom extension can obtain the shared root `StatusBarRegistry` through `scope.get_or_init_service` and register a `StatusBarItemProvider` under a unique key. The synchronous `value` callback receives the current `Scope` and optional `SessionId`; it must not perform I/O. Publish `topics::STATUS_BAR_UPDATED` when a value changes: set `session_id` and `key` for a session/item update, or leave them `None` for a global/all-item refresh. See [shared frontend templates and daemon projections](/configuration/frontend#tui-providers-daemon-status-apis-and-prompt-distinction) and [daemon status RPC](/presets/daemon#methods).
+In `init`, a custom extension can obtain the shared root `StatusBarRegistry` through `scope.get_or_init_service` and register a `StatusBarItemProvider` under a unique key. The synchronous `value` callback receives the current `Scope` and optional `SessionId`; it must not perform I/O.
+
+Publish `topics::STATUS_BAR_UPDATED` when a value changes: set `session_id` and `key` for a session/item update, or leave them `None` for a global/all-item refresh.
+
+See [shared frontend templates and daemon projections](/configuration/frontend#tui-providers-daemon-status-apis-and-prompt-distinction) and [daemon status RPC](/presets/daemon#methods).
 
 ## Shared slash commands
 
-In `init`, obtain the root registry with `scope.get_or_init_service(CommandRegistry::default)` and register a `SharedCommand`. A command's `spec()` declares its canonical `name`, optional `aliases`, required `summary`, `grammar`, and `input_policy` (omitted from JSON at its default). The nonblank `summary` describes the command name and aliases. The grammar is a list of complete `alternatives`; each alternative contains an `arguments` list and may override the command's input policy. Each argument descriptor has a `name`, optional `syntax_label`, `kind`, `cardinality`, and optional `candidate_source`. `syntax_label` is a nonempty single-line display spelling for one non-fixed value (for example `provider/model:level`), omitted from JSON when absent and falling back to the argument name. Protocol derives complete usage and compact completion syntax from the grammar; neither `CommandSpec` nor its wire form contains a `usage` field, and no command-specific usage string is supplied.
+In `init`, obtain the root registry with `scope.get_or_init_service(CommandRegistry::default)` and register a `SharedCommand`. A command's `spec()` declares its canonical `name`, optional `aliases`, required `summary`, `grammar`, and `input_policy` (omitted from JSON at its default). The nonblank `summary` describes the command name and aliases.
 
-The serializable `CommandSpec` is exposed directly by the daemon's `command.list` method. Argument kinds are `token`, `session_id`, `literal` (serialized as `{"kind":"literal","value":"...","description":"..."}`), `choice` (serialized as `{"kind":"choice","values":[{"value":"...","description":"..."}]}`), `free_text_remainder`, and `raw_remainder`. Cardinalities are `required`, `optional`, `zero_or_more`, and `one_or_more`. Candidate sources are either `sessions` or a caller-supplied `context` key. Each alternative may also declare named `options`; every option has a canonical `name`, `long` spelling, optional `short` spelling, `description`, `arity`, and `repeatable` flag. An argument's `syntax_label` is likewise omitted from serialized JSON when absent.
+The grammar is a list of complete `alternatives`; each alternative contains an `arguments` list and may override the command's input policy. Each argument descriptor has a `name`, optional `syntax_label`, `kind`, `cardinality`, and optional `candidate_source`.
 
-The command summary describes its name and aliases; each literal (including subcommands and confirmations), each choice value, each named option, and each fixed option value has its own static description. The short and long spellings of an option share that description. Both shared-command and caller-command registration reject malformed descriptors, duplicate command names or aliases, aliases colliding with canonical command names, and missing, blank, or control-bearing summaries or static descriptions. Contextual and segmented candidate sources must provide nonblank safe descriptions; undescribed dynamic candidates are ignored before deduplication. Every intermediate navigation stop needs its own navigation description, never one borrowed from a descendant. Descriptions are display metadata and do not change parsing or insertion. There is no legacy `takes_argument`/`arg_kind` descriptor or unparsed-argument execution path.
+`syntax_label` is a nonempty single-line display spelling for one non-fixed value (for example `provider/model:level`), omitted from JSON when absent and falling back to the argument name.
 
-`CommandSpec.input_policy` is a `CommandInputPolicy` whose default is persistent history with echo enabled; it is omitted from serialized JSON when default. `CommandAlternative.input_policy` is an optional override, omitted when absent and otherwise overriding the command policy. The policy object has `history` and `echo` fields, and `history` serializes as `"none"`, `"process"`, or `"persistent"`. `None` excludes a submission from both recall and durable history, `Process` permits volatile recall only, and `Persistent` permits both recall and durable history when available; echo is independent.
+Protocol derives complete usage and compact completion syntax from the grammar; neither `CommandSpec` nor its wire form contains a `usage` field, and no command-specific usage string is supplied.
 
-Policy resolution is a pure, nonexecuting Protocol operation. It uses the shared command recognition, aliases, and grammar: the first complete alternative selected by strict parsing supplies its override or inherits the command policy, even if later domain validation or execution fails. For recognized commands with invalid arguments it selects the most restrictive history and echo settings across the command and its alternatives; ambiguous command names include every matching canonical name or alias. `None` is more restrictive than `Process`, which is more restrictive than `Persistent`, and any suppressed echo wins. Ordinary prompts and unmatched input use the default. Policy resolution neither runs a handler nor makes malformed input executable (`PROTO-API-08`, `PROTO-API-10`).
+The serializable `CommandSpec` is exposed directly by the daemon's `command.list` method.
+
+Argument kinds are `token`, `session_id`, `literal`, `choice`, `free_text_remainder`, and `raw_remainder`. `literal` serializes as `{"kind":"literal","value":"...","description":"..."}` and `choice` serializes as `{"kind":"choice","values":[{"value":"...","description":"..."}]}`.
+
+Cardinalities are `required`, `optional`, `zero_or_more`, and `one_or_more`.
+
+Candidate sources are either `sessions` or a caller-supplied `context` key. Each alternative may also declare named `options`; every option has a canonical `name`, `long` spelling, optional `short` spelling, `description`, `arity`, and `repeatable` flag. An argument's `syntax_label` is likewise omitted from serialized JSON when absent.
+
+The command summary describes its name and aliases; each literal (including subcommands and confirmations), each choice value, each named option, and each fixed option value has its own static description. The short and long spellings of an option share that description.
+
+Both shared-command and caller-command registration reject malformed descriptors, duplicate command names or aliases, aliases colliding with canonical command names, and missing, blank, or control-bearing summaries or static descriptions.
+
+Contextual and segmented candidate sources must provide nonblank safe descriptions; undescribed dynamic candidates are ignored before deduplication.
+
+Every intermediate navigation stop needs its own navigation description, never one borrowed from a descendant. Descriptions are display metadata and do not change parsing or insertion. There is no legacy `takes_argument`/`arg_kind` descriptor or unparsed-argument execution path.
+
+`CommandSpec.input_policy` is a `CommandInputPolicy` whose default is persistent history with echo enabled; it is omitted from serialized JSON when default. `CommandAlternative.input_policy` is an optional override, omitted when absent and otherwise overriding the command policy.
+
+The policy object has `history` and `echo` fields, and `history` serializes as `"none"`, `"process"`, or `"persistent"`. `None` excludes a submission from both recall and durable history, `Process` permits volatile recall only, and `Persistent` permits both recall and durable history when available; echo is independent.
+
+Policy resolution is a pure, nonexecuting Protocol operation. It uses the shared command recognition, aliases, and grammar: the first complete alternative selected by strict parsing supplies its override or inherits the command policy, even if later domain validation or execution fails.
+
+For recognized commands with invalid arguments it selects the most restrictive history and echo settings across the command and its alternatives; ambiguous command names include every matching canonical name or alias. `None` is more restrictive than `Process`, which is more restrictive than `Persistent`, and any suppressed echo wins.
+
+Ordinary prompts and unmatched input use the default. Policy resolution neither runs a handler nor makes malformed input executable (`PROTO-API-08`, `PROTO-API-10`).
 
 These fields are part of the existing `CommandSpec` returned by daemon `command.list`; they add no daemon command or JSON-RPC method. CLI-local commands remain outside the shared registry and are not returned by `command.list`.
 
-Implement `SharedCommand::kind` as a pure classification of each complete parsed invocation: `CommandKind::Query` for reads, previews, and confirmation prompts; `CommandKind::Action` for mutations. The registry classifies after strict parsing and before execution. A standalone Query receives no `OperationContext`; a Query nested in an outer operation receives only a nested context, without completion authority. An Action receives the operation context for its one owner to complete. Its owner should delegate with nested contexts rather than create duplicate completion authority.
+Implement `SharedCommand::kind` as a pure classification of each complete parsed invocation: `CommandKind::Query` for reads, previews, and confirmation prompts; `CommandKind::Action` for mutations. The registry classifies after strict parsing and before execution.
 
-`SharedCommand::execute` receives the parsed `CommandInvocation`, optional `OperationContext`, command context, and invocation; it does not receive raw unparsed arguments. Its `command_name` is canonical; each argument carries its descriptor `name`, decoded `value` (or exact source text for `raw_remainder`), and `raw_span` in the original line. Span offsets are UTF-8 bytes, start-inclusive and end-exclusive. Return a `CommandOutput` with `content`, `is_error`, and optional non-empty `extra`. These output fields are informational only: they are not event receipts and must not be used to synthesize lifecycle events or other business/UI effects.
+A standalone Query receives no `OperationContext`; a Query nested in an outer operation receives only a nested context, without completion authority. An Action receives the operation context for its one owner to complete. Its owner should delegate with nested contexts rather than create duplicate completion authority.
 
-The shared parser accepts one command line and requires the entire input to match a declared alternative before invoking a handler. It rejects unknown commands, unmatched forms, surplus arguments, and unfinished quotes or escapes. Command recognition requires the source, after leading Unicode whitespace, to begin with an unquoted and unescaped literal `/` (`PROTO-API-08`). Unicode whitespace outside quotes separates tokens; adjacent unquoted, single-quoted, and double-quoted segments join one token. Single quotes are literal, an unquoted backslash escapes the next character, and inside double quotes only `\"` and `\\` are decoded (other backslashes are retained). Empty quoted segments form empty tokens. This is shell-like quoting only: there is no shell execution, variable or command expansion, operator processing, comment syntax, or wildcard matching.
+`SharedCommand::execute` receives the parsed `CommandInvocation`, optional `OperationContext`, command context, and invocation; it does not receive raw unparsed arguments. Its `command_name` is canonical; each argument carries its descriptor `name`, decoded `value` (or exact source text for `raw_remainder`), and `raw_span` in the original line.
 
-For ordinary shared commands, daemon `command.execute` returns raw `CommandOutput` for a `Query` and `OperationResult<CommandOutput>` for an `Action`; classification is by the parsed command's `kind`, never a command-name whitelist or output inspection. The caller-bound `/config` route returns raw output for reads and previews. After a confirmable preview reply has fully flushed, the originating connection receives a private `command.confirmation_ready` notification carrying the original preview request ID; the client waits for it, then sends ordinary confirmation input on that connection. No confirmation token is sent over RPC and no subscription is needed. An admitted mutation returns an operation result with the Loader-issued identity. `/config reload` is the shared explicit reload action and declares the Protocol reload terminal; the calling ingress transfers its original root operation context unchanged to Loader, which alone publishes reload feedback and completion. `/reload` is not an alias or registered command. The daemon's separate direct `config.reload` JSON-RPC method remains unchanged. Neither reply enrolls the caller in event subscriptions or proves notification delivery. See the [daemon JSON-RPC reference](/presets/daemon#methods).
+Span offsets are UTF-8 bytes, start-inclusive and end-exclusive. Return a `CommandOutput` with `content`, `is_error`, and optional non-empty `extra`. These output fields are informational only: they are not event receipts and must not be used to synthesize lifecycle events or other business/UI effects.
 
-Completion is generated from the same grammar and optional candidate sources; no command-specific completer is required. Completion labels and hints use compact Protocol-generated syntax derived from the active grammar, while `/help` expands the complete alternatives with the matched visible spelling; multi-alternative entries put the visible name, aliases when applicable, and summary on one group heading followed by indented full usage alternatives, while single-form commands retain one line. Syntax roles are local presentation metadata and are never serialized as styling or ANSI control bytes in RPC or plain output. `CompletionCandidate::insert_text` is the encoded lexical insertion for its complete token replacement, and `replace_range` uses UTF-8 byte offsets. A candidate may include an optional `cursor_offset`, a relative UTF-8 byte offset into `insert_text` on a valid character boundary, to place the cursor inside its insertion (for example inside empty quotes or brackets) with no trailing space; it is omitted for ordinary end placement. A descriptor may opt into syntax-only raw-remainder completion from a caller-scoped static source keyed by a preceding decoded token: `config_values` for `/config set` keyed by the decoded `path` argument, and `config_paths` for `/config` paths. The static source preserves surrounding raw bytes outside the current atom—quotes, spaces, suffix text, and quoted commas in arrays—never shell-encodes inserted embedded syntax, completes only unambiguous positions, and returns no input echo or actual configured values. Completion does not run handlers or infer candidates from hidden state. TUI-local commands are not registered shared commands and do not appear in daemon `command.list`.
+The shared parser accepts one command line and requires the entire input to match a declared alternative before invoking a handler. It rejects unknown commands, unmatched forms, surplus arguments, and unfinished quotes or escapes.
+
+Command recognition requires the source, after leading Unicode whitespace, to begin with an unquoted and unescaped literal `/` (`PROTO-API-08`). Unicode whitespace outside quotes separates tokens; adjacent unquoted, single-quoted, and double-quoted segments join one token.
+
+Single quotes are literal, an unquoted backslash escapes the next character, and inside double quotes only `\"` and `\\` are decoded (other backslashes are retained). Empty quoted segments form empty tokens.
+
+This is shell-like quoting only: there is no shell execution, variable or command expansion, operator processing, comment syntax, or wildcard matching.
+
+For ordinary shared commands, daemon `command.execute` returns raw `CommandOutput` for a `Query` and `OperationResult<CommandOutput>` for an `Action`; classification is by the parsed command's `kind`, never a command-name whitelist or output inspection. The caller-bound `/config` route returns raw output for reads and previews.
+
+After a confirmable preview reply has fully flushed, the originating connection receives a private `command.confirmation_ready` notification carrying the original preview request ID; the client waits for it, then sends ordinary confirmation input on that connection. No confirmation token is sent over RPC and no subscription is needed.
+
+An admitted mutation returns an operation result with the Loader-issued identity.
+
+`/config reload` is the shared explicit reload action and declares the Protocol reload terminal; the calling ingress transfers its original root operation context unchanged to Loader, which alone publishes reload feedback and completion. `/reload` is not an alias or registered command.
+
+The daemon's separate direct `config.reload` JSON-RPC method remains unchanged. Neither reply enrolls the caller in event subscriptions or proves notification delivery. See the [daemon JSON-RPC reference](/presets/daemon#methods).
+
+Completion is generated from the same grammar and optional candidate sources; no command-specific completer is required.
+
+Completion labels and hints use compact Protocol-generated syntax derived from the active grammar, while `/help` expands the complete alternatives with the matched visible spelling.
+
+Multi-alternative entries put the visible name, aliases when applicable, and summary on one group heading followed by indented full usage alternatives, while single-form commands retain one line.
+
+Syntax roles are local presentation metadata and are never serialized as styling or ANSI control bytes in RPC or plain output. `CompletionCandidate::insert_text` is the encoded lexical insertion for its complete token replacement, and `replace_range` uses UTF-8 byte offsets.
+
+A candidate may include an optional `cursor_offset`, a relative UTF-8 byte offset into `insert_text` on a valid character boundary, to place the cursor inside its insertion (for example inside empty quotes or brackets) with no trailing space; it is omitted for ordinary end placement.
+
+A descriptor may opt into syntax-only raw-remainder completion from a caller-scoped static source keyed by a preceding decoded token: `config_values` for `/config set` keyed by the decoded `path` argument, and `config_paths` for `/config` paths.
+
+The static source preserves surrounding raw bytes outside the current atom—quotes, spaces, suffix text, and quoted commas in arrays—never shell-encodes inserted embedded syntax, completes only unambiguous positions, and returns no input echo or actual configured values.
+
+Completion does not run handlers or infer candidates from hidden state. TUI-local commands are not registered shared commands and do not appear in daemon `command.list`.
 
 ## Command presentations and caller-bound routes
 
-`Presentation` has a `target: PresentationTarget` (`Message` or `Popup`), a static `template: String`, and `quote_blocks: bool`, which defaults to false and is omitted from wire JSON when false. Use `Presentation::message(template)` or `Presentation::popup(template)` to choose the route, `.plain_text()` for an unstyled fallback, and `.push_literal(&str)` to append projected data as inert text. `CommandOutput.presentation` is `Option<Presentation>`; `CommandOutput::presented(presentation: Presentation, is_error: bool) -> Self` derives plain `content` from the presentation. When the field is `None`, serialization omits it and the existing output shape is unchanged.
+`Presentation` has a `target: PresentationTarget` (`Message` or `Popup`), a static `template: String`, and `quote_blocks: bool`, which defaults to false and is omitted from wire JSON when false.
 
-Presentation templates use the shared status-style tags and brace escapes, but have no variable environment: unknown `{names}` remain literal including braces. Inserted data must use `push_literal(&str)` rather than template interpolation. With `quote_blocks = true` on a popup, a sequence of leading Markdown `> ` markers denotes nested quotes; keep the markers in plain content and RPC, and styled clients may render bars. No other Markdown interpretation is implied. A direct command presentation is returned only to its invoking frontend or daemon connection; it is not a public event, generic output hook, session message, or effect receipt.
+Use `Presentation::message(template)` or `Presentation::popup(template)` to choose the route, `.plain_text()` for an unstyled fallback, and `.push_literal(&str)` to append projected data as inert text.
 
-`FrontendPresentationEvent { session_id: SessionId, presentation: Presentation }` is published on `topics::FRONTEND_PRESENTATION` (`frontend.presentation`) for one exact live session scope. The event carries no `content` field and has no global audience. A daemon notification subscription is session-only; its `params` additionally contain `content`, the style-free fallback from `presentation.plain_text()`. Command replies are not forwarded on this topic.
+`CommandOutput.presentation` is `Option<Presentation>`; `CommandOutput::presented(presentation: Presentation, is_error: bool) -> Self` derives plain `content` from the presentation. When the field is `None`, serialization omits it and the existing output shape is unchanged.
 
-Caller-bound handlers use the separate `CommandKind::Caller` route and `CommandRegistry::execute_caller`; ordinary `execute` does not invoke them. A trusted ingress supplies each origin's non-serializable `CommandCaller`; request JSON does not supply identity or continuation state. Apply one `CommandRegistry::view(include_callers: bool)` consistently to help, listing, completion, and preparation. A view that excludes callers also hides their command names and aliases. For `/config` completion, only exact eligible leaves have static owner-provided purpose descriptions; branch stops carry navigation help, and descriptions neither authorize access nor reveal values. For `/config set`, owner-approved static syntax hints supply booleans, paired quotes, explicitly allowed quoted enum choices, and matching array brackets/elements, placing the cursor inside empty pairs via `cursor_offset`; no actual values, callbacks, dynamic schema, dynamically enumerated collection members, or protected entries are suggested. `/config show [path]` accepts one optional trailing separator outside quotes for inspection only, selects verified registered keys by complete decoded path-segment prefix (exact key and all registered descendants), and groups output by TOML parent section. Tables and arrays of tables use unnumbered `<table>` and `<array of tables>` markers followed by nested Markdown blockquotes with full escaped TOML section paths and one `[[path]]` section per table-array element; annotations carry `default`/`apply`/`source` plus `pending` and `origin` when applicable. Declared settings are public by default inside each owner's typed schema; explicit hidden fields/subtrees and unrecognized paths are grouped under `Protected settings` with leaf names as `key = <hidden>` under their TOML parent section and opaque subtrees as their own `[path]` section followed by `<hidden>`, with no hidden counts or child names below an opaque node. Selected command-tainted or unproven inputs and `!command` output are withheld rather than substituted by a default. Visibility is decided solely by the registering owner, never hardcoded by shared code or domain; excluded members never hide public values or reveal their presence, and dynamic members are not enumerated. `/config status` is value-free: only authorized public names and visible counts are listed for pending restart paths, unsaved overlay entries, and saved-but-masked entries, with a generic source-participation hint (`none`, `present`, or `unknown`) and no source name, path, or value.
+Presentation templates use the shared status-style tags and brace escapes, but have no variable environment: unknown `{names}` remain literal including braces. Inserted data must use `push_literal(&str)` rather than template interpolation.
 
-The `topics::SESSION_DELETED` event carries `SessionDeletedEvent { session_id }` on a Reliable root topic and is published only after confirmed stored-data deletion succeeds (`CTR-EVT-02`, `PROTO-API-03`, `AGT-API-09`). It is the deletion signal; a successful command's `extra.deleted_session_id` is informational only. A live `session.closed` reports live closure, not stored deletion: if deletion fails after close, no `session.deleted` follows, while deleting a stored-only session emits no `session.closed`. Consumers must use explicit daemon subscriptions where applicable and must not assume an order across event topics or command replies.
+With `quote_blocks = true` on a popup, a sequence of leading Markdown `> ` markers denotes nested quotes; keep the markers in plain content and RPC, and styled clients may render bars. No other Markdown interpretation is implied.
+
+A direct command presentation is returned only to its invoking frontend or daemon connection; it is not a public event, generic output hook, session message, or effect receipt.
+
+`FrontendPresentationEvent { session_id: SessionId, presentation: Presentation }` is published on `topics::FRONTEND_PRESENTATION` (`frontend.presentation`) for one exact live session scope. The event carries no `content` field and has no global audience.
+
+A daemon notification subscription is session-only; its `params` additionally contain `content`, the style-free fallback from `presentation.plain_text()`. Command replies are not forwarded on this topic.
+
+Caller-bound handlers use the separate `CommandKind::Caller` route and `CommandRegistry::execute_caller`; ordinary `execute` does not invoke them. A trusted ingress supplies each origin's non-serializable `CommandCaller`; request JSON does not supply identity or continuation state.
+
+Apply one `CommandRegistry::view(include_callers: bool)` consistently to help, listing, completion, and preparation. A view that excludes callers also hides their command names and aliases.
+
+For `/config` completion, only exact eligible leaves have static owner-provided purpose descriptions; branch stops carry navigation help, and descriptions neither authorize access nor reveal values.
+
+For `/config set`, owner-approved static syntax hints supply booleans, paired quotes, explicitly allowed quoted enum choices, and matching array brackets/elements, placing the cursor inside empty pairs via `cursor_offset`; no actual values, callbacks, dynamic schema, dynamically enumerated collection members, or protected entries are suggested.
+
+`/config show [path]` accepts one optional trailing separator outside quotes for inspection only, selects verified registered keys by complete decoded path-segment prefix (exact key and all registered descendants), and groups output by TOML parent section.
+
+Tables and arrays of tables use unnumbered `<table>` and `<array of tables>` markers followed by nested Markdown blockquotes with full escaped TOML section paths and one `[[path]]` section per table-array element; annotations carry `default`/`apply`/`source` plus `pending` and `origin` when applicable.
+
+Declared settings are public by default inside each owner's typed schema.
+
+Explicit hidden fields/subtrees and unrecognized paths are grouped under `Protected settings` with leaf names as `key = <hidden>` under their TOML parent section. Opaque subtrees are shown as their own `[path]` section followed by `<hidden>`, with no hidden counts or child names below an opaque node.
+
+Selected command-tainted or unproven inputs and `!command` output are withheld rather than substituted by a default.
+
+Visibility is decided solely by the registering owner, never hardcoded by shared code or domain; excluded members never hide public values or reveal their presence, and dynamic members are not enumerated.
+
+`/config status` is value-free: only authorized public names and visible counts are listed for pending restart paths, unsaved overlay entries, and saved-but-masked entries, with a generic source-participation hint (`none`, `present`, or `unknown`) and no source name, path, or value.
+
+The `topics::SESSION_DELETED` event carries `SessionDeletedEvent { session_id }` on a Reliable root topic and is published only after confirmed stored-data deletion succeeds (`CTR-EVT-02`, `PROTO-API-03`, `AGT-API-09`). It is the deletion signal; a successful command's `extra.deleted_session_id` is informational only.
+
+A live `session.closed` reports live closure, not stored deletion: if deletion fails after close, no `session.deleted` follows, while deleting a stored-only session emits no `session.closed`. Consumers must use explicit daemon subscriptions where applicable and must not assume an order across event topics or command replies.
 
 See the [architecture guide](/developer/architecture) for extension and protocol boundaries and the [configuration overview](/configuration/) for user-editable settings and reload behavior.

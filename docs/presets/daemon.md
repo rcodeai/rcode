@@ -5,7 +5,9 @@ description: Configure and call the rcode-daemon JSON-RPC service.
 
 # `rcode-daemon`
 
-`rcode-daemon` is a headless, multi-session service. Clients send JSON-RPC 2.0 messages over newline-delimited JSON (NDJSON), using loopback TCP by default or another supported transport. The daemon binary has no command-line flags or subcommands; it reads the selected TOML file and environment variables. When turns use an LLM, declare a provider in `[llm_providers]`; setting an API key alone does not register one (see [LLM provider configuration](/configuration/llm-providers)).
+`rcode-daemon` is a headless, multi-session service. Clients send JSON-RPC 2.0 messages over newline-delimited JSON (NDJSON), using loopback TCP by default or another supported transport.
+
+The daemon binary has no command-line flags or subcommands; it reads the selected TOML file and environment variables. When turns use an LLM, declare a provider in `[llm_providers]`; setting an API key alone does not register one (see [LLM provider configuration](/configuration/llm-providers)).
 
 ## Build and run
 
@@ -21,15 +23,27 @@ A direct stock build without local composition remains available:
 cargo run --release --manifest-path rcode/presets/daemon/Cargo.toml
 ```
 
-For `cargo rcode-preset build` and `run`, the default is `--release`; pass `--dev` before `--` for the dev profile (equivalent to Cargo's standard `--profile dev`; artifacts remain under `target/debug`). Explicit Cargo `--release`, `-r`, or `--profile` selections are honored, and combining `--dev` with another profile is rejected. Arguments after `--` are never profile selectors. Direct stock commands do not inject a profile.
+For `cargo rcode-preset build` and `run`, the default is `--release`; pass `--dev` before `--` for the dev profile (equivalent to Cargo's standard `--profile dev`; artifacts remain under `target/debug`).
 
-The default configuration file is `~/.rcode/shared/config.toml` (`$HOME/.rcode/shared/config.toml` on Unix; `%USERPROFILE%\.rcode\shared\config.toml` on Windows). If it is missing and no explicit path selector is set, startup creates the parent directories and a comment-only starter without overwriting an existing file. If home lookup or creation fails, startup logs a warning and continues without a config file using preset/built-in defaults. `RCODE_CONFIG` is the highest-priority selector and overrides the default; a missing file selected explicitly (including via `RCODE__CONFIG_LOADER__PATH` or preset-supplied `config_loader.path`) fails startup rather than being created. See the [configuration overview](/configuration/) for the complete selector order.
+Explicit Cargo `--release`, `-r`, or `--profile` selections are honored, and combining `--dev` with another profile is rejected. Arguments after `--` are never profile selectors. Direct stock commands do not inject a profile.
+
+The default configuration file is `~/.rcode/shared/config.toml` (`$HOME/.rcode/shared/config.toml` on Unix; `%USERPROFILE%\.rcode\shared\config.toml` on Windows). If it is missing and no explicit path selector is set, startup creates the parent directories and a comment-only starter without overwriting an existing file.
+
+If home lookup or creation fails, startup logs a warning and continues without a config file using preset/built-in defaults.
+
+`RCODE_CONFIG` is the highest-priority selector and overrides the default; a missing file selected explicitly (including via `RCODE__CONFIG_LOADER__PATH` or preset-supplied `config_loader.path`) fails startup rather than being created. See the [configuration overview](/configuration/) for the complete selector order.
 
 ## Vault and macOS Keychain
 
-`rcode-daemon` composes `rcode-vault` and replaces its zero-argument factory before engine initialization with `VaultExtension::new(home)`, using the process home (`HOME` on Unix, `USERPROFILE` on Windows). Startup registers the typed `Vault` service and captures the optional `[vault]` configuration without opening files, creating keys, or prompting the credential store. Storage is created or opened only on the first vault operation; if no consumer uses the vault, no database is created. Provider reload does not reinitialize the vault. Existing provider `api_key` configuration is not imported or migrated.
+`rcode-daemon` composes `rcode-vault` and replaces its zero-argument factory before engine initialization with `VaultExtension::new(home)`, using the process home (`HOME` on Unix, `USERPROFILE` on Windows).
 
-All `[vault]` fields are optional, unknown fields and invalid types are rejected, and every field requires a process restart; a reload cannot change the active vault. Paths accept only absolute paths or `~/` paths resolved against the injected home; they are validated lexically before use, and `store_path` and `key_path` must differ. A path change selects a location; it never moves, searches for, or deletes files.
+Startup registers the typed `Vault` service and captures the optional `[vault]` configuration without opening files, creating keys, or prompting the credential store.
+
+Storage is created or opened only on the first vault operation; if no consumer uses the vault, no database is created. Provider reload does not reinitialize the vault. Existing provider `api_key` configuration is not imported or migrated.
+
+All `[vault]` fields are optional, unknown fields and invalid types are rejected, and every field requires a process restart; a reload cannot change the active vault.
+
+Paths accept only absolute paths or `~/` paths resolved against the injected home; they are validated lexically before use, and `store_path` and `key_path` must differ. A path change selects a location; it never moves, searches for, or deletes files.
 
 | Field | Type | Omitted | Meaning |
 | --- | --- | --- | --- |
@@ -44,15 +58,35 @@ store_path = "~/.rcode/local/vault.db"
 key_path = "~/.rcode/local/vault.key"
 ```
 
-In automatic custody (omit `system_storage`), first initialization prefers the noninteractive OS credential service and uses the private key file only when the OS credential backend is confirmed unavailable; locked, denied, cancelled, timed-out, or failed access does not trigger fallback. Automatic custody pins the selected custody mode: later changes in system availability do not migrate it. On the first use of file custody per vault per process, including reopen, automatic mode emits the best-effort `vault.key_file_fallback` global notification warning that copying both files defeats protection. It never exposes paths, credentials, or backend errors.
+In automatic custody (omit `system_storage`), first initialization prefers the noninteractive OS credential service and uses the private key file only when the OS credential backend is confirmed unavailable; locked, denied, cancelled, timed-out, or failed access does not trigger fallback.
+
+Automatic custody pins the selected custody mode: later changes in system availability do not migrate it.
+
+On the first use of file custody per vault per process, including reopen, automatic mode emits the best-effort `vault.key_file_fallback` global notification warning that copying both files defeats protection. It never exposes paths, credentials, or backend errors.
 
 Explicit file custody (`system_storage = false`) is silent: it emits no `vault.key_file_fallback` notification or fallback diagnostic. Explicit system custody (`system_storage = true`) requires the OS credential service and fails closed when it is unavailable instead of falling back to a file.
 
-Only an explicit `system_storage` value that conflicts with existing custody at first use starts a custody migration (`true` for a file-custody vault, or `false` for a system-custody vault). A process already activated in an explicit mode rejects a conflicting change instead of migrating again; restart to apply a changed setting. Migration generates a fresh master key, salt, and destination locator, re-encrypts every record in one durable database commit, verifies destination custody, and then automatically deletes only the matching old OS credential or verified private key file, including directory synchronization. Old data remains authoritative until that commit; an uncertain commit deletes neither key, and interrupted migration is recovered and reconciled before normal access without losing committed data, silently reversing direction, or deleting unrelated or replacement key material. After each completed migration, the vault emits the best-effort `vault.key_migrated` global notification with the same routing and status; it never reports success while cleanup is unresolved. The warning states the migration direction and backup impact: migration does not delete older backups, an earlier database backup can remain readable with a backup or copy of the previous key, and after migrating to file custody a backup containing both `vault.db` and `vault.key` defeats at-rest protection.
+Only an explicit `system_storage` value that conflicts with existing custody at first use starts a custody migration (`true` for a file-custody vault, or `false` for a system-custody vault). A process already activated in an explicit mode rejects a conflicting change instead of migrating again; restart to apply a changed setting.
 
-On macOS, the daemon enables GUI Keychain authorization independently of terminal attachment. Keychain Access may ask to authorize the executable accessing a vault item. Review the named executable's identity and code signature, and authorize only that specific trusted executable; do not widen access to all applications or trust executables automatically. The daemon can display this prompt without an interactive terminal, so a pending authorization can block access in a headless deployment.
+Migration generates a fresh master key, salt, and destination locator, re-encrypts every record in one durable database commit, verifies destination custody, and then automatically deletes only the matching old OS credential or verified private key file, including directory synchronization.
 
-Denied or cancelled access, a locked keychain, or another access failure remains fail-closed: it does not widen the Keychain ACL or trigger file custody. A private key file is permitted only when the OS credential backend is confirmed unavailable in automatic mode or when explicitly selected with `system_storage = false`; denial is not evidence of unavailability. Copying both `vault.db` and `vault.key` defeats protection.
+Old data remains authoritative until that commit; an uncertain commit deletes neither key, and interrupted migration is recovered and reconciled before normal access without losing committed data, silently reversing direction, or deleting unrelated or replacement key material.
+
+After each completed migration, the vault emits the best-effort `vault.key_migrated` global notification with the same routing and status; it never reports success while cleanup is unresolved.
+
+The warning states the migration direction and backup impact:
+
+- migration does not delete older backups;
+- an earlier database backup can remain readable with a backup or copy of the previous key; and
+- after migrating to file custody a backup containing both `vault.db` and `vault.key` defeats at-rest protection.
+
+On macOS, the daemon enables GUI Keychain authorization independently of terminal attachment. Keychain Access may ask to authorize the executable accessing a vault item.
+
+Review the named executable's identity and code signature, and authorize only that specific trusted executable; do not widen access to all applications or trust executables automatically. The daemon can display this prompt without an interactive terminal, so a pending authorization can block access in a headless deployment.
+
+Denied or cancelled access, a locked keychain, or another access failure remains fail-closed: it does not widen the Keychain ACL or trigger file custody.
+
+A private key file is permitted only when the OS credential backend is confirmed unavailable in automatic mode or when explicitly selected with `system_storage = false`; denial is not evidence of unavailability. Copying both `vault.db` and `vault.key` defeats protection.
 
 ## Transports
 
@@ -94,11 +128,15 @@ prompt = "Review the latest activity and summarize anything that needs attention
 enabled = true
 ```
 
-The first prompt is submitted after one full interval; it does not run immediately at startup. When the configured schedule list changes, the daemon stops the old timers and creates timers for the new list. A scheduled prompt targeting an unknown session follows `agent_runtime.auto_create_session` (see [agent runtime configuration](/configuration/agent-runtime)): the default is `false`, so create the session first or explicitly enable automatic session creation.
+The first prompt is submitted after one full interval; it does not run immediately at startup. When the configured schedule list changes, the daemon stops the old timers and creates timers for the new list.
+
+A scheduled prompt targeting an unknown session follows `agent_runtime.auto_create_session` (see [agent runtime configuration](/configuration/agent-runtime)): the default is `false`, so create the session first or explicitly enable automatic session creation.
 
 ## JSON-RPC 2.0 protocol
 
-Every transport uses one JSON object per NDJSON line; batch arrays are unsupported. A request uses `jsonrpc: "2.0"`, a canonical, case-sensitive `method`, optional object `params`, and an optional `id`. IDs may be strings, numbers, or `null`; `id: null` is an ID-bearing request, while an omitted ID is a notification and receives no response. A server notification has a `method` and `params` but no `id`. With `stdio_ndjson`, stdout is reserved exclusively for protocol frames.
+Every transport uses one JSON object per NDJSON line; batch arrays are unsupported. A request uses `jsonrpc: "2.0"`, a canonical, case-sensitive `method`, optional object `params`, and an optional `id`.
+
+IDs may be strings, numbers, or `null`; `id: null` is an ID-bearing request, while an omitted ID is a notification and receives no response. A server notification has a `method` and `params` but no `id`. With `stdio_ndjson`, stdout is reserved exclusively for protocol frames.
 
 Each ID-bearing request is dispatched independently. A pending `turn.submit` does not prevent another request on that connection, including `turn.cancel`; replies may complete out of order and retain their request IDs. The response writer prioritizes replies over best-effort notifications.
 
@@ -134,63 +172,159 @@ Read methods return their listed result shape directly. Business actions return 
 | `status.top.unwatch`, `status.bottom.unwatch` | Required `session_id` (string). | `{ "watching": false }` after removing that bar/session watch. |
 | `config.reload` | None; use `{}` or omit `params`. | Direct reload RPC, unchanged: `OperationResult<{ status: "Applied" \| "Partial" \| "Unchanged", version, pending_paths }>` with the complete sorted pending restart-required paths. The shared `/config reload` command uses the same operation-aware reload facade; `/reload` is not an alias or command. |
 | `command.list` | None; use `{}` or omit `params`. | Shared `CommandSpec` descriptors from the registry for every accepted stream, or `[]` if no registry is registered. Frontend-local commands are omitted. Descriptors carry the grammar and optional argument `syntax_label` fields, never a `usage` field. |
-| `command.complete` | Required `input`; optional `cursor` (UTF-8 byte offset, default input byte length) and `session_id`. | `CompletionResult` or `null`, using the same registry view as listing and execution. For `/config`, completion offers only verified static path metadata plus owner-approved `set` syntax hints (booleans, quotes, quoted enum choices, and array brackets/elements), never actual configured values or dynamically enumerated collection members; a candidate may carry `cursor_offset` to place the cursor inside its insertion. `/model` uses the shared staged provider/model/level projection and cached catalog, without provider I/O. Completion labels and hints use compact grammar-generated syntax with descriptor descriptions and no ANSI styling. |
+| `command.complete` | Required `input`; optional `cursor` (UTF-8 byte offset, default input byte length) and `session_id`. | `CompletionResult` or `null`, using the same registry view as listing and execution.<br>For `/config`, completion offers only verified static path metadata plus owner-approved `set` syntax hints (booleans, quotes, quoted enum choices, and array brackets/elements), never actual configured values or dynamically enumerated collection members; a candidate may carry `cursor_offset` to place the cursor inside its insertion.<br>`/model` uses the shared staged provider/model/level projection and cached catalog, without provider I/O.<br>Completion labels and hints use compact grammar-generated syntax with descriptor descriptions and no ANSI styling. |
 | `command.execute` | Required `input`; optional `session_id`. | `Query` returns raw `CommandOutput`; `Action` returns `OperationResult<CommandOutput>`. Caller-bound `/config` reads and previews return raw output; an admitted mutation or `/config reload` returns an operation result with the exact Loader-issued ID. Confirmation is ordinary command input and uses no client-supplied proof. |
 | `events.subscribe` | Strict event selector described below. | `{ scope, events, source_id? }` acknowledgement after installation; `source_id` is included only when a global selector requests `operation.message`, and identifies this connection. |
 | `events.unsubscribe` | Same strict selector as `events.subscribe`. | `{ scope, events }` acknowledgement after removing the selected routes. |
 
-Action outcomes and owner events are separate channels. A direct action result is returned only for an ID-bearing JSON-RPC request and is not a receipt that any notification was delivered. Each admitted action has one actual owner that publishes one value-free `activity.completed` event at its terminal outcome. The event and any direct result correlate by `operation_id`; neither is synthesized from the other. Ordinary `command.execute` actions without a JSON-RPC `id` still run as notifications, with no direct reply or result lookup. Caller-bound commands such as `/config` require an ID-bearing request; an ID-less caller-bound execution is ignored without editor effects. Read and control methods have no operation ID or activity event.
+Action outcomes and owner events are separate channels. A direct action result is returned only for an ID-bearing JSON-RPC request and is not a receipt that any notification was delivered.
+
+Each admitted action has one actual owner that publishes one value-free `activity.completed` event at its terminal outcome. The event and any direct result correlate by `operation_id`; neither is synthesized from the other.
+
+Ordinary `command.execute` actions without a JSON-RPC `id` still run as notifications, with no direct reply or result lookup. Caller-bound commands such as `/config` require an ID-bearing request; an ID-less caller-bound execution is ignored without editor effects. Read and control methods have no operation ID or activity event.
 
 
-For covered admitted actions (session create/close/delete/model mutation and config reload/editor mutation), the outer owner also makes one safe global `operation.message` attempt, independent of `activity.completed`, the direct result, and business/state events. The summary reports an outcome, not state; only actual owner-published events such as `session.created` or Core `config.*` events establish those facts. The message content omits private input, titles, raw configuration paths/values, model output, raw errors, and credentials (`CTR-EVT-02/03`, `PROTO-API-03/08/12`, `DMN-API-03`).
+For covered admitted actions (session create/close/delete/model mutation and config reload/editor mutation), the outer owner also makes one safe global `operation.message` attempt, independent of `activity.completed`, the direct result, and business/state events.
 
-`turn.submit` stays pending until the actual turn completes and returns that terminal result in its single JSON-RPC response. Do not wait for `session.turn.completed` to construct or confirm the response: event observation and client delivery are independent and best-effort. If explicitly subscribed, a client may separately receive the actual `session.turn.completed` owner event. `turn.retry` returns the same direct terminal result using a fresh turn ID and no new input, and rejects ineligible requests without creating, attaching, queueing, or dispatching work. It is never invoked automatically on startup, checkpoint restore, cancellation, or process loss. Like `/retry` in the CLI, it appends no duplicate user input, replays committed history without re-executing previously dispatched tool calls, and preserves pending mailbox and shared artifact state. Each input-free retry retains trusted provenance to the original input anchor and keeps its own display anchor and metric identity across later attempts, continuation tasks, checkpoints, and replay. Completed or short-circuited turns, iteration-ceiling or retry-budget exhaustion (`agent_runtime.max_retries`), unknown tool outcomes, uncertain descendants, unsafe phases, history mismatches, busy or stored-only sessions, and unverified restore state are rejected before dispatch with a normal action error and no fabricated `session.turn.started` or `session.turn.completed` events. Child conversations are not resumed by a daemon RPC; a turn can continue one with the model's `resume_subagent` tool under the switch rules in [Tool runtime](/configuration/tool-runtime#resuming-a-child). See [Agent runtime](/configuration/agent-runtime#recovery-and-explicit-retry) for the shared safe retry contract. `turn.cancel` returns only whether cancellation was accepted; the original submit resolves to its own terminal result.
+The summary reports an outcome, not state; only actual owner-published events such as `session.created` or Core `config.*` events establish those facts.
+
+The message content omits private input, titles, raw configuration paths/values, model output, raw errors, and credentials (`CTR-EVT-02/03`, `PROTO-API-03/08/12`, `DMN-API-03`).
+
+`turn.submit` stays pending until the actual turn completes and returns that terminal result in its single JSON-RPC response. Do not wait for `session.turn.completed` to construct or confirm the response: event observation and client delivery are independent and best-effort.
+
+If explicitly subscribed, a client may separately receive the actual `session.turn.completed` owner event.
+
+`turn.retry` returns the same direct terminal result using a fresh turn ID and no new input, and rejects ineligible requests without creating, attaching, queueing, or dispatching work. It is never invoked automatically on startup, checkpoint restore, cancellation, or process loss.
+
+Like `/retry` in the CLI, it appends no duplicate user input, replays committed history without re-executing previously dispatched tool calls, and preserves pending mailbox and shared artifact state.
+
+Each input-free retry retains trusted provenance to the original input anchor and keeps its own display anchor and metric identity across later attempts, continuation tasks, checkpoints, and replay.
+
+Retries are rejected before dispatch with a normal action error and no fabricated `session.turn.started` or `session.turn.completed` events for any of these:
+
+- completed or short-circuited turns;
+- iteration-ceiling or retry-budget exhaustion (`agent_runtime.max_retries`);
+- unknown tool outcomes;
+- uncertain descendants;
+- unsafe phases;
+- history mismatches;
+- busy or stored-only sessions; or
+- unverified restore state.
+
+Child conversations are not resumed by a daemon RPC; a turn can continue one with the model's `resume_subagent` tool under the switch rules in [Tool runtime](/configuration/tool-runtime#resuming-a-child). See [Agent runtime](/configuration/agent-runtime#recovery-and-explicit-retry) for the shared safe retry contract.
+
+`turn.cancel` returns only whether cancellation was accepted; the original submit resolves to its own terminal result.
 
 
 #### Model catalog methods
 
-`provider.list` and `model.list` are session-independent Reads of the committed process-local snapshot; neither triggers discovery. Omit `provider` to read all enabled provider instances, or supply one configured provider ID to select it. Catalog states are exactly `loading`, `unsupported`, `failed`, `stale`, `empty`, `manual_only`, and `ready`. Model rows expose only `id` and known optional metadata (`display_name`, `context_window`, `max_output_tokens`, `thinking_levels`, `vision`, and `tool_calling`); absent metadata stays absent.
+`provider.list` and `model.list` are session-independent Reads of the committed process-local snapshot; neither triggers discovery. Omit `provider` to read all enabled provider instances, or supply one configured provider ID to select it.
 
-`model.refresh` is a session-independent Action. It explicitly refreshes the selected provider or all enabled providers when `provider` is omitted, using only adapters that support discovery. Its result contains safe aggregate state/counts, never raw provider errors. Every admitted request has one activity completion and one aggregate `operation.message` with kind `model.catalog.refresh`, including partial or failed outcomes. A read or unsupported provider does not publish `models.updated`; a failed provider result does not publish that provider's update.
+Catalog states are exactly `loading`, `unsupported`, `failed`, `stale`, `empty`, `manual_only`, and `ready`. Model rows expose only `id` and known optional metadata (`display_name`, `context_window`, `max_output_tokens`, `thinking_levels`, `vision`, and `tool_calling`); absent metadata stays absent.
 
-On successful discovery the producer commits the updated snapshot before attempting the global `models.updated` event. For an explicit refresh, that event attempt precedes the single aggregate `operation.message` after selected provider outcomes; failed, cancelled, stale, or superseded results publish no `models.updated`. Clients must explicitly subscribe to either or both global topics, and should reread `model.list` after `models.updated`: notifications are best-effort, have no replay, and carry no model rows or endpoint/credential data. See [LLM provider discovery configuration](/configuration/llm-providers#model-catalog-and-discovery) for automatic discovery and endpoint policy.
+`model.refresh` is a session-independent Action. It explicitly refreshes the selected provider or all enabled providers when `provider` is omitted, using only adapters that support discovery. Its result contains safe aggregate state/counts, never raw provider errors.
+
+Every admitted request has one activity completion and one aggregate `operation.message` with kind `model.catalog.refresh`, including partial or failed outcomes. A read or unsupported provider does not publish `models.updated`; a failed provider result does not publish that provider's update.
+
+On successful discovery the producer commits the updated snapshot before attempting the global `models.updated` event. For an explicit refresh, that event attempt precedes the single aggregate `operation.message` after selected provider outcomes; failed, cancelled, stale, or superseded results publish no `models.updated`.
+
+Clients must explicitly subscribe to either or both global topics, and should reread `model.list` after `models.updated`: notifications are best-effort, have no replay, and carry no model rows or endpoint/credential data.
+
+See [LLM provider discovery configuration](/configuration/llm-providers#model-catalog-and-discovery) for automatic discovery and endpoint policy.
 
 #### Session lifecycle
 
-`session.create` returns the created `SessionMeta` inside its action result. It does not subscribe the connection or replay `session.created`; call `events.subscribe` with the returned `session_id` to receive eligible later events. Since session selectors require an already-live session and have no replay, subscribing after creation cannot recover the earlier `session.created` notification. `session.attach` explicitly reactivates stored data and also does not subscribe. `session.stored.list` is passive discovery; it does not attach or write data.
+`session.create` returns the created `SessionMeta` inside its action result. It does not subscribe the connection or replay `session.created`; call `events.subscribe` with the returned `session_id` to receive eligible later events.
 
-`session.close` closes only a currently live session and never deletes stored history. `session.delete` requires the JSON boolean `confirm: true` and performs confirmed durable deletion. If a live close succeeds but deletion does not, the result is `closed_but_not_deleted`: the actual `session.closed` event may exist, but no `session.deleted` event is emitted. Deleting a stored-only session does not emit `session.closed`. Only successful store deletion authorizes `session.deleted`; command output, a direct result, or an operation ID is not a substitute.
+Since session selectors require an already-live session and have no replay, subscribing after creation cannot recover the earlier `session.created` notification. `session.attach` explicitly reactivates stored data and also does not subscribe. `session.stored.list` is passive discovery; it does not attach or write data.
 
-To observe deletion, install a session selector containing `session.deleted` while that session is live, before closing/deleting it. On close, only this explicitly selected deletion entitlement can remain for that exact session ID, and it can receive only a later actual deletion event. A stored-only target cannot acquire a new live-session subscription; use the direct `session.delete` outcome and `session.stored.list` to resynchronize. `session.deleted` is never globally subscribable.
+`session.close` closes only a currently live session and never deletes stored history. `session.delete` requires the JSON boolean `confirm: true` and performs confirmed durable deletion.
+
+If a live close succeeds but deletion does not, the result is `closed_but_not_deleted`: the actual `session.closed` event may exist, but no `session.deleted` event is emitted. Deleting a stored-only session does not emit `session.closed`.
+
+Only successful store deletion authorizes `session.deleted`; command output, a direct result, or an operation ID is not a substitute.
+
+To observe deletion, install a session selector containing `session.deleted` while that session is live, before closing/deleting it. On close, only this explicitly selected deletion entitlement can remain for that exact session ID, and it can receive only a later actual deletion event.
+
+A stored-only target cannot acquire a new live-session subscription; use the direct `session.delete` outcome and `session.stored.list` to resynchronize. `session.deleted` is never globally subscribable.
 
 #### Read-only subagent inspection
 
-`session.subagents.list` and `session.subagents.view` are explicit `Read` methods for a live session. They do not use a daemon focus: each request names its `session_id`. The list returns `SubagentSummary` rows, including nested children; summaries may carry the registered `title` and optional `created_at`, `resumed_at`, `failed`, and `retryable` values. Timestamps are Unix milliseconds, and absent optional values are omitted from wire JSON. Active execution takes precedence when projecting child status; for inactive children, `failed` comes from the latest authoritative terminal recovery outcome and input-free retry eligibility is reported independently from current recovery evidence. Unknown evidence is omitted rather than guessed, and retry admission always rechecks. The view returns a display-only `SubagentView` with the child summary, visible messages, live activity, turn metrics, and a `truncated` flag. These are direct read results, not `OperationResult`s.
+`session.subagents.list` and `session.subagents.view` are explicit `Read` methods for a live session. They do not use a daemon focus: each request names its `session_id`.
 
-`SubagentView` carries `summary`, `messages`, `live`, `metrics`, and `truncated`. A `SubagentMessage` has `role` and `content`, optional `tool_call_names`, `thinking`, `anchor`, and `presentation`; `presentation` is absent on non-tool messages and is omitted from wire JSON when absent. Live `SubagentActivity` entries are `{"kind": ..., "data": ...}` with `kind` one of `message`, `thinking`, `answer`, `error`, `tool_started`, `tool_chunk`, or `tool_completed`; the three tool kinds may carry the same optional `presentation`, omitted when absent, while the other kinds have no `presentation` field. A `reference` presentation in a child view keeps its typed `{"kind":"subagent","child_agent_id":"..."}` link and never includes a nested child's bridge body in `content` or any chunk; open that linked child only with its own authorized `session.subagents.view` request.
+The list returns `SubagentSummary` rows, including nested children; summaries may carry the registered `title` and optional `created_at`, `resumed_at`, `failed`, and `retryable` values. Timestamps are Unix milliseconds, and absent optional values are omitted from wire JSON.
+
+Active execution takes precedence when projecting child status; for inactive children, `failed` comes from the latest authoritative terminal recovery outcome and input-free retry eligibility is reported independently from current recovery evidence. Unknown evidence is omitted rather than guessed, and retry admission always rechecks.
+
+The view returns a display-only `SubagentView` with the child summary, visible messages, live activity, turn metrics, and a `truncated` flag. These are direct read results, not `OperationResult`s.
+
+`SubagentView` carries `summary`, `messages`, `live`, `metrics`, and `truncated`. A `SubagentMessage` has `role` and `content`, optional `tool_call_names`, `thinking`, `anchor`, and `presentation`; `presentation` is absent on non-tool messages and is omitted from wire JSON when absent.
+
+Live `SubagentActivity` entries are `{"kind": ..., "data": ...}` with `kind` one of `message`, `thinking`, `answer`, `error`, `tool_started`, `tool_chunk`, or `tool_completed`; the three tool kinds may carry the same optional `presentation`, omitted when absent, while the other kinds have no `presentation` field.
+
+A `reference` presentation in a child view keeps its typed `{"kind":"subagent","child_agent_id":"..."}` link and never includes a nested child's bridge body in `content` or any chunk; open that linked child only with its own authorized `session.subagents.view` request.
 
 ```json
 {"jsonrpc":"2.0","id":40,"method":"session.subagents.list","params":{"session_id":"sess-1"}}
 {"jsonrpc":"2.0","id":41,"method":"session.subagents.view","params":{"session_id":"sess-1","child_agent_id":"agent-2"}}
 ```
 
-Both methods are fenced to the same live session incarnation before and after each read. If that session closes or is replaced during the read, or the child is unknown, stale, or unsupported, the request fails with a fixed RPC error rather than attaching to or redirecting to another session. A stored-only session must be explicitly attached with `session.attach` first. These reads do not execute a child, send child input, mutate session state, create an operation ID, or subscribe the connection.
+Both methods are fenced to the same live session incarnation before and after each read. If that session closes or is replaced during the read, or the child is unknown, stale, or unsupported, the request fails with a fixed RPC error rather than attaching to or redirecting to another session.
 
-The returned conversation uses the same user-visible content as the CLI inspector, including inherited parent context and in-flight output. It is a snapshot: explicitly subscribe to `subagent.event` with `events.subscribe` for lifecycle hints, then call `session.subagents.list` or `session.subagents.view` again for a fresh view. Notifications are best-effort and are not a stream of ongoing transcript updates; the read methods do not subscribe or poll.
+A stored-only session must be explicitly attached with `session.attach` first. These reads do not execute a child, send child input, mutate session state, create an operation ID, or subscribe the connection.
+
+The returned conversation uses the same user-visible content as the CLI inspector, including inherited parent context and in-flight output.
+
+It is a snapshot: explicitly subscribe to `subagent.event` with `events.subscribe` for lifecycle hints, then call `session.subagents.list` or `session.subagents.view` again for a fresh view. Notifications are best-effort and are not a stream of ongoing transcript updates; the read methods do not subscribe or poll.
 
 Any peer accepted by the daemon can call these methods and read this user-visible content. The daemon does not authenticate peers or vary access by transport; protect the endpoint as you would the conversations it serves.
 
 #### Tool presentation
 
-`session.tools.list` and `session.tools.view` are private, read-only methods for the exact live session and return direct read results (not `OperationResult`s) (`PROTO-API-13`, `DMN-API-06`). The CLI-local `/tools` command is not a shared daemon command; use these methods for remote reads. The list returns ordered root tool-invocation summaries from live state plus settled history; the view returns one bounded detail. Both recheck the same live session incarnation before delivery. Unknown fields, wrong types, or an out-of-range `limit` are rejected as invalid parameters. A session that closes or is replaced during the read, a stored-only session that has not been attached, an unknown or foreign `execution_id`, a stale or unknown cursor, an offset beyond the body or that splits a UTF-8 code point, or a limit that cannot include the first remaining code point fails closed with a fixed RPC error. A stored-only session must be explicitly attached with `session.attach` first.
+`session.tools.list` and `session.tools.view` are private, read-only methods for the exact live session and return direct read results (not `OperationResult`s) (`PROTO-API-13`, `DMN-API-06`). The CLI-local `/tools` command is not a shared daemon command; use these methods for remote reads.
 
-These reads do not attach, create an operation ID, publish feedback, or subscribe the connection. Results omit tool arguments, arbitrary message metadata, and private provider data. List summaries omit `content`; `next_cursor` is the previous page's final stable execution identity and is `null` when no more rows exist. Detail reads return only the requested UTF-8 byte range in `presentation.content` with `next_offset` when more content remains (`null` when complete); a `reference` presentation never returns the canonical bridge body, and its `child_agent_id` is resolved only through `session.subagents.view`. Historical tool messages without valid presentation metadata use the generic `collapsible` projection with a stable session-local `legacy-…` execution ID; result text is never parsed to infer a name, status, or reference. A failed `collapsible` call keeps its failed status visible in list summaries; its body is not included there and requires an explicit `session.tools.view` read.
+The list returns ordered root tool-invocation summaries from live state plus settled history; the view returns one bounded detail. Both recheck the same live session incarnation before delivery.
 
-Tool presentation updates are published on three session-scoped topics: `tool.presentation.started`, `tool.presentation.updated`, and `tool.presentation.completed`. A notification's `params` is the `ToolPresentation` object itself (no wrapper). Only verified current root-agent snapshots are forwarded; child presentations stay with the child view. These topics require explicit `events.subscribe` with a live-session selector and follow the same incarnation, lineage, cutoff, unsubscribe, bounded best-effort delivery, and no-replay rules as other session events. They are never globally subscribable.
+Unknown fields, wrong types, or an out-of-range `limit` are rejected as invalid parameters. Any of these fails closed with a fixed RPC error:
 
-A `ToolPresentation` has `session_id`, `agent_id`, `turn_id`, `execution_id`, `call_id`, `name`, `title`, `summary`, `is_root`, `truncated`, `revision`, `mode`, `status`, and `references`; optional `parent_execution_id`, `content`, `duration_ms`, and live-only `turn_interval` are omitted when absent. `mode` is `inline`, `collapsible`, `stream`, or `reference`; `status` is `running`, `succeeded`, `failed`, `cancelled`, or `outcome_unknown`; each reference is `{"kind":"subagent","child_agent_id":"..."}`. Revisions increase within one execution; merge by session and execution identity, ignore stale or duplicate revisions, never concatenate replacement snapshots, and treat a terminal snapshot as sealed. Missing started notifications are valid, so call `session.tools.list` or `session.tools.view` to recover after connect, reconnect, or dropped updates. `outcome_unknown` is display-only terminal settlement for interrupted work whose outcome was not observed; it does not create a raw tool completion event or metric.
+- the session closes or is replaced during the read;
+- a stored-only session has not been attached;
+- `execution_id` is unknown or foreign;
+- the cursor is stale or unknown;
+- the offset is beyond the body or splits a UTF-8 code point; or
+- the limit cannot include the first remaining code point.
 
-`turn_interval` is live-only: it appears only on the last ordered execution of a fully settled managed batch and carries that batch's frozen `TurnInterval` (`record_id`, zero-based `index`, optional last `tool_execution_id`, `duration_ms`, `completed_at_ms`, and exclusive `totals`). It is absent on partial batches and never appears in message metadata or replayed history. The durable journal's ordered `intervals` remain the source for replay and post-settlement status reads, while active frozen snapshots serve live `status.turn.get` reads until settlement retires them.
+A stored-only session must be explicitly attached with `session.attach` first.
+
+These reads do not attach, create an operation ID, publish feedback, or subscribe the connection. Results omit tool arguments, arbitrary message metadata, and private provider data.
+
+List summaries omit `content`; `next_cursor` is the previous page's final stable execution identity and is `null` when no more rows exist.
+
+Detail reads return only the requested UTF-8 byte range in `presentation.content` with `next_offset` when more content remains (`null` when complete); a `reference` presentation never returns the canonical bridge body, and its `child_agent_id` is resolved only through `session.subagents.view`.
+
+Historical tool messages without valid presentation metadata use the generic `collapsible` projection with a stable session-local `legacy-…` execution ID; result text is never parsed to infer a name, status, or reference.
+
+A failed `collapsible` call keeps its failed status visible in list summaries; its body is not included there and requires an explicit `session.tools.view` read.
+
+Tool presentation updates are published on three session-scoped topics: `tool.presentation.started`, `tool.presentation.updated`, and `tool.presentation.completed`. A notification's `params` is the `ToolPresentation` object itself (no wrapper).
+
+Only verified current root-agent snapshots are forwarded; child presentations stay with the child view.
+
+These topics require explicit `events.subscribe` with a live-session selector and follow the same incarnation, lineage, cutoff, unsubscribe, bounded best-effort delivery, and no-replay rules as other session events. They are never globally subscribable.
+
+A `ToolPresentation` has `session_id`, `agent_id`, `turn_id`, `execution_id`, `call_id`, `name`, `title`, `summary`, `is_root`, `truncated`, `revision`, `mode`, `status`, and `references`; optional `parent_execution_id`, `content`, `duration_ms`, and live-only `turn_interval` are omitted when absent.
+
+`mode` is `inline`, `collapsible`, `stream`, or `reference`; `status` is `running`, `succeeded`, `failed`, `cancelled`, or `outcome_unknown`; each reference is `{"kind":"subagent","child_agent_id":"..."}`.
+
+Revisions increase within one execution; merge by session and execution identity, ignore stale or duplicate revisions, never concatenate replacement snapshots, and treat a terminal snapshot as sealed.
+
+Missing started notifications are valid, so call `session.tools.list` or `session.tools.view` to recover after connect, reconnect, or dropped updates. `outcome_unknown` is display-only terminal settlement for interrupted work whose outcome was not observed; it does not create a raw tool completion event or metric.
+
+`turn_interval` is live-only: it appears only on the last ordered execution of a fully settled managed batch and carries that batch's frozen `TurnInterval` (`record_id`, zero-based `index`, optional last `tool_execution_id`, `duration_ms`, `completed_at_ms`, and exclusive `totals`).
+
+It is absent on partial batches and never appears in message metadata or replayed history.
+
+The durable journal's ordered `intervals` remain the source for replay and post-settlement status reads, while active frozen snapshots serve live `status.turn.get` reads until settlement retires them.
 
 Raw `tool.event` notifications remain independent and unchanged. Subscribe explicitly to `tool.event` for actual `tool.call.started` and `tool.call.completed` events and separately to the presentation topics for display snapshots; neither subscription implies, suppresses, or replays the other, and list/view reads never subscribe.
 
@@ -223,13 +357,37 @@ Subscribe with a live-session selector for the presentation topics you need. The
 
 #### Shared command RPC details
 
-`command.list` returns grammar-bearing descriptors, not the former coarse `takes_argument` or `arg_kind` metadata. A `CommandSpec` has `name`, a required `summary`, `grammar`, optional `aliases`, and `input_policy` (omitted from JSON when default); it never has a `usage` field. Protocol derives complete usage from the grammar for `/help` and diagnostics, and compact syntax for completion labels and hints; no hand-authored usage string is stored or returned. For multi-alternative `/help` entries, the visible name, aliases when applicable, and summary share one group heading followed by indented full usage alternatives, while single-form commands retain one line. The nonblank summary describes the command name and aliases. `grammar.alternatives` contains complete forms, each with an `arguments` array, optional `options`, and an optional `input_policy` override; absence means inheritance from the command. An argument descriptor has `name`, optional `syntax_label` (a nonempty single-line display spelling for one non-fixed value such as `provider/model:level` or `raw TOML`, falling back to the argument name), `kind`, `cardinality`, and optional `candidate_source`. A `literal` kind is `{"kind":"literal","value":"...","description":"..."}`; a `choice` kind is `{"kind":"choice","values":[{"value":"...","description":"..."}]}`. Each named option includes its canonical `name`, `long` spelling, optional `short` spelling, `description`, `arity`, and `repeatable` flag. Optional `syntax_label` and other absent optional fields are omitted from the wire; RPC descriptors, completion labels, and descriptions contain no ANSI styling or terminal control bytes.
+`command.list` returns grammar-bearing descriptors, not the former coarse `takes_argument` or `arg_kind` metadata. A `CommandSpec` has `name`, a required `summary`, `grammar`, optional `aliases`, and `input_policy` (omitted from JSON when default); it never has a `usage` field.
 
-Every literal (including subcommands and confirmation tokens), individual choice value, named option, and fixed option value needs its own nonblank static description; short and long option spellings share one description. Both command registration paths reject malformed descriptors, duplicate command names or aliases, aliases colliding with canonical command names, and missing, blank, or control-bearing summaries or static descriptions. Contextual and segmented completion sources supply safe descriptions for candidates; undescribed dynamic suggestions are ignored before deduplication. Each intermediate navigation stop has its own navigation description, never an arbitrary descendant's description. These descriptions are display-only and do not affect parsing, ordering, or insertion. For example, this descriptor declares a required session-ID argument with session suggestions:
+Protocol derives complete usage from the grammar for `/help` and diagnostics, and compact syntax for completion labels and hints; no hand-authored usage string is stored or returned.
 
-`input_policy` contains a `history` string and an `echo` boolean; `history` serializes as `"none"`, `"process"`, or `"persistent"`. The default policy is persistent history with echo enabled, and default command policies are omitted from JSON. An omitted alternative policy inherits its command policy; a present alternative policy overrides it. `None` means neither recall nor durable history, `Process` permits volatile recall only, and `Persistent` permits both recall and durable history when available; echo is independent. These optional fields are exposed through the existing `command.list` descriptor, not a new daemon command or JSON-RPC method (`PROTO-API-08`).
+For multi-alternative `/help` entries, the visible name, aliases when applicable, and summary share one group heading followed by indented full usage alternatives, while single-form commands retain one line. The nonblank summary describes the command name and aliases.
 
-When a recognized command has invalid arguments, policy resolution uses the most restrictive history and echo settings across that command and its alternatives. An ambiguous command name combines every matching canonical name or alias; any suppressed echo wins. This metadata does not relax the strict parsing or execution rules of `command.execute`.
+`grammar.alternatives` contains complete forms, each with an `arguments` array, optional `options`, and an optional `input_policy` override; absence means inheritance from the command.
+
+An argument descriptor has `name`, optional `syntax_label` (a nonempty single-line display spelling for one non-fixed value such as `provider/model:level` or `raw TOML`, falling back to the argument name), `kind`, `cardinality`, and optional `candidate_source`.
+
+A `literal` kind is `{"kind":"literal","value":"...","description":"..."}`; a `choice` kind is `{"kind":"choice","values":[{"value":"...","description":"..."}]}`. Each named option includes its canonical `name`, `long` spelling, optional `short` spelling, `description`, `arity`, and `repeatable` flag.
+
+Optional `syntax_label` and other absent optional fields are omitted from the wire; RPC descriptors, completion labels, and descriptions contain no ANSI styling or terminal control bytes.
+
+Every literal (including subcommands and confirmation tokens), individual choice value, named option, and fixed option value needs its own nonblank static description; short and long option spellings share one description.
+
+Both command registration paths reject malformed descriptors, duplicate command names or aliases, aliases colliding with canonical command names, and missing, blank, or control-bearing summaries or static descriptions.
+
+Contextual and segmented completion sources supply safe descriptions for candidates; undescribed dynamic suggestions are ignored before deduplication. Each intermediate navigation stop has its own navigation description, never an arbitrary descendant's description.
+
+These descriptions are display-only and do not affect parsing, ordering, or insertion. For example, this descriptor declares a required session-ID argument with session suggestions:
+
+`input_policy` contains a `history` string and an `echo` boolean; `history` serializes as `"none"`, `"process"`, or `"persistent"`. The default policy is persistent history with echo enabled, and default command policies are omitted from JSON.
+
+An omitted alternative policy inherits its command policy; a present alternative policy overrides it.
+
+`None` means neither recall nor durable history, `Process` permits volatile recall only, and `Persistent` permits both recall and durable history when available; echo is independent. These optional fields are exposed through the existing `command.list` descriptor, not a new daemon command or JSON-RPC method (`PROTO-API-08`).
+
+When a recognized command has invalid arguments, policy resolution uses the most restrictive history and echo settings across that command and its alternatives.
+
+An ambiguous command name combines every matching canonical name or alias; any suppressed echo wins. This metadata does not relax the strict parsing or execution rules of `command.execute`.
 
 ```json
 {
@@ -252,52 +410,183 @@ When a recognized command has invalid arguments, policy resolution uses the most
 }
 ```
 
-Each completion candidate has `insert_text`, `label`, a required nonblank `description`, and `trailing_space`. The description is safe display metadata; completion sources must provide descriptions for their suggestions, and undescribed dynamic suggestions are ignored before deduplication. Intermediate segmented stops use their own navigation descriptions rather than borrowing a descendant's description. `insert_text` is the lexical text for the complete replacement range, including needed quoting or escaping. `replace_range`, when present, is a `[start, end]` pair of UTF-8 byte offsets into the original input, with `start` inclusive and `end` exclusive. A selected completion replaces only its declared range, and an offset inside a UTF-8 character moves back to that character's start. A candidate may instead include an optional `cursor_offset`, a relative UTF-8 byte offset into its `insert_text` on a valid character boundary, to place the cursor inside its insertion (for example inside empty quotes or brackets) with no trailing space; it is omitted for ordinary end placement. For `/config set`, the static `config_values` source keyed by the decoded path argument supplies only owner-approved syntax hints (booleans, paired quotes, quoted enum choices, and matching array forms), preserves surrounding raw bytes outside the current atom including quotes, spaces, suffix text, and quoted commas, and never echoes input or discloses configured values.
+Each completion candidate has `insert_text`, `label`, a required nonblank `description`, and `trailing_space`. The description is safe display metadata; completion sources must provide descriptions for their suggestions, and undescribed dynamic suggestions are ignored before deduplication.
 
-`command.execute` parses the entire input with the same strict grammar used by completion. Unknown commands, unmatched forms, surplus arguments, incomplete quotes or escapes, and malformed command lines fail before a handler runs. The shared lexer provides shell-like quoting only; it does not execute a shell, expand variables or globs, or interpret shell operators. After parsing, the registered command classifies the invocation as `Query` or `Action`; classification is not a command-name whitelist and does not inspect `CommandOutput`. `Query` has no operation ID or activity event. `Action` has one operation ID and its output is nested under `outcome`. `content`, `is_error`, and `extra` are informational only; they never cause lifecycle notifications or other business/UI effects. Plain text may be displayed inertly.
+Intermediate segmented stops use their own navigation descriptions rather than borrowing a descendant's description.
 
-The shared Agent `/new` command is available through `command.execute` on every accepted stream, with its descriptor exposed by the shared command registry. Its descriptor declares an optional title and the optional `--dir <directory>` option (`-d` is its short spelling); the option may appear before or after the optional title. Quote paths containing whitespace. For `/new`, an unquoted standalone `--` ends option parsing, making following option-looking text part of the title. A supplied path must name an existing directory; relative paths use the daemon process working directory, and omission defaults to it. The created `SessionMeta` records the canonical absolute directory; this does not change the daemon's process working directory.
+`insert_text` is the lexical text for the complete replacement range, including needed quoting or escaping. `replace_range`, when present, is a `[start, end]` pair of UTF-8 byte offsets into the original input, with `start` inclusive and `end` exclusive.
+
+A selected completion replaces only its declared range, and an offset inside a UTF-8 character moves back to that character's start.
+
+A candidate may instead include an optional `cursor_offset`, a relative UTF-8 byte offset into its `insert_text` on a valid character boundary, to place the cursor inside its insertion (for example inside empty quotes or brackets) with no trailing space; it is omitted for ordinary end placement.
+
+For `/config set`, the static `config_values` source keyed by the decoded path argument supplies only owner-approved syntax hints (booleans, paired quotes, quoted enum choices, and matching array forms).
+
+It preserves surrounding raw bytes outside the current atom including quotes, spaces, suffix text, and quoted commas, and never echoes input or discloses configured values.
+
+`command.execute` parses the entire input with the same strict grammar used by completion. Unknown commands, unmatched forms, surplus arguments, incomplete quotes or escapes, and malformed command lines fail before a handler runs.
+
+The shared lexer provides shell-like quoting only; it does not execute a shell, expand variables or globs, or interpret shell operators.
+
+After parsing, the registered command classifies the invocation as `Query` or `Action`; classification is not a command-name whitelist and does not inspect `CommandOutput`. `Query` has no operation ID or activity event. `Action` has one operation ID and its output is nested under `outcome`.
+
+`content`, `is_error`, and `extra` are informational only; they never cause lifecycle notifications or other business/UI effects. Plain text may be displayed inertly.
+
+The shared Agent `/new` command is available through `command.execute` on every accepted stream, with its descriptor exposed by the shared command registry. Its descriptor declares an optional title and the optional `--dir <directory>` option (`-d` is its short spelling); the option may appear before or after the optional title.
+
+Quote paths containing whitespace. For `/new`, an unquoted standalone `--` ends option parsing, making following option-looking text part of the title.
+
+A supplied path must name an existing directory; relative paths use the daemon process working directory, and omission defaults to it. The created `SessionMeta` records the canonical absolute directory; this does not change the daemon's process working directory.
 
 `/session` is CLI-local and is not a daemon shared command. Direct session JSON-RPC methods, including `session.close` and `session.delete`, remain the daemon lifecycle interface; slash-command changes do not replace them.
 
 `session.list` retains its existing source selection and result shape. Legacy `status.get` queries registered status providers for its optional `session_id`; it is separate from the typed bar methods.
 
-`session.stored.list` passively discovers stored sessions and returns only `session_id` and a safe `title` (`null` when absent). It does not acquire a session lease, attach a session, create lifecycle events, or write data. Titles have control characters replaced, and a title exposing the full session ID is replaced with an ID-free generic label; tags, metadata, `extra`, and configuration are not returned. `session.attach` is idempotent, reactivates an existing stored session in this daemon process, and returns a safe metadata projection in its action result. It does not create a session or turn, emit `session.created`, or subscribe the connection.
+`session.stored.list` passively discovers stored sessions and returns only `session_id` and a safe `title` (`null` when absent). It does not acquire a session lease, attach a session, create lifecycle events, or write data.
 
-Each `status.<bar>.get` and `status.<bar>.watch` requires an explicit `session_id` for a live session; neither attaches it. `get` selects the current effective `frontend.top_status_bar` or `frontend.status_bar` template and returns only recognized safe values selected by that template. Unsupported or unavailable values are omitted rather than guessed as zero. Data is requested on demand: `background_busy` is included only when selected, summary-backed values trigger a summary read only when selected (and that read may wait for the session journal lease), and `live_session_count` queries active sessions only when selected. Literal, escaped, and unknown tokens do not trigger summary reads. These methods do not create turns, write configuration, or subscribe to conversation events. A watch is connection-local, holds at most 64 distinct `(bar, session_id)` pairs across both bars, and a repeated watch for the same pair is idempotent; active pairs are not evicted. Its acknowledgement is not a snapshot, so call `get` separately. `unwatch` removes only the specified pair and does not require a live target. Private session scope IDs are never included in results, hints, or errors.
+Titles have control characters replaced, and a title exposing the full session ID is replaced with an ID-free generic label; tags, metadata, `extra`, and configuration are not returned.
 
-Every accepted daemon stream has the same method access and semantics, regardless of whether it came from a configured listener or an injected stream. The configured transport controls which streams can be accepted; it is not peer authentication or an authorization check. Any peer that can connect to a listener or drive an injected stream can use the available methods. Expose the daemon only to clients you trust.
+`session.attach` is idempotent, reactivates an existing stored session in this daemon process, and returns a safe metadata projection in its action result. It does not create a session or turn, emit `session.created`, or subscribe the connection.
 
-`turn.metrics.list` reads an explicitly live session's committed journal in append order, including child records. Its strict parameters accept only `session_id`, optional exact `after_record_id`, and optional integer `limit` (default `32`, range `1..=64`). `next_cursor` is present only when more records exist; pass its exact value as `after_record_id` for the next page. Fields are flattened into each record. `total_tokens` is present only when input and output measurements are fully covered and their sum does not overflow. This standalone controller read never attaches or subscribes. A serialized page over 128 KiB, unsupported paging, unknown cursor, non-live target, changed scope, or read failure returns a fixed value-free error; pages are never truncated.
+Each `status.<bar>.get` and `status.<bar>.watch` requires an explicit `session_id` for a live session; neither attaches it.
 
-Each record also preserves its ordered optional `intervals` (missing or empty on legacy data). Each `TurnInterval` carries its exact `record_id`, zero-based `index`, optional last-invocation `tool_execution_id` (absent for the final reply), `duration_ms`, `completed_at_ms`, and exclusive `totals`. Intervals freeze once per fully settled tool batch and once for the final reply, with the shared boundary and duration rules documented under [per-turn footer placeholders](/configuration/frontend#per-turn-footer-placeholders). Whole-execution fields, `totals`, and `total_tokens` remain unchanged; intervals are additive and never summed into them. The journal is the only durable source for these intervals.
+`get` selects the current effective `frontend.top_status_bar` or `frontend.status_bar` template and returns only recognized safe values selected by that template. Unsupported or unavailable values are omitted rather than guessed as zero.
 
-Each record's optional `totals.request_output` contains raw paired request-output totals: `output_tokens`, `duration_ns`, `reported_responses`, and `overflowed`; it is omitted when there are no pairs. Historical `totals.stream_output` retains its existing shape and data, but new observations do not populate it and it is never converted or backfilled into `request_output`.
+Data is requested on demand: `background_busy` is included only when selected, summary-backed values trigger a summary read only when selected (and that read may wait for the session journal lease), and `live_session_count` queries active sessions only when selected. Literal, escaped, and unknown tokens do not trigger summary reads.
 
-`status.turn.get` requires an explicit live `session_id` and exact `record_id`; its strict parameter object accepts only those fields plus optional zero-based `interval_index` and no others. Omitting `interval_index` selects the latest interval; supplying it selects that exact interval. It uses the current effective `frontend.turn_footer` or the shared Protocol default when absent; an explicit empty template disables values, but the requested record must still resolve. It reads one exact same-session interval, preferring a matching active frozen snapshot without lease reacquisition and otherwise the committed journal row, fenced by the same live scope before and after the controller read; it never attaches, reads history, borrows an in-flight lease, or watches. For legacy records without intervals, an omitted `interval_index` projects the whole execution, while an explicit index is unavailable. A missing, unsupported, duplicate/mismatched, malformed-interval, stale-scope, invalid-template, or read-failed record, or a response over 128 KiB, returns a fixed value-free error. Only selected known values are returned as raw numeric strings; `≥` marks a measured lower bound. Labels and units belong in the template. The shared default uses `turn_uncached_input_tokens` for input; `turn_input_tokens` remains an optional custom placeholder for the full input total. See [per-turn footer placeholders](/configuration/frontend#per-turn-footer-placeholders) for value availability, missing-data, legacy, duration, and rate rules.
+These methods do not create turns, write configuration, or subscribe to conversation events.
 
-`status.turn.get` returns values as raw numeric text (for example, `3.1`, without `~`); the shared default template renders `~3.1 tps`. `{turn_output_tokens_per_second}` is obsolete, is not an alias, and is omitted from `values`; custom templates must use `{turn_estimated_output_tokens_per_second}`. Estimated rate, duration, and missing-data behavior follow the selected interval's exclusive totals and paired request timing, with whole-execution fallback only for legacy rows; see [per-turn footer placeholders](/configuration/frontend#per-turn-footer-placeholders).
+A watch is connection-local, holds at most 64 distinct `(bar, session_id)` pairs across both bars, and a repeated watch for the same pair is idempotent; active pairs are not evicted. Its acknowledgement is not a snapshot, so call `get` separately.
+
+`unwatch` removes only the specified pair and does not require a live target. Private session scope IDs are never included in results, hints, or errors.
+
+Every accepted daemon stream has the same method access and semantics, regardless of whether it came from a configured listener or an injected stream. The configured transport controls which streams can be accepted; it is not peer authentication or an authorization check.
+
+Any peer that can connect to a listener or drive an injected stream can use the available methods. Expose the daemon only to clients you trust.
+
+`turn.metrics.list` reads an explicitly live session's committed journal in append order, including child records. Its strict parameters accept only `session_id`, optional exact `after_record_id`, and optional integer `limit` (default `32`, range `1..=64`).
+
+`next_cursor` is present only when more records exist; pass its exact value as `after_record_id` for the next page.
+
+Fields are flattened into each record. `total_tokens` is present only when input and output measurements are fully covered and their sum does not overflow.
+
+This standalone controller read never attaches or subscribes. These cases return a fixed value-free error; pages are never truncated:
+
+- a serialized page over 128 KiB;
+- unsupported paging;
+- an unknown cursor;
+- a non-live target;
+- a changed scope; or
+- a read failure.
+
+Each record also preserves its ordered optional `intervals` (missing or empty on legacy data). Each `TurnInterval` carries its exact `record_id`, zero-based `index`, optional last-invocation `tool_execution_id` (absent for the final reply), `duration_ms`, `completed_at_ms`, and exclusive `totals`.
+
+Intervals freeze once per fully settled tool batch and once for the final reply, with the shared boundary and duration rules documented under [per-turn footer placeholders](/configuration/frontend#per-turn-footer-placeholders).
+
+Whole-execution fields, `totals`, and `total_tokens` remain unchanged; intervals are additive and never summed into them. The journal is the only durable source for these intervals.
+
+Each record's optional `totals.request_output` contains raw paired request-output totals: `output_tokens`, `duration_ns`, `reported_responses`, and `overflowed`; it is omitted when there are no pairs.
+
+Historical `totals.stream_output` retains its existing shape and data, but new observations do not populate it and it is never converted or backfilled into `request_output`.
+
+`status.turn.get` requires an explicit live `session_id` and exact `record_id`; its strict parameter object accepts only those fields plus optional zero-based `interval_index` and no others. Omitting `interval_index` selects the latest interval; supplying it selects that exact interval.
+
+It uses the current effective `frontend.turn_footer` or the shared Protocol default when absent; an explicit empty template disables values, but the requested record must still resolve.
+
+It reads one exact same-session interval, preferring a matching active frozen snapshot without lease reacquisition and otherwise the committed journal row, fenced by the same live scope before and after the controller read; it never attaches, reads history, borrows an in-flight lease, or watches.
+
+For legacy records without intervals, an omitted `interval_index` projects the whole execution, while an explicit index is unavailable.
+
+These conditions return a fixed value-free error:
+
+- a missing, unsupported, duplicate/mismatched, or malformed-interval record;
+- a stale-scope, invalid-template, or read-failed record; or
+- a response over 128 KiB.
+
+Only selected known values are returned as raw numeric strings; `≥` marks a measured lower bound. Labels and units belong in the template.
+
+The shared default uses `turn_uncached_input_tokens` for input; `turn_input_tokens` remains an optional custom placeholder for the full input total. See [per-turn footer placeholders](/configuration/frontend#per-turn-footer-placeholders) for value availability, missing-data, legacy, duration, and rate rules.
+
+`status.turn.get` returns values as raw numeric text (for example, `3.1`, without `~`); the shared default template renders `~3.1 tps`.
+
+`{turn_output_tokens_per_second}` is obsolete, is not an alias, and is omitted from `values`; custom templates must use `{turn_estimated_output_tokens_per_second}`.
+
+Estimated rate, duration, and missing-data behavior follow the selected interval's exclusive totals and paired request timing, with whole-execution fallback only for legacy rows; see [per-turn footer placeholders](/configuration/frontend#per-turn-footer-placeholders).
 
 #### Shared `/config` command and private presentations
 
-`/config` is registered by the optional, shared `rcode-config-command` extension, included in the standard daemon and chatbot presets. It is a caller-bound command, not a new `config.*` editor RPC: use `command.list`, `command.complete`, and `command.execute`. These methods use the same shared registry view for every accepted connection, including configured and injected streams. ID-less caller-bound command requests are ignored without editor effects. A custom composition without this extension has no `/config` command or daemon fallback. The shared command includes `/config reload`; `/reload` is not an alias or command, while the separate direct `config.reload` JSON-RPC method described above remains unchanged. Without the Loader, `/config reload` returns fixed private unavailable feedback.
+`/config` is registered by the optional, shared `rcode-config-command` extension, included in the standard daemon and chatbot presets. It is a caller-bound command, not a new `config.*` editor RPC: use `command.list`, `command.complete`, and `command.execute`.
 
-All accepted streams have the same access; the daemon does not authenticate peers or use connection origin to grant command access. In the standard composition, any accepted caller can edit the process-wide overlay and save the complete accepted batch, including changes made by other callers. Keep configured endpoints and injected streams available only to processes you trust.
+These methods use the same shared registry view for every accepted connection, including configured and injected streams. ID-less caller-bound command requests are ignored without editor effects.
 
-`/config show [path]` selects verified registered keys by complete decoded path-segment prefix and accepts one optional trailing separator outside quotes for inspection only. Declared typed settings are public by default inside each owner's schema; an owner may explicitly hide a named field or an entire subtree. Show output groups rows by TOML parent section with escaped keys and effective values on assignment lines, one blank line after each group heading and between protected TOML sections; tables and arrays of tables use unnumbered `<table>` and `<array of tables>` markers followed by nested Markdown blockquotes (one level per descent) with full escaped TOML section paths and one `[[path]]` section per table-array element in order, while scalar arrays stay inline and empty collections are preserved. Annotations carry `default`, `apply`, and `source`, adding `pending` (the accepted desired value for an admitted restart difference) and `origin` (the next lower supplying layer's value, omitting implicit built-in defaults and absent layers) only in private inspection when applicable. Declared hidden fields/subtrees and unrecognized paths are grouped under `Protected settings`; leaf names are shown as `key = <hidden>` under their TOML parent section and an opaque hidden subtree as its own `[path]` section followed by `<hidden>`, with no hidden counts and no child names below an opaque node; unrecognized keys are listed by name only from the admitted effective snapshot without values or descendants. Withheld or absent values stay withheld or absent, never synthesized. Visibility is decided by the registering owner alone, never hardcoded by the shared configuration layer or a domain-specific rule; for dynamic collections the owner instantiates its schema under independently authorized public identifiers and shows typed members only at the static owner key, without revealing excluded members or letting them affect public values. An excluded provider credential supplied through `!command` does not hide the public `llm_providers.providers` map, while selected public inputs whose own evidence is command-tainted or unproven remain withheld. Secrets, provider headers, opaque subtrees, and unproven rows are withheld; prompt literals are public for private inspection even when personally sensitive, and inspection never executes `!command` or displays command text or results. Status is value-free. `/config status` lists only authorized public names and visible counts for pending restart-required settings, unsaved overlay entries, and saved-but-masked entries, with a fixed notice independent of hidden membership and no expansion of hidden or dynamic names; its source-participation hint is generic (`none`, `present`, or `unknown`) with no source name, path, environment variable name, or value. A confirmable save preview lists every staged path and identifies the masked subset. Private diagnostics may include the canonical field path, affected source category, and actionable reason when known, but never configuration values, `!command` output, or raw underlying errors. If `rcode-config-command` is present without the Loader, it can show only owner-attested built-in defaults; status, editing, saving, and reload are unavailable. There is no raw-snapshot fallback. Completion does not disclose values: exact eligible field leaves carry their owner's static purpose description, branch stops provide navigation help only, dynamic collection members are not enumerated, and `/config set` offers only static syntax hints—booleans, paired quotes, explicitly allowed quoted enum choices, and matching array brackets with element suggestions—whose candidates may carry a relative `cursor_offset` to place the cursor inside the insertion (for example inside empty pairs) without a trailing space.
+A custom composition without this extension has no `/config` command or daemon fallback. The shared command includes `/config reload`; `/reload` is not an alias or command, while the separate direct `config.reload` JSON-RPC method described above remains unchanged. Without the Loader, `/config reload` returns fixed private unavailable feedback.
 
-New executable `!command` values supplied to `/config set` are rejected. Existing executable sources may run again when a `set` or `unset` candidate is built, as well as during startup and reload. Inspection and saving do not run the resolver. Saving writes the overlay to the active selected TOML file but does not reload the process.
+All accepted streams have the same access; the daemon does not authenticate peers or use connection origin to grant command access. In the standard composition, any accepted caller can edit the process-wide overlay and save the complete accepted batch, including changes made by other callers.
 
-Each daemon connection owns separate private command continuation state, which is not serialized. The server uses an internal one-shot generation, never a wire capability. Only a successful confirmable preview can arm it, and only after the entire private preview response has been flushed. The server then sends the originating connection a private, reliable JSON-RPC notification `command.confirmation_ready` with `params.request_id` set to the original preview request's JSON-RPC ID. This is delivery control, not an event or `operation.message`; no subscription is needed. The request ID is correlation only. The client waits for readiness before sending the ordinary confirmation input on that same connection. An `operation_id` returned for an admitted mutation is correlation data, not confirmation authority.
+Keep configured endpoints and injected streams available only to processes you trust.
 
-A direct command reply may contain `CommandOutput.presentation` with `{ "target": "message" | "popup", "template": "...", "quote_blocks": true }`; `quote_blocks` is a boolean defaulting to false and is omitted from serialized JSON when false. With `quote_blocks = true` on a popup, leading Markdown `> ` markers denote nested quotes, remain in plain `content` and RPC, and styled clients may render bars; no other Markdown interpretation is implied. That `content` is the plain-text fallback. The presentation remains a private response to the invoking connection and is not an event or generic output hook. For example, the following schematic `/config status` query response shows the shape with the default `quote_blocks` omitted; angle-bracket text is explanatory, not literal protocol content:
+`/config show [path]` selects verified registered keys by complete decoded path-segment prefix and accepts one optional trailing separator outside quotes for inspection only. Declared typed settings are public by default inside each owner's schema; an owner may explicitly hide a named field or an entire subtree.
+
+Show output groups rows by TOML parent section with escaped keys and effective values on assignment lines, one blank line after each group heading and between protected TOML sections.
+
+Tables and arrays of tables use unnumbered `<table>` and `<array of tables>` markers followed by nested Markdown blockquotes (one level per descent) with full escaped TOML section paths and one `[[path]]` section per table-array element in order, while scalar arrays stay inline and empty collections are preserved.
+
+Annotations carry `default`, `apply`, and `source`, adding `pending` (the accepted desired value for an admitted restart difference) and `origin` (the next lower supplying layer's value, omitting implicit built-in defaults and absent layers) only in private inspection when applicable.
+
+Declared hidden fields/subtrees and unrecognized paths are grouped under `Protected settings`. Leaf names are shown as `key = <hidden>` under their TOML parent section and an opaque hidden subtree as its own `[path]` section followed by `<hidden>`, with no hidden counts and no child names below an opaque node.
+
+Unrecognized keys are listed by name only from the admitted effective snapshot without values or descendants.
+
+Withheld or absent values stay withheld or absent, never synthesized.
+
+Visibility is decided by the registering owner alone, never hardcoded by the shared configuration layer or a domain-specific rule.
+
+For dynamic collections, the owner instantiates its schema under independently authorized public identifiers and shows typed members only at the static owner key, without revealing excluded members or letting them affect public values.
+
+An excluded provider credential supplied through `!command` does not hide the public `llm_providers.providers` map, while selected public inputs whose own evidence is command-tainted or unproven remain withheld.
+
+Secrets, provider headers, opaque subtrees, and unproven rows are withheld; prompt literals are public for private inspection even when personally sensitive, and inspection never executes `!command` or displays command text or results. Status is value-free.
+
+`/config status` lists only authorized public names and visible counts for pending restart-required settings, unsaved overlay entries, and saved-but-masked entries, with a fixed notice independent of hidden membership and no expansion of hidden or dynamic names.
+
+Its source-participation hint is generic (`none`, `present`, or `unknown`) with no source name, path, environment variable name, or value.
+
+A confirmable save preview lists every staged path and identifies the masked subset. Private diagnostics may include the canonical field path, affected source category, and actionable reason when known, but never configuration values, `!command` output, or raw underlying errors.
+
+If `rcode-config-command` is present without the Loader, it can show only owner-attested built-in defaults; status, editing, saving, and reload are unavailable. There is no raw-snapshot fallback.
+
+Completion does not disclose values. Exact eligible field leaves carry their owner's static purpose description, branch stops provide navigation help only, and dynamic collection members are not enumerated.
+
+`/config set` offers only static syntax hints—booleans, paired quotes, explicitly allowed quoted enum choices, and matching array brackets with element suggestions—whose candidates may carry a relative `cursor_offset` to place the cursor inside the insertion (for example inside empty pairs) without a trailing space.
+
+New executable `!command` values supplied to `/config set` are rejected. Existing executable sources may run again when a `set` or `unset` candidate is built, as well as during startup and reload.
+
+Inspection and saving do not run the resolver. Saving writes the overlay to the active selected TOML file but does not reload the process.
+
+Each daemon connection owns separate private command continuation state, which is not serialized. The server uses an internal one-shot generation, never a wire capability.
+
+Only a successful confirmable preview can arm it, and only after the entire private preview response has been flushed. The server then sends the originating connection a private, reliable JSON-RPC notification `command.confirmation_ready` with `params.request_id` set to the original preview request's JSON-RPC ID.
+
+This is delivery control, not an event or `operation.message`; no subscription is needed. The request ID is correlation only. The client waits for readiness before sending the ordinary confirmation input on that same connection.
+
+An `operation_id` returned for an admitted mutation is correlation data, not confirmation authority.
+
+A direct command reply may contain `CommandOutput.presentation` with `{ "target": "message" | "popup", "template": "...", "quote_blocks": true }`; `quote_blocks` is a boolean defaulting to false and is omitted from serialized JSON when false.
+
+With `quote_blocks = true` on a popup, leading Markdown `> ` markers denote nested quotes, remain in plain `content` and RPC, and styled clients may render bars; no other Markdown interpretation is implied.
+
+That `content` is the plain-text fallback. The presentation remains a private response to the invoking connection and is not an event or generic output hook.
+
+For example, the following schematic `/config status` query response shows the shape with the default `quote_blocks` omitted; angle-bracket text is explanatory, not literal protocol content:
 
 ```json
 {"jsonrpc":"2.0","id":20,"method":"command.execute","params":{"input":"/config status"}}
 {"jsonrpc":"2.0","id":20,"result":{"content":"<plain-text status projection>","is_error":false,"presentation":{"target":"popup","template":"<same value-free status in status-style syntax>"}}}
 ```
 
-If `/config save` produces a confirmable warning preview, it has no operation ID. A warning-free save is performed immediately and produces no readiness notification. The example below shows the private exchange on one accepted connection. The content strings are illustrative; each response carries the actual value-free preview or receipt for the current state.
+If `/config save` produces a confirmable warning preview, it has no operation ID. A warning-free save is performed immediately and produces no readiness notification.
+
+The example below shows the private exchange on one accepted connection. The content strings are illustrative; each response carries the actual value-free preview or receipt for the current state.
 
 ```json
 {"jsonrpc":"2.0","id":21,"method":"command.execute","params":{"input":"/config save"}}
@@ -307,7 +596,17 @@ If `/config save` produces a confirmable warning preview, it has no operation ID
 {"jsonrpc":"2.0","id":22,"result":{"operation_id":"op-config-save-1","outcome":{"content":"Configuration saved.","is_error":false,"presentation":{"target":"message","template":"Configuration saved."}}}}
 ```
 
-The client must wait for `command.confirmation_ready` before sending the confirm request; a confirmation received earlier cannot consume a preview that has not yet been armed. A new preview supersedes the caller's previous continuation. Confirmation is bound to the same connection and canonical command, and can be consumed only once. `request_id` is not a secret or proof, and `command.execute` accepts no `preview_id` or other client-supplied confirmation token. Failed preview delivery does not arm a confirmation; failed readiness delivery closes the connection and revokes pending confirmation state. Private preview, status, and diagnostic details are never forwarded through global notifications; global operation messages remain separate safe summaries. The Loader's `config.extension.conflict` and `config.extension.restart_rejected` extension warnings are global `operation.message` notifications; clients must subscribe explicitly to the global notification scope before publication, and warnings are not replayed to later connections. See [operation-message notifications](/configuration/frontend#operation-message-notifications).
+The client must wait for `command.confirmation_ready` before sending the confirm request; a confirmation received earlier cannot consume a preview that has not yet been armed. A new preview supersedes the caller's previous continuation.
+
+Confirmation is bound to the same connection and canonical command, and can be consumed only once. `request_id` is not a secret or proof, and `command.execute` accepts no `preview_id` or other client-supplied confirmation token.
+
+Failed preview delivery does not arm a confirmation; failed readiness delivery closes the connection and revokes pending confirmation state.
+
+Private preview, status, and diagnostic details are never forwarded through global notifications; global operation messages remain separate safe summaries.
+
+The Loader's `config.extension.conflict` and `config.extension.restart_rejected` extension warnings are global `operation.message` notifications; clients must subscribe explicitly to the global notification scope before publication, and warnings are not replayed to later connections.
+
+See [operation-message notifications](/configuration/frontend#operation-message-notifications).
 
 
 
@@ -350,9 +649,19 @@ Request this topic explicitly with `global: true`. This example selects only `op
 {"jsonrpc":"2.0","method":"operation.message","params":{"operation_id":"op-create-1","source_id":"rpc:connection-14","kind":"session.create","status":"succeeded","content":"Created session sess-1"}}
 ```
 
-Each subscribed client receives the same event, including the originating `source_id`; it compares that value locally with its own acknowledgement value if it wants to label its UI. The server does not personalize the event, send an `is_self` field, or use source identity for authorization. Subscription still requires an explicit selector. Delivery is best-effort and has no replay (`CTR-EVT-02/03`, `PROTO-API-03/12`, `DMN-API-03`).
+Each subscribed client receives the same event, including the originating `source_id`; it compares that value locally with its own acknowledgement value if it wants to label its UI. The server does not personalize the event, send an `is_self` field, or use source identity for authorization.
 
-Only in automatic custody, if the vault confirms that the OS credential service is unavailable and uses its private key file, it attempts a best-effort global `operation.message` with kind `vault.key_file_fallback`, status `partial`, source `internal`, no operation ID, and a safe warning that copying both vault files defeats protection. Explicit file custody is silent. After each completed explicit custody migration, the vault attempts the same best-effort global `operation.message` with kind `vault.key_migrated`, status `partial`, source `internal`, no operation ID, and a safe warning stating migration direction and backup implications without paths or secrets. Both notifications are queued until the vault's `run` boundary when produced early. Subscribe explicitly before they occur; the daemon does not replay them to late subscribers.
+Subscription still requires an explicit selector. Delivery is best-effort and has no replay (`CTR-EVT-02/03`, `PROTO-API-03/12`, `DMN-API-03`).
+
+Only in automatic custody, if the vault confirms that the OS credential service is unavailable and uses its private key file, it attempts a best-effort global `operation.message` with kind `vault.key_file_fallback`, status `partial`, source `internal`, and no operation ID.
+
+The warning is safe and states that copying both vault files defeats protection. Explicit file custody is silent.
+
+After each completed explicit custody migration, the vault attempts the same best-effort global `operation.message` with kind `vault.key_migrated`, status `partial`, source `internal`, and no operation ID. Its safe warning states migration direction and backup implications without paths or secrets.
+
+Both notifications are queued until the vault's `run` boundary when produced early.
+
+Subscribe explicitly before they occur; the daemon does not replay them to late subscribers.
 
 **Submit a turn**
 
@@ -406,7 +715,9 @@ The illustrative response assumes the selected provider's adapter supports disco
 {"jsonrpc":"2.0","id":32,"result":{"operation_id":"op-model-refresh-1","outcome":{"providers":[{"provider_id":"team-gateway","state":"ready","model_count":1}]}}}
 ```
 
-To receive catalog and action notifications, explicitly subscribe to both global events before refreshing. A successful provider snapshot is committed before `models.updated` is attempted, and the corresponding aggregate refresh `operation.message` follows the selected providers' successful update publications. These example notifications do not promise delivery or ordering relative to the direct response.
+To receive catalog and action notifications, explicitly subscribe to both global events before refreshing.
+
+A successful provider snapshot is committed before `models.updated` is attempted, and the corresponding aggregate refresh `operation.message` follows the selected providers' successful update publications. These example notifications do not promise delivery or ordering relative to the direct response.
 
 ```json
 {"jsonrpc":"2.0","id":33,"method":"events.subscribe","params":{"global":true,"events":["models.updated","operation.message"]}}
@@ -468,7 +779,9 @@ The default page size is 32. When `next_cursor` is present, send its exact value
 
 **Get a turn footer**
 
-The default `turn_footer` supplies labels and units; pass optional zero-based `interval_index` to select an earlier batch or final interval, or omit it for the latest interval (legacy rows allow only omission). `values` contains numeric strings only, with `≥` for lower bounds. For brevity the metrics example omits the additive `intervals` array; when present, an omitted `interval_index` selects its latest interval:
+The default `turn_footer` supplies labels and units; pass optional zero-based `interval_index` to select an earlier batch or final interval, or omit it for the latest interval (legacy rows allow only omission).
+
+`values` contains numeric strings only, with `≥` for lower bounds. For brevity the metrics example omits the additive `intervals` array; when present, an omitted `interval_index` selects its latest interval:
 
 ```json
 {"jsonrpc":"2.0","id":13,"method":"status.turn.get","params":{"session_id":"sess-1","record_id":"record-1"}}
@@ -477,11 +790,19 @@ The default `turn_footer` supplies labels and units; pass optional zero-based `i
 
 ### Explicit event subscriptions
 
-`events.subscribe` is the only way to enroll a connection for event notifications; `events.unsubscribe` removes that enrollment. Creating or attaching a session, submitting a turn, receiving an operation ID, listing sessions, or installing a status-bar watch never subscribes a connection. There is no creator exception, implicit global enrollment, wildcard, alias, replay, or retained history. Status-bar watch hints are a separate control plane.
+`events.subscribe` is the only way to enroll a connection for event notifications; `events.unsubscribe` removes that enrollment. Creating or attaching a session, submitting a turn, receiving an operation ID, listing sessions, or installing a status-bar watch never subscribes a connection.
 
-Each selector is strict and has exactly one scope and a nonempty `events` array: either `{ "session_id": "<live-id>", "events": [...] }` or `{ "global": true, "events": [...] }`. Names are canonical and case-sensitive. Duplicate or unknown names, unknown fields, malformed arrays, both/neither scope selectors, or `global` other than literal `true` fail with invalid parameters and leave subscriptions unchanged.
+There is no creator exception, implicit global enrollment, wildcard, alias, replay, or retained history. Status-bar watch hints are a separate control plane.
 
-For `events.subscribe`, a session selector requires the target to be live in this daemon; the daemon captures that exact session incarnation and never attaches it. Only observed events newer than the selector's private cutoff and belonging to that same live scope are eligible. When it closes, ordinary session routes retire; only an explicitly installed `session.deleted` entitlement may remain, and only for that ID. A replacement incarnation requires a new live-scope subscription. `events.unsubscribe` is idempotent and does not require the target to remain live. Payload IDs alone never route events.
+Each selector is strict and has exactly one scope and a nonempty `events` array: either `{ "session_id": "<live-id>", "events": [...] }` or `{ "global": true, "events": [...] }`. Names are canonical and case-sensitive.
+
+Duplicate or unknown names, unknown fields, malformed arrays, both/neither scope selectors, or `global` other than literal `true` fail with invalid parameters and leave subscriptions unchanged.
+
+For `events.subscribe`, a session selector requires the target to be live in this daemon; the daemon captures that exact session incarnation and never attaches it. Only observed events newer than the selector's private cutoff and belonging to that same live scope are eligible.
+
+When it closes, ordinary session routes retire; only an explicitly installed `session.deleted` entitlement may remain, and only for that ID. A replacement incarnation requires a new live-scope subscription.
+
+`events.unsubscribe` is idempotent and does not require the target to remain live. Payload IDs alone never route events.
 
 The exact event names accepted by a session selector are:
 
@@ -505,11 +826,19 @@ The notification is eligible only for that exact session-scoped subscription. It
 
 Global event routes receive only actual root-scoped, sessionless events. Session-targeted activity is never promoted to global activity, and `session.deleted`, lifecycle, turn, LLM, tool, and subagent notifications are never global. The wire `activity.completed` payload omits its internal session-routing key.
 
-Each connection can hold at most 64 distinct session IDs across active event selectors and retained deletion entitlements. This is separate from the limit of 64 `(bar, session_id)` status-watch pairs. A global selector can contain at most the seven listed names. Repeating a selector is idempotent; adding new event names establishes fresh cutoffs. A newly installed selector's acknowledgement is enqueued before matching post-cutoff notifications. Unsubscribe is serialized with the writer: any notification already being written finishes before its acknowledgement, and no notification authorized only by that selector is sent after the acknowledgement. Delivery remains best-effort, without replay or cross-topic total ordering.
+Each connection can hold at most 64 distinct session IDs across active event selectors and retained deletion entitlements. This is separate from the limit of 64 `(bar, session_id)` status-watch pairs.
+
+A global selector can contain at most the seven listed names. Repeating a selector is idempotent; adding new event names establishes fresh cutoffs.
+
+A newly installed selector's acknowledgement is enqueued before matching post-cutoff notifications.
+
+Unsubscribe is serialized with the writer: any notification already being written finishes before its acknowledgement, and no notification authorized only by that selector is sent after the acknowledgement. Delivery remains best-effort, without replay or cross-topic total ordering.
 
 ### Server notifications
 
-Every server notification is a JSON-RPC object without an `id`: `{"jsonrpc":"2.0","method":"<name>","params":{...}}`. Except for independent status-bar hints, event notifications are sent only on an explicitly selected, currently authorized route and are projections of actual typed owner events. A direct result, command output, error, receipt, or another event never fabricates one. Operation IDs correlate events; they do not widen subscription access or prove delivery.
+Every server notification is a JSON-RPC object without an `id`: `{"jsonrpc":"2.0","method":"<name>","params":{...}}`. Except for independent status-bar hints, event notifications are sent only on an explicitly selected, currently authorized route and are projections of actual typed owner events.
+
+A direct result, command output, error, receipt, or another event never fabricates one. Operation IDs correlate events; they do not widen subscription access or prove delivery.
 
 | Notification | `params` |
 | --- | --- |
@@ -533,9 +862,13 @@ Every server notification is a JSON-RPC object without an `id`: `{"jsonrpc":"2.0
 | `models.updated` | Exactly `{ provider_id, generation, count }` from a committed catalog snapshot; global selector only. It is a wake-up hint and contains no model rows. |
 | `operation.message` | Exactly `{ operation_id?, source_id, kind, status, content }`; global selector only. `kind` is required; see [operation-message kinds](/configuration/frontend#operation-message-notifications). |
 
-`session.turn.completed` is the real runtime event, not a daemon completion substitute. `turn.call.completed` may arrive for a real accepted non-streaming LLM completion without a preceding `turn.chunk`; no notification is fabricated for a missing call ID or failed call. Raw LLM completion/thinking/error, output-display, mailbox, and tool-batch events are not forwarded. `status.updated` is forwarded only from an actual owner-published status event, not synthesized from lifecycle, configuration, operation results, or command output.
+`session.turn.completed` is the real runtime event, not a daemon completion substitute. `turn.call.completed` may arrive for a real accepted non-streaming LLM completion without a preceding `turn.chunk`; no notification is fabricated for a missing call ID or failed call.
 
-`status.top.updated` and `status.bottom.updated` are separate watch-only hints. A scoped hint contains `{ session_id }` for the watched target; a global refresh hint is `{}`. They contain no values, are best-effort, and authorize no session-event access. Refresh using the matching `status.<bar>.get`; a watch acknowledgement does not include a snapshot. Likewise, refresh stored sessions with `session.stored.list` if a deletion notification may have been missed.
+Raw LLM completion/thinking/error, output-display, mailbox, and tool-batch events are not forwarded. `status.updated` is forwarded only from an actual owner-published status event, not synthesized from lifecycle, configuration, operation results, or command output.
+
+`status.top.updated` and `status.bottom.updated` are separate watch-only hints. A scoped hint contains `{ session_id }` for the watched target; a global refresh hint is `{}`. They contain no values, are best-effort, and authorize no session-event access.
+
+Refresh using the matching `status.<bar>.get`; a watch acknowledgement does not include a snapshot. Likewise, refresh stored sessions with `session.stored.list` if a deletion notification may have been missed.
 
 ### Errors and limits
 
@@ -552,8 +885,14 @@ Error responses use `{"error":{"code":...,"message":"..."}}`. Only a failed admi
 | `-32029` | Request rate limit exceeded. |
 | `-32030` | Request capacity exceeded. |
 
-Every received frame is charged against the per-connection rate limit. Each connection has 64 in-flight dispatch slots; capacity rejection happens before action admission and does not issue an operation ID. A disconnected client does not cancel an admitted action, but its response is discarded with no replay or result lookup.
+Every received frame is charged against the per-connection rate limit. Each connection has 64 in-flight dispatch slots; capacity rejection happens before action admission and does not issue an operation ID.
 
-The hot-reloadable `max_frame_bytes` setting limits incoming frames. Outgoing frames have a fixed 1 MiB limit including the newline. The pending response queue holds at most 64 frames / 8 MiB; the lossy notification queue holds at most 128 frames / 1 MiB. A writer has a one-second per-frame deadline. Notification overflow may drop a notification; an oversized response, full response queue, or write timeout closes the connection without truncation. These delivery limits do not cancel or change the completed owner operation.
+A disconnected client does not cancel an admitted action, but its response is discarded with no replay or result lookup.
+
+The hot-reloadable `max_frame_bytes` setting limits incoming frames. Outgoing frames have a fixed 1 MiB limit including the newline.
+
+The pending response queue holds at most 64 frames / 8 MiB; the lossy notification queue holds at most 128 frames / 1 MiB. A writer has a one-second per-frame deadline.
+
+Notification overflow may drop a notification; an oversized response, full response queue, or write timeout closes the connection without truncation. These delivery limits do not cancel or change the completed owner operation.
 
 See the [presets overview](/presets/) and [lifecycle guide](/guide/lifecycle) for shared startup and checkpoint behavior.
