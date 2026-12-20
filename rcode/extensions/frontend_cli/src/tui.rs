@@ -2518,12 +2518,10 @@ struct ToolExecutionState {
 }
 
 const CHILD_PREVIEW_PART_MAX_BYTES: usize = 512;
-const CHILD_PREVIEW_MAX_TOOL_NAMES: usize = 4;
 const CHILD_PREVIEW_TOOL_NAME_MAX_CHARS: usize = 48;
 const MAX_CHILD_PREVIEWS: usize = 64;
 const MAX_CHILD_PREVIEW_BYTES: usize = 32 * 1024;
 const CHILD_PREVIEW_INDENT: &str = "  ";
-const CHILD_PREVIEW_SEPARATOR: &str = " · ";
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct ChildPreviewKey {
@@ -2564,14 +2562,13 @@ impl ChildPreviewTail {
 
 #[derive(Default)]
 struct ChildPreview {
-    thinking: ChildPreviewTail,
-    answer: ChildPreviewTail,
-    tools: VecDeque<String>,
+    activity: Option<ChildPreviewActivity>,
 }
 
-struct ChildPreviewPart {
-    label: &'static str,
-    content: String,
+enum ChildPreviewActivity {
+    Thinking(ChildPreviewTail),
+    Answer(ChildPreviewTail),
+    Tool(String),
 }
 
 fn child_preview_fit_tail(text: &str, max_width: usize) -> String {
@@ -2599,176 +2596,107 @@ fn child_preview_fit_tail(text: &str, max_width: usize) -> String {
     rendered
 }
 
-fn render_child_preview_parts(
-    parts: &[ChildPreviewPart],
+fn render_child_preview_activity(
+    label: &str,
+    content: &str,
     width: usize,
     indent: &str,
 ) -> Option<String> {
-    if parts.is_empty() {
-        return None;
-    }
-    let separator_width = str_display_width(CHILD_PREVIEW_SEPARATOR);
-    let fixed_width = str_display_width(indent)
-        .saturating_add(parts.iter().map(|part| str_display_width(part.label)).sum::<usize>())
-        .saturating_add(separator_width.saturating_mul(parts.len().saturating_sub(1)));
+    let fixed_width = str_display_width(indent).saturating_add(str_display_width(label));
     let available = width.checked_sub(fixed_width)?;
-    if available < parts.len() {
+    if available == 0 {
         return None;
-    }
-    let desired = parts
-        .iter()
-        .map(|part| str_display_width(&part.content))
-        .collect::<Vec<_>>();
-    let mut budgets = vec![0usize; parts.len()];
-    let mut remaining = available;
-    loop {
-        let active = (0..parts.len())
-            .filter(|&index| budgets[index] < desired[index])
-            .collect::<Vec<_>>();
-        if active.is_empty() || remaining == 0 {
-            break;
-        }
-        let share = remaining / active.len();
-        if share == 0 {
-            for index in active {
-                if remaining == 0 {
-                    break;
-                }
-                if budgets[index] < desired[index] {
-                    budgets[index] += 1;
-                    remaining -= 1;
-                }
-            }
-            break;
-        }
-        let mut progressed = false;
-        for index in active {
-            if remaining == 0 {
-                break;
-            }
-            let room = desired[index].saturating_sub(budgets[index]);
-            if room == 0 {
-                continue;
-            }
-            let grant = room.min(share).min(remaining);
-            if grant == 0 {
-                continue;
-            }
-            budgets[index] += grant;
-            remaining -= grant;
-            progressed = true;
-        }
-        if !progressed {
-            break;
-        }
     }
     let mut rendered = String::from(indent);
-    for (index, part) in parts.iter().enumerate() {
-        if index > 0 {
-            rendered.push_str(CHILD_PREVIEW_SEPARATOR);
-        }
-        rendered.push_str(part.label);
-        rendered.push_str(&child_preview_fit_tail(&part.content, budgets[index]));
-    }
+    rendered.push_str(label);
+    rendered.push_str(&child_preview_fit_tail(content, available));
     Some(rendered)
 }
 
 impl ChildPreview {
     fn append(&mut self, fragment: ChildPreviewFragment<'_>) {
         match fragment {
-            ChildPreviewFragment::Thinking(text) => self.thinking.append(text),
-            ChildPreviewFragment::Answer(text) => self.answer.append(text),
-            ChildPreviewFragment::Tool(name) => self.push_tool(name),
+            ChildPreviewFragment::Thinking(text) => self.append_text(true, text),
+            ChildPreviewFragment::Answer(text) => self.append_text(false, text),
+            ChildPreviewFragment::Tool(name) => self.set_tool(name),
         }
     }
 
-    fn push_tool(&mut self, name: &str) {
-        let Some(name) = crate::display::single_line_display_text(name) else {
+    fn append_text(&mut self, thinking: bool, fragment: &str) {
+        if fragment.is_empty() {
             return;
+        }
+        let same_kind = if thinking {
+            matches!(&self.activity, Some(ChildPreviewActivity::Thinking(_)))
+        } else {
+            matches!(&self.activity, Some(ChildPreviewActivity::Answer(_)))
         };
-        let name = crate::display::truncate_chars(&name, CHILD_PREVIEW_TOOL_NAME_MAX_CHARS);
-        if let Some(index) = self.tools.iter().position(|existing| existing == &name) {
-            self.tools.remove(index);
+        if !same_kind {
+            self.activity = Some(if thinking {
+                ChildPreviewActivity::Thinking(ChildPreviewTail::default())
+            } else {
+                ChildPreviewActivity::Answer(ChildPreviewTail::default())
+            });
         }
-        self.tools.push_back(name);
-        while self.tools.len() > CHILD_PREVIEW_MAX_TOOL_NAMES {
-            self.tools.pop_front();
+        if let Some(ChildPreviewActivity::Thinking(tail))
+        | Some(ChildPreviewActivity::Answer(tail)) = &mut self.activity
+        {
+            tail.append(fragment);
         }
+    }
+
+    fn set_tool(&mut self, name: &str) {
+        self.activity = crate::display::single_line_display_text(name)
+            .map(|name| {
+                crate::display::truncate_chars(&name, CHILD_PREVIEW_TOOL_NAME_MAX_CHARS)
+            })
+            .map(ChildPreviewActivity::Tool);
     }
 
     fn byte_len(&self) -> usize {
-        self.thinking.text.len()
-            + self.answer.text.len()
-            + self.tools.iter().map(String::len).sum::<usize>()
+        match &self.activity {
+            Some(ChildPreviewActivity::Thinking(tail))
+            | Some(ChildPreviewActivity::Answer(tail)) => tail.text.len(),
+            Some(ChildPreviewActivity::Tool(name)) => name.len(),
+            None => 0,
+        }
     }
 
     fn render_row(&self, width: usize, show_thinking: bool) -> Option<String> {
         if width == 0 {
             return None;
         }
-        let mut parts = Vec::new();
-        if show_thinking {
-            if let Some(content) =
-                crate::display::single_line_display_text(&self.thinking.text)
-            {
-                parts.push(ChildPreviewPart {
-                    label: "thinking: ",
-                    content,
-                });
+        let (label, content) = match &self.activity {
+            None => return None,
+            Some(ChildPreviewActivity::Thinking(tail)) => {
+                if !show_thinking {
+                    return None;
+                }
+                (
+                    "thinking: ",
+                    crate::display::single_line_display_text(&tail.text)?,
+                )
             }
-        }
-        if let Some(content) = crate::display::single_line_display_text(&self.answer.text) {
-            parts.push(ChildPreviewPart {
-                label: "answer: ",
-                content,
-            });
-        }
-        if !self.tools.is_empty() {
-            let tools = self
-                .tools
-                .iter()
-                .map(String::as_str)
-                .collect::<Vec<_>>()
-                .join(CHILD_PREVIEW_SEPARATOR);
-            if let Some(content) = crate::display::single_line_display_text(&tools) {
-                parts.push(ChildPreviewPart {
-                    label: "tools: ",
-                    content,
-                });
-            }
-        }
-        if parts.is_empty() {
-            return None;
-        }
+            Some(ChildPreviewActivity::Answer(tail)) => (
+                "answer: ",
+                crate::display::single_line_display_text(&tail.text)?,
+            ),
+            Some(ChildPreviewActivity::Tool(name)) => (
+                "tools: ",
+                crate::display::single_line_display_text(name)?,
+            ),
+        };
         let preferred_indent = if width >= 4 { CHILD_PREVIEW_INDENT } else { "" };
-        if let Some(row) = render_child_preview_parts(&parts, width, preferred_indent) {
+        if let Some(row) = render_child_preview_activity(label, &content, width, preferred_indent)
+        {
             return Some(row);
         }
         if !preferred_indent.is_empty() {
-            if let Some(row) = render_child_preview_parts(&parts, width, "") {
+            if let Some(row) = render_child_preview_activity(label, &content, width, "") {
                 return Some(row);
             }
         }
-        for start in 1..parts.len() {
-            if let Some(row) =
-                render_child_preview_parts(&parts[start..], width, preferred_indent)
-            {
-                return Some(row);
-            }
-            if !preferred_indent.is_empty() {
-                if let Some(row) = render_child_preview_parts(&parts[start..], width, "") {
-                    return Some(row);
-                }
-            }
-        }
-        let mut combined = String::new();
-        for (index, part) in parts.iter().enumerate() {
-            if index > 0 {
-                combined.push_str(CHILD_PREVIEW_SEPARATOR);
-            }
-            combined.push_str(part.label);
-            combined.push_str(&part.content);
-        }
+        let combined = format!("{label}{content}");
         let row = child_preview_fit_tail(&combined, width);
         (!row.is_empty()).then_some(row)
     }
@@ -13759,48 +13687,41 @@ mod tests {
             child_agent_id: child.clone(),
         }];
         assert!(model.write_tool_presentation(Some(&session), &presentation, true));
-        assert!(model.write_child_preview(
-            &session,
-            "exec-preview",
-            &child,
-            ChildPreviewFragment::Thinking("plan alpha\nplan beta\nplan gamma"),
-        ));
-        assert!(model.write_child_preview(
-            &session,
-            "exec-preview",
-            &child,
-            ChildPreviewFragment::Answer("draft one\ndraft two\ndraft three\ndraft four"),
-        ));
-        for tool in ["read_file", "search", "read_file"] {
-            assert!(model.write_child_preview(
-                &session,
-                "exec-preview",
-                &child,
-                ChildPreviewFragment::Tool(tool),
-            ));
-        }
+        let preview_rows = |model: &TuiModel| {
+            transcript_text(model, 200)
+                .into_iter()
+                .filter(|line| {
+                    line.contains("thinking: ")
+                        || line.contains("answer: ")
+                        || line.contains("tools: ")
+                })
+                .collect::<Vec<_>>()
+        };
 
-        let output_lines = transcript_text(&model, 200);
-        let output = output_lines.join("\n");
-        let preview_rows = output_lines
-            .iter()
-            .filter(|line| {
-                line.contains("thinking: ") || line.contains("answer: ") || line.contains("tools: ")
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(preview_rows.len(), 1, "{output_lines:?}");
-        let preview_row = preview_rows[0];
-        assert!(preview_row.contains("thinking: plan alpha plan beta plan gamma"));
-        assert!(preview_row.contains("answer: draft one draft two draft three draft four"));
-        assert!(preview_row.contains("tools: search · read_file"));
-        assert!(!preview_row.contains('\n'));
-        assert!(!preview_row.contains('\t'));
+        assert!(model.write_child_preview(
+            &session,
+            "exec-preview",
+            &child,
+            ChildPreviewFragment::Thinking("plan alpha\n"),
+        ));
+        assert!(model.write_child_preview(
+            &session,
+            "exec-preview",
+            &child,
+            ChildPreviewFragment::Thinking("plan beta\nplan gamma"),
+        ));
+        let rows = preview_rows(&model);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert!(rows[0].contains("thinking: plan alpha plan beta plan gamma"));
+        assert!(!rows[0].contains("answer:"));
+        assert!(!rows[0].contains("tools:"));
+        assert!(!rows[0].contains('\n'));
+        assert!(!rows[0].contains('\t'));
+        let output = transcript_text(&model, 200).join("\n");
         assert!(!output.contains("child-preview-123"));
         assert!(!output.contains("child: "));
         assert!(model.lines.iter().all(|line| {
-            !line.text.contains("draft four")
-                && !line.text.contains("plan gamma")
-                && !line.text.contains("tools: search")
+            !line.text.contains("plan gamma") && !line.text.contains("thinking:")
         }));
         let visual = model.transcript_visual_lines(200);
         let preview_visual_rows = visual
@@ -13820,34 +13741,104 @@ mod tests {
             assert!(span.style.add_modifier.contains(Modifier::DIM));
         }
 
+        assert!(model.write_child_preview(
+            &session,
+            "exec-preview",
+            &child,
+            ChildPreviewFragment::Tool("read_file"),
+        ));
+        let rows = preview_rows(&model);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert!(rows[0].contains("tools: read_file"), "{rows:?}");
+        assert!(!rows[0].contains("thinking:"));
+        assert!(!rows[0].contains("plan gamma"));
+
+        assert!(model.write_child_preview(
+            &session,
+            "exec-preview",
+            &child,
+            ChildPreviewFragment::Tool("search"),
+        ));
+        let rows = preview_rows(&model);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert!(rows[0].contains("tools: search"), "{rows:?}");
+        assert!(!rows[0].contains("read_file"));
+        assert!(!rows[0].contains("thinking:"));
+
+        assert!(model.write_child_preview(
+            &session,
+            "exec-preview",
+            &child,
+            ChildPreviewFragment::Answer("draft one\ndraft two\n"),
+        ));
+        assert!(model.write_child_preview(
+            &session,
+            "exec-preview",
+            &child,
+            ChildPreviewFragment::Answer("draft three\ndraft four"),
+        ));
+        let rows = preview_rows(&model);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert!(rows[0].contains("answer: draft one draft two draft three draft four"));
+        assert!(!rows[0].contains("tools:"));
+        assert!(!rows[0].contains("search"));
+        assert!(!rows[0].contains("plan gamma"));
+
+        assert!(model.write_child_preview(
+            &session,
+            "exec-preview",
+            &child,
+            ChildPreviewFragment::Thinking("next thought\n"),
+        ));
+        assert!(model.write_child_preview(
+            &session,
+            "exec-preview",
+            &child,
+            ChildPreviewFragment::Thinking("recent thought"),
+        ));
+        let rows = preview_rows(&model);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert!(rows[0].contains("thinking: next thought recent thought"));
+        assert!(!rows[0].contains("draft"));
+        assert!(!rows[0].contains("answer:"));
+        assert!(!rows[0].contains("tools:"));
+        assert!(!rows[0].contains("plan gamma"));
+
         model.show_thinking = false;
         model.projection.invalidate();
         let hidden_thinking = transcript_text(&model, 200).join("\n");
+        assert!(preview_rows(&model).is_empty());
+        assert!(hidden_thinking.contains("Launch"));
         assert!(!hidden_thinking.contains("thinking:"));
-        assert!(!hidden_thinking.contains("plan gamma"));
-        assert!(hidden_thinking
-            .contains("answer: draft one draft two draft three draft four"));
-        assert!(hidden_thinking.contains("tools: search · read_file"));
+        assert!(!hidden_thinking.contains("next thought"));
+        assert!(!hidden_thinking.contains("draft"));
+        assert!(!hidden_thinking.contains("answer:"));
+        assert!(!hidden_thinking.contains("tools:"));
 
         model.show_thinking = true;
         model.projection.invalidate();
+        assert!(preview_rows(&model)
+            .iter()
+            .any(|row| row.contains("thinking: next thought recent thought")));
         config.show_tool_output = false;
         model.set_config(&config, &SharedFrontendTemplates::default(), false);
         let hidden_output = transcript_text(&model, 200).join("\n");
         assert!(hidden_output.contains("Launch"));
-        assert!(!hidden_output.contains("draft four"));
-        assert!(!hidden_output.contains("plan gamma"));
+        assert!(preview_rows(&model).is_empty());
+        assert!(!hidden_output.contains("next thought"));
+        assert!(!hidden_output.contains("draft"));
         assert!(!hidden_output.contains("tools:"));
 
         config.show_tool_output = true;
         model.set_config(&config, &SharedFrontendTemplates::default(), false);
         assert!(transcript_text(&model, 200)
             .join("\n")
-            .contains("draft four"));
+            .contains("next thought"));
         assert!(model.clear_child_preview(&session, "exec-preview", &child));
         let cleared = transcript_text(&model, 200).join("\n");
-        assert!(!cleared.contains("draft four"));
-        assert!(!cleared.contains("plan gamma"));
+        assert!(preview_rows(&model).is_empty());
+        assert!(!cleared.contains("next thought"));
+        assert!(!cleared.contains("draft"));
         assert!(cleared.contains("Launch"));
     }
 
@@ -13983,7 +13974,7 @@ mod tests {
             child_agent_id: child.clone(),
         }];
         assert!(model.write_tool_presentation(Some(&session), &presentation, true));
-        let widths = [200usize, 80, 40, 24, 16, 12, 8, 4, 2, 1];
+        let widths = [200usize, 80, 40, 24, 16, 14, 12, 8, 4, 2, 1];
         let base_rows = widths
             .iter()
             .map(|&width| (width, model.transcript_visual_lines(width).len()))
@@ -13994,20 +13985,56 @@ mod tests {
             &child,
             ChildPreviewFragment::Thinking("第一行\n\t第二行    thinking尾"),
         ));
+        let thinking = model
+            .child_previews
+            .values()
+            .next()
+            .expect("thinking preview")
+            .render_row(200, true)
+            .expect("wide thinking row");
+        assert!(thinking.contains("thinking: 第一行 第二行 thinking尾"), "{thinking:?}");
+        assert!(!thinking.contains("answer:"));
+        assert!(!thinking.contains("tools:"));
+        assert!(model.write_child_preview(
+            &session,
+            "exec-mixed",
+            &child,
+            ChildPreviewFragment::Tool("搜索工具"),
+        ));
+        let tool = model
+            .child_previews
+            .values()
+            .next()
+            .expect("tool preview")
+            .render_row(200, true)
+            .expect("wide tool row");
+        assert!(tool.contains("tools: 搜索工具"), "{tool:?}");
+        assert!(!tool.contains("thinking:"));
+        assert!(!tool.contains("第一行"));
+        assert!(model.write_child_preview(
+            &session,
+            "exec-mixed",
+            &child,
+            ChildPreviewFragment::Tool("another_very_long_tool_name"),
+        ));
+        let replaced_tool = model
+            .child_previews
+            .values()
+            .next()
+            .expect("replaced tool preview")
+            .render_row(200, true)
+            .expect("replaced tool row");
+        assert!(
+            replaced_tool.contains("tools: another_very_long_tool_name"),
+            "{replaced_tool:?}"
+        );
+        assert!(!replaced_tool.contains("搜索工具"));
         assert!(model.write_child_preview(
             &session,
             "exec-mixed",
             &child,
             ChildPreviewFragment::Answer("alpha  \n beta\tanswer尾"),
         ));
-        for tool in ["搜索工具", "another_very_long_tool_name", "第三个工具"] {
-            assert!(model.write_child_preview(
-                &session,
-                "exec-mixed",
-                &child,
-                ChildPreviewFragment::Tool(tool),
-            ));
-        }
         let preview = model
             .child_previews
             .values()
@@ -14046,25 +14073,27 @@ mod tests {
             );
         }
         let full = preview.render_row(200, true).expect("wide row");
-        assert!(full.contains("thinking: 第一行 第二行 thinking尾"), "{full:?}");
         assert!(full.contains("answer: alpha beta answer尾"), "{full:?}");
-        assert!(
-            full.contains("tools: 搜索工具 · another_very_long_tool_name · 第三个工具"),
-            "{full:?}"
-        );
+        assert!(!full.contains("thinking:"));
+        assert!(!full.contains("tools:"));
+        assert!(!full.contains("第一行"));
+        assert!(!full.contains("another_very_long_tool_name"));
         assert!(!full.trim_start().contains("  "), "{full:?}");
 
-        let mixed = preview.render_row(40, true).expect("fair narrow row");
-        assert!(str_display_width(&mixed) <= 40, "{mixed:?}");
-        assert!(mixed.contains("thinking: "), "{mixed:?}");
-        assert!(mixed.contains("answer: "), "{mixed:?}");
-        assert!(mixed.contains("tools: "), "{mixed:?}");
-        assert!(mixed.matches('…').count() >= 3, "{mixed:?}");
+        let fits = preview.render_row(40, true).expect("fitting row");
+        assert!(str_display_width(&fits) <= 40, "{fits:?}");
+        assert!(fits.contains("answer: alpha beta answer尾"), "{fits:?}");
 
-        let narrow = preview.render_row(12, true).expect("CJK narrow row");
-        assert!(str_display_width(&narrow) <= 12, "{narrow:?}");
-        assert!(narrow.contains("tools: "), "{narrow:?}");
+        let narrow = preview.render_row(14, true).expect("CJK narrow row");
+        assert!(str_display_width(&narrow) <= 14, "{narrow:?}");
+        assert!(narrow.contains("answer: "), "{narrow:?}");
         assert!(narrow.contains('…'), "{narrow:?}");
+        assert!(narrow.contains('尾'), "{narrow:?}");
+
+        let tighter = preview.render_row(12, true).expect("tighter CJK row");
+        assert!(str_display_width(&tighter) <= 12, "{tighter:?}");
+        assert!(tighter.contains("answer: "), "{tighter:?}");
+        assert!(tighter.contains('…'), "{tighter:?}");
 
         let minimal = preview.render_row(1, true).expect("minimal row");
         assert!(str_display_width(&minimal) <= 1, "{minimal:?}");

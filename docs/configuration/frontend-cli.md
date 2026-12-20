@@ -150,7 +150,7 @@ Each invocation has a stable `execution_id`; updates replace its single TUI row 
 | `inline` | Shows the body directly. |
 | `collapsible` | Shows the summary with the full body accessible on demand. This is the generic default when a tool declares no presentation hints. A failed collapsible call keeps its failed status visible but does not show its body automatically; inspect the execution explicitly to read it. |
 | `stream` | Shows the summary plus a bounded rolling preview of live output (up to 4096 UTF-8 bytes), replaced by the final body when the call completes. |
-| `reference` | Links to typed child detail without repeating its body. Child references resolve only through the private child inspector (`/subagent`); a missing detail remains explicitly unavailable. In the TUI, a running reference may show a subdued, bounded, inert live preview of its linked child's current execution, limited to recent visible thinking, answer text, and tool names and respecting the current thinking and tool visibility settings. |
+| `reference` | Links to typed child detail without repeating its body. Child references resolve only through the private child inspector (`/subagent`); a missing detail remains explicitly unavailable. In the TUI, a running reference may show a subdued, bounded, inert live preview of its linked child's current execution, showing only one latest visible activity—recent thinking, answer text, or a tool name—that replaces the prior one as new activity arrives, and respecting the current thinking and tool visibility settings. |
 
 Statuses are `running`, `succeeded`, `failed`, `cancelled`, and `outcome_unknown`. `outcome_unknown` is a display-only terminal state for interrupted work whose outcome was not observed; it does not fabricate a raw completion event or metric.
 
@@ -171,7 +171,7 @@ A stored tool message without valid presentation metadata uses the same generic 
 
 Only the focused session's root execution text, thinking, and root tool presentations enter the main transcript. Child chunks, child tool rows, and child answer bodies are never appended to the parent; inspect a child separately with `/subagent`.
 
-A running child reference's live preview is transient presentation only. It uses the exact linked child's authoritative session and execution identity, never guesses, inherited history, arguments, or bridge text, and is retired when that execution completes or ownership is lost. It adds no parent messages, persistence, replay, model input, or event payloads; explicit inspection and navigation remain available.
+A running child reference's live preview shows only one latest visible activity at a time, replacing the prior activity as new visible thinking, answer text, or a tool name arrives; it respects the current thinking and tool visibility settings and remains live-only. It is transient presentation only. It uses the exact linked child's authoritative session and execution identity, never guesses, inherited history, arguments, or bridge text, and is retired when that execution completes or ownership is lost. It adds no parent messages, persistence, replay, model input, or event payloads; explicit inspection and navigation remain available.
 
 A child view renders its own tool presentations from typed child metadata and keeps nested `reference` links for explicit follow-up without bridge text.
 

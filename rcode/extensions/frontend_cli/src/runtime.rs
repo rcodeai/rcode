@@ -122,6 +122,8 @@ struct PendingTurnFooterRecord {
 const MAX_CHILD_TERMINAL_CURSORS: usize = 256;
 
 #[cfg(feature = "tui")]
+const MAX_CHILD_PREVIEW_TOOL_EXECUTIONS: usize = 256;
+#[cfg(feature = "tui")]
 const MAX_CHILD_PREVIEW_RECORDS: usize = 256;
 #[cfg(feature = "tui")]
 const MAX_CHILD_LAUNCH_LINKS: usize = 256;
@@ -162,7 +164,8 @@ struct ChildPreviewState {
     answer_streamed: bool,
     answer_stream_tail: String,
     answer_stream_call_id: Option<u64>,
-    last_tool: Option<String>,
+    seen_tool_executions: HashSet<String>,
+    seen_tool_execution_order: VecDeque<String>,
 }
 
 #[cfg(feature = "tui")]
@@ -3468,6 +3471,21 @@ impl Ui {
     }
 
     #[cfg(feature = "tui")]
+    fn remember_child_preview_tool_execution(record: &mut ChildPreviewState, execution_id: &str) {
+        let execution_id = execution_id.to_string();
+        if !record.seen_tool_executions.insert(execution_id.clone()) {
+            return;
+        }
+        record.seen_tool_execution_order.push_back(execution_id);
+        while record.seen_tool_executions.len() > MAX_CHILD_PREVIEW_TOOL_EXECUTIONS {
+            let Some(oldest) = record.seen_tool_execution_order.pop_front() else {
+                break;
+            };
+            record.seen_tool_executions.remove(&oldest);
+        }
+    }
+
+    #[cfg(feature = "tui")]
     async fn forward_child_preview_fragment(
         &mut self,
         session_id: &SessionId,
@@ -3477,6 +3495,7 @@ impl Ui {
         event_id: u64,
         fragment: ChildPreviewFragment<'_>,
         answer_call_id: Option<u64>,
+        tool_execution_id: Option<&str>,
     ) -> CoreResult<()> {
         if !self.surface.supports_status_bar() {
             return Ok(());
@@ -3514,9 +3533,9 @@ impl Ui {
             ) {
                 return Ok(());
             }
-            let duplicate_tool = match &fragment {
-                ChildPreviewFragment::Tool(name) => {
-                    record.last_tool.as_deref() == Some(*name)
+            let duplicate_tool = match (&fragment, tool_execution_id) {
+                (ChildPreviewFragment::Tool(_), Some(execution_id)) => {
+                    record.seen_tool_executions.contains(execution_id)
                 }
                 _ => false,
             };
@@ -3527,8 +3546,10 @@ impl Ui {
         }
         if let Some(record) = self.child_previews.get_mut(&key) {
             match &fragment {
-                ChildPreviewFragment::Tool(name) => {
-                    record.last_tool = Some((*name).to_string());
+                ChildPreviewFragment::Tool(_) => {
+                    if let Some(execution_id) = tool_execution_id {
+                        Self::remember_child_preview_tool_execution(record, execution_id);
+                    }
                 }
                 ChildPreviewFragment::Answer(text) => {
                     record.answer_streamed = true;
@@ -3862,7 +3883,8 @@ impl Ui {
                 answer_streamed: false,
                 answer_stream_tail: String::new(),
                 answer_stream_call_id: None,
-                last_tool: None,
+                seen_tool_executions: HashSet::new(),
+                seen_tool_execution_order: VecDeque::new(),
             },
         );
         self.child_preview_order.push_back(key);
@@ -6024,6 +6046,7 @@ impl Ui {
                             event_id,
                             ChildPreviewFragment::Answer(&payload.delta),
                             payload.llm_call_id,
+                            None,
                         )
                         .await?;
                     }
@@ -6103,6 +6126,7 @@ impl Ui {
                             &scope_lineage,
                             event_id,
                             ChildPreviewFragment::Thinking(&payload.delta),
+                            None,
                             None,
                         )
                         .await?;
@@ -6359,6 +6383,7 @@ impl Ui {
                     if !payload.is_root
                         && payload.status == ToolPresentationStatus::Running
                         && !payload.name.is_empty()
+                        && !payload.execution_id.is_empty()
                     {
                         self.forward_child_preview_fragment(
                             &payload.session_id,
@@ -6368,6 +6393,7 @@ impl Ui {
                             event_id,
                             ChildPreviewFragment::Tool(&payload.name),
                             None,
+                            Some(payload.execution_id.as_str()),
                         )
                         .await?;
                     }
