@@ -96,6 +96,12 @@ fn popup_output(text: impl Into<String>) -> CommandOutput {
     CommandOutput::presented(Presentation::popup(text), false)
 }
 
+fn quoted_popup_output(text: impl Into<String>) -> CommandOutput {
+    let mut presentation = Presentation::popup(text);
+    presentation.quote_blocks = true;
+    CommandOutput::presented(presentation, false)
+}
+
 fn message_output(text: impl Into<String>) -> CommandOutput {
     CommandOutput::presented(Presentation::message(text), false)
 }
@@ -4500,4 +4506,180 @@ async fn cli_api_07_pending_subagent_inspection_stays_modal_and_preserves_shared
     assert_eq!(surface.model.input, "keep this parent draft");
     assert_eq!(surface.model.lines.len(), parent_line_count);
     assert_eq!(surface.model.reading, parent_reading);
+}
+
+#[tokio::test]
+async fn quoted_popup_renders_nested_bars_wraps_and_preserves_body_styles_and_literals() {
+    let config = CliConfig::default();
+    let source = "> > {#FFB86C}界界界界{reset} **literal** \u{1b}[31m\n> single quote\nplain tail > mid";
+    let output = quoted_popup_output(source);
+    let presentation = output.presentation.as_ref().expect("quoted popup presentation");
+    assert!(presentation.quote_blocks);
+    assert_eq!(
+        presentation.plain_text(),
+        "> > 界界界界 **literal** \\u{1b}[31m\n> single quote\nplain tail > mid"
+    );
+    let (mut surface, _sender) = test_surface(&config, 24, 16);
+    surface
+        .write_presentation(None, &output)
+        .await
+        .expect("writes quoted popup presentation");
+    let buffer = surface.terminal.backend().buffer();
+    let rows = buffer_rows(buffer);
+    let nested_rows = rows
+        .iter()
+        .filter(|row| row.starts_with("│ │ "))
+        .collect::<Vec<_>>();
+    assert!(
+        nested_rows.len() >= 2,
+        "nested quote wraps across multiple visual rows: {rows:#?}"
+    );
+    for row in &nested_rows {
+        assert!(
+            str_display_width(row.as_str()) <= 24,
+            "wrapped quote row overflows: {row:?}"
+        );
+    }
+    let compact = nested_rows
+        .iter()
+        .flat_map(|row| row.chars())
+        .filter(|character| !character.is_whitespace() && *character != '│')
+        .collect::<String>();
+    assert!(
+        compact.contains("界界界界**literal**\\u{1B}[31m"),
+        "body keeps text and escaped controls inert: {compact:?}"
+    );
+    assert!(rows.iter().any(|row| row.starts_with("│ single quote")));
+    assert!(rows.iter().any(|row| row.trim() == "plain tail > mid"));
+
+    let nested_row = rows
+        .iter()
+        .position(|row| row.starts_with("│ │ "))
+        .expect("nested quote row in buffer") as u16;
+    let bar = buffer.cell((0, nested_row)).expect("quote bar cell");
+    assert_eq!(bar.symbol(), "│");
+    assert!(bar.modifier.contains(Modifier::DIM));
+    assert_eq!(bar.bg, Color::Reset);
+    assert!(!bar.modifier.contains(Modifier::REVERSED));
+
+    let mut body_style = None;
+    let mut literal_style = None;
+    for y in 0..buffer.area.height {
+        for x in 0..buffer.area.width {
+            let cell = buffer.cell((x, y)).expect("buffer cell");
+            if cell.symbol() == "界" && body_style.is_none() {
+                body_style = Some((cell.fg, cell.modifier));
+            }
+            if cell.symbol() == "*" && literal_style.is_none() {
+                literal_style = Some((cell.fg, cell.modifier));
+            }
+        }
+    }
+    assert_eq!(body_style.expect("quoted body cell").0, Color::Rgb(0xFF, 0xB8, 0x6C));
+    assert!(
+        !literal_style.expect("literal markdown cell").1.contains(Modifier::BOLD),
+        "quoted body Markdown stays inert"
+    );
+}
+
+#[tokio::test]
+async fn quoted_popup_repeats_nested_bars_on_every_wrapped_row_at_narrow_widths() {
+    let source = "> > 界界界界🙂 NESTED-BODY";
+    for width in [20u16, 12, 5] {
+        let config = CliConfig::default();
+        let output = quoted_popup_output(source);
+        let (mut surface, _sender) = test_surface(&config, width, 40);
+        surface
+            .write_presentation(None, &output)
+            .await
+            .expect("writes narrow quoted popup presentation");
+        let buffer = surface.terminal.backend().buffer();
+        let rows = buffer_rows(buffer);
+        let body_rows = rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| row.starts_with('│'))
+            .collect::<Vec<_>>();
+        assert!(body_rows.len() >= 2, "quote wraps at width {width}: {rows:#?}");
+        if width > 5 {
+            assert!(
+                body_rows.iter().all(|(_, row)| row.starts_with("│ │ ")),
+                "nested bars repeat at width {width}: {rows:#?}"
+            );
+        }
+        for (y, row) in &body_rows {
+            assert!(
+                str_display_width(row.as_str()) <= usize::from(width),
+                "quote row overflows at width {width}: {row:?}"
+            );
+            let bar = buffer
+                .cell((0, *y as u16))
+                .expect("quote bar cell is in the buffer");
+            assert!(bar.symbol().starts_with('│'));
+            assert!(bar.modifier.contains(Modifier::DIM));
+            assert_eq!(bar.bg, Color::Reset);
+            assert!(!bar.modifier.contains(Modifier::REVERSED));
+        }
+        let compact = body_rows
+            .iter()
+            .flat_map(|(_, row)| row.chars())
+            .filter(|character| !character.is_whitespace() && *character != '│')
+            .collect::<String>();
+        assert_eq!(
+            compact, "界界界界🙂NESTED-BODY",
+            "body preserved at width {width}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn quoted_popup_prefix_only_rows_keep_shared_ancestor_bars() {
+    let config = CliConfig::default();
+    let source = "> parent = <table>\n> \n> > [parent.child] (effective)\n> > value = 1\n> > \n> > > [parent.child.grand] (effective)\n> > > leaf = true";
+    let output = quoted_popup_output(source);
+    assert_eq!(
+        output
+            .presentation
+            .as_ref()
+            .expect("quoted popup presentation")
+            .plain_text(),
+        source
+    );
+    let (mut surface, _sender) = test_surface(&config, 40, 20);
+    surface
+        .write_presentation(None, &output)
+        .await
+        .expect("writes quoted popup presentation");
+    let rows = draw_rows(&mut surface);
+    assert!(rows.iter().any(|row| row == "│ parent = <table>"));
+    assert!(
+        rows.iter().any(|row| row == "│"),
+        "outer prefix-only separator keeps one bar: {rows:#?}"
+    );
+    assert!(rows.iter().any(|row| row == "│ │ [parent.child] (effective)"));
+    assert!(
+        rows.iter().any(|row| row == "│ │"),
+        "nested prefix-only separator keeps both bars: {rows:#?}"
+    );
+    assert!(rows
+        .iter()
+        .any(|row| row == "│ │ │ [parent.child.grand] (effective)"));
+}
+
+#[tokio::test]
+async fn unmarked_popups_keep_leading_quote_markers_literal() {
+    let config = CliConfig::default();
+    let output = popup_output("> > literal quote\n> still literal");
+    let presentation = output.presentation.as_ref().expect("popup presentation");
+    assert!(!presentation.quote_blocks);
+    assert_eq!(presentation.plain_text(), "> > literal quote\n> still literal");
+    let (mut surface, _sender) = test_surface(&config, 40, 12);
+    surface
+        .write_presentation(None, &output)
+        .await
+        .expect("writes unmarked popup presentation");
+    let rows = draw_rows(&mut surface);
+    assert!(rows.iter().any(|row| row.trim() == "> > literal quote"));
+    assert!(rows.iter().any(|row| row.trim() == "> still literal"));
+    assert!(!rows.iter().any(|row| row.contains('│')));
 }

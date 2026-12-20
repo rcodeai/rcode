@@ -1715,6 +1715,7 @@ enum PrivateFeedbackSource {
 struct PrivateFeedbackRow {
     source: PrivateFeedbackSource,
     range: Range<usize>,
+    quote_prefix_width: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1844,6 +1845,7 @@ struct PrivateFeedback {
     policy: OverlayPolicy,
     layout_dirty: bool,
     pending_anchor: Option<PrivateFeedbackAnchor>,
+    quote_blocks: bool,
 }
 
 impl PrivateFeedback {
@@ -1862,6 +1864,7 @@ impl PrivateFeedback {
             policy,
             layout_dirty: false,
             pending_anchor: None,
+            quote_blocks: false,
         }
     }
 
@@ -1930,12 +1933,14 @@ impl PrivateFeedback {
             requested_anchor = anchor;
             self.rows.clear();
             if !self.output.text.is_empty() {
+                let quote_blocks = self.quote_blocks;
                 self.rows.extend(
-                    wrap_private_text(&self.output.text, width)
+                    wrap_private_text_rows(&self.output.text, width, quote_blocks)
                         .into_iter()
-                        .map(|range| PrivateFeedbackRow {
+                        .map(|row| PrivateFeedbackRow {
                             source: PrivateFeedbackSource::Result,
-                            range,
+                            range: row.range,
+                            quote_prefix_width: row.quote_prefix_width,
                         }),
                 );
             }
@@ -1946,6 +1951,7 @@ impl PrivateFeedback {
                         .map(|range| PrivateFeedbackRow {
                             source: PrivateFeedbackSource::Notice(index),
                             range,
+                            quote_prefix_width: 0,
                         }),
                 );
             }
@@ -2086,26 +2092,85 @@ fn popup_vertical_layout(height: usize, header_rows: usize, footer_rows: usize) 
     }
 }
 
+struct WrappedPrivateTextRow {
+    range: Range<usize>,
+    quote_prefix_width: usize,
+}
+
 fn wrap_private_text(text: &str, max_width: usize) -> Vec<Range<usize>> {
+    wrap_private_text_rows(text, max_width, false)
+        .into_iter()
+        .map(|row| row.range)
+        .collect()
+}
+
+fn leading_presentation_quote_markers(line: &str) -> (usize, usize) {
+    let bytes = line.as_bytes();
+    let mut depth = 0usize;
+    let mut offset = 0usize;
+    while bytes.get(offset) == Some(&b'>') && bytes.get(offset + 1) == Some(&b' ') {
+        depth += 1;
+        offset += 2;
+    }
+    (depth, offset)
+}
+
+fn private_quote_prefix_layout(depth: usize, body: &str, max_width: usize) -> (usize, usize) {
+    if depth == 0 {
+        return (0, max_width);
+    }
+    let body_min_width = if body.is_empty() {
+        0
+    } else if body.chars().any(|character| char_display_width(character) > 1) {
+        2
+    } else {
+        1
+    };
+    let max_prefix_width = max_width.saturating_sub(body_min_width);
+    let quote_prefix_width = depth.saturating_mul(2).min(max_prefix_width);
+    let content_width = max_width.saturating_sub(quote_prefix_width).max(1);
+    (quote_prefix_width, content_width)
+}
+
+fn wrap_private_text_rows(
+    text: &str,
+    max_width: usize,
+    quote_blocks: bool,
+) -> Vec<WrappedPrivateTextRow> {
     let max_width = max_width.max(1);
     let mut rows = Vec::new();
     let mut line_start = 0;
 
     for line in text.split('\n') {
+        let (quote_depth, body_start) = if quote_blocks {
+            leading_presentation_quote_markers(line)
+        } else {
+            (0, 0)
+        };
+        let body = &line[body_start..];
+        let (quote_prefix_width, content_width) =
+            private_quote_prefix_layout(quote_depth, body, max_width);
         let mut row_start = 0;
         let mut offset = 0;
         let mut width = 0usize;
-        for grapheme in Line::raw(line).styled_graphemes(Style::default()) {
+        for grapheme in Line::raw(body).styled_graphemes(Style::default()) {
             let grapheme_width = str_display_width(grapheme.symbol);
-            if offset > row_start && width.saturating_add(grapheme_width) > max_width {
-                rows.push(line_start + row_start..line_start + offset);
+            if offset > row_start && width.saturating_add(grapheme_width) > content_width {
+                rows.push(WrappedPrivateTextRow {
+                    range: line_start + body_start + row_start
+                        ..line_start + body_start + offset,
+                    quote_prefix_width,
+                });
                 row_start = offset;
                 width = 0;
             }
             width = width.saturating_add(grapheme_width);
             offset += grapheme.symbol.len();
         }
-        rows.push(line_start + row_start..line_start + line.len());
+        rows.push(WrappedPrivateTextRow {
+            range: line_start + body_start + row_start..line_start + line.len(),
+            quote_prefix_width,
+        });
         line_start += line.len() + 1;
     }
 
@@ -2113,8 +2178,23 @@ fn wrap_private_text(text: &str, max_width: usize) -> Vec<Range<usize>> {
 }
 
 
-fn private_feedback_line<'a>(output: &'a StyledText, row: &Range<usize>) -> Line<'a> {
-    styled_text_range_line(output, row)
+fn private_feedback_line<'a>(output: &'a StyledText, range: &Range<usize>) -> Line<'a> {
+    styled_text_range_line(output, range)
+}
+
+fn private_feedback_row_line<'a>(output: &'a StyledText, row: &PrivateFeedbackRow) -> Line<'a> {
+    let mut line = private_feedback_line(output, &row.range);
+    if row.quote_prefix_width > 0 {
+        let mut prefix = "│ ".repeat(row.quote_prefix_width / 2);
+        if row.quote_prefix_width % 2 == 1 {
+            prefix.push('│');
+        }
+        line.spans.insert(
+            0,
+            Span::styled(prefix, Style::default().add_modifier(Modifier::DIM)),
+        );
+    }
+    line
 }
 
 
@@ -6713,7 +6793,18 @@ impl TuiModel {
     }
 
     fn set_presentation_feedback(&mut self, output: StyledText) {
+        self.set_presentation_feedback_with_quote_blocks(output, false);
+    }
+
+    fn set_presentation_feedback_with_quote_blocks(
+        &mut self,
+        output: StyledText,
+        quote_blocks: bool,
+    ) {
         self.show_overlay(output, OverlayPolicy::other_input());
+        if let Some(feedback) = self.private_feedback.as_mut() {
+            feedback.quote_blocks = quote_blocks;
+        }
     }
 
     fn show_overlay(&mut self, output: StyledText, policy: OverlayPolicy) {
@@ -7506,7 +7597,7 @@ impl TuiModel {
                                 &feedback.notices[index].output
                             }
                         };
-                        private_feedback_line(output, &row.range)
+                        private_feedback_row_line(output, row)
                     })
                     .collect::<Vec<_>>();
                 frame.render_widget(Paragraph::new(visible), body_area);
@@ -8334,8 +8425,10 @@ impl<B: Backend + Send> Surface for TuiSurface<B> {
                 }) {
                     return Ok(());
                 }
-                self.model
-                    .set_presentation_feedback(parse_presentation(&presentation.template));
+                self.model.set_presentation_feedback_with_quote_blocks(
+                    parse_presentation(&presentation.template),
+                    presentation.quote_blocks,
+                );
                 self.draw()
             }
         }

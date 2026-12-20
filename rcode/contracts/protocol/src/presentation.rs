@@ -19,6 +19,12 @@ pub enum PresentationTarget {
 pub struct Presentation {
     pub target: PresentationTarget,
     pub template: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub quote_blocks: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl Presentation {
@@ -27,6 +33,7 @@ impl Presentation {
         Self {
             target: PresentationTarget::Message,
             template: template.into(),
+            quote_blocks: false,
         }
     }
 
@@ -35,6 +42,7 @@ impl Presentation {
         Self {
             target: PresentationTarget::Popup,
             template: template.into(),
+            quote_blocks: false,
         }
     }
 
@@ -200,5 +208,28 @@ mod tests {
             serde_json::to_value(PresentationTarget::Popup).expect("serialize target"),
             serde_json::json!("popup")
         );
+    }
+
+    #[test]
+    fn quote_blocks_defaults_false_and_is_omitted_unless_enabled() {
+        let message = Presentation::message("plain");
+        let popup = Presentation::popup("> quoted");
+        assert!(!message.quote_blocks);
+        assert!(!popup.quote_blocks);
+        assert_eq!(
+            serde_json::to_value(&popup).expect("serialize popup"),
+            serde_json::json!({"target": "popup", "template": "> quoted"})
+        );
+        let encoded = serde_json::to_value(Presentation {
+            quote_blocks: true,
+            ..Presentation::popup("> quoted")
+        })
+        .expect("serialize opted-in popup");
+        assert_eq!(encoded["quote_blocks"], serde_json::json!(true));
+        let decoded: Presentation =
+            serde_json::from_value(serde_json::json!({"target": "popup", "template": "> quoted"}))
+                .expect("decode legacy popup");
+        assert!(!decoded.quote_blocks);
+        assert_eq!(decoded.plain_text(), "> quoted");
     }
 }
