@@ -511,6 +511,15 @@ mod tests {
         assert_eq!(first.totals.output_tokens.known_sum, 4);
         assert_eq!(first.totals.uncached_input_tokens.known_sum, 7);
         assert!(first.totals.request_output.is_some());
+        let first_cache = first
+            .totals
+            .cache_usage
+            .as_ref()
+            .expect("paired cache usage for the first interval");
+        assert_eq!(first_cache.input_tokens, 10);
+        assert_eq!(first_cache.cache_read_input_tokens, 3);
+        assert_eq!(first_cache.reported_responses, 1);
+        assert!(!first_cache.overflowed);
 
         metrics.observe_provider_with_request_output(provider_measurements(5, 2), None);
         metrics.observe_tools(&[tool_result("c3", false)]);
@@ -525,6 +534,15 @@ mod tests {
         assert_eq!(second.totals.output_tokens.known_sum, 2);
         assert_eq!(second.totals.uncached_input_tokens.known_sum, 5);
         assert!(second.totals.request_output.is_none());
+        let second_cache = second
+            .totals
+            .cache_usage
+            .as_ref()
+            .expect("paired cache usage for the second interval");
+        assert_eq!(second_cache.input_tokens, 5);
+        assert_eq!(second_cache.cache_read_input_tokens, 0);
+        assert_eq!(second_cache.reported_responses, 1);
+        assert!(!second_cache.overflowed);
 
         let record = metrics
             .record(TurnCompletionStatus::Completed)
@@ -535,6 +553,15 @@ mod tests {
         assert_eq!(record.totals.input_tokens.known_sum, 15);
         assert_eq!(record.totals.output_tokens.known_sum, 6);
         assert_eq!(record.totals.uncached_input_tokens.known_sum, 12);
+        let record_cache = record
+            .totals
+            .cache_usage
+            .as_ref()
+            .expect("paired cache usage survives across intervals");
+        assert_eq!(record_cache.input_tokens, 15);
+        assert_eq!(record_cache.cache_read_input_tokens, 3);
+        assert_eq!(record_cache.reported_responses, 2);
+        assert!(!record_cache.overflowed);
         let request_output = record
             .totals
             .request_output

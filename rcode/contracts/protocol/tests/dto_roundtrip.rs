@@ -2467,6 +2467,657 @@ fn turn_metrics_request_output_serde_is_additive_and_legacy_stream_output_stays_
 }
 
 #[test]
+fn turn_metrics_track_paired_cache_usage_with_mixed_partial_invalid_and_zero_responses() {
+    let mut totals = TurnMetricsTotals::default();
+    totals.observe_provider(TokenMeasurements {
+        input_tokens: Some(10),
+        cache_read_input_tokens: Some(4),
+        ..TokenMeasurements::default()
+    });
+    totals.observe_provider(TokenMeasurements {
+        input_tokens: Some(0),
+        cache_read_input_tokens: Some(0),
+        ..TokenMeasurements::default()
+    });
+    totals.observe_provider(TokenMeasurements {
+        input_tokens: None,
+        cache_read_input_tokens: Some(2),
+        ..TokenMeasurements::default()
+    });
+    totals.observe_provider(TokenMeasurements {
+        input_tokens: Some(5),
+        cache_read_input_tokens: None,
+        ..TokenMeasurements::default()
+    });
+    totals.observe_provider(TokenMeasurements {
+        input_tokens: Some(3),
+        cache_read_input_tokens: Some(7),
+        ..TokenMeasurements::default()
+    });
+    totals.observe_provider(TokenMeasurements {
+        input_tokens: Some(20),
+        cache_read_input_tokens: Some(20),
+        ..TokenMeasurements::default()
+    });
+
+    assert_eq!(totals.completed_responses, 6);
+    assert_eq!(totals.input_tokens, metric_count(38, 5, false));
+    assert_eq!(totals.cache_read_input_tokens, metric_count(33, 5, false));
+    assert_eq!(totals.uncached_input_tokens, metric_count(6, 3, false));
+    assert_eq!(
+        totals.cache_usage,
+        Some(TurnCacheUsage {
+            input_tokens: 30,
+            cache_read_input_tokens: 24,
+            reported_responses: 3,
+            overflowed: false,
+        })
+    );
+
+    let mut unpaired = TurnMetricsTotals::default();
+    unpaired.observe_provider(TokenMeasurements {
+        input_tokens: Some(9),
+        ..TokenMeasurements::default()
+    });
+    unpaired.observe_provider(TokenMeasurements {
+        cache_read_input_tokens: Some(2),
+        ..TokenMeasurements::default()
+    });
+    unpaired.observe_provider(TokenMeasurements {
+        input_tokens: Some(1),
+        cache_read_input_tokens: Some(2),
+        ..TokenMeasurements::default()
+    });
+    assert_eq!(unpaired.cache_usage, None);
+}
+
+#[test]
+fn turn_cache_usage_serde_is_additive_and_preserves_measured_zero_and_overflow() {
+    let legacy: TurnMetricsTotals = serde_json::from_value(json!({
+        "completed_responses": 1,
+        "tool_successes": 0,
+        "tool_failures": 0,
+        "input_tokens": metric_count(10, 1, false),
+        "output_tokens": metric_count(2, 1, false),
+        "cache_read_input_tokens": metric_count(4, 1, false),
+        "cache_write_input_tokens": metric_count(0, 1, false),
+    }))
+    .expect("legacy totals without cache usage remain readable");
+    assert_eq!(legacy.cache_usage, None);
+    let encoded_legacy = serde_json::to_value(legacy).expect("serialize legacy totals");
+    assert!(encoded_legacy.get("cache_usage").is_none());
+
+    let measured_zero = TurnMetricsTotals {
+        completed_responses: 1,
+        input_tokens: metric_count(0, 1, false),
+        cache_read_input_tokens: metric_count(0, 1, false),
+        cache_usage: Some(TurnCacheUsage {
+            input_tokens: 0,
+            cache_read_input_tokens: 0,
+            reported_responses: 1,
+            overflowed: false,
+        }),
+        ..TurnMetricsTotals::default()
+    };
+    let encoded_zero =
+        serde_json::to_value(measured_zero).expect("serialize measured-zero cache usage");
+    assert_eq!(
+        encoded_zero["cache_usage"],
+        json!({
+            "input_tokens": 0,
+            "cache_read_input_tokens": 0,
+            "reported_responses": 1,
+            "overflowed": false
+        })
+    );
+    assert_eq!(
+        serde_json::from_value::<TurnMetricsTotals>(encoded_zero)
+            .expect("deserialize measured-zero cache usage"),
+        measured_zero
+    );
+
+    let overflowed_usage = TurnCacheUsage {
+        input_tokens: u64::MAX,
+        cache_read_input_tokens: u64::MAX,
+        reported_responses: u64::MAX,
+        overflowed: true,
+    };
+    let copied = overflowed_usage;
+    assert_eq!(copied, overflowed_usage);
+    assert_eq!(
+        TurnCacheUsage::default(),
+        TurnCacheUsage {
+            input_tokens: 0,
+            cache_read_input_tokens: 0,
+            reported_responses: 0,
+            overflowed: false,
+        }
+    );
+    let overflowed_totals = TurnMetricsTotals {
+        cache_usage: Some(overflowed_usage),
+        ..TurnMetricsTotals::default()
+    };
+    let mut record = turn_metrics_record(overflowed_totals);
+    record.intervals.push(TurnInterval {
+        record_id: "record-1".to_string(),
+        index: 0,
+        tool_execution_id: None,
+        duration_ms: 1,
+        completed_at_ms: 2,
+        totals: measured_zero,
+    });
+    let view = TurnMetricsView::from(record.clone());
+    assert_roundtrip(record);
+    assert_roundtrip(view);
+    assert_roundtrip(TurnMetricsSummary {
+        totals: overflowed_totals,
+        subagent_totals: Some(TurnMetricsTotals {
+            cache_usage: Some(TurnCacheUsage::default()),
+            ..TurnMetricsTotals::default()
+        }),
+        last_root_turn: Some(turn_metrics_record(measured_zero)),
+        ..TurnMetricsSummary::default()
+    });
+}
+
+#[test]
+fn turn_cache_usage_observation_and_merge_saturate_and_propagate_overflow() {
+    let mut totals = TurnMetricsTotals {
+        cache_usage: Some(TurnCacheUsage {
+            input_tokens: u64::MAX,
+            cache_read_input_tokens: u64::MAX - 2,
+            reported_responses: u64::MAX,
+            overflowed: false,
+        }),
+        ..TurnMetricsTotals::default()
+    };
+    totals.observe_provider(TokenMeasurements {
+        input_tokens: Some(3),
+        cache_read_input_tokens: Some(3),
+        ..TokenMeasurements::default()
+    });
+    assert_eq!(
+        totals.cache_usage,
+        Some(TurnCacheUsage {
+            input_tokens: u64::MAX,
+            cache_read_input_tokens: u64::MAX,
+            reported_responses: u64::MAX,
+            overflowed: true,
+        })
+    );
+
+    let saturated_root = TurnMetricsRecord {
+        totals: TurnMetricsTotals {
+            cache_usage: Some(TurnCacheUsage {
+                input_tokens: u64::MAX,
+                cache_read_input_tokens: u64::MAX - 4,
+                reported_responses: u64::MAX,
+                overflowed: false,
+            }),
+            ..TurnMetricsTotals::default()
+        },
+        ..turn_metrics_record(TurnMetricsTotals::default())
+    };
+    let overflowing_child = TurnMetricsRecord {
+        record_id: "child".to_string(),
+        parent_record_id: Some("record-1".to_string()),
+        totals: TurnMetricsTotals {
+            cache_usage: Some(TurnCacheUsage {
+                input_tokens: 1,
+                cache_read_input_tokens: 10,
+                reported_responses: 1,
+                overflowed: true,
+            }),
+            ..TurnMetricsTotals::default()
+        },
+        ..turn_metrics_record(TurnMetricsTotals::default())
+    };
+    let mut summary = TurnMetricsSummary {
+        subagent_totals: Some(TurnMetricsTotals::default()),
+        ..TurnMetricsSummary::default()
+    };
+    summary.push(&saturated_root);
+    summary.push(&overflowing_child);
+    assert_eq!(
+        summary.totals.cache_usage,
+        Some(TurnCacheUsage {
+            input_tokens: u64::MAX,
+            cache_read_input_tokens: u64::MAX,
+            reported_responses: u64::MAX,
+            overflowed: true,
+        })
+    );
+    assert_eq!(
+        summary
+            .subagent_totals
+            .expect("subagent totals")
+            .cache_usage,
+        Some(TurnCacheUsage {
+            input_tokens: 1,
+            cache_read_input_tokens: 10,
+            reported_responses: 1,
+            overflowed: true,
+        })
+    );
+
+    let flagged = TurnMetricsRecord {
+        record_id: "flagged".to_string(),
+        totals: TurnMetricsTotals {
+            cache_usage: Some(TurnCacheUsage {
+                input_tokens: 2,
+                cache_read_input_tokens: 1,
+                reported_responses: 1,
+                overflowed: true,
+            }),
+            ..TurnMetricsTotals::default()
+        },
+        ..turn_metrics_record(TurnMetricsTotals::default())
+    };
+    let mut propagated = TurnMetricsSummary::default();
+    propagated.push(&flagged);
+    assert_eq!(
+        propagated.totals.cache_usage,
+        Some(TurnCacheUsage {
+            input_tokens: 2,
+            cache_read_input_tokens: 1,
+            reported_responses: 1,
+            overflowed: true,
+        })
+    );
+}
+
+#[test]
+fn turn_metrics_summary_uses_legacy_cache_usage_fallback_only_per_record() {
+    let totals = |completed_responses: u64,
+                  input_tokens: TurnMetricCount,
+                  cache_read_input_tokens: TurnMetricCount,
+                  uncached_input_tokens: TurnMetricCount,
+                  cache_usage: Option<TurnCacheUsage>| TurnMetricsTotals {
+        completed_responses,
+        tool_successes: 1,
+        input_tokens,
+        cache_read_input_tokens,
+        uncached_input_tokens,
+        cache_usage,
+        ..TurnMetricsTotals::default()
+    };
+    let record = |id: &str, totals| TurnMetricsRecord {
+        record_id: id.to_string(),
+        agent_id: AgentId::new("agent-legacy"),
+        turn_id: TurnId::new(id),
+        totals,
+        ..turn_metrics_record(TurnMetricsTotals::default())
+    };
+
+    let valid_single = record(
+        "single",
+        totals(
+            1,
+            metric_count(10, 1, false),
+            metric_count(4, 1, false),
+            TurnMetricCount::default(),
+            None,
+        ),
+    );
+    let valid_zero_reads = record(
+        "zero-reads",
+        totals(
+            2,
+            metric_count(11, 2, false),
+            metric_count(0, 2, false),
+            TurnMetricCount::default(),
+            None,
+        ),
+    );
+    let valid_uncached = record(
+        "uncached",
+        totals(
+            2,
+            metric_count(14, 2, false),
+            metric_count(4, 2, false),
+            metric_count(10, 2, false),
+            None,
+        ),
+    );
+    let unproven = record(
+        "unproven",
+        totals(
+            2,
+            metric_count(14, 2, false),
+            metric_count(4, 2, false),
+            TurnMetricCount::default(),
+            None,
+        ),
+    );
+    let inconsistent_uncached = record(
+        "inconsistent",
+        totals(
+            2,
+            metric_count(14, 2, false),
+            metric_count(4, 2, false),
+            metric_count(9, 2, false),
+            None,
+        ),
+    );
+    let partial_input = record(
+        "partial-input",
+        totals(
+            2,
+            metric_count(10, 1, false),
+            metric_count(4, 2, false),
+            metric_count(6, 2, false),
+            None,
+        ),
+    );
+    let partial_cache = record(
+        "partial-cache",
+        totals(
+            2,
+            metric_count(10, 2, false),
+            metric_count(4, 1, false),
+            TurnMetricCount::default(),
+            None,
+        ),
+    );
+    let overflowed_input = record(
+        "overflowed-input",
+        totals(
+            2,
+            metric_count(10, 2, true),
+            metric_count(4, 2, false),
+            metric_count(6, 2, false),
+            None,
+        ),
+    );
+    let reads_exceed_input = record(
+        "reads-exceed-input",
+        totals(
+            2,
+            metric_count(4, 2, false),
+            metric_count(6, 2, false),
+            TurnMetricCount::default(),
+            None,
+        ),
+    );
+    let saturated_count = record(
+        "saturated",
+        totals(
+            u64::MAX,
+            metric_count(0, u64::MAX, false),
+            metric_count(0, u64::MAX, false),
+            TurnMetricCount::default(),
+            None,
+        ),
+    );
+    let empty = record(
+        "empty",
+        totals(
+            0,
+            TurnMetricCount::default(),
+            TurnMetricCount::default(),
+            TurnMetricCount::default(),
+            None,
+        ),
+    );
+    let explicit = record(
+        "explicit",
+        totals(
+            1,
+            metric_count(10, 1, false),
+            metric_count(4, 1, false),
+            TurnMetricCount::default(),
+            Some(TurnCacheUsage {
+                input_tokens: 100,
+                cache_read_input_tokens: 50,
+                reported_responses: 2,
+                overflowed: false,
+            }),
+        ),
+    );
+
+    let mut summary = TurnMetricsSummary::default();
+    for record in [
+        &valid_single,
+        &valid_zero_reads,
+        &valid_uncached,
+        &unproven,
+        &inconsistent_uncached,
+        &partial_input,
+        &partial_cache,
+        &overflowed_input,
+        &reads_exceed_input,
+        &saturated_count,
+        &empty,
+        &explicit,
+    ] {
+        summary.push(record);
+    }
+    assert_eq!(summary.totals.tool_successes, 12);
+    assert_eq!(
+        summary.totals.cache_usage,
+        Some(TurnCacheUsage {
+            input_tokens: 135,
+            cache_read_input_tokens: 58,
+            reported_responses: 7,
+            overflowed: false,
+        })
+    );
+    assert_eq!(valid_single.totals.cache_usage, None);
+    assert_eq!(valid_uncached.totals.cache_usage, None);
+}
+
+#[test]
+fn turn_metrics_summary_merges_cache_usage_across_nested_children_without_rewriting_records() {
+    let record = |id: &str, parent: Option<&str>, totals| TurnMetricsRecord {
+        record_id: id.to_string(),
+        parent_record_id: parent.map(str::to_string),
+        agent_id: AgentId::new("agent-tree"),
+        turn_id: TurnId::new(id),
+        totals,
+        ..turn_metrics_record(TurnMetricsTotals::default())
+    };
+    let legacy_root = record(
+        "root-1",
+        None,
+        TurnMetricsTotals {
+            completed_responses: 2,
+            input_tokens: metric_count(20, 2, false),
+            cache_read_input_tokens: metric_count(0, 2, false),
+            ..TurnMetricsTotals::default()
+        },
+    );
+    let explicit_child = record(
+        "child",
+        Some("root-1"),
+        TurnMetricsTotals {
+            completed_responses: 2,
+            cache_usage: Some(TurnCacheUsage {
+                input_tokens: 30,
+                cache_read_input_tokens: 10,
+                reported_responses: 2,
+                overflowed: false,
+            }),
+            ..TurnMetricsTotals::default()
+        },
+    );
+    let legacy_nested = record(
+        "nested",
+        Some("child"),
+        TurnMetricsTotals {
+            completed_responses: 2,
+            input_tokens: metric_count(12, 2, false),
+            cache_read_input_tokens: metric_count(3, 2, false),
+            uncached_input_tokens: metric_count(9, 2, false),
+            ..TurnMetricsTotals::default()
+        },
+    );
+    let invalid_child = record(
+        "invalid-child",
+        Some("root-1"),
+        TurnMetricsTotals {
+            completed_responses: 2,
+            input_tokens: metric_count(8, 2, false),
+            cache_read_input_tokens: metric_count(2, 2, false),
+            ..TurnMetricsTotals::default()
+        },
+    );
+    let later_root = record(
+        "root-2",
+        None,
+        TurnMetricsTotals {
+            completed_responses: 1,
+            cache_usage: Some(TurnCacheUsage {
+                input_tokens: 5,
+                cache_read_input_tokens: 5,
+                reported_responses: 1,
+                overflowed: false,
+            }),
+            ..TurnMetricsTotals::default()
+        },
+    );
+
+    let mut summary = TurnMetricsSummary {
+        subagent_totals: Some(TurnMetricsTotals::default()),
+        ..TurnMetricsSummary::default()
+    };
+    for record in [
+        &legacy_root,
+        &explicit_child,
+        &legacy_nested,
+        &invalid_child,
+        &later_root,
+    ] {
+        summary.push(record);
+    }
+
+    assert_eq!(summary.root_turns, 2);
+    assert_eq!(summary.subagent_turns, 3);
+    assert_eq!(summary.totals.completed_responses, 9);
+    assert_eq!(
+        summary.totals.cache_usage,
+        Some(TurnCacheUsage {
+            input_tokens: 67,
+            cache_read_input_tokens: 18,
+            reported_responses: 7,
+            overflowed: false,
+        })
+    );
+    let subagent_totals = summary.subagent_totals.expect("subagent totals");
+    assert_eq!(subagent_totals.completed_responses, 6);
+    assert_eq!(
+        subagent_totals.cache_usage,
+        Some(TurnCacheUsage {
+            input_tokens: 42,
+            cache_read_input_tokens: 13,
+            reported_responses: 4,
+            overflowed: false,
+        })
+    );
+    assert_eq!(legacy_root.totals.cache_usage, None);
+    assert_eq!(
+        summary
+            .last_root_turn
+            .as_ref()
+            .expect("last root turn")
+            .totals
+            .cache_usage,
+        Some(TurnCacheUsage {
+            input_tokens: 5,
+            cache_read_input_tokens: 5,
+            reported_responses: 1,
+            overflowed: false,
+        })
+    );
+    assert_roundtrip(summary);
+}
+
+#[test]
+fn turn_interval_cache_usage_is_exclusive_and_does_not_aggregate_into_execution() {
+    let whole_totals = TurnMetricsTotals {
+        completed_responses: 2,
+        input_tokens: metric_count(100, 2, false),
+        cache_read_input_tokens: metric_count(50, 2, false),
+        cache_usage: Some(TurnCacheUsage {
+            input_tokens: 100,
+            cache_read_input_tokens: 50,
+            reported_responses: 2,
+            overflowed: false,
+        }),
+        ..TurnMetricsTotals::default()
+    };
+    let first_totals = TurnMetricsTotals {
+        completed_responses: 1,
+        input_tokens: metric_count(10, 1, false),
+        cache_read_input_tokens: metric_count(4, 1, false),
+        cache_usage: Some(TurnCacheUsage {
+            input_tokens: 10,
+            cache_read_input_tokens: 4,
+            reported_responses: 1,
+            overflowed: false,
+        }),
+        ..TurnMetricsTotals::default()
+    };
+    let legacy_interval_totals = TurnMetricsTotals {
+        completed_responses: 1,
+        input_tokens: metric_count(6, 1, false),
+        cache_read_input_tokens: metric_count(2, 1, false),
+        ..TurnMetricsTotals::default()
+    };
+    let mut record = turn_metrics_record(whole_totals);
+    record.parent_record_id = Some("parent".to_string());
+    record.intervals = vec![
+        TurnInterval {
+            record_id: "record-1".to_string(),
+            index: 0,
+            tool_execution_id: Some("exec-1".to_string()),
+            duration_ms: 10,
+            completed_at_ms: 30,
+            totals: first_totals,
+        },
+        TurnInterval {
+            record_id: "record-1".to_string(),
+            index: 1,
+            tool_execution_id: None,
+            duration_ms: 20,
+            completed_at_ms: 50,
+            totals: legacy_interval_totals,
+        },
+    ];
+    let mut summary = TurnMetricsSummary {
+        subagent_totals: Some(TurnMetricsTotals::default()),
+        ..TurnMetricsSummary::default()
+    };
+    summary.push(&record);
+    assert_eq!(
+        summary.totals.cache_usage,
+        Some(TurnCacheUsage {
+            input_tokens: 100,
+            cache_read_input_tokens: 50,
+            reported_responses: 2,
+            overflowed: false,
+        }),
+        "summary folds execution totals without adding interval totals"
+    );
+    assert_eq!(summary.subagent_totals.expect("subagent totals"), whole_totals);
+
+    let view = TurnMetricsView::from(record);
+    let latest = view.select_interval(None).expect("latest interval");
+    assert_eq!(latest.record.totals, legacy_interval_totals);
+    assert_eq!(latest.record.totals.cache_usage, None);
+    let first = view.select_interval(Some(0)).expect("first interval");
+    assert_eq!(first.record.totals, first_totals);
+    assert_eq!(
+        first.record.totals.cache_usage,
+        Some(TurnCacheUsage {
+            input_tokens: 10,
+            cache_read_input_tokens: 4,
+            reported_responses: 1,
+            overflowed: false,
+        })
+    );
+}
+
+#[test]
 fn child_display_dtos_are_safe_and_roundtrip() {
     let thinking = ThinkingDisplay {
         turn_id: TurnId::new("turn-child"),

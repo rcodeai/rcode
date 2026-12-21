@@ -1365,6 +1365,56 @@ impl Harness {
         status: Option<Arc<StatusBarRegistry>>,
         status_bar: bool,
     ) -> Self {
+        Self::start_with_shared_templates(
+            directory,
+            live,
+            stored,
+            fail_attach,
+            fail_seed,
+            registry,
+            status,
+            status_bar,
+            SharedFrontendTemplates::default(),
+        )
+        .await
+    }
+
+    async fn start_without_summary_demand(
+        directory: &Path,
+        live: Vec<SessionMeta>,
+        stored: Vec<SessionMeta>,
+        fail_attach: Option<&str>,
+        fail_seed: Option<&str>,
+        registry: Option<Arc<CommandRegistry>>,
+        status: Option<Arc<StatusBarRegistry>>,
+    ) -> Self {
+        let mut shared = SharedFrontendTemplates::default();
+        shared.status_bar.clear();
+        Self::start_with_shared_templates(
+            directory,
+            live,
+            stored,
+            fail_attach,
+            fail_seed,
+            registry,
+            status,
+            true,
+            shared,
+        )
+        .await
+    }
+
+    async fn start_with_shared_templates(
+        directory: &Path,
+        live: Vec<SessionMeta>,
+        stored: Vec<SessionMeta>,
+        fail_attach: Option<&str>,
+        fail_seed: Option<&str>,
+        registry: Option<Arc<CommandRegistry>>,
+        status: Option<Arc<StatusBarRegistry>>,
+        status_bar: bool,
+        shared: SharedFrontendTemplates,
+    ) -> Self {
         let expected_session_ids = live.iter().chain(&stored)
             .map(|meta| meta.session_id.clone())
             .collect::<Vec<_>>();
@@ -1373,8 +1423,7 @@ impl Harness {
             local_state_dir: directory.to_path_buf(),
             ..CliConfig::default()
         };
-        let document =
-            frontend_config_document(&config, &SharedFrontendTemplates::default());
+        let document = frontend_config_document(&config, &shared);
         let (scope, authority) = Scope::new_root_with_config_source(document);
         let controller = Arc::new(TestController {
             scope: scope.clone(),
@@ -2820,7 +2869,7 @@ async fn local_delete_releases_summary_lease_and_clears_before_deferred_survivor
     let directory = tempfile::tempdir().expect("temporary directory");
     let a = meta("session-a", None);
     let b = meta("session-b", None);
-    let mut harness = Harness::start(
+    let mut harness = Harness::start_without_summary_demand(
         directory.path(),
         vec![a.clone(), b.clone()],
         vec![a.clone(), b.clone()],
@@ -3130,11 +3179,30 @@ async fn bare_and_invalid_local_delete_requests_do_not_change_frontend_focus() {
 }
 
 #[tokio::test]
+async fn default_bottom_cache_rate_demands_summary_for_focused_session() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let a = meta("session-default-rate", None);
+    let harness = Harness::start(
+        directory.path(),
+        vec![a.clone()],
+        vec![a.clone()],
+        None,
+        None,
+        None,
+        None,
+    )
+    .await;
+    harness.wait_for_metric_reads(1).await;
+    assert_eq!(harness.metric_reads(), vec![a.session_id.clone()]);
+    harness.finish().await;
+}
+
+#[tokio::test]
 async fn status_hydration_is_demand_driven_and_refreshes_only_requested_data() {
     let directory = tempfile::tempdir().expect("temporary directory");
     let a = meta("session-metrics-a", None);
     let b = meta("session-metrics-b", None);
-    let mut harness = Harness::start(
+    let mut harness = Harness::start_without_summary_demand(
         directory.path(),
         vec![a.clone(), b.clone()],
         vec![a.clone(), b.clone()],
@@ -3211,7 +3279,7 @@ async fn status_hydration_is_demand_driven_and_refreshes_only_requested_data() {
 async fn status_hydration_ignores_styles_escapes_and_unknown_placeholders() {
     let directory = tempfile::tempdir().expect("temporary directory");
     let a = meta("session-status-demand", None);
-    let mut harness = Harness::start(
+    let mut harness = Harness::start_without_summary_demand(
         directory.path(),
         vec![a.clone()],
         vec![a.clone()],
@@ -3244,7 +3312,7 @@ async fn status_hydration_ignores_styles_escapes_and_unknown_placeholders() {
 async fn status_hydration_strips_placeholder_format_suffixes_for_demand() {
     let directory = tempfile::tempdir().expect("temporary directory");
     let a = meta("session-format-demand", None);
-    let mut harness = Harness::start(
+    let mut harness = Harness::start_without_summary_demand(
         directory.path(),
         vec![a.clone()],
         vec![a.clone()],
@@ -3281,7 +3349,7 @@ async fn status_hydration_cancels_stale_a_to_b_to_a_results() {
     let directory = tempfile::tempdir().expect("temporary directory");
     let a = meta("session-hydrate-a", None);
     let b = meta("session-hydrate-b", None);
-    let mut harness = Harness::start(
+    let mut harness = Harness::start_without_summary_demand(
         directory.path(),
         vec![a.clone(), b.clone()],
         vec![a.clone(), b.clone()],
@@ -3322,7 +3390,7 @@ async fn status_hydration_cancels_stale_a_to_b_to_a_results() {
 async fn status_template_change_cancels_the_previous_hydration() {
     let directory = tempfile::tempdir().expect("temporary directory");
     let a = meta("session-template", None);
-    let mut harness = Harness::start(
+    let mut harness = Harness::start_without_summary_demand(
         directory.path(),
         vec![a.clone()],
         vec![a.clone()],
@@ -3479,7 +3547,7 @@ async fn live_count_hydrates_without_focus_and_displays_supported_empty() {
 async fn live_count_completes_while_focused_summary_read_is_held() {
     let directory = tempfile::tempdir().expect("temporary directory");
     let a = meta("held-summary", None);
-    let mut harness = Harness::start(
+    let mut harness = Harness::start_without_summary_demand(
         directory.path(),
         vec![a.clone()],
         vec![a.clone()],
@@ -4296,7 +4364,7 @@ async fn pending_local_delete_drains_full_reliable_deletion_queue() {
     let queued_fillers = (0..RELIABLE_EVENT_CAPACITY)
         .map(|index| meta(&format!("stored-only-queued-filler-{index}"), None))
         .collect::<Vec<_>>();
-    let mut harness = Harness::start(
+    let mut harness = Harness::start_without_summary_demand(
         directory.path(),
         vec![target.clone()],
         vec![target.clone(), first_filler.clone(), last_filler.clone()],

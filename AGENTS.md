@@ -160,6 +160,10 @@ Before a spec transitions from `Draft` to `Approved`, all of the following MUST 
 - State each guarantee once under its owning Stable ID. Reference that ID from consumers and acceptance criteria instead of reproducing the API or test setup. During editorial cleanup, preserve existing IDs and audit references and wire semantics before removing duplicate text.
 - Any change to public signatures, observable semantics, invariants, dependencies, configuration schemas, or shared contracts MUST update the owning spec first (with explicit user approval) before modifying code.
 
+### User-Facing Documentation
+
+Each prose paragraph in `docs/` and every `README.md` MUST contain at most **80 words**. Split longer paragraphs at topic or sentence boundaries, separating them with a blank line. Wrapping lines alone does not split a paragraph. This limit excludes code blocks, tables, and specification files.
+
 ---
 
 ## 6. Traceability (Stable IDs)

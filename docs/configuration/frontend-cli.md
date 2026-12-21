@@ -248,7 +248,11 @@ The TUI refreshes both bars after `status_bar.updated` and relevant session, tur
 
 Set it to `[]` to hide all per-turn footers. To restore the default, omit the field or set a non-empty custom template. The field remains hot-reloadable, and changes reproject retained live and replayed footers.
 
-Use the common template grammar documented in [shared frontend configuration](/configuration/frontend#template-syntax), including the client-side [display formats](/configuration/frontend#display-formats). The TUI applies those formats and timezone choices per placeholder occurrence after the shared raw projection. The shared default uses `turn_uncached_input_tokens|compact` for the input field, excluding cache-read tokens but retaining cache-write input; its output and cache-read token fields also use `|compact`.
+Use the common template grammar documented in [shared frontend configuration](/configuration/frontend#template-syntax), including the client-side [display formats](/configuration/frontend#display-formats). The TUI applies those formats and timezone choices per placeholder occurrence after the shared raw projection.
+
+The shared default uses `turn_uncached_input_tokens|compact` for the input field, excluding cache-read tokens but retaining cache-write input; its output and cache-read token fields also use `|compact`, and the cached item appends `({turn_cache_rate|percent})`. When the cache rate is unavailable, the TUI omits those parentheses and at most one preceding ASCII space; a measured zero rate retains them.
+
+An item containing placeholders is hidden when all of them resolve to empty or unavailable text, including unknown names. Literal-only items and items with any nonempty value, including zero, remain.
 
 The full input total remains available as the optional custom placeholder `turn_input_tokens`, and `turn_total_tokens` remains the optional checked input-plus-output total; neither is in the default. For example:
 

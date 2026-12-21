@@ -290,32 +290,95 @@ fn safe_status_value(value: &str) -> Cow<'_, str> {
     }
 }
 
-fn parse_styled_text(
+fn is_builtin_status_key(key: &str) -> bool {
+    rcode_protocol::status_value_demand(key).is_some()
+        || rcode_protocol::turn_status_value_needs_metrics(key)
+}
+
+#[derive(Default)]
+struct StatusTemplateParse {
+    rendered: StyledText,
+    has_placeholders: bool,
+    has_value: bool,
+}
+
+fn push_status_literal<'a>(
+    parsed: &mut StatusTemplateParse,
+    style: Style,
+    mut text: &'a str,
+    tokens: &mut std::iter::Peekable<rcode_protocol::StatusTemplateScanner<'a>>,
+    substitutions: &BTreeMap<String, String>,
+) {
+    loop {
+        if text.ends_with('(') {
+            if let Some(rcode_protocol::StatusTemplateToken::Placeholder(expression)) =
+                tokens.peek().copied()
+            {
+                let base = rcode_protocol::status_placeholder_key(expression);
+                if is_builtin_status_key(base) && !substitutions.contains_key(base) {
+                    parsed.has_placeholders = true;
+                    tokens.next();
+                    if let Some(rcode_protocol::StatusTemplateToken::Literal(closing)) =
+                        tokens.peek().copied()
+                    {
+                        if let Some(remainder) = closing.strip_prefix(')') {
+                            let without_paren = &text[..text.len() - 1];
+                            let prefix = without_paren.strip_suffix(' ').unwrap_or(without_paren);
+                            parsed.rendered.push(prefix, style);
+                            tokens.next();
+                            text = remainder;
+                            continue;
+                        }
+                    }
+                    parsed.rendered.push(text, style);
+                    return;
+                }
+            }
+        }
+        parsed.rendered.push(text, style);
+        return;
+    }
+}
+
+fn parse_status_template(
     template: &str,
     substitutions: Option<&BTreeMap<String, String>>,
     initial_style: Style,
-) -> StyledText {
-    let mut rendered = StyledText::default();
+) -> StatusTemplateParse {
+    let mut parsed = StatusTemplateParse::default();
     let mut style = initial_style;
-    for token in rcode_protocol::scan_status_template(template) {
+    let mut tokens = rcode_protocol::scan_status_template(template).peekable();
+    while let Some(token) = tokens.next() {
         match token {
-            rcode_protocol::StatusTemplateToken::Literal(text) => rendered.push(text, style),
+            rcode_protocol::StatusTemplateToken::Literal(text) => {
+                if let Some(substitutions) = substitutions {
+                    push_status_literal(&mut parsed, style, text, &mut tokens, substitutions);
+                } else {
+                    parsed.rendered.push(text, style);
+                }
+            }
             rcode_protocol::StatusTemplateToken::EscapedBrace(brace) => {
                 let mut encoded = [0; 4];
-                rendered.push(brace.encode_utf8(&mut encoded), style);
+                parsed
+                    .rendered
+                    .push(brace.encode_utf8(&mut encoded), style);
             }
             rcode_protocol::StatusTemplateToken::Placeholder(expression) => {
+                parsed.has_placeholders = true;
                 if let Some(substitutions) = substitutions {
                     let base = rcode_protocol::status_placeholder_key(expression);
                     if let Some(value) = substitutions.get(base) {
                         let formatted = status_format::format_value(base, expression, value);
                         let safe = safe_status_value(formatted.as_ref());
-                        rendered.push(safe.as_ref(), style);
+                        if !safe.is_empty() {
+                            parsed.has_value = true;
+                        }
+                        parsed.rendered.push(safe.as_ref(), style);
                     }
                 } else {
-                    rendered.push("{", style);
-                    rendered.push(expression, style);
-                    rendered.push("}", style);
+                    parsed.rendered.push("{", style);
+                    parsed.rendered.push(expression, style);
+                    parsed.rendered.push("}", style);
                 }
             }
             rcode_protocol::StatusTemplateToken::Style(style_tag) => {
@@ -323,8 +386,28 @@ fn parse_styled_text(
             }
         }
     }
-    rendered.width = str_display_width(&rendered.text);
-    rendered
+    parsed.rendered.width = str_display_width(&parsed.rendered.text);
+    parsed
+}
+
+fn parse_styled_text(
+    template: &str,
+    substitutions: Option<&BTreeMap<String, String>>,
+    initial_style: Style,
+) -> StyledText {
+    parse_status_template(template, substitutions, initial_style).rendered
+}
+
+fn parse_status_item(
+    template: &str,
+    substitutions: &BTreeMap<String, String>,
+    initial_style: Style,
+) -> Option<StyledText> {
+    let parsed = parse_status_template(template, Some(substitutions), initial_style);
+    if parsed.rendered.text.is_empty() || (parsed.has_placeholders && !parsed.has_value) {
+        return None;
+    }
+    Some(parsed.rendered)
 }
 
 fn push_safe_presentation_text(rendered: &mut StyledText, text: &str, style: Style) {
@@ -404,8 +487,7 @@ fn format_status_templates(
     let base_style = Style::default().fg(Color::DarkGray);
     rendered.clear();
     for template in templates {
-        let item = parse_styled_text(template, Some(status_items), base_style);
-        if !item.text.is_empty() {
+        if let Some(item) = parse_status_item(template, status_items, base_style) {
             rendered.push(item);
         }
     }
@@ -464,8 +546,7 @@ fn format_turn_footer(
         if needs_metrics && !has_known {
             continue;
         }
-        let item = parse_styled_text(template, Some(&substitutions), base_style);
-        if !item.text.is_empty() {
+        if let Some(item) = parse_status_item(template, &substitutions, base_style) {
             items.push(item);
         }
     }
@@ -16096,6 +16177,7 @@ mod tests {
                 "{background_busy}".to_string(),
                 "{model}".to_string(),
                 "config v{config_version}".to_string(),
+                "cache rate {cache_rate|percent}".to_string(),
             ]
         );
 
@@ -16246,6 +16328,287 @@ mod tests {
         let buffer = render_buffer_at(&mut model, 120, 8);
         let expected = "1,234 · 1.2K · ≥1.9K · 0.042 s · 2024-02-29 12:34:56.789 · 1234 · {bold} literal · 0";
         assert_eq!(buffer_row_text(&buffer, 6).trim(), expected);
+    }
+
+    #[test]
+    fn cache_rates_apply_protocol_display_formats_in_both_bars_and_footer() {
+        let config = CliConfig::default();
+        let mut shared = SharedFrontendTemplates::default();
+        shared.top_status_bar = vec![
+            "top {cache_rate|percent}".to_string(),
+            "{cache_rate|fixed.2}".to_string(),
+        ];
+        shared.status_bar = vec![
+            "bottom {cache_rate|fixed.2}".to_string(),
+            "{cache_rate|percent}".to_string(),
+        ];
+        let status_items = BTreeMap::from([("cache_rate".to_string(), "0.145".to_string())]);
+        let mut model = TuiModel::new_with_templates(&config, &shared);
+        apply_test_view_with_shared_status(
+            &mut model,
+            &config,
+            &shared,
+            &[],
+            &[],
+            false,
+            &status_items,
+        );
+        let buffer = render_buffer_at(&mut model, 120, 8);
+        assert_eq!(buffer_row_text(&buffer, 0).trim(), "top 14.5% · 0.15");
+        assert_eq!(buffer_row_text(&buffer, 6).trim(), "bottom 0.15 · 14.5%");
+
+        let session_id = SessionId::new("rate-footer-session");
+        let agent_id = AgentId::new("rate-footer-agent");
+        let turn_id = TurnId::new("rate-footer-turn");
+        let anchor = root_anchor(
+            &session_id,
+            &agent_id,
+            &turn_id,
+            "rate-footer-record",
+            TurnDisplayAnchorKind::FinalReply,
+        );
+        let mut metrics = footer_metrics(&anchor, 1);
+        metrics.record.totals.cache_usage = Some(rcode_protocol::TurnCacheUsage {
+            input_tokens: 8,
+            cache_read_input_tokens: 1,
+            reported_responses: 1,
+            overflowed: false,
+        });
+        let templates = vec![
+            "{turn_cache_rate|percent}".to_string(),
+            "{turn_cache_rate|percent.1}".to_string(),
+            "{turn_cache_rate|fixed.2}".to_string(),
+            "{turn_cache_rate|percent.0}".to_string(),
+            "{turn_cache_rate|percent.7}".to_string(),
+            "{turn_cache_rate}".to_string(),
+        ];
+        let footer = format_turn_footer(&metrics, &templates)
+            .expect("paired cache metrics render the footer rate formats");
+        assert_eq!(
+            footer.text,
+            "12.5% · 12.5% · 0.13 · 13% · 0.125 · 0.125"
+        );
+    }
+
+    #[test]
+    fn status_template_omission_applies_only_to_directly_parenthesized_unavailable_builtins() {
+        let status_items = BTreeMap::from([
+            ("cache_rate".to_string(), "0.5".to_string()),
+            ("output_tokens".to_string(), "0".to_string()),
+            ("model".to_string(), "({cache_rate|percent})".to_string()),
+            ("custom_rate|percent".to_string(), "0.5".to_string()),
+        ]);
+        let templates = vec![
+            "known ({cache_rate|percent})".to_string(),
+            "zero ({output_tokens})".to_string(),
+            "gone ({turn_cache_rate|percent})".to_string(),
+            "kept before {output_tokens} ({turn_cache_rate|percent}) after".to_string(),
+            "double {output_tokens}  ({turn_cache_rate|percent})".to_string(),
+            "tab {output_tokens}\t({turn_cache_rate|percent})".to_string(),
+            "unknown ({custom_missing|percent})".to_string(),
+            "unknown value ({custom_rate|percent})".to_string(),
+            "unknown {output_tokens} ({custom_missing|percent})".to_string(),
+            "literal (text) and ()".to_string(),
+            "text {output_tokens} (rate {turn_cache_rate|percent})".to_string(),
+            "multi ({cache_rate|percent} {turn_cache_rate|percent})".to_string(),
+            "escaped {output_tokens} {{x}} ({turn_cache_rate|percent})".to_string(),
+            "inert {model}".to_string(),
+            "{bold}{output_tokens} ({turn_cache_rate|percent}){reset} tail {{brace}}".to_string(),
+        ];
+        let mut rendered = Vec::new();
+        format_status_templates(&templates, &status_items, &mut rendered);
+        let texts: Vec<_> = rendered.iter().map(|item| item.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            vec![
+                "known (50.0%)",
+                "zero (0)",
+                "kept before 0 after",
+                "double 0 ",
+                "tab 0\t",
+                "unknown value (0.5)",
+                "unknown 0 ()",
+                "literal (text) and ()",
+                "text 0 (rate )",
+                "multi (50.0% )",
+                "escaped 0 {x}",
+                "inert ({cache_rate|percent})",
+                "0 tail {brace}",
+            ]
+        );
+
+        let empty = parse_styled_text(
+            "({turn_cache_rate|percent})",
+            Some(&BTreeMap::new()),
+            Style::default(),
+        );
+        assert_eq!(empty.text, "");
+        let prompt = parse_styled_text(
+            "run ({turn_cache_rate|percent})",
+            None,
+            Style::default(),
+        );
+        assert_eq!(prompt.text, "run ({turn_cache_rate|percent})");
+        let presentation = parse_presentation("run ({turn_cache_rate|percent})");
+        assert_eq!(presentation.text, "run ({turn_cache_rate|percent})");
+        let styled = parse_styled_text(
+            "{bold}({turn_cache_rate|percent}){reset} tail {{brace}}",
+            Some(&BTreeMap::new()),
+            Style::default(),
+        );
+        assert_eq!(styled.text, " tail {brace}");
+    }
+
+    #[test]
+    fn status_items_and_footer_hide_without_nonempty_placeholder_values() {
+        let status_items = BTreeMap::from([
+            ("cache_rate".to_string(), "0".to_string()),
+            ("empty".to_string(), String::new()),
+            ("provider".to_string(), "ok".to_string()),
+            ("provider_empty".to_string(), String::new()),
+            ("zero".to_string(), "0".to_string()),
+        ]);
+        let bar_templates = vec![
+            "absent {missing}".to_string(),
+            "empty {empty}".to_string(),
+            "absent builtin {model}".to_string(),
+            "provider {provider}".to_string(),
+            "provider empty {provider_empty}".to_string(),
+            "zero {zero}".to_string(),
+            "cache rate {cache_rate|percent}".to_string(),
+            "mixed {empty}/{zero}".to_string(),
+            "literal-only".to_string(),
+            "{bold}styled literal{reset}".to_string(),
+        ];
+        let mut rendered = Vec::new();
+        format_status_templates(&bar_templates, &status_items, &mut rendered);
+        let texts: Vec<_> = rendered.iter().map(|item| item.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            vec![
+                "provider ok",
+                "zero 0",
+                "cache rate 0.0%",
+                "mixed /0",
+                "literal-only",
+                "styled literal",
+            ]
+        );
+
+        let session_id = SessionId::new("eligibility-footer-session");
+        let agent_id = AgentId::new("eligibility-footer-agent");
+        let turn_id = TurnId::new("eligibility-footer-turn");
+        let anchor = root_anchor(
+            &session_id,
+            &agent_id,
+            &turn_id,
+            "eligibility-footer-record",
+            TurnDisplayAnchorKind::FinalReply,
+        );
+        let footer_templates = vec![
+            "absent {turn_unknown}".to_string(),
+            "absent builtin {model}".to_string(),
+            "missing metric {turn_cache_write_input_tokens}".to_string(),
+            "zero {turn_output_tokens}".to_string(),
+            "mixed {turn_unknown}/{turn_output_tokens}".to_string(),
+            "literal-only".to_string(),
+        ];
+        assert_eq!(
+            format_turn_footer(&footer_metrics(&anchor, 0), &footer_templates)
+                .expect("footer keeps items with values or no placeholders")
+                .text,
+            "zero 0 · mixed /0 · literal-only"
+        );
+        assert!(format_turn_footer(
+            &footer_metrics(&anchor, 0),
+            &["literal-only".to_string()]
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn footer_omits_missing_turn_cache_rate_and_preserves_known_zero_and_unknown_punctuation() {
+        let session_id = SessionId::new("footer-omission-session");
+        let agent_id = AgentId::new("footer-omission-agent");
+        let turn_id = TurnId::new("footer-omission-turn");
+        let anchor = root_anchor(
+            &session_id,
+            &agent_id,
+            &turn_id,
+            "footer-omission-record",
+            TurnDisplayAnchorKind::FinalReply,
+        );
+        let count = |known_sum: u64| rcode_protocol::TurnMetricCount {
+            known_sum,
+            reported_responses: 1,
+            overflowed: false,
+        };
+        let templates = vec![
+            "cached {turn_cache_read_input_tokens|compact} ({turn_cache_rate|percent})".to_string(),
+        ];
+
+        let mut missing = footer_metrics(&anchor, 7);
+        missing.record.totals.cache_read_input_tokens = count(1536);
+        let default_templates = SharedFrontendTemplates::default().turn_footer;
+        assert_eq!(
+            format_turn_footer(&missing, &default_templates)
+                .expect("default footer omits the missing ratio but keeps cached count")
+                .text,
+            "out 7 · cached 1.5K · 1.000 s"
+        );
+        assert_eq!(
+            format_turn_footer(&missing, &templates)
+                .expect("cached count remains without the missing rate")
+                .text,
+            "cached 1.5K"
+        );
+
+        let mut known = footer_metrics(&anchor, 7);
+        known.record.totals.cache_read_input_tokens = count(1536);
+        known.record.totals.cache_usage = Some(rcode_protocol::TurnCacheUsage {
+            input_tokens: 8,
+            cache_read_input_tokens: 1,
+            reported_responses: 1,
+            overflowed: false,
+        });
+        assert_eq!(
+            format_turn_footer(&known, &templates)
+                .expect("known rate keeps its parentheses")
+                .text,
+            "cached 1.5K (12.5%)"
+        );
+
+        let mut zero = footer_metrics(&anchor, 7);
+        zero.record.totals.cache_read_input_tokens = count(0);
+        zero.record.totals.cache_usage = Some(rcode_protocol::TurnCacheUsage {
+            input_tokens: 8,
+            cache_read_input_tokens: 0,
+            reported_responses: 1,
+            overflowed: false,
+        });
+        assert_eq!(
+            format_turn_footer(&zero, &templates)
+                .expect("measured zero rate is not omitted")
+                .text,
+            "cached 0 (0.0%)"
+        );
+
+        let output_and_missing =
+            vec!["out {turn_output_tokens} ({turn_cache_rate|percent})".to_string()];
+        assert_eq!(
+            format_turn_footer(&footer_metrics(&anchor, 7), &output_and_missing)
+                .expect("unavailable footer rate omits its parentheses")
+                .text,
+            "out 7"
+        );
+        let output_and_unknown =
+            vec!["out {turn_output_tokens} ({turn_unknown|percent})".to_string()];
+        assert_eq!(
+            format_turn_footer(&footer_metrics(&anchor, 7), &output_and_unknown)
+                .expect("unknown footer key keeps its surrounding punctuation")
+                .text,
+            "out 7 ()"
+        );
     }
 
     #[test]
@@ -16709,7 +17072,10 @@ mod tests {
 
         let buffer = render_buffer_at(&mut model, 14, 16);
         assert_eq!(model.viewport_width, 12);
-        assert!(buffer_row_text(&buffer, 9).contains("config v"));
+        assert!(
+            buffer_row_text(&buffer, 9).trim().is_empty(),
+            "default bottom items without resolved values are hidden"
+        );
         assert!(buffer_row_text(&buffer, 10).starts_with("       "));
         assert!(buffer
             .cell((8, 15))

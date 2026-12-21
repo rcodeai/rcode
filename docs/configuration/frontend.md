@@ -14,19 +14,19 @@ The component-specific settings are documented in [CLI frontend configuration](/
 | Setting | Type and default | Behavior |
 | --- | --- | --- |
 | `top_status_bar` | Array of strings; `["{session}"]` | TUI top status-bar template items. |
-| `status_bar` | Array of strings; `["{turn_status}", "{background_busy}", "{model}", "config v{config_version}"]` | TUI bottom status-bar template items. |
-| `turn_footer` | Array of strings; `["in {turn_uncached_input_tokens|compact}", "out {turn_output_tokens|compact}", "cached {turn_cache_read_input_tokens|compact}", "{turn_duration_seconds} s", "~{turn_estimated_output_tokens_per_second} tps"]` | Per-turn footer template items shared by TUI footers and daemon turn-status reads. |
+| `status_bar` | Array of strings; `["{turn_status}", "{background_busy}", "{model}", "config v{config_version}", "cache rate {cache_rate\|percent}"]` | TUI bottom status-bar template items. The default ends with `cache rate {cache_rate\|percent}`, hidden when its only placeholder is unavailable. |
+| `turn_footer` | Array of strings; `["in {turn_uncached_input_tokens\|compact}", "out {turn_output_tokens\|compact}", "cached {turn_cache_read_input_tokens\|compact} ({turn_cache_rate\|percent})", "{turn_duration_seconds} s", "~{turn_estimated_output_tokens_per_second} tps"]` | Per-turn footer template items shared by TUI footers and daemon turn-status reads. The default cached item appends the cache rate in parentheses; a rendering client omits those parentheses and at most one preceding ASCII space when the enclosed built-in placeholder is unavailable. |
 
 The exact default arrays can also be written explicitly:
 
 ```toml
 [frontend]
 top_status_bar = ["{session}"]
-status_bar = ["{turn_status}", "{background_busy}", "{model}", "config v{config_version}"]
+status_bar = ["{turn_status}", "{background_busy}", "{model}", "config v{config_version}", "cache rate {cache_rate|percent}"]
 turn_footer = [
   "in {turn_uncached_input_tokens|compact}",
   "out {turn_output_tokens|compact}",
-  "cached {turn_cache_read_input_tokens|compact}",
+  "cached {turn_cache_read_input_tokens|compact} ({turn_cache_rate|percent})",
   "{turn_duration_seconds} s",
   "~{turn_estimated_output_tokens_per_second} tps",
 ]
@@ -62,13 +62,20 @@ There is no percent or dollar interpolation or escape syntax: `%`, `$`, backslas
 
 TOML quoting and the configuration loader's separate leading-`!` command-string handling happen before template rendering; see [Command-based string values](/configuration/#command-based-string-values).
 
-Status-bar items that render to empty text are omitted; remaining items are joined by ` · `. Text around an unavailable placeholder remains, so `model: {model}` can render as `model: `.
+For each top bar, bottom bar, or footer item containing placeholders, a rendering client hides the entire item if none of its placeholders resolves to nonempty text. This applies equally to built-in, extension, and unknown names. Literal labels and style tokens do not count as values; zero is a value. For example, `model: {model}` is hidden when `model` is unavailable, while `model: 0` is kept.
+
+Keep literal-only items and items with at least one nonempty placeholder value. Filter hidden items before joining retained items by ` · `. Unknown placeholders provide no value; mixed items vanish only when every placeholder is absent or empty, because literal text alone does not keep them visible.
+
+Within a retained item, when the template directly encloses a single unavailable built-in placeholder in `(...)`, the client omits those parentheses and at most one immediately preceding ASCII space. It matches the original template, including formatted placeholders such as `({turn_cache_rate|percent})`, never substituted data. Parentheses containing other text stay.
+
+Measured zero remains present, and unknown names keep surrounding literals. For example, `cached {turn_cache_read_input_tokens} ({turn_cache_rate})` renders as `cached 0` when only the rate is unavailable; a measured zero rate keeps `(0.0%)`.
 
 ### Display formats
 
 Formats and zones are applied per placeholder occurrence by the rendering client after the shared raw projection (`PROTO-API-09`). Built-in bar and turn placeholders support the formats below; extension-provided keys are matched by their exact expression and their provider values are never formatted. Protocol and the daemon never resolve timezones or apply formats; unknown and unavailable values stay unavailable, and invalid or unsupported formats, dates, or zones fall back to the inert raw value. Keep units outside numbers in the template.
 
 - **Counts** default to raw decimal and support `raw`, `grouped` (comma groups of three), and `compact`. Compact leaves values below 1000 intact; otherwise it uses decimal `K`/`M`/`B`/`T`/`P`/`E` suffixes with one fractional digit, nearest rounding with ties up and carrying to the next suffix. A `≥` lower bound keeps its prefix and truncates rather than rounds up so it is never overstated. `raw` preserves the projected value.
+- **Floating-point ratios** default to the raw decimal fraction and support `raw`, `fixed.N`, `percent`, and `percent.N`. `fixed.N` displays `N` fractional digits; `percent` and `percent.N` multiply by 100 and append `%`, with `percent` defaulting to one fractional digit. `N` is one digit from `0` through `6`. Round the projected decimal half up and retain trailing zeroes. Invalid directives fall back to the inert raw value; unknown or unavailable values stay unavailable and are never shown as zero.
 - **Durations** default to seconds with three decimals and support `raw`, `seconds`, `seconds.0` through `seconds.3`, `ms`, `HH:mm:ss.SSS`, and `HH:mm:ss` (total hours, not wrapped at 24). `raw` preserves the projected value.
 - **Timestamps** are raw Unix milliseconds and display by default as `yyyy-MM-dd HH:mm:ss` in the rendering client's local zone. They also support `raw`, or a pattern composed of `yyyy`, `MM`, `dd`, `HH`, `mm`, `ss`, `SSS`, and literal separators, optionally followed by a zone in the third field: `{key|pattern|zone}` where `zone` is `local`, `UTC`, a numeric `±HH:mm` offset, or an IANA zone name such as `Europe/Berlin`. Without a zone suffix, the pattern uses the local zone. The offset at the instant shown is used.
 
@@ -78,6 +85,12 @@ Examples:
 {input_tokens}                  raw decimal
 {input_tokens|compact}          1.2K
 {input_tokens|grouped}          1,234
+{cache_rate}                    0.125 (raw decimal fraction)
+{cache_rate|fixed.2}            0.13 (half up: 0.125 rounded to two digits)
+{cache_rate|fixed.3}            0.125
+{turn_cache_rate|percent}       12.5% (default one fractional digit)
+{turn_cache_rate|percent.0}     13%
+{turn_cache_rate|percent.2}     12.50%
 {turn_duration_seconds} s       1.200 s (default seconds with three decimals)
 {turn_duration_ms|ms} ms        1200 ms
 {turn_duration_seconds|HH:mm:ss.SSS}
@@ -125,6 +138,7 @@ Top and bottom bars resolve the built-in values below. The focused session means
 | `output_tokens` | Recorded output-token total across root and subagent turns. |
 | `cache_read_input_tokens` | Recorded cache-read input-token total across root and subagent turns. |
 | `cache_write_input_tokens` | Recorded cache-write input-token total across root and subagent turns. |
+| `cache_rate` | Focused session's paired cache-read ratio from committed `totals`, including nested children: paired cache-read input tokens divided by paired input tokens as a raw decimal fraction. Unpaired responses are excluded; missing pairs, zero paired input, invalid counts, or paired overflow make the value unavailable, while measured zero hits with positive paired input remain `0`. |
 | `subagent_provider_completed_responses` | Completed provider responses for subagent turns only, read from `subagent_totals`. |
 | `subagent_tool_successes` | Successful tool results for subagent turns only, read from `subagent_totals`. |
 | `subagent_tool_failures` | Failed tool results for subagent turns only, read from `subagent_totals`. |
@@ -134,6 +148,10 @@ Top and bottom bars resolve the built-in values below. The focused session means
 | `subagent_cache_write_input_tokens` | Cache-write input-token total for subagent turns only, read from `subagent_totals`. |
 
 Summary-backed values require a focused session and an available summary. A missing summary, last record, child total, or unreported token dimension is unknown, not zero. Token totals with incomplete coverage or overflow project as `≥<known_sum>`; saturated counters project as `≥<value>`.
+
+Pairwise cache usage is additive on totals projections as `cache_usage`: `input_tokens`, `cache_read_input_tokens`, and `reported_responses` are `u64` sums with a common `overflowed` flag. `cache_rate` uses the focused session's committed `totals`, including nested children, while `turn_cache_rate` uses only the selected turn interval or legacy execution. A response contributes one pair only when the same accepted response reports both normalized input and cache-read input tokens and cache reads do not exceed input; a response missing either dimension, or reporting cache reads greater than input, is excluded from both paired sums without changing acceptance or any other token dimension. Measured zeroes are included, and paired sums and coverage merge together with saturating overflow propagation. Missing pairs, zero total paired input, invalid counts, or paired overflow make a cache ratio unavailable; measured zero cache reads with positive paired input yield `0`.
+
+When a legacy record or interval has no paired `cache_usage`, its exact, fully covered input and cache-read aggregates are used only when individual validity is provable: one response, zero aggregate cache reads, or exact full `uncached_input_tokens` coverage with a consistent difference. This requires a positive nonsaturated response count and cache reads no greater than input, is applied before folding individual records, never guesses pairs from mixed summaries, and skips unverifiable records without rewriting history.
 
 An exactly reported zero remains `0`. These are recorded totals or lower bounds, not billing totals. Summary data is requested only when a selected bar template uses a summary-backed placeholder.
 
@@ -145,13 +163,14 @@ The first interval starts at the execution's metrics origin; each later interval
 
 Interval totals are exclusive and include only that agent's accepted measurements and tool outcomes; whole-execution totals and `total_tokens` remain unchanged alongside the intervals. A batch footer uses only that batch's interval, and a final reply uses only its own final interval.
 
-Raw projected values are numeric strings without labels or units; put labels, units, formats, and zones in the template. `≥` marks a truthful lower bound. The daemon returns these raw projections untouched, keyed once per base placeholder key; the TUI applies display formats per placeholder occurrence. The shared default applies `|compact` to its three token-count placeholders, and its duration placeholder defaults to seconds with three decimals.
+Raw projected values are numeric strings without labels or units; put labels, units, formats, and zones in the template. `≥` marks a truthful lower bound. The daemon returns these raw projections untouched, keyed once per base placeholder key; the TUI applies display formats per placeholder occurrence. The shared default applies `|compact` to its three token-count placeholders, appends `({turn_cache_rate|percent})` after the cached token count, and renders its duration placeholder as seconds with three decimals. When the default cached item's cache rate is unavailable, its parentheses and one preceding ASCII space are omitted; a measured zero rate remains available.
 
 | Placeholder | Value and availability |
 | --- | --- |
 | `turn_input_tokens` | Total input-token count for the selected interval; available to custom templates and intentionally absent from the shared default. |
-| `turn_uncached_input_tokens` | Input minus cache-read tokens, with cache-write input still included; the shared default input placeholder (formatted with `|compact`). Available only for responses reporting both operands with cache-read not exceeding input. |
+| `turn_uncached_input_tokens` | Input minus cache-read tokens, with cache-write input still included; the shared default input placeholder (formatted with `\|compact`). Available only for responses reporting both operands with cache-read not exceeding input. |
 | `turn_output_tokens` | Output-token count for the selected interval. |
+| `turn_cache_rate` | Paired cache-read input fraction for the selected interval (or legacy whole-execution totals): paired cache-read tokens divided by paired input tokens as a raw decimal fraction. Unpaired responses are excluded; missing pairs, zero paired input, invalid counts, or paired overflow make the value unavailable, while measured zero hits with positive paired input yield `0`. |
 | `turn_cache_read_input_tokens` | Cache-read input-token count for the selected interval. |
 | `turn_cache_write_input_tokens` | Cache-write input-token count for the selected interval. |
 | `turn_total_tokens` | Checked sum of the exact input and output token totals for the selected interval; available only when both are exact and their sum does not overflow. |
@@ -160,11 +179,13 @@ Raw projected values are numeric strings without labels or units; put labels, un
 | `turn_duration_seconds` | Projects the same raw elapsed milliseconds as `turn_duration_ms`, not a pre-converted value; the rendering client converts to seconds with integer arithmetic using the shared duration formats. |
 | `turn_estimated_output_tokens_per_second` | Estimated request-throughput rate for the selected interval: paired normalized provider-reported output tokens divided by successful streamed request durations, rounded to one decimal place with ties upward. |
 
-The shared default intentionally uses `turn_uncached_input_tokens` (with `|compact`) for input; `turn_input_tokens`, `turn_cache_write_input_tokens`, `turn_total_tokens`, and `turn_completed_at_ms` remain recognized placeholders for custom templates. A token dimension with no reporting responses is unavailable.
+The shared default intentionally uses `turn_uncached_input_tokens` (with `|compact`) for input and pairs `turn_cache_read_input_tokens` (`|compact`) with `turn_cache_rate` (`|percent`) in parentheses after the cached token count; `turn_input_tokens`, `turn_cache_write_input_tokens`, `turn_total_tokens`, and `turn_completed_at_ms` remain recognized placeholders for custom templates. A token dimension with no reporting responses is unavailable.
 
 Incomplete coverage, overflow, or saturation produces a lower bound; an exact reported zero remains `0`. `turn_total_tokens` is unavailable if either dimension is not exact or their sum overflows.
 
 A response missing either normalized input or cache-read tokens, or reporting cache-read greater than input, leaves uncached input unreported for that response without changing acceptance or any other dimension; legacy records are never backfilled by subtracting aggregate totals.
+
+`turn_cache_rate` uses only the selected interval's exclusive paired `cache_usage`, or whole-execution totals only for a legacy record when the interval selector is omitted; it never uses session totals and interval totals are never added to execution totals. Eligibility and exclusions follow the paired cache-usage rules under [built-in top and bottom bar placeholders](#built-in-top-and-bottom-bar-placeholders): unpaired responses are excluded from both sums, missing pairs, zero paired input, invalid counts, or paired overflow yield no value, and measured zero hits with positive paired input yield `0`. An unpaired legacy interval may use the provable-aggregate fallback described there, and unverifiable records are skipped without rewriting history.
 
 `turn_output_tokens_per_second` is obsolete, is not an alias, and is not a recognized placeholder.
 
@@ -190,9 +211,9 @@ For an interval projection, these pairs and completed-response counts come only 
 
 Historical raw `stream_output` metrics are not converted or backfilled into request-output pairs; records without those pairs have no estimated rate.
 
-A footer item containing recognized turn-metric placeholders is omitted when none of those placeholders has a value. The whole footer is omitted unless at least one recognized turn metric is available; once one is available, literal-only items may appear.
+The whole footer is omitted unless at least one recognized turn metric is available; once one is available, literal-only items may appear. For each footer item containing placeholders, the client hides the entire item when none resolves to nonempty text, applying the rule equally to built-in, extension, and unknown names. Literal labels and style tokens do not count as values; zero is a value.
 
-Unknown footer placeholders substitute nothing. Nonempty rendered footer items are joined by ` · `.
+Keep literal-only items and mixed items with at least one nonempty value. Unknown footer placeholders substitute nothing and do not keep an otherwise empty item visible. Filter hidden items before joining retained nonempty footer items by ` · `.
 
 ## Operation-message notifications
 
@@ -257,9 +278,9 @@ TUI built-in display values are a safe projection and are not always identical t
 
 The runtime `session` provider can return an untitled session's ID, and its `turn_status` provider can include a label; those provider values do not change the TUI display rules.
 
-The daemon's `status.top.get`, `status.bottom.get`, and `status.turn.get` methods return the selected shared template unchanged, including format and zone directives, and raw safe projected strings in a `values` map keyed once per base placeholder key. They never apply display formats or resolve timezones: timestamps remain Unix milliseconds and durations remain elapsed milliseconds, including for both `turn_duration_seconds` and `turn_duration_ms`.
+The daemon's `status.top.get`, `status.bottom.get`, and `status.turn.get` methods return the selected shared template unchanged, including format and zone directives, and raw safe projected strings in a `values` map keyed once per base placeholder key. They never apply display formats or resolve timezones: timestamps remain Unix milliseconds and durations remain elapsed milliseconds, including for both `turn_duration_seconds` and `turn_duration_ms`. For cache ratios, the daemon returns `cache_rate` on selected bars and `turn_cache_rate` on the selected interval or legacy execution as raw decimal fraction strings such as `"0.125"`; clients apply floating-point formats such as `percent` or `fixed.N`. The daemon preserves the additive `cache_usage` field wherever session or turn totals are exposed; it is omitted when absent and must not be interpreted as zero.
 
-The daemon's bar methods return only recognized, safe built-in keys selected by the template; unknown, unsupported, or unavailable keys are omitted rather than guessed as zero. They do not return arbitrary `StatusBarRegistry` values or pre-rendered/style-applied text.
+The daemon's bar methods return only recognized, safe built-in keys selected by the template; unknown, unsupported, or unavailable keys are omitted rather than guessed as zero. They do not return arbitrary `StatusBarRegistry` values or pre-rendered/style-applied text. Parentheses omission is a rendering-client rule: the daemon returns the template unchanged and simply omits an unavailable built-in key from `values` even when that placeholder appears directly inside parentheses.
 
 The daemon's separate legacy `status.get` method queries registered status providers; it is not the safe typed projection used by the bar methods. See the [daemon JSON-RPC reference](/presets/daemon#methods).
 

@@ -3732,10 +3732,32 @@ async fn jsonl_turn_journal_round_trips_and_is_deleted_with_session() {
 
     let reopened = setup(config).await;
     let lease = reopened.store.lease_session(&session).await.expect("reopen metrics lease");
-    assert_eq!(
-        lease.summarize_turn_metrics().await.expect("reopened summary"),
-        Some(expected)
-    );
+    let summary = lease
+        .summarize_turn_metrics()
+        .await
+        .expect("reopened summary")
+        .expect("official store supports turn metrics");
+    assert_eq!(summary, expected);
+    let summary_cache = summary
+        .totals
+        .cache_usage
+        .as_ref()
+        .expect("reopened paired cache usage");
+    assert_eq!(summary_cache.input_tokens, 40);
+    assert_eq!(summary_cache.cache_read_input_tokens, 8);
+    assert_eq!(summary_cache.reported_responses, 4);
+    assert!(!summary_cache.overflowed);
+    let subagent_cache = summary
+        .subagent_totals
+        .as_ref()
+        .expect("new summaries record child totals")
+        .cache_usage
+        .as_ref()
+        .expect("reopened child paired cache usage");
+    assert_eq!(subagent_cache.input_tokens, 30);
+    assert_eq!(subagent_cache.cache_read_input_tokens, 6);
+    assert_eq!(subagent_cache.reported_responses, 3);
+    assert!(!subagent_cache.overflowed);
     assert_eq!(
         lease
             .load_messages(&AgentId::new("metrics-root"))

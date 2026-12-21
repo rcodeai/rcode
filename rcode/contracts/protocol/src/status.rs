@@ -9,13 +9,18 @@ use std::sync::{Arc, PoisonError, RwLock};
 pub const DEFAULT_TOP_STATUS_TEMPLATE: &[&str] = &["{session}"];
 
 /// Default template for the bottom status bar.
-pub const DEFAULT_BOTTOM_STATUS_TEMPLATE: &[&str] =
-    &["{turn_status}", "{background_busy}", "{model}", "config v{config_version}"];
+pub const DEFAULT_BOTTOM_STATUS_TEMPLATE: &[&str] = &[
+    "{turn_status}",
+    "{background_busy}",
+    "{model}",
+    "config v{config_version}",
+    "cache rate {cache_rate|percent}",
+];
 /// Default template for the per-turn footer.
 pub const DEFAULT_TURN_FOOTER_TEMPLATE: &[&str] = &[
     "in {turn_uncached_input_tokens|compact}",
     "out {turn_output_tokens|compact}",
-    "cached {turn_cache_read_input_tokens|compact}",
+    "cached {turn_cache_read_input_tokens|compact} ({turn_cache_rate|percent})",
     "{turn_duration_seconds} s",
     "~{turn_estimated_output_tokens_per_second} tps",
 ];
@@ -229,7 +234,7 @@ const TURN_METRICS_SUMMARY_STATUS_DEMAND: StatusValueDemand = StatusValueDemand 
     ..EMPTY_STATUS_VALUE_DEMAND
 };
 
-static STATUS_VARIABLE_DECLARATIONS: [StatusVariableDeclaration; 28] = [
+static STATUS_VARIABLE_DECLARATIONS: [StatusVariableDeclaration; 29] = [
     StatusVariableDeclaration {
         key: "background_busy",
         demand: BACKGROUND_BUSY_STATUS_DEMAND,
@@ -237,6 +242,10 @@ static STATUS_VARIABLE_DECLARATIONS: [StatusVariableDeclaration; 28] = [
     StatusVariableDeclaration {
         key: "busy",
         demand: SESSION_ACTIVITY_STATUS_DEMAND,
+    },
+    StatusVariableDeclaration {
+        key: "cache_rate",
+        demand: TURN_METRICS_SUMMARY_STATUS_DEMAND,
     },
     StatusVariableDeclaration {
         key: "cache_read_input_tokens",
@@ -430,7 +439,7 @@ pub fn project_status_value<'a>(
     let declaration_index = status_variable_index(key)?;
     if matches!(
         declaration_index,
-        2 | 3 | 5 | 6 | 7 | 8 | 11 | 12 | 13 | 14 | 18 | 19 | 20 | 21 | 22 | 23 | 24 | 25 | 26
+        2 | 3 | 4 | 6 | 7 | 8 | 9 | 12 | 13 | 14 | 15 | 19 | 20 | 21 | 22 | 23 | 24 | 25 | 26 | 27
     ) {
         return project_summary_status_value(input, declaration_index);
     }
@@ -442,13 +451,13 @@ pub fn project_status_value<'a>(
             count => Cow::Owned(format!("{count} background session(s) busy")),
         },
         1 => Cow::Borrowed(if input.busy? { "true" } else { "false" }),
-        4 => Cow::Owned(input.config_version?.to_string()),
-        9 => Cow::Owned(input.live_session_count?.to_string()),
-        10 => {
+        5 => Cow::Owned(input.config_version?.to_string()),
+        10 => Cow::Owned(input.live_session_count?.to_string()),
+        11 => {
             input.session_id?;
             sanitize_status_value(Cow::Owned(input.primary_model?.to_string()))
         }
-        15 => {
+        16 => {
             let session_id = input.session_id?;
             let title = input.title.and_then(|title| {
                 safe_status_title(
@@ -460,11 +469,11 @@ pub fn project_status_value<'a>(
             });
             title.unwrap_or(Cow::Borrowed("session"))
         }
-        16 => {
+        17 => {
             input.session_id?;
             Cow::Owned(input.created_at_ms?.to_string())
         }
-        17 => {
+        18 => {
             let state = if input.session_id.is_none() {
                 "unknown"
             } else if input.busy == Some(true) || input.turn_active == Some(true) {
@@ -479,7 +488,7 @@ pub fn project_status_value<'a>(
             };
             Cow::Borrowed(state)
         }
-        27 => {
+        28 => {
             input.session_id?;
             if input.busy == Some(true) || input.turn_active == Some(true) {
                 Cow::Borrowed("turn running")
@@ -502,63 +511,86 @@ fn project_summary_status_value<'a>(
     input.session_id?;
     let summary = input.summary?;
     match declaration_index {
-        2 => metric_count_value(
+        2 => cache_rate_value(
+            summary.totals.cache_usage,
+            summary.totals.completed_responses,
+        )
+        .map(Cow::Owned),
+        3 => metric_count_value(
             summary.totals.cache_read_input_tokens,
             summary.totals.completed_responses,
         ),
-        3 => metric_count_value(
+        4 => metric_count_value(
             summary.totals.cache_write_input_tokens,
             summary.totals.completed_responses,
         ),
-        5 => metric_count_value(
+        6 => metric_count_value(
             summary.totals.input_tokens,
             summary.totals.completed_responses,
         ),
-        6 => Some(Cow::Owned(
+        7 => Some(Cow::Owned(
             summary.last_root_turn.as_ref()?.completed_at_ms.to_string(),
         )),
-        7 => Some(Cow::Owned(
+        8 => Some(Cow::Owned(
             summary.last_root_turn.as_ref()?.duration_ms.to_string(),
         )),
-        8 => Some(Cow::Borrowed(turn_completion_label(
+        9 => Some(Cow::Borrowed(turn_completion_label(
             summary.last_root_turn.as_ref()?.status,
         ))),
-        11 => metric_count_value(
+        12 => metric_count_value(
             summary.totals.output_tokens,
             summary.totals.completed_responses,
         ),
-        12 => Some(lower_bound_counter(summary.totals.completed_responses)),
-        13 => Some(lower_bound_counter(summary.root_turns)),
-        14 => Some(lower_bound_counter(summary.subagent_turns)),
-        18 => {
+        13 => Some(lower_bound_counter(summary.totals.completed_responses)),
+        14 => Some(lower_bound_counter(summary.root_turns)),
+        15 => Some(lower_bound_counter(summary.subagent_turns)),
+        19 => {
             let totals = summary.subagent_totals.as_ref()?;
             metric_count_value(totals.cache_read_input_tokens, totals.completed_responses)
         }
-        19 => {
+        20 => {
             let totals = summary.subagent_totals.as_ref()?;
             metric_count_value(totals.cache_write_input_tokens, totals.completed_responses)
         }
-        20 => {
+        21 => {
             let totals = summary.subagent_totals.as_ref()?;
             metric_count_value(totals.input_tokens, totals.completed_responses)
         }
-        21 => {
+        22 => {
             let totals = summary.subagent_totals.as_ref()?;
             metric_count_value(totals.output_tokens, totals.completed_responses)
         }
-        22 => Some(lower_bound_counter(
+        23 => Some(lower_bound_counter(
             summary.subagent_totals.as_ref()?.completed_responses,
         )),
-        23 => Some(lower_bound_counter(
+        24 => Some(lower_bound_counter(
             summary.subagent_totals.as_ref()?.tool_failures,
         )),
-        24 => Some(lower_bound_counter(
+        25 => Some(lower_bound_counter(
             summary.subagent_totals.as_ref()?.tool_successes,
         )),
-        25 => Some(lower_bound_counter(summary.totals.tool_failures)),
-        26 => Some(lower_bound_counter(summary.totals.tool_successes)),
+        26 => Some(lower_bound_counter(summary.totals.tool_failures)),
+        27 => Some(lower_bound_counter(summary.totals.tool_successes)),
         _ => None,
     }
+}
+
+
+fn cache_rate_value(
+    usage: Option<crate::TurnCacheUsage>,
+    completed_responses: u64,
+) -> Option<String> {
+    let usage = usage?;
+    if usage.overflowed
+        || usage.reported_responses == 0
+        || usage.reported_responses == u64::MAX
+        || usage.reported_responses > completed_responses
+        || usage.input_tokens == 0
+        || usage.cache_read_input_tokens > usage.input_tokens
+    {
+        return None;
+    }
+    Some((usage.cache_read_input_tokens as f64 / usage.input_tokens as f64).to_string())
 }
 
 
@@ -603,6 +635,7 @@ enum TurnStatusKey {
     InputTokens,
     UncachedInputTokens,
     OutputTokens,
+    CacheRate,
     CacheReadInputTokens,
     CacheWriteInputTokens,
     TotalTokens,
@@ -617,6 +650,7 @@ fn turn_status_key(key: &str) -> Option<TurnStatusKey> {
         "turn_input_tokens" => TurnStatusKey::InputTokens,
         "turn_uncached_input_tokens" => TurnStatusKey::UncachedInputTokens,
         "turn_output_tokens" => TurnStatusKey::OutputTokens,
+        "turn_cache_rate" => TurnStatusKey::CacheRate,
         "turn_cache_read_input_tokens" => TurnStatusKey::CacheReadInputTokens,
         "turn_cache_write_input_tokens" => TurnStatusKey::CacheWriteInputTokens,
         "turn_total_tokens" => TurnStatusKey::TotalTokens,
@@ -650,6 +684,9 @@ pub fn project_turn_status_value(view: &crate::TurnMetricsView, key: &str) -> Op
         TurnStatusKey::OutputTokens => {
             metric_count_value(totals.output_tokens, totals.completed_responses)
                 .map(|value| value.into_owned())?
+        }
+        TurnStatusKey::CacheRate => {
+            cache_rate_value(totals.cache_usage_for_record(), totals.completed_responses)?
         }
         TurnStatusKey::CacheReadInputTokens => metric_count_value(
             totals.cache_read_input_tokens,
@@ -779,8 +816,9 @@ impl StatusBarRegistry {
 mod tests {
     use super::*;
     use crate::{
-        AgentId, TurnCompletionStatus, TurnId, TurnMetricCount, TurnMetricsRecord,
-        TurnMetricsSummary, TurnMetricsTotals, TurnRequestOutputMetrics, TurnStreamOutputMetrics,
+        AgentId, TurnCacheUsage, TurnCompletionStatus, TurnId, TurnMetricCount,
+        TurnMetricsRecord, TurnMetricsSummary, TurnMetricsTotals, TurnRequestOutputMetrics,
+        TurnStreamOutputMetrics,
     };
     use std::borrow::Cow;
     fn turn_metrics_view(
@@ -986,6 +1024,7 @@ mod tests {
         let expected_keys = [
             "background_busy",
             "busy",
+            "cache_rate",
             "cache_read_input_tokens",
             "cache_write_input_tokens",
             "config_version",
@@ -1039,6 +1078,12 @@ mod tests {
             output_tokens: measured(),
             cache_read_input_tokens: measured(),
             cache_write_input_tokens: measured(),
+            cache_usage: Some(TurnCacheUsage {
+                input_tokens: 1,
+                cache_read_input_tokens: 0,
+                reported_responses: 1,
+                overflowed: false,
+            }),
             ..TurnMetricsTotals::default()
         };
         let summary = TurnMetricsSummary {
@@ -1267,6 +1312,7 @@ mod tests {
             "tool_failures",
             "input_tokens",
             "output_tokens",
+            "cache_rate",
             "cache_read_input_tokens",
             "cache_write_input_tokens",
             "subagent_provider_completed_responses",
@@ -1295,6 +1341,7 @@ mod tests {
             "session_state",
             "session_created_at_ms",
             "live_session_count",
+            "turn_cache_rate",
             "unknown",
         ] {
             assert!(!status_value_needs_summary(key), "{key}");
@@ -1400,7 +1447,7 @@ mod tests {
             &[
                 "in {turn_uncached_input_tokens|compact}",
                 "out {turn_output_tokens|compact}",
-                "cached {turn_cache_read_input_tokens|compact}",
+                "cached {turn_cache_read_input_tokens|compact} ({turn_cache_rate|percent})",
                 "{turn_duration_seconds} s",
                 "~{turn_estimated_output_tokens_per_second} tps",
             ]
@@ -1410,6 +1457,7 @@ mod tests {
             "turn_input_tokens",
             "turn_uncached_input_tokens",
             "turn_output_tokens",
+            "turn_cache_rate",
             "turn_cache_read_input_tokens",
             "turn_cache_write_input_tokens",
             "turn_total_tokens",
@@ -1670,6 +1718,14 @@ mod tests {
             "input_tokens"
         );
         assert_eq!(
+            status_placeholder_key("cache_rate|percent"),
+            "cache_rate"
+        );
+        assert_eq!(
+            status_placeholder_key("turn_cache_rate|percent"),
+            "turn_cache_rate"
+        );
+        assert_eq!(
             status_placeholder_key("session_created_at_ms|yyyy|UTC"),
             "session_created_at_ms"
         );
@@ -1852,6 +1908,267 @@ mod tests {
                 "turn_estimated_output_tokens_per_second"
             ),
             None
+        );
+    }
+
+    #[test]
+    fn cache_rate_projects_summary_paired_usage_with_quality_guards() {
+        let target = SessionId("target".to_string());
+        let project = |usage| {
+            let summary = TurnMetricsSummary {
+                totals: TurnMetricsTotals {
+                    completed_responses: 3,
+                    cache_usage: usage,
+                    ..TurnMetricsTotals::default()
+                },
+                subagent_totals: Some(TurnMetricsTotals {
+                    cache_usage: Some(TurnCacheUsage {
+                        input_tokens: 5,
+                        cache_read_input_tokens: 5,
+                        reported_responses: 1,
+                        overflowed: false,
+                    }),
+                    ..TurnMetricsTotals::default()
+                }),
+                ..TurnMetricsSummary::default()
+            };
+            let input = StatusDisplayInput {
+                session_id: Some(&target),
+                summary: Some(&summary),
+                ..StatusDisplayInput::default()
+            };
+            project_status_value(&input, "cache_rate", std::iter::empty())
+                .map(|value| value.into_owned())
+        };
+        let usage = |input_tokens, cache_read_input_tokens, reported_responses, overflowed| {
+            Some(TurnCacheUsage {
+                input_tokens,
+                cache_read_input_tokens,
+                reported_responses,
+                overflowed,
+            })
+        };
+
+        assert_eq!(
+            project(usage(4, 1, 2, false)),
+            Some("0.25".to_string())
+        );
+        assert_eq!(
+            project(usage(3, 1, 1, false)),
+            Some((1.0_f64 / 3.0_f64).to_string())
+        );
+        assert_eq!(project(usage(10, 0, 1, false)), Some("0".to_string()));
+        assert_eq!(project(None), None);
+        assert_eq!(project(usage(0, 0, 1, false)), None);
+        assert_eq!(project(usage(4, 5, 1, false)), None);
+        assert_eq!(project(usage(10, 2, 0, false)), None);
+        assert_eq!(project(usage(10, 2, 4, false)), None);
+        assert_eq!(project(usage(10, 2, u64::MAX, false)), None);
+        assert_eq!(project(usage(10, 2, 1, true)), None);
+
+        let legacy_only = TurnMetricsSummary {
+            totals: TurnMetricsTotals {
+                completed_responses: 1,
+                input_tokens: TurnMetricCount {
+                    known_sum: 10,
+                    reported_responses: 1,
+                    overflowed: false,
+                },
+                cache_read_input_tokens: TurnMetricCount {
+                    known_sum: 2,
+                    reported_responses: 1,
+                    overflowed: false,
+                },
+                ..TurnMetricsTotals::default()
+            },
+            ..TurnMetricsSummary::default()
+        };
+        let legacy_summary_without_pairs = StatusDisplayInput {
+            session_id: Some(&target),
+            summary: Some(&legacy_only),
+            ..StatusDisplayInput::default()
+        };
+        assert_eq!(
+            project_status_value(
+                &legacy_summary_without_pairs,
+                "cache_rate",
+                std::iter::empty()
+            ),
+            None
+        );
+        let missing_focus = StatusDisplayInput {
+            summary: Some(&legacy_only),
+            ..StatusDisplayInput::default()
+        };
+        assert_eq!(
+            project_status_value(&missing_focus, "cache_rate", std::iter::empty()),
+            None
+        );
+    }
+
+    #[test]
+    fn turn_cache_rate_projects_paired_usage_with_quality_guards() {
+        let project = |cache_usage| {
+            let view = turn_metrics_view(
+                TurnMetricsTotals {
+                    completed_responses: 3,
+                    cache_usage,
+                    ..TurnMetricsTotals::default()
+                },
+                0,
+                1,
+                None,
+            );
+            project_turn_status_value(&view, "turn_cache_rate")
+        };
+        let usage = |input_tokens, cache_read_input_tokens, reported_responses, overflowed| {
+            Some(TurnCacheUsage {
+                input_tokens,
+                cache_read_input_tokens,
+                reported_responses,
+                overflowed,
+            })
+        };
+
+        assert_eq!(
+            project(usage(4, 1, 2, false)),
+            Some("0.25".to_string())
+        );
+        assert_eq!(
+            project(usage(3, 1, 1, false)),
+            Some((1.0_f64 / 3.0_f64).to_string())
+        );
+        assert_eq!(project(usage(10, 0, 1, false)), Some("0".to_string()));
+        assert_eq!(project(None), None);
+        assert_eq!(project(usage(0, 0, 1, false)), None);
+        assert_eq!(project(usage(4, 5, 1, false)), None);
+        assert_eq!(project(usage(10, 2, 0, false)), None);
+        assert_eq!(project(usage(10, 2, 4, false)), None);
+        assert_eq!(project(usage(10, 2, u64::MAX, false)), None);
+        assert_eq!(project(usage(10, 2, 1, true)), None);
+    }
+
+    #[test]
+    fn turn_cache_rate_applies_legacy_pair_validation() {
+        let project = |completed_responses,
+                       input_tokens: TurnMetricCount,
+                       cache_read_input_tokens: TurnMetricCount,
+                       uncached_input_tokens: TurnMetricCount| {
+            let view = turn_metrics_view(
+                TurnMetricsTotals {
+                    completed_responses,
+                    input_tokens,
+                    cache_read_input_tokens,
+                    uncached_input_tokens,
+                    ..TurnMetricsTotals::default()
+                },
+                0,
+                1,
+                None,
+            );
+            project_turn_status_value(&view, "turn_cache_rate")
+        };
+        let count = |known_sum, reported_responses, overflowed| TurnMetricCount {
+            known_sum,
+            reported_responses,
+            overflowed,
+        };
+
+        assert_eq!(
+            project(1, count(10, 1, false), count(2, 1, false), TurnMetricCount::default()),
+            Some("0.2".to_string())
+        );
+        assert_eq!(
+            project(1, count(10, 1, false), count(0, 1, false), TurnMetricCount::default()),
+            Some("0".to_string())
+        );
+        assert_eq!(
+            project(
+                2,
+                count(10, 2, false),
+                count(4, 2, false),
+                count(6, 2, false)
+            ),
+            Some("0.4".to_string())
+        );
+        assert_eq!(
+            project(2, count(10, 2, false), count(4, 2, false), TurnMetricCount::default()),
+            None
+        );
+        assert_eq!(
+            project(1, count(0, 1, false), count(0, 1, false), TurnMetricCount::default()),
+            None
+        );
+        assert_eq!(
+            project(1, count(2, 1, false), count(3, 1, false), TurnMetricCount::default()),
+            None
+        );
+        assert_eq!(
+            project(1, count(10, 1, true), count(2, 1, false), TurnMetricCount::default()),
+            None
+        );
+        assert_eq!(
+            project(
+                u64::MAX,
+                count(10, u64::MAX, false),
+                count(2, u64::MAX, false),
+                TurnMetricCount::default()
+            ),
+            None
+        );
+        assert_eq!(
+            project(1, count(10, 1, false), count(2, 0, false), TurnMetricCount::default()),
+            None
+        );
+    }
+
+    #[test]
+    fn turn_cache_rate_uses_only_selected_interval_or_legacy_execution() {
+        let record = TurnMetricsRecord {
+            record_id: "record".to_string(),
+            parent_record_id: None,
+            agent_id: AgentId("agent".to_string()),
+            turn_id: TurnId("turn".to_string()),
+            status: TurnCompletionStatus::Completed,
+            completed_at_ms: 1,
+            duration_ms: 1,
+            totals: TurnMetricsTotals {
+                completed_responses: 1,
+                cache_usage: Some(TurnCacheUsage {
+                    input_tokens: 2,
+                    cache_read_input_tokens: 1,
+                    reported_responses: 1,
+                    overflowed: false,
+                }),
+                ..TurnMetricsTotals::default()
+            },
+            intervals: vec![crate::TurnInterval {
+                record_id: "record".to_string(),
+                index: 0,
+                tool_execution_id: None,
+                duration_ms: 1,
+                completed_at_ms: 1,
+                totals: TurnMetricsTotals {
+                    completed_responses: 1,
+                    cache_usage: Some(TurnCacheUsage {
+                        input_tokens: 5,
+                        cache_read_input_tokens: 1,
+                        reported_responses: 1,
+                        overflowed: false,
+                    }),
+                    ..TurnMetricsTotals::default()
+                },
+            }],
+        };
+        let view = crate::TurnMetricsView::from(record);
+        assert_eq!(
+            project_turn_status_value(&view, "turn_cache_rate"),
+            Some("0.5".to_string())
+        );
+        let selected = view.select_interval(Some(0)).unwrap();
+        assert_eq!(
+            project_turn_status_value(&selected, "turn_cache_rate"),
+            Some("0.2".to_string())
         );
     }
 

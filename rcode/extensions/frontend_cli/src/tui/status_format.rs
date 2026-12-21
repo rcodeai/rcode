@@ -68,6 +68,12 @@ pub(super) fn format_value<'a>(key: &str, expression: &str, raw: &'a str) -> Cow
             }
             format_duration(raw, format)
         }
+        ValueKind::Ratio => {
+            if zone.is_some() {
+                return Cow::Borrowed(raw);
+            }
+            format_ratio(raw, format)
+        }
         ValueKind::Timestamp => format_timestamp(raw, format, zone),
         ValueKind::Text => Cow::Borrowed(raw),
     }
@@ -77,12 +83,15 @@ pub(super) fn format_value<'a>(key: &str, expression: &str, raw: &'a str) -> Cow
 enum ValueKind {
     Count,
     Duration,
+    Ratio,
     Timestamp,
     Text,
 }
 
 fn value_kind(key: &str) -> ValueKind {
-    if key.ends_with("_duration_ms") || key.ends_with("_duration_seconds") {
+    if key == "cache_rate" || key == "turn_cache_rate" {
+        ValueKind::Ratio
+    } else if key.ends_with("_duration_ms") || key.ends_with("_duration_seconds") {
         ValueKind::Duration
     } else if key.ends_with("_at_ms") {
         ValueKind::Timestamp
@@ -167,6 +176,183 @@ fn compact_count(lower_bound: bool, value: u64) -> String {
         tenths % 10,
         COMPACT_UNITS[index].0
     )
+}
+
+fn format_ratio<'a>(raw: &'a str, format: Option<&str>) -> Cow<'a, str> {
+    let Some(format) = format else {
+        return Cow::Borrowed(raw);
+    };
+    let Some((percent, precision)) = parse_ratio_format(format) else {
+        return Cow::Borrowed(raw);
+    };
+    match format_decimal_half_up(raw, precision, percent) {
+        Some(formatted) => Cow::Owned(formatted),
+        None => Cow::Borrowed(raw),
+    }
+}
+
+fn parse_ratio_format(format: &str) -> Option<(bool, usize)> {
+    if format == "percent" {
+        return Some((true, 1));
+    }
+    if let Some(digits) = format.strip_prefix("fixed.") {
+        return parse_ratio_precision(digits).map(|precision| (false, precision));
+    }
+    if let Some(digits) = format.strip_prefix("percent.") {
+        return parse_ratio_precision(digits).map(|precision| (true, precision));
+    }
+    None
+}
+
+fn parse_ratio_precision(digits: &str) -> Option<usize> {
+    let bytes = digits.as_bytes();
+    if bytes.len() == 1 && matches!(bytes[0], b'0'..=b'6') {
+        Some(usize::from(bytes[0] - b'0'))
+    } else {
+        None
+    }
+}
+
+fn format_decimal_half_up(raw: &str, precision: usize, percent: bool) -> Option<String> {
+    let decimal = parse_decimal_digits(raw)?;
+    let scale = i64::try_from(precision).ok()? + if percent { 2 } else { 0 };
+    let cut = decimal.decimal_position.checked_add(scale)?;
+    let retained_len = usize::try_from(cut.max(0)).ok()?;
+    let mut digits = Vec::with_capacity(retained_len.max(1));
+    let copied = retained_len.min(decimal.digits.len());
+    digits.extend_from_slice(&decimal.digits[..copied]);
+    digits.resize(retained_len, 0);
+    if cut >= 0 && decimal.digits.get(usize::try_from(cut).ok()?).copied().unwrap_or(0) >= 5 {
+        let mut carry = true;
+        for digit in digits.iter_mut().rev() {
+            if *digit == 9 {
+                *digit = 0;
+            } else {
+                *digit += 1;
+                carry = false;
+                break;
+            }
+        }
+        if carry {
+            digits.insert(0, 1);
+        }
+    }
+
+    let mut rendered = String::with_capacity(digits.len() + precision + 2);
+    if decimal.negative && digits.iter().any(|&digit| digit != 0) {
+        rendered.push('-');
+    }
+    let integer_len = digits.len().saturating_sub(precision);
+    let integer = &digits[..integer_len];
+    match integer.iter().position(|&digit| digit != 0) {
+        Some(start) => {
+            for &digit in &integer[start..] {
+                rendered.push(char::from(b'0' + digit));
+            }
+        }
+        None => rendered.push('0'),
+    }
+    if precision > 0 {
+        rendered.push('.');
+        let fraction_start = digits.len().saturating_sub(precision);
+        let fraction = &digits[fraction_start..];
+        for _ in 0..precision.saturating_sub(fraction.len()) {
+            rendered.push('0');
+        }
+        for &digit in fraction {
+            rendered.push(char::from(b'0' + digit));
+        }
+    }
+    if percent {
+        rendered.push('%');
+    }
+    Some(rendered)
+}
+
+struct DecimalDigits {
+    negative: bool,
+    digits: Vec<u8>,
+    decimal_position: i64,
+}
+
+fn parse_decimal_digits(raw: &str) -> Option<DecimalDigits> {
+    let bytes = raw.as_bytes();
+    let mut index = 0;
+    let negative = match bytes.first() {
+        Some(b'-') => {
+            index = 1;
+            true
+        }
+        Some(b'+') => {
+            index = 1;
+            false
+        }
+        _ => false,
+    };
+    let mut digits = Vec::with_capacity(bytes.len().saturating_sub(index));
+    let mut decimal_position = 0i64;
+    let mut saw_digit = false;
+    let mut saw_decimal_point = false;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'0'..=b'9' => {
+                digits.push(bytes[index] - b'0');
+                if !saw_decimal_point {
+                    decimal_position += 1;
+                }
+                saw_digit = true;
+                index += 1;
+            }
+            b'.' if !saw_decimal_point => {
+                saw_decimal_point = true;
+                index += 1;
+            }
+            b'e' | b'E' => break,
+            _ => return None,
+        }
+    }
+    if !saw_digit {
+        return None;
+    }
+    if index < bytes.len() {
+        index += 1;
+        let exponent_negative = match bytes.get(index) {
+            Some(b'-') => {
+                index += 1;
+                true
+            }
+            Some(b'+') => {
+                index += 1;
+                false
+            }
+            _ => false,
+        };
+        let exponent_start = index;
+        let mut exponent = 0i64;
+        while index < bytes.len() {
+            let byte = bytes[index];
+            if !byte.is_ascii_digit() {
+                return None;
+            }
+            exponent = exponent.checked_mul(10)?.checked_add(i64::from(byte - b'0'))?;
+            if exponent > 4_096 {
+                return None;
+            }
+            index += 1;
+        }
+        if index == exponent_start {
+            return None;
+        }
+        if exponent_negative {
+            exponent = -exponent;
+        }
+        decimal_position = decimal_position.checked_add(exponent)?;
+    }
+    Some(DecimalDigits {
+        negative,
+        digits,
+        decimal_position,
+    })
 }
 
 fn format_duration<'a>(raw: &'a str, format: Option<&str>) -> Cow<'a, str> {
@@ -720,6 +906,145 @@ mod tests {
                 "invalid timestamp formatting falls back to raw for {expression}"
             );
         }
+    }
+
+    #[test]
+    fn ratio_formats_round_exact_decimal_half_up_and_keep_precision() {
+        assert_eq!(format("cache_rate", "cache_rate", "0.145"), "0.145");
+        assert_eq!(
+            format("turn_cache_rate", "turn_cache_rate", "0.125"),
+            "0.125"
+        );
+        assert_eq!(format("cache_rate", "cache_rate|fixed.0", "0.5"), "1");
+        assert_eq!(
+            format("cache_rate", "cache_rate|fixed.0", "0.49999999999999994"),
+            "0"
+        );
+        assert_eq!(format("cache_rate", "cache_rate|fixed.2", "0.145"), "0.15");
+        assert_eq!(
+            format("turn_cache_rate", "turn_cache_rate|fixed.2", "0.125"),
+            "0.13"
+        );
+        assert_eq!(format("cache_rate", "cache_rate|fixed.2", "2.675"), "2.68");
+        assert_eq!(format("cache_rate", "cache_rate|fixed.2", "0.005"), "0.01");
+        assert_eq!(format("cache_rate", "cache_rate|fixed.3", "0.5"), "0.500");
+        assert_eq!(
+            format("turn_cache_rate", "turn_cache_rate|fixed.6", "0.1234565"),
+            "0.123457"
+        );
+        assert_eq!(
+            format("cache_rate", "cache_rate|percent", "0.125"),
+            "12.5%"
+        );
+        assert_eq!(
+            format("turn_cache_rate", "turn_cache_rate|percent", "0.125"),
+            "12.5%"
+        );
+        assert_eq!(
+            format("turn_cache_rate", "turn_cache_rate|percent.0", "0.125"),
+            "13%"
+        );
+        assert_eq!(
+            format("cache_rate", "cache_rate|percent.2", "0.12345"),
+            "12.35%"
+        );
+        assert_eq!(
+            format("turn_cache_rate", "turn_cache_rate|percent.2", "0.125"),
+            "12.50%"
+        );
+
+        let fixed = [
+            "0", "0.1", "0.12", "0.123", "0.1235", "0.12346", "0.123457",
+        ];
+        for (precision, expected) in fixed.iter().enumerate() {
+            let expression = format!("cache_rate|fixed.{precision}");
+            assert_eq!(format("cache_rate", &expression, "0.1234567"), *expected);
+        }
+        let percent = [
+            "12%",
+            "12.3%",
+            "12.35%",
+            "12.346%",
+            "12.3457%",
+            "12.34567%",
+            "12.345670%",
+        ];
+        for (precision, expected) in percent.iter().enumerate() {
+            let expression = format!("turn_cache_rate|percent.{precision}");
+            assert_eq!(
+                format("turn_cache_rate", &expression, "0.1234567"),
+                *expected
+            );
+        }
+
+        assert_eq!(format("cache_rate", "cache_rate|fixed.2", "0"), "0.00");
+        assert_eq!(
+            format("cache_rate", "cache_rate|fixed.0", "1"),
+            "1"
+        );
+        assert_eq!(format("cache_rate", "cache_rate|percent", "0"), "0.0%");
+        assert_eq!(
+            format("cache_rate", "cache_rate|percent.0", "0"),
+            "0%"
+        );
+        assert_eq!(
+            format("turn_cache_rate", "turn_cache_rate|percent", "1"),
+            "100.0%"
+        );
+        assert_eq!(
+            format("turn_cache_rate", "turn_cache_rate|percent.0", "1"),
+            "100%"
+        );
+        assert_eq!(
+            format("cache_rate", "cache_rate|percent.1", "0.999999"),
+            "100.0%"
+        );
+        assert_eq!(
+            format("cache_rate", "cache_rate|percent.0", "0.999999"),
+            "100%"
+        );
+
+        let raw = "0.145";
+        assert_eq!(format("cache_rate", "cache_rate|fixed.2", raw), "0.15");
+        assert_eq!(format("cache_rate", "cache_rate|percent", raw), "14.5%");
+        assert_eq!(format("cache_rate", "cache_rate|fixed.2", raw), "0.15");
+    }
+
+    #[test]
+    fn ratio_formats_fall_back_for_invalid_directives_raw_values_and_unknown_keys() {
+        for (key, expression) in [
+            ("cache_rate", "cache_rate|fixed"),
+            ("cache_rate", "cache_rate|fixed."),
+            ("cache_rate", "cache_rate|fixed.7"),
+            ("cache_rate", "cache_rate|fixed.00"),
+            ("cache_rate", "cache_rate|percent."),
+            ("cache_rate", "cache_rate|percent.7"),
+            ("cache_rate", "cache_rate|percent.00"),
+            ("cache_rate", "cache_rate|percent|UTC"),
+            ("cache_rate", "cache_rate|bogus"),
+            ("turn_cache_rate", "turn_cache_rate|fixed.7"),
+            ("turn_cache_rate", "turn_cache_rate|percent|UTC"),
+        ] {
+            assert_eq!(format(key, expression, "0.125"), "0.125", "{expression}");
+        }
+        for raw in [
+            "",
+            ".",
+            "-",
+            "not-a-rate",
+            "NaN",
+            "inf",
+            "0.5.1",
+            "1e",
+            "0.5e+3x",
+        ] {
+            assert_eq!(format("cache_rate", "cache_rate|percent", raw), raw);
+        }
+        assert_eq!(
+            format("custom_rate", "custom_rate|percent", "0.5"),
+            "0.5"
+        );
+        assert_eq!(format("unknown", "unknown|fixed.2", "0.5"), "0.5");
     }
 
     #[test]

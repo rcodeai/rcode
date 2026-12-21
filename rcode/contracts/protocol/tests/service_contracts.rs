@@ -2266,7 +2266,13 @@ fn status_templates_use_defaults_only_for_missing_fields() {
     assert_eq!(DEFAULT_TOP_STATUS_TEMPLATE, &["{session}"][..]);
     assert_eq!(
         DEFAULT_BOTTOM_STATUS_TEMPLATE,
-        &["{turn_status}", "{background_busy}", "{model}", "config v{config_version}"][..]
+        &[
+            "{turn_status}",
+            "{background_busy}",
+            "{model}",
+            "config v{config_version}",
+            "cache rate {cache_rate|percent}"
+        ][..]
     );
     assert_eq!(
         status_template_from_raw(None, defaults).expect("missing template uses defaults"),

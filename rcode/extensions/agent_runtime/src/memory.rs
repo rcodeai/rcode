@@ -827,6 +827,7 @@ mod tests {
                 cache_read_input_tokens: empty_count,
                 cache_write_input_tokens: empty_count,
                 uncached_input_tokens: empty_count,
+                cache_usage: None,
                 stream_output: None,
                 request_output: None,
             },

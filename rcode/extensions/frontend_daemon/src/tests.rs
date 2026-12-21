@@ -37,7 +37,8 @@ use rcode_protocol::{
     ToolFeedback, ToolCallStartedEvent, ToolOutputChunkEvent, ToolPresentation,
     ToolPresentationMode, ToolPresentationStatus, ToolReference, TurnCancelOutcome,
     TurnCompletedEvent,
-    TurnCompletionStatus, TurnId, TurnInterval, TurnMetricCount, TurnMetricsPage, TurnMetricsRecord,
+    TurnCacheUsage, TurnCompletionStatus, TurnId, TurnInterval, TurnMetricCount,
+    TurnMetricsPage, TurnMetricsRecord,
     TurnMetricsTotals, TurnMetricsView, TurnStartedEvent, TurnRequestOutputMetrics,
     TurnStreamOutputMetrics, SubagentMessage, SubagentSummary, SubagentView,
 };
@@ -7761,6 +7762,12 @@ fn api_measured_turn_metrics_record(
         reported_responses: 2,
         overflowed: false,
     });
+    record.totals.cache_usage = Some(TurnCacheUsage {
+        input_tokens: 4,
+        cache_read_input_tokens: 3,
+        reported_responses: 1,
+        overflowed: false,
+    });
     record
 }
 
@@ -8510,10 +8517,18 @@ async fn turn_metrics_list_pages_root_child_history_and_reconnects_with_explicit
         api_live_status(&meta, session_scope.id(), false, false, Some(0)),
         None,
     );
+    let mut root_record =
+        api_turn_metrics_record("root-record-1", None, "agent-root", "turn-root-1", true);
+    root_record.totals.cache_usage = Some(TurnCacheUsage {
+        input_tokens: 8,
+        cache_read_input_tokens: 2,
+        reported_responses: 2,
+        overflowed: false,
+    });
     controller.set_turn_metrics_records(
         session_id,
         Some(vec![
-            api_turn_metrics_record("root-record-1", None, "agent-root", "turn-root-1", true),
+            root_record,
             api_turn_metrics_record(
                 "child-record-1",
                 Some("root-record-1"),
@@ -8550,6 +8565,21 @@ async fn turn_metrics_list_pages_root_child_history_and_reconnects_with_explicit
     assert_eq!(
         first["result"]["records"][0]["totals"]["output_tokens"]["reported_responses"],
         2
+    );
+    assert_eq!(
+        first["result"]["records"][0]["totals"]["cache_usage"],
+        json!({
+            "input_tokens": 8,
+            "cache_read_input_tokens": 2,
+            "reported_responses": 2,
+            "overflowed": false
+        })
+    );
+    assert!(
+        first["result"]["records"][1]["totals"]
+            .get("cache_usage")
+            .is_none(),
+        "absent cache_usage is omitted"
     );
     assert_eq!(first["result"]["records"][0]["total_tokens"], 19);
     assert!(
@@ -9017,7 +9047,7 @@ async fn turn_metrics_list_is_available_over_injected_stdio() {
         json!([
             "in {turn_uncached_input_tokens|compact}",
             "out {turn_output_tokens|compact}",
-            "cached {turn_cache_read_input_tokens|compact}",
+            "cached {turn_cache_read_input_tokens|compact} ({turn_cache_rate|percent})",
             "{turn_duration_seconds} s",
             "~{turn_estimated_output_tokens_per_second} tps"
         ])
@@ -9029,7 +9059,8 @@ async fn turn_metrics_list_is_available_over_injected_stdio() {
             "turn_output_tokens": "7",
             "turn_cache_read_input_tokens": "≥3",
             "turn_duration_seconds": "120",
-            "turn_estimated_output_tokens_per_second": "12.3"
+            "turn_estimated_output_tokens_per_second": "12.3",
+            "turn_cache_rate": "0.75"
         })
     );
     scope.request_shutdown();
@@ -9111,7 +9142,8 @@ async fn turn_metrics_list_is_available_over_unix_socket() {
             "turn_output_tokens": "7",
             "turn_cache_read_input_tokens": "≥3",
             "turn_duration_seconds": "120",
-            "turn_estimated_output_tokens_per_second": "12.3"
+            "turn_estimated_output_tokens_per_second": "12.3",
+            "turn_cache_rate": "0.75"
         })
     );
     scope.request_shutdown();
@@ -9937,6 +9969,16 @@ async fn status_template_edges_use_shared_demand_without_extra_reads() {
         api_live_status(&meta, session_scope.id(), false, false, Some(3)),
         Some(rcode_protocol::TurnMetricsSummary {
             root_turns: 9,
+            totals: rcode_protocol::TurnMetricsTotals {
+                completed_responses: 2,
+                cache_usage: Some(TurnCacheUsage {
+                    input_tokens: 8,
+                    cache_read_input_tokens: 2,
+                    reported_responses: 2,
+                    overflowed: false,
+                }),
+                ..rcode_protocol::TurnMetricsTotals::default()
+            },
             ..rcode_protocol::TurnMetricsSummary::default()
         }),
     );
@@ -9969,6 +10011,46 @@ async fn status_template_edges_use_shared_demand_without_extra_reads() {
         &scope,
         crate::status_api::Bar::Top
     ));
+
+    let bottom = crate::status_api::read(&scope, crate::status_api::Bar::Bottom, &session_id)
+        .await
+        .expect("read default bottom template");
+    assert_eq!(
+        bottom["template"],
+        json!([
+            "{turn_status}",
+            "{background_busy}",
+            "{model}",
+            "config v{config_version}",
+            "cache rate {cache_rate|percent}"
+        ])
+    );
+    assert_eq!(
+        bottom["values"],
+        json!({
+            "turn_status": "",
+            "background_busy": "3 background session(s) busy",
+            "config_version": "1",
+            "cache_rate": "0.25"
+        })
+    );
+    assert!(bottom["values"].get("model").is_none());
+    assert!(bottom["values"].get("cache_rate|percent").is_none());
+    assert!(crate::status_api::mentions_background_busy(
+        &scope,
+        crate::status_api::Bar::Bottom
+    ));
+    let bottom_calls = controller.calls();
+    assert_eq!(
+        bottom_calls.live_status_calls,
+        vec![
+            (session_id.0.clone(), false),
+            (session_id.0.clone(), true),
+            (session_id.0.clone(), false)
+        ]
+    );
+    assert_eq!(bottom_calls.summary_calls, vec![session_id.0.clone()]);
+    assert_eq!(bottom_calls.active_list_calls, 0);
 }
 
 #[tokio::test]
@@ -9987,7 +10069,10 @@ async fn status_format_expressions_resolve_by_base_key_and_keep_raw_values() {
             "{background_busy|compact}",
             "{background_busy|grouped}",
             "{recorded_root_turns|grouped}",
-            "{recorded_root_turns|compact}"
+            "{recorded_root_turns|compact}",
+            "{cache_rate}",
+            "{cache_rate|fixed.2}",
+            "{cache_rate|percent.1}"
         ],
         "turn_footer": [
             "{turn_duration_seconds|seconds}",
@@ -9996,6 +10081,9 @@ async fn status_format_expressions_resolve_by_base_key_and_keep_raw_values() {
             "{turn_output_tokens|compact}",
             "{turn_output_tokens|grouped}",
             "{turn_input_tokens|raw}",
+            "{turn_cache_rate}",
+            "{turn_cache_rate|fixed.3}",
+            "{turn_cache_rate|percent.1}",
             "{turn_unknown|custom}",
             "{turn_duration_seconds}"
         ]
@@ -10016,6 +10104,12 @@ async fn status_format_expressions_resolve_by_base_key_and_keep_raw_values() {
         reported_responses: 2,
         overflowed: false,
     };
+    summary.totals.cache_usage = Some(TurnCacheUsage {
+        input_tokens: 8,
+        cache_read_input_tokens: 2,
+        reported_responses: 2,
+        overflowed: false,
+    });
     controller.add_live(
         meta.clone(),
         api_live_status(&meta, session_scope.id(), false, false, Some(3)),
@@ -10029,6 +10123,12 @@ async fn status_format_expressions_resolve_by_base_key_and_keep_raw_values() {
         true,
     );
     record.duration_ms = 1234;
+    record.totals.cache_usage = Some(TurnCacheUsage {
+        input_tokens: 8,
+        cache_read_input_tokens: 4,
+        reported_responses: 2,
+        overflowed: false,
+    });
     controller.set_turn_metrics_records(session_id.0.as_str(), Some(vec![record]));
     scope
         .register_service::<dyn SessionController>(controller.clone())
@@ -10059,7 +10159,8 @@ async fn status_format_expressions_resolve_by_base_key_and_keep_raw_values() {
         bottom["values"],
         json!({
             "background_busy": "3 background session(s) busy",
-            "recorded_root_turns": "1234"
+            "recorded_root_turns": "1234",
+            "cache_rate": "0.25"
         })
     );
     assert!(crate::status_api::mentions_background_busy(
@@ -10082,7 +10183,8 @@ async fn status_format_expressions_resolve_by_base_key_and_keep_raw_values() {
             "turn_duration_seconds": "1234",
             "turn_duration_ms": "1234",
             "turn_output_tokens": "7",
-            "turn_input_tokens": "12"
+            "turn_input_tokens": "12",
+            "turn_cache_rate": "0.5"
         })
     );
 
@@ -11022,7 +11124,8 @@ async fn status_turn_get_selects_latest_and_indexed_intervals_with_legacy_fallba
         "{turn_total_tokens}",
         "{turn_duration_ms}",
         "{turn_completed_at_ms}",
-        "{turn_estimated_output_tokens_per_second}"
+        "{turn_estimated_output_tokens_per_second}",
+        "{turn_cache_rate}"
     ]);
     let scope = Scope::new_root(api_test_document(
         &config,
@@ -11058,6 +11161,12 @@ async fn status_turn_get_selects_latest_and_indexed_intervals_with_legacy_fallba
             reported_responses: 2,
             overflowed: false,
         }),
+        cache_usage: Some(TurnCacheUsage {
+            input_tokens: 30,
+            cache_read_input_tokens: 6,
+            reported_responses: 2,
+            overflowed: false,
+        }),
         ..TurnMetricsTotals::default()
     };
     let first_totals = TurnMetricsTotals {
@@ -11071,6 +11180,12 @@ async fn status_turn_get_selects_latest_and_indexed_intervals_with_legacy_fallba
             reported_responses: 1,
             overflowed: false,
         }),
+        cache_usage: Some(TurnCacheUsage {
+            input_tokens: 4,
+            cache_read_input_tokens: 1,
+            reported_responses: 1,
+            overflowed: false,
+        }),
         ..TurnMetricsTotals::default()
     };
     let latest_totals = TurnMetricsTotals {
@@ -11081,6 +11196,12 @@ async fn status_turn_get_selects_latest_and_indexed_intervals_with_legacy_fallba
         request_output: Some(TurnRequestOutputMetrics {
             output_tokens: 6,
             duration_ns: 30_000_000,
+            reported_responses: 1,
+            overflowed: false,
+        }),
+        cache_usage: Some(TurnCacheUsage {
+            input_tokens: 10,
+            cache_read_input_tokens: 5,
             reported_responses: 1,
             overflowed: false,
         }),
@@ -11111,6 +11232,12 @@ async fn status_turn_get_selects_latest_and_indexed_intervals_with_legacy_fallba
         input_tokens: api_exact_count(30, 1),
         output_tokens: api_exact_count(7, 1),
         uncached_input_tokens: api_exact_count(11, 1),
+        cache_usage: Some(TurnCacheUsage {
+            input_tokens: 20,
+            cache_read_input_tokens: 5,
+            reported_responses: 1,
+            overflowed: false,
+        }),
         ..TurnMetricsTotals::default()
     };
     controller.set_turn_metrics_records(session_id, Some(vec![record, legacy]));
@@ -11144,7 +11271,8 @@ async fn status_turn_get_selects_latest_and_indexed_intervals_with_legacy_fallba
             "turn_total_tokens": "26",
             "turn_duration_ms": "80",
             "turn_completed_at_ms": "1200",
-            "turn_estimated_output_tokens_per_second": "200.0"
+            "turn_estimated_output_tokens_per_second": "200.0",
+            "turn_cache_rate": "0.5"
         })
     );
 
@@ -11169,7 +11297,8 @@ async fn status_turn_get_selects_latest_and_indexed_intervals_with_legacy_fallba
             "turn_total_tokens": "14",
             "turn_duration_ms": "120",
             "turn_completed_at_ms": "1120",
-            "turn_estimated_output_tokens_per_second": "80.0"
+            "turn_estimated_output_tokens_per_second": "80.0",
+            "turn_cache_rate": "0.25"
         })
     );
 
@@ -11237,7 +11366,8 @@ async fn status_turn_get_selects_latest_and_indexed_intervals_with_legacy_fallba
             "turn_output_tokens": "7",
             "turn_total_tokens": "37",
             "turn_duration_ms": "77",
-            "turn_completed_at_ms": "7700"
+            "turn_completed_at_ms": "7700",
+            "turn_cache_rate": "0.25"
         })
     );
     assert!(legacy["result"]["values"]
@@ -11425,7 +11555,7 @@ async fn status_turn_get_default_footer_uses_interval_uncached_and_omits_missing
         json!([
             "in {turn_uncached_input_tokens|compact}",
             "out {turn_output_tokens|compact}",
-            "cached {turn_cache_read_input_tokens|compact}",
+            "cached {turn_cache_read_input_tokens|compact} ({turn_cache_rate|percent})",
             "{turn_duration_seconds} s",
             "~{turn_estimated_output_tokens_per_second} tps"
         ])
@@ -11437,7 +11567,8 @@ async fn status_turn_get_default_footer_uses_interval_uncached_and_omits_missing
             "turn_output_tokens": "6",
             "turn_cache_read_input_tokens": "3",
             "turn_duration_seconds": "80",
-            "turn_estimated_output_tokens_per_second": "200.0"
+            "turn_estimated_output_tokens_per_second": "200.0",
+            "turn_cache_rate": "0.15"
         })
     );
     assert!(selected_response["result"]["values"]
@@ -11464,7 +11595,8 @@ async fn status_turn_get_default_footer_uses_interval_uncached_and_omits_missing
         json!({
             "turn_output_tokens": "6",
             "turn_cache_read_input_tokens": "3",
-            "turn_duration_seconds": "80"
+            "turn_duration_seconds": "80",
+            "turn_cache_rate": "0.15"
         })
     );
     assert!(missing_response["result"]["values"]
@@ -16733,6 +16865,12 @@ async fn tool_presentation_subscriptions_are_explicit_root_fenced_and_unsubscrib
             input_tokens: api_exact_count(5, 1),
             output_tokens: api_exact_count(2, 1),
             uncached_input_tokens: api_exact_count(4, 1),
+            cache_usage: Some(TurnCacheUsage {
+                input_tokens: 5,
+                cache_read_input_tokens: 0,
+                reported_responses: 1,
+                overflowed: false,
+            }),
             ..TurnMetricsTotals::default()
         },
     });
@@ -16941,6 +17079,12 @@ async fn tool_presentation_subscriptions_are_explicit_root_fenced_and_unsubscrib
                 },
                 "uncached_input_tokens": {
                     "known_sum": 4,
+                    "reported_responses": 1,
+                    "overflowed": false
+                },
+                "cache_usage": {
+                    "input_tokens": 5,
+                    "cache_read_input_tokens": 0,
                     "reported_responses": 1,
                     "overflowed": false
                 }
