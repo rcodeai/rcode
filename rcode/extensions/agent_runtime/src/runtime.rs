@@ -12,6 +12,7 @@ use crate::MAX_TURN_METRICS_RECORD_IDS;
 use crate::MAX_SESSION_REPLAY_CHILD_REPLIES;
 use crate::config_bindings::AgentRuntimeBindings;
 use crate::config::AgentRuntimeConfig;
+use crate::injection::{InjectionCloseGuard, InjectionQueue};
 use crate::memory::InMemorySessionStore;
 use crate::util::{lock_or_recover, now_ms};
 use crate::SOURCE;
@@ -22,18 +23,18 @@ use rcode_protocol::topics;
 use rcode_protocol::{
     keys, session_metadata_keys, ActivityStatus, AgentContextState, AgentId, AgentLaunchKind,
     AgentMailbox, AgentMailboxMessage, AgentRecovery, AgentRetryProvenance, ArtifactStore,
-    ChildConversation, ContextMode, DialogMessage, LiveSessionStatus, ModelSpec,
-    OperationContext, OperationId, OperationResult, SessionCloseOutcome, SessionClosedEvent,
-    SessionController, SessionCreatedEvent, SessionDeleteOutcome, SessionDeleteStatus,
-    SessionDeletedEvent, SessionId, SessionLease, SessionMeta, SessionMetadataUpdatedEvent,
-    SessionModelConfig, SessionModelPatch, SessionReplay, SessionReplayChildReply,
-    SessionReplayRootRetry, SessionStore, StatusBarItemProvider, StatusBarRegistry,
-    StatusBarUpdatedEvent, StoreDeleteOutcome, StoreModelPatchOutcome, SubagentActivity,
-    SubagentMessage, SubagentSpawner, SubagentSummary, SubagentView, TokenUsage,
+    ChildConversation, ContextMode, DialogMessage, InjectionRequest, InjectionRole, InjectionTarget,
+    LiveSessionStatus, ModelSpec, OperationContext, OperationId, OperationResult, PendingInjection,
+    SessionCloseOutcome, SessionClosedEvent, SessionController, SessionCreatedEvent,
+    SessionDeleteOutcome, SessionDeleteStatus, SessionDeletedEvent, SessionId, SessionLease,
+    SessionMeta, SessionMetadataUpdatedEvent, SessionModelConfig, SessionModelPatch, SessionReplay,
+    SessionReplayChildReply, SessionReplayRootRetry, SessionStore, StatusBarItemProvider,
+    StatusBarRegistry, StatusBarUpdatedEvent, StoreDeleteOutcome, StoreModelPatchOutcome,
+    SubagentActivity, SubagentMessage, SubagentSpawner, SubagentSummary, SubagentView, TokenUsage,
     ToolPresentation, ToolPresentationDetail, ToolPresentationPage, ToolPresentationStatus,
-    ToolRegistry, TurnCancelOutcome, TurnCompletedEvent, TurnCompletionStatus,
-    TurnDisplayAnchor, TurnDisplayAnchorKind, TurnId, TurnMetricsPage, TurnMetricsSummary,
-    TurnMetricsView, TurnSubmittedEvent,
+    ToolRegistry, TurnCancelOutcome, TurnCompletedEvent, TurnCompletionStatus, TurnDisplayAnchor,
+    TurnDisplayAnchorKind, TurnId, TurnMetricsPage, TurnMetricsSummary, TurnMetricsView,
+    TurnSubmittedEvent,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::{poll_fn, Future};
@@ -382,6 +383,47 @@ pub(crate) struct SessionHydration {
     pub(crate) routed: Vec<AgentMailboxMessage>,
 }
 
+/// One execution's weak queue registration plus its execution-scope cancellation fence.
+struct InjectionRegistration {
+    queue: Weak<InjectionQueue>,
+    execution_cancelled: Box<dyn Fn() -> bool + Send + Sync>,
+}
+
+/// Exact per-execution injection registry keyed by the full target identity.
+///
+/// Values hold only a weak queue reference plus a cloned cancellation token (through a closure),
+/// so a live session never owns an execution queue or its scope tree; entries are pruned when
+/// the execution scope cancels or the queue drops/closes.
+type InjectionRegistry = HashMap<(SessionId, AgentId, String), InjectionRegistration>;
+
+/// Runtime-owned weak injection registry for one live session incarnation.
+pub(crate) struct SessionInjections {
+    entries: Mutex<InjectionRegistry>,
+}
+
+impl SessionInjections {
+    /// Creates an empty registry for a newly built or restored live session.
+    pub(crate) fn new() -> Self {
+        Self {
+            entries: Mutex::new(HashMap::new()),
+        }
+    }
+}
+
+fn injection_target_error() -> CoreError {
+    CoreError::Config("injection target is not live".to_string())
+}
+
+fn prune_injection_registry(registry: &mut InjectionRegistry) {
+    registry.retain(|_, registration| {
+        !(registration.execution_cancelled)()
+            && registration
+                .queue
+                .upgrade()
+                .is_some_and(|queue| queue.is_open())
+    });
+}
+
 /// One registered live session and its isolated scope tree.
 pub(crate) struct SessionHandle {
     pub(crate) meta: Mutex<SessionMeta>,
@@ -411,6 +453,8 @@ pub(crate) struct SessionHandle {
     pub(crate) active_turn: Mutex<Option<ActiveTurn>>,
     /// Restored-session hydration state; also serializes root mailbox replacement with routing.
     pub(crate) hydration: Mutex<SessionHydration>,
+    /// Weak live execution injection queues for this exact session incarnation.
+    pub(crate) injections: SessionInjections,
 }
 
 impl SessionHandle {
@@ -423,6 +467,98 @@ impl SessionHandle {
     pub(crate) fn worker_is_busy(&self) -> bool {
         lock_or_recover(&self.activity).is_busy()
             || lock_or_recover(&self.active_turn).is_some()
+    }
+
+    /// Registers one fresh live execution injection target and returns its queue plus close guard.
+    ///
+    /// The registry lock is held across queue opening (including synchronous `Opened`
+    /// publication) and weak installation so discovery cannot observe an unopened target or a
+    /// mutation before `Opened`. The registry retains only a weak queue reference and its
+    /// execution-scope cancellation fence, never a scope tree.
+    ///
+    /// Spec: PROTO-API-06, AGT-API-04
+    pub(crate) fn open_injections(
+        &self,
+        turn_scope: &Scope,
+        agent_id: &AgentId,
+    ) -> (Arc<InjectionQueue>, InjectionCloseGuard) {
+        let execution_id = format!("execution-{}", Uuid::new_v4());
+        let target = InjectionTarget {
+            session_id: self.session_id.clone(),
+            agent_id: agent_id.clone(),
+            execution_id: execution_id.clone(),
+        };
+        let key = (
+            self.session_id.clone(),
+            agent_id.clone(),
+            execution_id,
+        );
+        let cancellation_token = turn_scope.cancellation().clone();
+        let mut registry = lock_or_recover(&self.injections.entries);
+        let (queue, guard) = InjectionQueue::open(target, turn_scope.clone());
+        registry.insert(
+            key,
+            InjectionRegistration {
+                queue: Arc::downgrade(&queue),
+                execution_cancelled: Box::new(move || cancellation_token.is_cancelled()),
+            },
+        );
+        prune_injection_registry(&mut registry);
+        drop(registry);
+        (queue, guard)
+    }
+
+    /// Lists this live session incarnation's open targets in deterministic order.
+    pub(crate) fn injection_targets(&self) -> Vec<InjectionTarget> {
+        let mut registry = lock_or_recover(&self.injections.entries);
+        prune_injection_registry(&mut registry);
+        let mut targets: Vec<InjectionTarget> = registry
+            .values()
+            .filter_map(|registration| {
+                if (registration.execution_cancelled)() {
+                    return None;
+                }
+                let queue = registration.queue.upgrade()?;
+                queue.is_open().then(|| queue.target().clone())
+            })
+            .collect();
+        targets.sort_by(|left, right| {
+            left.agent_id
+                .0
+                .cmp(&right.agent_id.0)
+                .then_with(|| left.execution_id.cmp(&right.execution_id))
+        });
+        targets
+    }
+
+    /// Resolves an exact live open queue for one target, pruning closed, cancelled or dead entries.
+    pub(crate) fn injection_queue(&self, target: &InjectionTarget) -> CoreResult<Arc<InjectionQueue>> {
+        if target.session_id != self.session_id {
+            return Err(injection_target_error());
+        }
+        let key = (
+            target.session_id.clone(),
+            target.agent_id.clone(),
+            target.execution_id.clone(),
+        );
+        let mut registry = lock_or_recover(&self.injections.entries);
+        prune_injection_registry(&mut registry);
+        let Some(registration) = registry.get(&key) else {
+            return Err(injection_target_error());
+        };
+        if (registration.execution_cancelled)() {
+            registry.remove(&key);
+            return Err(injection_target_error());
+        }
+        let Some(queue) = registration.queue.upgrade() else {
+            registry.remove(&key);
+            return Err(injection_target_error());
+        };
+        if !queue.is_open() || queue.target() != target {
+            registry.remove(&key);
+            return Err(injection_target_error());
+        }
+        Ok(queue)
     }
 }
 
@@ -2362,6 +2498,60 @@ impl RuntimeCore {
         Arc::clone(&self.admission).try_admit()
     }
 
+    /// Runs one synchronous injection action against the exact current live session incarnation.
+    ///
+    /// Holding the live-session registry lock across lookup and the queue operation fences
+    /// close/delete/removal and same-ID recreation: the target can never redirect to a later
+    /// session generation or an already-removed handle. The returned session scope is the
+    /// owner scope for outer operation completion.
+    fn with_live_injection_queue<T>(
+        &self,
+        target: &InjectionTarget,
+        action: impl FnOnce(&Arc<InjectionQueue>) -> CoreResult<T>,
+    ) -> (Scope, CoreResult<T>) {
+        let sessions = lock_or_recover(&self.sessions);
+        let Some(handle) = sessions.get(&target.session_id) else {
+            return (self.root.clone(), Err(injection_target_error()));
+        };
+        let scope = handle.scope.clone();
+        if handle.scope.cancellation().is_cancelled() {
+            return (scope, Err(injection_target_error()));
+        }
+        let queue = match handle.injection_queue(target) {
+            Ok(queue) => queue,
+            Err(error) => return (scope, Err(error)),
+        };
+        let result = action(&queue);
+        (scope, result)
+    }
+
+    /// Returns the exact current live session scope for one exact live injection target.
+    ///
+    /// Read-only: returns `None` for a non-live session, cancelled session, stale/closed/cancelled
+    /// execution target, or mismatched target identity without mutating queue state or attaching.
+    pub(crate) fn injection_completion_scope(&self, target: &InjectionTarget) -> Option<Scope> {
+        let sessions = lock_or_recover(&self.sessions);
+        let handle = sessions.get(&target.session_id)?;
+        if handle.scope.cancellation().is_cancelled() {
+            return None;
+        }
+        let key = (
+            target.session_id.clone(),
+            target.agent_id.clone(),
+            target.execution_id.clone(),
+        );
+        let registry = lock_or_recover(&handle.injections.entries);
+        let registration = registry.get(&key)?;
+        if (registration.execution_cancelled)() {
+            return None;
+        }
+        let queue = registration.queue.upgrade()?;
+        if !queue.is_open() || queue.target() != target {
+            return None;
+        }
+        Some(handle.scope.clone())
+    }
+
     /// Installs the one durable ingress seal at the start of `DrainObservers` (`AGT-API-08`).
     ///
     /// The synchronous gate is shared with `gated_recv`, so a dequeue+admission either completes
@@ -2594,6 +2784,7 @@ impl RuntimeCore {
             activity: Mutex::new(WorkerActivity::new_accepting()),
             active_turn: Mutex::new(None),
             hydration: Mutex::new(SessionHydration::default()),
+            injections: SessionInjections::new(),
         });
 
         (handle, queue_rx)
@@ -4804,6 +4995,143 @@ impl SessionController for RuntimeCore {
             } else {
                 ActivityStatus::NoOp
             },
+        )
+        .await
+    }
+
+    /// Lists live open injection targets for the exact live session; never attaches or creates.
+    ///
+    /// Spec: PROTO-API-06
+    async fn list_injection_targets(
+        &self,
+        session_id: &SessionId,
+    ) -> CoreResult<Vec<InjectionTarget>> {
+        let _admission = self.admit_lifecycle()?;
+        let sessions = lock_or_recover(&self.sessions);
+        let Some(handle) = sessions.get(session_id) else {
+            return Ok(Vec::new());
+        };
+        if handle.scope.cancellation().is_cancelled() {
+            return Ok(Vec::new());
+        }
+        Ok(handle.injection_targets())
+    }
+
+    /// Admits one injection entry and completes the outer operation without `operation.message`.
+    ///
+    /// Spec: PROTO-API-06, PROTO-API-12
+    async fn enqueue_injection(
+        &self,
+        operation: OperationContext,
+        target: &InjectionTarget,
+        request: InjectionRequest,
+    ) -> CoreResult<OperationResult<PendingInjection>> {
+        let _admission = self.admit_lifecycle()?;
+        let source_id = operation.source().to_string();
+        let (owner_scope, result) = self.with_live_injection_queue(target, |queue| {
+            queue.enqueue(request, source_id)
+        });
+        self.finish_operation(
+            operation,
+            "injection.enqueue",
+            Some(target.session_id.clone()),
+            &owner_scope,
+            result,
+            ActivityStatus::Succeeded,
+        )
+        .await
+    }
+
+    /// Atomically admits a nonempty batch in request order and completes the outer operation.
+    ///
+    /// Spec: PROTO-API-06, PROTO-API-12
+    async fn enqueue_injections(
+        &self,
+        operation: OperationContext,
+        target: &InjectionTarget,
+        requests: Vec<InjectionRequest>,
+    ) -> CoreResult<OperationResult<Vec<PendingInjection>>> {
+        let _admission = self.admit_lifecycle()?;
+        let source_id = operation.source().to_string();
+        let (owner_scope, result) = self.with_live_injection_queue(target, |queue| {
+            queue.enqueue_batch(requests, source_id)
+        });
+        self.finish_operation(
+            operation,
+            "injection.enqueue_batch",
+            Some(target.session_id.clone()),
+            &owner_scope,
+            result,
+            ActivityStatus::Succeeded,
+        )
+        .await
+    }
+
+    /// Lists pending entries for the exact target in delivery order.
+    ///
+    /// Spec: PROTO-API-06
+    async fn list_injections(
+        &self,
+        target: &InjectionTarget,
+    ) -> CoreResult<Vec<PendingInjection>> {
+        let _admission = self.admit_lifecycle()?;
+        let (_owner_scope, result) =
+            self.with_live_injection_queue(target, |queue| queue.list_pending());
+        result
+    }
+
+    /// Withdraws the newest pending entry of one role and completes the outer operation.
+    ///
+    /// Spec: PROTO-API-06, PROTO-API-12
+    async fn pop_injection(
+        &self,
+        operation: OperationContext,
+        target: &InjectionTarget,
+        role: InjectionRole,
+    ) -> CoreResult<OperationResult<Option<PendingInjection>>> {
+        let _admission = self.admit_lifecycle()?;
+        let (owner_scope, result) =
+            self.with_live_injection_queue(target, |queue| queue.pop(role));
+        let success_status = if matches!(&result, Ok(None)) {
+            ActivityStatus::NoOp
+        } else {
+            ActivityStatus::Succeeded
+        };
+        self.finish_operation(
+            operation,
+            "injection.pop",
+            Some(target.session_id.clone()),
+            &owner_scope,
+            result,
+            success_status,
+        )
+        .await
+    }
+
+    /// Withdraws the matching pending entry and completes the outer operation.
+    ///
+    /// Spec: PROTO-API-06, PROTO-API-12
+    async fn remove_injection(
+        &self,
+        operation: OperationContext,
+        target: &InjectionTarget,
+        id: &str,
+    ) -> CoreResult<OperationResult<Option<PendingInjection>>> {
+        let _admission = self.admit_lifecycle()?;
+        let (owner_scope, result) =
+            self.with_live_injection_queue(target, |queue| queue.remove(id));
+        let success_status = if matches!(&result, Ok(None)) {
+            ActivityStatus::NoOp
+        } else {
+            ActivityStatus::Succeeded
+        };
+        self.finish_operation(
+            operation,
+            "injection.remove",
+            Some(target.session_id.clone()),
+            &owner_scope,
+            result,
+            success_status,
         )
         .await
     }
@@ -9011,6 +9339,12 @@ impl RuntimeServiceBinding {
     pub(crate) fn upgrade_for_roles(&self) -> CoreResult<Arc<RuntimeCore>> {
         self.runtime.upgrade().ok_or(CoreError::Cancelled)
     }
+
+    pub(crate) fn injection_completion_scope(&self, target: &InjectionTarget) -> Option<Scope> {
+        self.upgrade_for_roles()
+            .ok()?
+            .injection_completion_scope(target)
+    }
 }
 #[async_trait]
 impl SessionController for RuntimeServiceBinding {
@@ -9107,6 +9441,64 @@ impl SessionController for RuntimeServiceBinding {
     ) -> CoreResult<OperationResult<TurnCancelOutcome>> {
         let runtime = self.upgrade_runtime()?;
         runtime.cancel_turn(operation, session_id, turn_id).await
+    }
+
+    async fn list_injection_targets(
+        &self,
+        session_id: &SessionId,
+    ) -> CoreResult<Vec<InjectionTarget>> {
+        let runtime = self.upgrade_runtime()?;
+        runtime.list_injection_targets(session_id).await
+    }
+
+    async fn enqueue_injection(
+        &self,
+        operation: OperationContext,
+        target: &InjectionTarget,
+        request: InjectionRequest,
+    ) -> CoreResult<OperationResult<PendingInjection>> {
+        let runtime = self.upgrade_runtime()?;
+        runtime.enqueue_injection(operation, target, request).await
+    }
+
+    async fn enqueue_injections(
+        &self,
+        operation: OperationContext,
+        target: &InjectionTarget,
+        requests: Vec<InjectionRequest>,
+    ) -> CoreResult<OperationResult<Vec<PendingInjection>>> {
+        let runtime = self.upgrade_runtime()?;
+        runtime
+            .enqueue_injections(operation, target, requests)
+            .await
+    }
+
+    async fn list_injections(
+        &self,
+        target: &InjectionTarget,
+    ) -> CoreResult<Vec<PendingInjection>> {
+        let runtime = self.upgrade_runtime()?;
+        runtime.list_injections(target).await
+    }
+
+    async fn pop_injection(
+        &self,
+        operation: OperationContext,
+        target: &InjectionTarget,
+        role: InjectionRole,
+    ) -> CoreResult<OperationResult<Option<PendingInjection>>> {
+        let runtime = self.upgrade_runtime()?;
+        runtime.pop_injection(operation, target, role).await
+    }
+
+    async fn remove_injection(
+        &self,
+        operation: OperationContext,
+        target: &InjectionTarget,
+        id: &str,
+    ) -> CoreResult<OperationResult<Option<PendingInjection>>> {
+        let runtime = self.upgrade_runtime()?;
+        runtime.remove_injection(operation, target, id).await
     }
 
     async fn submit_turn_and_wait(
@@ -9330,5 +9722,462 @@ mod runtime_service_lifecycle_tests {
             controller.list_active_sessions().await,
             Err(CoreError::Cancelled)
         ));
+    }
+}
+
+#[cfg(test)]
+mod injection_tests {
+    use super::*;
+    use rcode_core::{ConfigDocument, ScopeFilter};
+    use rcode_protocol::{ActivityCompletedEvent, OperationSource, TurnInjectionStatus};
+
+    fn injection_test_meta(session_id: &SessionId) -> SessionMeta {
+        SessionMeta {
+            session_id: session_id.clone(),
+            directory: None,
+            title: None,
+            created_at_ms: 0,
+            tags: Vec::new(),
+            metadata: BTreeMap::new(),
+            extra: serde_json::Map::new(),
+        }
+    }
+
+    fn injection_test_handle(
+        runtime: &Arc<RuntimeCore>,
+        meta: SessionMeta,
+    ) -> Arc<SessionHandle> {
+        let store: Arc<dyn SessionStore> = runtime.fallback_store.clone();
+        let (handle, _queue) =
+            runtime.build_live_handle(meta, store, &AgentRuntimeConfig::default());
+        handle
+    }
+
+    fn injection_operation() -> (OperationContext, OperationId) {
+        let operation_id = rcode_protocol::OperationIdIssuer::new()
+            .issue()
+            .expect("issue injection operation ID");
+        let operation =
+            OperationContext::new(operation_id.clone()).with_source(OperationSource::cli(true));
+        (operation, operation_id)
+    }
+
+    fn injection_request(role: InjectionRole, content: &str) -> InjectionRequest {
+        InjectionRequest {
+            role,
+            content: content.to_string(),
+            timeout_ms: None,
+        }
+    }
+
+    fn injection_activity_events(
+        receiver: &mut EventReceiver<ActivityCompletedEvent>,
+    ) -> Vec<ActivityCompletedEvent> {
+        receiver
+            .drain_observer_snapshot()
+            .expect("activity observer drains")
+            .into_iter()
+            .map(|envelope| envelope.payload.as_ref().clone())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn injection_controller_completes_operations_and_prunes_closed_targets() {
+        let root = Scope::new_root(ConfigDocument::new());
+        let runtime = activated_test_runtime(root.clone());
+        let session_id = SessionId::new("injection-session");
+        let handle = injection_test_handle(&runtime, injection_test_meta(&session_id));
+        lock_or_recover(&runtime.sessions).insert(session_id.clone(), Arc::clone(&handle));
+        let controller = root
+            .require_service::<dyn SessionController>()
+            .expect("session controller service");
+
+        let mut updates = root
+            .event_bus()
+            .subscribe(&topics::TURN_INJECTION_UPDATED, ScopeFilter::All)
+            .expect("subscribe injection updates");
+        let mut activities = root
+            .event_bus()
+            .subscribe(&topics::ACTIVITY_COMPLETED, ScopeFilter::All)
+            .expect("subscribe activity completions");
+        let mut operation_messages = root
+            .event_bus()
+            .subscribe(&topics::OPERATION_MESSAGE, ScopeFilter::All)
+            .expect("subscribe operation messages");
+
+        let turn_scope = handle.agent_scope.fork_pinned();
+        let (queue, guard) = handle.open_injections(&turn_scope, &handle.agent_id);
+        let target = queue.target().clone();
+        assert_eq!(target.session_id, session_id);
+        assert_eq!(target.agent_id, handle.agent_id);
+        assert_eq!(target.agent_id.0, format!("{}.agent-0", session_id.0));
+
+        let opened: Vec<TurnInjectionStatus> = updates
+            .drain_observer_snapshot()
+            .expect("injection observer drains")
+            .into_iter()
+            .map(|envelope| envelope.payload.status)
+            .collect();
+        assert_eq!(opened, vec![TurnInjectionStatus::Opened]);
+        assert_eq!(
+            controller
+                .list_injection_targets(&session_id)
+                .await
+                .expect("list live injection targets"),
+            vec![target.clone()]
+        );
+
+        let (operation, operation_id) = injection_operation();
+        let source_id = operation.source().to_string();
+        let admitted = controller
+            .enqueue_injection(
+                operation,
+                &target,
+                injection_request(InjectionRole::User, "injected user"),
+            )
+            .await
+            .expect("enqueue injection")
+            .outcome;
+        assert_eq!(admitted.source_id, source_id);
+        assert_eq!(admitted.content, "injected user");
+        let queued: Vec<TurnInjectionStatus> = updates
+            .drain_observer_snapshot()
+            .expect("injection observer drains")
+            .into_iter()
+            .map(|envelope| envelope.payload.status)
+            .collect();
+        assert_eq!(queued, vec![TurnInjectionStatus::Queued]);
+        let completed = injection_activity_events(&mut activities);
+        assert_eq!(completed.len(), 1);
+        assert_eq!(completed[0].operation_id, operation_id);
+        assert_eq!(completed[0].kind, "injection.enqueue");
+        assert_eq!(completed[0].status, ActivityStatus::Succeeded);
+        assert_eq!(completed[0].session_id, Some(session_id.clone()));
+
+        assert_eq!(
+            controller
+                .list_injections(&target)
+                .await
+                .expect("list pending injections"),
+            vec![admitted.clone()]
+        );
+
+        let (operation, operation_id) = injection_operation();
+        let popped = controller
+            .pop_injection(operation, &target, InjectionRole::User)
+            .await
+            .expect("pop injection");
+        assert_eq!(popped.operation_id, operation_id);
+        assert_eq!(popped.outcome, Some(admitted.clone()));
+        let completed = injection_activity_events(&mut activities);
+        assert_eq!(completed.len(), 1);
+        assert_eq!(completed[0].kind, "injection.pop");
+        assert_eq!(completed[0].status, ActivityStatus::Succeeded);
+
+        let (operation, operation_id) = injection_operation();
+        let empty = controller
+            .pop_injection(operation, &target, InjectionRole::User)
+            .await
+            .expect("pop empty injection queue");
+        assert_eq!(empty.operation_id, operation_id);
+        assert_eq!(empty.outcome, None);
+        let completed = injection_activity_events(&mut activities);
+        assert_eq!(completed.len(), 1);
+        assert_eq!(completed[0].kind, "injection.pop");
+        assert_eq!(completed[0].status, ActivityStatus::NoOp);
+
+        let (operation, _) = injection_operation();
+        let second = controller
+            .enqueue_injection(
+                operation,
+                &target,
+                injection_request(InjectionRole::System, "injected system"),
+            )
+            .await
+            .expect("enqueue system injection")
+            .outcome;
+        let _ = injection_activity_events(&mut activities);
+        let (operation, operation_id) = injection_operation();
+        let removed = controller
+            .remove_injection(operation, &target, &second.id)
+            .await
+            .expect("remove injection");
+        assert_eq!(removed.operation_id, operation_id);
+        assert_eq!(removed.outcome, Some(second));
+        let completed = injection_activity_events(&mut activities);
+        assert_eq!(completed.len(), 1);
+        assert_eq!(completed[0].kind, "injection.remove");
+        assert_eq!(completed[0].status, ActivityStatus::Succeeded);
+
+        let (operation, operation_id) = injection_operation();
+        let batch = controller
+            .enqueue_injections(
+                operation,
+                &target,
+                vec![
+                    injection_request(InjectionRole::User, "batch user"),
+                    injection_request(InjectionRole::System, "batch system"),
+                ],
+            )
+            .await
+            .expect("enqueue injection batch");
+        assert_eq!(batch.operation_id, operation_id);
+        assert_eq!(batch.outcome.len(), 2);
+        assert_eq!(batch.outcome[0].content, "batch user");
+        assert_eq!(batch.outcome[1].content, "batch system");
+        let completed = injection_activity_events(&mut activities);
+        assert_eq!(completed.len(), 1);
+        assert_eq!(completed[0].kind, "injection.enqueue_batch");
+        assert_eq!(completed[0].status, ActivityStatus::Succeeded);
+
+        let (operation, operation_id) = injection_operation();
+        let missing = controller
+            .remove_injection(operation, &target, "missing-injection")
+            .await
+            .expect("remove missing injection");
+        assert_eq!(missing.operation_id, operation_id);
+        assert_eq!(missing.outcome, None);
+        let completed = injection_activity_events(&mut activities);
+        assert_eq!(completed.len(), 1);
+        assert_eq!(completed[0].kind, "injection.remove");
+        assert_eq!(completed[0].status, ActivityStatus::NoOp);
+        assert!(operation_messages
+            .drain_observer_snapshot()
+            .expect("operation message observer drains")
+            .is_empty());
+
+        drop(guard);
+        drop(queue);
+        assert!(controller
+            .list_injection_targets(&session_id)
+            .await
+            .expect("list injection targets after close")
+            .is_empty());
+        let (operation, _) = injection_operation();
+        assert!(matches!(
+            controller
+                .enqueue_injection(
+                    operation,
+                    &target,
+                    injection_request(InjectionRole::User, "stale")
+                )
+                .await,
+            Err(CoreError::Config(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn injection_generation_fence_never_redirects_to_a_new_session_handle() {
+        let root = Scope::new_root(ConfigDocument::new());
+        let runtime = activated_test_runtime(root.clone());
+        let session_id = SessionId::new("injection-generation");
+        let meta = injection_test_meta(&session_id);
+        let first_handle = injection_test_handle(&runtime, meta.clone());
+        lock_or_recover(&runtime.sessions).insert(session_id.clone(), Arc::clone(&first_handle));
+        let controller = root
+            .require_service::<dyn SessionController>()
+            .expect("session controller service");
+
+        let first_scope = first_handle.agent_scope.fork_pinned();
+        let (first_queue, first_guard) =
+            first_handle.open_injections(&first_scope, &first_handle.agent_id);
+        let first_target = first_queue.target().clone();
+        lock_or_recover(&runtime.sessions).remove(&session_id);
+        assert!(controller
+            .list_injection_targets(&session_id)
+            .await
+            .expect("list removed session targets")
+            .is_empty());
+        assert!(matches!(
+            controller.list_injections(&first_target).await,
+            Err(CoreError::Config(_))
+        ));
+
+        let second_handle = injection_test_handle(&runtime, meta);
+        lock_or_recover(&runtime.sessions).insert(session_id.clone(), second_handle.clone());
+        let second_scope = second_handle.agent_scope.fork_pinned();
+        let (second_queue, second_guard) =
+            second_handle.open_injections(&second_scope, &second_handle.agent_id);
+        let second_target = second_queue.target().clone();
+        assert_ne!(first_target, second_target);
+        assert_eq!(
+            controller
+                .list_injection_targets(&session_id)
+                .await
+                .expect("list replacement generation targets"),
+            vec![second_target.clone()]
+        );
+        let (operation, _) = injection_operation();
+        assert!(matches!(
+            controller
+                .enqueue_injection(
+                    operation,
+                    &first_target,
+                    injection_request(InjectionRole::User, "old generation")
+                )
+                .await,
+            Err(CoreError::Config(_))
+        ));
+        let (operation, _) = injection_operation();
+        assert!(controller
+            .enqueue_injection(
+                operation,
+                &second_target,
+                injection_request(InjectionRole::User, "new generation")
+            )
+            .await
+            .is_ok());
+
+        drop(first_guard);
+        drop(first_queue);
+        drop(second_guard);
+        drop(second_queue);
+    }
+
+    #[tokio::test]
+    async fn injection_execution_cancellation_fences_target_and_keeps_new_execution_selectable() {
+        let root = Scope::new_root(ConfigDocument::new());
+        let runtime = activated_test_runtime(root.clone());
+        let session_id = SessionId::new("injection-cancelled-execution");
+        let handle = injection_test_handle(&runtime, injection_test_meta(&session_id));
+        lock_or_recover(&runtime.sessions).insert(session_id.clone(), Arc::clone(&handle));
+        let controller = root
+            .require_service::<dyn SessionController>()
+            .expect("session controller service");
+
+        let cancelled_scope = handle.agent_scope.fork_pinned();
+        let (cancelled_queue, cancelled_guard) =
+            handle.open_injections(&cancelled_scope, &handle.agent_id);
+        let cancelled_target = cancelled_queue.target().clone();
+        cancelled_scope.cancel();
+        assert!(matches!(
+            controller.list_injections(&cancelled_target).await,
+            Err(CoreError::Config(_))
+        ));
+        assert!(controller
+            .list_injection_targets(&session_id)
+            .await
+            .expect("list injection targets after execution cancellation")
+            .is_empty());
+        let (operation, _) = injection_operation();
+        assert!(matches!(
+            controller
+                .enqueue_injection(
+                    operation,
+                    &cancelled_target,
+                    injection_request(InjectionRole::User, "cancelled execution")
+                )
+                .await,
+            Err(CoreError::Config(_))
+        ));
+
+        let next_scope = handle.agent_scope.fork_pinned();
+        let (next_queue, next_guard) = handle.open_injections(&next_scope, &handle.agent_id);
+        let next_target = next_queue.target().clone();
+        assert_ne!(cancelled_target, next_target);
+        assert_eq!(
+            controller
+                .list_injection_targets(&session_id)
+                .await
+                .expect("list replacement execution target"),
+            vec![next_target.clone()]
+        );
+        assert!(matches!(
+            controller
+                .list_injections(&cancelled_target)
+                .await,
+            Err(CoreError::Config(_))
+        ));
+        let (operation, _) = injection_operation();
+        assert!(controller
+            .enqueue_injection(
+                operation,
+                &next_target,
+                injection_request(InjectionRole::User, "live execution")
+            )
+            .await
+            .is_ok());
+
+        drop(cancelled_guard);
+        drop(cancelled_queue);
+        drop(next_guard);
+        drop(next_queue);
+    }
+
+    #[tokio::test]
+    async fn injection_root_target_identity_is_selectable_from_live_target_list() {
+        let root = Scope::new_root(ConfigDocument::new());
+        let runtime = activated_test_runtime(root.clone());
+        let session_id = SessionId::new("injection-root-selection");
+        let handle = injection_test_handle(&runtime, injection_test_meta(&session_id));
+        lock_or_recover(&runtime.sessions).insert(session_id.clone(), Arc::clone(&handle));
+        let controller = root
+            .require_service::<dyn SessionController>()
+            .expect("session controller service");
+
+        let root_scope = handle.agent_scope.fork_pinned();
+        let (root_queue, root_guard) = handle.open_injections(&root_scope, &handle.agent_id);
+        let root_target = root_queue.target().clone();
+        let child_scope = handle.scope.fork_pinned();
+        let child_agent_id = AgentId::new("agent-injection-child");
+        let (child_queue, child_guard) =
+            handle.open_injections(&child_scope, &child_agent_id);
+        let child_target = child_queue.target().clone();
+        let expected_root = AgentId::new(format!("{}.agent-0", session_id.0));
+        let targets = controller
+            .list_injection_targets(&session_id)
+            .await
+            .expect("list live injection targets");
+        assert_eq!(targets.len(), 2);
+        let selected_root = targets
+            .iter()
+            .find(|target| target.agent_id == expected_root)
+            .expect("root target is selectable by the deterministic root agent ID");
+        assert_eq!(selected_root, &root_target);
+        assert_eq!(child_target.agent_id, child_agent_id);
+
+        drop(root_guard);
+        drop(root_queue);
+        drop(child_guard);
+        drop(child_queue);
+    }
+
+    #[tokio::test]
+    async fn injection_stored_only_listing_and_mutation_never_attach() {
+        let root = Scope::new_root(ConfigDocument::new());
+        let runtime = activated_test_runtime(root.clone());
+        let session_id = SessionId::new("injection-stored-only");
+        runtime
+            .fallback_store
+            .create_session(injection_test_meta(&session_id))
+            .await
+            .expect("store session without attach");
+        let controller = root
+            .require_service::<dyn SessionController>()
+            .expect("session controller service");
+        assert!(controller
+            .list_injection_targets(&session_id)
+            .await
+            .expect("list stored-only injection targets")
+            .is_empty());
+        assert!(!lock_or_recover(&runtime.sessions).contains_key(&session_id));
+
+        let (operation, _) = injection_operation();
+        let target = InjectionTarget {
+            session_id: session_id.clone(),
+            agent_id: root_agent_id(&session_id),
+            execution_id: "execution-stored-only".to_string(),
+        };
+        assert!(matches!(
+            controller
+                .enqueue_injection(
+                    operation,
+                    &target,
+                    injection_request(InjectionRole::User, "must not attach")
+                )
+                .await,
+            Err(CoreError::Config(_))
+        ));
+        assert!(!lock_or_recover(&runtime.sessions).contains_key(&session_id));
     }
 }

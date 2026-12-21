@@ -881,6 +881,29 @@ fn all_event_payloads_roundtrip() {
         },
         Some(operation_id),
     );
+    let injection_target = InjectionTarget {
+        session_id: session_id.clone(),
+        agent_id: agent_id.clone(),
+        execution_id: "execution-1".to_string(),
+    };
+    assert_roundtrip(TurnInjectionUpdatedEvent {
+        target: injection_target.clone(),
+        id: Some("injection-1".to_string()),
+        source_id: Some("tui:1".to_string()),
+        status: TurnInjectionStatus::Inserted,
+    });
+    assert_roundtrip(TurnInjectionUpdatedEvent {
+        target: injection_target.clone(),
+        id: None,
+        source_id: None,
+        status: TurnInjectionStatus::Closed,
+    });
+    assert_roundtrip(UserInjectionCommittedEvent {
+        target: injection_target,
+        id: "injection-1".to_string(),
+        source_id: "tui:1".to_string(),
+        content: "committed user input".to_string(),
+    });
     assert_lifecycle_roundtrip(
         SubagentSpawnedEvent {
             session_id: session_id.clone(),
@@ -3880,4 +3903,159 @@ fn turn_interval_validation_rejects_mismatched_identity_order_and_duplicate_inde
         assert_eq!(view.select_interval(None), None);
         assert_eq!(view.select_interval(Some(0)), None);
     }
+}
+
+#[test]
+fn injection_dto_roundtrip_strict_requests_and_event_shape() {
+    let target = InjectionTarget {
+        session_id: SessionId::new("session/inject"),
+        agent_id: AgentId::new("agent/child"),
+        execution_id: "execution-1".to_string(),
+    };
+    assert_roundtrip(target.clone());
+    assert_eq!(
+        serde_json::to_value(&target).expect("serialize target"),
+        json!({
+            "session_id": "session/inject",
+            "agent_id": "agent/child",
+            "execution_id": "execution-1"
+        })
+    );
+
+    let request = InjectionRequest {
+        role: InjectionRole::System,
+        content: "notice".to_string(),
+        timeout_ms: Some(0),
+    };
+    assert_roundtrip(request.clone());
+    assert_eq!(
+        serde_json::to_value(&request).expect("serialize request"),
+        json!({
+            "role": "system",
+            "content": "notice",
+            "timeout_ms": 0
+        })
+    );
+    assert_roundtrip(InjectionRequest {
+        role: InjectionRole::User,
+        content: "next".to_string(),
+        timeout_ms: None,
+    });
+    assert_eq!(
+        serde_json::to_value(InjectionRole::User).expect("serialize user role"),
+        json!("user")
+    );
+    assert!(serde_json::from_value::<InjectionRole>(json!("assistant")).is_err());
+
+    let pending = PendingInjection {
+        id: "injection-1".to_string(),
+        sequence: 2,
+        role: InjectionRole::User,
+        content: "next".to_string(),
+        timeout_ms: None,
+        created_at_ms: 1_700_000_000_000,
+        source_id: "tui:1".to_string(),
+    };
+    assert_roundtrip(pending.clone());
+    assert_eq!(
+        serde_json::to_value(&pending).expect("serialize pending")["timeout_ms"],
+        Value::Null
+    );
+
+    for (mut value, kind) in [
+        (
+            serde_json::to_value(&target).expect("serialize target"),
+            "target",
+        ),
+        (
+            serde_json::to_value(&request).expect("serialize request"),
+            "request",
+        ),
+        (
+            serde_json::to_value(&pending).expect("serialize pending"),
+            "pending",
+        ),
+    ] {
+        value
+            .as_object_mut()
+            .expect("injection DTO serializes as object")
+            .insert("unexpected".to_string(), json!(true));
+        let accepted = match kind {
+            "target" => serde_json::from_value::<InjectionTarget>(value).is_ok(),
+            "request" => serde_json::from_value::<InjectionRequest>(value).is_ok(),
+            "pending" => serde_json::from_value::<PendingInjection>(value).is_ok(),
+            _ => unreachable!(),
+        };
+        assert!(!accepted, "{kind} must reject unknown fields");
+    }
+
+    for (status, expected) in [
+        (TurnInjectionStatus::Opened, "opened"),
+        (TurnInjectionStatus::Queued, "queued"),
+        (TurnInjectionStatus::Interrupting, "interrupting"),
+        (TurnInjectionStatus::Inserting, "inserting"),
+        (TurnInjectionStatus::Inserted, "inserted"),
+        (TurnInjectionStatus::Removed, "removed"),
+        (TurnInjectionStatus::Failed, "failed"),
+        (TurnInjectionStatus::Closed, "closed"),
+    ] {
+        assert_eq!(
+            serde_json::to_value(status).expect("serialize injection status"),
+            json!(expected)
+        );
+        assert_roundtrip(status);
+    }
+
+    let opened = TurnInjectionUpdatedEvent {
+        target: target.clone(),
+        id: None,
+        source_id: None,
+        status: TurnInjectionStatus::Opened,
+    };
+    let wire = serde_json::to_value(&opened).expect("serialize opened event");
+    assert!(wire.get("id").is_none());
+    assert!(wire.get("source_id").is_none());
+    assert_eq!(wire["status"], "opened");
+    assert!(wire.get("content").is_none());
+    assert_roundtrip(opened);
+
+    let queued = TurnInjectionUpdatedEvent {
+        target,
+        id: Some("injection-1".to_string()),
+        source_id: Some("tui:1".to_string()),
+        status: TurnInjectionStatus::Queued,
+    };
+    let wire = serde_json::to_value(&queued).expect("serialize queued event");
+    assert_eq!(wire["id"], "injection-1");
+    assert_eq!(wire["source_id"], "tui:1");
+    assert_eq!(wire["status"], "queued");
+    assert_roundtrip(queued);
+}
+
+#[test]
+fn user_injection_committed_event_roundtrip_and_wire_shape() {
+    let event = UserInjectionCommittedEvent {
+        target: InjectionTarget {
+            session_id: SessionId::new("session/inject"),
+            agent_id: AgentId::new("agent/root"),
+            execution_id: "execution-1".to_string(),
+        },
+        id: "injection-1".to_string(),
+        source_id: "tui:1".to_string(),
+        content: "continue with the one-line fix".to_string(),
+    };
+    assert_roundtrip(event.clone());
+    assert_eq!(
+        serde_json::to_value(&event).expect("serialize committed user injection"),
+        json!({
+            "target": {
+                "session_id": "session/inject",
+                "agent_id": "agent/root",
+                "execution_id": "execution-1"
+            },
+            "id": "injection-1",
+            "source_id": "tui:1",
+            "content": "continue with the one-line fix"
+        })
+    );
 }

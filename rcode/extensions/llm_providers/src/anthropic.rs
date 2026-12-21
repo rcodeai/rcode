@@ -12,6 +12,7 @@ use crate::transport::{
 };
 use crate::{external, now_ms};
 use rcode_core::{CoreResult, Scope};
+use crate::turn_injection::canonical_system_notice;
 use rcode_protocol::{
     active_tool_history_start, native_continuation_prefix_bytes, DialogMessage, LlmEventStream,
     LlmPromptCacheResponse, LlmPromptCacheStream, LlmProvider, LlmRequest, LlmResponse,
@@ -271,6 +272,12 @@ impl LlmProvider for AnthropicProvider {
         self.native_binding.current(&self.wire)
     }
 
+    // Spec: PROTO-API-05, LLM-API-03: Anthropic Messages receives labelled user notices for
+    // system injections at their original positions instead of inline system messages.
+    fn positional_system_injection(&self) -> bool {
+        false
+    }
+
     async fn complete(&self, scope: &Scope, req: &LlmRequest) -> CoreResult<LlmResponse> {
         self.complete_request(scope, req)
             .await
@@ -430,6 +437,7 @@ fn build_messages(
     let mut replayed_native_assistant = false;
     for (index, message) in req.messages.iter().enumerate() {
         let mailbox_from = mailbox_source(message);
+        let injection_notice = canonical_system_notice(message);
         let native_content = validate_native_message(
             req,
             message,
@@ -440,7 +448,7 @@ fn build_messages(
         )?;
         replayed_native_assistant |= native_content.is_some();
         let assistant = match message.role {
-            Role::System if mailbox_from.is_some() => false,
+            Role::System if mailbox_from.is_some() || injection_notice.is_some() => false,
             Role::System => {
                 if !message.content.is_empty() {
                     // This suffix is outside the hash but would change the producing prompt.
@@ -488,10 +496,14 @@ fn build_messages(
                 }));
             }
             Role::System => {
-                let source = mailbox_from.expect(
-                    "non-mailbox system messages were folded into the top-level system",
-                );
-                let text = format!("[Mailbox from {source}]\n{}", message.content);
+                let text = if let Some(notice) = injection_notice {
+                    notice
+                } else {
+                    let source = mailbox_from.expect(
+                        "non-mailbox system messages were folded into the top-level system",
+                    );
+                    format!("[Mailbox from {source}]\n{}", message.content)
+                };
                 push_text_block(&mut blocks, &text);
             }
         }

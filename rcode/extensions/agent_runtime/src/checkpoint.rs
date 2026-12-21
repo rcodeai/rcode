@@ -9,8 +9,8 @@
 
 use crate::memory::FallbackSessionSnapshot;
 use crate::runtime::{
-    root_agent_id, CapturedMailbox, RuntimeCore, SessionHandle, SessionHydration, SessionQuota,
-    TurnJob, WorkerActivity,
+    root_agent_id, CapturedMailbox, RuntimeCore, SessionHandle, SessionHydration,
+    SessionInjections, SessionQuota, TurnJob, WorkerActivity,
 };
 use crate::util::lock_or_recover;
 use async_trait::async_trait;
@@ -904,6 +904,7 @@ impl RuntimeCore {
                 pending: true,
                 routed: Vec::new(),
             }),
+            injections: SessionInjections::new(),
         });
         (handle, queue_rx)
     }

@@ -31,6 +31,7 @@ Shared TUI status-bar and turn-footer templates are configured in `[frontend]`; 
 | `newline` | `"shift+enter"` (`"enter"` if `submit` is neither `"enter"` nor `"return"`) | Insert a newline in the prompt. |
 | `clear_input` | `"ctrl+c"` | Clear a non-empty draft input without interrupting. |
 | `cancel_turn` | `"ctrl+c"` | Cancel the focused session's active turn. |
+| `pop_injection` | `"ctrl+p"` | With an empty draft, withdraw the latest pending root user injection for the focused session into the editor. With a non-empty draft, prompt to clear it first without withdrawing. |
 | `next_session` | `"ctrl+n"` | Focus the next session. |
 | `scroll_up` | `"pageup"` | Page the currently visible scrolling surface up. |
 | `scroll_down` | `"pagedown"` | Page the currently visible scrolling surface down. |
@@ -44,7 +45,7 @@ Write each binding as optional modifiers followed by one key name, separated by 
 
 Supported key names are any single-character key; `space`; `enter` or `return`; `esc` or `escape`; `tab`; `backspace`; `delete` or `del`; `insert` or `ins`; `up`, `down`, `left`, or `right`; `home`; `end`; `pageup` or `page-up`; `pagedown` or `page-down`; and `f1` through `f12`.
 
-Keybindings run in two priority tiers. `clear_input` has highest priority and clears the draft only when it is non-empty. The second tier contains `cancel_turn`, `quit`, `submit`, `newline`, `next_session`, `scroll_up`, and `scroll_down`.
+Keybindings run in two priority tiers. `clear_input` has highest priority and clears the draft only when it is non-empty. The second tier contains `cancel_turn`, `quit`, `submit`, `newline`, `pop_injection`, `next_session`, `scroll_up`, and `scroll_down`.
 
 Actions in the same tier must use distinct chords, but chords may be shared across tiers. By default, `clear_input` and `cancel_turn` both use `"ctrl+c"`: a non-empty draft is cleared first, while an empty draft lets `cancel_turn` run.
 
@@ -70,6 +71,7 @@ submit = "enter"
 newline = "shift+enter"
 clear_input = "ctrl+c"
 cancel_turn = "ctrl+c"
+pop_injection = "ctrl+p"
 next_session = "ctrl+n"
 scroll_up = "pageup"
 scroll_down = "pagedown"
@@ -234,6 +236,16 @@ TUI contentâ€”including bars, the editor, transcript, and private result popupsâ
 
 In live output, replay, and the subagent inspector, ordinary user messages render without a prompt on a full-width dark background that includes the side gutters and one extra empty row of that background above and below the message. Those rows belong to the message and are separate from inter-block spacing; Markdown foregrounds and modifiers are preserved. Command echoes retain their prompt and ordinary spacing. Plain output is unchanged.
 
+## Busy input and pending injections
+
+During a live root execution of the focused session, including one started by another frontend, ordinary Plain and TUI input enqueues one user injection on that execution. Idle input submits a normal turn. Stale or unavailable busy targets are rejected visibly without silently submitting another turn, and the draft is preserved.
+
+The TUI pins a sticky block to the bottom of the message area showing the latest three pending root user entries and total count. It hides the block when empty and never shows system entries. Plain and TUI never echo pending entries as committed messages, and show committed root user input once, even while busy, including when committed by a daemon. Child injection content never leaks into the parent transcript.
+
+Scoped injection events are invalidations only. Refresh pending entries from the authoritative live target and pending list after a missed invalidation. With an empty editor draft, `pop_injection` (`Ctrl+P` by default) withdraws the latest pending root user entry into the editor. With a non-empty draft, it prompts you to clear it first without withdrawing. Modal input precedence is preserved, and a withdrawal never overwrites a draft or redirects after a focus change.
+
+The shared global `/inject` command manages pending entries for the focused live session root or an exact live execution; see the [chatbot guide](/presets/chatbot#turn-injection) for grammar and examples. Delivery ordering, timeouts, scope, and provider projection are described under [agent runtime](/configuration/agent-runtime#turn-injection-queue).
+
 ## TUI prompt formatting
 
 In TUI builds, the prompt supports the shared style tags and literal-brace escapes described in [shared frontend configuration](/configuration/frontend#template-syntax); it does not interpolate placeholders, so an unknown `{name}` remains literal.
@@ -277,7 +289,7 @@ Markdown and code rendering add no background color or reverse video. Explicit f
 
 For the shared template grammar, built-in bar placeholders, safe TUI display projection, and provider behavior, see [shared frontend configuration](/configuration/frontend). The TUI applies the shared [display formats](/configuration/frontend#display-formats) and local or named timezone choices per placeholder occurrence after raw projection. The TUI passes the focused session ID to registered status-bar providers.
 
-The TUI refreshes both bars after `status_bar.updated` and relevant session, turn, metadata, or configuration changes without appending transcript content. Turn status is available in either bar, with no duplicate badge in the input bar. A busy focused session still blocks normal turn submission until its active turn completes.
+The TUI refreshes both bars after `status_bar.updated` and relevant session, turn, metadata, or configuration changes without appending transcript content. Turn status is available in either bar, with no duplicate badge in the input bar. During a live focused root execution, ordinary input enqueues a user injection instead of blocking; see [Busy input and pending injections](#busy-input-and-pending-injections).
 
 ### Per-turn reply footer
 
@@ -355,6 +367,8 @@ Inside the inspector, `Tab` and `Shift+Tab` cycle forward and backward through r
 Direct `/subagent <child_agent_id>` selection still opens any child, including stopped children.
 
 `/tools ` completion lists root tool execution IDs of the focused session with short descriptions; selecting a candidate inserts the full exact `execution_id`. Candidates stay within the focused session and reflect its current live and settled tool presentations.
+
+`/inject to ` completion lists exact live injection targets for the focused session with short display labels; selecting a candidate inserts the full `execution_id`.
 
 ### Model catalog and model-target completion
 

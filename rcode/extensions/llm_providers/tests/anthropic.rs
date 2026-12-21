@@ -3438,3 +3438,199 @@ async fn anthropic_http_failure_diagnostics_redact_safe_long_context_and_fail_cl
         assert_eq!(server.request_count(), 1);
     }
 }
+
+fn marked_system_injection(id: &str, source_id: &str, content: &str, timestamp_ms: u64) -> DialogMessage {
+    let mut message = DialogMessage::system(content, timestamp_ms);
+    message.extra.insert(
+        "turn_injection".to_string(),
+        json!({"id": id, "source_id": source_id}),
+    );
+    message
+}
+
+#[tokio::test]
+async fn injection_anthropic_labelled_notice_keeps_position_and_canonical_prefix_complete_and_stream() {
+    let response = || {
+        Reply::json(json!({
+            "id": "msg-injection",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-test",
+            "content": [{"type": "text", "text": "ok"}],
+            "stop_reason": "end_turn",
+            "usage": {"input_tokens": 1, "output_tokens": 1},
+        }))
+    };
+    let stream_response = || {
+        Reply::sse(vec![
+            block_start(0, json!({"type": "text", "text": ""})),
+            block_delta(0, json!({"type": "text_delta", "text": "ok"})),
+            block_stop(0),
+            data_frame(json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}})),
+            data_frame(json!({"type": "message_stop"})),
+        ])
+    };
+    let server = MockServer::start(vec![
+        response(),
+        stream_response(),
+        response(),
+        stream_response(),
+    ])
+    .await;
+    let env = env();
+    let provider = provider_with_scope(&server, &env, "anthropic-account-a");
+    let scope = Scope::new_root(ConfigDocument::new());
+    let mut canonical = request(0);
+    canonical.messages = vec![
+        DialogMessage::user("read the file", 1),
+        marked_system_injection("injection-1", "cli", "injected system instruction", 2),
+        DialogMessage::assistant("prior answer", Vec::new(), 3),
+        DialogMessage::user("follow up", 4),
+    ];
+    let expected_prefix = prefix_fingerprint(&canonical, canonical.messages.len());
+    let mut projected = canonical.clone();
+    projected.messages[1].role = Role::User;
+    projected.messages[1].content =
+        "[Turn injection injection-1 from cli]\ninjected system instruction".to_string();
+    projected.messages[1].extra.insert(
+        "turn_injection_projected".to_string(),
+        json!("system"),
+    );
+
+    let response = provider
+        .complete(&scope, &projected)
+        .await
+        .expect("complete projected injection request");
+    assert_eq!(
+        response.message.extra[PROVIDER_CONTINUATION_KEY]["prefix"],
+        json!(expected_prefix.clone())
+    );
+    let mut stream = provider
+        .stream(&scope, &projected)
+        .await
+        .expect("stream projected injection request");
+    let mut streamed = None;
+    while let Some(event) = stream.next().await {
+        if let LlmStreamEvent::Completed(response) = event.expect("projected injection stream")
+        {
+            streamed = Some(response);
+        }
+    }
+    assert_eq!(
+        streamed
+            .expect("projected injection stream completed")
+            .message
+            .extra[PROVIDER_CONTINUATION_KEY]["prefix"],
+        json!(expected_prefix)
+    );
+
+    provider
+        .complete(&scope, &canonical)
+        .await
+        .expect("complete canonical injection request");
+    let mut stream = provider
+        .stream(&scope, &canonical)
+        .await
+        .expect("stream canonical injection request");
+    while let Some(event) = stream.next().await {
+        event.expect("canonical injection stream");
+    }
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 4);
+    for recorded in requests {
+        let body = recorded.json();
+        assert_eq!(body["system"], json!("You are rcode."));
+        let messages = body["messages"].as_array().expect("wire messages");
+        let texts: Vec<String> = messages
+            .iter()
+            .flat_map(|message| message["content"].as_array().into_iter().flatten())
+            .filter_map(|block| block["text"].as_str())
+            .map(str::to_owned)
+            .collect();
+        let read = texts
+            .iter()
+            .position(|text| text == "read the file")
+            .expect("user input");
+        let injection = texts
+            .iter()
+            .position(|text| {
+                text == "[Turn injection injection-1 from cli]\ninjected system instruction"
+            })
+            .expect("labelled injection notice");
+        let prior = texts
+            .iter()
+            .position(|text| text == "prior answer")
+            .expect("prior assistant");
+        let follow = texts
+            .iter()
+            .position(|text| text == "follow up")
+            .expect("follow-up input");
+        assert!(read < injection && injection < prior && prior < follow);
+        assert!(!body.to_string().contains("turn_injection"));
+    }
+}
+
+#[tokio::test]
+async fn injection_anthropic_system_notice_does_not_close_active_native_suffix() {
+    let server = MockServer::start(vec![]).await;
+    let env = env();
+    let provider = provider_with_scope(&server, &env, "anthropic-account-a");
+    let scope = Scope::new_root(ConfigDocument::new());
+    let mut canonical = request(0);
+    canonical.messages = vec![
+        DialogMessage::user("read the file", 1),
+        DialogMessage::assistant(
+            "",
+            vec![ToolCallRequest {
+                id: "call_active".to_string(),
+                name: "shell".to_string(),
+                arguments: Map::from_iter([("cmd".to_string(), json!("ls"))]),
+            }],
+            2,
+        ),
+        DialogMessage::tool_result(
+            &ToolCallResult {
+                call_id: "call_active".to_string(),
+                name: "shell".to_string(),
+                output: "tool output".to_string(),
+                is_error: false,
+                truncated: false,
+            },
+            3,
+        ),
+        marked_system_injection("injection-active", "cli", "late system injection", 4),
+    ];
+    let mut projected = canonical.clone();
+    let last = projected.messages.last_mut().expect("trailing injection");
+    last.role = Role::User;
+    last.content = "[Turn injection injection-active from cli]\nlate system injection".to_string();
+    last.extra.insert(
+        "turn_injection_projected".to_string(),
+        json!("system"),
+    );
+
+    for (label, request) in [("canonical", canonical), ("projected", projected)] {
+        let error = provider
+            .complete(&scope, &request)
+            .await
+            .expect_err("active assistant tool call requires native continuation");
+        assert!(
+            matches!(error, CoreError::External { .. }),
+            "{label}: expected CoreError::External, got {error:?}"
+        );
+        match provider.stream(&scope, &request).await {
+            Err(CoreError::External { .. }) => {}
+            Err(other) => panic!("{label}: expected CoreError::External, got {other:?}"),
+            Ok(_) => panic!("{label}: invalid active history dispatched a stream"),
+        }
+    }
+    assert_eq!(server.request_count(), 0);
+}
+
+#[tokio::test]
+async fn injection_anthropic_does_not_advertise_positional_system_injection() {
+    let server = MockServer::start(vec![]).await;
+    let env = env();
+    assert!(!provider(&server, &env).positional_system_injection());
+}

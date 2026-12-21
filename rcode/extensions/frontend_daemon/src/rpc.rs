@@ -20,15 +20,17 @@ use rcode_core::{
 use rcode_protocol::{
     classify_command_name, complete_input_with_catalog_and_raw_syntax, operation_message_kinds,
     topics, ActivityCompletionPermit, ActivityCompletedEvent, ActivityStatus, CommandCaller,
-    CommandCompletionContext, CommandConfirmation, CommandContext, CommandKind, CommandRegistry,
-    CommandTerminal, FrontendPresentationEvent, LlmResponseChunkEvent, LlmResponseCompletedEvent, MetricsReader,
-    ModelCatalogSnapshot, ModelCatalogUpdatedEvent, ModelFieldPatch, ModelSpec, OperationContext,
-    OperationId, OperationIdIssuer, OperationMessage, OperationReloader, OperationResult,
-    OperationSource, ProviderModelInfo, ProviderRegistry, RegisteredCommand,
-    AgentId, SessionController, SessionCreatedEvent, SessionDeletedEvent, SessionId,
-    SessionMetadataUpdatedEvent, SessionModelPatch, SessionStore, StatusBarRegistry,
+    CommandCandidateValue, CommandCompletionContext, CommandConfirmation, CommandContext,
+    CommandKind, CommandRegistry, CommandTerminal, FrontendPresentationEvent, InjectionRequest,
+    InjectionRole, InjectionTarget, LlmResponseChunkEvent, LlmResponseCompletedEvent,
+    MetricsReader, ModelCatalogSnapshot, ModelCatalogUpdatedEvent, ModelFieldPatch, ModelSpec,
+    OperationContext, OperationId, OperationIdIssuer, OperationMessage, OperationReloader,
+    OperationResult, OperationSource, ProviderModelInfo, ProviderRegistry,
+    RegisteredCommand, AgentId, SessionController, SessionCreatedEvent, SessionDeletedEvent,
+    SessionId, SessionMetadataUpdatedEvent, SessionModelPatch, SessionStore, StatusBarRegistry,
     StatusBarUpdatedEvent, SubagentCompletedEvent, SubagentSpawnedEvent, ToolCallCompletedEvent,
-    ToolCallStartedEvent, ToolPresentation, TurnCompletedEvent, TurnId, TurnStartedEvent,
+    ToolCallStartedEvent, ToolPresentation, TurnCompletedEvent, TurnId,
+    TurnInjectionUpdatedEvent, TurnStartedEvent, UserInjectionCommittedEvent,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -1207,6 +1209,59 @@ struct RetryParams { session_id: SessionId }
 struct CancelParams { session_id: SessionId, #[serde(default)] turn_id: Option<TurnId> }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct InjectionTargetParams {
+    session_id: SessionId,
+    agent_id: AgentId,
+    execution_id: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InjectionEnqueueParams {
+    session_id: SessionId,
+    agent_id: AgentId,
+    execution_id: String,
+    role: InjectionRole,
+    content: String,
+    #[serde(default)]
+    timeout_ms: Option<u64>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InjectionBatchParams {
+    session_id: SessionId,
+    agent_id: AgentId,
+    execution_id: String,
+    requests: Vec<InjectionRequest>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InjectionPopParams {
+    session_id: SessionId,
+    agent_id: AgentId,
+    execution_id: String,
+    role: InjectionRole,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InjectionRemoveParams {
+    session_id: SessionId,
+    agent_id: AgentId,
+    execution_id: String,
+    id: String,
+}
+fn injection_target(
+    session_id: SessionId,
+    agent_id: AgentId,
+    execution_id: String,
+) -> InjectionTarget {
+    InjectionTarget {
+        session_id,
+        agent_id,
+        execution_id,
+    }
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ExecuteParams {
     input: String,
     #[serde(default)]
@@ -1257,12 +1312,15 @@ enum SelectorScope { Session(SessionId), Global }
 #[derive(Clone)]
 struct Selector { scope: SelectorScope, events: Vec<EventName> }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum EventName { Created, Closed, Deleted, MetadataUpdated, TurnStarted, TurnCompleted, TurnChunk, TurnCallCompleted, Tool, ToolPresentationStarted, ToolPresentationUpdated, ToolPresentationCompleted, Subagent, Activity, OperationMessage, ConfigReloaded, ConfigReloadFailed, ConfigRestartRequired, StatusUpdated, FrontendPresentation, ModelsUpdated }
+enum EventName { Created, Closed, Deleted, MetadataUpdated, TurnStarted, TurnCompleted, TurnInjectionUpdated, TurnInjectionUserCommitted, TurnChunk, TurnCallCompleted, Tool, ToolPresentationStarted, ToolPresentationUpdated, ToolPresentationCompleted, Subagent, Activity, OperationMessage, ConfigReloaded, ConfigReloadFailed, ConfigRestartRequired, StatusUpdated, FrontendPresentation, ModelsUpdated }
 impl EventName {
     fn as_str(self) -> &'static str { match self {
         Self::Created => "session.created", Self::Closed => "session.closed", Self::Deleted => "session.deleted",
         Self::MetadataUpdated => "session.metadata_updated", Self::TurnStarted => "session.turn.started",
-        Self::TurnCompleted => "session.turn.completed", Self::TurnChunk => "turn.chunk",
+        Self::TurnCompleted => "session.turn.completed",
+        Self::TurnInjectionUpdated => "turn.injection.updated",
+        Self::TurnInjectionUserCommitted => "turn.injection.user_committed",
+        Self::TurnChunk => "turn.chunk",
         Self::TurnCallCompleted => "turn.call.completed", Self::Tool => "tool.event",
         Self::ToolPresentationStarted => "tool.presentation.started",
         Self::ToolPresentationUpdated => "tool.presentation.updated",
@@ -1277,7 +1335,10 @@ impl EventName {
         let event = match name {
             "session.created" => Self::Created, "session.closed" => Self::Closed, "session.deleted" => Self::Deleted,
             "session.metadata_updated" => Self::MetadataUpdated, "session.turn.started" => Self::TurnStarted,
-            "session.turn.completed" => Self::TurnCompleted, "turn.chunk" => Self::TurnChunk,
+            "session.turn.completed" => Self::TurnCompleted,
+            "turn.injection.updated" => Self::TurnInjectionUpdated,
+            "turn.injection.user_committed" => Self::TurnInjectionUserCommitted,
+            "turn.chunk" => Self::TurnChunk,
             "turn.call.completed" => Self::TurnCallCompleted, "tool.event" => Self::Tool,
             "tool.presentation.started" => Self::ToolPresentationStarted,
             "tool.presentation.updated" => Self::ToolPresentationUpdated,
@@ -1483,6 +1544,99 @@ async fn dispatch(
                 Err(error) => Err(action_error(&operation_id, error)),
             }
         }
+        "turn.injection.targets" => {
+            let SessionParams { session_id } = fixed_params(params)?;
+            let controller = session_controller(scope)?;
+            let targets = controller
+                .list_injection_targets(&session_id)
+                .await
+                .map_err(|_| fixed_value_error())?;
+            serde_json::to_value(targets).map_err(|_| RpcError::internal())
+        }
+        "turn.injection.list" => {
+            let InjectionTargetParams {
+                session_id,
+                agent_id,
+                execution_id,
+            } = fixed_params(params)?;
+            let target = injection_target(session_id, agent_id, execution_id);
+            let controller = session_controller(scope)?;
+            let pending = controller
+                .list_injections(&target)
+                .await
+                .map_err(|_| fixed_value_error())?;
+            serde_json::to_value(pending).map_err(|_| RpcError::internal())
+        }
+        "turn.injection.enqueue" => {
+            let InjectionEnqueueParams {
+                session_id,
+                agent_id,
+                execution_id,
+                role,
+                content,
+                timeout_ms,
+            } = fixed_params(params)?;
+            let target = injection_target(session_id, agent_id, execution_id);
+            let controller = session_controller(scope)?;
+            let (operation_id, operation) = operation_context(scope, state.source)?;
+            let request = InjectionRequest {
+                role,
+                content,
+                timeout_ms,
+            };
+            match controller.enqueue_injection(operation, &target, request).await {
+                Ok(result) => operation_result_value(&result),
+                Err(error) => Err(action_error(&operation_id, error)),
+            }
+        }
+        "turn.injection.enqueue_batch" => {
+            let InjectionBatchParams {
+                session_id,
+                agent_id,
+                execution_id,
+                requests,
+            } = fixed_params(params)?;
+            let target = injection_target(session_id, agent_id, execution_id);
+            let controller = session_controller(scope)?;
+            let (operation_id, operation) = operation_context(scope, state.source)?;
+            match controller
+                .enqueue_injections(operation, &target, requests)
+                .await
+            {
+                Ok(result) => operation_result_value(&result),
+                Err(error) => Err(action_error(&operation_id, error)),
+            }
+        }
+        "turn.injection.pop" => {
+            let InjectionPopParams {
+                session_id,
+                agent_id,
+                execution_id,
+                role,
+            } = fixed_params(params)?;
+            let target = injection_target(session_id, agent_id, execution_id);
+            let controller = session_controller(scope)?;
+            let (operation_id, operation) = operation_context(scope, state.source)?;
+            match controller.pop_injection(operation, &target, role).await {
+                Ok(result) => operation_result_value(&result),
+                Err(error) => Err(action_error(&operation_id, error)),
+            }
+        }
+        "turn.injection.remove" => {
+            let InjectionRemoveParams {
+                session_id,
+                agent_id,
+                execution_id,
+                id,
+            } = fixed_params(params)?;
+            let target = injection_target(session_id, agent_id, execution_id);
+            let controller = session_controller(scope)?;
+            let (operation_id, operation) = operation_context(scope, state.source)?;
+            match controller.remove_injection(operation, &target, &id).await {
+                Ok(result) => operation_result_value(&result),
+                Err(error) => Err(action_error(&operation_id, error)),
+            }
+        }
         "turn.metrics.list" => turn_metrics_list(scope, params).await,
         "session.subagents.list" => session_subagents_list(scope, params).await,
         "session.subagents.view" => session_subagents_view(scope, params).await,
@@ -1597,6 +1751,42 @@ async fn command_complete(scope: &Scope, params: Value) -> Result<Value, RpcErro
             .collect(),
         ..CommandCompletionContext::default()
     };
+    if let (Some(session_id), Some(controller)) = (
+        session_id.as_ref(),
+        scope.service::<dyn SessionController>(),
+    ) {
+        if let Ok(targets) = controller.list_injection_targets(session_id).await {
+            if !targets.is_empty() {
+                let root_agent = AgentId::new(format!("{}.agent-0", session_id.0));
+                let candidates = targets
+                    .into_iter()
+                    .map(|target| {
+                        let role = if target.agent_id == root_agent {
+                            "root execution"
+                        } else {
+                            "child execution"
+                        };
+                        let label = format!(
+                            "{} ({role})",
+                            rcode_protocol::completion_id_label(&target.execution_id, None)
+                        );
+                        let description = format!(
+                            "agent {}",
+                            rcode_protocol::completion_id_label(&target.agent_id.0, None)
+                        );
+                        CommandCandidateValue {
+                            value: target.execution_id,
+                            label,
+                            description,
+                        }
+                    })
+                    .collect();
+                context
+                    .contextual_candidates
+                    .insert("injection.targets".to_string(), candidates);
+            }
+        }
+    }
     let snapshot = model_catalog_snapshot(scope);
     let mut catalog = rcode_protocol::model_catalog_completion_candidates(&snapshot);
     context.contextual_candidates.insert(
@@ -2002,6 +2192,8 @@ struct ConnectionSubscriptions {
     metadata_updated: EventReceiver<SessionMetadataUpdatedEvent>,
     turn_started: EventReceiver<TurnStartedEvent>,
     turn_completed: EventReceiver<TurnCompletedEvent>,
+    injection_updated: EventReceiver<TurnInjectionUpdatedEvent>,
+    injection_user_committed: EventReceiver<UserInjectionCommittedEvent>,
     chunks: EventReceiver<LlmResponseChunkEvent>,
     llm_completed: EventReceiver<LlmResponseCompletedEvent>,
     tool_started: EventReceiver<ToolCallStartedEvent>,
@@ -2029,6 +2221,9 @@ impl ConnectionSubscriptions {
             metadata_updated: bus.subscribe_observer(&topics::SESSION_METADATA_UPDATED, ScopeFilter::All)?,
             turn_started: bus.subscribe_observer(&topics::SESSION_TURN_STARTED, ScopeFilter::All)?,
             turn_completed: bus.subscribe_observer(&topics::SESSION_TURN_COMPLETED, ScopeFilter::All)?,
+            injection_updated: bus.subscribe_observer(&topics::TURN_INJECTION_UPDATED, ScopeFilter::All)?,
+            injection_user_committed: bus
+                .subscribe_observer(&topics::TURN_INJECTION_USER_COMMITTED, ScopeFilter::All)?,
             chunks: bus.subscribe_observer(&topics::LLM_RESPONSE_CHUNK, ScopeFilter::All)?,
             llm_completed: bus.subscribe_observer(&topics::LLM_RESPONSE_COMPLETED, ScopeFilter::All)?,
             tool_started: bus.subscribe_observer(&topics::TOOL_CALL_STARTED, ScopeFilter::All)?,
@@ -2057,6 +2252,8 @@ enum BusEvent {
     Metadata(EventEnvelope<SessionMetadataUpdatedEvent>),
     TurnStarted(EventEnvelope<TurnStartedEvent>),
     TurnCompleted(EventEnvelope<TurnCompletedEvent>),
+    TurnInjectionUpdated(EventEnvelope<TurnInjectionUpdatedEvent>),
+    TurnInjectionUserCommitted(EventEnvelope<UserInjectionCommittedEvent>),
     Chunk(EventEnvelope<LlmResponseChunkEvent>),
     LlmCompleted(EventEnvelope<LlmResponseCompletedEvent>),
     ToolStarted(EventEnvelope<ToolCallStartedEvent>),
@@ -2152,6 +2349,8 @@ async fn forward_events(
             event = subs.metadata_updated.recv() => event.map(|event| ForwardAction::Event(BusEvent::Metadata(event))),
             event = subs.turn_started.recv() => event.map(|event| ForwardAction::Event(BusEvent::TurnStarted(event))),
             event = subs.turn_completed.recv() => event.map(|event| ForwardAction::Event(BusEvent::TurnCompleted(event))),
+            event = subs.injection_updated.recv() => event.map(|event| ForwardAction::Event(BusEvent::TurnInjectionUpdated(event))),
+            event = subs.injection_user_committed.recv() => event.map(|event| ForwardAction::Event(BusEvent::TurnInjectionUserCommitted(event))),
             event = subs.chunks.recv() => event.map(|event| ForwardAction::Event(BusEvent::Chunk(event))),
             event = subs.llm_completed.recv() => event.map(|event| ForwardAction::Event(BusEvent::LlmCompleted(event))),
             event = subs.tool_started.recv() => event.map(|event| ForwardAction::Event(BusEvent::ToolStarted(event))),
@@ -2383,6 +2582,14 @@ async fn handle_bus_event(
         BusEvent::Metadata(event) => (event.id, event.scope_id, event.scope_lineage.to_vec(), EventName::MetadataUpdated, Some(event.payload.meta.session_id.clone()), lifecycle_params(&event.payload.meta.session_id, event.payload.operation_id.as_ref()), false, false),
         BusEvent::TurnStarted(event) => (event.id, event.scope_id, event.scope_lineage.to_vec(), EventName::TurnStarted, Some(event.payload.session_id.clone()), serde_json::to_value(event.payload.as_ref()).unwrap_or(Value::Null), false, false),
         BusEvent::TurnCompleted(event) => (event.id, event.scope_id, event.scope_lineage.to_vec(), EventName::TurnCompleted, Some(event.payload.session_id.clone()), serde_json::to_value(event.payload.as_ref()).unwrap_or(Value::Null), false, false),
+        BusEvent::TurnInjectionUpdated(event) => {
+            let payload = event.payload.as_ref();
+            (event.id, event.scope_id, event.scope_lineage.to_vec(), EventName::TurnInjectionUpdated, Some(payload.target.session_id.clone()), serde_json::to_value(payload).unwrap_or(Value::Null), false, false)
+        }
+        BusEvent::TurnInjectionUserCommitted(event) => {
+            let payload = event.payload.as_ref();
+            (event.id, event.scope_id, event.scope_lineage.to_vec(), EventName::TurnInjectionUserCommitted, Some(payload.target.session_id.clone()), serde_json::to_value(payload).unwrap_or(Value::Null), false, false)
+        }
         BusEvent::Chunk(event) => {
             let p = event.payload.as_ref();
             let mut value = json!({"session_id":p.session_id,"agent_id":p.agent_id,"turn_id":p.turn_id,"delta":p.delta});
@@ -2788,6 +2995,8 @@ async fn drain_queued(
     drain!(subs.metadata_updated, Metadata);
     drain!(subs.turn_started, TurnStarted);
     drain!(subs.turn_completed, TurnCompleted);
+    drain!(subs.injection_updated, TurnInjectionUpdated);
+    drain!(subs.injection_user_committed, TurnInjectionUserCommitted);
     drain!(subs.chunks, Chunk);
     drain!(subs.llm_completed, LlmCompleted);
     drain!(subs.tool_started, ToolStarted);
@@ -2844,6 +3053,19 @@ mod tests {
         assert_eq!(EventName::parse("session.created", true), None);
         assert_eq!(EventName::parse("config.reloaded", false), None);
         assert_eq!(EventName::parse("turn.chunk", false), Some(EventName::TurnChunk));
+        assert_eq!(
+            EventName::parse("turn.injection.updated", false),
+            Some(EventName::TurnInjectionUpdated)
+        );
+        assert_eq!(
+            EventName::parse("turn.injection.user_committed", false),
+            Some(EventName::TurnInjectionUserCommitted)
+        );
+        assert_eq!(EventName::parse("turn.injection.updated", true), None);
+        assert_eq!(
+            EventName::parse("turn.injection.user_committed", true),
+            None
+        );
         assert_eq!(
             EventName::parse("tool.presentation.started", false),
             Some(EventName::ToolPresentationStarted)

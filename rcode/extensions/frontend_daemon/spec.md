@@ -149,6 +149,12 @@ Each ID-bearing request is dispatched independently after frame admission; a pen
 | `turn.submit` | Action | `{ session_id: SessionId, input: String }` | `OperationResult<TurnCompletedEvent>` from the actual execution future, including its terminal status, content/error, usage, optional metrics, and matching `operation_id`. |
 | `turn.retry` | Action | `{ session_id: SessionId }` | Same terminal result and operation semantics as `turn.submit`, via `SessionController::retry_turn` with a fresh turn ID and no input. Reject ineligible requests without dispatch. |
 | `turn.cancel` | Action | `{ session_id: SessionId, turn_id?: TurnId }` | `OperationResult<TurnCancelOutcome>` (`{ accepted: bool }`); acceptance is not terminal completion. |
+| `turn.injection.targets` | Read | `{ session_id }` | Live `Vec<InjectionTarget>`. |
+| `turn.injection.list` | Read | Flat target | Pending entries in delivery order. |
+| `turn.injection.enqueue` | Action | Flat target plus `role`, `content`, optional `timeout_ms` | `OperationResult<PendingInjection>`. |
+| `turn.injection.enqueue_batch` | Action | Flat target plus `requests: Vec<InjectionRequest>` | `OperationResult<Vec<PendingInjection>>`. |
+| `turn.injection.pop` | Action | Flat target plus `role` | `OperationResult<Option<PendingInjection>>`. |
+| `turn.injection.remove` | Action | Flat target plus `id` | `OperationResult<Option<PendingInjection>>`. |
 | `turn.metrics.list` | Read | Strict `{ session_id: SessionId, after_record_id?: String, limit?: usize }` | `TurnMetricsPage { records: Vec<TurnMetricsView>, next_cursor: Option<String> }`; `limit` defaults to 32 and must be in `1..=64`. |
 | `config.reload` | Action | `{}` | `OperationResult<ConfigReloadOutcome>` where `outcome` is `{ status: "Applied" \| "Partial" \| "Unchanged", version: u64, pending_paths: Vec<ConfigPath> }` with the complete sorted pending restart-required paths. |
 | `command.list` | Read | `{}` | Visible shared `CommandSpec` descriptors, including the required summaries and per-literal, per-choice and named-option descriptions (`PROTO-API-08`). Use the `PROTO-API-08` grammar and optional argument labels directly without a `usage` field. `command.complete` returns these descriptions directly for matching suggestions. No frontend fallback is installed for `/config` or other commands. |
@@ -208,7 +214,11 @@ The only way to enroll a connection for event notifications is `events.subscribe
 
 Their strict selector object has exactly one scope selector and a nonempty `events` array. Duplicate names, unknown names, both/neither scope selectors, `global` other than literal `true`, malformed arrays, or unknown fields fail with `-32602` and leave subscriptions unchanged. Names are canonical, case-sensitive wire notification names. `SessionEventName` is exactly:
 
-`session.created`, `session.closed`, `session.deleted`, `session.metadata_updated`, `session.turn.started`, `session.turn.completed`, `turn.chunk`, `turn.call.completed`, `tool.event`, `tool.presentation.started`, `tool.presentation.updated`, `tool.presentation.completed`, `subagent.event`, `status.updated`, `frontend.presentation`, `activity.completed`.
+Injection methods use strict `PROTO-API-06` fields including nested requests. Flat targets require `session_id`, `agent_id`, `execution_id`. Mutations follow outer operation completion without `operation.message`. Shared `/inject` target completion uses the selected live session only. No implicit attach, subscription or transport-specific privileges. `turn.injection.updated` is a session-scoped value-free lifecycle hint, never a queue snapshot.
+
+`session.created`, `session.closed`, `session.deleted`, `session.metadata_updated`, `session.turn.started`, `session.turn.completed`, `turn.injection.updated`, `turn.injection.user_committed`, `turn.chunk`, `turn.call.completed`, `tool.event`, `tool.presentation.started`, `tool.presentation.updated`, `tool.presentation.completed`, `subagent.event`, `status.updated`, `frontend.presentation`, `activity.completed`.
+
+`turn.injection.user_committed` carries committed user input per `PROTO-API-03` only on explicit session subscription. Subscribing solely to queue invalidations never includes this content.
 
 `GlobalEventName` is exactly:
 

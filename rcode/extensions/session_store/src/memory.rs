@@ -12,18 +12,18 @@
 
 use crate::common::{
     child_name_conflicts, data_error, duplicate_session, model_metadata_is_valid,
-    patch_session_model_meta, prune_messages, released, released_lease, sort_sessions,
-    unknown_session, validate_recovery_record,
+    patch_session_model_meta, prune_messages, prune_messages_with_positions, released,
+    released_lease, sort_sessions, unknown_session, validate_recovery_record,
 };
 use crate::id;
 use crate::locks::KeyedLocks;
 use crate::runtime::StoreRuntime;
 use rcode_core::CoreResult;
 use rcode_protocol::{
-    child_history_prefix, AgentId, AgentRecovery, ChildConversation, DialogMessage, SessionId,
-    SessionLease, SessionMeta, SessionModelPatch, StoreDeleteOutcome, StoreModelPatchOutcome,
-    TurnMetricsPage, TurnMetricsRecord, TurnMetricsSummary, TurnMetricsTotals, TurnMetricsView,
-    TURN_METRICS_PAGE_MAX_LIMIT,
+    child_history_prefix, AgentId, AgentRecovery, ChildConversation, DialogMessage,
+    MessageAppendReceipt, SessionId, SessionLease, SessionMeta, SessionModelPatch,
+    StoreDeleteOutcome, StoreModelPatchOutcome, TurnMetricsPage, TurnMetricsRecord,
+    TurnMetricsSummary, TurnMetricsTotals, TurnMetricsView, TURN_METRICS_PAGE_MAX_LIMIT,
 };
 use rcode_protocol::prompt_cache::{
     PromptCacheStrategy, SessionPromptCache, SessionPromptCacheState,
@@ -384,6 +384,35 @@ impl MemorySessionLease {
         let session = self.store.session(&self.session_id)?;
         Ok(session.state())
     }
+
+    /// Appends one message and applies retention under the same held lease and context lock.
+    /// When `receipt` is set, records each removed pre-append-plus-new position.
+    async fn append_message_impl(
+        &self,
+        agent_id: &AgentId,
+        message: DialogMessage,
+        receipt: bool,
+    ) -> CoreResult<MessageAppendReceipt> {
+        let _state = self.open().await?;
+        id::validate_agent_id(agent_id)?;
+        let session = self.store.session(&self.session_id)?;
+        let context = session.context(agent_id);
+        let mut messages = crate::locks::lock_or_recover(&context);
+        messages.push(message);
+        let max = self.store.runtime.hot().max_messages_per_context;
+        let mut removed_positions = receipt.then(Vec::<usize>::new);
+        match removed_positions.as_mut() {
+            Some(positions) => {
+                prune_messages_with_positions(&mut messages, max, positions);
+            }
+            None => {
+                prune_messages(&mut messages, max);
+            }
+        }
+        Ok(MessageAppendReceipt {
+            removed_positions: removed_positions.unwrap_or_default(),
+        })
+    }
 }
 
 #[async_trait::async_trait]
@@ -393,17 +422,15 @@ impl SessionLease for MemorySessionLease {
     }
 
     async fn append_message(&self, agent_id: &AgentId, message: DialogMessage) -> CoreResult<()> {
-        let _state = self.open().await?;
-        id::validate_agent_id(agent_id)?;
-        let session = self.store.session(&self.session_id)?;
-        let context = session.context(agent_id);
-        let mut messages = crate::locks::lock_or_recover(&context);
-        messages.push(message);
-        prune_messages(
-            &mut messages,
-            self.store.runtime.hot().max_messages_per_context,
-        );
-        Ok(())
+        self.append_message_impl(agent_id, message, false).await.map(|_| ())
+    }
+
+    async fn append_message_with_receipt(
+        &self,
+        agent_id: &AgentId,
+        message: DialogMessage,
+    ) -> CoreResult<MessageAppendReceipt> {
+        self.append_message_impl(agent_id, message, true).await
     }
 
     async fn load_messages(&self, agent_id: &AgentId) -> CoreResult<Vec<DialogMessage>> {

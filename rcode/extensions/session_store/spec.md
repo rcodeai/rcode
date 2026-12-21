@@ -40,6 +40,8 @@ pub fn create_extension() -> rcode_core::CoreResult<std::sync::Arc<dyn rcode_cor
 
 ### `STR-API-02`: Configuration (`"session_store"`) & Storage Layout
 
+For `PROTO-API-06` append receipts, both memory and JSONL report actual removals under the append lock using the applied retention policy. Return success only after required compaction and marker cleanup. Unreceipted writes retain the same storage and failure semantics.
+
 ```rust
 // Spec: STR-API-02
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

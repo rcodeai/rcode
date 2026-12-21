@@ -165,6 +165,12 @@ Read methods return their listed result shape directly. Business actions return 
 | `turn.submit` | Required `session_id` and `input` (strings). | `OperationResult<TurnCompletedEvent>` from the actual terminal execution, including its terminal status, content/error, usage, optional metrics, and matching operation correlation. |
 | `turn.retry` | Strict `{ session_id: string }`; no other fields. | `OperationResult<TurnCompletedEvent>` with the same terminal result and operation semantics as `turn.submit`, using a fresh turn ID and no new input. Only an idle live session whose latest request is a proven interrupted request is eligible; other requests are rejected without dispatch, and no session is created or attached. |
 | `turn.cancel` | Required `session_id` (string); optional `turn_id` (string). | `OperationResult<{ accepted: boolean }>`; `accepted` reports cancellation request admission, not terminal completion. |
+| `turn.injection.targets` | Strict `{ session_id: string }`. | Live `InjectionTarget[]` for the exact session; open targets only, with no implicit attach. |
+| `turn.injection.list` | Strict flat target `{ session_id, agent_id, execution_id }`. | Pending `PendingInjection[]` in delivery order, system FIFO then user FIFO. |
+| `turn.injection.enqueue` | Strict flat target plus `role` (`"user"` or `"system"`), `content` (string), and optional `timeout_ms` (unsigned integer or `null`). | `OperationResult<PendingInjection>`. Content must be nonblank; omitted or `null` timeout waits indefinitely and `0` interrupts immediately. |
+| `turn.injection.enqueue_batch` | Strict flat target plus `requests: InjectionRequest[]`. | `OperationResult<PendingInjection[]>`; a nonempty batch is admitted atomically with receipts in request order and no partial admission. |
+| `turn.injection.pop` | Strict flat target plus `role`. | `OperationResult<PendingInjection \| null>`; withdraws the newest pending entry of that role. |
+| `turn.injection.remove` | Strict flat target plus `id`. | `OperationResult<PendingInjection \| null>`; withdraws only the matching pending entry; a claimed or unknown entry returns `null`. |
 | `turn.metrics.list` | Required `session_id`; optional `after_record_id` (string) and `limit` (integer, default `32`). | Append-ordered `TurnMetricsPage`; `limit` must be in `1..=64`. Totals preserve the additive `cache_usage` field wherever exposed. |
 | `status.turn.get` | Strict `{ session_id: string, record_id: string, interval_index?: integer }`; `interval_index` is zero-based and omitted selects the latest interval. | `{ template: string[], values: map<string, string> }` for the latest or selected interval of the exact execution; the template is unchanged, values are raw per base key (both duration keys in milliseconds), and legacy whole-execution projection applies only when `interval_index` is omitted. `turn_cache_rate` is a raw decimal fraction string when available. |
 | `status.top.get`, `status.bottom.get` | Required `session_id` (string). | `{ template: string[], values: map<string, string> }` for the selected bar; the template is unchanged and values are raw per base key, including `cache_rate` as a raw decimal fraction string when available. |
@@ -607,6 +613,49 @@ The shared default applies `|compact` to `turn_uncached_input_tokens` and the ot
 
 Estimated rate, duration, and missing-data behavior follow the selected interval's exclusive totals and paired request timing, with whole-execution fallback only for legacy rows; see [per-turn footer placeholders](/configuration/frontend#per-turn-footer-placeholders).
 
+#### Turn injection
+
+`turn.injection.targets` reads live open injection targets for one explicit `session_id`; it never attaches a session. All other injection methods address an exact flat target: `{ "session_id": ..., "agent_id": ..., "execution_id": ... }`. Strict parameter objects reject missing or unknown fields, including any caller-supplied `source_id` or operation identity. All accepted streams have identical access and semantics, with no transport-specific privileges or ACL.
+
+Every root or child execution owns a fresh target, including retries and resumes. `InjectionTarget` has `session_id`, `agent_id`, and opaque `execution_id`. `InjectionRole` is `"user"` or `"system"`. `InjectionRequest` has nonblank `content`, `role`, and optional `timeout_ms`; omitted or `null` adds no deadline, and `0` interrupts immediately. `PendingInjection` reports runtime-issued `id`, execution-local `sequence`, `role`, `content`, `timeout_ms` (number or `null`), `created_at_ms` (Unix milliseconds), and trusted `source_id`.
+
+Enqueue admits one entry. Batch admission requires a nonempty `requests` array, admits atomically, and returns receipts in request order without partial admission or eviction on overflow. Pop withdraws the newest pending entry of the requested role. Remove withdraws only the matching pending entry by `id`; a claimed or unknown entry returns `null`. Enqueue, batch, pop, and remove are Actions with outer operation completion and no `operation.message`; queries return raw values without operation IDs.
+
+The shared global `/inject` command uses these methods for the focused live session. Omitted `to` targets its root execution; `to <execution_id>` selects an exact live execution in that session. It never attaches or starts a session; enqueue, pop, and remove are Actions, and bare or `list` forms read pending entries.
+
+Values below are illustrative; the server issues actual IDs, sequences, timestamps, and source identities.
+
+```json
+{"jsonrpc":"2.0","id":50,"method":"turn.injection.targets","params":{"session_id":"sess-1"}}
+{"jsonrpc":"2.0","id":50,"result":[{"session_id":"sess-1","agent_id":"sess-1.agent-0","execution_id":"exec-123"}]}
+{"jsonrpc":"2.0","id":51,"method":"turn.injection.enqueue","params":{"session_id":"sess-1","agent_id":"sess-1.agent-0","execution_id":"exec-123","role":"user","content":"Run the tests after this answer.","timeout_ms":5000}}
+{"jsonrpc":"2.0","id":51,"result":{"operation_id":"op-inject-1","outcome":{"id":"injection-1","sequence":1,"role":"user","content":"Run the tests after this answer.","timeout_ms":5000,"created_at_ms":1764806400000,"source_id":"rpc:connection-51"}}}
+{"jsonrpc":"2.0","id":52,"method":"turn.injection.enqueue_batch","params":{"session_id":"sess-1","agent_id":"sess-1.agent-0","execution_id":"exec-123","requests":[{"role":"system","content":"Keep the summary concise.","timeout_ms":0},{"role":"user","content":"Check the error path too.","timeout_ms":null}]}}
+{"jsonrpc":"2.0","id":52,"result":{"operation_id":"op-inject-2","outcome":[{"id":"injection-2","sequence":2,"role":"system","content":"Keep the summary concise.","timeout_ms":0,"created_at_ms":1764806400001,"source_id":"rpc:connection-52"},{"id":"injection-3","sequence":3,"role":"user","content":"Check the error path too.","timeout_ms":null,"created_at_ms":1764806400001,"source_id":"rpc:connection-52"}]}}
+{"jsonrpc":"2.0","id":53,"method":"turn.injection.list","params":{"session_id":"sess-1","agent_id":"sess-1.agent-0","execution_id":"exec-123"}}
+{"jsonrpc":"2.0","id":53,"result":[{"id":"injection-2","sequence":2,"role":"system","content":"Keep the summary concise.","timeout_ms":0,"created_at_ms":1764806400001,"source_id":"rpc:connection-52"},{"id":"injection-3","sequence":3,"role":"user","content":"Check the error path too.","timeout_ms":null,"created_at_ms":1764806400001,"source_id":"rpc:connection-52"}]}
+{"jsonrpc":"2.0","id":54,"method":"turn.injection.pop","params":{"session_id":"sess-1","agent_id":"sess-1.agent-0","execution_id":"exec-123","role":"user"}}
+{"jsonrpc":"2.0","id":54,"result":{"operation_id":"op-inject-3","outcome":{"id":"injection-3","sequence":3,"role":"user","content":"Check the error path too.","timeout_ms":null,"created_at_ms":1764806400001,"source_id":"rpc:connection-52"}}}
+{"jsonrpc":"2.0","id":55,"method":"turn.injection.remove","params":{"session_id":"sess-1","agent_id":"sess-1.agent-0","execution_id":"exec-123","id":"injection-2"}}
+{"jsonrpc":"2.0","id":55,"result":{"operation_id":"op-inject-4","outcome":{"id":"injection-2","sequence":2,"role":"system","content":"Keep the summary concise.","timeout_ms":0,"created_at_ms":1764806400001,"source_id":"rpc:connection-52"}}}
+{"jsonrpc":"2.0","id":56,"method":"command.execute","params":{"session_id":"sess-1","input":"/inject to exec-123 system --timeout 1500 \"Wrap up after this tool settles.\""}}
+{"jsonrpc":"2.0","id":56,"result":{"operation_id":"op-inject-5","outcome":{"content":"queued injection injection-4 as system with timeout 1500 ms","is_error":false}}}
+```
+
+`turn.injection.updated` is a session-scoped `Broadcast` lifecycle hint, never a queue snapshot. Its payload is `{ target, id?, source_id?, status }`. Entry transitions include `id` and `source_id`; `opened` and `closed` omit them. `status` is `opened`, `queued`, `interrupting`, `inserting`, `inserted`, `removed`, `failed`, or `closed`. It never contains message text. Broadcast loss is possible, so refresh from `turn.injection.targets` and `turn.injection.list` after a missed invalidation.
+
+`turn.injection.user_committed` is a session-scoped `Reliable` event published once after a successful user injection append, before the next model request. Its payload is `{ target, id, source_id, content }`. Only committed user input appears; pending, withdrawn, failed, and system content never do. Deduplicate by target and `id`. Subscribing only to `turn.injection.updated` never includes content; subscribe explicitly to `turn.injection.user_committed` to receive it.
+
+Neither topic is globally subscribable. Install an explicit live-session selector with `events.subscribe`; no method call, command result, or queue event subscribes the connection. Delivery has no replay and is best-effort at the client boundary, so subscribe before work starts and recover state from reads after reconnect. Client display shows committed root user input once, even while busy, and never exposes child injection content.
+
+```json
+{"jsonrpc":"2.0","id":60,"method":"events.subscribe","params":{"session_id":"sess-1","events":["turn.injection.updated","turn.injection.user_committed"]}}
+{"jsonrpc":"2.0","id":60,"result":{"scope":{"session_id":"sess-1"},"events":["turn.injection.updated","turn.injection.user_committed"]}}
+{"jsonrpc":"2.0","method":"turn.injection.updated","params":{"target":{"session_id":"sess-1","agent_id":"sess-1.agent-0","execution_id":"exec-123"},"status":"opened"}}
+{"jsonrpc":"2.0","method":"turn.injection.updated","params":{"target":{"session_id":"sess-1","agent_id":"sess-1.agent-0","execution_id":"exec-123"},"id":"injection-1","source_id":"rpc:connection-51","status":"queued"}}
+{"jsonrpc":"2.0","method":"turn.injection.user_committed","params":{"target":{"session_id":"sess-1","agent_id":"sess-1.agent-0","execution_id":"exec-123"},"id":"injection-1","source_id":"rpc:connection-51","content":"Run the tests after this answer."}}
+```
+
 #### Shared `/config` command and private presentations
 
 `/config` is registered by the optional, shared `rcode-config-command` extension, included in the standard daemon and chatbot presets. It is a caller-bound command, not a new `config.*` editor RPC: use `command.list`, `command.complete`, and `command.execute`.
@@ -915,7 +964,9 @@ When it closes, ordinary session routes retire; only an explicitly installed `se
 
 The exact event names accepted by a session selector are:
 
-`session.created`, `session.closed`, `session.deleted`, `session.metadata_updated`, `session.turn.started`, `session.turn.completed`, `turn.chunk`, `turn.call.completed`, `tool.event`, `tool.presentation.started`, `tool.presentation.updated`, `tool.presentation.completed`, `subagent.event`, `status.updated`, `frontend.presentation`, `activity.completed`.
+`session.created`, `session.closed`, `session.deleted`, `session.metadata_updated`, `session.turn.started`, `session.turn.completed`, `turn.injection.updated`, `turn.injection.user_committed`, `turn.chunk`, `turn.call.completed`, `tool.event`, `tool.presentation.started`, `tool.presentation.updated`, `tool.presentation.completed`, `subagent.event`, `status.updated`, `frontend.presentation`, `activity.completed`.
+
+`turn.injection.updated` is a queue lifecycle hint, never a snapshot, and carries no message text. `turn.injection.user_committed` carries committed user input only on an explicit session subscription; subscribing only to `turn.injection.updated` never includes content.
 
 Global event selectors do not accept `frontend.presentation` or the tool presentation topics; presentations and tool presentation snapshots are never routed to a global audience.
 
@@ -957,6 +1008,8 @@ A direct result, command output, error, receipt, or another event never fabricat
 | `session.metadata_updated` | `{ session_id, operation_id? }`; no metadata projection. |
 | `session.turn.started` | `{ session_id, agent_id, turn_id, config_version, operation_id? }`. |
 | `session.turn.completed` | The actual terminal event: `{ session_id, agent_id, turn_id, status: "completed" \| "short_circuited" \| "cancelled" \| "max_iterations_reached" \| "failed", final_content: string \| null, error: string \| null, total_usage, turn_metrics?, operation_id? }`. |
+| `turn.injection.updated` | `{ target: { session_id, agent_id, execution_id }, id?, source_id?, status }`; entry transitions include `id` and `source_id`, `opened` and `closed` omit them; `status` is `opened`, `queued`, `interrupting`, `inserting`, `inserted`, `removed`, `failed`, or `closed`; no message text. |
+| `turn.injection.user_committed` | `{ target: { session_id, agent_id, execution_id }, id, source_id, content }`; only committed user injection content, never pending, withdrawn, failed, or system content. |
 | `turn.chunk` | `{ session_id, agent_id, turn_id, delta, llm_call_id? }`; `llm_call_id` is a JSON integer when present. |
 | `turn.call.completed` | `{ session_id, agent_id, turn_id, llm_call_id }` for an accepted real completion with a call ID; no message or usage data. |
 | `tool.event` | `{ topic, payload }` for an actual `tool.call.started` or `tool.call.completed` event. |

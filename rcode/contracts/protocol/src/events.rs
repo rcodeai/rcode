@@ -4,7 +4,7 @@
 
 use crate::{AgentId, DialogMessage, LlmRequest, LlmResponse, Presentation};
 use crate::{FinishReason, SessionId, SessionMeta, SubagentResult, SubagentSpec, TokenUsage};
-use crate::{ContextMode, ToolCallRequest, ToolCallResult, ToolPresentation, TurnId, TurnMetricsView};
+use crate::{ContextMode, InjectionTarget, ToolCallRequest, ToolCallResult, ToolPresentation, TurnId, TurnMetricsView};
 use rcode_core::{DeliveryMode, EventTopic, HookErrorPolicy, HookKey, ScopeId};
 use crate::{ActivityCompletedEvent, OperationId, OperationMessage, OperationSource};
 use serde::{Deserialize, Serialize};
@@ -110,6 +110,52 @@ pub struct TurnCompletedEvent {
     pub turn_metrics: Option<TurnMetricsView>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operation_id: Option<OperationId>,
+}
+
+/// Value-free lifecycle status of one live turn-injection queue entry or execution.
+///
+/// Spec: PROTO-API-03
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnInjectionStatus {
+    Opened,
+    Queued,
+    Interrupting,
+    Inserting,
+    Inserted,
+    Removed,
+    Failed,
+    Closed,
+}
+
+/// Value-free lifecycle hint for one live execution's injection queue.
+///
+/// Entry transitions identify the entry and trusted origin; open/close identify only the
+/// execution. Never includes message text.
+///
+/// Spec: PROTO-API-03, PROTO-API-06
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnInjectionUpdatedEvent {
+    pub target: InjectionTarget,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_id: Option<String>,
+    pub status: TurnInjectionStatus,
+}
+
+/// Committed user injection content after a successful append, before the next model request.
+///
+/// Publish once per committed user entry. Pending, withdrawn, failed, or system content is never
+/// represented by this event. Consumers deduplicate by target and ID.
+///
+/// Spec: PROTO-API-03
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserInjectionCommittedEvent {
+    pub target: InjectionTarget,
+    pub id: String,
+    pub source_id: String,
+    pub content: String,
 }
 
 /// Published when a child subagent scope is forked under its parent.
@@ -470,6 +516,10 @@ pub mod topics {
         EventTopic::new("session.turn.started", DeliveryMode::Broadcast);
     pub const SESSION_TURN_COMPLETED: EventTopic<TurnCompletedEvent> =
         EventTopic::new("session.turn.completed", DeliveryMode::Reliable);
+    pub const TURN_INJECTION_UPDATED: EventTopic<TurnInjectionUpdatedEvent> =
+        EventTopic::new("turn.injection.updated", DeliveryMode::Broadcast);
+    pub const TURN_INJECTION_USER_COMMITTED: EventTopic<UserInjectionCommittedEvent> =
+        EventTopic::new("turn.injection.user_committed", DeliveryMode::Reliable);
     pub const AGENT_SUBAGENT_SPAWNED: EventTopic<SubagentSpawnedEvent> =
         EventTopic::new("agent.subagent.spawned", DeliveryMode::Reliable);
     pub const AGENT_SUBAGENT_COMPLETED: EventTopic<SubagentCompletedEvent> =

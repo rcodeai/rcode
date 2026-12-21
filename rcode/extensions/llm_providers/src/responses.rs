@@ -293,6 +293,12 @@ impl LlmProvider for ResponsesProvider {
         self.binding.current(&self.wire)
     }
 
+    // Spec: PROTO-API-05, LLM-API-03: Responses preserves injected system messages in place
+    // rather than hoisting them into instructions.
+    fn positional_system_injection(&self) -> bool {
+        true
+    }
+
     async fn complete(&self, scope: &Scope, req: &LlmRequest) -> CoreResult<LlmResponse> {
         self.complete_request(scope, req, None)
             .await

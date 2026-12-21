@@ -7,6 +7,7 @@
 //!
 //! Spec: AGT-API-04, AGT-API-05, PROTO-API-06
 
+use crate::settlement::PendingInjectionDelivery;
 use rcode_core::{CoreError, CoreResult, Scope, StateKey};
 use rcode_protocol::keys;
 use rcode_protocol::{
@@ -16,8 +17,9 @@ use rcode_protocol::{
     AgentRecoveryCeiling, AgentRecoveryPhase, AgentRecoverySettings, AgentRetryBlockReason,
     AgentRetryProvenance, AgentRetryState, AgentTerminalOutcome, ArtifactEntry, ArtifactStore,
     ContextMode,
-    DialogMessage, FiniteTemperature, ModelSpec, Role, SessionId, SessionLease,
-    TurnCompletionStatus, TurnDisplayAnchor, TurnDisplayAnchorKind, WorkspacePolicy,
+    DialogMessage, FiniteTemperature, InjectionRole, MessageAppendReceipt, ModelSpec,
+    PendingInjection, Role, SessionId, SessionLease, TurnCompletionStatus, TurnDisplayAnchor,
+    TurnDisplayAnchorKind, WorkspacePolicy,
     AGENT_RECOVERY_VERSION,
 };
 use sha2::{Digest, Sha256};
@@ -132,6 +134,18 @@ fn apply_sticky_block(record: &mut AgentRecovery, reason: AgentRetryBlockReason)
 
 fn apply_descendant_uncertainty(record: &mut AgentRecovery) {
     apply_sticky_block(record, AgentRetryBlockReason::DescendantUncertainty);
+    if record.phase == AgentRecoveryPhase::Terminal {
+        if let Some(outcome) = record.terminal_outcome.as_mut() {
+            outcome.retryable_interruption = false;
+        }
+    } else {
+        record.terminal_outcome = None;
+    }
+}
+
+/// Marks a failed recovery barrier as a sticky unknown outcome that survives terminal finalize.
+fn apply_sticky_unsafe(record: &mut AgentRecovery) {
+    apply_sticky_block(record, AgentRetryBlockReason::UnknownOutcome);
     if record.phase == AgentRecoveryPhase::Terminal {
         if let Some(outcome) = record.terminal_outcome.as_mut() {
             outcome.retryable_interruption = false;
@@ -572,6 +586,179 @@ fn append_snapshot_progress(
         }
         *position += 1;
     }
+}
+
+/// Reserved message metadata key marking one committed live-injected message.
+const TURN_INJECTION_KEY: &str = "turn_injection";
+
+/// Builds the canonical committed message for one claimed live injection.
+///
+/// Spec: AGT-API-04, PROTO-API-06
+pub(crate) fn injection_dialog_message(
+    entry: &PendingInjection,
+    timestamp_ms: u64,
+) -> DialogMessage {
+    let mut message = match entry.role {
+        InjectionRole::System => DialogMessage::system(entry.content.clone(), timestamp_ms),
+        InjectionRole::User => DialogMessage::user(entry.content.clone(), timestamp_ms),
+    };
+    let mut marker = serde_json::Map::new();
+    marker.insert("id".to_string(), serde_json::Value::String(entry.id.clone()));
+    marker.insert(
+        "source_id".to_string(),
+        serde_json::Value::String(entry.source_id.clone()),
+    );
+    message
+        .extra
+        .insert(TURN_INJECTION_KEY.to_string(), serde_json::Value::Object(marker));
+    message
+}
+
+fn turn_injection_marker(message: &DialogMessage) -> Option<(&str, &str)> {
+    let marker = message.extra.get(TURN_INJECTION_KEY)?.as_object()?;
+    if marker.len() != 2 {
+        return None;
+    }
+    Some((
+        marker.get("id")?.as_str()?,
+        marker.get("source_id")?.as_str()?,
+    ))
+}
+
+/// Returns the canonical turn-injection ID when `message` carries a valid marker.
+pub(crate) fn message_injection_id(message: &DialogMessage) -> Option<&str> {
+    turn_injection_marker(message).map(|(id, _)| id)
+}
+
+fn injection_message_matches(committed: &DialogMessage, expected: &DialogMessage) -> bool {
+    if committed.role != expected.role || committed.content != expected.content {
+        return false;
+    }
+    match (
+        turn_injection_marker(committed),
+        turn_injection_marker(expected),
+    ) {
+        (Some(committed), Some(expected)) => committed == expected,
+        _ => false,
+    }
+}
+
+/// Validates sorted unique removal positions within the pre-append history plus the new message.
+fn valid_append_receipt(receipt: &MessageAppendReceipt, combined_len: usize) -> bool {
+    receipt
+        .removed_positions
+        .windows(2)
+        .all(|pair| pair[0] < pair[1])
+        && receipt
+            .removed_positions
+            .iter()
+            .all(|position| *position < combined_len)
+}
+
+fn injection_history_len_after(
+    base_len: usize,
+    receipts: &[MessageAppendReceipt],
+) -> Option<usize> {
+    let mut len = base_len;
+    for receipt in receipts {
+        let combined_len = len.checked_add(1)?;
+        if !valid_append_receipt(receipt, combined_len) {
+            return None;
+        }
+        len = combined_len.checked_sub(receipt.removed_positions.len())?;
+    }
+    Some(len)
+}
+
+/// Returns the current history length and the positions of surviving injected messages in the
+/// claim after applying prior receipts, without copying any history messages.
+fn injection_state_before_append(
+    base_len: usize,
+    receipts: &[MessageAppendReceipt],
+) -> Option<(usize, Vec<usize>)> {
+    let mut len = base_len;
+    let mut injected_positions = Vec::new();
+    for receipt in receipts {
+        let combined_len = len.checked_add(1)?;
+        if !valid_append_receipt(receipt, combined_len) {
+            return None;
+        }
+        injected_positions.push(len);
+        let removed = &receipt.removed_positions;
+        let mut surviving = Vec::with_capacity(injected_positions.len());
+        for position in injected_positions {
+            if removed.contains(&position) {
+                continue;
+            }
+            let removed_before = removed.partition_point(|removed| *removed < position);
+            surviving.push(position.checked_sub(removed_before)?);
+        }
+        len = combined_len.checked_sub(removed.len())?;
+        injected_positions = surviving;
+    }
+    Some((len, injected_positions))
+}
+
+/// Matches committed history against the exact baseline plus the receipt-backed injection prefix.
+fn pending_injection_matches_history(
+    history: &[DialogMessage],
+    pending: &PendingInjections,
+) -> bool {
+    if pending.failure.is_some() {
+        return false;
+    }
+    if let Some(expected_len) =
+        injection_history_len_after(pending.base_messages.len(), &pending.receipts)
+    {
+        if expected_len != history.len() {
+            return false;
+        }
+    } else {
+        return false;
+    }
+    let mut slots = Vec::with_capacity(pending.base_messages.len() + pending.receipts.len());
+    slots.extend((0..pending.base_messages.len()).map(HistorySlot::Base));
+    for (index, receipt) in pending.receipts.iter().enumerate() {
+        let combined_len = match slots.len().checked_add(1) {
+            Some(combined_len) => combined_len,
+            None => return false,
+        };
+        if !valid_append_receipt(receipt, combined_len) {
+            return false;
+        }
+        slots.push(HistorySlot::Injected(index));
+        let mut next_removed = 0usize;
+        let mut position = 0usize;
+        let removed = &receipt.removed_positions;
+        slots.retain(|_| {
+            let remove = removed.get(next_removed) == Some(&position);
+            if remove {
+                next_removed += 1;
+            }
+            position += 1;
+            !remove
+        });
+        if next_removed != removed.len() {
+            return false;
+        }
+    }
+    if slots.len() != history.len() {
+        return false;
+    }
+    slots
+        .iter()
+        .zip(history)
+        .all(|(slot, actual)| match slot {
+            HistorySlot::Base(index) => actual == &pending.base_messages[*index],
+            HistorySlot::Injected(index) => {
+                injection_message_matches(actual, &pending.messages[*index])
+            }
+        })
+}
+
+enum HistorySlot {
+    Base(usize),
+    Injected(usize),
 }
 
 /// Whether a committed system message is the delivery notice for `message`.
@@ -1111,6 +1298,7 @@ struct RecoveryState {
     persisted: bool,
     unsupported: bool,
     pending_inbox: Option<PendingInbox>,
+    pending_injections: Option<PendingInjections>,
 }
 
 /// One durable mailbox-delivery batch recorded before its notices are committed to history.
@@ -1119,6 +1307,39 @@ struct PendingInbox {
     base_binding: AgentHistoryBinding,
     /// Ordered batch drained from the live mailbox for this delivery.
     entries: Vec<AgentMailboxMessage>,
+}
+
+/// One claimed live-injection batch recorded before its messages are appended to history.
+struct PendingInjections {
+    /// Exact committed history baseline bound by the injection barrier.
+    base_messages: Vec<DialogMessage>,
+    /// Exact messages the execution will append, in order, with canonical turn-injection markers.
+    messages: Vec<DialogMessage>,
+    /// Ordered lease append receipts for the committed prefix of `messages`.
+    receipts: Vec<MessageAppendReceipt>,
+    /// Delivery notifications staged until the complete claim commits.
+    deliveries: Vec<PendingInjectionDelivery>,
+    /// True once any receipt removed the current or a prior injected message in this claim.
+    claim_pruned: bool,
+    /// First receipt validation failure; any failure fails all later settlement closed.
+    failure: Option<&'static str>,
+}
+
+/// Outcome of one recorded lease append receipt for live delivery notifications.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InjectionAppendOutcome {
+    /// The append retained every injected message in the claim so far.
+    Delivered,
+    /// The append removed its own entry or a prior injected entry in the same claim.
+    Pruned,
+}
+
+fn take_pending_injection_deliveries(state: &mut RecoveryState) -> Vec<PendingInjectionDelivery> {
+    state
+        .pending_injections
+        .take()
+        .map(|pending| pending.deliveries)
+        .unwrap_or_default()
 }
 
 /// Drop guard for one awaited model dispatch; dropping the future mid-dispatch marks an observed
@@ -1166,6 +1387,7 @@ impl RecoveryExecution {
                     persisted,
                     unsupported: false,
                     pending_inbox: None,
+                    pending_injections: None,
                 }),
             }),
         }
@@ -1426,7 +1648,9 @@ impl RecoveryExecution {
             Ok(())
         })
         .await?;
-        self.inner.state.lock().await.pending_inbox = None;
+        let mut state = self.inner.state.lock().await;
+        state.pending_inbox = None;
+        state.pending_injections = None;
         Ok(())
     }
 
@@ -1486,6 +1710,317 @@ impl RecoveryExecution {
         Ok(pending)
     }
 
+    /// Records one ordered lease append receipt for the pending injection batch.
+    ///
+    /// Any duplicate, out-of-order, malformed, or out-of-range receipt marks the pending batch
+    /// unsafe and fails closed at verification.
+    #[cfg(test)]
+    pub(crate) async fn record_injection_append_receipt(
+        &self,
+        injection_id: &str,
+        receipt: MessageAppendReceipt,
+    ) -> CoreResult<()> {
+        self.record_injection_append_receipt_outcome(injection_id, receipt)
+            .await
+            .map(|_| ())
+    }
+
+    /// Records one ordered receipt and reports whether retention pruned this claim's injection.
+    ///
+    /// The receipt is retained for recovery even when the write discarded its own entry or a
+    /// prior injected entry in the same claim; staged deliveries are failed immediately so no
+    /// discarded input is reported as delivered.
+    pub(crate) async fn record_injection_append_receipt_outcome(
+        &self,
+        injection_id: &str,
+        receipt: MessageAppendReceipt,
+    ) -> CoreResult<InjectionAppendOutcome> {
+        let mut state = self.inner.state.lock().await;
+        let Some(pending) = state.pending_injections.as_mut() else {
+            return Err(recovery_error(
+                "injection append receipt has no recorded injection barrier",
+            ));
+        };
+        if let Some(reason) = pending.failure {
+            return Err(recovery_error(reason));
+        }
+        let index = pending.receipts.len();
+        let marker_id = pending
+            .messages
+            .get(index)
+            .and_then(turn_injection_marker)
+            .map(|(id, _)| id.to_string());
+        let Some(expected_id) = marker_id else {
+            let message = if index < pending.messages.len() {
+                "pending injection message has no canonical marker"
+            } else {
+                "injection append receipt exceeds the pending batch"
+            };
+            pending.failure = Some(message);
+            return Err(recovery_error(message));
+        };
+        if expected_id != injection_id {
+            pending.failure =
+                Some("injection append receipt does not match the ordered pending batch");
+            return Err(recovery_error(
+                "injection append receipt does not match the ordered pending batch",
+            ));
+        }
+        let Some((pre_append_len, injected_positions)) = injection_state_before_append(
+            pending.base_messages.len(),
+            &pending.receipts,
+        ) else {
+            pending.failure = Some("pending injection receipts are inconsistent");
+            return Err(recovery_error(
+                "pending injection receipts are inconsistent",
+            ));
+        };
+        let Some(combined_len) = pre_append_len.checked_add(1) else {
+            pending.failure = Some("pending injection history length overflowed");
+            return Err(recovery_error(
+                "pending injection history length overflowed",
+            ));
+        };
+        if !valid_append_receipt(&receipt, combined_len) {
+            pending.failure = Some("injection append receipt removals are invalid");
+            return Err(recovery_error(
+                "injection append receipt removals are invalid",
+            ));
+        }
+        let pruned = pending.claim_pruned
+            || receipt.removed_positions.contains(&pre_append_len)
+            || receipt
+                .removed_positions
+                .iter()
+                .any(|position| injected_positions.contains(position));
+        pending.receipts.push(receipt);
+        if !pruned {
+            return Ok(InjectionAppendOutcome::Delivered);
+        }
+        pending.claim_pruned = true;
+        let deliveries = std::mem::take(&mut pending.deliveries);
+        drop(state);
+        for delivery in deliveries {
+            delivery.fail();
+        }
+        Ok(InjectionAppendOutcome::Pruned)
+    }
+
+    /// Stages one successful injection delivery until the complete claim has appended.
+    ///
+    /// Returns all ordered deliveries for publication once this receipt completes the batch.
+    /// Failure or abort fails every staged guard without publishing user content.
+    pub(crate) async fn stage_injection_delivery(
+        &self,
+        injection_id: &str,
+        delivery: PendingInjectionDelivery,
+    ) -> CoreResult<Vec<PendingInjectionDelivery>> {
+        let mut delivery = Some(delivery);
+        let mut staged_prior = Vec::new();
+        let mut ready = Vec::new();
+        let mut error = None;
+        {
+            let mut state = self.inner.state.lock().await;
+            match state.pending_injections.as_mut() {
+                None => {
+                    error = Some(recovery_error(
+                        "injection delivery has no recorded injection barrier",
+                    ));
+                }
+                Some(pending) => {
+                    let invalid = if let Some(reason) = pending.failure {
+                        Some(reason)
+                    } else if pending.claim_pruned {
+                        Some("injection delivery belongs to a pruned claim")
+                    } else {
+                        let index = pending.deliveries.len();
+                        let marker_id = pending
+                            .messages
+                            .get(index)
+                            .and_then(turn_injection_marker)
+                            .map(|(id, _)| id.to_string());
+                        if pending.receipts.len() != index + 1 {
+                            Some("injection delivery does not match the recorded receipt")
+                        } else if marker_id.as_deref() != Some(injection_id) {
+                            Some("injection delivery does not match the ordered pending batch")
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(reason) = invalid {
+                        pending.failure = Some(reason);
+                        staged_prior = std::mem::take(&mut pending.deliveries);
+                        error = Some(recovery_error(reason));
+                    } else if let Some(delivery) = delivery.take() {
+                        pending.deliveries.push(delivery);
+                        if pending.receipts.len() == pending.messages.len()
+                            && pending.deliveries.len() == pending.messages.len()
+                        {
+                            ready = std::mem::take(&mut pending.deliveries);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(error) = error {
+            for prior in staged_prior {
+                prior.fail();
+            }
+            if let Some(delivery) = delivery {
+                delivery.fail();
+            }
+            return Err(error);
+        }
+        Ok(ready)
+    }
+
+    /// Persists the durable barrier before appending claimed live-injected history input.
+    ///
+    /// The barrier records the exact currently committed history boundary (including messages
+    /// appended after the previous model boundary) and remembers the expected messages so
+    /// terminal settlement can verify any committed prefix after an interrupted append.
+    pub(crate) async fn begin_injection_commit(
+        &self,
+        messages: &[DialogMessage],
+    ) -> CoreResult<()> {
+        if messages.is_empty() {
+            return Ok(());
+        }
+        {
+            let state = self.inner.state.lock().await;
+            if state.pending_inbox.is_some() || state.pending_injections.is_some() {
+                return Err(recovery_error(
+                    "injection barrier conflicts with a pending recovery batch",
+                ));
+            }
+        }
+        let history = self.inner.lease.load_messages(&self.inner.agent_id).await?;
+        let binding = history_binding(&history)?;
+        let mailbox = self.inner.mailbox.snapshot();
+        let barrier_binding = binding.clone();
+        self.persist_update(move |record| {
+            if record.latest_request_anchor.is_none() {
+                return Err(recovery_error(
+                    "injection barrier requires an armed request anchor",
+                ));
+            }
+            record.phase = AgentRecoveryPhase::Committed;
+            record.terminal_outcome = None;
+            record.history_binding = barrier_binding;
+            record.mailbox = mailbox;
+            record.retry.eligible = false;
+            Ok(())
+        })
+        .await?;
+        let mut state = self.inner.state.lock().await;
+        if state.record.history_binding != binding {
+            return Err(recovery_error(
+                "committed history changed while recording the injection barrier",
+            ));
+        }
+        state.pending_injections = Some(PendingInjections {
+            base_messages: history,
+            messages: messages.to_vec(),
+            receipts: Vec::new(),
+            deliveries: Vec::new(),
+            claim_pruned: false,
+            failure: None,
+        });
+        Ok(())
+    }
+
+    /// Verifies and persists the committed boundary after all claimed injected messages append.
+    ///
+    /// `debit_iteration` consumes one logical iteration only for a tool-free final-answer
+    /// continuation; tool-batch iterations were already debited by `commit_tool_boundary`.
+    pub(crate) async fn commit_injection_boundary(
+        &self,
+        history: &[DialogMessage],
+        debit_iteration: bool,
+    ) -> CoreResult<()> {
+        let binding = history_binding(history)?;
+        let mut state = self.inner.state.lock().await;
+        let live = self.inner.mailbox.snapshot();
+        if state.pending_inbox.is_some() {
+            return Err(recovery_error(
+                "injection commit conflicts with a pending mailbox batch",
+            ));
+        }
+        let Some(pending) = state.pending_injections.as_ref() else {
+            return Err(recovery_error(
+                "injection commit has no recorded injection barrier",
+            ));
+        };
+        let rejection = if pending.claim_pruned {
+            Some("injection claim removed an injected message during retention")
+        } else if pending.receipts.len() != pending.messages.len()
+            || !pending_injection_matches_history(history, pending)
+        {
+            Some("committed history does not match the pending injection batch")
+        } else {
+            None
+        };
+        if let Some(message) = rejection {
+            let deliveries = state
+                .pending_injections
+                .as_mut()
+                .map(|pending| std::mem::take(&mut pending.deliveries))
+                .unwrap_or_default();
+            drop(state);
+            for delivery in deliveries {
+                delivery.fail();
+            }
+            return Err(recovery_error(message));
+        }
+        let mut next = state.record.clone();
+        if debit_iteration {
+            next.retry.remaining_iterations = next
+                .retry
+                .remaining_iterations
+                .checked_sub(1)
+                .ok_or_else(|| {
+                    recovery_error("injection continuation has no remaining logical iterations")
+                })?;
+        }
+        next.phase = AgentRecoveryPhase::Committed;
+        next.terminal_outcome = None;
+        next.history_binding = binding;
+        next.mailbox = live;
+        update_retry_eligibility(&mut next);
+        validate_agent_recovery_record(&next, &self.inner.session_id, &self.inner.agent_id)?;
+        let deliveries = if state.unsupported {
+            state.record = next;
+            take_pending_injection_deliveries(&mut state)
+        } else {
+            match self
+                .inner
+                .lease
+                .store_agent_recovery(&self.inner.agent_id, &next)
+                .await
+            {
+                Ok(true) => {
+                    state.persisted = true;
+                    state.record = next;
+                    take_pending_injection_deliveries(&mut state)
+                }
+                Ok(false) => {
+                    if state.persisted {
+                        return Err(barrier_error());
+                    }
+                    state.unsupported = true;
+                    state.record = next;
+                    take_pending_injection_deliveries(&mut state)
+                }
+                Err(error) => return Err(error),
+            }
+        };
+        drop(state);
+        for delivery in deliveries {
+            delivery.commit().await;
+        }
+        Ok(())
+    }
+
     /// Persists the in-flight model phase immediately before provider dispatch.
     pub(crate) async fn begin_model_dispatch(&self) -> CoreResult<()> {
         self.persist_update(|record| {
@@ -1527,7 +2062,9 @@ impl RecoveryExecution {
             Ok(())
         })
         .await?;
-        self.inner.state.lock().await.pending_inbox = None;
+        let mut state = self.inner.state.lock().await;
+        state.pending_inbox = None;
+        state.pending_injections = None;
         Ok(())
     }
 
@@ -1560,8 +2097,133 @@ impl RecoveryExecution {
             Ok(())
         })
         .await?;
-        self.inner.state.lock().await.pending_inbox = None;
+        let mut state = self.inner.state.lock().await;
+        state.pending_inbox = None;
+        state.pending_injections = None;
         Ok(())
+    }
+
+    /// Debits one logical iteration and persists a safe committed boundary after an interrupted
+    /// iteration without clearing sticky uncertainty or observed interruption state.
+    pub(crate) async fn complete_interrupted_iteration(
+        &self,
+        tool_uncertain: bool,
+    ) -> CoreResult<()> {
+        let history = self.inner.lease.load_messages(&self.inner.agent_id).await?;
+        let binding = history_binding(&history)?;
+        let capacity = self.inner.mailbox.capacity();
+        let mut state = self.inner.state.lock().await;
+        let live = self.inner.mailbox.snapshot();
+        let pending_uncommitted = match state.pending_inbox.as_ref() {
+            Some(pending) => {
+                let base_count = usize::try_from(pending.base_binding.message_count)
+                    .map_err(|_| barrier_error())?;
+                if history.len() < base_count {
+                    return Err(recovery_error(
+                        "committed history is shorter than the mailbox delivery baseline",
+                    ));
+                }
+                if history_binding(&history[..base_count])? != pending.base_binding {
+                    return Err(recovery_error(
+                        "committed history changed before the mailbox delivery baseline",
+                    ));
+                }
+                let committed = &history[base_count..];
+                if committed.len() > pending.entries.len()
+                    || !committed
+                        .iter()
+                        .zip(&pending.entries)
+                        .all(|(message, entry)| mailbox_notice_matches(message, entry))
+                {
+                    return Err(recovery_error(
+                        "committed history does not match the pending mailbox notice batch",
+                    ));
+                }
+                pending.entries[committed.len()..].to_vec()
+            }
+            None => Vec::new(),
+        };
+        if let Some(pending) = state.pending_injections.as_ref() {
+            if !pending_injection_matches_history(&history, pending) {
+                return Err(recovery_error(
+                    "committed history does not match the pending injection batch",
+                ));
+            }
+        }
+        if state.record.retry.remaining_iterations == 0 {
+            return Err(recovery_error(
+                "interrupted iteration has no remaining logical iterations",
+            ));
+        }
+        let mut unread = pending_uncommitted.clone();
+        if pending_uncommitted.is_empty() {
+            unread.extend(live.unread.iter().cloned());
+            if unread.len() > capacity {
+                let drop_count = unread.len() - capacity;
+                unread.drain(..drop_count);
+            }
+        } else {
+            unread.extend(self.inner.mailbox.drain_all());
+            if unread.len() > capacity {
+                let drop_count = unread.len() - capacity;
+                unread.drain(..drop_count);
+            }
+            for message in &unread {
+                if self.inner.mailbox.push(message.clone()) {
+                    tracing::warn!(
+                        agent = %self.inner.agent_id.0,
+                        "agent mailbox overflow while restoring uncommitted notices"
+                    );
+                }
+            }
+        }
+        let mut next = state.record.clone();
+        next.mailbox = AgentMailboxSnapshot { capacity, unread };
+        next.history_binding = binding;
+        next.phase = AgentRecoveryPhase::Committed;
+        next.terminal_outcome = None;
+        next.retry.remaining_iterations -= 1;
+        if tool_uncertain {
+            apply_sticky_block(&mut next, AgentRetryBlockReason::UnknownOutcome);
+        }
+        update_retry_eligibility(&mut next);
+        validate_agent_recovery_record(&next, &self.inner.session_id, &self.inner.agent_id)?;
+        if state.unsupported {
+            state.record = next;
+            state.pending_inbox = None;
+            state.pending_injections = None;
+            return Ok(());
+        }
+        match self
+            .inner
+            .lease
+            .store_agent_recovery(&self.inner.agent_id, &next)
+            .await
+        {
+            Ok(true) => {
+                state.persisted = true;
+                state.record = next;
+                state.pending_inbox = None;
+                state.pending_injections = None;
+                Ok(())
+            }
+            Ok(false) => {
+                if state.persisted {
+                    apply_sticky_unsafe(&mut state.record);
+                    Err(barrier_error())
+                } else {
+                    state.unsupported = true;
+                    state.record = next;
+                    state.pending_inbox = None;
+                    state.pending_injections = None;
+                    Ok(())
+                }
+            }
+            Err(error) => {
+                apply_sticky_unsafe(&mut state.record);
+                Err(error)
+            }
+        }
     }
 
     /// Records a sticky retry block for unknown outcomes or uncertainty.
@@ -1646,7 +2308,15 @@ impl RecoveryExecution {
             }
             None => Vec::new(),
         };
+        if let Some(pending) = state.pending_injections.as_ref() {
+            if !pending_injection_matches_history(&history, pending) {
+                return Err(recovery_error(
+                    "committed history does not match the pending injection batch",
+                ));
+            }
+        }
         state.pending_inbox = None;
+        state.pending_injections = None;
         let mut unread = pending_uncommitted.clone();
         if pending_uncommitted.is_empty() {
             unread.extend(live.unread.iter().cloned());
@@ -1750,6 +2420,7 @@ impl RecoveryExecution {
             state.record = next;
             self.inner.interrupted.store(false, Ordering::SeqCst);
             state.pending_inbox = None;
+            state.pending_injections = None;
             return Ok(());
         }
         match self
@@ -1763,6 +2434,7 @@ impl RecoveryExecution {
                 state.record = next;
                 self.inner.interrupted.store(false, Ordering::SeqCst);
                 state.pending_inbox = None;
+                state.pending_injections = None;
                 Ok(())
             }
             Ok(false) => {
@@ -1773,6 +2445,7 @@ impl RecoveryExecution {
                     state.record = next;
                     self.inner.interrupted.store(false, Ordering::SeqCst);
                     state.pending_inbox = None;
+                    state.pending_injections = None;
                     Ok(())
                 }
             }
@@ -2018,8 +2691,8 @@ mod tests {
     use super::*;
     use rcode_core::ConfigDocument;
     use rcode_protocol::{
-        AgentContextState, AgentMailboxMessage, AgentRecoveryPhase, DialogMessage, ModelSpec,
-        SessionId, TurnDisplayAnchorKind, TurnId,
+        AgentContextState, AgentMailboxMessage, AgentRecoveryPhase, DialogMessage, InjectionRole,
+        ModelSpec, PendingInjection, SessionId, TurnDisplayAnchorKind, TurnId,
     };
     use std::collections::HashMap;
     use std::sync::Mutex as StdMutex;
@@ -3663,5 +4336,752 @@ mod tests {
             inspect_recovery_from_lease(lease_dyn.as_ref(), &session_id, &agent_id).await;
         assert_eq!(from_lease_mismatch.failed, Some(true));
         assert_eq!(from_lease_mismatch.retryable, Some(false));
+    }
+
+    fn empty_receipt() -> MessageAppendReceipt {
+        MessageAppendReceipt {
+            removed_positions: Vec::new(),
+        }
+    }
+
+    fn pending_injection(
+        id: &str,
+        role: InjectionRole,
+        content: &str,
+        source_id: &str,
+    ) -> PendingInjection {
+        PendingInjection {
+            id: id.to_string(),
+            sequence: 1,
+            role,
+            content: content.to_string(),
+            timeout_ms: None,
+            created_at_ms: 1,
+            source_id: source_id.to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn injection_barrier_commits_batch_and_debits_only_when_requested() {
+        let session_id = SessionId::new("session-injection-barrier");
+        let (lease, _scope, execution, agent_id, _anchor, _history, _mailbox) =
+            armed_root_execution(&session_id, 2).await;
+        lease
+            .append_message(
+                &agent_id,
+                DialogMessage::assistant("final", Vec::new(), 2),
+            )
+            .await
+            .unwrap();
+        let entries = vec![
+            pending_injection("injection-1", InjectionRole::System, "notice", "source-a"),
+            pending_injection("injection-2", InjectionRole::User, "followup", "source-b"),
+        ];
+        let messages = entries
+            .iter()
+            .map(|entry| injection_dialog_message(entry, 3))
+            .collect::<Vec<_>>();
+        assert_eq!(messages[0].role, Role::System);
+        assert_eq!(messages[1].role, Role::User);
+        assert_eq!(
+            messages[0].extra.get(TURN_INJECTION_KEY).cloned(),
+            Some(serde_json::json!({"id": "injection-1", "source_id": "source-a"}))
+        );
+
+        execution.begin_injection_commit(&messages).await.unwrap();
+        let bounded = lease.load_messages(&agent_id).await.unwrap();
+        let barrier = lease.recovery().unwrap();
+        assert_eq!(barrier.phase, AgentRecoveryPhase::Committed);
+        assert_eq!(
+            barrier.history_binding,
+            history_binding(&bounded).unwrap(),
+            "the barrier binds the just-appended assistant reply"
+        );
+        assert_eq!(barrier.retry.remaining_iterations, 4);
+
+        for (entry, message) in entries.iter().zip(&messages) {
+            lease.append_message(&agent_id, message.clone()).await.unwrap();
+            execution
+                .record_injection_append_receipt(&entry.id, empty_receipt())
+                .await
+                .unwrap();
+        }
+        let committed = lease.load_messages(&agent_id).await.unwrap();
+        execution
+            .commit_injection_boundary(&committed, true)
+            .await
+            .unwrap();
+        let after = lease.recovery().unwrap();
+        assert_eq!(after.phase, AgentRecoveryPhase::Committed);
+        assert_eq!(after.retry.remaining_iterations, 3);
+        assert_eq!(
+            after.history_binding,
+            history_binding(&committed).unwrap()
+        );
+        assert!(after.retry.eligible);
+        assert!(execution
+            .inner
+            .state
+            .lock()
+            .await
+            .pending_injections
+            .is_none());
+
+        // A continuation after a committed tool batch must not double-debit.
+        let followup = vec![pending_injection(
+            "injection-3",
+            InjectionRole::User,
+            "again",
+            "source-c",
+        )];
+        let followup_messages = followup
+            .iter()
+            .map(|entry| injection_dialog_message(entry, 4))
+            .collect::<Vec<_>>();
+        execution
+            .begin_injection_commit(&followup_messages)
+            .await
+            .unwrap();
+        for message in &followup_messages {
+            lease.append_message(&agent_id, message.clone()).await.unwrap();
+        }
+        execution
+            .record_injection_append_receipt("injection-3", empty_receipt())
+            .await
+            .unwrap();
+        let committed = lease.load_messages(&agent_id).await.unwrap();
+        execution
+            .commit_injection_boundary(&committed, false)
+            .await
+            .unwrap();
+        let after = lease.recovery().unwrap();
+        assert_eq!(after.retry.remaining_iterations, 3);
+        assert_eq!(
+            after.history_binding,
+            history_binding(&committed).unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn injection_barrier_finalize_accepts_partial_prefix_and_rejects_mismatch() {
+        let session_id = SessionId::new("session-injection-partial");
+        let (lease, scope, execution, agent_id, _anchor, _history, _mailbox) =
+            armed_root_execution(&session_id, 2).await;
+        let entries = vec![
+            pending_injection("injection-p1", InjectionRole::User, "first", "source-p"),
+            pending_injection("injection-p2", InjectionRole::User, "second", "source-p"),
+        ];
+        let messages = entries
+            .iter()
+            .map(|entry| injection_dialog_message(entry, 2))
+            .collect::<Vec<_>>();
+        execution.begin_injection_commit(&messages).await.unwrap();
+        lease
+            .append_message(&agent_id, messages[0].clone())
+            .await
+            .unwrap();
+        execution
+            .record_injection_append_receipt("injection-p1", empty_receipt())
+            .await
+            .unwrap();
+        let partial_history = lease.load_messages(&agent_id).await.unwrap();
+        execution
+            .finalize(&scope, TurnCompletionStatus::Failed, false)
+            .await
+            .unwrap();
+        let record = lease.recovery().unwrap();
+        assert_eq!(record.phase, AgentRecoveryPhase::Terminal);
+        assert_eq!(
+            record.history_binding,
+            history_binding(&partial_history).unwrap()
+        );
+        assert!(!record
+            .terminal_outcome
+            .expect("terminal outcome")
+            .retryable_interruption);
+        assert!(record.retry.block_reason.is_some());
+
+        let session_id = SessionId::new("session-injection-mismatch");
+        let (lease, scope, execution, agent_id, _anchor, _history, _mailbox) =
+            armed_root_execution(&session_id, 2).await;
+        let expected = vec![pending_injection(
+            "injection-m1",
+            InjectionRole::System,
+            "expected",
+            "source-m",
+        )];
+        let expected_messages = expected
+            .iter()
+            .map(|entry| injection_dialog_message(entry, 2))
+            .collect::<Vec<_>>();
+        execution
+            .begin_injection_commit(&expected_messages)
+            .await
+            .unwrap();
+        let wrong = injection_dialog_message(
+            &pending_injection("injection-m2", InjectionRole::System, "wrong", "source-m"),
+            3,
+        );
+        lease.append_message(&agent_id, wrong).await.unwrap();
+        assert!(execution
+            .finalize(&scope, TurnCompletionStatus::Failed, false)
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn injection_commit_debit_handles_exhaustion_without_validation_error() {
+        let session_id = SessionId::new("session-injection-debit");
+        let (lease, _scope, execution, agent_id, _anchor, _history, _mailbox) =
+            armed_root_execution(&session_id, 2).await;
+        {
+            let mut state = execution.inner.state.lock().await;
+            state.record.retry.remaining_iterations = 1;
+        }
+        let entry = pending_injection("injection-d1", InjectionRole::User, "last", "source-d");
+        let message = injection_dialog_message(&entry, 2);
+        execution
+            .begin_injection_commit(std::slice::from_ref(&message))
+            .await
+            .unwrap();
+        lease.append_message(&agent_id, message.clone()).await.unwrap();
+        execution
+            .record_injection_append_receipt("injection-d1", empty_receipt())
+            .await
+            .unwrap();
+        let history = lease.load_messages(&agent_id).await.unwrap();
+        execution
+            .commit_injection_boundary(&history, true)
+            .await
+            .unwrap();
+        let record = lease.recovery().unwrap();
+        assert_eq!(record.retry.remaining_iterations, 0);
+        assert_eq!(
+            record.retry.block_reason,
+            Some(AgentRetryBlockReason::MaxIterationsReached)
+        );
+        assert!(!record.retry.eligible);
+        record.validate().unwrap();
+
+        let session_id = SessionId::new("session-injection-zero-debit");
+        let (lease, _scope, execution, agent_id, _anchor, _history, _mailbox) =
+            armed_root_execution(&session_id, 2).await;
+        {
+            let mut state = execution.inner.state.lock().await;
+            state.record.retry.remaining_iterations = 0;
+        }
+        let entry = pending_injection("injection-d2", InjectionRole::User, "none", "source-d");
+        let message = injection_dialog_message(&entry, 2);
+        execution
+            .begin_injection_commit(std::slice::from_ref(&message))
+            .await
+            .unwrap();
+        lease.append_message(&agent_id, message.clone()).await.unwrap();
+        execution
+            .record_injection_append_receipt("injection-d2", empty_receipt())
+            .await
+            .unwrap();
+        let history = lease.load_messages(&agent_id).await.unwrap();
+        assert!(execution
+            .commit_injection_boundary(&history, true)
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn injection_interrupted_iteration_debits_once_and_preserves_sticky_blockers() {
+        let session_id = SessionId::new("session-injection-interrupt");
+        let (lease, _scope, execution, agent_id, _anchor, _history, _mailbox) =
+            armed_root_execution(&session_id, 2).await;
+        execution
+            .mark_descendant_uncertainty()
+            .await
+            .unwrap();
+        execution.complete_interrupted_iteration(true).await.unwrap();
+        let record = lease.recovery().unwrap();
+        assert_eq!(record.phase, AgentRecoveryPhase::Committed);
+        assert_eq!(record.retry.remaining_iterations, 3);
+        assert_eq!(
+            record.retry.block_reason,
+            Some(AgentRetryBlockReason::DescendantUncertainty),
+            "an existing sticky blocker must not be replaced"
+        );
+        assert!(!record.retry.eligible);
+        assert!(record.terminal_outcome.is_none());
+        record.validate().unwrap();
+        let history = lease.load_messages(&agent_id).await.unwrap();
+        assert_eq!(record.history_binding, history_binding(&history).unwrap());
+
+        let session_id = SessionId::new("session-injection-tools");
+        let (lease, _scope, execution, _agent_id, _anchor, _history, _mailbox) =
+            armed_root_execution(&session_id, 2).await;
+        execution.complete_interrupted_iteration(true).await.unwrap();
+        let record = lease.recovery().unwrap();
+        assert_eq!(record.phase, AgentRecoveryPhase::Committed);
+        assert_eq!(record.retry.remaining_iterations, 3);
+        assert_eq!(
+            record.retry.block_reason,
+            Some(AgentRetryBlockReason::UnknownOutcome)
+        );
+        assert!(!record.retry.eligible);
+        record.validate().unwrap();
+    }
+
+    #[tokio::test]
+    async fn injection_interrupted_iteration_preserves_retry_interruption_and_zero_budget() {
+        let session_id = SessionId::new("session-injection-retry");
+        let (lease, scope, execution, _agent_id, _anchor, _history, _mailbox) =
+            armed_root_execution(&session_id, 2).await;
+        execution.note_retryable_interruption().await;
+        execution.complete_interrupted_iteration(false).await.unwrap();
+        assert!(execution
+            .inner
+            .interrupted
+            .load(std::sync::atomic::Ordering::SeqCst));
+        let record = lease.recovery().unwrap();
+        assert_eq!(record.phase, AgentRecoveryPhase::Committed);
+        assert_eq!(record.retry.remaining_iterations, 3);
+        assert!(record.retry.block_reason.is_none());
+        assert!(record.retry.eligible);
+        execution
+            .finalize(&scope, TurnCompletionStatus::Cancelled, false)
+            .await
+            .unwrap();
+        let terminal = lease.recovery().unwrap();
+        assert!(terminal
+            .terminal_outcome
+            .expect("terminal outcome")
+            .retryable_interruption);
+        assert!(terminal.retry.eligible);
+
+        let session_id = SessionId::new("session-injection-zero");
+        let (lease, _scope, execution, _agent_id, _anchor, _history, _mailbox) =
+            armed_root_execution(&session_id, 2).await;
+        {
+            let mut state = execution.inner.state.lock().await;
+            state.record.retry.remaining_iterations = 1;
+        }
+        execution.complete_interrupted_iteration(false).await.unwrap();
+        let record = lease.recovery().unwrap();
+        assert_eq!(record.phase, AgentRecoveryPhase::Committed);
+        assert_eq!(record.retry.remaining_iterations, 0);
+        assert_eq!(
+            record.retry.block_reason,
+            Some(AgentRetryBlockReason::MaxIterationsReached)
+        );
+        assert!(!record.retry.eligible);
+        record.validate().unwrap();
+        assert!(execution.complete_interrupted_iteration(false).await.is_err());
+        assert_eq!(
+            lease.recovery().unwrap().retry.remaining_iterations,
+            0,
+            "a rejected debit must leave the stored budget intact"
+        );
+    }
+
+    #[tokio::test]
+    async fn injection_interrupted_iteration_reconciles_pending_mailbox_notices() {
+        let session_id = SessionId::new("session-injection-mailbox");
+        let (lease, _scope, execution, agent_id, _anchor, _history, mailbox) =
+            armed_root_execution(&session_id, 2).await;
+        let first = mailbox_message(&session_id, &agent_id, "one");
+        let second = mailbox_message(&session_id, &agent_id, "two");
+        assert!(!mailbox.push(first.clone()));
+        assert!(!mailbox.push(second.clone()));
+        let batch = execution.begin_mailbox_commit().await.unwrap();
+        assert_eq!(batch, vec![first.clone(), second.clone()]);
+        assert!(mailbox.snapshot().unread.is_empty());
+        lease
+            .append_message(&agent_id, mailbox_notice(&first))
+            .await
+            .unwrap();
+        execution.complete_interrupted_iteration(false).await.unwrap();
+        let record = lease.recovery().unwrap();
+        assert_eq!(record.mailbox.unread, vec![second.clone()]);
+        assert_eq!(mailbox.snapshot().unread, vec![second]);
+        assert_eq!(record.retry.remaining_iterations, 3);
+        let history = lease.load_messages(&agent_id).await.unwrap();
+        assert_eq!(record.history_binding, history_binding(&history).unwrap());
+        assert!(execution.inner.state.lock().await.pending_inbox.is_none());
+    }
+
+    #[tokio::test]
+    async fn injection_failed_interruption_debit_stays_sticky_unsafe_after_finalize() {
+        let session_id = SessionId::new("session-injection-debit-failure");
+        let (lease, scope, execution, _agent_id, _anchor, _history, _mailbox) =
+            armed_root_execution(&session_id, 2).await;
+        execution.begin_model_dispatch().await.unwrap();
+        execution.note_retryable_interruption().await;
+        *lease.fail_store.lock().unwrap() = true;
+        assert!(execution.complete_interrupted_iteration(false).await.is_err());
+        assert_eq!(
+            lease.recovery().unwrap().retry.remaining_iterations,
+            4,
+            "the failed debit must not partially persist"
+        );
+        *lease.fail_store.lock().unwrap() = false;
+        execution
+            .mark_block_reason(AgentRetryBlockReason::UnsafePhase)
+            .await
+            .unwrap();
+        assert_eq!(
+            lease.recovery().unwrap().retry.block_reason,
+            Some(AgentRetryBlockReason::UnknownOutcome),
+            "a failed interruption barrier must remain sticky despite a non-sticky mark request"
+        );
+        execution
+            .finalize(&scope, TurnCompletionStatus::Completed, false)
+            .await
+            .unwrap();
+        let terminal = lease.recovery().unwrap();
+        assert_eq!(
+            terminal.retry.block_reason,
+            Some(AgentRetryBlockReason::UnknownOutcome)
+        );
+        assert!(!terminal.retry.eligible);
+        assert!(!terminal
+            .terminal_outcome
+            .expect("terminal outcome")
+            .retryable_interruption);
+
+        let session_id = SessionId::new("session-injection-debit-failure-cancel");
+        let (lease, scope, execution, _agent_id, _anchor, _history, _mailbox) =
+            armed_root_execution(&session_id, 2).await;
+        execution.begin_model_dispatch().await.unwrap();
+        execution.note_retryable_interruption().await;
+        *lease.fail_store.lock().unwrap() = true;
+        assert!(execution.complete_interrupted_iteration(false).await.is_err());
+        *lease.fail_store.lock().unwrap() = false;
+        execution
+            .finalize(&scope, TurnCompletionStatus::Cancelled, false)
+            .await
+            .unwrap();
+        let cancelled = lease.recovery().unwrap();
+        assert_eq!(
+            cancelled.retry.block_reason,
+            Some(AgentRetryBlockReason::UnknownOutcome)
+        );
+        assert!(!cancelled.retry.eligible);
+        assert!(!cancelled
+            .terminal_outcome
+            .expect("terminal outcome")
+            .retryable_interruption);
+        assert_eq!(cancelled.retry.remaining_iterations, 4);
+    }
+
+    #[tokio::test]
+    async fn injection_commit_applies_recorded_receipt_removals() {
+        let session_id = SessionId::new("session-injection-receipt");
+        let (lease, _scope, execution, agent_id, _anchor, _history, _mailbox) =
+            armed_root_execution(&session_id, 2).await;
+        lease
+            .append_message(
+                &agent_id,
+                DialogMessage::assistant("final", Vec::new(), 2),
+            )
+            .await
+            .unwrap();
+        let entry = pending_injection(
+            "injection-receipt",
+            InjectionRole::User,
+            "receipt followup",
+            "source-r",
+        );
+        let message = injection_dialog_message(&entry, 3);
+        execution
+            .begin_injection_commit(std::slice::from_ref(&message))
+            .await
+            .unwrap();
+        lease.append_message(&agent_id, message).await.unwrap();
+        lease
+            .messages
+            .lock()
+            .unwrap()
+            .get_mut(&agent_id)
+            .unwrap()
+            .remove(0);
+        execution
+            .record_injection_append_receipt(
+                "injection-receipt",
+                MessageAppendReceipt {
+                    removed_positions: vec![0],
+                },
+            )
+            .await
+            .unwrap();
+        let committed = lease.load_messages(&agent_id).await.unwrap();
+        assert_eq!(committed.len(), 2);
+        assert_eq!(committed[0].content, "final");
+        assert_eq!(committed[1].content, "receipt followup");
+        execution
+            .commit_injection_boundary(&committed, true)
+            .await
+            .unwrap();
+        let record = lease.recovery().unwrap();
+        assert_eq!(record.phase, AgentRecoveryPhase::Committed);
+        assert_eq!(record.retry.remaining_iterations, 3);
+        assert_eq!(
+            record.history_binding,
+            history_binding(&committed).unwrap()
+        );
+        assert!(execution.inner.state.lock().await.pending_injections.is_none());
+
+        // Receipt removals apply in order across a multi-message batch. Removing a prior
+        // injected message fails delivery closed at commit, but the retained receipts still
+        // reconcile the exact committed history during finalization.
+        let session_id = SessionId::new("session-injection-receipt-sequence");
+        let (lease, scope, execution, agent_id, _anchor, _history, _mailbox) =
+            armed_root_execution(&session_id, 2).await;
+        let entries = vec![
+            pending_injection("injection-s1", InjectionRole::User, "first", "source-s"),
+            pending_injection("injection-s2", InjectionRole::User, "second", "source-s"),
+        ];
+        let messages = entries
+            .iter()
+            .map(|entry| injection_dialog_message(entry, 3))
+            .collect::<Vec<_>>();
+        execution.begin_injection_commit(&messages).await.unwrap();
+        let mut outcomes = Vec::new();
+        for (entry, message) in entries.iter().zip(&messages) {
+            lease.append_message(&agent_id, message.clone()).await.unwrap();
+            lease.messages.lock().unwrap().get_mut(&agent_id).unwrap().remove(0);
+            outcomes.push(
+                execution
+                    .record_injection_append_receipt_outcome(
+                        &entry.id,
+                        MessageAppendReceipt {
+                            removed_positions: vec![0],
+                        },
+                    )
+                    .await
+                    .unwrap(),
+            );
+        }
+        assert_eq!(
+            outcomes,
+            vec![
+                InjectionAppendOutcome::Delivered,
+                InjectionAppendOutcome::Pruned
+            ]
+        );
+        let committed = lease.load_messages(&agent_id).await.unwrap();
+        assert_eq!(committed.len(), 1);
+        assert_eq!(committed[0].content, "second");
+        assert!(execution
+            .commit_injection_boundary(&committed, true)
+            .await
+            .is_err());
+        execution
+            .finalize(&scope, TurnCompletionStatus::Failed, false)
+            .await
+            .expect("retained receipts reconcile final history after claim pruning");
+        let record = lease.recovery().unwrap();
+        assert_eq!(record.phase, AgentRecoveryPhase::Terminal);
+        assert_eq!(record.retry.remaining_iterations, 4);
+        assert_eq!(
+            record.history_binding,
+            history_binding(&committed).unwrap()
+        );
+        assert!(!record.retry.eligible);
+    }
+
+    #[tokio::test]
+    async fn injection_barrier_rejects_invalid_receipts_and_history_drift() {
+        for (case, removed_positions) in [
+            ("unsorted", vec![2, 1]),
+            ("duplicate", vec![1, 1]),
+            ("out-of-range", vec![3]),
+        ] {
+            let session_id = SessionId::new(format!("session-injection-invalid-{case}"));
+            let (lease, _scope, execution, agent_id, _anchor, _history, _mailbox) =
+                armed_root_execution(&session_id, 2).await;
+            lease
+                .append_message(
+                    &agent_id,
+                    DialogMessage::assistant("final", Vec::new(), 2),
+                )
+                .await
+                .unwrap();
+            let entry = pending_injection(
+                "injection-invalid",
+                InjectionRole::User,
+                "followup",
+                "source-i",
+            );
+            let message = injection_dialog_message(&entry, 3);
+            execution
+                .begin_injection_commit(std::slice::from_ref(&message))
+                .await
+                .unwrap();
+            assert!(execution
+                .record_injection_append_receipt(
+                    "injection-invalid",
+                    MessageAppendReceipt { removed_positions },
+                )
+                .await
+                .is_err());
+            let history = lease.load_messages(&agent_id).await.unwrap();
+            assert!(execution
+                .commit_injection_boundary(&history, true)
+                .await
+                .is_err());
+        }
+
+        // A receipt for a later message is out of order and fails closed.
+        let session_id = SessionId::new("session-injection-receipt-order");
+        let (_lease, _scope, execution, _agent_id, _anchor, _history, _mailbox) =
+            armed_root_execution(&session_id, 2).await;
+        let entries = vec![
+            pending_injection("injection-o1", InjectionRole::User, "first", "source-o"),
+            pending_injection("injection-o2", InjectionRole::User, "second", "source-o"),
+        ];
+        let messages = entries
+            .iter()
+            .map(|entry| injection_dialog_message(entry, 3))
+            .collect::<Vec<_>>();
+        execution.begin_injection_commit(&messages).await.unwrap();
+        assert!(execution
+            .record_injection_append_receipt("injection-o2", empty_receipt())
+            .await
+            .is_err());
+        assert!(execution
+            .record_injection_append_receipt("injection-o1", empty_receipt())
+            .await
+            .is_err());
+
+        // Valid receipt with unexplained history drift still fails closed.
+        let session_id = SessionId::new("session-injection-receipt-drift");
+        let (lease, _scope, execution, agent_id, _anchor, _history, _mailbox) =
+            armed_root_execution(&session_id, 2).await;
+        lease
+            .append_message(
+                &agent_id,
+                DialogMessage::assistant("final", Vec::new(), 2),
+            )
+            .await
+            .unwrap();
+        let entry = pending_injection(
+            "injection-drift",
+            InjectionRole::User,
+            "followup",
+            "source-d",
+        );
+        let message = injection_dialog_message(&entry, 3);
+        execution
+            .begin_injection_commit(std::slice::from_ref(&message))
+            .await
+            .unwrap();
+        lease.append_message(&agent_id, message).await.unwrap();
+        execution
+            .record_injection_append_receipt(
+                "injection-drift",
+                MessageAppendReceipt {
+                    removed_positions: vec![0],
+                },
+            )
+            .await
+            .unwrap();
+        let unpruned = lease.load_messages(&agent_id).await.unwrap();
+        assert_eq!(unpruned.len(), 3);
+        assert!(execution
+            .commit_injection_boundary(&unpruned, true)
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn injection_partial_prefix_applies_recorded_receipts_in_interrupted_and_finalize() {
+        let session_id = SessionId::new("session-injection-partial-receipt");
+        let (lease, _scope, execution, agent_id, _anchor, _history, _mailbox) =
+            armed_root_execution(&session_id, 2).await;
+        lease
+            .append_message(
+                &agent_id,
+                DialogMessage::assistant("final", Vec::new(), 2),
+            )
+            .await
+            .unwrap();
+        let entries = vec![
+            pending_injection("injection-p1", InjectionRole::User, "first", "source-p"),
+            pending_injection("injection-p2", InjectionRole::User, "second", "source-p"),
+        ];
+        let messages = entries
+            .iter()
+            .map(|entry| injection_dialog_message(entry, 3))
+            .collect::<Vec<_>>();
+        execution.begin_injection_commit(&messages).await.unwrap();
+        lease
+            .append_message(&agent_id, messages[0].clone())
+            .await
+            .unwrap();
+        lease
+            .messages
+            .lock()
+            .unwrap()
+            .get_mut(&agent_id)
+            .unwrap()
+            .remove(0);
+        execution
+            .record_injection_append_receipt(
+                "injection-p1",
+                MessageAppendReceipt {
+                    removed_positions: vec![0],
+                },
+            )
+            .await
+            .unwrap();
+        let partial = lease.load_messages(&agent_id).await.unwrap();
+        assert_eq!(partial.len(), 2);
+        assert_eq!(partial[0].content, "final");
+        assert_eq!(partial[1].content, "first");
+        execution.complete_interrupted_iteration(false).await.unwrap();
+        let record = lease.recovery().unwrap();
+        assert_eq!(record.retry.remaining_iterations, 3);
+        assert_eq!(record.history_binding, history_binding(&partial).unwrap());
+        assert!(execution.inner.state.lock().await.pending_injections.is_none());
+
+        let session_id = SessionId::new("session-injection-finalize-receipt");
+        let (lease, scope, execution, agent_id, _anchor, _history, _mailbox) =
+            armed_root_execution(&session_id, 2).await;
+        lease
+            .append_message(
+                &agent_id,
+                DialogMessage::assistant("final", Vec::new(), 2),
+            )
+            .await
+            .unwrap();
+        execution.begin_injection_commit(&messages).await.unwrap();
+        lease
+            .append_message(&agent_id, messages[0].clone())
+            .await
+            .unwrap();
+        lease
+            .messages
+            .lock()
+            .unwrap()
+            .get_mut(&agent_id)
+            .unwrap()
+            .remove(0);
+        execution
+            .record_injection_append_receipt(
+                "injection-p1",
+                MessageAppendReceipt {
+                    removed_positions: vec![0],
+                },
+            )
+            .await
+            .unwrap();
+        let partial = lease.load_messages(&agent_id).await.unwrap();
+        execution
+            .finalize(&scope, TurnCompletionStatus::Failed, false)
+            .await
+            .unwrap();
+        let record = lease.recovery().unwrap();
+        assert_eq!(record.phase, AgentRecoveryPhase::Terminal);
+        assert_eq!(record.history_binding, history_binding(&partial).unwrap());
+        assert!(!record
+            .terminal_outcome
+            .expect("terminal outcome")
+            .retryable_interruption);
     }
 }

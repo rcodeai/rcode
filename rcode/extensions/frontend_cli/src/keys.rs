@@ -13,6 +13,7 @@ pub(crate) enum KeyAction {
     Quit,
     Submit,
     Newline,
+    PopInjection,
     NextSession,
     ScrollUp,
     ScrollDown,
@@ -27,6 +28,7 @@ impl KeyAction {
             | Self::Quit
             | Self::Submit
             | Self::Newline
+            | Self::PopInjection
             | Self::NextSession
             | Self::ScrollUp
             | Self::ScrollDown => 2,
@@ -124,6 +126,7 @@ pub(crate) struct ParsedKeybindings {
     newline: KeySpec,
     clear_input: KeySpec,
     cancel_turn: KeySpec,
+    pop_injection: KeySpec,
     next_session: KeySpec,
     scroll_up: KeySpec,
     scroll_down: KeySpec,
@@ -137,6 +140,7 @@ impl ParsedKeybindings {
             newline: parse_binding(&bindings.newline)?,
             clear_input: parse_binding(&bindings.clear_input)?,
             cancel_turn: parse_binding(&bindings.cancel_turn)?,
+            pop_injection: parse_binding(&bindings.pop_injection)?,
             next_session: parse_binding(&bindings.next_session)?,
             scroll_up: parse_binding(&bindings.scroll_up)?,
             scroll_down: parse_binding(&bindings.scroll_down)?,
@@ -147,7 +151,8 @@ impl ParsedKeybindings {
     /// Resolves matching key actions ordered by descending priority tiers (`CLI-API-02`).
     ///
     /// Priority 1 (highest): `clear_input`
-    /// Priority 2: `cancel_turn`, `quit`, `submit`, `newline`, `next_session`, `scroll_up`, `scroll_down`
+    /// Priority 2: `cancel_turn`, `quit`, `submit`, `newline`, `pop_injection`,
+    /// `next_session`, `scroll_up`, `scroll_down`
     pub(crate) fn matching_actions(&self, key: &KeyEvent) -> Vec<KeyAction> {
         let mut actions = Vec::with_capacity(2);
         if self.clear_input.matches(key) {
@@ -164,6 +169,9 @@ impl ParsedKeybindings {
         }
         if self.newline.matches(key) {
             actions.push(KeyAction::Newline);
+        }
+        if self.pop_injection.matches(key) {
+            actions.push(KeyAction::PopInjection);
         }
         if self.next_session.matches(key) {
             actions.push(KeyAction::NextSession);
@@ -201,6 +209,7 @@ pub(crate) fn validate(bindings: &TuiKeybindings) -> Result<(), String> {
         ("submit", &bindings.submit),
         ("newline", &bindings.newline),
         ("cancel_turn", &bindings.cancel_turn),
+        ("pop_injection", &bindings.pop_injection),
         ("next_session", &bindings.next_session),
         ("scroll_up", &bindings.scroll_up),
         ("scroll_down", &bindings.scroll_down),
@@ -274,6 +283,7 @@ mod tests {
         assert_eq!(defaults.newline, "shift+enter");
         assert_eq!(defaults.clear_input, "ctrl+c");
         assert_eq!(defaults.cancel_turn, "ctrl+c");
+        assert_eq!(defaults.pop_injection, "ctrl+p");
         assert_eq!(defaults.next_session, "ctrl+n");
         assert_eq!(defaults.scroll_up, "pageup");
         assert_eq!(defaults.scroll_down, "pagedown");
@@ -304,6 +314,10 @@ mod tests {
         assert_eq!(
             bindings.matching_actions(&KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
             vec![KeyAction::ClearInput, KeyAction::CancelTurn]
+        );
+        assert_eq!(
+            bindings.action(&KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL)),
+            Some(KeyAction::PopInjection)
         );
         assert_eq!(
             bindings.action(&KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL)),
@@ -353,6 +367,15 @@ mod tests {
         let mut bindings = TuiKeybindings::default();
         bindings.submit = "ctrl+s".to_string();
         bindings.newline = "ctrl+s".to_string();
+        assert!(validate(&bindings).is_err());
+
+        let mut bindings = TuiKeybindings::default();
+        bindings.pop_injection = "ctrl+s".to_string();
+        bindings.submit = "ctrl+s".to_string();
+        assert!(validate(&bindings).is_err());
+
+        let mut bindings = TuiKeybindings::default();
+        bindings.pop_injection = String::new();
         assert!(validate(&bindings).is_err());
 
         let mut bindings = TuiKeybindings::default();

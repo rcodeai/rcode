@@ -58,8 +58,9 @@
 
 use crate::common::{
     child_name_conflicts, child_registration_matches, data_error, duplicate_session,
-    model_metadata_is_valid, patch_session_model_meta, prune_messages, released, released_lease,
-    sort_sessions, unknown_session, validate_recovery_record,
+    model_metadata_is_valid, patch_session_model_meta, prune_messages,
+    prune_messages_with_positions, released, released_lease, sort_sessions, unknown_session,
+    validate_recovery_record,
 };
 use crate::id;
 use crate::locks::{shared_session_gate, KeyedLocks};
@@ -69,10 +70,10 @@ use rcode_protocol::prompt_cache::{
     PromptCacheStrategy, SessionPromptCache, SessionPromptCacheState, MAX_PROMPT_CACHE_BYTES,
 };
 use rcode_protocol::{
-    child_history_prefix, AgentId, AgentRecovery, ChildConversation, DialogMessage, SessionId,
-    SessionLease, SessionMeta, SessionModelPatch, StoreDeleteOutcome, StoreModelPatchOutcome,
-    TurnMetricsPage, TurnMetricsRecord, TurnMetricsSummary, TurnMetricsTotals, TurnMetricsView,
-    TURN_METRICS_PAGE_MAX_LIMIT,
+    child_history_prefix, AgentId, AgentRecovery, ChildConversation, DialogMessage,
+    MessageAppendReceipt, SessionId, SessionLease, SessionMeta, SessionModelPatch,
+    StoreDeleteOutcome, StoreModelPatchOutcome, TurnMetricsPage, TurnMetricsRecord,
+    TurnMetricsSummary, TurnMetricsTotals, TurnMetricsView, TURN_METRICS_PAGE_MAX_LIMIT,
 };
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -827,6 +828,66 @@ impl JsonlSessionLease {
         context_lock_key(&self.session_id, agent_id)
     }
 
+    /// Appends one message and applies retention under the same serialized lease/context locks
+    /// and history transaction. When `receipt` is set, records each removed pre-append-plus-new
+    /// position.
+    async fn append_message_impl(
+        &self,
+        agent_id: &AgentId,
+        message: DialogMessage,
+        receipt: bool,
+    ) -> CoreResult<MessageAppendReceipt> {
+        id::validate_agent_id(agent_id)?;
+        let store = Arc::clone(&self.store);
+        let key = self.context_key(agent_id);
+        let context_lock = store.context_locks.lock(&key);
+        let marker_path = store.named_admission_marker_path(&self.session_id, agent_id);
+        let agents_dir = store.agents_dir(&self.session_id);
+        let path = store.agent_path(&self.session_id, agent_id);
+        let encoded = serialize_messages(std::slice::from_ref(&message))?;
+        let hot = store.runtime.hot();
+        loop {
+            let operation = self.begin_operation().await?;
+            self.resolve_pending_named_admission_markers(std::slice::from_ref(&marker_path))
+                .await?;
+            let context_guard = Arc::clone(&context_lock).lock_owned().await;
+            if marker_exists(&marker_path)? {
+                drop(context_guard);
+                continue;
+            }
+            #[cfg(test)]
+            let pause = store.test_pause();
+            // One blocking transaction owns the fresh handle, its flush/fsync, and any retention
+            // rewrite, so no writer can survive a lease gap or a rename performed while no lease
+            // is held (`STR-API-05`, `STR-ACC-10`).
+            return run_blocking(operation, move || {
+                let _context_guard = context_guard;
+                let mut removed_positions = receipt.then(Vec::<usize>::new);
+                {
+                    let tracking = removed_positions.as_mut();
+                    #[cfg(test)]
+                    let appended = append_message_sync(
+                        &path,
+                        &agents_dir,
+                        &encoded,
+                        hot,
+                        tracking,
+                        &pause,
+                        None,
+                    );
+                    #[cfg(not(test))]
+                    let appended =
+                        append_message_sync(&path, &agents_dir, &encoded, hot, tracking);
+                    appended?;
+                }
+                Ok(MessageAppendReceipt {
+                    removed_positions: removed_positions.unwrap_or_default(),
+                })
+            })
+            .await;
+        }
+    }
+
 
     async fn fork_history(
         &self,
@@ -1006,39 +1067,15 @@ impl SessionLease for JsonlSessionLease {
     }
 
     async fn append_message(&self, agent_id: &AgentId, message: DialogMessage) -> CoreResult<()> {
-        id::validate_agent_id(agent_id)?;
-        let store = Arc::clone(&self.store);
-        let key = self.context_key(agent_id);
-        let context_lock = store.context_locks.lock(&key);
-        let marker_path = store.named_admission_marker_path(&self.session_id, agent_id);
-        let agents_dir = store.agents_dir(&self.session_id);
-        let path = store.agent_path(&self.session_id, agent_id);
-        let encoded = serialize_messages(std::slice::from_ref(&message))?;
-        let hot = store.runtime.hot();
-        loop {
-            let operation = self.begin_operation().await?;
-            self.resolve_pending_named_admission_markers(std::slice::from_ref(&marker_path))
-                .await?;
-            let context_guard = Arc::clone(&context_lock).lock_owned().await;
-            if marker_exists(&marker_path)? {
-                drop(context_guard);
-                continue;
-            }
-            #[cfg(test)]
-            let pause = store.test_pause();
-            // One blocking transaction owns the fresh handle, its flush/fsync, and any retention
-            // rewrite, so no writer can survive a lease gap or a rename performed while no lease
-            // is held (`STR-API-05`, `STR-ACC-10`).
-            return run_blocking(operation, move || {
-                let _context_guard = context_guard;
-                #[cfg(test)]
-                let appended = append_message_sync(&path, &agents_dir, &encoded, hot, &pause, None);
-                #[cfg(not(test))]
-                let appended = append_message_sync(&path, &agents_dir, &encoded, hot);
-                appended
-            })
-            .await;
-        }
+        self.append_message_impl(agent_id, message, false).await.map(|_| ())
+    }
+
+    async fn append_message_with_receipt(
+        &self,
+        agent_id: &AgentId,
+        message: DialogMessage,
+    ) -> CoreResult<MessageAppendReceipt> {
+        self.append_message_impl(agent_id, message, true).await
     }
 
     async fn load_messages(&self, agent_id: &AgentId) -> CoreResult<Vec<DialogMessage>> {
@@ -3674,12 +3711,14 @@ enum MessageAppendFailure {
 }
 
 /// Complete synchronous append transaction: boundary validation, fresh handle, separator,
-/// record, flush/fsync, and optional retention compaction.
+/// record, flush/fsync, and optional retention compaction. When `removed_positions` is set,
+/// records each removed pre-append-plus-new position from the appended history.
 fn append_message_sync(
     path: &Path,
     agents_dir: &Path,
     encoded: &[u8],
     hot: HotSettings,
+    removed_positions: Option<&mut Vec<usize>>,
     #[cfg(test)] pause: &TestPause,
     #[cfg(test)] failure: Option<MessageAppendFailure>,
 ) -> CoreResult<()> {
@@ -3711,7 +3750,13 @@ fn append_message_sync(
 
     if let Some(max_messages) = hot.max_messages_per_context {
         let mut messages = read_messages_contents_sync(path)?;
-        if prune_messages(&mut messages, Some(max_messages)) {
+        let pruned = match removed_positions {
+            Some(removed_positions) => {
+                prune_messages_with_positions(&mut messages, Some(max_messages), removed_positions)
+            }
+            None => prune_messages(&mut messages, Some(max_messages)),
+        };
+        if pruned {
             #[cfg(test)]
             if failure == Some(MessageAppendFailure::Compaction) {
                 return Err(data_error("injected history retention failure"));
@@ -4007,6 +4052,7 @@ mod message_history_pending_tests {
             path.parent().expect("history parent"),
             &encoded,
             hot,
+            None,
             &TestPause { gate: None },
             failure,
         )
@@ -4060,6 +4106,47 @@ mod message_history_pending_tests {
                 "a subsequent append must be blocked"
             );
             assert_eq!(std::fs::read(&path).expect("history after blocked append"), raw);
+        }
+    }
+
+    #[test]
+    fn injection_receipt_failure_returns_error_before_reporting_removals() {
+        let cases = [
+            (
+                MessageAppendFailure::AfterWrite,
+                HotSettings { max_messages_per_context: None, fsync_on_append: false },
+            ),
+            (
+                MessageAppendFailure::Compaction,
+                HotSettings { max_messages_per_context: Some(1), fsync_on_append: false },
+            ),
+            (
+                MessageAppendFailure::MarkerCleanup,
+                HotSettings { max_messages_per_context: Some(1), fsync_on_append: false },
+            ),
+        ];
+        let temp = tempfile::tempdir().expect("history temp dir");
+        for (index, (failure, hot)) in cases.into_iter().enumerate() {
+            let path = temp.path().join(format!("receipt-failure-{index}.jsonl"));
+            append(&path, message("committed", 1), hot, None)
+                .expect("commit initial history");
+            let encoded = serialize_messages(std::slice::from_ref(&message("unresolved", 2)))
+                .expect("encode unresolved history");
+            let mut removed_positions = Vec::new();
+            assert!(
+                append_message_sync(
+                    &path,
+                    temp.path(),
+                    &encoded,
+                    hot,
+                    Some(&mut removed_positions),
+                    &TestPause { gate: None },
+                    Some(failure),
+                )
+                .is_err(),
+                "injected failure {failure:?} must not produce a receipt"
+            );
+            assert!(history_pending_path(&path).exists());
         }
     }
 

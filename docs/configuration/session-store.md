@@ -26,6 +26,8 @@ For JSONL, the default session directory contains `meta.json` and an `agents/` d
 
 Lowering the limit therefore does not rewrite every stored history at reload time; a later append applies the new limit to that agent's history. System messages are retained even if they alone exceed the limit.
 
+Both backends report actual retention removals through the append receipt; see [Extensions](/developer/extensions#turn-injection-and-append-receipts) for the developer contract.
+
 ## Private configuration inspection
 
 For private `/config show` inspection, the `session_store` owner's declared typed fields are public by default: `backend`, `data_dir`, `max_messages_per_context`, and `fsync_on_append` are shown with their typed values.

@@ -80,6 +80,16 @@ fn event_topics_match_ctr_evt_02() {
         DeliveryMode::Reliable,
     );
     assert_topic(
+        &topics::TURN_INJECTION_UPDATED,
+        "turn.injection.updated",
+        DeliveryMode::Broadcast,
+    );
+    assert_topic(
+        &topics::TURN_INJECTION_USER_COMMITTED,
+        "turn.injection.user_committed",
+        DeliveryMode::Reliable,
+    );
+    assert_topic(
         &topics::AGENT_SUBAGENT_SPAWNED,
         "agent.subagent.spawned",
         DeliveryMode::Reliable,
@@ -175,6 +185,16 @@ fn event_topics_match_ctr_evt_02() {
         "activity.completed",
         DeliveryMode::Broadcast,
     );
+    assert_topic(
+        &topics::OPERATION_MESSAGE,
+        "operation.message",
+        DeliveryMode::Broadcast,
+    );
+    assert_topic(
+        &topics::MODELS_UPDATED,
+        "models.updated",
+        DeliveryMode::Broadcast,
+    );
 
     let names = [
         topics::SESSION_CREATED.name(),
@@ -184,6 +204,8 @@ fn event_topics_match_ctr_evt_02() {
         topics::SESSION_TURN_SUBMITTED.name(),
         topics::SESSION_TURN_STARTED.name(),
         topics::SESSION_TURN_COMPLETED.name(),
+        topics::TURN_INJECTION_UPDATED.name(),
+        topics::TURN_INJECTION_USER_COMMITTED.name(),
         topics::AGENT_SUBAGENT_SPAWNED.name(),
         topics::AGENT_SUBAGENT_COMPLETED.name(),
         topics::AGENT_MAILBOX_MESSAGE.name(),
@@ -204,9 +226,29 @@ fn event_topics_match_ctr_evt_02() {
         topics::FRONTEND_PRESENTATION.name(),
         topics::STATUS_BAR_UPDATED.name(),
         topics::ACTIVITY_COMPLETED.name(),
+        topics::OPERATION_MESSAGE.name(),
+        topics::MODELS_UPDATED.name(),
     ];
     let unique: BTreeSet<&str> = names.iter().copied().collect();
     assert_eq!(unique.len(), names.len(), "topic names must be unique");
+}
+
+#[test]
+fn turn_injection_updated_topic_matches_ctr_evt_02() {
+    assert_topic(
+        &topics::TURN_INJECTION_UPDATED,
+        "turn.injection.updated",
+        DeliveryMode::Broadcast,
+    );
+}
+
+#[test]
+fn turn_injection_user_committed_topic_matches_ctr_evt_02() {
+    assert_topic(
+        &topics::TURN_INJECTION_USER_COMMITTED,
+        "turn.injection.user_committed",
+        DeliveryMode::Reliable,
+    );
 }
 
 #[test]

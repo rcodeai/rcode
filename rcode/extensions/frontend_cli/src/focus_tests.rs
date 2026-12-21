@@ -6,7 +6,10 @@ use rcode_protocol::{
     operation_message_kinds,
     ActivityStatus, AgentId, CommandFeedback, CommandInvocation, CommandKind, CommandOutput, CommandSpec,
     DialogMessage, FrontendPresentationEvent, LiveSessionStatus, ModelFieldPatch,
-    OperationContext, OperationId, OperationIdIssuer, OperationResult, SessionCloseOutcome,
+    OperationContext, OperationId, OperationIdIssuer, OperationResult, OperationSource,
+    InjectionRequest, InjectionRole, InjectionTarget, PendingInjection,
+    TurnInjectionStatus, TurnInjectionUpdatedEvent, UserInjectionCommittedEvent,
+    SessionCloseOutcome,
     SessionClosedEvent, SessionCreatedEvent, SessionDeleteOutcome, SessionDeleteStatus,
     SessionDeletedEvent, SessionLease, SessionMeta, SessionMetadataUpdatedEvent,
     SessionModelConfig, SessionModelPatch, SessionReplay, SessionReplayChildReply, SessionStore,
@@ -226,6 +229,11 @@ struct TestController {
     exact_metrics_supported: bool,
     tool_presentations: Mutex<Option<Vec<ToolPresentation>>>,
     tool_presentation_reads: Mutex<Vec<(SessionId, Option<String>, usize)>>,
+    injection_targets: Mutex<Vec<InjectionTarget>>,
+    pending_injections: Mutex<Vec<PendingInjection>>,
+    injection_enqueues: Mutex<Vec<(OperationSource, InjectionTarget, InjectionRequest)>>,
+    injection_pops: Mutex<Vec<(OperationSource, InjectionTarget, InjectionRole)>>,
+    next_injection_id: Mutex<u64>,
 }
 #[async_trait]
 impl SessionController for TestController {
@@ -773,6 +781,133 @@ impl SessionController for TestController {
                 .collect(),
         ))
     }
+
+    async fn list_injection_targets(
+        &self,
+        session_id: &SessionId,
+    ) -> CoreResult<Vec<InjectionTarget>> {
+        Ok(self
+            .injection_targets
+            .lock()
+            .expect("injection targets lock")
+            .iter()
+            .filter(|target| &target.session_id == session_id)
+            .cloned()
+            .collect())
+    }
+
+    async fn list_injections(
+        &self,
+        _target: &InjectionTarget,
+    ) -> CoreResult<Vec<PendingInjection>> {
+        Ok(self
+            .pending_injections
+            .lock()
+            .expect("pending injections lock")
+            .clone())
+    }
+
+    async fn enqueue_injection(
+        &self,
+        operation: OperationContext,
+        target: &InjectionTarget,
+        request: InjectionRequest,
+    ) -> CoreResult<OperationResult<PendingInjection>> {
+        if !self
+            .injection_targets
+            .lock()
+            .expect("injection targets lock")
+            .iter()
+            .any(|live| live == target)
+        {
+            return Err(fixture_error());
+        }
+        let operation_id = operation.operation_id().clone();
+        let source = operation.source();
+        let entry = {
+            let mut next = self.next_injection_id.lock().expect("injection ID lock");
+            *next += 1;
+            let sequence = *next;
+            PendingInjection {
+                id: format!("injection-{sequence}"),
+                sequence,
+                role: request.role,
+                content: request.content.clone(),
+                timeout_ms: request.timeout_ms,
+                created_at_ms: 1,
+                source_id: source.to_string(),
+            }
+        };
+        self.injection_enqueues.lock().expect("enqueue lock").push((
+            source,
+            target.clone(),
+            request,
+        ));
+        self.pending_injections
+            .lock()
+            .expect("pending injections lock")
+            .push(entry.clone());
+        complete_test_operation(
+            &self.scope,
+            operation,
+            "injection.enqueue",
+            None,
+            ActivityStatus::Succeeded,
+            Some(target.session_id.clone()),
+        )
+        .await?;
+        Ok(OperationResult {
+            operation_id,
+            outcome: entry,
+        })
+    }
+
+    async fn pop_injection(
+        &self,
+        operation: OperationContext,
+        target: &InjectionTarget,
+        role: InjectionRole,
+    ) -> CoreResult<OperationResult<Option<PendingInjection>>> {
+        if !self
+            .injection_targets
+            .lock()
+            .expect("injection targets lock")
+            .iter()
+            .any(|live| live == target)
+        {
+            return Err(fixture_error());
+        }
+        let operation_id = operation.operation_id().clone();
+        let source = operation.source();
+        let popped = {
+            let mut pending = self.pending_injections.lock().expect("pending injections lock");
+            pending
+                .iter()
+                .rposition(|entry| entry.role == role)
+                .map(|index| pending.remove(index))
+        };
+        self.injection_pops
+            .lock()
+            .expect("pop lock")
+            .push((source, target.clone(), role));
+        complete_test_operation(
+            &self.scope,
+            operation,
+            "injection.pop",
+            None,
+            if popped.is_some() {
+                ActivityStatus::Succeeded
+            } else {
+                ActivityStatus::NoOp
+            },
+            Some(target.session_id.clone()),
+        )
+        .await?;
+        Ok(OperationResult {
+            operation_id,
+            outcome: popped,
+        })
+    }
 }
 
 struct TestStore {
@@ -865,6 +1000,9 @@ struct SurfaceLog {
     session_transcripts: HashMap<SessionId, Vec<String>>,
     writes: Vec<String>,
     echoed_submissions: Vec<String>,
+    injection_views: Vec<(SessionId, Vec<InjectionTarget>, Vec<PendingInjection>)>,
+    restored_drafts: Vec<String>,
+    committed_injections: Vec<(SessionId, String)>,
     presentations: Vec<(Option<SessionId>, bool)>,
     presentation_outputs: Vec<(String, bool)>,
     presentation_targets: Vec<PresentationTarget>,
@@ -904,6 +1042,35 @@ impl Surface for TestSurface {
             .echoed_submissions
             .push(input.to_string());
         Ok(())
+    }
+
+    fn set_injection_view(
+        &mut self,
+        session_id: &SessionId,
+        targets: &[InjectionTarget],
+        pending_users: &[PendingInjection],
+    ) {
+        self.log
+            .lock()
+            .expect("surface lock")
+            .injection_views
+            .push((session_id.clone(), targets.to_vec(), pending_users.to_vec()));
+    }
+
+    fn restore_injection_draft(&mut self, content: String) {
+        self.log
+            .lock()
+            .expect("surface lock")
+            .restored_drafts
+            .push(content);
+    }
+
+    fn committed_injection(&mut self, session_id: &SessionId, content: &str) {
+        self.log
+            .lock()
+            .expect("surface lock")
+            .committed_injections
+            .push((session_id.clone(), content.to_string()));
     }
 
     async fn write(&mut self, _kind: OutputKind, content: &str, _chunk: bool) -> CoreResult<()> {
@@ -1220,6 +1387,11 @@ fn replay_controller(
         exact_metrics_supported: true,
         tool_presentations: Mutex::new(None),
         tool_presentation_reads: Mutex::new(Vec::new()),
+        injection_targets: Mutex::new(Vec::new()),
+        pending_injections: Mutex::new(Vec::new()),
+        injection_enqueues: Mutex::new(Vec::new()),
+        injection_pops: Mutex::new(Vec::new()),
+        next_injection_id: Mutex::new(0),
     })
 }
 
@@ -1454,6 +1626,11 @@ impl Harness {
             exact_metrics_supported: true,
             tool_presentations: Mutex::new(None),
             tool_presentation_reads: Mutex::new(Vec::new()),
+            injection_targets: Mutex::new(Vec::new()),
+            pending_injections: Mutex::new(Vec::new()),
+            injection_enqueues: Mutex::new(Vec::new()),
+            injection_pops: Mutex::new(Vec::new()),
+            next_injection_id: Mutex::new(0),
         });
         let controller_service: Arc<dyn SessionController> = controller.clone();
         scope.register_service::<dyn SessionController>(controller_service).expect("controller registers");
@@ -5991,4 +6168,976 @@ async fn models_updated_reloads_tui_model_candidates_from_registry_snapshot() {
         .expect("TUI exits")
         .expect("TUI task joins")
         .expect("TUI run succeeds");
+}
+
+#[tokio::test]
+async fn busy_ordinary_input_enqueues_root_user_injection_and_restores_rejected_draft() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let session_id = SessionId::new("session-inject");
+    let session = meta("session-inject", Some("focused"));
+    let harness = Harness::start(
+        directory.path(),
+        vec![session.clone()],
+        vec![session],
+        None,
+        None,
+        None,
+        None,
+    )
+    .await;
+    let root_target = InjectionTarget {
+        session_id: session_id.clone(),
+        agent_id: root_agent_id(&session_id),
+        execution_id: "exec-root".to_string(),
+    };
+    {
+        *harness
+            .controller
+            .injection_targets
+            .lock()
+            .expect("injection targets lock") = vec![root_target.clone()];
+        *harness
+            .controller
+            .pending_injections
+            .lock()
+            .expect("pending injections lock") = vec![
+            PendingInjection {
+                id: "system-1".to_string(),
+                sequence: 1,
+                role: InjectionRole::System,
+                content: "system-secret".to_string(),
+                timeout_ms: None,
+                created_at_ms: 1,
+                source_id: "daemon".to_string(),
+            },
+            PendingInjection {
+                id: "user-1".to_string(),
+                sequence: 2,
+                role: InjectionRole::User,
+                content: "pending-user".to_string(),
+                timeout_ms: None,
+                created_at_ms: 2,
+                source_id: "daemon".to_string(),
+            },
+        ];
+    }
+    harness
+        .scope
+        .event_bus()
+        .publish(
+            &topics::TURN_INJECTION_UPDATED,
+            &harness.scope,
+            "frontend_cli_focus_test",
+            None,
+            TurnInjectionUpdatedEvent {
+                target: root_target.clone(),
+                id: None,
+                source_id: None,
+                status: TurnInjectionStatus::Opened,
+            },
+        )
+        .await
+        .expect("injection update publishes");
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let projected = harness
+                .log
+                .lock()
+                .expect("surface lock")
+                .injection_views
+                .iter()
+                .any(|(projected_session, targets, pending)| {
+                    projected_session == &session_id
+                        && targets == &vec![root_target.clone()]
+                        && pending.len() == 1
+                        && pending[0].content == "pending-user"
+                });
+            if projected {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("focused view projects root user entries without system entries");
+
+    let mut submitted = harness
+        .scope
+        .event_bus()
+        .subscribe(&topics::SESSION_TURN_SUBMITTED, ScopeFilter::All)
+        .expect("submitted topic subscribes");
+    harness.send("queued input");
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let enqueued = harness
+                .controller
+                .injection_enqueues
+                .lock()
+                .expect("injection enqueue lock")
+                .len();
+            if enqueued == 1 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("busy ordinary input enqueues an injection");
+    {
+        let calls = harness
+            .controller
+            .injection_enqueues
+            .lock()
+            .expect("injection enqueue lock");
+        let (source, target, request) = &calls[0];
+        assert_eq!(source.kind(), local_operation_source_kind());
+        assert_eq!(target, &root_target);
+        assert_eq!(request.role, InjectionRole::User);
+        assert_eq!(request.content, "queued input");
+        assert_eq!(request.timeout_ms, None);
+    }
+    assert!(
+        harness
+            .log
+            .lock()
+            .expect("surface lock")
+            .echoed_submissions
+            .is_empty(),
+        "busy input must not echo before commit"
+    );
+    assert!(harness
+        .log
+        .lock()
+        .expect("surface lock")
+        .committed_injections
+        .is_empty());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), submitted.recv())
+            .await
+            .is_err(),
+        "busy input must not submit a new turn"
+    );
+
+    let committed = UserInjectionCommittedEvent {
+        target: root_target.clone(),
+        id: "injection-1".to_string(),
+        source_id: "daemon".to_string(),
+        content: "queued input".to_string(),
+    };
+    harness
+        .scope
+        .event_bus()
+        .publish(
+            &topics::TURN_INJECTION_USER_COMMITTED,
+            &harness.scope,
+            "daemon",
+            None,
+            committed.clone(),
+        )
+        .await
+        .expect("committed event publishes");
+    tokio::time::timeout(WAIT, async {
+        loop {
+            if harness
+                .log
+                .lock()
+                .expect("surface lock")
+                .committed_injections
+                .len()
+                == 1
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("committed root user content is displayed");
+    let views_before_duplicate = harness
+        .log
+        .lock()
+        .expect("surface lock")
+        .injection_views
+        .len();
+    harness
+        .scope
+        .event_bus()
+        .publish(
+            &topics::TURN_INJECTION_USER_COMMITTED,
+            &harness.scope,
+            "daemon",
+            None,
+            committed,
+        )
+        .await
+        .expect("duplicate committed event publishes");
+    harness
+        .scope
+        .event_bus()
+        .publish(
+            &topics::TURN_INJECTION_UPDATED,
+            &harness.scope,
+            "frontend_cli_focus_test",
+            None,
+            TurnInjectionUpdatedEvent {
+                target: root_target.clone(),
+                id: Some("injection-1".to_string()),
+                source_id: Some("daemon".to_string()),
+                status: TurnInjectionStatus::Inserted,
+            },
+        )
+        .await
+        .expect("invalidation follows duplicate commit");
+    tokio::time::timeout(WAIT, async {
+        loop {
+            if harness
+                .log
+                .lock()
+                .expect("surface lock")
+                .injection_views
+                .len()
+                > views_before_duplicate
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("duplicate commit is processed before the invalidation refresh");
+    assert_eq!(
+        harness
+            .log
+            .lock()
+            .expect("surface lock")
+            .committed_injections,
+        vec![(session_id.clone(), "queued input".to_string())]
+    );
+
+    let views_before_child = harness
+        .log
+        .lock()
+        .expect("surface lock")
+        .injection_views
+        .len();
+    harness
+        .scope
+        .event_bus()
+        .publish(
+            &topics::TURN_INJECTION_USER_COMMITTED,
+            &harness.scope,
+            "daemon",
+            None,
+            UserInjectionCommittedEvent {
+                target: InjectionTarget {
+                    session_id: session_id.clone(),
+                    agent_id: AgentId::new(format!("{}.agent-0.child-1", session_id.0)),
+                    execution_id: "exec-child".to_string(),
+                },
+                id: "child-1".to_string(),
+                source_id: "daemon".to_string(),
+                content: "child-secret".to_string(),
+            },
+        )
+        .await
+        .expect("child committed event publishes");
+    harness
+        .scope
+        .event_bus()
+        .publish(
+            &topics::TURN_INJECTION_UPDATED,
+            &harness.scope,
+            "frontend_cli_focus_test",
+            None,
+            TurnInjectionUpdatedEvent {
+                target: root_target.clone(),
+                id: None,
+                source_id: None,
+                status: TurnInjectionStatus::Opened,
+            },
+        )
+        .await
+        .expect("invalidation follows child commit");
+    tokio::time::timeout(WAIT, async {
+        loop {
+            if harness
+                .log
+                .lock()
+                .expect("surface lock")
+                .injection_views
+                .len()
+                > views_before_child
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("child commit is processed before the invalidation refresh");
+    assert_eq!(
+        harness
+            .log
+            .lock()
+            .expect("surface lock")
+            .committed_injections
+            .len(),
+        1,
+        "child committed content never enters the root transcript"
+    );
+
+    harness
+        .controller
+        .injection_targets
+        .lock()
+        .expect("injection targets lock")
+        .clear();
+    harness.send("start local turn");
+    let started = tokio::time::timeout(WAIT, submitted.recv())
+        .await
+        .expect("local turn submission publishes")
+        .expect("submitted channel stays open")
+        .payload
+        .clone();
+    assert_eq!(started.input, "start local turn");
+    assert!(lock(&harness.state).active_turns.contains_key(&session_id));
+    harness.send("rejected draft");
+    tokio::time::timeout(WAIT, async {
+        loop {
+            if harness
+                .log
+                .lock()
+                .expect("surface lock")
+                .restored_drafts
+                .iter()
+                .any(|draft| draft == "rejected draft")
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("stale busy target restores the draft");
+    assert_eq!(
+        harness
+            .controller
+            .injection_enqueues
+            .lock()
+            .expect("injection enqueue lock")
+            .len(),
+        1
+    );
+    assert!(harness
+        .log
+        .lock()
+        .expect("surface lock")
+        .writes
+        .iter()
+        .any(|write| write.contains("a turn is already running")));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), submitted.recv())
+            .await
+            .is_err(),
+        "rejected busy input must not submit a new turn"
+    );
+    harness.finish().await;
+}
+
+#[tokio::test]
+async fn pop_injection_restores_latest_root_user_draft_with_cli_source() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let session_id = SessionId::new("session-pop");
+    let session = meta("session-pop", Some("focused"));
+    let harness = Harness::start(
+        directory.path(),
+        vec![session.clone()],
+        vec![session],
+        None,
+        None,
+        None,
+        None,
+    )
+    .await;
+    let root_target = InjectionTarget {
+        session_id: session_id.clone(),
+        agent_id: root_agent_id(&session_id),
+        execution_id: "exec-root".to_string(),
+    };
+    *harness
+        .controller
+        .injection_targets
+        .lock()
+        .expect("injection targets lock") = vec![root_target.clone()];
+    *harness
+        .controller
+        .pending_injections
+        .lock()
+        .expect("pending injections lock") = vec![
+        PendingInjection {
+            id: "user-1".to_string(),
+            sequence: 1,
+            role: InjectionRole::User,
+            content: "first input".to_string(),
+            timeout_ms: None,
+            created_at_ms: 1,
+            source_id: "daemon".to_string(),
+        },
+        PendingInjection {
+            id: "user-2".to_string(),
+            sequence: 2,
+            role: InjectionRole::User,
+            content: "latest input".to_string(),
+            timeout_ms: None,
+            created_at_ms: 2,
+            source_id: "daemon".to_string(),
+        },
+        PendingInjection {
+            id: "system-1".to_string(),
+            sequence: 3,
+            role: InjectionRole::System,
+            content: "system-secret".to_string(),
+            timeout_ms: None,
+            created_at_ms: 3,
+            source_id: "daemon".to_string(),
+        },
+    ];
+    harness
+        .input
+        .send(InputEvent::PopInjection(Some(root_target.clone())))
+        .expect("surface accepts pop");
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let popped = harness
+                .controller
+                .injection_pops
+                .lock()
+                .expect("injection pop lock")
+                .len();
+            if popped == 1
+                && harness
+                    .log
+                    .lock()
+                    .expect("surface lock")
+                    .restored_drafts
+                    .iter()
+                    .any(|draft| draft == "latest input")
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("pop restores the latest root user entry");
+    {
+        let calls = harness
+            .controller
+            .injection_pops
+            .lock()
+            .expect("injection pop lock");
+        let (source, target, role) = &calls[0];
+        assert_eq!(source.kind(), local_operation_source_kind());
+        assert_eq!(target, &root_target);
+        assert_eq!(*role, InjectionRole::User);
+    }
+    let pending = harness
+        .controller
+        .pending_injections
+        .lock()
+        .expect("pending injections lock")
+        .clone();
+    assert!(pending.iter().any(|entry| entry.content == "first input"));
+    assert!(pending.iter().any(|entry| entry.role == InjectionRole::System));
+    assert!(!pending.iter().any(|entry| entry.content == "latest input"));
+    harness.finish().await;
+}
+
+fn uppercase_output_hook<'a>(
+    _scope: &'a Scope,
+    payload: &'a mut FrontendOutputHookPayload,
+) -> rcode_core::BoxFuture<'a, CoreResult<HookOutcome>> {
+    Box::pin(async move {
+        payload.content = payload.content.to_uppercase();
+        Ok(HookOutcome::Continue)
+    })
+}
+
+#[tokio::test]
+async fn inject_line_fences_exact_target_and_never_falls_back_to_new_turn() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let session_id = SessionId::new("session-exact-inject");
+    let session = meta("session-exact-inject", Some("focused"));
+    let harness = Harness::start(
+        directory.path(),
+        vec![session.clone()],
+        vec![session],
+        None,
+        None,
+        None,
+        None,
+    )
+    .await;
+    let root_target = InjectionTarget {
+        session_id: session_id.clone(),
+        agent_id: root_agent_id(&session_id),
+        execution_id: "exec-old".to_string(),
+    };
+    let replacement = InjectionTarget {
+        session_id: session_id.clone(),
+        agent_id: root_agent_id(&session_id),
+        execution_id: "exec-new".to_string(),
+    };
+    *harness
+        .controller
+        .injection_targets
+        .lock()
+        .expect("injection targets lock") = vec![root_target.clone()];
+    let mut submitted = harness
+        .scope
+        .event_bus()
+        .subscribe(&topics::SESSION_TURN_SUBMITTED, ScopeFilter::All)
+        .expect("submitted topic subscribes");
+
+    harness
+        .input
+        .send(InputEvent::InjectLine {
+            target: Some(root_target.clone()),
+            content: "exact line".to_string(),
+        })
+        .expect("surface accepts busy ordinary line");
+    tokio::time::timeout(WAIT, async {
+        while harness
+            .controller
+            .injection_enqueues
+            .lock()
+            .expect("injection enqueue lock")
+            .is_empty()
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("captured target receives the injection");
+    assert_eq!(
+        harness
+            .controller
+            .injection_enqueues
+            .lock()
+            .expect("injection enqueue lock")[0]
+            .1,
+        root_target
+    );
+
+    *harness
+        .controller
+        .injection_targets
+        .lock()
+        .expect("injection targets lock") = vec![replacement];
+    harness
+        .input
+        .send(InputEvent::InjectLine {
+            target: Some(root_target),
+            content: "stale line".to_string(),
+        })
+        .expect("surface accepts stale ordinary line");
+    tokio::time::timeout(WAIT, async {
+        loop {
+            if harness
+                .log
+                .lock()
+                .expect("surface lock")
+                .restored_drafts
+                .iter()
+                .any(|draft| draft == "stale line")
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("stale exact target restores the draft");
+    harness
+        .input
+        .send(InputEvent::InjectLine {
+            target: None,
+            content: "missing target line".to_string(),
+        })
+        .expect("surface accepts missing-target line");
+    tokio::time::timeout(WAIT, async {
+        loop {
+            if harness
+                .log
+                .lock()
+                .expect("surface lock")
+                .restored_drafts
+                .iter()
+                .any(|draft| draft == "missing target line")
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("missing busy target restores the draft");
+    assert_eq!(
+        harness
+            .controller
+            .injection_enqueues
+            .lock()
+            .expect("injection enqueue lock")
+            .len(),
+        1,
+        "neither stale nor missing targets resolve a replacement injection"
+    );
+    assert!(harness
+        .log
+        .lock()
+        .expect("surface lock")
+        .writes
+        .iter()
+        .any(|write| write.contains("failed to queue input against the active turn")));
+    assert!(harness
+        .log
+        .lock()
+        .expect("surface lock")
+        .writes
+        .iter()
+        .any(|write| write.contains("a turn is already running; wait for it to finish")));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), submitted.recv())
+            .await
+            .is_err(),
+        "busy input intents never fall back to a new turn"
+    );
+    harness.finish().await;
+}
+
+#[tokio::test]
+async fn pop_injection_uses_exact_captured_target_without_replacement() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let session_id = SessionId::new("session-exact-pop");
+    let session = meta("session-exact-pop", Some("focused"));
+    let harness = Harness::start(
+        directory.path(),
+        vec![session.clone()],
+        vec![session],
+        None,
+        None,
+        None,
+        None,
+    )
+    .await;
+    let root_target = InjectionTarget {
+        session_id: session_id.clone(),
+        agent_id: root_agent_id(&session_id),
+        execution_id: "exec-old".to_string(),
+    };
+    let replacement = InjectionTarget {
+        session_id: session_id.clone(),
+        agent_id: root_agent_id(&session_id),
+        execution_id: "exec-new".to_string(),
+    };
+    *harness
+        .controller
+        .injection_targets
+        .lock()
+        .expect("injection targets lock") = vec![root_target.clone()];
+    *harness
+        .controller
+        .pending_injections
+        .lock()
+        .expect("pending injections lock") = vec![PendingInjection {
+        id: "user-1".to_string(),
+        sequence: 1,
+        role: InjectionRole::User,
+        content: "first input".to_string(),
+        timeout_ms: None,
+        created_at_ms: 1,
+        source_id: "daemon".to_string(),
+    }];
+    harness
+        .input
+        .send(InputEvent::PopInjection(Some(root_target.clone())))
+        .expect("surface accepts pop");
+    tokio::time::timeout(WAIT, async {
+        loop {
+            if harness
+                .controller
+                .injection_pops
+                .lock()
+                .expect("injection pop lock")
+                .len()
+                == 1
+                && harness
+                    .log
+                    .lock()
+                    .expect("surface lock")
+                    .restored_drafts
+                    .iter()
+                    .any(|draft| draft == "first input")
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("captured target pops and restores its input");
+    *harness
+        .controller
+        .pending_injections
+        .lock()
+        .expect("pending injections lock") = vec![PendingInjection {
+        id: "user-2".to_string(),
+        sequence: 2,
+        role: InjectionRole::User,
+        content: "replacement input".to_string(),
+        timeout_ms: None,
+        created_at_ms: 2,
+        source_id: "daemon".to_string(),
+    }];
+    *harness
+        .controller
+        .injection_targets
+        .lock()
+        .expect("injection targets lock") = vec![replacement];
+    harness
+        .input
+        .send(InputEvent::PopInjection(Some(root_target)))
+        .expect("surface accepts stale pop");
+    harness
+        .input
+        .send(InputEvent::PopInjection(None))
+        .expect("surface accepts empty pop");
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let log = harness.log.lock().expect("surface lock");
+            if log.writes.iter().any(|write| write.contains("failed to withdraw injected input"))
+                && log
+                    .writes
+                    .iter()
+                    .any(|write| write.contains("no pending injected input to withdraw"))
+            {
+                break;
+            }
+            drop(log);
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("stale and empty pop requests are visibly rejected");
+    assert_eq!(
+        harness
+            .controller
+            .injection_pops
+            .lock()
+            .expect("injection pop lock")
+            .len(),
+        1,
+        "pop fences the captured target and never targets a replacement"
+    );
+    assert!(harness
+        .controller
+        .pending_injections
+        .lock()
+        .expect("pending injections lock")
+        .iter()
+        .any(|entry| entry.content == "replacement input"));
+    assert!(!harness
+        .log
+        .lock()
+        .expect("surface lock")
+        .restored_drafts
+        .iter()
+        .any(|draft| draft == "replacement input"));
+    harness.finish().await;
+}
+
+#[tokio::test]
+async fn deferred_busy_focus_commits_before_replay_and_replays_when_idle() {
+    let scope = Scope::new_root(ConfigDocument::new());
+    let session = SessionId::new("busy-replay");
+    let replay = SessionReplay {
+        root_messages: vec![DialogMessage::user("history", 1)],
+        child_replies: Vec::new(),
+        root_retries: Vec::new(),
+        tool_results: BTreeMap::new(),
+    };
+    let controller = replay_controller(&scope, Some(replay), Vec::new());
+    controller
+        .live
+        .lock()
+        .expect("live lock")
+        .push(meta("busy-replay", None));
+    {
+        let mut status = live_status(scope.id());
+        status.busy = true;
+        status.turn_active = true;
+        controller
+            .live_status
+            .lock()
+            .expect("live status lock")
+            .insert(session.clone(), status);
+    }
+    let log = Arc::new(Mutex::new(SurfaceLog::default()));
+    let mut ui = replay_ui(
+        &scope,
+        Arc::clone(&controller),
+        &session,
+        Arc::clone(&log),
+        true,
+        None,
+    );
+    lock(&ui.state).focused = None;
+
+    ui.seed_and_commit_focus(&session)
+        .await
+        .expect("busy focus commits");
+    assert_eq!(lock(&ui.state).focused, Some(session.clone()));
+    assert!(lock(&ui.state).busy.contains(&session));
+    assert!(controller
+        .replay_calls
+        .lock()
+        .expect("replay calls lock")
+        .is_empty());
+    assert!(ui.deferred_history_replay.contains(&session));
+
+    {
+        let mut live_status = controller.live_status.lock().expect("live status lock");
+        let status = live_status
+            .get_mut(&session)
+            .expect("live status exists");
+        status.busy = false;
+        status.turn_active = false;
+    }
+    ui.retry_deferred_history_replays()
+        .await
+        .expect("deferred replay retries");
+    assert_eq!(
+        controller
+            .replay_calls
+            .lock()
+            .expect("replay calls lock")
+            .len(),
+        1
+    );
+    assert_eq!(log.lock().expect("surface lock").replayed.len(), 1);
+    assert!(!lock(&ui.state).busy.contains(&session));
+    assert!(ui.deferred_history_replay.is_empty());
+    assert!(ui.seeded_history.contains(&session));
+}
+
+#[tokio::test]
+async fn replay_and_live_committed_injections_reconcile_by_id_and_use_output_hook() {
+    let session = SessionId::new("reconcile-live-first");
+    let root_target = InjectionTarget {
+        session_id: session.clone(),
+        agent_id: root_agent_id(&session),
+        execution_id: "exec-root".to_string(),
+    };
+    let durable_injection = {
+        let mut message = DialogMessage::user("durable injected", 2);
+        message.extra.insert(
+            "turn_injection".to_string(),
+            json!({"id": "inj-live", "source_id": "daemon"}),
+        );
+        message
+    };
+    let scope = Scope::new_root(ConfigDocument::new());
+    scope
+        .hooks()
+        .register(&hooks::FRONTEND_ON_OUTPUT_DISPLAY, 0, uppercase_output_hook)
+        .expect("hook registers");
+    let replay = SessionReplay {
+        root_messages: vec![DialogMessage::user("old", 1), durable_injection],
+        child_replies: Vec::new(),
+        root_retries: Vec::new(),
+        tool_results: BTreeMap::new(),
+    };
+    let controller = replay_controller(&scope, Some(replay), Vec::new());
+    let log = Arc::new(Mutex::new(SurfaceLog::default()));
+    let mut ui = replay_ui(
+        &scope,
+        Arc::clone(&controller),
+        &session,
+        Arc::clone(&log),
+        true,
+        None,
+    );
+
+    ui.handle_event(BusEvent::UserInjectionCommitted(Arc::new(
+        UserInjectionCommittedEvent {
+            target: root_target,
+            id: "inj-live".to_string(),
+            source_id: "daemon".to_string(),
+            content: "live injected".to_string(),
+        },
+    )))
+    .await
+    .expect("live commit processes");
+    assert_eq!(
+        log.lock().expect("surface lock").committed_injections,
+        vec![(session.clone(), "LIVE INJECTED".to_string())],
+        "isolated TUI commits pass through the output hook"
+    );
+    ui.seed_session_history(&session)
+        .await
+        .expect("replay seeds after live commit");
+    let replayed = log.lock().expect("surface lock").replayed.clone();
+    assert_eq!(replayed.len(), 1);
+    assert_eq!(replayed[0].1.root_messages.len(), 1);
+    assert_eq!(replayed[0].1.root_messages[0].content, "old");
+
+    let replay_first_session = SessionId::new("reconcile-replay-first");
+    let replay_first_target = InjectionTarget {
+        session_id: replay_first_session.clone(),
+        agent_id: root_agent_id(&replay_first_session),
+        execution_id: "exec-root".to_string(),
+    };
+    let replay_scope = Scope::new_root(ConfigDocument::new());
+    let durable_replay = {
+        let mut message = DialogMessage::user("durable replay injected", 2);
+        message.extra.insert(
+            "turn_injection".to_string(),
+            json!({"id": "inj-replay", "source_id": "daemon"}),
+        );
+        message
+    };
+    let replay = SessionReplay {
+        root_messages: vec![DialogMessage::user("old", 1), durable_replay],
+        child_replies: Vec::new(),
+        root_retries: Vec::new(),
+        tool_results: BTreeMap::new(),
+    };
+    let controller = replay_controller(&replay_scope, Some(replay), Vec::new());
+    let log = Arc::new(Mutex::new(SurfaceLog::default()));
+    let mut ui = replay_ui(
+        &replay_scope,
+        Arc::clone(&controller),
+        &replay_first_session,
+        Arc::clone(&log),
+        true,
+        None,
+    );
+    ui.seed_session_history(&replay_first_session)
+        .await
+        .expect("replay seeds first");
+    ui.handle_event(BusEvent::UserInjectionCommitted(Arc::new(
+        UserInjectionCommittedEvent {
+            target: replay_first_target,
+            id: "inj-replay".to_string(),
+            source_id: "daemon".to_string(),
+            content: "durable replay injected".to_string(),
+        },
+    )))
+    .await
+    .expect("duplicate live commit processes");
+    assert!(log
+        .lock()
+        .expect("surface lock")
+        .committed_injections
+        .is_empty());
 }

@@ -398,6 +398,7 @@ pub struct TuiKeybindings {
     pub newline: String,
     pub clear_input: String,
     pub cancel_turn: String,
+    pub pop_injection: String,
     pub next_session: String,
     pub scroll_up: String,
     pub scroll_down: String,
@@ -412,6 +413,7 @@ struct TuiKeybindingsFields {
     newline: Option<String>,
     clear_input: Option<String>,
     cancel_turn: Option<String>,
+    pop_injection: Option<String>,
     next_session: Option<String>,
     scroll_up: Option<String>,
     scroll_down: Option<String>,
@@ -435,6 +437,7 @@ impl<'de> Deserialize<'de> for TuiKeybindings {
             newline,
             clear_input: fields.clear_input.unwrap_or(defaults.clear_input),
             cancel_turn: fields.cancel_turn.unwrap_or(defaults.cancel_turn),
+            pop_injection: fields.pop_injection.unwrap_or(defaults.pop_injection),
             next_session: fields.next_session.unwrap_or(defaults.next_session),
             scroll_up: fields.scroll_up.unwrap_or(defaults.scroll_up),
             scroll_down: fields.scroll_down.unwrap_or(defaults.scroll_down),
@@ -451,6 +454,7 @@ impl Default for TuiKeybindings {
             newline: "shift+enter".to_string(),
             clear_input: "ctrl+c".to_string(),
             cancel_turn: "ctrl+c".to_string(),
+            pop_injection: "ctrl+p".to_string(),
             next_session: "ctrl+n".to_string(),
             scroll_up: "pageup".to_string(),
             scroll_down: "pagedown".to_string(),
@@ -800,6 +804,21 @@ mod tests {
         let error = read(json!({ "history_file": "" }), Some("/home"))
             .expect_err("empty path rejects");
         assert!(matches!(error, ConfigReadError::Validation(_)));
+    }
+
+    #[test]
+    fn partial_keybindings_default_and_override_pop_injection() {
+        let defaults = read(json!({}), Some("/home/user")).expect("default keybindings resolve");
+        assert_eq!(defaults.cli.keybindings.pop_injection, "ctrl+p");
+
+        let custom = read(
+            json!({ "keybindings": { "pop_injection": "ctrl+r" } }),
+            Some("/home/user"),
+        )
+        .expect("partial keybindings deserialize");
+        assert_eq!(custom.cli.keybindings.pop_injection, "ctrl+r");
+        assert_eq!(custom.cli.keybindings.submit, "enter");
+        assert_eq!(custom.cli.keybindings.newline, "shift+enter");
     }
 
     #[test]

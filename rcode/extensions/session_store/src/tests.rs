@@ -18,7 +18,10 @@ use rcode_config_contract::{
     PresentationRequest, PresentationView, SourceFlags,
 };
 use crate::checkpoint::SessionStoreCheckpointParticipant;
-use crate::common::{recovery_binds_history, recovery_is_monotonic_progress};
+use crate::common::{
+    prune_messages, prune_messages_with_positions, recovery_binds_history,
+    recovery_is_monotonic_progress,
+};
 use crate::home::HomeReader;
 use crate::jsonl::{
     write_interrupted_named_admission_for_test, JsonlSessionStore, ListingGate, TransactionGate,
@@ -4748,6 +4751,145 @@ async fn jsonl_retention_compaction_is_atomic_and_durable() {
         reopened.store.load_messages(&session, &agent).await.expect("reloaded history"),
         final_history
     );
+}
+
+#[test]
+fn injection_receipt_prune_reports_sorted_original_positions_and_preserves_system() {
+    let mut messages = vec![
+        DialogMessage::system("system-0", 0),
+        DialogMessage::user("user-0", 1),
+        DialogMessage::system("system-1", 2),
+        DialogMessage::user("user-1", 3),
+        DialogMessage::user("user-2", 4),
+        DialogMessage::assistant("assistant-0", Vec::new(), 5),
+    ];
+    let mut removed_positions = Vec::new();
+    assert!(prune_messages_with_positions(
+        &mut messages,
+        Some(3),
+        &mut removed_positions
+    ));
+    assert_eq!(removed_positions, vec![1, 3, 4]);
+    let retained = messages
+        .iter()
+        .map(|message| message.content.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(retained, vec!["system-0", "system-1", "assistant-0"]);
+
+    let mut ordinary = vec![
+        DialogMessage::system("system-0", 0),
+        DialogMessage::user("user-0", 1),
+        DialogMessage::system("system-1", 2),
+        DialogMessage::user("user-1", 3),
+        DialogMessage::user("user-2", 4),
+        DialogMessage::assistant("assistant-0", Vec::new(), 5),
+    ];
+    assert!(prune_messages(&mut ordinary, Some(3)));
+    assert_eq!(ordinary, messages);
+
+    let mut systems = vec![
+        DialogMessage::system("system-0", 0),
+        DialogMessage::system("system-1", 1),
+        DialogMessage::user("new-entry", 2),
+    ];
+    let mut removed_positions = Vec::new();
+    assert!(prune_messages_with_positions(
+        &mut systems,
+        Some(1),
+        &mut removed_positions
+    ));
+    assert_eq!(removed_positions, vec![2], "new entry is indexed after pre-append history");
+    assert_eq!(systems.len(), 2);
+    assert!(systems.iter().all(|message| message.role == Role::System));
+
+    let mut unlimited = vec![DialogMessage::user("kept", 0)];
+    let mut removed_positions = Vec::new();
+    assert!(!prune_messages_with_positions(
+        &mut unlimited,
+        None,
+        &mut removed_positions
+    ));
+    assert!(removed_positions.is_empty());
+}
+
+#[tokio::test]
+async fn injection_receipt_matches_retention_for_memory_and_jsonl() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let mut memory = memory_config();
+    memory.max_messages_per_context = Some(2);
+    let memory = setup(memory).await;
+    let mut jsonl = jsonl_config(temp.path());
+    jsonl.max_messages_per_context = Some(2);
+    let jsonl = setup(jsonl).await;
+
+    for (label, store) in [("memory", &memory.store), ("jsonl", &jsonl.store)] {
+        let session = SessionId::new(format!("injection-receipt-{label}"));
+        store.create_session(rich_meta(&session, 1)).await.expect("create session");
+        let lease = store.lease_session(&session).await.expect("lease session");
+
+        let systems = AgentId::new("systems");
+        for index in 0..3u64 {
+            let receipt = lease
+                .append_message_with_receipt(
+                    &systems,
+                    DialogMessage::system(format!("system-{index}"), index),
+                )
+                .await
+                .expect("append system");
+            assert_eq!(
+                receipt.removed_positions,
+                Vec::<usize>::new(),
+                "{label}: system messages are never pruned"
+            );
+        }
+        let receipt = lease
+            .append_message_with_receipt(&systems, DialogMessage::user("new-entry", 10))
+            .await
+            .expect("append removable new message");
+        assert_eq!(
+            receipt.removed_positions,
+            vec![3],
+            "{label}: new entry is indexed after pre-append history"
+        );
+        let history = lease.load_messages(&systems).await.expect("systems history");
+        assert_eq!(history.len(), 3, "{label}: system history is preserved");
+        assert!(history.iter().all(|message| message.role == Role::System));
+
+        let main = AgentId::new("main");
+        let receipt = lease
+            .append_message_with_receipt(&main, DialogMessage::system("system", 20))
+            .await
+            .expect("append system prefix");
+        assert!(receipt.removed_positions.is_empty());
+        let receipt = lease
+            .append_message_with_receipt(&main, DialogMessage::user("user-0", 21))
+            .await
+            .expect("append within limit");
+        assert!(receipt.removed_positions.is_empty());
+        let receipt = lease
+            .append_message_with_receipt(&main, DialogMessage::user("user-1", 22))
+            .await
+            .expect("append over limit");
+        assert_eq!(receipt.removed_positions, vec![1], "{label}: oldest non-system index");
+        let receipt = lease
+            .append_message_with_receipt(&main, DialogMessage::user("user-2", 23))
+            .await
+            .expect("append after pruning");
+        assert_eq!(
+            receipt.removed_positions,
+            vec![1],
+            "{label}: index is measured against pre-append history plus the new entry"
+        );
+        lease
+            .append_message(&main, DialogMessage::user("user-3", 24))
+            .await
+            .expect("ordinary append keeps retention");
+        let history = lease.load_messages(&main).await.expect("main history");
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0].role, Role::System);
+        assert_eq!(history[1].content, "user-3");
+        lease.release().await.expect("release lease");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

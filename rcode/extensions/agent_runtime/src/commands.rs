@@ -5,13 +5,15 @@
 use async_trait::async_trait;
 use rcode_core::{CoreError, CoreResult, Scope};
 use rcode_command_contract::{
-    model_catalog_output, model_command_spec, new_command_spec, new_session_arguments,
+    inject_command_spec, model_catalog_output, model_command_spec, new_command_spec,
+    new_session_arguments,
 };
 use rcode_protocol::{
-    session_metadata_keys, ActivityStatus, CommandContext, CommandFeedback, CommandInvocation,
-    CommandKind, CommandOutput, CommandRegistry, CommandSpec, ModelFieldPatch, ModelSpec,
-    OperationContext, OperationId, OperationResult, ProviderRegistry, SessionController, SessionId,
-    SessionMeta, SessionModelPatch, SharedCommand, StoreModelPatchOutcome,
+    session_metadata_keys, ActivityStatus, AgentId, CommandContext, CommandFeedback,
+    CommandInvocation, CommandKind, CommandOutput, CommandRegistry, CommandSpec, InjectionRequest,
+    InjectionRole, InjectionTarget, ModelFieldPatch, ModelSpec, OperationContext, OperationId,
+    OperationResult, PendingInjection, ProviderRegistry, SessionController, SessionId, SessionMeta,
+    SessionModelPatch, SharedCommand, StoreModelPatchOutcome,
 };
 use serde_json::Map;
 use std::collections::BTreeMap;
@@ -21,6 +23,7 @@ use std::sync::{Arc, OnceLock};
 pub(crate) fn register(registry: &CommandRegistry) -> CoreResult<()> {
     registry.register(Arc::new(NewCommand::new()))?;
     registry.register(Arc::new(ModelCommand::new()))?;
+    registry.register(Arc::new(InjectCommand::new()))?;
     Ok(())
 }
 
@@ -589,5 +592,594 @@ fn model_info(spec: &CommandSpec, session: &SessionMeta) -> String {
             session.session_id.0,
             fallbacks.map_or("inherited from global agent_runtime defaults", String::as_str),
         ),
+    }
+}
+
+/// Parsed `/inject` action shape after strict Protocol grammar parsing.
+enum InjectAction {
+    List,
+    Enqueue {
+        role: InjectionRole,
+        content: String,
+        timeout_ms: Option<u64>,
+    },
+    Pop {
+        role: InjectionRole,
+    },
+    Remove {
+        id: String,
+    },
+}
+
+struct ParsedInjectInvocation {
+    execution_id: Option<String>,
+    action: InjectAction,
+}
+
+fn injection_role(value: &str) -> Option<InjectionRole> {
+    match value {
+        "user" => Some(InjectionRole::User),
+        "system" => Some(InjectionRole::System),
+        _ => None,
+    }
+}
+
+fn injection_role_label(role: InjectionRole) -> &'static str {
+    match role {
+        InjectionRole::User => "user",
+        InjectionRole::System => "system",
+    }
+}
+
+/// Validates the decoded `--timeout` option as an unsigned decimal millisecond count.
+///
+/// Spec: CMD-API-01, AGT-API-09
+fn parse_injection_timeout(invocation: &CommandInvocation) -> Result<Option<u64>, &'static str> {
+    const INVALID_TIMEOUT: &str =
+        "invalid timeout; expected a nonnegative decimal millisecond count";
+    let mut timeout_ms = None;
+    for option in &invocation.options {
+        if option.name != "timeout" {
+            return Err(INVALID_TIMEOUT);
+        }
+        let value = option.value.as_deref().ok_or(INVALID_TIMEOUT)?;
+        if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(INVALID_TIMEOUT);
+        }
+        let parsed = value.parse::<u64>().map_err(|_| INVALID_TIMEOUT)?;
+        if timeout_ms.replace(parsed).is_some() {
+            return Err(INVALID_TIMEOUT);
+        }
+    }
+    Ok(timeout_ms)
+}
+
+fn parse_inject_invocation(
+    invocation: &CommandInvocation,
+) -> Result<ParsedInjectInvocation, &'static str> {
+    let execution_id = argument_value(invocation, "execution_id").map(str::to_string);
+    let action = match argument_value(invocation, "action") {
+        Some("list") => InjectAction::List,
+        Some("pop") => {
+            let role = argument_value(invocation, "role")
+                .and_then(injection_role)
+                .ok_or("invalid injection role")?;
+            InjectAction::Pop { role }
+        }
+        Some("remove") => {
+            let id = argument_value(invocation, "id").unwrap_or("");
+            if id.trim().is_empty() {
+                return Err("injection entry id must not be blank");
+            }
+            InjectAction::Remove { id: id.to_string() }
+        }
+        Some(_) => return Err("invalid injection action"),
+        None => match argument_value(invocation, "role") {
+            Some(raw_role) => {
+                let role = injection_role(raw_role).ok_or("invalid injection role")?;
+                let content = argument_value(invocation, "text").unwrap_or("");
+                if content.trim().is_empty() {
+                    return Err("injection text must not be blank");
+                }
+                let timeout_ms = parse_injection_timeout(invocation)?;
+                InjectAction::Enqueue {
+                    role,
+                    content: content.to_string(),
+                    timeout_ms,
+                }
+            }
+            None => InjectAction::List,
+        },
+    };
+    Ok(ParsedInjectInvocation {
+        execution_id,
+        action,
+    })
+}
+
+/// Classifies bare/list forms as queries and enqueue/pop/remove forms as actions.
+///
+/// Spec: AGT-API-09
+fn inject_invocation_is_query(invocation: &CommandInvocation) -> bool {
+    match argument_value(invocation, "action") {
+        Some("list") => true,
+        Some(_) => false,
+        None => argument_value(invocation, "role").is_none(),
+    }
+}
+
+fn inject_activity_kind(invocation: &CommandInvocation) -> &'static str {
+    match argument_value(invocation, "action") {
+        Some("pop") => "turn.injection.pop",
+        Some("remove") => "turn.injection.remove",
+        Some("list") => "turn.injection.list",
+        _ => "turn.injection.enqueue",
+    }
+}
+
+enum InjectTargetLookupError {
+    Missing,
+    Controller(CoreError),
+}
+
+/// Resolves the root execution by default or an exact live execution in the focused session.
+///
+/// Spec: PROTO-API-06, AGT-API-09
+async fn resolve_inject_target(
+    controller: &dyn SessionController,
+    session_id: &SessionId,
+    execution_id: Option<&str>,
+) -> Result<InjectionTarget, InjectTargetLookupError> {
+    let targets = controller
+        .list_injection_targets(session_id)
+        .await
+        .map_err(InjectTargetLookupError::Controller)?;
+    match execution_id {
+        Some(execution_id) => targets
+            .into_iter()
+            .find(|target| {
+                &target.session_id == session_id
+                    && target.execution_id.as_str() == execution_id
+            })
+            .ok_or(InjectTargetLookupError::Missing),
+        None => {
+            let root_agent = AgentId::new(format!("{}.agent-0", session_id.0));
+            targets
+                .into_iter()
+                .find(|target| {
+                    &target.session_id == session_id && target.agent_id == root_agent
+                })
+                .ok_or(InjectTargetLookupError::Missing)
+        }
+    }
+}
+
+fn injection_list_text(entries: &[PendingInjection]) -> String {
+    if entries.is_empty() {
+        return "no pending injections".to_string();
+    }
+    let mut lines = vec![format!("pending injections: {}", entries.len())];
+    for entry in entries {
+        let mut details = vec![injection_role_label(entry.role).to_string()];
+        if let Some(timeout_ms) = entry.timeout_ms {
+            details.push(format!("timeout {timeout_ms} ms"));
+        }
+        lines.push(format!(
+            "- {} [{}]: {}",
+            entry.id,
+            details.join(", "),
+            entry.content
+        ));
+    }
+    lines.join("\n")
+}
+
+/// Publishes the single outer activity completion for an admitted `/inject` action without
+/// publishing an `operation.message`.
+///
+/// Spec: PROTO-API-12, AGT-API-09
+async fn complete_inject_action(
+    scope: &Scope,
+    operation: OperationContext,
+    kind: &'static str,
+    status: ActivityStatus,
+    session_id: Option<SessionId>,
+) {
+    let Some(permit) = operation.take_completion() else {
+        return;
+    };
+    let event = permit.into_event(kind.to_string(), status, session_id);
+    if let Err(error) = scope
+        .event_bus()
+        .publish(
+            &rcode_protocol::topics::ACTIVITY_COMPLETED,
+            scope,
+            crate::SOURCE,
+            None,
+            event,
+        )
+        .await
+    {
+        tracing::warn!(
+            topic = rcode_protocol::topics::ACTIVITY_COMPLETED.name(),
+            %error,
+            "failed to publish agent runtime injection activity completion"
+        );
+    }
+}
+
+enum InjectActionFailure {
+    Feedback(&'static str),
+    Core(CoreError),
+}
+
+fn inject_core_failure(error: CoreError, feedback: &'static str) -> InjectActionFailure {
+    if matches!(&error, CoreError::Cancelled) {
+        InjectActionFailure::Core(error)
+    } else {
+        InjectActionFailure::Feedback(feedback)
+    }
+}
+
+/// Returns the exact live session scope for an injection action's outer completion, falling back
+/// to the request scope only when no exact live target/session scope is available.
+///
+/// Spec: PROTO-API-12, AGT-API-09
+async fn injection_action_scope(
+    scope: &Scope,
+    controller: Option<&dyn SessionController>,
+    session_id: Option<&SessionId>,
+    target: Option<&InjectionTarget>,
+) -> Scope {
+    let Some(binding) = scope.service::<crate::runtime::RuntimeServiceBinding>() else {
+        return scope.clone();
+    };
+    if let Some(target) = target {
+        if let Some(session_scope) = binding.injection_completion_scope(target) {
+            return session_scope;
+        }
+    }
+    if let (Some(controller), Some(session_id)) = (controller, session_id) {
+        if let Ok(root_target) = resolve_inject_target(controller, session_id, None).await {
+            if let Some(session_scope) = binding.injection_completion_scope(&root_target) {
+                return session_scope;
+            }
+        }
+    }
+    scope.clone()
+}
+
+async fn perform_inject_action(
+    controller: &dyn SessionController,
+    operation: OperationContext,
+    target: &InjectionTarget,
+    action: InjectAction,
+) -> Result<(ActivityStatus, String), InjectActionFailure> {
+    match action {
+        InjectAction::Enqueue {
+            role,
+            content,
+            timeout_ms,
+        } => {
+            let request = InjectionRequest {
+                role,
+                content,
+                timeout_ms,
+            };
+            let receipt = controller
+                .enqueue_injection(operation, target, request)
+                .await
+                .map_err(|error| inject_core_failure(error, "injection operation failed"))?
+                .outcome;
+            let mut confirmation = format!(
+                "queued injection {} as {}",
+                receipt.id,
+                injection_role_label(receipt.role)
+            );
+            if let Some(timeout_ms) = receipt.timeout_ms {
+                confirmation.push_str(&format!(" with timeout {timeout_ms} ms"));
+            }
+            Ok((ActivityStatus::Succeeded, confirmation))
+        }
+        InjectAction::Pop { role } => {
+            let withdrawn = controller
+                .pop_injection(operation, target, role)
+                .await
+                .map_err(|error| inject_core_failure(error, "injection operation failed"))?
+                .outcome;
+            match withdrawn {
+                Some(entry) => Ok((
+                    ActivityStatus::Succeeded,
+                    format!(
+                        "withdrew injection {} as {}",
+                        entry.id,
+                        injection_role_label(entry.role)
+                    ),
+                )),
+                None => Ok((
+                    ActivityStatus::NoOp,
+                    format!(
+                        "no pending {} injection to withdraw",
+                        injection_role_label(role)
+                    ),
+                )),
+            }
+        }
+        InjectAction::Remove { id } => {
+            let removed = controller
+                .remove_injection(operation, target, &id)
+                .await
+                .map_err(|error| inject_core_failure(error, "injection operation failed"))?
+                .outcome;
+            match removed {
+                Some(entry) => Ok((
+                    ActivityStatus::Succeeded,
+                    format!(
+                        "withdrew injection {} as {}",
+                        entry.id,
+                        injection_role_label(entry.role)
+                    ),
+                )),
+                None => Ok((
+                    ActivityStatus::NoOp,
+                    "no pending injection matches that id".to_string(),
+                )),
+            }
+        }
+        InjectAction::List => Err(InjectActionFailure::Feedback(
+            "invalid injection action",
+        )),
+    }
+}
+
+struct InjectCommand {
+    spec: CommandSpec,
+}
+
+impl InjectCommand {
+    fn new() -> Self {
+        Self {
+            spec: inject_command_spec(),
+        }
+    }
+
+    async fn execute_query(
+        &self,
+        scope: &Scope,
+        ctx: &CommandContext,
+        invocation: &CommandInvocation,
+    ) -> CoreResult<CommandOutput> {
+        let Some(session_id) = ctx.session_id.clone() else {
+            return Ok(command_output("no session is focused", true));
+        };
+        let parsed = match parse_inject_invocation(invocation) {
+            Ok(parsed) => parsed,
+            Err(message) => return Ok(command_output(message, true)),
+        };
+        let controller = scope.require_service::<dyn SessionController>()?;
+        let target = match resolve_inject_target(
+            &*controller,
+            &session_id,
+            parsed.execution_id.as_deref(),
+        )
+        .await
+        {
+            Ok(target) => target,
+            Err(InjectTargetLookupError::Missing) => {
+                return Ok(command_output("no live execution matches the target", true))
+            }
+            Err(InjectTargetLookupError::Controller(error)) => {
+                if matches!(&error, CoreError::Cancelled) {
+                    return Err(error);
+                }
+                return Ok(command_output("no live execution matches the target", true));
+            }
+        };
+        let entries = match controller.list_injections(&target).await {
+            Ok(entries) => entries,
+            Err(error) => {
+                if matches!(&error, CoreError::Cancelled) {
+                    return Err(error);
+                }
+                return Ok(command_output("no live execution matches the target", true));
+            }
+        };
+        Ok(command_output(injection_list_text(&entries), false))
+    }
+}
+
+#[async_trait]
+impl SharedCommand for InjectCommand {
+    fn spec(&self) -> &CommandSpec {
+        &self.spec
+    }
+
+    fn kind(&self, invocation: &CommandInvocation) -> CommandKind {
+        if inject_invocation_is_query(invocation) {
+            CommandKind::Query
+        } else {
+            CommandKind::Action
+        }
+    }
+
+    /// `/inject` actions complete their outer activity without any `operation.message`.
+    fn feedback(&self) -> CommandFeedback {
+        CommandFeedback::Direct
+    }
+
+    async fn execute(
+        &self,
+        scope: &Scope,
+        operation: Option<OperationContext>,
+        ctx: &CommandContext,
+        invocation: &CommandInvocation,
+    ) -> CoreResult<CommandOutput> {
+        if inject_invocation_is_query(invocation) {
+            return self.execute_query(scope, ctx, invocation).await;
+        }
+
+        let operation = require_operation(operation)?;
+        let activity_kind = inject_activity_kind(invocation);
+        let session_id = ctx.session_id.clone();
+        let parsed = match parse_inject_invocation(invocation) {
+            Ok(parsed) => parsed,
+            Err(message) => {
+                let completion_scope = match session_id.as_ref() {
+                    Some(session_id) => {
+                        let controller = scope
+                            .require_service::<dyn SessionController>()
+                            .ok();
+                        injection_action_scope(
+                            scope,
+                            controller.as_ref().map(|controller| &**controller),
+                            Some(session_id),
+                            None,
+                        )
+                        .await
+                    }
+                    None => scope.clone(),
+                };
+                complete_inject_action(
+                    &completion_scope,
+                    operation,
+                    activity_kind,
+                    ActivityStatus::Failed,
+                    session_id,
+                )
+                .await;
+                return Ok(command_output(message, true));
+            }
+        };
+        let Some(session_id) = session_id else {
+            complete_inject_action(
+                scope,
+                operation,
+                activity_kind,
+                ActivityStatus::Failed,
+                None,
+            )
+            .await;
+            return Ok(command_output("no session is focused", true));
+        };
+        let controller = match scope.require_service::<dyn SessionController>() {
+            Ok(controller) => controller,
+            Err(error) => {
+                let status = error_activity_status(&error);
+                complete_inject_action(
+                    scope,
+                    operation,
+                    activity_kind,
+                    status,
+                    Some(session_id),
+                )
+                .await;
+                return Err(error);
+            }
+        };
+        let ParsedInjectInvocation {
+            execution_id,
+            action,
+        } = parsed;
+        let target = match resolve_inject_target(
+            &*controller,
+            &session_id,
+            execution_id.as_deref(),
+        )
+        .await
+        {
+            Ok(target) => target,
+            Err(InjectTargetLookupError::Missing) => {
+                let completion_scope = injection_action_scope(
+                    scope,
+                    Some(&*controller),
+                    Some(&session_id),
+                    None,
+                )
+                .await;
+                complete_inject_action(
+                    &completion_scope,
+                    operation,
+                    activity_kind,
+                    ActivityStatus::Failed,
+                    Some(session_id),
+                )
+                .await;
+                return Ok(command_output("no live execution matches the target", true));
+            }
+            Err(InjectTargetLookupError::Controller(error)) => {
+                let completion_scope = injection_action_scope(
+                    scope,
+                    Some(&*controller),
+                    Some(&session_id),
+                    None,
+                )
+                .await;
+                if matches!(&error, CoreError::Cancelled) {
+                    complete_inject_action(
+                        &completion_scope,
+                        operation,
+                        activity_kind,
+                        ActivityStatus::Cancelled,
+                        Some(session_id),
+                    )
+                    .await;
+                    return Err(error);
+                }
+                complete_inject_action(
+                    &completion_scope,
+                    operation,
+                    activity_kind,
+                    ActivityStatus::Failed,
+                    Some(session_id),
+                )
+                .await;
+                return Ok(command_output("no live execution matches the target", true));
+            }
+        };
+        let completion_scope = injection_action_scope(
+            scope,
+            Some(&*controller),
+            Some(&session_id),
+            Some(&target),
+        )
+        .await;
+        let nested = operation.nested();
+        let outcome = perform_inject_action(&*controller, nested, &target, action).await;
+        match outcome {
+            Ok((status, content)) => {
+                complete_inject_action(
+                    &completion_scope,
+                    operation,
+                    activity_kind,
+                    status,
+                    Some(session_id),
+                )
+                .await;
+                Ok(command_output(content, false))
+            }
+            Err(InjectActionFailure::Feedback(message)) => {
+                complete_inject_action(
+                    &completion_scope,
+                    operation,
+                    activity_kind,
+                    ActivityStatus::Failed,
+                    Some(session_id),
+                )
+                .await;
+                Ok(command_output(message, true))
+            }
+            Err(InjectActionFailure::Core(error)) => {
+                let status = error_activity_status(&error);
+                complete_inject_action(
+                    &completion_scope,
+                    operation,
+                    activity_kind,
+                    status,
+                    Some(session_id),
+                )
+                .await;
+                Err(error)
+            }
+        }
     }
 }

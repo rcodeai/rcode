@@ -9,6 +9,7 @@
 
 use crate::config::AgentRuntimeConfig;
 use crate::execution_metrics::ExecutionMetrics;
+use crate::injection::{ClaimOutcome, InjectionQueue, IterationRace};
 use crate::lease::SESSION_LEASE;
 use crate::prompt_cache::PromptCacheExecution;
 use crate::recovery::{self, RecoveryExecution};
@@ -83,6 +84,12 @@ impl TurnOutcome {
             total_usage: TokenUsage::default(),
         }
     }
+}
+
+enum InterruptionContinuation {
+    Continue,
+    Exhausted,
+    Cancelled,
 }
 
 pub(crate) fn apply_settlement_failure(
@@ -460,6 +467,24 @@ fn mask_response_keys(response: &mut LlmResponse) {
     response.message.extra.remove(PROVIDER_CONTINUATION_KEY);
     response.message.extra.remove(TURN_DISPLAY_ANCHOR_KEY);
     response.message.extra.remove(TOOL_PRESENTATION_KEY);
+}
+
+/// Builds a provider-facing copy only when the resolved provider needs positional projection and
+/// the canonical request actually contains marked system injections.
+fn projected_provider_request(
+    provider: &dyn LlmProvider,
+    canonical: &LlmRequest,
+) -> Option<LlmRequest> {
+    if provider.positional_system_injection()
+        || !canonical.messages.iter().any(|message| {
+            crate::injection_projection::canonical_system_injection(message).is_some()
+        })
+    {
+        return None;
+    }
+    let mut projected = canonical.clone();
+    crate::injection_projection::project(provider, &mut projected);
+    Some(projected)
 }
 
 
@@ -1765,6 +1790,50 @@ impl RuntimeCore {
         prompt_cache: &mut PromptCacheExecution,
         execution_metrics: &ExecutionMetrics,
     ) -> TurnOutcome {
+        let (queue, close_guard) = session.open_injections(turn_scope, &agent.agent_id);
+        let outcome = self
+            .execute_loop_inner(
+                turn_scope,
+                session,
+                agent,
+                config,
+                turn_id,
+                candidates,
+                system_prompt,
+                max_iterations,
+                temperature,
+                max_tokens,
+                limits,
+                lease,
+                prompt_cache,
+                execution_metrics,
+                &queue,
+            )
+            .await;
+        queue.close();
+        drop(close_guard);
+        outcome
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_loop_inner(
+        &self,
+        turn_scope: &Scope,
+        session: &Arc<SessionHandle>,
+        agent: &AgentContextState,
+        config: &AgentRuntimeConfig,
+        turn_id: &TurnId,
+        candidates: Vec<ModelSpec>,
+        system_prompt: Option<String>,
+        max_iterations: u32,
+        temperature: Option<f32>,
+        max_tokens: Option<u32>,
+        limits: recovery::EffectiveExecutionLimits,
+        lease: &Arc<dyn SessionLease>,
+        prompt_cache: &mut PromptCacheExecution,
+        execution_metrics: &ExecutionMetrics,
+        queue: &Arc<InjectionQueue>,
+    ) -> TurnOutcome {
         let Some(initial_candidate) = candidates.first() else {
             return TurnOutcome::failed("no model candidates are configured");
         };
@@ -1805,13 +1874,14 @@ impl RuntimeCore {
         let mut committed_native: Vec<CommittedNativeState> = Vec::new();
         let mut next_llm_call_id = Some(0_u64);
 
-        for iteration in 1..=max_iterations {
+        'iterations: for iteration in 1..=max_iterations {
             if turn_scope.cancellation().is_cancelled() {
                 if let Some(recovery) = recovery.as_ref() {
                     recovery.note_retryable_interruption().await;
                 }
                 return TurnOutcome::cancelled(total_usage);
             }
+            let iteration_scope = turn_scope.fork();
 
             // Mailbox delivery notices become structured system messages for this iteration.
             // The durable barrier precedes the drain so a barrier failure loses nothing, and
@@ -1935,11 +2005,23 @@ impl RuntimeCore {
                     request,
                     short_circuit_response: None,
                 };
-                match turn_scope
+                if turn_scope.cancellation().is_cancelled() {
+                    if let Some(recovery) = recovery.as_ref() {
+                        recovery.note_retryable_interruption().await;
+                    }
+                    return TurnOutcome::cancelled(total_usage);
+                }
+                let before_outcome = turn_scope
                     .hooks()
                     .trigger(&hooks::LLM_BEFORE_REQUEST, turn_scope, &mut request_payload)
-                    .await
-                {
+                    .await;
+                if turn_scope.cancellation().is_cancelled() {
+                    if let Some(recovery) = recovery.as_ref() {
+                        recovery.note_retryable_interruption().await;
+                    }
+                    return TurnOutcome::cancelled(total_usage);
+                }
+                match before_outcome {
                     Err(error) => return TurnOutcome::failed(error),
                     Ok(HookOutcome::ShortCircuit) => {
                         mask_request_message_keys(&mut request_payload.request);
@@ -2077,26 +2159,117 @@ impl RuntimeCore {
                 let mut model_guard = recovery
                     .as_ref()
                     .map(|recovery| recovery.model_dispatch_guard());
-                let llm_result = self
-                    .invoke_llm(
-                        turn_scope,
-                        session,
-                        agent,
-                        turn_id,
-                        pinned_provider.as_ref(),
-                        &request,
-                        &authoritative_messages,
-                        &native_history,
-                        active_history_start,
-                        prompt_cache.context(),
-                        config,
-                        limits,
-                        &mut next_llm_call_id,
+                let raced = queue
+                    .race_iteration(
+                        &iteration_scope,
+                        self.invoke_llm(
+                            turn_scope,
+                            &iteration_scope,
+                            session,
+                            agent,
+                            turn_id,
+                            pinned_provider.as_ref(),
+                            &request,
+                            &authoritative_messages,
+                            &native_history,
+                            active_history_start,
+                            prompt_cache.context(),
+                            config,
+                            limits,
+                            &mut next_llm_call_id,
+                        ),
                     )
                     .await;
-                if let Some(guard) = model_guard.as_mut() {
-                    guard.disarm();
-                }
+                let llm_result = match raced {
+                    IterationRace::Completed(result) => {
+                        if let Some(guard) = model_guard.as_mut() {
+                            guard.disarm();
+                        }
+                        result
+                    }
+                    IterationRace::Interrupted => {
+                        if let Some(guard) = model_guard.as_mut() {
+                            guard.disarm();
+                        }
+                        drop(model_guard.take());
+                        if let Err(error) = self
+                            .settle_interrupted_iteration(
+                                turn_scope,
+                                &iteration_scope,
+                                recovery.as_ref(),
+                                false,
+                            )
+                            .await
+                        {
+                            return TurnOutcome::failed(error);
+                        }
+                        match self
+                            .claim_after_interruption(
+                                turn_scope,
+                                &agent.agent_id,
+                                lease,
+                                queue,
+                                recovery.as_ref(),
+                                iteration,
+                                max_iterations,
+                            )
+                            .await
+                        {
+                            Ok(InterruptionContinuation::Continue) => continue 'iterations,
+                            Ok(InterruptionContinuation::Exhausted) => {
+                                return TurnOutcome {
+                                    status: TurnCompletionStatus::MaxIterationsReached,
+                                    final_content: last_content.clone(),
+                                    error: None,
+                                    total_usage,
+                                }
+                            }
+                            Ok(InterruptionContinuation::Cancelled) => {
+                                return TurnOutcome::cancelled(total_usage)
+                            }
+                            Err(error) => return TurnOutcome::failed(error),
+                        }
+                    }
+                    IterationRace::Cancelled => {
+                        drop(model_guard.take());
+                        if let Some(recovery) = recovery.as_ref() {
+                            recovery.note_retryable_interruption().await;
+                        }
+                        self.report_llm_error(
+                            turn_scope,
+                            session,
+                            agent,
+                            turn_id,
+                            &request.provider,
+                            "LLM call cancelled".to_string(),
+                            false,
+                        )
+                        .await;
+                        return TurnOutcome::cancelled(total_usage);
+                    }
+                    IterationRace::Closed => {
+                        drop(model_guard.take());
+                        if let Some(recovery) = recovery.as_ref() {
+                            if let Err(barrier) = recovery
+                                .mark_block_reason(AgentRetryBlockReason::UnsafePhase)
+                                .await
+                            {
+                                return TurnOutcome::failed(barrier);
+                            }
+                        }
+                        self.report_llm_error(
+                            turn_scope,
+                            session,
+                            agent,
+                            turn_id,
+                            &request.provider,
+                            "turn injection target closed".to_string(),
+                            false,
+                        )
+                        .await;
+                        return TurnOutcome::failed("turn injection target is closed");
+                    }
+                };
                 match llm_result {
                     Ok(success) => {
                         let LlmSuccess {
@@ -2284,11 +2457,23 @@ impl RuntimeCore {
                 turn_id: turn_id.clone(),
                 response,
             };
-            if let Err(error) = turn_scope
+            if turn_scope.cancellation().is_cancelled() {
+                if let Some(recovery) = recovery.as_ref() {
+                    recovery.note_retryable_interruption().await;
+                }
+                return TurnOutcome::cancelled(total_usage);
+            }
+            let response_hook = turn_scope
                 .hooks()
                 .trigger(&hooks::LLM_AFTER_RESPONSE, turn_scope, &mut response_payload)
-                .await
-            {
+                .await;
+            if turn_scope.cancellation().is_cancelled() {
+                if let Some(recovery) = recovery.as_ref() {
+                    recovery.note_retryable_interruption().await;
+                }
+                return TurnOutcome::cancelled(total_usage);
+            }
+            if let Err(error) = response_hook {
                 return TurnOutcome::failed(error);
             }
             let mut response = response_payload.response;
@@ -2449,7 +2634,7 @@ impl RuntimeCore {
                     return TurnOutcome::failed(error);
                 }
                 let batch = match registry.enroll(
-                    turn_scope,
+                    &iteration_scope,
                     &agent.agent_id,
                     batch_id.clone(),
                     tool_calls.clone(),
@@ -2467,7 +2652,32 @@ impl RuntimeCore {
             } else {
                 None
             };
-            let final_reply_anchor = if trusted_finish_reason == FinishReason::Stop
+            let mut continuation_injections = None;
+            if !has_tool_calls && iteration < max_iterations {
+                if turn_scope.cancellation().is_cancelled() {
+                    if let Some(recovery) = recovery.as_ref() {
+                        recovery.note_retryable_interruption().await;
+                    }
+                    return TurnOutcome::cancelled(total_usage);
+                }
+                match queue.claim_or_close(true) {
+                    Ok(ClaimOutcome::Closed) => {}
+                    Ok(ClaimOutcome::Claimed(entries)) => {
+                        if !entries.is_empty() {
+                            continuation_injections = Some(entries);
+                        }
+                    }
+                    Err(error) => return TurnOutcome::failed(error),
+                }
+            }
+            if !has_tool_calls && turn_scope.cancellation().is_cancelled() {
+                if let Some(recovery) = recovery.as_ref() {
+                    recovery.note_retryable_interruption().await;
+                }
+                return TurnOutcome::cancelled(total_usage);
+            }
+            let final_reply_anchor = if continuation_injections.is_none()
+                && trusted_finish_reason == FinishReason::Stop
                 && assistant.role == Role::Assistant
                 && !assistant.content.is_empty()
                 && !has_tool_calls
@@ -2554,13 +2764,6 @@ impl RuntimeCore {
                         return TurnOutcome::failed(error);
                     }
                 }
-            } else if let Some(recovery) = recovery.as_ref() {
-                if let Err(error) = recovery
-                    .finalize(turn_scope, TurnCompletionStatus::Completed, false)
-                    .await
-                {
-                    return TurnOutcome::failed(error);
-                }
             }
             self.publish_logged(
                 turn_scope,
@@ -2578,6 +2781,53 @@ impl RuntimeCore {
             .await;
 
             if !has_tool_calls {
+                if let Some(entries) = continuation_injections {
+                    match self
+                        .append_claimed_injections(
+                            turn_scope,
+                            &agent.agent_id,
+                            lease,
+                            queue,
+                            entries,
+                            recovery.as_ref(),
+                            true,
+                        )
+                        .await
+                    {
+                        Ok(()) => {
+                            last_content = Some(content.clone());
+                            continue 'iterations;
+                        }
+                        Err(CoreError::Cancelled) => {
+                            if let Some(recovery) = recovery.as_ref() {
+                                recovery.note_retryable_interruption().await;
+                            }
+                            return TurnOutcome::cancelled(total_usage);
+                        }
+                        Err(error) => return TurnOutcome::failed(error),
+                    }
+                }
+                if turn_scope.cancellation().is_cancelled() {
+                    if let Some(recovery) = recovery.as_ref() {
+                        recovery.note_retryable_interruption().await;
+                    }
+                    return TurnOutcome::cancelled(total_usage);
+                }
+                queue.close();
+                if turn_scope.cancellation().is_cancelled() {
+                    if let Some(recovery) = recovery.as_ref() {
+                        recovery.note_retryable_interruption().await;
+                    }
+                    return TurnOutcome::cancelled(total_usage);
+                }
+                if let Some(recovery) = recovery.as_ref() {
+                    if let Err(error) = recovery
+                        .finalize(turn_scope, TurnCompletionStatus::Completed, false)
+                        .await
+                    {
+                        return TurnOutcome::failed(error);
+                    }
+                }
                 return TurnOutcome::completed(content, total_usage);
             }
             last_content = Some(content);
@@ -2586,17 +2836,84 @@ impl RuntimeCore {
                 Some(batch) => batch,
                 None => return TurnOutcome::failed("tool batch settlement state is missing"),
             };
-            let tool_results = self
-                .invoke_tools(
-                    turn_scope,
-                    batch_id,
-                    &agent.agent_id,
-                    &batch,
-                    &tool_calls,
-                    presentations,
-                    limits.tool_batch_timeout_ms,
+            let raced_tools = queue
+                .race_iteration(
+                    &iteration_scope,
+                    self.invoke_tools(
+                        &iteration_scope,
+                        batch_id,
+                        &agent.agent_id,
+                        &batch,
+                        &tool_calls,
+                        presentations,
+                        limits.tool_batch_timeout_ms,
+                    ),
                 )
                 .await;
+            let tool_results = match raced_tools {
+                IterationRace::Completed(result) => result,
+                IterationRace::Interrupted => {
+                    if let Err(error) = self
+                        .settle_interrupted_iteration(
+                            turn_scope,
+                            &iteration_scope,
+                            recovery.as_ref(),
+                            true,
+                        )
+                        .await
+                    {
+                        return TurnOutcome::failed(error);
+                    }
+                    match self
+                        .claim_after_interruption(
+                            turn_scope,
+                            &agent.agent_id,
+                            lease,
+                            queue,
+                            recovery.as_ref(),
+                            iteration,
+                            max_iterations,
+                        )
+                        .await
+                    {
+                        Ok(InterruptionContinuation::Continue) => continue 'iterations,
+                        Ok(InterruptionContinuation::Exhausted) => {
+                            return TurnOutcome {
+                                status: TurnCompletionStatus::MaxIterationsReached,
+                                final_content: last_content.clone(),
+                                error: None,
+                                total_usage,
+                            }
+                        }
+                        Ok(InterruptionContinuation::Cancelled) => {
+                            return TurnOutcome::cancelled(total_usage)
+                        }
+                        Err(error) => return TurnOutcome::failed(error),
+                    }
+                }
+                IterationRace::Cancelled => {
+                    if let Some(recovery) = recovery.as_ref() {
+                        if let Err(error) = recovery
+                            .mark_block_reason(AgentRetryBlockReason::UnknownOutcome)
+                            .await
+                        {
+                            return TurnOutcome::failed(error);
+                        }
+                    }
+                    return TurnOutcome::cancelled(total_usage);
+                }
+                IterationRace::Closed => {
+                    if let Some(recovery) = recovery.as_ref() {
+                        if let Err(error) = recovery
+                            .mark_block_reason(AgentRetryBlockReason::UnknownOutcome)
+                            .await
+                        {
+                            return TurnOutcome::failed(error);
+                        }
+                    }
+                    return TurnOutcome::failed("turn injection target is closed");
+                }
+            };
             if let Some(settlement) = turn_scope.service::<SettlementRegistry>() {
                 settlement
                     .settle_abandoned_diagnostics(&self.root)
@@ -2660,6 +2977,54 @@ impl RuntimeCore {
                     return TurnOutcome::failed(error);
                 }
             }
+            if turn_scope.cancellation().is_cancelled() {
+                if let Some(recovery) = recovery.as_ref() {
+                    recovery.note_retryable_interruption().await;
+                }
+                return TurnOutcome::cancelled(total_usage);
+            }
+            if iteration < max_iterations {
+                match queue.claim_or_close(false) {
+                    Ok(ClaimOutcome::Claimed(entries)) => {
+                        if !entries.is_empty() {
+                            match self
+                                .append_claimed_injections(
+                                    turn_scope,
+                                    &agent.agent_id,
+                                    lease,
+                                    queue,
+                                    entries,
+                                    recovery.as_ref(),
+                                    false,
+                                )
+                                .await
+                            {
+                                Ok(()) => {}
+                                Err(CoreError::Cancelled) => {
+                                    if let Some(recovery) = recovery.as_ref() {
+                                        recovery.note_retryable_interruption().await;
+                                    }
+                                    return TurnOutcome::cancelled(total_usage);
+                                }
+                                Err(error) => return TurnOutcome::failed(error),
+                            }
+                        }
+                    }
+                    Ok(ClaimOutcome::Closed) => {
+                        return TurnOutcome::failed("turn injection target is closed")
+                    }
+                    Err(error) => return TurnOutcome::failed(error),
+                }
+            } else {
+                // Exhaustion: do not claim work that cannot continue.
+                queue.close();
+                if turn_scope.cancellation().is_cancelled() {
+                    if let Some(recovery) = recovery.as_ref() {
+                        recovery.note_retryable_interruption().await;
+                    }
+                    return TurnOutcome::cancelled(total_usage);
+                }
+            }
         }
 
         TurnOutcome {
@@ -2668,6 +3033,167 @@ impl RuntimeCore {
             error: None,
             total_usage,
         }
+    }
+
+    async fn settle_interrupted_iteration(
+        &self,
+        turn_scope: &Scope,
+        iteration_scope: &Scope,
+        recovery: Option<&RecoveryExecution>,
+        tool_uncertain: bool,
+    ) -> CoreResult<()> {
+        let settlement = turn_scope.require_service::<SettlementRegistry>()?;
+        if let Err(error) = settlement
+            .settle_scope_tree(iteration_scope, &self.root)
+            .await
+        {
+            if let Some(recovery) = recovery {
+                if let Err(barrier) = recovery
+                    .mark_block_reason(AgentRetryBlockReason::UnknownOutcome)
+                    .await
+                {
+                    tracing::error!(
+                        %barrier,
+                        "failed to persist interrupted tool-batch uncertainty"
+                    );
+                }
+            }
+            return Err(error);
+        }
+        if let Some(recovery) = recovery {
+            if let Err(error) = recovery
+                .complete_interrupted_iteration(tool_uncertain)
+                .await
+            {
+                if let Err(barrier) = recovery
+                    .mark_block_reason(AgentRetryBlockReason::UnsafePhase)
+                    .await
+                {
+                    tracing::error!(
+                        %barrier,
+                        "failed to persist failed interruption debit uncertainty"
+                    );
+                }
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    async fn claim_after_interruption(
+        &self,
+        turn_scope: &Scope,
+        agent_id: &AgentId,
+        lease: &Arc<dyn SessionLease>,
+        queue: &Arc<InjectionQueue>,
+        recovery: Option<&RecoveryExecution>,
+        iteration: u32,
+        max_iterations: u32,
+    ) -> CoreResult<InterruptionContinuation> {
+        if turn_scope.cancellation().is_cancelled() {
+            if let Some(recovery) = recovery {
+                recovery.note_retryable_interruption().await;
+            }
+            return Ok(InterruptionContinuation::Cancelled);
+        }
+        let budget_available = if iteration < max_iterations {
+            match recovery {
+                Some(recovery) => recovery.snapshot().await.retry.remaining_iterations > 0,
+                None => true,
+            }
+        } else {
+            false
+        };
+        if turn_scope.cancellation().is_cancelled() {
+            if let Some(recovery) = recovery {
+                recovery.note_retryable_interruption().await;
+            }
+            return Ok(InterruptionContinuation::Cancelled);
+        }
+        if !budget_available {
+            queue.close();
+            if turn_scope.cancellation().is_cancelled() {
+                if let Some(recovery) = recovery {
+                    recovery.note_retryable_interruption().await;
+                }
+                return Ok(InterruptionContinuation::Cancelled);
+            }
+            return Ok(InterruptionContinuation::Exhausted);
+        }
+        match queue.claim_or_close(false)? {
+            ClaimOutcome::Closed => Err(CoreError::External {
+                extension: "rcode-agent-runtime".to_string(),
+                message: "turn injection target is closed".to_string(),
+            }),
+            ClaimOutcome::Claimed(entries) => {
+                if !entries.is_empty() {
+                    match self
+                        .append_claimed_injections(
+                            turn_scope,
+                            agent_id,
+                            lease,
+                            queue,
+                            entries,
+                            recovery,
+                            false,
+                        )
+                        .await
+                    {
+                        Ok(()) => {}
+                        Err(CoreError::Cancelled) => {
+                            if let Some(recovery) = recovery {
+                                recovery.note_retryable_interruption().await;
+                            }
+                            return Ok(InterruptionContinuation::Cancelled);
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+                Ok(InterruptionContinuation::Continue)
+            }
+        }
+    }
+
+    async fn append_claimed_injections(
+        &self,
+        turn_scope: &Scope,
+        agent_id: &AgentId,
+        lease: &Arc<dyn SessionLease>,
+        queue: &Arc<InjectionQueue>,
+        entries: Vec<rcode_protocol::PendingInjection>,
+        recovery: Option<&RecoveryExecution>,
+        debit_iteration: bool,
+    ) -> CoreResult<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        if turn_scope.cancellation().is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
+        let registry = turn_scope.require_service::<SettlementRegistry>()?;
+        let messages = entries
+            .iter()
+            .map(|entry| recovery::injection_dialog_message(entry, now_ms()))
+            .collect::<Vec<_>>();
+        if let Some(recovery) = recovery {
+            recovery.begin_injection_commit(&messages).await?;
+        }
+        for (entry, message) in entries.into_iter().zip(messages) {
+            if turn_scope.cancellation().is_cancelled() {
+                return Err(CoreError::Cancelled);
+            }
+            let guard = queue.begin_append(&entry.id)?;
+            registry
+                .append_injection(turn_scope, agent_id, lease, message, guard)
+                .await?;
+        }
+        if let Some(recovery) = recovery {
+            let history = lease.load_messages(agent_id).await?;
+            recovery
+                .commit_injection_boundary(&history, debit_iteration)
+                .await?;
+        }
+        Ok(())
     }
 
 
@@ -2786,6 +3312,7 @@ impl RuntimeCore {
     async fn invoke_llm(
         &self,
         turn_scope: &Scope,
+        dispatch_scope: &Scope,
         session: &Arc<SessionHandle>,
         agent: &AgentContextState,
         turn_id: &TurnId,
@@ -2803,7 +3330,7 @@ impl RuntimeCore {
         let mut attempt = 0u32;
         let mut emitted_progress = false;
         loop {
-            if turn_scope.cancellation().is_cancelled() {
+            if dispatch_scope.cancellation().is_cancelled() {
                 return Err(LlmFailure::Cancelled);
             }
 
@@ -2862,6 +3389,7 @@ impl RuntimeCore {
             let result = if config.stream_responses {
                 self.stream_llm(
                     turn_scope,
+                    dispatch_scope,
                     session,
                     agent,
                     turn_id,
@@ -2890,7 +3418,7 @@ impl RuntimeCore {
                     &attempt_request,
                 )
                 .await;
-                if turn_scope.cancellation().is_cancelled() {
+                if dispatch_scope.cancellation().is_cancelled() {
                     return Err(LlmFailure::Cancelled);
                 }
                 self.ensure_provider_dispatch(
@@ -2907,11 +3435,18 @@ impl RuntimeCore {
                         });
                     }
                 };
-                let provider_call =
-                    provider.complete_with_cache(turn_scope, &attempt_request, cache_context);
+                let projected =
+                    projected_provider_request(provider.as_ref(), &attempt_request);
+                let provider_request =
+                    projected.as_ref().unwrap_or(&attempt_request);
+                let provider_call = provider.complete_with_cache(
+                    dispatch_scope,
+                    provider_request,
+                    cache_context,
+                );
                 let result = tokio::select! {
                     biased;
-                    _ = turn_scope.cancellation().cancelled() => {
+                    _ = dispatch_scope.cancellation().cancelled() => {
                         return Err(LlmFailure::Cancelled);
                     }
                     result = tokio::time::timeout(
@@ -2980,6 +3515,7 @@ impl RuntimeCore {
     async fn stream_llm(
         &self,
         turn_scope: &Scope,
+        dispatch_scope: &Scope,
         session: &Arc<SessionHandle>,
         agent: &AgentContextState,
         turn_id: &TurnId,
@@ -3000,7 +3536,7 @@ impl RuntimeCore {
         })?;
         self.publish_llm_request_sent(turn_scope, session, agent, turn_id, &request)
             .await;
-        if turn_scope.cancellation().is_cancelled() {
+        if dispatch_scope.cancellation().is_cancelled() {
             return Err(LlmFailure::Cancelled);
         }
         self.ensure_provider_dispatch(turn_scope, provider.as_ref(), capability.as_ref())?;
@@ -3013,10 +3549,13 @@ impl RuntimeCore {
                 });
             }
         };
-        let provider_call = provider.stream_with_cache(turn_scope, &request, cache_context);
+        let projected = projected_provider_request(provider.as_ref(), &request);
+        let provider_request = projected.as_ref().unwrap_or(&request);
+        let provider_call =
+            provider.stream_with_cache(dispatch_scope, provider_request, cache_context);
         let stream = tokio::select! {
             biased;
-            _ = turn_scope.cancellation().cancelled() => {
+            _ = dispatch_scope.cancellation().cancelled() => {
                 return Err(LlmFailure::Cancelled);
             }
             result = tokio::time::timeout(
@@ -3105,7 +3644,7 @@ impl RuntimeCore {
 
         let collected = tokio::select! {
             biased;
-            _ = turn_scope.cancellation().cancelled() => {
+            _ = dispatch_scope.cancellation().cancelled() => {
                 return Err(LlmFailure::Cancelled);
             }
             collected = collect => collected,

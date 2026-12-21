@@ -206,6 +206,14 @@ Custom thinking-level tokens are passed to provider-native request fields withou
 
 The upstream provider decides whether it accepts an unfamiliar token; rcode does not infer support from a model name or catalog entry.
 
+## Turn injection projection
+
+Live turn injections are stored in canonical history with their requested `user` or `system` role and `extra.turn_injection = {"id", "source_id"}` provenance. User injections keep the `user` role for every adapter. Chat Completions (`openai_compat`) and Responses (`openai`, `deepseek_responses`) preserve injected system messages in place.
+
+Anthropic Messages receives a provider-facing copy because it does not accept positional system messages mid-conversation. Each marked system injection becomes a labelled user notice at the same position, prefixed `[Turn injection <id> from <source_id>]` followed by its content. The same projection applies to any adapter reporting that it cannot preserve positional system injections.
+
+Projection changes only the outgoing request copy. Canonical history, message order, count, native continuation prefixes, and the system prompt remain unchanged; notices are never hoisted into the system prompt. The canonical `turn_injection` marker is never exposed to the model wire.
+
 ## Native provider continuation and stored data
 
 Supported adapters may return native provider state as an opaque `provider_continuation` envelope on assistant messages. Native continuation is separate from `thinking_display` and is not rendered by the thinking UI.

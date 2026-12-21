@@ -715,6 +715,17 @@ pub trait SessionStore: Send + Sync {
     async fn lease_session(&self, session_id: &SessionId) -> CoreResult<Arc<dyn SessionLease>>;
 }
 
+/// Result of one serialized message append, including retained-history removals.
+///
+/// `removed_positions` lists sorted unique zero-based removals from pre-append history plus the
+/// new entry.
+///
+/// Spec: PROTO-API-06
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessageAppendReceipt {
+    pub removed_positions: Vec<usize>,
+}
+
 /// Exclusive, session-scoped lease over the backend's namespace (shared across cooperating
 /// processes for a shared backend). All message access for the session happens through this
 /// handle; the lease is held for exactly one turn (or one standalone operation) and never across
@@ -730,6 +741,23 @@ pub trait SessionLease: Send + Sync {
         agent_id: &AgentId,
         message: DialogMessage,
     ) -> CoreResult<()>;
+    /// Appends one message with the same serialized commit and retention semantics as
+    /// `append_message`, reporting removals from pre-append history plus the new entry.
+    ///
+    /// The default delegates exactly once to `append_message` and reports no removal. Pruning
+    /// implementations must override. Never infer success after an ambiguous write.
+    ///
+    /// Spec: PROTO-API-06
+    async fn append_message_with_receipt(
+        &self,
+        agent_id: &AgentId,
+        message: DialogMessage,
+    ) -> CoreResult<MessageAppendReceipt> {
+        self.append_message(agent_id, message).await?;
+        Ok(MessageAppendReceipt {
+            removed_positions: Vec::new(),
+        })
+    }
     /// A missing agent within the leased session yields an empty history.
     async fn load_messages(&self, agent_id: &AgentId) -> CoreResult<Vec<DialogMessage>>;
     /// Copies the exact point-in-time source history to `target_agent`
@@ -909,6 +937,63 @@ pub struct SessionCloseOutcome {
     pub closed: bool,
 }
 
+/// Exact live execution target for turn injection.
+///
+/// A fresh opaque `execution_id` identifies each root or child run, including retries and
+/// resumes. Injection requests reject unknown fields so malformed targets cannot be admitted.
+///
+/// Spec: PROTO-API-06
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InjectionTarget {
+    pub session_id: SessionId,
+    pub agent_id: AgentId,
+    pub execution_id: String,
+}
+
+/// Queue selected by one injection entry. Ordinary input always uses `user`.
+///
+/// Spec: PROTO-API-06
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InjectionRole {
+    User,
+    System,
+}
+
+/// One live-injection admission request. `content` must be nonblank; absent `timeout_ms` waits
+/// indefinitely and zero interrupts immediately.
+///
+/// Spec: PROTO-API-06
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InjectionRequest {
+    pub role: InjectionRole,
+    pub content: String,
+    /// Absent waits indefinitely; zero interrupts immediately.
+    pub timeout_ms: Option<u64>,
+}
+
+/// One pending process-local injection entry in delivery order.
+///
+/// Spec: PROTO-API-06
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PendingInjection {
+    /// Runtime-issued entry identifier.
+    pub id: String,
+    /// Execution-local admission sequence.
+    pub sequence: u64,
+    pub role: InjectionRole,
+    pub content: String,
+    /// Absent waits indefinitely; zero interrupts immediately.
+    pub timeout_ms: Option<u64>,
+    /// Unix milliseconds when the entry was admitted.
+    pub created_at_ms: u64,
+    /// Trusted operation source identity.
+    pub source_id: String,
+}
+
 /// Admission result of cancelling a turn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TurnCancelOutcome {
@@ -1021,6 +1106,87 @@ pub trait SessionController: Send + Sync {
         session_id: &SessionId,
         turn_id: Option<&TurnId>,
     ) -> CoreResult<OperationResult<TurnCancelOutcome>>;
+    /// Lists live open injection targets for this session. No implicit attach.
+    ///
+    /// Spec: PROTO-API-06
+    async fn list_injection_targets(
+        &self,
+        _session_id: &SessionId,
+    ) -> CoreResult<Vec<InjectionTarget>> {
+        Err(CoreError::External {
+            extension: "session_controller".to_string(),
+            message: "list_injection_targets is unsupported".to_string(),
+        })
+    }
+    /// Admits one injection entry against the exact live execution target.
+    ///
+    /// Spec: PROTO-API-06
+    async fn enqueue_injection(
+        &self,
+        _operation: OperationContext,
+        _target: &InjectionTarget,
+        _request: InjectionRequest,
+    ) -> CoreResult<OperationResult<PendingInjection>> {
+        Err(CoreError::External {
+            extension: "session_controller".to_string(),
+            message: "enqueue_injection is unsupported".to_string(),
+        })
+    }
+    /// Atomically admits a nonempty batch of injection entries, returning receipts in request
+    /// order.
+    ///
+    /// Spec: PROTO-API-06
+    async fn enqueue_injections(
+        &self,
+        _operation: OperationContext,
+        _target: &InjectionTarget,
+        _requests: Vec<InjectionRequest>,
+    ) -> CoreResult<OperationResult<Vec<PendingInjection>>> {
+        Err(CoreError::External {
+            extension: "session_controller".to_string(),
+            message: "enqueue_injections is unsupported".to_string(),
+        })
+    }
+    /// Lists pending entries for the exact target in delivery order.
+    ///
+    /// Spec: PROTO-API-06
+    async fn list_injections(
+        &self,
+        _target: &InjectionTarget,
+    ) -> CoreResult<Vec<PendingInjection>> {
+        Err(CoreError::External {
+            extension: "session_controller".to_string(),
+            message: "list_injections is unsupported".to_string(),
+        })
+    }
+    /// Withdraws the newest pending entry of this role, or returns `None`.
+    ///
+    /// Spec: PROTO-API-06
+    async fn pop_injection(
+        &self,
+        _operation: OperationContext,
+        _target: &InjectionTarget,
+        _role: InjectionRole,
+    ) -> CoreResult<OperationResult<Option<PendingInjection>>> {
+        Err(CoreError::External {
+            extension: "session_controller".to_string(),
+            message: "pop_injection is unsupported".to_string(),
+        })
+    }
+    /// Withdraws the matching pending entry, or returns `None`.
+    ///
+    /// Spec: PROTO-API-06
+    async fn remove_injection(
+        &self,
+        _operation: OperationContext,
+        _target: &InjectionTarget,
+        _id: &str,
+    ) -> CoreResult<OperationResult<Option<PendingInjection>>> {
+        Err(CoreError::External {
+            extension: "session_controller".to_string(),
+            message: "remove_injection is unsupported".to_string(),
+        })
+    }
     /// Submits one input through the ordinary turn admission path and awaits that accepted job's
     /// actual typed terminal result.
     async fn submit_turn_and_wait(

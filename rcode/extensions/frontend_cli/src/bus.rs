@@ -10,7 +10,8 @@ use rcode_protocol::{
     LlmResponseChunkEvent, ModelCatalogUpdatedEvent, OperationMessage, LlmResponseCompletedEvent,
     SessionClosedEvent, SessionCreatedEvent, SessionDeletedEvent, SessionMetadataUpdatedEvent,
     SessionMeta, StatusBarUpdatedEvent, SubagentCompletedEvent, SubagentSpawnedEvent,
-    ToolPresentation, TurnCompletedEvent, TurnStartedEvent,
+    ToolPresentation, TurnCompletedEvent, TurnInjectionUpdatedEvent, TurnStartedEvent,
+    UserInjectionCommittedEvent,
 };
 
 #[cfg(feature = "tui")]
@@ -25,6 +26,8 @@ pub(crate) enum BusEvent {
     SessionMetadataUpdated(SessionMeta),
     TurnStarted(Arc<TurnStartedEvent>),
     TurnCompleted(Arc<TurnCompletedEvent>),
+    TurnInjectionUpdated(Arc<TurnInjectionUpdatedEvent>),
+    UserInjectionCommitted(Arc<UserInjectionCommittedEvent>),
     ActivityCompleted(Arc<ActivityCompletedEvent>),
     StatusBarUpdated {
         payload: Arc<StatusBarUpdatedEvent>,
@@ -71,7 +74,9 @@ impl BusEvent {
             | Self::OperationMessage(_)
             | Self::ModelsUpdated(_)
             | Self::FrontendPresentation(_)
-            | Self::ConfigReloaded => None,
+            | Self::ConfigReloaded
+            | Self::TurnInjectionUpdated(_)
+            | Self::UserInjectionCommitted(_) => None,
 
         }
     }
@@ -141,6 +146,7 @@ enum TranscriptSlot {
     ToolUpdated,
     ToolCompleted,
     SubagentSpawned,
+    UserInjectionCommitted,
 }
 
 /// Classifies ready lifecycle, subagent, and transcript events for envelope-id ordering.
@@ -156,6 +162,7 @@ fn transcript_slot(event: &BusEvent) -> Option<TranscriptSlot> {
         BusEvent::TurnStarted(_) => Some(TranscriptSlot::TurnStarted),
         BusEvent::TurnCompleted(_) => Some(TranscriptSlot::TurnCompleted),
         BusEvent::SubagentSpawned(_) => Some(TranscriptSlot::SubagentSpawned),
+        BusEvent::UserInjectionCommitted(_) => Some(TranscriptSlot::UserInjectionCommitted),
         _ => None,
     }
 }
@@ -181,6 +188,7 @@ struct TranscriptHeads {
     tool_updated: Option<SequencedBusEvent>,
     tool_completed: Option<SequencedBusEvent>,
     subagent_spawned: Option<SequencedBusEvent>,
+    user_injection_committed: Option<SequencedBusEvent>,
 }
 
 #[cfg(feature = "tui")]
@@ -198,6 +206,7 @@ impl TranscriptHeads {
             && self.tool_updated.is_none()
             && self.tool_completed.is_none()
             && self.subagent_spawned.is_none()
+            && self.user_injection_committed.is_none()
     }
 
     /// Stores one ready head; the blocking select only runs with no retained heads, so it is free.
@@ -215,6 +224,7 @@ impl TranscriptHeads {
             TranscriptSlot::ToolUpdated => &mut self.tool_updated,
             TranscriptSlot::ToolCompleted => &mut self.tool_completed,
             TranscriptSlot::SubagentSpawned => &mut self.subagent_spawned,
+            TranscriptSlot::UserInjectionCommitted => &mut self.user_injection_committed,
         };
         debug_assert!(target.is_none(), "ready event head slot is acquired twice");
         *target = Some(event);
@@ -236,6 +246,7 @@ impl TranscriptHeads {
             TranscriptSlot::ToolUpdated => self.tool_updated.take(),
             TranscriptSlot::ToolCompleted => self.tool_completed.take(),
             TranscriptSlot::SubagentSpawned => self.subagent_spawned.take(),
+            TranscriptSlot::UserInjectionCommitted => self.user_injection_committed.take(),
         }
     }
 
@@ -270,6 +281,7 @@ impl TranscriptHeads {
             (TranscriptSlot::ToolUpdated, self.tool_updated.as_ref()),
             (TranscriptSlot::ToolCompleted, self.tool_completed.as_ref()),
             (TranscriptSlot::SubagentSpawned, self.subagent_spawned.as_ref()),
+            (TranscriptSlot::UserInjectionCommitted, self.user_injection_committed.as_ref()),
         ]
         .into_iter()
         .filter_map(|(slot, head)| head.map(|head| (head.id, slot)))
@@ -485,6 +497,8 @@ struct DomainStreams {
     session_metadata_updated: EventReceiver<SessionMetadataUpdatedEvent>,
     turn_started: EventReceiver<TurnStartedEvent>,
     turn_completed: EventReceiver<TurnCompletedEvent>,
+    turn_injection_updated: EventReceiver<TurnInjectionUpdatedEvent>,
+    turn_injection_user_committed: EventReceiver<UserInjectionCommittedEvent>,
     activity_completed: EventReceiver<ActivityCompletedEvent>,
     operation_message: EventReceiver<OperationMessage>,
     models_updated: EventReceiver<ModelCatalogUpdatedEvent>,
@@ -757,6 +771,28 @@ impl EventStreams {
     ) -> Option<SequencedBusEvent> {
         self.domain.try_next_activity_completed().await
     }
+
+    /// Number of discarded broadcast injection invalidations observed so far.
+    pub(crate) fn turn_injection_updated_lagged(&self) -> u64 {
+        self.domain.turn_injection_updated.lagged_count()
+    }
+
+    /// Drains one queued reliable committed-user event without blocking.
+    pub(crate) async fn try_next_injection_committed(&mut self) -> Option<SequencedBusEvent> {
+        #[cfg(feature = "tui")]
+        {
+            self.fill_heads().await;
+            if matches!(
+                self.heads.earliest(),
+                Some((_, TranscriptSlot::UserInjectionCommitted))
+            ) {
+                return self.heads.pop_min();
+            }
+            return None;
+        }
+        #[cfg(not(feature = "tui"))]
+        self.domain.try_next_injection_committed().await
+    }
     fn next_pending_child_delivery(&mut self) -> Option<SequencedBusEvent> {
         self.child_answer_prefix
             .pop_front()
@@ -920,6 +956,14 @@ impl EventStreams {
                 }));
             }
         }
+        if self.heads.user_injection_committed.is_none() {
+            if let Some(envelope) = try_recv(&mut self.domain.turn_injection_user_committed).await {
+                self.heads.user_injection_committed =
+                    Some(sequence_event(envelope, |payload, _, _| {
+                        BusEvent::UserInjectionCommitted(payload)
+                    }));
+            }
+        }
     }
 }
 
@@ -942,6 +986,14 @@ impl DomainStreams {
                 ScopeFilter::All,
             )?,
             turn_completed: bus.subscribe(&topics::SESSION_TURN_COMPLETED, ScopeFilter::All)?,
+            turn_injection_updated: bus.subscribe(
+                &topics::TURN_INJECTION_UPDATED,
+                ScopeFilter::All,
+            )?,
+            turn_injection_user_committed: bus.subscribe(
+                &topics::TURN_INJECTION_USER_COMMITTED,
+                ScopeFilter::All,
+            )?,
             activity_completed: bus.subscribe(&topics::ACTIVITY_COMPLETED, ScopeFilter::All)?,
             operation_message: bus.subscribe(
                 &topics::OPERATION_MESSAGE,
@@ -1034,6 +1086,13 @@ impl DomainStreams {
                     sequence_event(envelope, |payload, _, _| BusEvent::LlmChunk(payload))
                 })
                 .ok_or_else(|| closed("llm.response.chunk")),
+            envelope = self.turn_injection_user_committed.recv() => envelope
+                .map(|envelope| {
+                    sequence_event(envelope, |payload, _, _| {
+                        BusEvent::UserInjectionCommitted(payload)
+                    })
+                })
+                .ok_or_else(|| closed("turn.injection.user_committed")),
             event = async {
                 Ok::<_, CoreError>(
                     staged_completed
@@ -1096,6 +1155,13 @@ impl DomainStreams {
                     sequence_event(envelope, |payload, _, _| BusEvent::TurnCompleted(payload))
                 })
                 .ok_or_else(|| closed("session.turn.completed")),
+            envelope = self.turn_injection_updated.recv() => envelope
+                .map(|envelope| {
+                    sequence_event(envelope, |payload, _, _| {
+                        BusEvent::TurnInjectionUpdated(payload)
+                    })
+                })
+                .ok_or_else(|| closed("turn.injection.updated")),
             envelope = self.activity_completed.recv() => envelope
                 .map(|envelope| {
                     sequence_event(envelope, |payload, _, _| {
@@ -1164,10 +1230,20 @@ impl DomainStreams {
         self.fill_lifecycle_heads().await;
         Ok(self.lifecycle_heads.pop_min())
     }
-    async fn try_next_activity_completed(&mut self) -> Option<SequencedBusEvent> {
+    pub(crate) async fn try_next_activity_completed(&mut self) -> Option<SequencedBusEvent> {
         try_recv(&mut self.activity_completed).await.map(|envelope| {
             sequence_event(envelope, |payload, _, _| BusEvent::ActivityCompleted(payload))
         })
+    }
+    #[cfg(not(feature = "tui"))]
+    async fn try_next_injection_committed(&mut self) -> Option<SequencedBusEvent> {
+        try_recv(&mut self.turn_injection_user_committed)
+            .await
+            .map(|envelope| {
+                sequence_event(envelope, |payload, _, _| {
+                    BusEvent::UserInjectionCommitted(payload)
+                })
+            })
     }
     async fn drain_ready_before(
         &mut self,
@@ -1223,6 +1299,22 @@ impl DomainStreams {
             ready,
             pending,
             |payload, _, _| BusEvent::TurnCompleted(payload),
+        )
+        .await;
+        append_ready_through(
+            &mut self.turn_injection_updated,
+            cutoff,
+            ready,
+            pending,
+            |payload, _, _| BusEvent::TurnInjectionUpdated(payload),
+        )
+        .await;
+        append_ready_through(
+            &mut self.turn_injection_user_committed,
+            cutoff,
+            ready,
+            pending,
+            |payload, _, _| BusEvent::UserInjectionCommitted(payload),
         )
         .await;
         append_ready_through(
@@ -1415,11 +1507,12 @@ mod tests {
     use rcode_protocol::topics;
     use rcode_protocol::operation_message_kinds;
     use rcode_protocol::{
-        ActivityStatus, AgentId, DialogMessage, FinishReason, LlmResponseChunkEvent,
-        LlmResponseCompletedEvent, OperationMessage, OperationSource, SessionId,
-        SessionMetadataUpdatedEvent, SubagentCompletedEvent, TokenUsage, ToolPresentation,
-        ToolPresentationMode, ToolPresentationStatus, ToolPreview, ToolPreviewKind,
-        TurnCompletionStatus, TurnId, TurnStartedEvent,
+        ActivityStatus, AgentId, DialogMessage, FinishReason, InjectionTarget,
+        LlmResponseChunkEvent, LlmResponseCompletedEvent, OperationMessage, OperationSource,
+        SessionId, SessionMetadataUpdatedEvent, SubagentCompletedEvent, TokenUsage,
+        ToolPresentation, ToolPresentationMode, ToolPresentationStatus, ToolPreview,
+        ToolPreviewKind, TurnCompletionStatus, TurnId, TurnStartedEvent,
+        UserInjectionCommittedEvent,
     };
 
     fn session() -> SessionId {
@@ -1567,6 +1660,7 @@ mod tests {
 
             BusEvent::SubagentSpawned(event) => format!("spawn:{}", event.child_agent_id.0),
             BusEvent::SubagentCompleted(event) => format!("subagent:{}", event.child_agent_id.0),
+            BusEvent::UserInjectionCommitted(event) => format!("commit:{}", event.id),
             BusEvent::OperationMessage(message) => format!("operation:{}", message.content),
             _ => "unexpected".to_string(),
         }
@@ -2196,5 +2290,39 @@ mod tests {
 
         publish(&scope, &topics::LLM_RESPONSE_CHUNK, chunk("still queued")).await;
         assert_eq!(take(&mut events, 1).await, vec!["chunk:still queued".to_string()]);
+    }
+
+    #[cfg(feature = "tui")]
+    #[tokio::test]
+    async fn committed_injection_waits_behind_queued_chunks_in_envelope_order() {
+        let (scope, mut events) = streams();
+        publish(&scope, &topics::LLM_RESPONSE_CHUNK, chunk("first")).await;
+        publish(&scope, &topics::LLM_RESPONSE_CHUNK, chunk("second")).await;
+        publish(
+            &scope,
+            &topics::TURN_INJECTION_USER_COMMITTED,
+            UserInjectionCommittedEvent {
+                target: InjectionTarget {
+                    session_id: session(),
+                    agent_id: agent(),
+                    execution_id: "exec-root".to_string(),
+                },
+                id: "injection-1".to_string(),
+                source_id: "daemon".to_string(),
+                content: "committed".to_string(),
+            },
+        )
+        .await;
+        publish(&scope, &topics::LLM_RESPONSE_CHUNK, chunk("after")).await;
+
+        assert_eq!(
+            take(&mut events, 4).await,
+            vec![
+                "chunk:first".to_string(),
+                "chunk:second".to_string(),
+                "commit:injection-1".to_string(),
+                "chunk:after".to_string(),
+            ]
+        );
     }
 }

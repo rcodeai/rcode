@@ -4,6 +4,8 @@ mod commands;
 mod config;
 mod config_bindings;
 mod execution_metrics;
+mod injection;
+mod injection_projection;
 mod lease;
 mod memory;
 mod prompt_cache;

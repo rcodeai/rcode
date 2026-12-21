@@ -42,7 +42,7 @@ See [LLM provider settings](/configuration/llm-providers) and [CLI frontend sett
 
 Without the `tui` Cargo feature, input is read one line at a time in the plain CLI. With `--features tui`, the full-screen TUI starts automatically only when **both** stdin and stdout are connected to interactive terminals (TTYs). If either stream is redirected or piped, the same build falls back to the plain line-oriented CLI.
 
-An ordinary non-empty line is sent as a prompt to the focused session. A recognized slash command is parsed and handled as a command instead; an unknown slash command is reported rather than sent as a prompt.
+An ordinary non-empty line submits a prompt to the focused session when idle. During a live root execution, it instead enqueues one user injection on that execution; stale or unavailable busy targets are rejected visibly and the draft is preserved. A recognized slash command is parsed and handled as a command instead; an unknown slash command is reported rather than sent as a prompt.
 
 ## Minimal provider configuration
 
@@ -128,6 +128,7 @@ File custody is permitted only when the OS credential backend is confirmed unava
 | `/subagent [<child_agent_id>]` | Inspect children of the focused session without attaching or changing focus. In Plain mode, bare `/subagent` prints a one-shot list and `/subagent <child_agent_id>` prints one view. In TUI, use dynamic completion to select an exact child ID and open the inspector. This CLI-local read is not a daemon command. |
 | `/tools [<execution_id>]` | List root tool presentations of the focused session, or show one execution's private detail. In Plain mode, bare `/tools` prints a one-shot list and `/tools <execution_id>` prints one view. In TUI mode, the result opens locally; local navigation can expand or collapse tool entries and follow child references in the existing scrollable popup without submitting input. This CLI-local read is not a daemon command. |
 | `/model`<br>`/model ls [<provider> \| --all]`<br>`/model refresh [<provider>]`<br>`/model <provider/model:level> [fallbacks...]`<br>`/model fallbacks <list\|clear>`<br>`/model reset` | Inspect focused-session model overrides; browse or explicitly refresh the process-wide catalog; set the primary model and optional ordered fallbacks; change or clear only the fallback list; or reset both overrides to inherit `agent_runtime` defaults (`CLI-API-06`). |
+| `/inject`<br>`/inject [to <execution_id>]`<br>`/inject [to <execution_id>] list`<br>`/inject [to <execution_id>] pop {user\|system}`<br>`/inject [to <execution_id>] remove <id>`<br>`/inject [to <execution_id>] {user\|system} [--timeout <ms>] <text>` | Manage pending turn injections for the focused live session root by default or an exact live execution within it. Bare or list is a read; enqueue, pop, and remove are actions. Text is one shell-like token: quote whitespace. Timeout is unsigned milliseconds; omitted waits with no deadline and `0` interrupts immediately. |
 | `/retry` | CLI-local no-argument Action, with help in Plain and TUI and interactive completion in TUI only. Retry the latest interrupted request of the focused live session without adding a new user message. Requires an idle live session with an eligible proven interrupted request; never creates or attaches a session, queues behind active work, or fabricates turn events on rejection. A rejected retry reports private feedback and leaves the conversation transcript unchanged; CLI input recall is separate from conversation history. |
 | `/exit`, `/q` | Request a graceful exit; `/q` is an alias for `/exit`. |
 
@@ -213,6 +214,8 @@ In the TUI `/tools` result popup, `Tab`/`Shift+Tab` selects list entries and `En
 `/tools` lists the focused session's root tool executions in invocation order, including current live work and settled history. `/tools <execution_id>` shows one private detail, including its canonical `content` body. In Plain mode the result is one-shot text; in the TUI it is shown locally in the result popup.
 
 TUI `/tools ` completion offers the focused session's execution IDs with short-ID/title labels and status, mode, and optional-summary descriptions. `Tab` inserts the full exact ID.
+
+`/inject to ` completion lists the focused session's exact live injection targets with short display labels; `Tab` inserts the full `execution_id`.
 
 Both forms are available while the session is busy, do not attach a session or change focus, and do not write to the conversation, model input, or input history. Reference detail points to child inspection (`/subagent <child_agent_id>`) and never exposes the bridge body. Previews and Markdown are sanitized inert data, never executed as markup or terminal commands.
 
@@ -445,6 +448,33 @@ The Loader's extension warnings are global `operation.message` notifications. `c
 Startup conflict publication is deferred until `run`; later subscribers receive no replay. See [operation-message notifications](/configuration/frontend#operation-message-notifications).
 
 
+### Turn injection
+
+`/inject` is a global shared command registered by `agent_runtime`, not a CLI-local command. It targets the focused live session's root execution by default or an exact live execution with `to <execution_id>`. It never attaches or starts a session. TUI completion for `to ` uses the focused session's live injection targets and inserts full execution IDs.
+
+Bare `/inject` (optionally with `to <execution_id>`) or `/inject list` reads pending entries. Enqueue, pop, and remove are actions with normal outer completion and no `operation.message`.
+
+Text is one shell-like token: quote whitespace. Use `user` or `system` explicitly; ordinary input never implies a system role. `--timeout <ms>` is an unsigned decimal millisecond count accepted only when enqueuing. An omitted timeout adds no deadline and waits for the next claim boundary; `0` interrupts immediately. `pop` withdraws the newest pending entry of that role. `remove` withdraws one matching pending entry by ID; claimed entries cannot be withdrawn.
+
+```text
+/inject
+/inject list
+/inject user "Run the tests after this answer."
+/inject system "Keep the final summary concise."
+/inject user --timeout 5000 "Summarize only the changed files."
+/inject system --timeout 0 "Stop before the next tool and report status."
+/inject to exec-123
+/inject to exec-123 list
+/inject to exec-123 user "Check the error path too."
+/inject to exec-123 system --timeout 1500 "Wrap up after this tool settles."
+/inject pop user
+/inject remove inj-123
+```
+
+Each live execution owns two independent FIFO queues, system before user, claimed together after the model response and all ordered tools settle, even after a final answer. Deadlines interrupt only the current iteration after retained work settles. Pending entries are process-local and never checkpointed; closure fails undelivered entries explicitly. See [agent runtime](/configuration/agent-runtime#turn-injection-queue) for ordering, timeouts, scope, and provider projection.
+
+The TUI pins the latest three pending root user entries and total count to the bottom of the message area without moving the scroll anchor. Pending entries are not echoed as committed messages; committed root user input appears once. With an empty draft, `Ctrl+P` restores the latest pending root user entry into the editor; a non-empty draft is not overwritten.
+
 ## Interrupts and shutdown
 
 In the plain line-oriented CLI, `Ctrl+C` sends `SIGINT`: if a turn is running in the focused session, the CLI cancels that turn and stays open; if idle, the interrupt requests a graceful shutdown instead.
@@ -490,6 +520,7 @@ The default bindings are:
 | `Enter` | Submit the current input. |
 | `Shift+Enter` | Insert a newline (`newline`); defaults to `Enter` if `submit` is set to something other than `enter` or `return`. |
 | `Ctrl+C` | `clear_input` clears a non-empty draft first. If the draft is empty, `cancel_turn` cancels the focused session's active turn or requests graceful shutdown when idle. |
+| `Ctrl+P` | `pop_injection`: with an empty draft, withdraw the latest pending root user injection for the focused session into the editor; with a non-empty draft, prompt to clear it first without withdrawing. |
 | `Ctrl+Q` | Request a graceful exit. |
 | `Ctrl+N` | Focus the next known session. |
 | `Up` / `Down` | Navigate input history; while the completion popup is open, move through candidates. |
@@ -506,6 +537,7 @@ submit = "enter"
 newline = "shift+enter"
 clear_input = "ctrl+c"
 cancel_turn = "ctrl+c"
+pop_injection = "ctrl+p"
 next_session = "ctrl+n"
 scroll_up = "pageup"
 scroll_down = "pagedown"
@@ -516,7 +548,7 @@ Key chords support single characters, `f1` through `f12`, arrow keys (`up`, `dow
 
 Add `ctrl`, `alt`, or `shift` modifiers with `+`, for example `ctrl+s` or `alt+left`. The aliases `control`, `option`, and `opt` are also accepted for modifiers.
 
-Keybindings run in two priority tiers: `clear_input` runs first and clears a non-empty draft; `cancel_turn`, `quit`, `submit`, `newline`, `next_session`, `scroll_up`, and `scroll_down` are in the second tier.
+Keybindings run in two priority tiers: `clear_input` runs first and clears a non-empty draft; `cancel_turn`, `quit`, `submit`, `newline`, `pop_injection`, `next_session`, `scroll_up`, and `scroll_down` are in the second tier.
 
 Actions in the same tier must use distinct chords; chords may be shared across tiers. By default, `clear_input` and `cancel_turn` both use `ctrl+c`.
 

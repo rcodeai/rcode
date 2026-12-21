@@ -6,13 +6,14 @@ use async_trait::async_trait;
 use common::{within, Gate, Harness};
 use rcode_agent_runtime::AgentRuntimeConfig;
 use rcode_core::{
-    CheckpointBackend, CheckpointData, CoreError, CoreResult, HookOutcome, ParticipantSnapshot,
-    QuiescePhase, CHECKPOINT_FORMAT_VERSION,
+    BoxFuture, CheckpointBackend, CheckpointData, CoreError, CoreResult, EventReceiver, HookOutcome,
+    ParticipantSnapshot, QuiescePhase, Scope, ScopeFilter, CHECKPOINT_FORMAT_VERSION,
 };
 use rcode_protocol::{
-    hooks, keys, session_metadata_keys, topics, AgentId, CommandContext, CommandRegistry,
-    ContextMode, DialogMessage, SessionId, SessionLease, SessionMeta, SessionStore,
-    TurnCompletionStatus, TurnId,
+    hooks, keys, session_metadata_keys, topics, ActivityCompletedEvent, ActivityStatus, AgentId,
+    CommandContext, CommandFeedback, CommandKind, CommandOutput, CommandRegistry, ContextMode,
+    DialogMessage, LlmRequest, LlmResponse, OperationId, SessionId, SessionLease, SessionMeta,
+    SessionStore, TurnCompletionStatus, TurnId,
 };
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -1775,6 +1776,693 @@ async fn command_kind_controls_operation_completion_ownership() {
             _ = messages.recv() => panic!("one action emitted multiple operation messages"),
             _ = tokio::task::yield_now() => {}
         }
+        harness.stop().await;
+    })
+    .await;
+}
+
+async fn execute_inject_action_with_completion(
+    harness: &Harness,
+    registry: &CommandRegistry,
+    activities: &mut EventReceiver<ActivityCompletedEvent>,
+    context: &CommandContext,
+    input: &str,
+    expected_kind: &str,
+    expected_status: ActivityStatus,
+) -> (CoreResult<CommandOutput>, OperationId) {
+    let (operation, operation_id) = common::operation_context_with_id();
+    let result = common::execute_command_with_operation(
+        &harness.root,
+        registry,
+        Some(operation),
+        context,
+        input,
+    )
+    .await;
+    let activity = activities
+        .recv()
+        .await
+        .expect("injection action activity completion");
+    assert_eq!(activity.payload.operation_id, operation_id, "{input}");
+    assert_eq!(activity.payload.kind, expected_kind, "{input}");
+    assert_eq!(activity.payload.status, expected_status, "{input}");
+    assert_eq!(
+        activity.payload.session_id.as_ref(),
+        context.session_id.as_ref(),
+        "{input}"
+    );
+    (result, operation_id)
+}
+
+fn injection_list_ids(content: &str) -> Vec<String> {
+    content
+        .lines()
+        .filter_map(|line| {
+            let rest = line.strip_prefix("- ")?;
+            rest.split_whitespace().next().map(str::to_string)
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn injection_command_registers_canonical_descriptor_and_classifies_invocations() {
+    within(async {
+        let harness =
+            Harness::start(&AgentRuntimeConfig::default(), |_root, _providers, _tools| {}).await;
+        let registry = harness
+            .root
+            .require_service::<CommandRegistry>()
+            .expect("agent runtime registers the shared command registry");
+        let spec = registry
+            .specs()
+            .into_iter()
+            .find(|spec| spec.name == "/inject")
+            .expect("/inject must be registered");
+        assert_eq!(spec, rcode_command_contract::inject_command_spec());
+
+        for input in [
+            "/inject",
+            "/inject list",
+            "/inject to exec-root",
+            "/inject to exec-root list",
+        ] {
+            let prepared = registry.prepare(input).expect("prepare inject query");
+            assert_eq!(prepared.kind(), CommandKind::Query, "{input}");
+            assert_eq!(prepared.feedback(), CommandFeedback::Direct, "{input}");
+        }
+        for input in [
+            "/inject user hello",
+            "/inject system \"hold on\" --timeout 250",
+            "/inject --timeout 0 user immediate",
+            "/inject pop user",
+            "/inject to exec-child pop system",
+            "/inject remove pending-7",
+            "/inject to exec-child remove pending-7",
+        ] {
+            let prepared = registry.prepare(input).expect("prepare inject action");
+            assert_eq!(prepared.kind(), CommandKind::Action, "{input}");
+            assert_eq!(prepared.feedback(), CommandFeedback::Direct, "{input}");
+        }
+        for input in [
+            "/inject pop",
+            "/inject user",
+            "/inject list extra",
+            "/inject remove",
+            "/inject user hello --timeout",
+            "/inject user hello --timeout 1 --timeout 2",
+            "/inject unknown",
+            "/inject to exec-root system",
+        ] {
+            assert!(registry.prepare(input).is_err(), "{input}");
+        }
+        harness.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn injection_command_queries_require_focused_live_target_without_raw_ids() {
+    within(async {
+        let harness =
+            Harness::start(&AgentRuntimeConfig::default(), |_root, _providers, _tools| {}).await;
+        let registry = harness
+            .root
+            .require_service::<CommandRegistry>()
+            .expect("agent runtime registers the shared command registry");
+        let session = harness.create_session().await;
+        let context = command_context(&session.session_id);
+        let mut activities = harness.subscribe(&topics::ACTIVITY_COMPLETED);
+        let mut messages = harness.subscribe(&topics::OPERATION_MESSAGE);
+
+        let no_focus = common::execute_command(
+            &registry,
+            &harness.root,
+            &CommandContext::default(),
+            "/inject",
+        )
+        .await
+        .expect("inject query returns direct output");
+        assert!(no_focus.is_error);
+        assert_eq!(no_focus.content, "no session is focused");
+
+        let no_target =
+            common::execute_command(&registry, &harness.root, &context, "/inject list")
+                .await
+                .expect("inject query returns direct output");
+        assert!(no_target.is_error);
+        assert_eq!(no_target.content, "no live execution matches the target");
+        assert!(!no_target.content.contains(&session.session_id.0));
+
+        let explicit_missing = common::execute_command(
+            &registry,
+            &harness.root,
+            &context,
+            "/inject to missing-exec list",
+        )
+        .await
+        .expect("inject query returns direct output");
+        assert!(explicit_missing.is_error);
+        assert_eq!(
+            explicit_missing.content,
+            "no live execution matches the target"
+        );
+        assert!(!explicit_missing.content.contains("missing-exec"));
+
+        tokio::select! {
+            biased;
+            _ = activities.recv() => panic!("injection query emitted activity completion"),
+            _ = messages.recv() => panic!("injection query emitted operation message"),
+            _ = tokio::task::yield_now() => {}
+        }
+        harness.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn injection_command_actions_validate_blank_text_and_timeouts_without_raw_text() {
+    within(async {
+        let harness =
+            Harness::start(&AgentRuntimeConfig::default(), |_root, _providers, _tools| {}).await;
+        let registry = harness
+            .root
+            .require_service::<CommandRegistry>()
+            .expect("agent runtime registers the shared command registry");
+        let session = harness.create_session().await;
+        let context = command_context(&session.session_id);
+        let mut activities = harness.subscribe(&topics::ACTIVITY_COMPLETED);
+        let mut messages = harness.subscribe(&topics::OPERATION_MESSAGE);
+        let blank = "injection text must not be blank";
+        let invalid_timeout =
+            "invalid timeout; expected a nonnegative decimal millisecond count";
+        let no_target = "no live execution matches the target";
+
+        for (input, expected) in [
+            (r#"/inject user """#, blank),
+            (r#"/inject system "   ""#, blank),
+            (r#"/inject user hello --timeout "-1""#, invalid_timeout),
+            (r#"/inject user hello --timeout "+5""#, invalid_timeout),
+            (r#"/inject user hello --timeout "1.5""#, invalid_timeout),
+            (r#"/inject user hello --timeout "0x10""#, invalid_timeout),
+            (r#"/inject user hello --timeout """#, invalid_timeout),
+            (
+                r#"/inject user hello --timeout "18446744073709551616""#,
+                invalid_timeout,
+            ),
+            (r#"/inject user hello --timeout " 5""#, invalid_timeout),
+        ] {
+            let (result, _) = execute_inject_action_with_completion(
+                &harness,
+                &registry,
+                &mut activities,
+                &context,
+                input,
+                "turn.injection.enqueue",
+                ActivityStatus::Failed,
+            )
+            .await;
+            let output = result.expect("domain validation returns a direct error output");
+            assert!(output.is_error, "{input}");
+            assert_eq!(output.content, expected, "{input}");
+            assert!(!output.content.contains("hello"), "{input}");
+        }
+
+        for input in [
+            r#"/inject user hello --timeout 0"#,
+            r#"/inject system "ok" --timeout "18446744073709551615""#,
+        ] {
+            let (result, _) = execute_inject_action_with_completion(
+                &harness,
+                &registry,
+                &mut activities,
+                &context,
+                input,
+                "turn.injection.enqueue",
+                ActivityStatus::Failed,
+            )
+            .await;
+            let output = result.expect("missing target returns a direct error output");
+            assert!(output.is_error, "{input}");
+            assert_eq!(output.content, no_target, "{input}");
+        }
+
+        let (result, _) = execute_inject_action_with_completion(
+            &harness,
+            &registry,
+            &mut activities,
+            &CommandContext::default(),
+            "/inject user hello",
+            "turn.injection.enqueue",
+            ActivityStatus::Failed,
+        )
+        .await;
+        let output = result.expect("unfocused action returns a direct error output");
+        assert!(output.is_error);
+        assert_eq!(output.content, "no session is focused");
+
+        tokio::select! {
+            biased;
+            _ = messages.recv() => panic!("injection action emitted operation message"),
+            _ = activities.recv() => panic!("injection action emitted duplicate completion"),
+            _ = tokio::task::yield_now() => {}
+        }
+        harness.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn injection_command_manages_live_execution_queue_with_visible_ids() {
+    within(async {
+        let config = AgentRuntimeConfig {
+            default_provider: "fake".to_string(),
+            ..AgentRuntimeConfig::default()
+        };
+        let entered = Gate::new();
+        let release = Gate::new();
+        let responder: common::Respond = Arc::new({
+            let entered = entered.clone();
+            let release = release.clone();
+            move |_scope: Scope, _request: LlmRequest, _index: usize| -> BoxFuture<
+                'static,
+                CoreResult<LlmResponse>,
+            > {
+                let entered = entered.clone();
+                let release = release.clone();
+                Box::pin(async move {
+                    entered.open();
+                    release.wait().await;
+                    Ok(common::text_response("blocked turn complete"))
+                })
+            }
+        });
+        let provider = common::FakeProvider::new("fake", responder);
+        let harness = Harness::start(&config, |_root, providers, _tools| {
+            providers.declare_provider(common::as_provider(Arc::clone(&provider)));
+        })
+        .await;
+        let session = harness.create_session().await;
+        let registry = harness
+            .root
+            .require_service::<CommandRegistry>()
+            .expect("agent runtime registers the shared command registry");
+        let context = command_context(&session.session_id);
+
+        let (turn_operation, _turn_operation_id) = common::operation_context_with_id();
+        let active_controller = Arc::clone(&harness.controller);
+        let active_session = session.session_id.clone();
+        let active_task = tokio::spawn(async move {
+            active_controller
+                .submit_turn_and_wait(
+                    turn_operation,
+                    &active_session,
+                    TurnId::new("inject-command-live-turn"),
+                    "blocked turn input".to_string(),
+                    "test".to_string(),
+                )
+                .await
+        });
+        entered.wait().await;
+        let root_agent = AgentId::new(format!("{}.agent-0", session.session_id.0));
+        let target = loop {
+            let targets = harness
+                .controller
+                .list_injection_targets(&session.session_id)
+                .await
+                .expect("list live injection targets");
+            if let Some(target) = targets
+                .into_iter()
+                .find(|target| target.agent_id == root_agent)
+            {
+                break target;
+            }
+            tokio::task::yield_now().await;
+        };
+        let mut activities = harness.subscribe(&topics::ACTIVITY_COMPLETED);
+        let mut messages = harness.subscribe(&topics::OPERATION_MESSAGE);
+
+        let (output, _) = execute_inject_action_with_completion(
+            &harness,
+            &registry,
+            &mut activities,
+            &context,
+            r#"/inject system "hold on" --timeout 600000"#,
+            "turn.injection.enqueue",
+            ActivityStatus::Succeeded,
+        )
+        .await;
+        let output = output.expect("enqueue system injection");
+        assert!(!output.is_error);
+        assert!(output.content.contains("queued injection"));
+        assert!(output.content.contains("as system"));
+        assert!(output.content.contains("600000"));
+
+        let (output, _) = execute_inject_action_with_completion(
+            &harness,
+            &registry,
+            &mut activities,
+            &context,
+            r#"/inject user "hello user""#,
+            "turn.injection.enqueue",
+            ActivityStatus::Succeeded,
+        )
+        .await;
+        let output = output.expect("enqueue user injection");
+        assert!(!output.is_error);
+        assert!(output.content.contains("queued injection"));
+        assert!(output.content.contains("as user"));
+
+        let listed = common::execute_command(&registry, &harness.root, &context, "/inject list")
+            .await
+            .expect("list pending injections");
+        assert!(!listed.is_error);
+        assert!(listed.content.starts_with("pending injections: 2"));
+        let system_position = listed.content.find("hold on").expect("system text listed");
+        let user_position = listed
+            .content
+            .find("hello user")
+            .expect("user text listed");
+        assert!(system_position < user_position);
+        let ids = injection_list_ids(&listed.content);
+        assert_eq!(ids.len(), 2);
+        let system_id = ids[0].clone();
+        let user_id = ids[1].clone();
+        assert!(listed
+            .content
+            .contains(&format!("- {system_id} [system, timeout 600000 ms]: hold on")));
+        assert!(listed
+            .content
+            .contains(&format!("- {user_id} [user]: hello user")));
+
+        let (output, _) = execute_inject_action_with_completion(
+            &harness,
+            &registry,
+            &mut activities,
+            &context,
+            "/inject pop user",
+            "turn.injection.pop",
+            ActivityStatus::Succeeded,
+        )
+        .await;
+        let output = output.expect("pop newest user injection");
+        assert!(!output.is_error);
+        assert!(output.content.contains("withdrew injection"));
+        assert!(output.content.contains(&user_id));
+        assert!(!output.content.contains("hello user"));
+
+        let listed = common::execute_command(&registry, &harness.root, &context, "/inject list")
+            .await
+            .expect("list after pop");
+        assert!(!listed.is_error);
+        assert!(listed.content.starts_with("pending injections: 1"));
+        assert!(listed.content.contains(&system_id));
+        assert!(!listed.content.contains("hello user"));
+
+        let (output, _) = execute_inject_action_with_completion(
+            &harness,
+            &registry,
+            &mut activities,
+            &context,
+            &format!("/inject remove {system_id}"),
+            "turn.injection.remove",
+            ActivityStatus::Succeeded,
+        )
+        .await;
+        let output = output.expect("remove pending system injection");
+        assert!(!output.is_error);
+        assert!(output.content.contains("withdrew injection"));
+        assert!(output.content.contains(&system_id));
+
+        let listed = common::execute_command(&registry, &harness.root, &context, "/inject list")
+            .await
+            .expect("list after remove");
+        assert!(!listed.is_error);
+        assert_eq!(listed.content, "no pending injections");
+        assert!(injection_list_ids(&listed.content).is_empty());
+
+        let (output, _) = execute_inject_action_with_completion(
+            &harness,
+            &registry,
+            &mut activities,
+            &context,
+            "/inject remove missing-entry-id",
+            "turn.injection.remove",
+            ActivityStatus::NoOp,
+        )
+        .await;
+        let output = output.expect("removing an absent pending entry");
+        assert!(!output.is_error);
+        assert_eq!(output.content, "no pending injection matches that id");
+        assert!(!output.content.contains("missing-entry-id"));
+
+        let (output, _) = execute_inject_action_with_completion(
+            &harness,
+            &registry,
+            &mut activities,
+            &context,
+            "/inject pop user",
+            "turn.injection.pop",
+            ActivityStatus::NoOp,
+        )
+        .await;
+        let output = output.expect("popping an empty user queue");
+        assert!(!output.is_error);
+        assert_eq!(output.content, "no pending user injection to withdraw");
+
+        let execution_id = target.execution_id.clone();
+        let (output, _) = execute_inject_action_with_completion(
+            &harness,
+            &registry,
+            &mut activities,
+            &context,
+            &format!("/inject to {execution_id} user \"targeted text\""),
+            "turn.injection.enqueue",
+            ActivityStatus::Succeeded,
+        )
+        .await;
+        let output = output.expect("enqueue targeted injection");
+        assert!(!output.is_error);
+        assert!(output.content.contains("queued injection"));
+
+        let listed = common::execute_command(
+            &registry,
+            &harness.root,
+            &context,
+            &format!("/inject to {execution_id} list"),
+        )
+        .await
+        .expect("list targeted injections");
+        assert!(!listed.is_error);
+        assert!(listed.content.starts_with("pending injections: 1"));
+        assert!(listed.content.contains("targeted text"));
+        let targeted_ids = injection_list_ids(&listed.content);
+        assert_eq!(targeted_ids.len(), 1);
+        let targeted_id = targeted_ids[0].clone();
+
+        let (output, _) = execute_inject_action_with_completion(
+            &harness,
+            &registry,
+            &mut activities,
+            &context,
+            &format!("/inject to {execution_id} remove {targeted_id}"),
+            "turn.injection.remove",
+            ActivityStatus::Succeeded,
+        )
+        .await;
+        let output = output.expect("remove targeted injection");
+        assert!(!output.is_error);
+        assert!(output.content.contains(&targeted_id));
+
+        let listed = common::execute_command(
+            &registry,
+            &harness.root,
+            &context,
+            &format!("/inject to {execution_id} list"),
+        )
+        .await
+        .expect("list after targeted remove");
+        assert!(!listed.is_error);
+        assert_eq!(listed.content, "no pending injections");
+
+        let (output, _) = execute_inject_action_with_completion(
+            &harness,
+            &registry,
+            &mut activities,
+            &context,
+            "/inject to missing-exec pop user",
+            "turn.injection.pop",
+            ActivityStatus::Failed,
+        )
+        .await;
+        let output = output.expect("missing target returns a direct error output");
+        assert!(output.is_error);
+        assert_eq!(output.content, "no live execution matches the target");
+        assert!(!output.content.contains("missing-exec"));
+
+        tokio::select! {
+            biased;
+            _ = messages.recv() => panic!("injection action emitted operation message"),
+            _ = activities.recv() => panic!("injection action emitted extra activity completion"),
+            _ = tokio::task::yield_now() => {}
+        }
+
+        release.open();
+        let completed = active_task
+            .await
+            .expect("blocked turn task join")
+            .expect("blocked turn execution");
+        assert_eq!(completed.outcome.status, TurnCompletionStatus::Completed);
+        harness.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn injection_command_completions_publish_under_the_live_session_scope() {
+    within(async {
+        let config = AgentRuntimeConfig {
+            default_provider: "fake".to_string(),
+            ..AgentRuntimeConfig::default()
+        };
+        let entered = Gate::new();
+        let release = Gate::new();
+        let responder: common::Respond = Arc::new({
+            let entered = entered.clone();
+            let release = release.clone();
+            move |_scope: Scope, _request: LlmRequest, _index: usize| -> BoxFuture<
+                'static,
+                CoreResult<LlmResponse>,
+            > {
+                let entered = entered.clone();
+                let release = release.clone();
+                Box::pin(async move {
+                    entered.open();
+                    release.wait().await;
+                    Ok(common::text_response("blocked turn complete"))
+                })
+            }
+        });
+        let provider = common::FakeProvider::new("fake", responder);
+        let harness = Harness::start(&config, |_root, providers, _tools| {
+            providers.declare_provider(common::as_provider(Arc::clone(&provider)));
+        })
+        .await;
+        let mut created = harness.subscribe(&topics::SESSION_CREATED);
+        let session = harness.create_session().await;
+        let created_event = created.recv().await.expect("session.created event");
+        let session_scope_id = created_event.payload.scope_id;
+        assert_eq!(created_event.scope_id, session_scope_id);
+        assert_ne!(session_scope_id, harness.root.id());
+        let registry = harness
+            .root
+            .require_service::<CommandRegistry>()
+            .expect("agent runtime registers the shared command registry");
+        let context = command_context(&session.session_id);
+        let mut session_activities = harness
+            .root
+            .event_bus()
+            .subscribe(
+                &topics::ACTIVITY_COMPLETED,
+                ScopeFilter::Exact(session_scope_id),
+            )
+            .expect("subscribe exact live session activity completions");
+        let (turn_operation, _turn_operation_id) = common::operation_context_with_id();
+        let active_controller = Arc::clone(&harness.controller);
+        let active_session = session.session_id.clone();
+        let active_task = tokio::spawn(async move {
+            active_controller
+                .submit_turn_and_wait(
+                    turn_operation,
+                    &active_session,
+                    TurnId::new("inject-command-session-scope-turn"),
+                    "blocked turn input".to_string(),
+                    "test".to_string(),
+                )
+                .await
+        });
+        entered.wait().await;
+        let root_agent = AgentId::new(format!("{}.agent-0", session.session_id.0));
+        loop {
+            let targets = harness
+                .controller
+                .list_injection_targets(&session.session_id)
+                .await
+                .expect("list live injection targets");
+            if targets.iter().any(|target| target.agent_id == root_agent) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+
+        let (output, _) = execute_inject_action_with_completion(
+            &harness,
+            &registry,
+            &mut session_activities,
+            &context,
+            r#"/inject system "session scoped""#,
+            "turn.injection.enqueue",
+            ActivityStatus::Succeeded,
+        )
+        .await;
+        let output = output.expect("enqueue session-scoped injection");
+        assert!(!output.is_error);
+
+        let (output, _) = execute_inject_action_with_completion(
+            &harness,
+            &registry,
+            &mut session_activities,
+            &context,
+            r#"/inject user hello --timeout "-1""#,
+            "turn.injection.enqueue",
+            ActivityStatus::Failed,
+        )
+        .await;
+        let output = output.expect("invalid timeout returns direct error");
+        assert!(output.is_error);
+        assert_eq!(
+            output.content,
+            "invalid timeout; expected a nonnegative decimal millisecond count"
+        );
+
+        let (output, _) = execute_inject_action_with_completion(
+            &harness,
+            &registry,
+            &mut session_activities,
+            &context,
+            "/inject to missing-exec pop user",
+            "turn.injection.pop",
+            ActivityStatus::Failed,
+        )
+        .await;
+        let output = output.expect("missing target returns direct error");
+        assert!(output.is_error);
+        assert_eq!(output.content, "no live execution matches the target");
+
+        let (output, _) = execute_inject_action_with_completion(
+            &harness,
+            &registry,
+            &mut session_activities,
+            &context,
+            "/inject pop system",
+            "turn.injection.pop",
+            ActivityStatus::Succeeded,
+        )
+        .await;
+        let output = output.expect("pop session-scoped injection");
+        assert!(!output.is_error);
+        assert!(output.content.contains("withdrew injection"));
+
+        tokio::select! {
+            biased;
+            _ = session_activities.recv() => panic!("injection action emitted extra session-scoped activity"),
+            _ = tokio::task::yield_now() => {}
+        }
+        release.open();
+        let completed = active_task
+            .await
+            .expect("blocked turn task join")
+            .expect("blocked turn execution");
+        assert_eq!(completed.outcome.status, TurnCompletionStatus::Completed);
         harness.stop().await;
     })
     .await;

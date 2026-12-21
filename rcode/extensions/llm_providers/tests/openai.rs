@@ -2502,3 +2502,55 @@ async fn chat_http_failures_include_safe_details_for_all_chat_protocols() {
         }
     }
 }
+
+#[tokio::test]
+async fn injection_chat_preserves_positional_system_marker_and_capability() {
+    let server = MockServer::start(vec![Reply::json(json!({
+        "id": "chatcmpl-injection",
+        "model": "gpt-test",
+        "choices": [{
+            "message": {
+                "role": "assistant",
+                "content": "ok",
+                "tool_calls": [],
+            },
+            "finish_reason": "stop",
+        }],
+        "usage": {"prompt_tokens": 1, "completion_tokens": 1},
+    }))])
+    .await;
+    let env = env();
+    let provider = provider(&server, &env);
+    assert!(provider.positional_system_injection());
+    let scope = Scope::new_root(ConfigDocument::new());
+    let mut injection = DialogMessage::system("injected system instruction", 2);
+    injection.extra.insert(
+        "turn_injection".to_string(),
+        json!({"id": "injection-1", "source_id": "cli"}),
+    );
+    let mut req = request(0);
+    req.messages = vec![
+        DialogMessage::user("read the file", 1),
+        injection,
+        DialogMessage::assistant("prior answer", Vec::new(), 3),
+        DialogMessage::user("follow up", 4),
+    ];
+    provider
+        .complete(&scope, &req)
+        .await
+        .expect("complete positional injection request");
+    let body = server.requests()[0].json();
+    let messages = body["messages"].as_array().expect("Chat messages");
+    assert_eq!(messages[0], json!({"role": "system", "content": "You are rcode."}));
+    assert_eq!(messages[1], json!({"role": "user", "content": "read the file"}));
+    assert_eq!(
+        messages[2],
+        json!({"role": "system", "content": "injected system instruction"})
+    );
+    assert_eq!(
+        messages[3],
+        json!({"role": "assistant", "content": "prior answer"})
+    );
+    assert_eq!(messages[4], json!({"role": "user", "content": "follow up"}));
+    assert!(!body.to_string().contains("turn_injection"));
+}

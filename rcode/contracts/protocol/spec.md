@@ -207,6 +207,9 @@ The `llm.response.chunk` and `llm.response.completed` payloads carry the optiona
 | `TurnStartedEvent` · Wire | `session_id: SessionId`; `agent_id: AgentId`; `turn_id: TurnId`; `config_version: u64`; `operation_id: Option<OperationId>` (omit) |  |
 | `TurnCompletionStatus` (enum) · Wire | `Completed, ShortCircuited, Cancelled, MaxIterationsReached, Failed` | `snake_case` variants. |
 | `TurnCompletedEvent` · Wire | `session_id: SessionId`; `agent_id: AgentId`; `turn_id: TurnId`; `status: TurnCompletionStatus`; `final_content: Option<String>`; `error: Option<String>`; `total_usage: TokenUsage`; `turn_metrics: Option<TurnMetricsView>` (omit); `operation_id: Option<OperationId>` (omit) |  |
+| `TurnInjectionStatus` · Wire | `Opened`, `Queued`, `Interrupting`, `Inserting`, `Inserted`, `Removed`, `Failed`, `Closed` | `snake_case` variants. |
+| `TurnInjectionUpdatedEvent` · Wire | `target: InjectionTarget`; `id: Option<String>` (omit); `source_id: Option<String>` (omit); `status: TurnInjectionStatus` | Entry transitions identify the entry and trusted origin. Open/close identify only the execution. Never include message text. |
+| `UserInjectionCommittedEvent` · Wire | `target: InjectionTarget`; `id: String`; `source_id: String`; `content: String` | Publish once after a successful user injection append, before the next model request. No pending, withdrawn, failed or system content. Deduplicate by target and ID. |
 
 #### Child and mailbox events
 
@@ -277,6 +280,8 @@ The `llm.response.chunk` and `llm.response.completed` payloads carry the optiona
 | `SESSION_TURN_SUBMITTED` | `session.turn.submitted` | `TurnSubmittedEvent` | `Reliable` |
 | `SESSION_TURN_STARTED` | `session.turn.started` | `TurnStartedEvent` | `Broadcast` |
 | `SESSION_TURN_COMPLETED` | `session.turn.completed` | `TurnCompletedEvent` | `Reliable` |
+| `TURN_INJECTION_UPDATED` | `turn.injection.updated` | `TurnInjectionUpdatedEvent` | `Broadcast` |
+| `TURN_INJECTION_USER_COMMITTED` | `turn.injection.user_committed` | `UserInjectionCommittedEvent` | `Reliable` |
 | `AGENT_SUBAGENT_SPAWNED` | `agent.subagent.spawned` | `SubagentSpawnedEvent` | `Reliable` |
 | `AGENT_SUBAGENT_COMPLETED` | `agent.subagent.completed` | `SubagentCompletedEvent` | `Reliable` |
 | `AGENT_MAILBOX_MESSAGE` | `agent.mailbox.message` | `AgentMailboxMessage` | `Reliable` |
@@ -508,6 +513,7 @@ Defines the provider contract and a root-bound registry with permanent plugin-ID
 | :--- | :--- |
 | `id(&self) -> &str` |  |
 | `native_continuation(&self) -> Option<NativeContinuationCapability>` | Synchronous, object-safe; default `None`. |
+| `positional_system_injection(&self) -> bool` | Synchronous, object-safe; default `false`. True preserves injected system messages in place. Otherwise the runtime projects only marked system injections as labelled user notices at the same positions for this candidate. Preserve canonical history, native suffix boundaries and prefix validation; never hoist a notice into the system prompt. |
 | `async complete(&self, scope: &Scope, req: &LlmRequest) -> CoreResult<LlmResponse>` |  |
 | `async stream(&self, scope: &Scope, req: &LlmRequest) -> CoreResult<LlmEventStream>` |  |
 | `async complete_with_cache(&self, scope: &Scope, req: &LlmRequest, cache: &PromptCacheContext) -> CoreResult<LlmPromptCacheResponse>` | Default: delegate to `complete` unchanged, without a candidate. |
@@ -661,6 +667,7 @@ Exclusive, session-scoped lease over the backend's namespace (shared across coop
 | :--- | :--- |
 | `session_id(&self) -> &SessionId` | The single session bound to this lease. |
 | `async append_message(&self, agent_id: &AgentId, message: DialogMessage) -> CoreResult<()>` |  |
+| `async append_message_with_receipt(&self, agent_id: &AgentId, message: DialogMessage) -> CoreResult<MessageAppendReceipt>` | Same serialized commit, including retention. `MessageAppendReceipt.removed_positions: Vec<usize>` lists sorted unique zero-based removals from pre-append history plus the new entry. Default delegates once to `append_message` and reports no removal. Pruning implementations must override. Never infer success after an ambiguous write. |
 | `async load_messages(&self, agent_id: &AgentId) -> CoreResult<Vec<DialogMessage>>` | A missing agent within the leased session yields an empty history. |
 | `async fork_messages(&self, source_agent: &AgentId, target_agent: &AgentId) -> CoreResult<()>` | Copies the exact point-in-time message snapshot from `source_agent` to `target_agent`; a missing `source_agent` yields an empty target snapshot. |
 | `async fork_child_messages(&self, source_agent: &AgentId, target_agent: &AgentId, active_call_ids: Option<Arc<[String]>>) -> CoreResult<()>` | Child-only history snapshot; `None` retains validated complete history, while `Some` identifies the ordered live call batch to exclude from the trailing assistant message. Backward-compatible default: for `None`, load and validate the source before delegating exact `fork_messages` while parent history is paused; `Some` is explicitly unsupported. Any default error leaves the target unchanged. |
@@ -684,6 +691,10 @@ Exclusive, session-scoped lease over the backend's namespace (shared across coop
 | Type | Fields or variants | Rules |
 | :--- | :--- | :--- |
 | `LiveSessionStatus` | `scope_id: ScopeId`; `title: Option<String>`; `created_at_ms: u64`; `busy: bool`; `turn_active: bool`; `primary_model: Option<ModelSpec>`; `background_busy_count: Option<usize>` | Process-local, not durable or cross-source atomic. Fence by `scope_id`; never synthesize title. Busy includes queued work; active requires running root execution. Only valid effective models qualify. Background count excludes target; absent if not requested. |
+| `InjectionTarget` · Wire | `session_id: SessionId`; `agent_id: AgentId`; `execution_id: String` | Fresh opaque execution identity for each root or child run, including retries and resumes. |
+| `InjectionRole` · Wire | `User`, `System` | `snake_case`; ordinary input always uses `user`. |
+| `InjectionRequest` · Wire | `role: InjectionRole`; `content: String`; `timeout_ms: Option<u64>` | Nonblank content. Absent timeout waits indefinitely; zero interrupts immediately. |
+| `PendingInjection` · Wire | `id: String`; `sequence: u64`; `role: InjectionRole`; `content: String`; `timeout_ms: Option<u64>`; `created_at_ms: u64`; `source_id: String` | Runtime-issued ID, execution-local admission sequence, Unix milliseconds and trusted operation source. |
 
 **`SessionController`** (trait, `Send + Sync`)
 
@@ -700,6 +711,12 @@ Exclusive, session-scoped lease over the backend's namespace (shared across coop
 | `async patch_session_model(&self, operation: OperationContext, session_id: &SessionId, patch: SessionModelPatch) -> CoreResult<OperationResult<StoreModelPatchOutcome>>` | Applies only the model-key patch under per-live-incarnation owner serialization. It calls the store's atomic patch, reconciles live metadata from the authoritative post-operation `meta`, and emits `SESSION_METADATA_UPDATED` only when `changed` is true. Agent/runtime, CLI, and RPC callers share this serialization; no external same-ID `SessionLease` may be held. |
 | `async load_turn_status(&self, session_id: &SessionId, record_id: &str, interval_index: Option<u32>) -> CoreResult<Option<TurnMetricsView>>` | Select a frozen interval by zero-based index, latest by default. Prefer exact active snapshots without lease reacquisition; default projects the exact journal row. Legacy rows accept only absent index. |
 | `async cancel_turn(&self, operation: OperationContext, session_id: &SessionId, turn_id: Option<&TurnId>) -> CoreResult<OperationResult<TurnCancelOutcome>>` | Cancels only the active turn (or the specified `turn_id`) within `session_id`, leaving the session alive. Returns admission acceptance without waiting for turn termination. |
+| `async list_injection_targets(&self, session_id: &SessionId) -> CoreResult<Vec<InjectionTarget>>` | Live open targets only. No implicit attach. |
+| `async enqueue_injection(&self, operation: OperationContext, target: &InjectionTarget, request: InjectionRequest) -> CoreResult<OperationResult<PendingInjection>>` | Admit one entry. |
+| `async enqueue_injections(&self, operation: OperationContext, target: &InjectionTarget, requests: Vec<InjectionRequest>) -> CoreResult<OperationResult<Vec<PendingInjection>>>` | Admit a nonempty batch atomically; receipt in request order. |
+| `async list_injections(&self, target: &InjectionTarget) -> CoreResult<Vec<PendingInjection>>` | Pending only, in delivery order. |
+| `async pop_injection(&self, operation: OperationContext, target: &InjectionTarget, role: InjectionRole) -> CoreResult<OperationResult<Option<PendingInjection>>>` | Withdraw the newest pending entry of this role, or return `None`. |
+| `async remove_injection(&self, operation: OperationContext, target: &InjectionTarget, id: &str) -> CoreResult<OperationResult<Option<PendingInjection>>>` | Withdraw the matching pending entry, or return `None`. |
 | `async submit_turn_and_wait(&self, operation: OperationContext, session_id: &SessionId, turn_id: TurnId, input: String, source_frontend: String) -> CoreResult<OperationResult<TurnCompletedEvent>>` | Awaits one accepted job's typed terminal result after its ordered Reliable publications. Event-driven submissions share this work path; close must settle accepted queued jobs once. |
 | `async retry_turn(&self, operation: OperationContext, session_id: &SessionId, turn_id: TurnId, source_frontend: String) -> CoreResult<OperationResult<TurnCompletedEvent>>` | Only an idle live session; never create, attach or queue behind other work. Use the same direct submission correlation, lifecycle, operation and result as `submit_turn_and_wait`, but no new input. Default unsupported. |
 | `async load_session_messages(&self, session_id: &SessionId) -> CoreResult<Vec<DialogMessage>>` | Loads historical dialog messages for the specified session's root agent (`PROTO-API-06`). Default returns an empty vector. |
@@ -709,6 +726,12 @@ Exclusive, session-scoped lease over the backend's namespace (shared across coop
 | `async load_session_replay(&self, session_id: &SessionId, max_child_replies: usize) -> CoreResult<Option<SessionReplay>>` | Optional additive replay read. `None` means unsupported; supported reads preserve ordinary root history even when optional child enumeration/history is unavailable. Default: `Ok(None)`. |
 | `async list_subagents(&self, session_id: &SessionId) -> CoreResult<Option<Vec<SubagentSummary>>>` |  |
 | `async inspect_subagent(&self, session_id: &SessionId, child_agent_id: &AgentId) -> CoreResult<Option<SubagentView>>` |  |
+
+**Live injection (`PROTO-API-06`)**
+
+Each execution owns two independent bounded FIFOs. Atomically admit, inspect, withdraw, claim and close against the exact target. Reject overflow without eviction, invalid batches without partial admission, and stale targets without redirection. Claim both queues together, system FIFO before user FIFO. Claimed entries cannot be withdrawn. The earliest remaining monotonic enqueue deadline interrupts only the current iteration and its descendants; see `AGT-API-04` for settlement.
+
+Pending entries are process-local and never checkpointed. Only committed messages enter history. Explicitly fail undelivered entries on closure. Publish `TURN_INJECTION_UPDATED` under the execution scope as a lifecycle hint, not a snapshot. Use the normal outer operation completion contract for mutations, without `operation.message`. Unsupported controllers return an explicit unsupported error. No transport-specific ACL or client-supplied source.
 
 #### Child execution and replay
 

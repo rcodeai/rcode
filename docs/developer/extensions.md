@@ -325,6 +325,14 @@ Built-in `execute_command` declares `stream`, pushes a bounded `tool` preview, a
 
 See [CLI frontend configuration](/configuration/frontend-cli#tool-presentation) for renderer rules and [daemon tool presentation RPC](/presets/daemon#tool-presentation) for wire fields, reads, and client clipping behavior.
 
+## Turn injection and append receipts
+
+`SessionLease::append_message_with_receipt(&self, agent_id, message) -> CoreResult<MessageAppendReceipt>` performs the same serialized commit and retention as `append_message`. `MessageAppendReceipt.removed_positions` is a sorted, unique list of zero-based removals from the pre-append history plus the appended entry. The default delegates once to `append_message` and reports no removals; pruning stores must override it. Never infer success after an ambiguous write.
+
+A committed live-injected message keeps its requested role and carries `extra.turn_injection = {"id": <string>, "source_id": <string>}`. This reserved marker is canonical provenance, not model content, and must not be serialized to a provider wire. Provider-facing copies may add the internal projection key, which is never persisted or sent on any wire.
+
+Runtime injection writes retain the append receipt with the lease-owned write even when the waiter drops. Reconciliation applies each received removal position, in order, to the exact pre-append history plus the injected message. Reject invalid, duplicate, unsorted, or out-of-range positions, ambiguous outcomes, and unexplained drift; do not infer retention from another extension's configuration or bypass tool-history validation.
+
 ## Shared slash commands
 
 In `init`, obtain the root registry with `scope.get_or_init_service(CommandRegistry::default)` and register a `SharedCommand`. A command's `spec()` declares its canonical `name`, optional `aliases`, required `summary`, `grammar`, and `input_policy` (omitted from JSON at its default). The nonblank `summary` describes the command name and aliases.

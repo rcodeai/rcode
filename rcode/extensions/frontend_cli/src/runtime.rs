@@ -44,6 +44,7 @@ use rcode_protocol::{
     SessionModelPatch, SessionStore, StatusBarUpdatedEvent, ToolPresentation,
     ToolPresentationDetail, ToolPresentationMode, ToolPresentationStatus,
     TurnCompletionStatus, TurnId, TurnStartedEvent, TurnSubmittedEvent,
+    InjectionRequest, InjectionRole, InjectionTarget, PendingInjection,
     SubagentSummary, SubagentView, TOOL_PRESENTATION_DETAIL_MAX_LIMIT,
     TOOL_PRESENTATION_PAGE_MAX_LIMIT,
 };
@@ -91,6 +92,78 @@ struct AnswerScopeContext {
 const RECENT_ERROR_NOTICE_CAPACITY: usize = 64;
 const RECENT_ERROR_NOTICE_MAX_BYTES: usize = 128 * 1024;
 const LIVE_CLOSE_WATERMARK_CAPACITY: usize = 64;
+const RECENT_COMMITTED_INJECTION_CAPACITY: usize = 256;
+
+/// Deterministic root agent identity derived from a session ID (`PROTO-API-01`).
+fn root_agent_id(session_id: &SessionId) -> AgentId {
+    AgentId::new(format!("{}.agent-0", session_id.0))
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct CommittedInjectionKey {
+    session_id: SessionId,
+    agent_id: AgentId,
+    execution_id: String,
+    injection_id: String,
+}
+
+#[derive(Default)]
+struct InjectionIdCache {
+    ids: HashSet<String>,
+    order: VecDeque<String>,
+}
+
+impl InjectionIdCache {
+    fn contains(&self, injection_id: &str) -> bool {
+        self.ids.contains(injection_id)
+    }
+
+    fn insert_bounded(&mut self, injection_id: String) {
+        if !self.ids.insert(injection_id.clone()) {
+            return;
+        }
+        self.order.push_back(injection_id);
+        while self.order.len() > RECENT_COMMITTED_INJECTION_CAPACITY {
+            if let Some(expired) = self.order.pop_front() {
+                self.ids.remove(&expired);
+            }
+        }
+    }
+}
+
+enum OrdinaryPromptRoute {
+    LiveRoot(InjectionTarget),
+    Idle,
+    Unavailable,
+}
+
+#[derive(Clone, Copy)]
+enum RejectedPromptRecovery {
+    DraftRestored,
+    ProcessRecall,
+}
+
+impl RejectedPromptRecovery {
+    fn feedback(self) -> &'static str {
+        match self {
+            Self::DraftRestored => "draft restored",
+            Self::ProcessRecall => "input retained for process recall",
+        }
+    }
+}
+
+fn durable_user_injection_id(message: &rcode_protocol::DialogMessage) -> Option<&str> {
+    if message.role != rcode_protocol::Role::User {
+        return None;
+    }
+    let id = message
+        .extra
+        .get("turn_injection")?
+        .as_object()?
+        .get("id")?
+        .as_str()?;
+    (!id.is_empty()).then_some(id)
+}
 
 #[cfg(feature = "tui")]
 const MAX_OUTSTANDING_ANSWER_OUTPUTS: usize = 256;
@@ -490,6 +563,7 @@ enum Step {
     Input(CoreResult<Option<InputEvent>>),
     ModelCatalogChanged,
     ToolAnimationTick,
+    InjectionRefreshTick,
     #[cfg(feature = "tui")]
     SummaryHydration(Option<SummaryHydrationResult>),
     #[cfg(feature = "tui")]
@@ -1085,6 +1159,15 @@ pub(crate) struct Ui {
     #[cfg(feature = "tui")]
     settled_turn_footer_record_order: VecDeque<FooterRecordKey>,
     live_session_scopes: HashMap<SessionId, LiveSessionScope>,
+    /// Last focused session for which an injection snapshot was supplied to the surface.
+    injection_view_session: Option<SessionId>,
+    injection_view_dirty: bool,
+    injection_view_has_targets: bool,
+    injection_updated_lag_seen: u64,
+    recent_committed_injections: HashSet<CommittedInjectionKey>,
+    recent_committed_injection_order: VecDeque<CommittedInjectionKey>,
+    reconciled_injection_ids: HashMap<SessionId, InjectionIdCache>,
+    deferred_history_replay: HashSet<SessionId>,
     /// Temporary TUI-local `/thinking` choice; `None` follows the effective configuration.
     #[cfg(feature = "tui")]
     thinking_override: Option<bool>,
@@ -1366,6 +1449,14 @@ impl Ui {
             settled_turn_footer_record_order: VecDeque::new(),
             live_session_scopes: HashMap::new(),
             session_event_floor: HashMap::new(),
+            injection_view_session: None,
+            injection_view_dirty: false,
+            injection_view_has_targets: false,
+            injection_updated_lag_seen: 0,
+            recent_committed_injections: HashSet::new(),
+            recent_committed_injection_order: VecDeque::new(),
+            reconciled_injection_ids: HashMap::new(),
+            deferred_history_replay: HashSet::new(),
             session_turn_submission_fences: HashMap::new(),
             unbound_turn_agents: HashMap::new(),
             child_agents: HashMap::new(),
@@ -1447,12 +1538,19 @@ impl Ui {
         #[cfg(feature = "tui")]
         self.record_focus_change().await?;
         self.sync()?;
+        self.refresh_injection_view_if_needed().await?;
         self.show_prompt().await?;
         let mut ingress_open = !self.control.is_latched();
 
         loop {
             let accepts_input = ingress_open
                 && (self.focused_is_idle() || self.surface.accepts_input_while_busy());
+            let injection_refresh_active = !self.focused_is_idle()
+                || self.injection_view_has_targets
+                || !self.deferred_history_replay.is_empty();
+            let injection_refresh_tick = async move {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            };
             #[cfg(feature = "tui")]
             let tool_animation_tick = {
                 let deadline = self.tool_animation_deadline();
@@ -1539,6 +1637,9 @@ impl Ui {
                 },
                 _ = subagent_recheck => Step::SubagentRecheck,
                 _ = tool_animation_tick => Step::ToolAnimationTick,
+                _ = injection_refresh_tick, if injection_refresh_active => {
+                    Step::InjectionRefreshTick
+                }
                 event = self.events.next() => Step::Event(event),
                 outcome = self.retry_completions.recv(), if retry_worker_active => {
                     Step::RetryCompleted(outcome)
@@ -1642,6 +1743,12 @@ impl Ui {
                 Step::ToolAnimationTick => {
                     #[cfg(feature = "tui")]
                     self.tick_tool_animation()?;
+                }
+                Step::InjectionRefreshTick => {
+                    if self.refresh_injection_view_if_needed().await? {
+                        self.sync()?;
+                    }
+                    self.retry_deferred_history_replays().await?;
                 }
             }
         }
@@ -1769,6 +1876,42 @@ impl Ui {
         Ok(())
     }
 
+    async fn history_replay_should_defer(&mut self, session_id: &SessionId) -> bool {
+        if !self.surface.isolates_session_transcripts()
+            || self.seeded_history.contains(session_id)
+        {
+            return false;
+        }
+        let local_busy = {
+            let state = lock(&self.state);
+            state.busy.contains(session_id) || state.active_turns.contains_key(session_id)
+        };
+        let local_active_turn = lock(&self.state).active_turns.contains_key(session_id);
+        if let Some(controller) = self.scope.service::<dyn SessionController>() {
+            match controller.read_live_session_status(session_id, false).await {
+                Ok(Some(status)) => {
+                    let owner_busy = status.busy || status.turn_active;
+                    let mut state = lock(&self.state);
+                    if owner_busy {
+                        state.busy.insert(session_id.clone());
+                    } else if !state.active_turns.contains_key(session_id) {
+                        state.busy.remove(session_id);
+                    }
+                    return owner_busy || local_active_turn;
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::debug!(
+                        %error,
+                        session = %session_id.0,
+                        "live session status unavailable while deciding replay deferral"
+                    );
+                }
+            }
+        }
+        local_busy
+    }
+
     async fn seed_session_history(&mut self, session_id: &SessionId) -> CoreResult<()> {
         if self.surface.isolates_session_transcripts()
             && !self.seeded_history.contains(session_id)
@@ -1784,7 +1927,8 @@ impl Ui {
                     }
                     None => None,
                 };
-                if let Some(replay) = replay {
+                if let Some(mut replay) = replay {
+                    self.reconcile_session_replay(session_id, &mut replay);
                     let record_ids = self.surface.seed_session_replay(session_id, replay).await?;
                     if !record_ids.is_empty() {
                         if let Some(controller) = controller.as_ref() {
@@ -1822,10 +1966,11 @@ impl Ui {
                         }
                     }
                 } else {
-                    let messages = match controller.as_ref() {
+                    let mut messages = match controller.as_ref() {
                         Some(controller) => controller.load_session_messages(session_id).await?,
                         None => Vec::new(),
                     };
+                    self.reconcile_replay_messages(session_id, &mut messages);
                     self.surface.seed_session_history(session_id, &messages).await?;
                 }
                 self.hydrate_active_replayed_tool_intervals(session_id)
@@ -1833,17 +1978,72 @@ impl Ui {
                 self.seeded_history.insert(session_id.clone());
                 return Ok(());
             }
-            let messages = match controller {
+            let mut messages = match controller {
                 Some(controller) => controller.load_session_messages(session_id).await?,
                 None => Vec::new(),
             };
+            self.reconcile_replay_messages(session_id, &mut messages);
             self.surface.seed_session_history(session_id, &messages).await?;
             self.seeded_history.insert(session_id.clone());
         }
         Ok(())
     }
 
+    async fn retry_deferred_history_replays(&mut self) -> CoreResult<()> {
+        if self.deferred_history_replay.is_empty() {
+            return Ok(());
+        }
+        let deferred = self
+            .deferred_history_replay
+            .iter()
+            .cloned()
+            .collect::<Vec<_>>();
+        let mut changed = false;
+        for session_id in deferred {
+            if self.seeded_history.contains(&session_id) {
+                self.deferred_history_replay.remove(&session_id);
+                continue;
+            }
+            if self.history_replay_should_defer(&session_id).await {
+                continue;
+            }
+            self.deferred_history_replay.remove(&session_id);
+            match self.seed_session_history(&session_id).await {
+                Ok(()) => {
+                    #[cfg(feature = "tui")]
+                    {
+                        let _ = self.refresh_tool_summaries(&session_id).await;
+                        let _ = self.set_preferred_session_directory(&session_id, true);
+                    }
+                    changed = true;
+                }
+                Err(error) => {
+                    tracing::debug!(
+                        %error,
+                        session = %session_id.0,
+                        "unable to seed deferred session history"
+                    );
+                    self.deferred_history_replay.insert(session_id);
+                }
+            }
+        }
+        if changed {
+            self.sync()?;
+        }
+        Ok(())
+    }
+
     async fn seed_and_commit_focus(&mut self, session_id: &SessionId) -> CoreResult<()> {
+        if self.history_replay_should_defer(session_id).await {
+            self.deferred_history_replay.insert(session_id.clone());
+            let preference_changed = self.set_preferred_session_directory(session_id, true);
+            let focus_changed = self.commit_focus(Some(session_id.clone()))?;
+            if preference_changed && !focus_changed {
+                self.sync()?;
+            }
+            return Ok(());
+        }
+        self.deferred_history_replay.remove(session_id);
         self.seed_session_history(session_id).await?;
         #[cfg(feature = "tui")]
         let tool_summaries_changed = self.refresh_tool_summaries(session_id).await;
@@ -2960,6 +3160,226 @@ impl Ui {
         self.surface.sync(&view)
     }
 
+    fn note_injection_update_lag(&mut self) {
+        let lag = self.events.turn_injection_updated_lagged();
+        if lag != self.injection_updated_lag_seen {
+            self.injection_updated_lag_seen = lag;
+            self.injection_view_dirty = true;
+        }
+    }
+
+    /// Refreshes the surface's focused injection view from the authoritative live target and
+    /// pending list after focus changes, lifecycle invalidations, or broadcast lag.
+    async fn refresh_injection_view_if_needed(&mut self) -> CoreResult<bool> {
+        self.note_injection_update_lag();
+        let focused = lock(&self.state).focused.clone();
+        if !self.injection_view_dirty && self.injection_view_session == focused {
+            return Ok(false);
+        }
+        let Some(session_id) = focused else {
+            if let Some(previous) = self.injection_view_session.take() {
+                self.surface.set_injection_view(&previous, &[], &[]);
+            }
+            self.injection_view_dirty = false;
+            self.injection_view_has_targets = false;
+            return Ok(true);
+        };
+        let Some(controller) = self.scope.service::<dyn SessionController>() else {
+            self.surface.set_injection_view(&session_id, &[], &[]);
+            self.injection_view_session = Some(session_id);
+            self.injection_view_dirty = false;
+            self.injection_view_has_targets = false;
+            return Ok(true);
+        };
+        let targets = match controller.list_injection_targets(&session_id).await {
+            Ok(targets) => targets,
+            Err(error) => {
+                tracing::debug!(
+                    %error,
+                    session_id = %session_id.0,
+                    "unable to list live injection targets"
+                );
+                Vec::new()
+            }
+        };
+        let root_agent = root_agent_id(&session_id);
+        let root_target = targets
+            .iter()
+            .find(|target| target.session_id == session_id && target.agent_id == root_agent);
+        let pending_users: Vec<PendingInjection> = match root_target {
+            Some(target) => match controller.list_injections(target).await {
+                Ok(entries) => entries
+                    .into_iter()
+                    .filter(|entry| entry.role == InjectionRole::User)
+                    .collect::<Vec<_>>(),
+                Err(error) => {
+                    tracing::debug!(
+                        %error,
+                        session_id = %session_id.0,
+                        "unable to list pending injections"
+                    );
+                    Vec::new()
+                }
+            },
+            None => Vec::new(),
+        };
+        if lock(&self.state).focused.as_ref() != Some(&session_id) {
+            self.injection_view_dirty = true;
+            return Ok(false);
+        }
+        self.injection_view_has_targets = !targets.is_empty() || !pending_users.is_empty();
+        self.surface
+            .set_injection_view(&session_id, &targets, &pending_users);
+        self.injection_view_session = Some(session_id);
+        self.injection_view_dirty = false;
+        Ok(true)
+    }
+
+    fn accept_root_injection_target(
+        &self,
+        event_id: u64,
+        scope_id: ScopeId,
+        scope_lineage: &[ScopeId],
+        target: &InjectionTarget,
+    ) -> bool {
+        if target.agent_id != root_agent_id(&target.session_id) {
+            return false;
+        }
+        let session_id = &target.session_id;
+        let known = self.is_known_session(session_id)
+            || self.live_session_scopes.contains_key(session_id)
+            || lock(&self.state).focused.as_ref() == Some(session_id);
+        if !known
+            || self.stored_only_sessions.contains(session_id)
+            || self.deleted_sessions.contains_key(session_id)
+            || self
+                .session_event_floor
+                .get(session_id)
+                .is_some_and(|floor| event_id <= *floor)
+        {
+            return false;
+        }
+        let root_scope_id = self.scope.lineage().first().copied();
+        if scope_lineage.first().copied() != root_scope_id
+            || scope_lineage.last().copied() != Some(scope_id)
+        {
+            return false;
+        }
+        if let Some(live) = self.live_session_scopes.get(session_id) {
+            if !scope_lineage.contains(&live.scope_id) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn remember_committed_injection(&mut self, key: CommittedInjectionKey) -> bool {
+        if !self.recent_committed_injections.insert(key.clone()) {
+            return false;
+        }
+        self.recent_committed_injection_order.push_back(key);
+        while self.recent_committed_injection_order.len() > RECENT_COMMITTED_INJECTION_CAPACITY {
+            if let Some(expired) = self.recent_committed_injection_order.pop_front() {
+                self.recent_committed_injections.remove(&expired);
+            }
+        }
+        true
+    }
+
+    fn remember_reconciled_injection_id(&mut self, session_id: &SessionId, injection_id: String) {
+        self.reconciled_injection_ids
+            .entry(session_id.clone())
+            .or_default()
+            .insert_bounded(injection_id);
+    }
+
+    fn reconciled_injection_seen(&self, session_id: &SessionId, injection_id: &str) -> bool {
+        self.reconciled_injection_ids
+            .get(session_id)
+            .is_some_and(|cache| cache.contains(injection_id))
+    }
+
+    fn reconcile_replay_messages(
+        &mut self,
+        session_id: &SessionId,
+        messages: &mut Vec<rcode_protocol::DialogMessage>,
+    ) -> HashMap<usize, usize> {
+        let mut kept = Vec::with_capacity(messages.len());
+        let mut old_to_new = HashMap::with_capacity(messages.len());
+        for (old_index, message) in std::mem::take(messages).into_iter().enumerate() {
+            if let Some(injection_id) = durable_user_injection_id(&message).map(str::to_string) {
+                if self.reconciled_injection_seen(session_id, &injection_id) {
+                    continue;
+                }
+                self.remember_reconciled_injection_id(session_id, injection_id);
+            }
+            old_to_new.insert(old_index, kept.len());
+            kept.push(message);
+        }
+        *messages = kept;
+        old_to_new
+    }
+
+    #[cfg(feature = "tui")]
+    fn reconcile_session_replay(
+        &mut self,
+        session_id: &SessionId,
+        replay: &mut rcode_protocol::SessionReplay,
+    ) {
+        let index_map = self.reconcile_replay_messages(session_id, &mut replay.root_messages);
+        if !replay.tool_results.is_empty() {
+            let previous = std::mem::take(&mut replay.tool_results);
+            replay.tool_results = previous
+                .into_iter()
+                .filter_map(|(old_index, markdown)| {
+                    index_map
+                        .get(&old_index)
+                        .map(|new_index| (*new_index, markdown))
+                })
+                .collect();
+        }
+    }
+
+    async fn display_committed_injection(
+        &mut self,
+        session_id: &SessionId,
+        content: &str,
+    ) -> CoreResult<()> {
+        if self.surface.isolates_session_transcripts() {
+            let mut payload = FrontendOutputHookPayload {
+                session_id: Some(session_id.clone()),
+                content: content.to_string(),
+                is_stream_chunk: false,
+            };
+            if let Err(error) = self
+                .scope
+                .hooks()
+                .trigger(&hooks::FRONTEND_ON_OUTPUT_DISPLAY, &self.scope, &mut payload)
+                .await
+            {
+                tracing::warn!(%error, "frontend.on_output_display hook failed");
+            }
+            if payload.content.is_empty() {
+                return Ok(());
+            }
+            let destination = payload.session_id.unwrap_or_else(|| session_id.clone());
+            self.surface.committed_injection(&destination, &payload.content);
+            return Ok(());
+        }
+        if !self.is_focused(session_id) {
+            return Ok(());
+        }
+        self.render_content(
+            OutputKind::Content,
+            Some(session_id.clone()),
+            content.to_string(),
+            false,
+            false,
+        )
+        .await?;
+        Ok(())
+    }
+
     fn focused_is_idle(&self) -> bool {
         let state = lock(&self.state);
         match state.focused.as_ref() {
@@ -3134,6 +3554,15 @@ impl Ui {
         self.recent_error_notices.retain(|notice| {
             &notice.identity.0 != session_id && notice.destination.as_ref() != Some(session_id)
         });
+        self.recent_committed_injections
+            .retain(|key| &key.session_id != session_id);
+        self.recent_committed_injection_order
+            .retain(|key| &key.session_id != session_id);
+        self.reconciled_injection_ids.remove(session_id);
+        self.deferred_history_replay.remove(session_id);
+        if self.injection_view_session.as_ref() == Some(session_id) {
+            self.injection_view_dirty = true;
+        }
         #[cfg(feature = "tui")]
         {
             self.answer_output_handle_order
@@ -3508,6 +3937,11 @@ impl Ui {
         };
         match controller.read_live_session_status(session_id, false).await {
             Ok(Some(status)) => {
+                if status.busy || status.turn_active {
+                    lock(&self.state)
+                        .busy
+                        .insert(session_id.clone());
+                }
                 self.bind_live_session_scope(session_id, status.scope_id, generation_fence)
                     .await?;
             }
@@ -5164,7 +5598,74 @@ impl Ui {
                     .await?;
                 // Signal the run loop to restore the prompt once the focused session is idle
                 // (CLI-ACC-02).
+                if focused {
+                    self.injection_view_dirty = true;
+                }
                 Ok(focused)
+            }
+            BusEvent::TurnInjectionUpdated(payload) => {
+                let session_id = &payload.target.session_id;
+                if !self.is_focused(session_id) {
+                    return Ok(false);
+                }
+                let root_scope_id = self.scope.lineage().first().copied();
+                if scope_lineage.first().copied() != root_scope_id
+                    || scope_lineage.last().copied() != Some(scope_id)
+                {
+                    return Ok(false);
+                }
+                if self.deleted_sessions.contains_key(session_id)
+                    || self
+                        .session_event_floor
+                        .get(session_id)
+                        .is_some_and(|floor| event_id <= *floor)
+                {
+                    return Ok(false);
+                }
+                if let Some(live) = self.live_session_scopes.get(session_id) {
+                    if !scope_lineage.contains(&live.scope_id) {
+                        return Ok(false);
+                    }
+                }
+                self.injection_view_dirty = true;
+                self.refresh_injection_view_if_needed().await?;
+                Ok(false)
+            }
+            BusEvent::UserInjectionCommitted(payload) => {
+                if !self.accept_root_injection_target(
+                    event_id,
+                    scope_id,
+                    &scope_lineage,
+                    &payload.target,
+                ) {
+                    return Ok(false);
+                }
+                let session_id = payload.target.session_id.clone();
+                let focused = self.is_focused(&session_id);
+                let visible =
+                    focused || self.surface.isolates_session_transcripts();
+                if visible {
+                    let key = CommittedInjectionKey {
+                        session_id: session_id.clone(),
+                        agent_id: payload.target.agent_id.clone(),
+                        execution_id: payload.target.execution_id.clone(),
+                        injection_id: payload.id.clone(),
+                    };
+                    if !self.remember_committed_injection(key) {
+                        return Ok(false);
+                    }
+                    if !self.reconciled_injection_seen(&session_id, &payload.id) {
+                        self.remember_reconciled_injection_id(&session_id, payload.id.clone());
+                        let content = payload.content.clone();
+                        self.display_committed_injection(&session_id, &content)
+                            .await?;
+                    }
+                }
+                if focused {
+                    self.injection_view_dirty = true;
+                    self.refresh_injection_view_if_needed().await?;
+                }
+                Ok(false)
             }
             BusEvent::SessionMetadataUpdated(meta) => {
                 let session_id = meta.session_id.clone();
@@ -5230,6 +5731,9 @@ impl Ui {
                         .and_then(|handoff| handoff.permit.take())
                 };
                 drop(released_permit);
+                if self.is_focused(&payload.session_id) {
+                    self.injection_view_dirty = true;
+                }
                 Ok(false)
             }
             BusEvent::StatusBarUpdated { payload, scope_id: status_scope_id } => {
@@ -5732,10 +6236,15 @@ impl Ui {
                 self.refresh_live_session_count();
             }
         }
-        if wrote && !self.focused_stream_open() && self.focused_is_idle() {
+        if wrote
+            && !self.focused_stream_open()
+            && self.focused_is_idle()
+            && self.pending_focus_operation.is_none()
+        {
             self.show_prompt_when_owner_ready().await?;
         }
         if !activity_completed {
+            self.refresh_injection_view_if_needed().await?;
             self.sync()?;
         }
         Ok(())
@@ -5859,12 +6368,17 @@ impl Ui {
                 Ok(LineOutcome::Continue)
             }
             InputEvent::Interrupt => self.handle_interrupt().await,
+            InputEvent::InjectLine { target, content } => {
+                self.handle_injected_line(target, &content).await
+            }
+            InputEvent::PopInjection(target) => self.handle_pop_injection(target).await,
         }?;
         #[cfg(feature = "tui")]
         {
             self.configure_local_state().await?;
             self.record_focus_change().await?;
         }
+        self.refresh_injection_view_if_needed().await?;
         Ok(outcome)
     }
 
@@ -6010,6 +6524,9 @@ impl Ui {
                 self.show_prompt_when_owner_ready().await?;
             }
             return Ok(LineOutcome::Continue);
+        }
+        if crate::surface::submitted_line_is_ordinary(line) {
+            return self.handle_ordinary_prompt(line, trimmed).await;
         }
         let command_name = classify_command_name(line);
         if command_name.is_some() {
@@ -6197,6 +6714,303 @@ impl Ui {
         }
     }
 
+    async fn handle_ordinary_prompt(
+        &mut self,
+        line: &str,
+        trimmed: &str,
+    ) -> CoreResult<LineOutcome> {
+        self.discard_pending_confirmation();
+        let focused = lock(&self.state).focused.clone();
+        match self.resolve_ordinary_prompt_route().await {
+            OrdinaryPromptRoute::LiveRoot(target) => {
+                self.enqueue_ordinary_injection(line, trimmed, &target, focused.as_ref())
+                    .await
+            }
+            OrdinaryPromptRoute::Idle => {
+                self.record_prompt_history(line);
+                self.echo_ordinary_prompt(line)?;
+                self.submit_prompt(trimmed.to_string()).await?;
+                Ok(LineOutcome::Continue)
+            }
+            OrdinaryPromptRoute::Unavailable => {
+                let recovery = self.recover_rejected_prompt(focused.as_ref(), line);
+                self.notice(&format!(
+                    "a turn is already running; wait for it to finish; {}",
+                    recovery.feedback()
+                ))
+                .await?;
+                Ok(LineOutcome::Continue)
+            }
+        }
+    }
+
+    async fn handle_injected_line(
+        &mut self,
+        target: Option<InjectionTarget>,
+        content: &str,
+    ) -> CoreResult<LineOutcome> {
+        self.discard_pending_confirmation();
+        let trimmed = content.trim();
+        if trimmed.is_empty() {
+            return Ok(LineOutcome::Continue);
+        }
+        let focused = lock(&self.state).focused.clone();
+        let Some(target) = target else {
+            let recovery = self.recover_rejected_prompt(focused.as_ref(), content);
+            self.notice(&format!(
+                "a turn is already running; wait for it to finish; {}",
+                recovery.feedback()
+            ))
+            .await?;
+            return Ok(LineOutcome::Continue);
+        };
+        if focused.as_ref() != Some(&target.session_id)
+            || target.agent_id != root_agent_id(&target.session_id)
+        {
+            self.retain_rejected_prompt_in_recall(content);
+            self.notice(
+                "input was not queued because the focused turn changed; input retained for process recall",
+            )
+            .await?;
+            return Ok(LineOutcome::Continue);
+        }
+        self.enqueue_ordinary_injection(
+            content,
+            trimmed,
+            &target,
+            Some(&target.session_id),
+        )
+        .await
+    }
+
+    async fn enqueue_ordinary_injection(
+        &mut self,
+        line: &str,
+        trimmed: &str,
+        target: &InjectionTarget,
+        expected_focus: Option<&SessionId>,
+    ) -> CoreResult<LineOutcome> {
+        let Some(controller) = self.scope.service::<dyn SessionController>() else {
+            let recovery = self.recover_rejected_prompt(expected_focus, line);
+            self.notice(&format!(
+                "session controller unavailable; {}",
+                recovery.feedback()
+            ))
+            .await?;
+            return Ok(LineOutcome::Continue);
+        };
+        let operation_id = self.issue_operation_id()?;
+        let Some(permit) = self.control.try_admit() else {
+            let recovery = self.recover_rejected_prompt(expected_focus, line);
+            self.notice(&format!(
+                "input admission is closed; {}",
+                recovery.feedback()
+            ))
+            .await?;
+            return Ok(LineOutcome::Continue);
+        };
+        self.active_operations.insert(operation_id.clone());
+        let operation =
+            OperationContext::new(operation_id.clone()).with_source(self.operation_source);
+        let request = InjectionRequest {
+            role: InjectionRole::User,
+            content: trimmed.to_string(),
+            timeout_ms: None,
+        };
+        let future = controller.enqueue_injection(operation, target, request);
+        let result = match self.await_with_events(future).await {
+            Ok(result) => result,
+            Err(error) => Err(error),
+        };
+        self.active_operations.remove(&operation_id);
+        drop(permit);
+        match result {
+            Ok(_) => {
+                self.record_prompt_history(line);
+                self.injection_view_dirty = true;
+                self.refresh_injection_view_if_needed().await?;
+                self.sync()?;
+                Ok(LineOutcome::Continue)
+            }
+            Err(error) => {
+                let recovery = self.recover_rejected_prompt(expected_focus, line);
+                self.notice(&format!(
+                    "failed to queue input against the active turn: {error}; {}",
+                    recovery.feedback()
+                ))
+                .await?;
+                Ok(LineOutcome::Continue)
+            }
+        }
+    }
+
+    async fn resolve_ordinary_prompt_route(&mut self) -> OrdinaryPromptRoute {
+        let focused = lock(&self.state).focused.clone();
+        let Some(session_id) = focused else {
+            return OrdinaryPromptRoute::Idle;
+        };
+        let local_idle = self.focused_is_idle();
+        let Some(controller) = self.scope.service::<dyn SessionController>() else {
+            return if local_idle {
+                OrdinaryPromptRoute::Idle
+            } else {
+                OrdinaryPromptRoute::Unavailable
+            };
+        };
+        let root_agent = root_agent_id(&session_id);
+        let targets = match controller.list_injection_targets(&session_id).await {
+            Ok(targets) => targets,
+            Err(error) => {
+                tracing::debug!(
+                    %error,
+                    session_id = %session_id.0,
+                    "unable to list live injection targets"
+                );
+                Vec::new()
+            }
+        };
+        if let Some(target) = targets
+            .into_iter()
+            .find(|target| target.session_id == session_id && target.agent_id == root_agent)
+        {
+            return OrdinaryPromptRoute::LiveRoot(target);
+        }
+        if !local_idle {
+            return OrdinaryPromptRoute::Unavailable;
+        }
+        match self.owner_prompt_readiness(&session_id).await {
+            OwnerPromptReadiness::Ready => OrdinaryPromptRoute::Idle,
+            OwnerPromptReadiness::Busy => OrdinaryPromptRoute::Unavailable,
+        }
+    }
+
+    fn record_prompt_history(&mut self, line: &str) {
+        let history_policy = crate::commands::history_policy(line, &self.command_view);
+        if history_policy == CommandHistory::None {
+            return;
+        }
+        if let Some(_permit) = self.control.try_admit() {
+            let mut state = lock(&self.state);
+            let eligibility = match history_policy {
+                CommandHistory::Persistent if state.history_path.is_none() => {
+                    CommandHistory::Process
+                }
+                eligibility => eligibility,
+            };
+            state.history.push(line, eligibility);
+        }
+    }
+
+    fn echo_ordinary_prompt(&mut self, line: &str) -> CoreResult<()> {
+        #[cfg(feature = "tui")]
+        if rcode_protocol::command_input_policy(line, self.command_view.specs()).echo {
+            self.surface
+                .echo_submitted(line)
+                .map_err(|error| CoreError::External {
+                    extension: "frontend_cli".to_string(),
+                    message: error.to_string(),
+                })?;
+        }
+        #[cfg(not(feature = "tui"))]
+        let _ = line;
+        Ok(())
+    }
+
+    fn retain_rejected_prompt_in_recall(&mut self, line: &str) {
+        lock(&self.state)
+            .history
+            .push(line, CommandHistory::Process);
+    }
+
+    fn recover_rejected_prompt(
+        &mut self,
+        expected_focus: Option<&SessionId>,
+        line: &str,
+    ) -> RejectedPromptRecovery {
+        if self.surface.isolates_session_transcripts()
+            && lock(&self.state).focused.as_ref() == expected_focus
+        {
+            self.surface.restore_injection_draft(line.to_string());
+            RejectedPromptRecovery::DraftRestored
+        } else {
+            self.retain_rejected_prompt_in_recall(line);
+            RejectedPromptRecovery::ProcessRecall
+        }
+    }
+
+    async fn handle_pop_injection(
+        &mut self,
+        target: Option<InjectionTarget>,
+    ) -> CoreResult<LineOutcome> {
+        let Some(target) = target else {
+            self.notice("no pending injected input to withdraw").await?;
+            return Ok(LineOutcome::Continue);
+        };
+        let session_id = target.session_id.clone();
+        let focused = lock(&self.state).focused.clone();
+        if focused.as_ref() != Some(&session_id)
+            || target.agent_id != root_agent_id(&session_id)
+        {
+            self.notice("no pending injected input to withdraw").await?;
+            return Ok(LineOutcome::Continue);
+        }
+        let Some(controller) = self.scope.service::<dyn SessionController>() else {
+            self.notice("no pending injected input to withdraw").await?;
+            return Ok(LineOutcome::Continue);
+        };
+        let operation_id = self.issue_operation_id()?;
+        let Some(permit) = self.control.try_admit() else {
+            self.notice("input admission is closed").await?;
+            return Ok(LineOutcome::Continue);
+        };
+        self.active_operations.insert(operation_id.clone());
+        let operation =
+            OperationContext::new(operation_id.clone()).with_source(self.operation_source);
+        let future = controller.pop_injection(operation, &target, InjectionRole::User);
+        let result = match self.await_with_events(future).await {
+            Ok(result) => result,
+            Err(error) => Err(error),
+        };
+        self.active_operations.remove(&operation_id);
+        drop(permit);
+        if lock(&self.state).focused.as_ref() != Some(&session_id) {
+            self.injection_view_dirty = true;
+            self.refresh_injection_view_if_needed().await?;
+            match result {
+                Ok(result) if result.outcome.is_some() => {
+                    self.notice("withdrawn input was not restored because focus changed")
+                        .await?;
+                }
+                Err(error) => {
+                    self.notice(&format!("failed to withdraw injected input: {error}"))
+                        .await?;
+                }
+                Ok(_) => {}
+            }
+            return Ok(LineOutcome::Continue);
+        }
+        match result {
+            Ok(result) => {
+                self.injection_view_dirty = true;
+                self.refresh_injection_view_if_needed().await?;
+                match result.outcome {
+                    Some(entry) => {
+                        self.surface.restore_injection_draft(entry.content);
+                        self.sync()?;
+                    }
+                    None => {
+                        self.notice("no pending injected input to withdraw").await?;
+                    }
+                }
+            }
+            Err(error) => {
+                self.notice(&format!("failed to withdraw injected input: {error}"))
+                    .await?;
+            }
+        }
+        Ok(LineOutcome::Continue)
+    }
+
     fn cli_command_kind(invocation: &CommandInvocation) -> CommandKind {
         match invocation.command_name.as_str() {
             "/help" => CommandKind::Query,
@@ -6268,6 +7082,7 @@ impl Ui {
             }
         }
         if !activity_completed {
+            self.refresh_injection_view_if_needed().await?;
             self.sync()?;
         }
         Ok(())
@@ -7358,9 +8173,14 @@ impl Ui {
         if activity_completed {
             return Ok(());
         }
-        if wrote && !self.focused_stream_open() && self.focused_is_idle() {
+        if wrote
+            && !self.focused_stream_open()
+            && self.focused_is_idle()
+            && self.pending_focus_operation.is_none()
+        {
             self.show_prompt_when_owner_ready().await?;
         }
+        self.refresh_injection_view_if_needed().await?;
         self.sync()
     }
 
@@ -7627,6 +8447,10 @@ impl Ui {
     async fn drain_operation_boundary(&mut self) -> CoreResult<()> {
         loop {
             if let Some(event) = self.events.try_next_lifecycle().await? {
+                self.handle_lifecycle_event_during_command(event).await?;
+                continue;
+            }
+            if let Some(event) = self.events.try_next_injection_committed().await {
                 self.handle_lifecycle_event_during_command(event).await?;
                 continue;
             }

@@ -225,6 +225,14 @@ keybinding_field!(
 );
 #[cfg(feature = "tui")]
 keybinding_field!(
+    FIELD_KEYBINDING_POP_INJECTION,
+    PATH_KEYBINDING_POP_INJECTION,
+    KEYBINDING_POP_INJECTION_DEFAULT,
+    KEYBINDING_POP_INJECTION_FINAL,
+    "pop_injection"
+);
+#[cfg(feature = "tui")]
+keybinding_field!(
     FIELD_KEYBINDING_NEXT_SESSION,
     PATH_KEYBINDING_NEXT_SESSION,
     KEYBINDING_NEXT_SESSION_DEFAULT,
@@ -265,6 +273,11 @@ const KEYBINDING_CLEAR_INPUT_PRESENTATION: PresentationKey = PresentationKey::ne
 const KEYBINDING_CANCEL_TURN_PRESENTATION: PresentationKey = PresentationKey::new(
     "frontend.cli.keybindings.cancel_turn",
     PATH_KEYBINDING_CANCEL_TURN,
+);
+#[cfg(feature = "tui")]
+const KEYBINDING_POP_INJECTION_PRESENTATION: PresentationKey = PresentationKey::new(
+    "frontend.cli.keybindings.pop_injection",
+    PATH_KEYBINDING_POP_INJECTION,
 );
 #[cfg(feature = "tui")]
 const KEYBINDING_NEXT_SESSION_PRESENTATION: PresentationKey = PresentationKey::new(
@@ -382,6 +395,7 @@ impl CliBindings {
                     newline: (*cli.get(&KEYBINDING_NEWLINE_FINAL)?).clone(),
                     clear_input: (*cli.get(&KEYBINDING_CLEAR_INPUT_FINAL)?).clone(),
                     cancel_turn: (*cli.get(&KEYBINDING_CANCEL_TURN_FINAL)?).clone(),
+                    pop_injection: (*cli.get(&KEYBINDING_POP_INJECTION_FINAL)?).clone(),
                     next_session: (*cli.get(&KEYBINDING_NEXT_SESSION_FINAL)?).clone(),
                     scroll_up: (*cli.get(&KEYBINDING_SCROLL_UP_FINAL)?).clone(),
                     scroll_down: (*cli.get(&KEYBINDING_SCROLL_DOWN_FINAL)?).clone(),
@@ -539,6 +553,15 @@ fn cli_declaration() -> OwnerDeclaration {
                 PATH_KEYBINDING_CANCEL_TURN,
                 KEYBINDING_CANCEL_TURN_DEFAULT.id(),
                 KEYBINDING_CANCEL_TURN_FINAL.id(),
+                FieldNull::TreatAsAbsent,
+                safe,
+                ordinary,
+            ),
+            declared_field(
+                FIELD_KEYBINDING_POP_INJECTION,
+                PATH_KEYBINDING_POP_INJECTION,
+                KEYBINDING_POP_INJECTION_DEFAULT.id(),
+                KEYBINDING_POP_INJECTION_FINAL.id(),
                 FieldNull::TreatAsAbsent,
                 safe,
                 ordinary,
@@ -1011,6 +1034,15 @@ declare_keybinding_facts!(
 );
 #[cfg(feature = "tui")]
 declare_keybinding_facts!(
+    default_keybinding_pop_injection,
+    final_keybinding_pop_injection,
+    KEYBINDING_POP_INJECTION_DEFAULT,
+    FIELD_KEYBINDING_POP_INJECTION,
+    "frontend.cli.keybindings.pop_injection",
+    pop_injection
+);
+#[cfg(feature = "tui")]
+declare_keybinding_facts!(
     default_keybinding_next_session,
     final_keybinding_next_session,
     KEYBINDING_NEXT_SESSION_DEFAULT,
@@ -1262,6 +1294,15 @@ fn register_cli_facts(
         register_fact_pair!(
             owner,
             context,
+            KEYBINDING_POP_INJECTION_DEFAULT,
+            KEYBINDING_POP_INJECTION_FINAL,
+            FIELD_KEYBINDING_POP_INJECTION,
+            default_keybinding_pop_injection,
+            final_keybinding_pop_injection
+        );
+        register_fact_pair!(
+            owner,
+            context,
             KEYBINDING_NEXT_SESSION_DEFAULT,
             KEYBINDING_NEXT_SESSION_FINAL,
             FIELD_KEYBINDING_NEXT_SESSION,
@@ -1481,6 +1522,15 @@ fn register_cli_presentations(owner: &OwnerRegistration) -> CoreResult<()> {
             KEYBINDING_CANCEL_TURN_DEFAULT,
             KEYBINDING_CANCEL_TURN_FINAL,
             FIELD_KEYBINDING_CANCEL_TURN
+        );
+        register_presentation!(
+            owner,
+            KEYBINDING_POP_INJECTION_PRESENTATION,
+            "restore the latest pending user message into an empty draft",
+            InputSyntax::String,
+            KEYBINDING_POP_INJECTION_DEFAULT,
+            KEYBINDING_POP_INJECTION_FINAL,
+            FIELD_KEYBINDING_POP_INJECTION
         );
         register_presentation!(
             owner,
@@ -1867,6 +1917,8 @@ fn present_keybindings(
         register_presentation_row(payload, owner, key, &KEYBINDING_CLEAR_INPUT_DEFAULT, &KEYBINDING_CLEAR_INPUT_FINAL, PATH_KEYBINDING_CLEAR_INPUT, render_string)?;
     } else if key == KEYBINDING_CANCEL_TURN_PRESENTATION {
         register_presentation_row(payload, owner, key, &KEYBINDING_CANCEL_TURN_DEFAULT, &KEYBINDING_CANCEL_TURN_FINAL, PATH_KEYBINDING_CANCEL_TURN, render_string)?;
+    } else if key == KEYBINDING_POP_INJECTION_PRESENTATION {
+        register_presentation_row(payload, owner, key, &KEYBINDING_POP_INJECTION_DEFAULT, &KEYBINDING_POP_INJECTION_FINAL, PATH_KEYBINDING_POP_INJECTION, render_string)?;
     } else if key == KEYBINDING_NEXT_SESSION_PRESENTATION {
         register_presentation_row(payload, owner, key, &KEYBINDING_NEXT_SESSION_DEFAULT, &KEYBINDING_NEXT_SESSION_FINAL, PATH_KEYBINDING_NEXT_SESSION, render_string)?;
     } else if key == KEYBINDING_SCROLL_UP_PRESENTATION {

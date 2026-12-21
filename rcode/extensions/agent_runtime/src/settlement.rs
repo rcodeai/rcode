@@ -1,16 +1,18 @@
 //! Root-owned continuation and cancellation settlement for tool-call batches.
 
 use crate::execution_metrics::{ExecutionMetrics, EXECUTION_METRICS};
+use crate::injection::AppendCommitGuard;
 use crate::lease::SESSION_LEASE;
 use crate::recovery::RecoveryExecution;
 use crate::tool_presentation::ToolPresentationLive;
 use crate::util::{lock_or_recover, now_ms};
 use futures_util::FutureExt;
 use rcode_core::{CoreError, CoreResult, Scope, ScopeId};
+use rcode_protocol::topics;
 use rcode_protocol::{
-    AgentId, AgentRecoveryPhase, AgentRetryBlockReason, DialogMessage, OperationMessage,
+    AgentId, AgentRecoveryPhase, AgentRetryBlockReason, DialogMessage, OperationMessage, Role,
     SessionLease, ToolCallRequest, ToolCallResult, ToolPresentation, ToolPresentationOwner,
-    ToolPresentationStatus, TurnCompletionStatus,
+    ToolPresentationStatus, TurnCompletionStatus, UserInjectionCommittedEvent,
 };
 use std::collections::VecDeque;
 use std::future::Future;
@@ -220,6 +222,50 @@ impl SettlementRegistry {
                     Arc::clone(lease),
                     agent_id.clone(),
                     message,
+                )),
+                failure: None,
+            }),
+            polling: AtomicBool::new(false),
+            wakeup: Notify::new(),
+        });
+        lock_or_recover(&self.appends).push(Arc::clone(&entry));
+        let result = drive_append(&entry).await;
+        if result.is_ok() {
+            self.remove_append(&entry);
+        }
+        result
+    }
+
+    /// Retains one claimed live-injection history append and transfers its commit outcome guard
+    /// into the registry-owned write future.
+    ///
+    /// The caller receives success only from the actual write result; dropping the caller future
+    /// leaves the retained write to finish or drop its guard (reporting `Failed`) independently.
+    pub(crate) async fn append_injection(
+        &self,
+        scope: &Scope,
+        agent_id: &AgentId,
+        lease: &Arc<dyn SessionLease>,
+        message: DialogMessage,
+        commit_guard: AppendCommitGuard,
+    ) -> CoreResult<()> {
+        let recovery = crate::recovery::RecoveryExecution::from_scope(scope).or_else(|| {
+            scope
+                .get_inherited(&crate::recovery::RECOVERY_EXECUTION)
+                .ok()
+                .flatten()
+        });
+        let entry = Arc::new(StandaloneAppendEntry {
+            agent_id: agent_id.clone(),
+            scope_lineage: scope.lineage(),
+            state: Mutex::new(AppendState {
+                write: Some(append_owned_injection(
+                    scope.clone(),
+                    recovery,
+                    Arc::clone(lease),
+                    agent_id.clone(),
+                    message,
+                    commit_guard,
                 )),
                 failure: None,
             }),
@@ -983,6 +1029,164 @@ fn append_owned(
     Box::pin(async move { lease.append_message(&agent_id, message).await })
 }
 
+fn append_owned_injection(
+    scope: Scope,
+    recovery: Option<crate::recovery::RecoveryExecution>,
+    lease: Arc<dyn SessionLease>,
+    agent_id: AgentId,
+    message: DialogMessage,
+    commit_guard: AppendCommitGuard,
+) -> AppendFuture {
+    Box::pin(async move {
+        let injection_id = commit_guard.id().to_string();
+        let committed_event = user_injection_committed_event(&commit_guard, &message);
+        let fallback_message = recovery.is_none().then(|| message.clone());
+        let receipt = match lease.append_message_with_receipt(&agent_id, message).await {
+            Ok(receipt) => receipt,
+            Err(error) => {
+                commit_guard.finish(false);
+                return Err(error);
+            }
+        };
+        if let Some(recovery) = recovery {
+            let outcome = match recovery
+                .record_injection_append_receipt_outcome(&injection_id, receipt)
+                .await
+            {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    commit_guard.finish(false);
+                    return Err(error);
+                }
+            };
+            if outcome == crate::recovery::InjectionAppendOutcome::Pruned {
+                commit_guard.finish(false);
+                return Err(injection_pruned_error());
+            }
+            let delivery =
+                PendingInjectionDelivery::new(scope, commit_guard, committed_event);
+            let deliveries = recovery
+                .stage_injection_delivery(&injection_id, delivery)
+                .await?;
+            for delivery in deliveries {
+                delivery.commit().await;
+            }
+            return Ok(());
+        }
+        if !receipt.removed_positions.is_empty() {
+            let history = match lease.load_messages(&agent_id).await {
+                Ok(history) => history,
+                Err(error) => {
+                    commit_guard.finish(false);
+                    return Err(error);
+                }
+            };
+            let retained = fallback_message
+                .as_ref()
+                .map(|message| {
+                    let marker = crate::recovery::message_injection_id(message);
+                    history.iter().any(|candidate| match marker {
+                        Some(id) => crate::recovery::message_injection_id(candidate) == Some(id),
+                        None => candidate == message,
+                    })
+                })
+                .unwrap_or(false);
+            if !retained {
+                commit_guard.finish(false);
+                return Err(injection_pruned_error());
+            }
+        }
+        if let Some(event) = committed_event {
+            publish_user_injection_committed(&scope, event).await;
+        }
+        commit_guard.finish(true);
+        Ok(())
+    })
+}
+
+fn injection_pruned_error() -> CoreError {
+    CoreError::Config(
+        "agent runtime: injection append retention removed an injected message".to_string(),
+    )
+}
+
+/// One committed injection notification retained until the complete claim commits.
+///
+/// Dropping before `commit` fails the queue guard without publishing user content.
+pub(crate) struct PendingInjectionDelivery {
+    scope: Scope,
+    guard: Option<AppendCommitGuard>,
+    committed_event: Option<UserInjectionCommittedEvent>,
+}
+
+impl PendingInjectionDelivery {
+    pub(crate) fn new(
+        scope: Scope,
+        guard: AppendCommitGuard,
+        committed_event: Option<UserInjectionCommittedEvent>,
+    ) -> Self {
+        Self {
+            scope,
+            guard: Some(guard),
+            committed_event,
+        }
+    }
+
+    pub(crate) async fn commit(mut self) {
+        if let Some(event) = self.committed_event.take() {
+            publish_user_injection_committed(&self.scope, event).await;
+        }
+        if let Some(guard) = self.guard.take() {
+            guard.finish(true);
+        }
+    }
+
+    pub(crate) fn fail(mut self) {
+        if let Some(guard) = self.guard.take() {
+            guard.finish(false);
+        }
+    }
+}
+
+impl Drop for PendingInjectionDelivery {
+    fn drop(&mut self) {
+        if let Some(guard) = self.guard.take() {
+            guard.finish(false);
+        }
+    }
+}
+
+fn user_injection_committed_event(
+    commit_guard: &AppendCommitGuard,
+    message: &DialogMessage,
+) -> Option<UserInjectionCommittedEvent> {
+    if message.role != Role::User {
+        return None;
+    }
+    Some(UserInjectionCommittedEvent {
+        target: commit_guard.target().clone(),
+        id: commit_guard.id().to_string(),
+        source_id: commit_guard.source_id().to_string(),
+        content: message.content.clone(),
+    })
+}
+
+async fn publish_user_injection_committed(scope: &Scope, event: UserInjectionCommittedEvent) {
+    if let Err(error) = scope
+        .event_bus()
+        .publish(
+            &topics::TURN_INJECTION_USER_COMMITTED,
+            scope,
+            crate::SOURCE,
+            None,
+            event,
+        )
+        .await
+    {
+        tracing::warn!(%error, "failed to publish committed user injection");
+    }
+}
+
 async fn publish_pending_presentations(entry: &Arc<ToolBatchEntry>) {
     loop {
         let next = {
@@ -1220,22 +1424,27 @@ enum DriveNext {
 async fn drive_append(entry: &Arc<StandaloneAppendEntry>) -> CoreResult<()> {
     let _poller = acquire_poller(&entry.polling, &entry.wakeup).await;
     std::future::poll_fn(|cx| {
-        let mut state = lock_or_recover(&entry.state);
-        if let Some(message) = &state.failure {
-            return Poll::Ready(Err(previous_append_error(message)));
-        }
-        let result = match state.write.as_mut() {
-            Some(write) => write.as_mut().poll(cx),
-            None => return Poll::Ready(Ok(())),
-        };
-        match result {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(Ok(())) => {
-                state.write = None;
-                Poll::Ready(Ok(()))
+        let mut write = {
+            let mut state = lock_or_recover(&entry.state);
+            if let Some(message) = &state.failure {
+                return Poll::Ready(Err(previous_append_error(message)));
             }
+            match state.write.take() {
+                Some(write) => write,
+                None => return Poll::Ready(Ok(())),
+            }
+        };
+        // Poll the retained write outside the entry lock so commit-outcome resolution and
+        // reliable event publication never run while holding runtime state.
+        match write.as_mut().poll(cx) {
+            Poll::Pending => {
+                let mut state = lock_or_recover(&entry.state);
+                state.write = Some(write);
+                Poll::Pending
+            }
+            Poll::Ready(Ok(())) => Poll::Ready(Ok(())),
             Poll::Ready(Err(error)) => {
-                state.write = None;
+                let mut state = lock_or_recover(&entry.state);
                 state.failure = Some(error.to_string());
                 Poll::Ready(Err(error))
             }
@@ -1401,7 +1610,10 @@ mod tests {
     use super::*;
     use futures_util::FutureExt;
     use rcode_core::{ConfigDocument, ScopeFilter};
-    use rcode_protocol::{topics, SessionId, TurnId, TurnMetricsRecord};
+    use rcode_protocol::{
+        topics, InjectionRequest, InjectionRole, InjectionTarget, SessionId, TurnId,
+        TurnInjectionStatus, TurnMetricsRecord,
+    };
     use std::sync::Mutex as StdMutex;
 
     struct TestLease {
@@ -1825,5 +2037,790 @@ mod tests {
             "abandoned notices settle once"
         );
         drop(live);
+    }
+
+    struct GatedAppendLease {
+        session_id: SessionId,
+        release: tokio::sync::Semaphore,
+        messages: StdMutex<Vec<DialogMessage>>,
+        removed_positions: Vec<usize>,
+        receipt_plan: Option<StdMutex<std::collections::VecDeque<Vec<usize>>>>,
+    }
+
+    impl GatedAppendLease {
+        async fn commit_message(
+            &self,
+            message: DialogMessage,
+        ) -> CoreResult<rcode_protocol::MessageAppendReceipt> {
+            let _permit = self.release.acquire().await.map_err(|_| CoreError::External {
+                extension: "test".to_string(),
+                message: "gated append closed".to_string(),
+            })?;
+            let removed_positions = match &self.receipt_plan {
+                Some(plan) => plan.lock().unwrap().pop_front().unwrap_or_default(),
+                None => self.removed_positions.clone(),
+            };
+            let mut messages = self.messages.lock().unwrap();
+            messages.push(message);
+            for &position in removed_positions.iter().rev() {
+                messages.remove(position);
+            }
+            Ok(rcode_protocol::MessageAppendReceipt {
+                removed_positions,
+            })
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl SessionLease for GatedAppendLease {
+        fn session_id(&self) -> &SessionId {
+            &self.session_id
+        }
+
+        async fn append_message(
+            &self,
+            _agent_id: &AgentId,
+            message: DialogMessage,
+        ) -> CoreResult<()> {
+            self.commit_message(message).await?;
+            Ok(())
+        }
+
+        async fn append_message_with_receipt(
+            &self,
+            _agent_id: &AgentId,
+            message: DialogMessage,
+        ) -> CoreResult<rcode_protocol::MessageAppendReceipt> {
+            self.commit_message(message).await
+        }
+
+        async fn load_messages(&self, _agent_id: &AgentId) -> CoreResult<Vec<DialogMessage>> {
+            Ok(self.messages.lock().unwrap().clone())
+        }
+
+        async fn fork_messages(
+            &self,
+            _source_agent: &AgentId,
+            _target_agent: &AgentId,
+        ) -> CoreResult<()> {
+            Err(CoreError::Config("unsupported".to_string()))
+        }
+
+        async fn release(&self) -> CoreResult<()> {
+            Ok(())
+        }
+    }
+
+    struct FailingAppendLease {
+        session_id: SessionId,
+    }
+
+    #[async_trait::async_trait]
+    impl SessionLease for FailingAppendLease {
+        fn session_id(&self) -> &SessionId {
+            &self.session_id
+        }
+
+        async fn append_message(
+            &self,
+            _agent_id: &AgentId,
+            _message: DialogMessage,
+        ) -> CoreResult<()> {
+            Err(CoreError::External {
+                extension: "test".to_string(),
+                message: "append failed".to_string(),
+            })
+        }
+
+        async fn load_messages(&self, _agent_id: &AgentId) -> CoreResult<Vec<DialogMessage>> {
+            Ok(Vec::new())
+        }
+
+        async fn fork_messages(
+            &self,
+            _source_agent: &AgentId,
+            _target_agent: &AgentId,
+        ) -> CoreResult<()> {
+            Err(CoreError::Config("unsupported".to_string()))
+        }
+
+        async fn release(&self) -> CoreResult<()> {
+            Ok(())
+        }
+    }
+
+    fn injection_target(session_id: &SessionId, agent_id: &AgentId) -> InjectionTarget {
+        InjectionTarget {
+            session_id: session_id.clone(),
+            agent_id: agent_id.clone(),
+            execution_id: "injection-execution".to_string(),
+        }
+    }
+
+    fn claim_one_injection(
+        queue: &Arc<crate::injection::InjectionQueue>,
+        role: InjectionRole,
+        content: &str,
+    ) -> crate::injection::AppendCommitGuard {
+        queue
+            .enqueue(
+                InjectionRequest {
+                    role,
+                    content: content.to_string(),
+                    timeout_ms: None,
+                },
+                "source".to_string(),
+            )
+            .expect("enqueue injection");
+        let crate::injection::ClaimOutcome::Claimed(entries) =
+            queue.claim_or_close(false).expect("claim injection")
+        else {
+            panic!("expected a claimed injection");
+        };
+        assert_eq!(entries.len(), 1);
+        queue.begin_append(&entries[0].id).expect("begin append")
+    }
+
+    fn drain_injection_statuses(
+        receiver: &mut rcode_core::EventReceiver<rcode_protocol::TurnInjectionUpdatedEvent>,
+    ) -> Vec<TurnInjectionStatus> {
+        let mut statuses = Vec::new();
+        while let Some(envelope) = receiver.recv().now_or_never() {
+            statuses.push(envelope.expect("receiver open").payload.status);
+        }
+        statuses
+    }
+
+    async fn armed_injection_execution(
+        session_id: &SessionId,
+        agent_id: &AgentId,
+        scope: &Scope,
+        lease: &Arc<dyn SessionLease>,
+        baseline: &[DialogMessage],
+        record_id: &str,
+    ) -> crate::recovery::RecoveryExecution {
+        let agent = rcode_protocol::AgentContextState {
+            session_id: session_id.clone(),
+            agent_id: agent_id.clone(),
+            parent_agent_id: None,
+            depth: 0,
+            context_mode: rcode_protocol::ContextMode::Isolated,
+            allowed_tools: None,
+            role: None,
+        };
+        let execution = crate::recovery::prepare_root_turn(
+            lease,
+            scope,
+            session_id,
+            &agent,
+            vec![rcode_protocol::ModelSpec {
+                provider: "p".to_string(),
+                model: "m".to_string(),
+                thinking_level: None,
+            }],
+            None,
+            None,
+            None,
+            120_000,
+            120_000,
+            0,
+            120_000,
+            4,
+            Arc::new(rcode_protocol::AgentMailbox::new(4)),
+        )
+        .await
+        .expect("prepare recovery execution");
+        let turn_id = TurnId::new(format!("{record_id}-turn"));
+        let anchor = rcode_protocol::TurnDisplayAnchor {
+            session_id: session_id.clone(),
+            agent_id: agent_id.clone(),
+            turn_id: turn_id.clone(),
+            record_id: record_id.to_string(),
+            root_record_id: record_id.to_string(),
+            parent_record_id: None,
+            parent_agent_id: None,
+            kind: rcode_protocol::TurnDisplayAnchorKind::ExecutionInput,
+            root_reply_ordinal: None,
+        };
+        let provenance = rcode_protocol::AgentRetryProvenance {
+            original_input_anchor: anchor.clone(),
+            attempt_turn_id: turn_id,
+            attempt_record_id: record_id.to_string(),
+            parent_record_id: None,
+            parent_agent_id: None,
+        };
+        execution
+            .record_input_boundary(
+                scope,
+                &anchor,
+                &provenance,
+                baseline,
+                2,
+                rcode_protocol::AgentArtifactSnapshot::default(),
+            )
+            .await
+            .unwrap();
+        execution
+            .prepare_boundary(
+                baseline,
+                &anchor,
+                rcode_protocol::AgentRecoveryPhase::Prepared,
+                rcode_protocol::AgentArtifactSnapshot::default(),
+            )
+            .await
+            .unwrap();
+        execution
+    }
+
+    #[tokio::test]
+    async fn retained_injection_append_reports_inserted_only_after_commit_and_not_on_dropped_waiter() {
+        let session_id = SessionId::new("injection-session");
+        let agent_id = AgentId::new("injection-session.agent-0");
+        let scope = Scope::new_root(ConfigDocument::new());
+        let target = injection_target(&session_id, &agent_id);
+        let (queue, _close) = crate::injection::InjectionQueue::open(target, scope.clone());
+        let mut receiver = scope
+            .event_bus()
+            .subscribe(&topics::TURN_INJECTION_UPDATED, ScopeFilter::All)
+            .expect("subscribe");
+        let mut committed_receiver = scope
+            .event_bus()
+            .subscribe(&topics::TURN_INJECTION_USER_COMMITTED, ScopeFilter::All)
+            .expect("subscribe committed");
+        let guard = claim_one_injection(&queue, InjectionRole::User, "hello");
+        let expected_target = guard.target().clone();
+        let expected_id = guard.id().to_string();
+        let expected_source = guard.source_id().to_string();
+        let lease = Arc::new(GatedAppendLease {
+            session_id,
+            release: tokio::sync::Semaphore::new(0),
+            messages: StdMutex::new(Vec::new()),
+            removed_positions: Vec::new(),
+            receipt_plan: None,
+        });
+        let lease_dyn: Arc<dyn SessionLease> = lease.clone();
+        let registry = SettlementRegistry::new(None);
+        let mut waiter = Box::pin(registry.append_injection(
+            &scope,
+            &agent_id,
+            &lease_dyn,
+            DialogMessage::user("hello", 1),
+            guard,
+        ));
+        assert!(waiter.as_mut().now_or_never().is_none());
+        let statuses = drain_injection_statuses(&mut receiver);
+        assert!(!statuses.contains(&TurnInjectionStatus::Inserted));
+        assert!(!statuses.contains(&TurnInjectionStatus::Failed));
+        assert!(
+            committed_receiver.recv().now_or_never().is_none(),
+            "pending injection must not publish committed content"
+        );
+        drop(waiter);
+
+        // Dropping the caller waiter leaves the registry-owned write holding the guard.
+        let mut settle = Box::pin(registry.settle_all(&scope));
+        assert!(settle.as_mut().now_or_never().is_none());
+        let statuses = drain_injection_statuses(&mut receiver);
+        assert!(!statuses.contains(&TurnInjectionStatus::Inserted));
+        assert!(!statuses.contains(&TurnInjectionStatus::Failed));
+        assert!(
+            committed_receiver.recv().now_or_never().is_none(),
+            "uncommitted injection must not publish before the lease append commits"
+        );
+        lease.release.add_permits(1);
+        settle.await.expect("settle retained injection append");
+        let statuses = drain_injection_statuses(&mut receiver);
+        assert!(statuses.contains(&TurnInjectionStatus::Inserted));
+        assert!(!statuses.contains(&TurnInjectionStatus::Failed));
+        let committed = committed_receiver
+            .recv()
+            .now_or_never()
+            .expect("committed user injection event")
+            .expect("receiver open");
+        assert_eq!(committed.payload.target, expected_target);
+        assert_eq!(committed.payload.id, expected_id);
+        assert_eq!(committed.payload.source_id, expected_source);
+        assert_eq!(committed.payload.content, "hello");
+        assert!(
+            committed_receiver.recv().now_or_never().is_none(),
+            "committed user injection must publish exactly once"
+        );
+        registry
+            .settle_all(&scope)
+            .await
+            .expect("repeat retained settlement");
+        assert!(
+            committed_receiver.recv().now_or_never().is_none(),
+            "repeat settlement must not republish committed user content"
+        );
+        assert_eq!(lease.messages.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn retained_injection_receipt_is_recorded_for_dropped_waiter_before_boundary() {
+        let session_id = SessionId::new("injection-receipt-session");
+        let agent_id = AgentId::new("injection-receipt-session.agent-0");
+        let scope = Scope::new_root(ConfigDocument::new());
+        let lease = Arc::new(GatedAppendLease {
+            session_id: session_id.clone(),
+            release: tokio::sync::Semaphore::new(0),
+            messages: StdMutex::new(vec![DialogMessage::user("input", 1)]),
+            removed_positions: vec![0],
+            receipt_plan: None,
+        });
+        let lease_dyn: Arc<dyn SessionLease> = lease.clone();
+        let agent = rcode_protocol::AgentContextState {
+            session_id: session_id.clone(),
+            agent_id: agent_id.clone(),
+            parent_agent_id: None,
+            depth: 0,
+            context_mode: rcode_protocol::ContextMode::Isolated,
+            allowed_tools: None,
+            role: None,
+        };
+        let execution = crate::recovery::prepare_root_turn(
+            &lease_dyn,
+            &scope,
+            &session_id,
+            &agent,
+            vec![rcode_protocol::ModelSpec {
+                provider: "p".to_string(),
+                model: "m".to_string(),
+                thinking_level: None,
+            }],
+            None,
+            None,
+            None,
+            120_000,
+            120_000,
+            0,
+            120_000,
+            4,
+            Arc::new(rcode_protocol::AgentMailbox::new(4)),
+        )
+        .await
+        .expect("prepare recovery execution");
+        let baseline = lease.load_messages(&agent_id).await.unwrap();
+        let turn_id = TurnId::new("injection-receipt-turn");
+        let anchor = rcode_protocol::TurnDisplayAnchor {
+            session_id: session_id.clone(),
+            agent_id: agent_id.clone(),
+            turn_id: turn_id.clone(),
+            record_id: "record-injection-receipt".to_string(),
+            root_record_id: "record-injection-receipt".to_string(),
+            parent_record_id: None,
+            parent_agent_id: None,
+            kind: rcode_protocol::TurnDisplayAnchorKind::ExecutionInput,
+            root_reply_ordinal: None,
+        };
+        let provenance = rcode_protocol::AgentRetryProvenance {
+            original_input_anchor: anchor.clone(),
+            attempt_turn_id: turn_id,
+            attempt_record_id: "record-injection-receipt".to_string(),
+            parent_record_id: None,
+            parent_agent_id: None,
+        };
+        execution
+            .record_input_boundary(
+                &scope,
+                &anchor,
+                &provenance,
+                &baseline,
+                2,
+                rcode_protocol::AgentArtifactSnapshot::default(),
+            )
+            .await
+            .unwrap();
+        execution
+            .prepare_boundary(
+                &baseline,
+                &anchor,
+                rcode_protocol::AgentRecoveryPhase::Prepared,
+                rcode_protocol::AgentArtifactSnapshot::default(),
+            )
+            .await
+            .unwrap();
+
+        let target = injection_target(&session_id, &agent_id);
+        let (queue, _close) = crate::injection::InjectionQueue::open(target, scope.clone());
+        let guard = claim_one_injection(&queue, InjectionRole::User, "receipt hello");
+        let entry = rcode_protocol::PendingInjection {
+            id: guard.id().to_string(),
+            sequence: 1,
+            role: InjectionRole::User,
+            content: "receipt hello".to_string(),
+            timeout_ms: None,
+            created_at_ms: 1,
+            source_id: guard.source_id().to_string(),
+        };
+        let message = crate::recovery::injection_dialog_message(&entry, 10);
+        execution
+            .begin_injection_commit(std::slice::from_ref(&message))
+            .await
+            .unwrap();
+        let registry = SettlementRegistry::new(None);
+        let mut waiter = Box::pin(registry.append_injection(
+            &scope,
+            &agent_id,
+            &lease_dyn,
+            message,
+            guard,
+        ));
+        assert!(waiter.as_mut().now_or_never().is_none());
+        drop(waiter);
+        let mut settle = Box::pin(registry.settle_all(&scope));
+        assert!(settle.as_mut().now_or_never().is_none());
+        lease.release.add_permits(1);
+        settle.await.expect("settle retained injection append");
+        let history = lease.load_messages(&agent_id).await.unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].content, "receipt hello");
+        execution
+            .commit_injection_boundary(&history, true)
+            .await
+            .expect("dropped waiter must retain its ordered append receipt");
+        let record = execution.snapshot().await;
+        assert_eq!(record.retry.remaining_iterations, 3);
+        assert_eq!(
+            record.history_binding,
+            crate::recovery::history_binding(&history).unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn retained_injection_self_prune_fails_closed_without_committed_or_inserted() {
+        let session_id = SessionId::new("injection-self-prune");
+        let agent_id = AgentId::new("injection-self-prune.agent-0");
+        let scope = Scope::new_root(ConfigDocument::new());
+        let baseline = vec![DialogMessage::user("input", 1)];
+        let lease = Arc::new(GatedAppendLease {
+            session_id: session_id.clone(),
+            release: tokio::sync::Semaphore::new(1),
+            messages: StdMutex::new(baseline.clone()),
+            // Appending the injection creates [input, injection]; retention removes the injection.
+            removed_positions: vec![1],
+            receipt_plan: None,
+        });
+        let lease_dyn: Arc<dyn SessionLease> = lease.clone();
+        let execution = armed_injection_execution(
+            &session_id,
+            &agent_id,
+            &scope,
+            &lease_dyn,
+            &baseline,
+            "record-injection-self-prune",
+        )
+        .await;
+        let target = injection_target(&session_id, &agent_id);
+        let (queue, _close) = crate::injection::InjectionQueue::open(target, scope.clone());
+        let mut receiver = scope
+            .event_bus()
+            .subscribe(&topics::TURN_INJECTION_UPDATED, ScopeFilter::All)
+            .expect("subscribe");
+        let mut committed_receiver = scope
+            .event_bus()
+            .subscribe(&topics::TURN_INJECTION_USER_COMMITTED, ScopeFilter::All)
+            .expect("subscribe committed");
+        let _ = drain_injection_statuses(&mut receiver);
+        let guard = claim_one_injection(&queue, InjectionRole::User, "self pruned");
+        let entry = rcode_protocol::PendingInjection {
+            id: guard.id().to_string(),
+            sequence: 1,
+            role: InjectionRole::User,
+            content: "self pruned".to_string(),
+            timeout_ms: None,
+            created_at_ms: 1,
+            source_id: guard.source_id().to_string(),
+        };
+        let message = crate::recovery::injection_dialog_message(&entry, 10);
+        execution
+            .begin_injection_commit(std::slice::from_ref(&message))
+            .await
+            .unwrap();
+        let registry = SettlementRegistry::new(None);
+        let result = registry
+            .append_injection(&scope, &agent_id, &lease_dyn, message, guard)
+            .await;
+        assert!(result.is_err(), "self-pruned injection must fail closed");
+        let statuses = drain_injection_statuses(&mut receiver);
+        assert!(statuses.contains(&TurnInjectionStatus::Failed));
+        assert!(!statuses.contains(&TurnInjectionStatus::Inserted));
+        assert!(
+            committed_receiver.recv().now_or_never().is_none(),
+            "self-pruned user injection must not publish committed content"
+        );
+        let history = lease.load_messages(&agent_id).await.unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].content, "input");
+        assert!(
+            execution
+                .commit_injection_boundary(&history, true)
+                .await
+                .is_err(),
+            "a pruned injection claim must not commit"
+        );
+        execution
+            .finalize(&scope, TurnCompletionStatus::Failed, false)
+            .await
+            .expect("retained receipt must reconcile final history");
+        let record = execution.snapshot().await;
+        assert_eq!(record.phase, rcode_protocol::AgentRecoveryPhase::Terminal);
+        assert_eq!(record.retry.remaining_iterations, 4);
+        assert_eq!(
+            record.history_binding,
+            crate::recovery::history_binding(&history).unwrap()
+        );
+        assert!(!record.retry.eligible);
+    }
+
+    #[tokio::test]
+    async fn retained_injection_pruning_prior_in_same_claim_reports_neither_delivered() {
+        let session_id = SessionId::new("injection-prior-prune");
+        let agent_id = AgentId::new("injection-prior-prune.agent-0");
+        let scope = Scope::new_root(ConfigDocument::new());
+        let baseline = vec![DialogMessage::user("input", 1)];
+        let lease = Arc::new(GatedAppendLease {
+            session_id: session_id.clone(),
+            release: tokio::sync::Semaphore::new(2),
+            messages: StdMutex::new(baseline.clone()),
+            removed_positions: Vec::new(),
+            // First append keeps everything; second append removes the prior injection at index 1.
+            receipt_plan: Some(StdMutex::new(std::collections::VecDeque::from(vec![
+                Vec::new(),
+                vec![1],
+            ]))),
+        });
+        let lease_dyn: Arc<dyn SessionLease> = lease.clone();
+        let execution = armed_injection_execution(
+            &session_id,
+            &agent_id,
+            &scope,
+            &lease_dyn,
+            &baseline,
+            "record-injection-prior-prune",
+        )
+        .await;
+        let target = injection_target(&session_id, &agent_id);
+        let (queue, _close) = crate::injection::InjectionQueue::open(target, scope.clone());
+        let mut receiver = scope
+            .event_bus()
+            .subscribe(&topics::TURN_INJECTION_UPDATED, ScopeFilter::All)
+            .expect("subscribe");
+        let mut committed_receiver = scope
+            .event_bus()
+            .subscribe(&topics::TURN_INJECTION_USER_COMMITTED, ScopeFilter::All)
+            .expect("subscribe committed");
+        let _ = drain_injection_statuses(&mut receiver);
+        for content in ["first", "second"] {
+            queue
+                .enqueue(
+                    InjectionRequest {
+                        role: InjectionRole::User,
+                        content: content.to_string(),
+                        timeout_ms: None,
+                    },
+                    "source".to_string(),
+                )
+                .expect("enqueue injection");
+        }
+        let crate::injection::ClaimOutcome::Claimed(entries) = queue
+            .claim_or_close(false)
+            .expect("claim injections")
+        else {
+            panic!("expected claimed injections");
+        };
+        assert_eq!(entries.len(), 2);
+        let mut guards = entries
+            .iter()
+            .map(|entry| queue.begin_append(&entry.id).expect("begin append"))
+            .collect::<Vec<_>>();
+        let mut messages = entries
+            .iter()
+            .map(|entry| crate::recovery::injection_dialog_message(entry, 10))
+            .collect::<Vec<_>>();
+        execution.begin_injection_commit(&messages).await.unwrap();
+        let registry = SettlementRegistry::new(None);
+        let first = registry
+            .append_injection(
+                &scope,
+                &agent_id,
+                &lease_dyn,
+                messages.remove(0),
+                guards.remove(0),
+            )
+            .await;
+        assert!(first.is_ok(), "first append itself is retained");
+        let statuses = drain_injection_statuses(&mut receiver);
+        assert!(!statuses.contains(&TurnInjectionStatus::Inserted));
+        assert!(!statuses.contains(&TurnInjectionStatus::Failed));
+        assert!(
+            committed_receiver.recv().now_or_never().is_none(),
+            "staged claim must not publish before claim completion"
+        );
+        let second = registry
+            .append_injection(
+                &scope,
+                &agent_id,
+                &lease_dyn,
+                messages.remove(0),
+                guards.remove(0),
+            )
+            .await;
+        assert!(second.is_err(), "pruning a prior injection must fail closed");
+        let statuses = drain_injection_statuses(&mut receiver);
+        assert!(!statuses.contains(&TurnInjectionStatus::Inserted));
+        assert_eq!(
+            statuses
+                .iter()
+                .filter(|status| **status == TurnInjectionStatus::Failed)
+                .count(),
+            2,
+            "both the discarded prior entry and the failing append are undelivered"
+        );
+        assert!(
+            committed_receiver.recv().now_or_never().is_none(),
+            "pruned claim entries must not publish committed content"
+        );
+        let history = lease.load_messages(&agent_id).await.unwrap();
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0].content, "input");
+        assert_eq!(history[1].content, "second");
+        assert!(
+            execution
+                .commit_injection_boundary(&history, true)
+                .await
+                .is_err(),
+            "a pruned injection claim must not commit"
+        );
+        execution
+            .finalize(&scope, TurnCompletionStatus::Failed, false)
+            .await
+            .expect("retained receipts must reconcile final history");
+        let record = execution.snapshot().await;
+        assert_eq!(record.phase, rcode_protocol::AgentRecoveryPhase::Terminal);
+        assert_eq!(record.retry.remaining_iterations, 4);
+        assert_eq!(
+            record.history_binding,
+            crate::recovery::history_binding(&history).unwrap()
+        );
+        assert!(!record.retry.eligible);
+    }
+
+    #[tokio::test]
+    async fn retained_injection_append_failure_reports_failed_guard() {
+        let session_id = SessionId::new("injection-failure");
+        let agent_id = AgentId::new("injection-failure.agent-0");
+        let scope = Scope::new_root(ConfigDocument::new());
+        let target = injection_target(&session_id, &agent_id);
+        let (queue, _close) = crate::injection::InjectionQueue::open(target, scope.clone());
+        let mut receiver = scope
+            .event_bus()
+            .subscribe(&topics::TURN_INJECTION_UPDATED, ScopeFilter::All)
+            .expect("subscribe");
+        let mut committed_receiver = scope
+            .event_bus()
+            .subscribe(&topics::TURN_INJECTION_USER_COMMITTED, ScopeFilter::All)
+            .expect("subscribe committed");
+        let guard = claim_one_injection(&queue, InjectionRole::User, "failed user");
+        let lease: Arc<dyn SessionLease> = Arc::new(FailingAppendLease {
+            session_id: session_id.clone(),
+        });
+        let registry = SettlementRegistry::new(None);
+        let result = registry
+            .append_injection(
+                &scope,
+                &agent_id,
+                &lease,
+                DialogMessage::user("failed user", 1),
+                guard,
+            )
+            .await;
+        assert!(result.is_err());
+        let statuses = drain_injection_statuses(&mut receiver);
+        assert!(statuses.contains(&TurnInjectionStatus::Failed));
+        assert!(!statuses.contains(&TurnInjectionStatus::Inserted));
+        assert!(
+            committed_receiver.recv().now_or_never().is_none(),
+            "failed user injection must not publish committed content"
+        );
+    }
+
+    #[tokio::test]
+    async fn retained_injection_append_never_publishes_system_content() {
+        let session_id = SessionId::new("injection-system");
+        let agent_id = AgentId::new("injection-system.agent-0");
+        let scope = Scope::new_root(ConfigDocument::new());
+        let target = injection_target(&session_id, &agent_id);
+        let (queue, _close) = crate::injection::InjectionQueue::open(target, scope.clone());
+        let mut committed_receiver = scope
+            .event_bus()
+            .subscribe(&topics::TURN_INJECTION_USER_COMMITTED, ScopeFilter::All)
+            .expect("subscribe committed");
+        let guard = claim_one_injection(&queue, InjectionRole::System, "system only");
+        let lease: Arc<dyn SessionLease> = Arc::new(TestLease::new(session_id));
+        let registry = SettlementRegistry::new(None);
+        registry
+            .append_injection(
+                &scope,
+                &agent_id,
+                &lease,
+                DialogMessage::system("system only", 1),
+                guard,
+            )
+            .await
+            .expect("append system injection");
+        assert!(
+            committed_receiver.recv().now_or_never().is_none(),
+            "system injection content must never publish on the user-committed topic"
+        );
+    }
+
+    #[tokio::test]
+    async fn interrupted_scope_settlement_finds_iteration_batch_after_child_drop_for_injection_continuation() {
+        let root_scope = Scope::new_root(ConfigDocument::new());
+        let registry = install_root_state(&root_scope, None).expect("root state");
+        let turn_scope = root_scope.fork();
+        let parent_iteration = turn_scope.fork();
+        let child_base = parent_iteration.fork();
+        let child_turn = child_base.fork();
+        let child_iteration = child_turn.fork();
+        let sibling_iteration = turn_scope.fork();
+        let session_id = SessionId::new("scope-settlement-session");
+        let agent_id = AgentId::new("scope-settlement-session.child");
+        let lease: Arc<dyn SessionLease> = Arc::new(TestLease::new(session_id));
+        let batch = registry
+            .enroll(
+                &child_iteration,
+                &agent_id,
+                "scope-settlement-batch".to_string(),
+                Vec::new(),
+                Vec::new(),
+                lease,
+                DialogMessage::assistant("done", Vec::new(), 1),
+            )
+            .expect("enroll iteration batch");
+        drop(batch);
+        drop(child_iteration);
+        drop(child_turn);
+        drop(child_base);
+
+        registry
+            .settle_scope_tree(&sibling_iteration, &root_scope)
+            .await
+            .expect("settle sibling iteration");
+        assert_eq!(
+            lock_or_recover(&registry.entries).len(),
+            1,
+            "a sibling iteration must not settle another iteration's batch"
+        );
+
+        // The parent turn stays alive after the child execution is dropped; its retained batch
+        // is still found by ancestor interrupted-scope settlement.
+        registry
+            .settle_scope_tree(&parent_iteration, &root_scope)
+            .await
+            .expect("settle interrupted parent iteration");
+        assert!(lock_or_recover(&registry.entries).is_empty());
+        assert!(!turn_scope.cancellation().is_cancelled());
     }
 }

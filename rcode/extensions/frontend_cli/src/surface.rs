@@ -3,7 +3,7 @@
 use crate::config::ResolvedFrontendConfig;
 use async_trait::async_trait;
 use rcode_core::{CoreResult, ScopeId};
-use rcode_protocol::{CommandSpec, SessionId, SessionMeta, TurnId};
+use rcode_protocol::{CommandSpec, InjectionTarget, PendingInjection, SessionId, SessionMeta, TurnId};
 #[cfg(feature = "tui")]
 use rcode_protocol::{CommandInputs, SubagentSummary, SubagentView};
 use rcode_protocol::{ActivityStatus, AgentId, ToolPresentation, ToolPresentationDetail};
@@ -105,6 +105,14 @@ pub(crate) enum PrivateNoticeKind {
 pub(crate) enum InputEvent {
     /// A model-generated or legacy submitted line without a receipt generation.
     Line(String),
+    /// A submitted ordinary line captured while the focused session was busy.
+    ///
+    /// `target` is the exact focused root execution target sampled with the UI intent, or `None`
+    /// when the snapshot did not contain one; runtime must never resolve a replacement target.
+    InjectLine {
+        target: Option<InjectionTarget>,
+        content: String,
+    },
     /// A submitted line stamped with the preview generation active at receipt.
     SubmittedLine {
         line: String,
@@ -114,6 +122,11 @@ pub(crate) enum InputEvent {
     InputChanged(String),
     /// Cooperative `Ctrl+C` equivalent, routed through `HOOK_SIGNAL_INTERRUPT`.
     Interrupt,
+    /// Withdraw the latest pending focused root user injection into an empty draft (`CLI-API-03`).
+    ///
+    /// The target is pinned at UI intent and may be absent when no matching focused snapshot
+    /// existed; runtime must not resolve a replacement target or redirect after focus changes.
+    PopInjection(Option<InjectionTarget>),
     /// `/exit` equivalent (TUI quit binding).
     Quit,
     /// Cycle focus to the next known session (TUI session-tab shortcut).
@@ -129,6 +142,15 @@ pub(crate) enum InputEvent {
     /// Opens the private child inspector for one tool reference without submitting input
     /// (`CLI-API-10`).
     ToolFollowChild { child_agent_id: AgentId },
+}
+
+/// Shared ordinary-versus-command classification for submitted UI lines.
+///
+/// Blank lines and command syntax (including expressions classified as commands) are not
+/// ordinary injection candidates; both runtime routing and the TUI use this rule.
+#[cfg_attr(not(feature = "tui"), allow(dead_code))]
+pub(crate) fn submitted_line_is_ordinary(line: &str) -> bool {
+    !line.trim().is_empty() && rcode_protocol::classify_command_name(line).is_none()
 }
 
 /// Immutable, lock-guarded view of frontend state for surface synchronization.
@@ -432,6 +454,21 @@ pub(crate) trait Surface: Send {
 
     /// Displays the interactive prompt so the next input is visibly expected.
     async fn show_prompt(&mut self, prompt: &str) -> CoreResult<()>;
+
+    /// Supplies the focused session's live injection snapshot for display and completion.
+    fn set_injection_view(
+        &mut self,
+        _session_id: &SessionId,
+        _targets: &[InjectionTarget],
+        _pending_users: &[PendingInjection],
+    ) {
+    }
+
+    /// Restores a withdrawn or rejected user input into the editor draft.
+    fn restore_injection_draft(&mut self, _content: String) {}
+
+    /// Shows one committed root user injection exactly once in its session transcript.
+    fn committed_injection(&mut self, _session_id: &SessionId, _content: &str) {}
     /// Echoes a submission the runtime has already allowed through input policy.
     #[cfg(feature = "tui")]
     fn echo_submitted(&mut self, _input: &str) -> std::io::Result<()> {

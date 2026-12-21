@@ -38,7 +38,8 @@ use rcode_protocol::{
     StoreModelPatchOutcome, SubagentSpawnedEvent, TokenUsage, ToolPresentation,
     ToolPresentationDetail, ToolPresentationMode, ToolPresentationPage, ToolPresentationStatus,
     ToolPreview, ToolPreviewKind, TurnCancelOutcome, TurnCompletedEvent, TurnCompletionStatus,
-    TurnId, TurnStartedEvent,
+    TurnId, TurnStartedEvent, InjectionRequest, InjectionRole, InjectionTarget, PendingInjection,
+    TurnInjectionUpdatedEvent, TurnInjectionStatus, UserInjectionCommittedEvent,
 };
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, VecDeque};
@@ -378,6 +379,10 @@ struct ControllerState {
     retry_cancelled: Option<TurnId>,
     retries_completed: usize,
     live_status: Option<Arc<LiveStatusControl>>,
+    injection_targets: Vec<InjectionTarget>,
+    pending_injections: Vec<PendingInjection>,
+    injection_enqueues: Vec<(OperationSource, InjectionTarget, InjectionRequest)>,
+    next_injection_id: u64,
 }
 
 struct MockController {
@@ -481,6 +486,21 @@ impl MockController {
         let control = Arc::new(LiveStatusControl::new());
         self.state.lock().expect("controller lock").live_status = Some(Arc::clone(&control));
         control
+    }
+
+    fn set_injection_targets(&self, targets: Vec<InjectionTarget>) {
+        self.state
+            .lock()
+            .expect("controller lock")
+            .injection_targets = targets;
+    }
+
+    fn injection_enqueues(&self) -> Vec<(OperationSource, InjectionTarget, InjectionRequest)> {
+        self.state
+            .lock()
+            .expect("controller lock")
+            .injection_enqueues
+            .clone()
     }
 }
 
@@ -980,6 +1000,77 @@ impl SessionController for MockController {
             primary_model: None,
             background_busy_count: None,
         }))
+    }
+
+    async fn list_injection_targets(
+        &self,
+        session_id: &SessionId,
+    ) -> CoreResult<Vec<InjectionTarget>> {
+        Ok(self
+            .state
+            .lock()
+            .expect("controller lock")
+            .injection_targets
+            .iter()
+            .filter(|target| &target.session_id == session_id)
+            .cloned()
+            .collect())
+    }
+
+    async fn list_injections(
+        &self,
+        _target: &InjectionTarget,
+    ) -> CoreResult<Vec<PendingInjection>> {
+        Ok(self
+            .state
+            .lock()
+            .expect("controller lock")
+            .pending_injections
+            .clone())
+    }
+
+    async fn enqueue_injection(
+        &self,
+        operation: OperationContext,
+        target: &InjectionTarget,
+        request: InjectionRequest,
+    ) -> CoreResult<OperationResult<PendingInjection>> {
+        let operation_id = operation.operation_id().clone();
+        let source = operation.source();
+        let entry = {
+            let mut state = self.state.lock().expect("controller lock");
+            state.next_injection_id += 1;
+            let sequence = state.next_injection_id;
+            let entry = PendingInjection {
+                id: format!("injection-{sequence}"),
+                sequence,
+                role: request.role,
+                content: request.content.clone(),
+                timeout_ms: request.timeout_ms,
+                created_at_ms: 1,
+                source_id: source.to_string(),
+            };
+            state.injection_enqueues.push((
+                source,
+                target.clone(),
+                request.clone(),
+            ));
+            state.pending_injections.push(entry.clone());
+            entry
+        };
+        complete_test_operation(
+            &self.scope,
+            operation,
+            "injection.enqueue",
+            None,
+            ActivityStatus::Succeeded,
+            Some(target.session_id.clone()),
+        )
+        .await?;
+        Ok(OperationResult {
+            operation_id,
+            outcome: entry,
+        })
     }
 
     async fn submit_turn_and_wait(
@@ -7914,4 +8005,180 @@ async fn checkpoint_participant_set_mismatch_fails_closed_without_seeding() {
         .await
         .expect("shutdown after failed restore");
     assert_no_temporary_history_files(directory.path());
+}
+
+#[tokio::test]
+async fn plain_busy_input_enqueues_user_injection_and_prints_committed_root_once() {
+    let scope = scope_with(&CliConfig::default());
+    let controller = install_controller(&scope);
+    controller
+        .create_session(
+            test_operation(&scope),
+            Some("focus".to_string()),
+            Vec::new(),
+            BTreeMap::new(),
+            None,
+        )
+        .await
+        .expect("session creates");
+    let session_id = SessionId::new("s-1");
+    let root_target = InjectionTarget {
+        session_id: session_id.clone(),
+        agent_id: AgentId::new(format!("{}.agent-0", session_id.0)),
+        execution_id: "exec-root".to_string(),
+    };
+    controller.set_injection_targets(vec![root_target.clone()]);
+    let mut submissions = scope
+        .event_bus()
+        .subscribe(&topics::SESSION_TURN_SUBMITTED, ScopeFilter::All)
+        .expect("submitted topic subscribes");
+
+    let (io, mut terminal) = TerminalHarness::new();
+    let (extension, handle) = start(&scope, io).await;
+    terminal.wait_for(PROMPT).await;
+    terminal.send_line("queued line").await;
+    tokio::time::timeout(WAIT, async {
+        while controller.injection_enqueues().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("busy input reaches the controller");
+    let calls = controller.injection_enqueues();
+    assert_eq!(calls.len(), 1);
+    let (source, target, request) = &calls[0];
+    assert_eq!(source.kind(), "plain");
+    assert_eq!(target, &root_target);
+    assert_eq!(request.role, InjectionRole::User);
+    assert_eq!(request.content, "queued line");
+    assert_eq!(request.timeout_ms, None);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), submissions.recv())
+            .await
+            .is_err(),
+        "busy input must not submit a new turn"
+    );
+    terminal.drain_available();
+    assert_eq!(
+        terminal.occurrences("queued line"),
+        0,
+        "busy input must not echo before commit"
+    );
+
+    let committed = UserInjectionCommittedEvent {
+        target: root_target.clone(),
+        id: "injection-1".to_string(),
+        source_id: "daemon".to_string(),
+        content: "queued line".to_string(),
+    };
+    publish(
+        &scope,
+        &topics::TURN_INJECTION_USER_COMMITTED,
+        committed.clone(),
+    )
+    .await;
+    terminal.wait_for("queued line").await;
+    publish(
+        &scope,
+        &topics::TURN_INJECTION_USER_COMMITTED,
+        committed,
+    )
+    .await;
+    publish(
+        &scope,
+        &topics::TURN_INJECTION_USER_COMMITTED,
+        UserInjectionCommittedEvent {
+            target: InjectionTarget {
+                session_id: session_id.clone(),
+                agent_id: AgentId::new(format!("{}.agent-0.child-1", session_id.0)),
+                execution_id: "exec-child".to_string(),
+            },
+            id: "child-1".to_string(),
+            source_id: "daemon".to_string(),
+            content: "child secret".to_string(),
+        },
+    )
+    .await;
+    publish(
+        &scope,
+        &topics::TURN_INJECTION_UPDATED,
+        TurnInjectionUpdatedEvent {
+            target: root_target,
+            id: Some("injection-1".to_string()),
+            source_id: Some("daemon".to_string()),
+            status: TurnInjectionStatus::Inserted,
+        },
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    terminal.drain_available();
+    assert_eq!(
+        terminal.occurrences("queued line"),
+        1,
+        "committed root content is printed exactly once"
+    );
+    assert_eq!(
+        terminal.occurrences("child secret"),
+        0,
+        "child content never leaks into the root terminal"
+    );
+
+    terminal.send_line("/exit").await;
+    finish_run(handle).await;
+    extension.shutdown(&scope).await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn plain_rejected_busy_input_is_retained_for_process_recall_without_draft_claim() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let history_path = directory.path().join("history");
+    let config = CliConfig {
+        history_file: Some(history_path.clone()),
+        ..Default::default()
+    };
+    let scope = scope_with(&config);
+    let controller = install_controller(&scope);
+    controller
+        .create_session(
+            test_operation(&scope),
+            Some("focus".to_string()),
+            Vec::new(),
+            BTreeMap::new(),
+            None,
+        )
+        .await
+        .expect("session creates");
+    let live_status = controller.enable_live_status();
+    live_status.set_busy(true);
+    let mut submissions = scope
+        .event_bus()
+        .subscribe(&topics::SESSION_TURN_SUBMITTED, ScopeFilter::All)
+        .expect("submitted topic subscribes");
+
+    let (io, mut terminal) = TerminalHarness::new();
+    let (extension, handle) = start(&scope, io).await;
+    terminal.wait_for(PROMPT).await;
+    terminal.send_line("rejected plain line").await;
+    terminal
+        .wait_for("input retained for process recall")
+        .await;
+    assert!(
+        !terminal.output.contains("draft kept"),
+        "plain rejection must not claim a nonexistent editor draft: {}",
+        terminal.output
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), submissions.recv())
+            .await
+            .is_err(),
+        "rejected plain input must not submit a new turn"
+    );
+    terminal.send_line("/exit").await;
+    finish_run(handle).await;
+    extension.shutdown(&scope).await.expect("shutdown");
+    let persisted = std::fs::read_to_string(&history_path).unwrap_or_default();
+    assert!(
+        !persisted.contains("rejected plain line"),
+        "process-only recall must not persist as durable history: {persisted}"
+    );
 }

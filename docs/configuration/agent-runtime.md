@@ -110,6 +110,20 @@ New session creation and subagent work use the newly effective limits. Existing 
 
 `mailbox_capacity` is also hot-reloadable, but it is a creation-time setting: active agents' mailboxes are not resized. New main-agent contexts and subagents created after the reload use the new capacity; a subagent spawned by an already-running turn uses that turn's pinned value.
 
+## Turn injection queue
+
+Every live root or child execution owns a fresh injection target: `session_id`, `agent_id`, and an opaque `execution_id`. Retries and resumes use new targets. Each target has two independent bounded FIFO queues, one for `user` and one for `system`; ordinary input always uses `user`. Overflow and invalid admission reject atomically without eviction or partial admission, and stale or closed targets fail explicitly without redirecting to another execution.
+
+After the model response and all its ordered tools settle, the runtime claims both queues together, system FIFO before user FIFO, and continues even when the response was a final answer. Claimed messages are appended under the execution's original lease with their requested role and provenance. Insertion is reported only after the commit. A final tool-free response with no pending entries completes the execution. Messages are never inserted mid-tool-batch.
+
+Each entry may carry an unsigned millisecond `timeout_ms`, measured monotonically from admission. An omitted timeout adds no deadline; `0` interrupts immediately. The earliest pending deadline across both roles interrupts only the current iteration, including provider waits, tools, and descendants, never siblings or the enclosing execution. Explicit cancellation wins.
+
+The runtime drops incomplete output, settles retained writes, tool batches, and descendants, and preserves unknown outcomes before continuing; it never rewrites history or replays side effects. An interrupted iteration consumes the iteration budget.
+
+Pending entries are process-local and never checkpointed; only committed messages enter history. `pop` withdraws the newest pending entry of a role and `remove` withdraws one matching pending ID; claimed entries cannot be withdrawn. On iteration exhaustion the runtime does not claim remaining work. On any closure, undelivered entries fail explicitly and are never redirected to a later execution. Manage entries with the shared `/inject` command or daemon `turn.injection.*` methods.
+
+Canonical committed messages retain the requested role and carry `extra.turn_injection = {"id", "source_id"}` provenance. Chat Completions and Responses preserve injected system messages in place. Anthropic Messages and adapters that do not preserve positional system messages receive a provider-facing copy that projects each marked system injection as a labelled user notice at the same position. The canonical history, native continuation prefix, and system prompt are unchanged, and the marker is not sent to the model. See [LLM providers](/configuration/llm-providers#turn-injection-projection).
+
 ## Recovery and explicit retry
 
 Each root and child agent keeps per-agent recovery state under its session lease. It holds the typed state needed to rebuild the agent without credentials, raw configuration, or persisted permission grants, including:

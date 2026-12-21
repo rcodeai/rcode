@@ -39,10 +39,13 @@ use rcode_protocol::{
     ToolPresentationMode, ToolPresentationStatus, ToolPreview, ToolPreviewKind, ToolReference,
     TurnCancelOutcome,
     TurnCompletedEvent,
-    TurnCacheUsage, TurnCompletionStatus, TurnId, TurnInterval, TurnMetricCount,
+    TurnCacheUsage, TurnCompletionStatus, TurnId, TurnInjectionStatus, TurnInjectionUpdatedEvent,
+    TurnInterval, TurnMetricCount,
     TurnMetricsPage, TurnMetricsRecord,
     TurnMetricsTotals, TurnMetricsView, TurnStartedEvent, TurnRequestOutputMetrics,
-    TurnStreamOutputMetrics, SubagentMessage, SubagentSummary, SubagentView,
+    TurnStreamOutputMetrics, UserInjectionCommittedEvent, InjectionRequest, InjectionRole,
+    InjectionTarget, PendingInjection,
+    SubagentMessage, SubagentSummary, SubagentView,
 };
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -703,6 +706,11 @@ struct MockController {
     turn_fixture: Mutex<(usize, bool)>,
     turn_gate: Mutex<Option<(Arc<Semaphore>, Arc<Semaphore>)>>,
     turn_metrics: Mutex<(Option<TurnMetricsView>, Option<TurnMetricsView>)>,
+    injection_targets: Mutex<Vec<InjectionTarget>>,
+    injection_pending: Mutex<Vec<(InjectionTarget, PendingInjection)>>,
+    injection_sequence: AtomicU64,
+    injection_target_queries: Mutex<Vec<String>>,
+    injection_action_calls: AtomicU64,
 }
 
 impl MockController {
@@ -720,6 +728,11 @@ impl MockController {
             turn_fixture: Mutex::new((1, false)),
             turn_gate: Mutex::new(None),
             turn_metrics: Mutex::new((None, None)),
+            injection_targets: Mutex::new(Vec::new()),
+            injection_pending: Mutex::new(Vec::new()),
+            injection_sequence: AtomicU64::new(0),
+            injection_target_queries: Mutex::new(Vec::new()),
+            injection_action_calls: AtomicU64::new(0),
         }
     }
 
@@ -771,6 +784,94 @@ impl MockController {
         child: Option<TurnMetricsView>,
     ) {
         *lock_or_recover(&self.turn_metrics) = (root, child);
+    }
+
+    fn set_injection_targets(&self, targets: Vec<InjectionTarget>) {
+        *lock_or_recover(&self.injection_targets) = targets;
+    }
+
+    fn injection_target_queries(&self) -> Vec<String> {
+        lock_or_recover(&self.injection_target_queries).clone()
+    }
+
+    fn injection_action_calls(&self) -> u64 {
+        self.injection_action_calls.load(Ordering::SeqCst)
+    }
+
+    fn injection_target_is_live(&self, target: &InjectionTarget) -> bool {
+        self.session_scope(&target.session_id).is_some()
+            && lock_or_recover(&self.injection_targets).contains(target)
+    }
+
+    fn push_injection(
+        &self,
+        target: &InjectionTarget,
+        request: InjectionRequest,
+        source_id: &str,
+    ) -> PendingInjection {
+        let sequence = self.injection_sequence.fetch_add(1, Ordering::SeqCst) + 1;
+        let pending = PendingInjection {
+            id: format!("injection-{sequence}"),
+            sequence,
+            role: request.role,
+            content: request.content,
+            timeout_ms: request.timeout_ms,
+            created_at_ms: 1,
+            source_id: source_id.to_string(),
+        };
+        lock_or_recover(&self.injection_pending)
+            .push((target.clone(), pending.clone()));
+        pending
+    }
+
+    async fn publish_injection_updated(
+        &self,
+        scope: &Scope,
+        target: &InjectionTarget,
+        id: Option<String>,
+        source_id: Option<String>,
+        status: TurnInjectionStatus,
+    ) -> CoreResult<()> {
+        scope
+            .event_bus()
+            .publish(
+                &topics::TURN_INJECTION_UPDATED,
+                scope,
+                "frontend_daemon_test",
+                None,
+                TurnInjectionUpdatedEvent {
+                    target: target.clone(),
+                    id,
+                    source_id,
+                    status,
+                },
+            )
+            .await?;
+        Ok(())
+    }
+
+    fn ordered_pending_injections(&self, target: &InjectionTarget) -> Vec<PendingInjection> {
+        let pending = lock_or_recover(&self.injection_pending);
+        let mut entries: Vec<_> = pending
+            .iter()
+            .filter(|(entry_target, _)| entry_target == target)
+            .map(|(_, entry)| entry.clone())
+            .collect();
+        entries.sort_by_key(|entry| {
+            (
+                match entry.role {
+                    InjectionRole::System => 0u8,
+                    InjectionRole::User => 1u8,
+                },
+                entry.sequence,
+            )
+        });
+        entries
+    }
+
+    fn active_injection_scope(&self, target: &InjectionTarget) -> Scope {
+        self.session_scope(&target.session_id)
+            .unwrap_or_else(|| self.scope.clone())
     }
 
     fn active_meta(&self, session_id: &SessionId) -> Option<SessionMeta> {
@@ -1168,6 +1269,224 @@ impl SessionController for MockController {
             operation_id,
             TurnCancelOutcome { accepted: true },
         ))
+    }
+
+    async fn list_injection_targets(
+        &self,
+        session_id: &SessionId,
+    ) -> CoreResult<Vec<InjectionTarget>> {
+        lock_or_recover(&self.injection_target_queries).push(session_id.0.clone());
+        if self.session_scope(session_id).is_none() {
+            return Ok(Vec::new());
+        }
+        Ok(lock_or_recover(&self.injection_targets)
+            .iter()
+            .filter(|target| &target.session_id == session_id)
+            .cloned()
+            .collect())
+    }
+
+    async fn enqueue_injection(
+        &self,
+        operation: OperationContext,
+        target: &InjectionTarget,
+        request: InjectionRequest,
+    ) -> CoreResult<OperationResult<PendingInjection>> {
+        self.injection_action_calls.fetch_add(1, Ordering::SeqCst);
+        let operation_id = operation.operation_id().clone();
+        let scope = self.active_injection_scope(target);
+        let source_id = operation.source().to_string();
+        let outcome: CoreResult<PendingInjection> = async {
+            if !self.injection_target_is_live(target) {
+                return Err(CoreError::Config("injection target is closed".to_string()));
+            }
+            if request.content.trim().is_empty() {
+                return Err(CoreError::Config("injection content is blank".to_string()));
+            }
+            let pending = self.push_injection(target, request, &source_id);
+            self.publish_injection_updated(
+                &scope,
+                target,
+                Some(pending.id.clone()),
+                Some(pending.source_id.clone()),
+                TurnInjectionStatus::Queued,
+            )
+            .await?;
+            Ok(pending)
+        }
+        .await;
+        complete_mock_operation(
+            &scope,
+            operation,
+            "injection.enqueue",
+            if outcome.is_ok() {
+                ActivityStatus::Succeeded
+            } else {
+                ActivityStatus::Failed
+            },
+            Some(target.session_id.clone()),
+        )
+        .await?;
+        outcome.map(|pending| operation_result(operation_id, pending))
+    }
+
+    async fn enqueue_injections(
+        &self,
+        operation: OperationContext,
+        target: &InjectionTarget,
+        requests: Vec<InjectionRequest>,
+    ) -> CoreResult<OperationResult<Vec<PendingInjection>>> {
+        self.injection_action_calls.fetch_add(1, Ordering::SeqCst);
+        let operation_id = operation.operation_id().clone();
+        let scope = self.active_injection_scope(target);
+        let source_id = operation.source().to_string();
+        let outcome: CoreResult<Vec<PendingInjection>> = async {
+            if !self.injection_target_is_live(target) {
+                return Err(CoreError::Config("injection target is closed".to_string()));
+            }
+            if requests.is_empty()
+                || requests
+                    .iter()
+                    .any(|request| request.content.trim().is_empty())
+            {
+                return Err(CoreError::Config("invalid injection batch".to_string()));
+            }
+            let pending: Vec<_> = requests
+                .into_iter()
+                .map(|request| self.push_injection(target, request, &source_id))
+                .collect();
+            for entry in &pending {
+                self.publish_injection_updated(
+                    &scope,
+                    target,
+                    Some(entry.id.clone()),
+                    Some(entry.source_id.clone()),
+                    TurnInjectionStatus::Queued,
+                )
+                .await?;
+            }
+            Ok(pending)
+        }
+        .await;
+        complete_mock_operation(
+            &scope,
+            operation,
+            "injection.enqueue_batch",
+            if outcome.is_ok() {
+                ActivityStatus::Succeeded
+            } else {
+                ActivityStatus::Failed
+            },
+            Some(target.session_id.clone()),
+        )
+        .await?;
+        outcome.map(|pending| operation_result(operation_id, pending))
+    }
+
+    async fn list_injections(
+        &self,
+        target: &InjectionTarget,
+    ) -> CoreResult<Vec<PendingInjection>> {
+        if !self.injection_target_is_live(target) {
+            return Err(CoreError::Config("injection target is closed".to_string()));
+        }
+        Ok(self.ordered_pending_injections(target))
+    }
+
+    async fn pop_injection(
+        &self,
+        operation: OperationContext,
+        target: &InjectionTarget,
+        role: InjectionRole,
+    ) -> CoreResult<OperationResult<Option<PendingInjection>>> {
+        self.injection_action_calls.fetch_add(1, Ordering::SeqCst);
+        let operation_id = operation.operation_id().clone();
+        let scope = self.active_injection_scope(target);
+        let outcome: CoreResult<Option<PendingInjection>> = async {
+            if !self.injection_target_is_live(target) {
+                return Err(CoreError::Config("injection target is closed".to_string()));
+            }
+            let removed = {
+                let mut pending = lock_or_recover(&self.injection_pending);
+                let index = pending.iter().rposition(|(entry_target, entry)| {
+                    entry_target == target && entry.role == role
+                });
+                index.map(|index| pending.remove(index).1)
+            };
+            if let Some(entry) = &removed {
+                self.publish_injection_updated(
+                    &scope,
+                    target,
+                    Some(entry.id.clone()),
+                    Some(entry.source_id.clone()),
+                    TurnInjectionStatus::Removed,
+                )
+                .await?;
+            }
+            Ok(removed)
+        }
+        .await;
+        complete_mock_operation(
+            &scope,
+            operation,
+            "injection.pop",
+            match &outcome {
+                Ok(None) => ActivityStatus::NoOp,
+                Ok(Some(_)) => ActivityStatus::Succeeded,
+                Err(_) => ActivityStatus::Failed,
+            },
+            Some(target.session_id.clone()),
+        )
+        .await?;
+        outcome.map(|outcome| operation_result(operation_id, outcome))
+    }
+
+    async fn remove_injection(
+        &self,
+        operation: OperationContext,
+        target: &InjectionTarget,
+        id: &str,
+    ) -> CoreResult<OperationResult<Option<PendingInjection>>> {
+        self.injection_action_calls.fetch_add(1, Ordering::SeqCst);
+        let operation_id = operation.operation_id().clone();
+        let scope = self.active_injection_scope(target);
+        let outcome: CoreResult<Option<PendingInjection>> = async {
+            if !self.injection_target_is_live(target) {
+                return Err(CoreError::Config("injection target is closed".to_string()));
+            }
+            let removed = {
+                let mut pending = lock_or_recover(&self.injection_pending);
+                let index = pending.iter().position(|(entry_target, entry)| {
+                    entry_target == target && entry.id == id
+                });
+                index.map(|index| pending.remove(index).1)
+            };
+            if let Some(entry) = &removed {
+                self.publish_injection_updated(
+                    &scope,
+                    target,
+                    Some(entry.id.clone()),
+                    Some(entry.source_id.clone()),
+                    TurnInjectionStatus::Removed,
+                )
+                .await?;
+            }
+            Ok(removed)
+        }
+        .await;
+        complete_mock_operation(
+            &scope,
+            operation,
+            "injection.remove",
+            match &outcome {
+                Ok(None) => ActivityStatus::NoOp,
+                Ok(Some(_)) => ActivityStatus::Succeeded,
+                Err(_) => ActivityStatus::Failed,
+            },
+            Some(target.session_id.clone()),
+        )
+        .await?;
+        outcome.map(|outcome| operation_result(operation_id, outcome))
     }
 
     async fn submit_turn_and_wait(
@@ -18088,6 +18407,1033 @@ async fn session_tools_reads_fence_the_live_incarnation_around_controller_reads(
     assert_eq!(calls.live_status_calls.len(), 5);
     assert!(calls.attach_calls.is_empty());
     assert_eq!(calls.create_calls, 0);
+
+    scope.request_shutdown();
+    finish_run(run_task).await.expect("graceful daemon shutdown");
+}
+
+// --- DMN-API-03 / PROTO-API-03 / PROTO-API-06: turn injection RPC, events, completion ---
+
+async fn assert_no_session_notifications(
+    extension: &FrontendDaemonExtension,
+    scope: &Scope,
+    client: &mut TcpJsonClient,
+) {
+    extension
+        .quiesce(scope, QuiescePhase::DrainObservers)
+        .await
+        .expect("drain observer events");
+    let id = client.send_request("health", json!({})).await;
+    let (response, notifications) = client.read_until_response(id).await;
+    assert_eq!(response["result"]["status"], json!("ok"));
+    assert!(
+        notifications.is_empty(),
+        "unexpected session notifications: {notifications:?}"
+    );
+}
+
+async fn read_expected_notifications(client: &mut TcpJsonClient, count: usize) -> Vec<Value> {
+    let mut notifications = Vec::with_capacity(count);
+    for _ in 0..count {
+        notifications.push(client.read_next_frame().await);
+    }
+    notifications
+}
+
+struct RpcInjectionCompletionCommand {
+    spec: CommandSpec,
+}
+
+impl RpcInjectionCompletionCommand {
+    fn new() -> Self {
+        Self {
+            spec: CommandSpec {
+                name: "/inject".to_string(),
+                aliases: Vec::new(),
+                summary: "injection completion fixture".to_string(),
+                grammar: CommandGrammar {
+                    alternatives: vec![CommandAlternative {
+                        arguments: vec![
+                            CommandArgSpec {
+                                name: "to".to_string(),
+                                syntax_label: None,
+                                kind: CommandArgKind::Literal {
+                                    value: "to".to_string(),
+                                    description: "Target a specific live execution".to_string(),
+                                },
+                                cardinality: CommandArgCardinality::Required,
+                                candidate_source: None,
+                                raw_syntax: None,
+                            },
+                            CommandArgSpec {
+                                name: "execution_id".to_string(),
+                                syntax_label: None,
+                                kind: CommandArgKind::Token,
+                                cardinality: CommandArgCardinality::Required,
+                                candidate_source: Some(CommandCandidateSource::Context {
+                                    key: "injection.targets".to_string(),
+                                }),
+                                raw_syntax: None,
+                            },
+                        ],
+                        options: Vec::new(),
+                        input_policy: None,
+                    }],
+                },
+                input_policy: Default::default(),
+            },
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl SharedCommand for RpcInjectionCompletionCommand {
+    fn spec(&self) -> &CommandSpec {
+        &self.spec
+    }
+
+    fn kind(&self, _invocation: &CommandInvocation) -> CommandKind {
+        CommandKind::Query
+    }
+
+    async fn execute(
+        &self,
+        _scope: &Scope,
+        _operation: Option<OperationContext>,
+        _context: &CommandContext,
+        _invocation: &CommandInvocation,
+    ) -> CoreResult<CommandOutput> {
+        Ok(CommandOutput {
+            content: String::new(),
+            is_error: false,
+            extra: serde_json::Map::new(),
+            presentation: None,
+        })
+    }
+}
+
+// Spec: DMN-API-03 / PROTO-API-06.
+#[tokio::test]
+async fn injection_rpc_methods_are_strict_typed_and_route_operations() {
+    let config = api_test_config();
+    let scope = Scope::new_root(document(&config));
+    let controller = Arc::new(MockController::new(&scope));
+    scope
+        .register_service::<dyn SessionController>(controller.clone())
+        .expect("register session controller");
+    let extension = Arc::new(FrontendDaemonExtension::new());
+    initialize_daemon(&extension, &scope).await;
+    let addr = tcp_endpoint(extension.as_ref());
+    let run_task = spawn_run(&extension, &scope);
+    let mut client = tcp_client(addr).await;
+
+    let session_id = client.create_session("injection-rpc").await;
+    let root_agent = format!("{session_id}.agent-0");
+    let root_target = InjectionTarget {
+        session_id: SessionId::new(session_id.clone()),
+        agent_id: AgentId::new(root_agent.clone()),
+        execution_id: "exec-root".to_string(),
+    };
+    let child_target = InjectionTarget {
+        session_id: SessionId::new(session_id.clone()),
+        agent_id: AgentId::new(format!("{session_id}.agent-0.child-1")),
+        execution_id: "exec-child".to_string(),
+    };
+    controller.set_injection_targets(vec![root_target.clone(), child_target.clone()]);
+
+    let invalid_requests = [
+        (
+            "turn.injection.targets",
+            json!({ "session_id": session_id, "extra": true }),
+        ),
+        (
+            "turn.injection.list",
+            json!({ "session_id": session_id, "agent_id": root_agent }),
+        ),
+        (
+            "turn.injection.list",
+            json!({
+                "session_id": session_id,
+                "agent_id": root_agent,
+                "execution_id": "exec-root",
+                "extra": true
+            }),
+        ),
+        (
+            "turn.injection.enqueue",
+            json!({
+                "session_id": session_id,
+                "agent_id": root_agent,
+                "execution_id": "exec-root",
+                "role": "user",
+                "content": "text",
+                "operation_id": "client-supplied"
+            }),
+        ),
+        (
+            "turn.injection.enqueue",
+            json!({
+                "session_id": session_id,
+                "agent_id": root_agent,
+                "execution_id": "exec-root",
+                "role": "user",
+                "content": "text",
+                "timeout_ms": "25"
+            }),
+        ),
+        (
+            "turn.injection.enqueue_batch",
+            json!({
+                "session_id": session_id,
+                "agent_id": root_agent,
+                "execution_id": "exec-root",
+                "requests": [{ "role": "user", "content": "text", "extra": true }]
+            }),
+        ),
+        (
+            "turn.injection.enqueue_batch",
+            json!({
+                "session_id": session_id,
+                "agent_id": root_agent,
+                "execution_id": "exec-root"
+            }),
+        ),
+        (
+            "turn.injection.pop",
+            json!({
+                "session_id": session_id,
+                "agent_id": root_agent,
+                "execution_id": "exec-root",
+                "role": "assistant"
+            }),
+        ),
+        (
+            "turn.injection.remove",
+            json!({
+                "session_id": session_id,
+                "agent_id": root_agent,
+                "execution_id": "exec-root"
+            }),
+        ),
+    ];
+    for (method, params) in invalid_requests {
+        let id = client.send_request(method, params).await;
+        let (response, notifications) = client.read_until_response(id).await;
+        assert!(notifications.is_empty());
+        assert_fixed_error(&response, -32602, "Invalid params");
+    }
+    assert_eq!(controller.injection_action_calls(), 0);
+    assert!(controller.injection_target_queries().is_empty());
+
+    let targets_id = client
+        .send_request(
+            "turn.injection.targets",
+            json!({ "session_id": session_id }),
+        )
+        .await;
+    let (targets, notifications) = client.read_until_response(targets_id).await;
+    assert!(notifications.is_empty());
+    assert_eq!(
+        targets["result"],
+        serde_json::to_value(vec![root_target.clone(), child_target.clone()])
+            .expect("serialize expected targets")
+    );
+    assert_eq!(
+        controller.injection_target_queries(),
+        vec![session_id.clone()]
+    );
+
+    let activity_subscription_id = client
+        .send_request(
+            "events.subscribe",
+            json!({ "session_id": session_id, "events": ["activity.completed"] }),
+        )
+        .await;
+    let (activity_subscription, notifications) = client
+        .read_until_response(activity_subscription_id)
+        .await;
+    assert!(notifications.is_empty());
+    assert_eq!(
+        activity_subscription["result"]["scope"],
+        json!({ "session_id": session_id })
+    );
+    assert_eq!(
+        activity_subscription["result"]["events"],
+        json!(["activity.completed"])
+    );
+    let message_subscription_id = client
+        .send_request(
+            "events.subscribe",
+            json!({ "global": true, "events": ["operation.message"] }),
+        )
+        .await;
+    let (message_subscription, notifications) = client
+        .read_until_response(message_subscription_id)
+        .await;
+    assert!(notifications.is_empty());
+    assert_eq!(message_subscription["result"]["scope"], json!({ "global": true }));
+    assert_eq!(
+        message_subscription["result"]["events"],
+        json!(["operation.message"])
+    );
+
+    let mut collected_notifications = Vec::new();
+    let mut action_operation_ids = Vec::new();
+
+    let enqueue_id = client
+        .send_request(
+            "turn.injection.enqueue",
+            json!({
+                "session_id": session_id,
+                "agent_id": root_agent,
+                "execution_id": "exec-root",
+                "role": "user",
+                "content": "root user",
+                "timeout_ms": 250
+            }),
+        )
+        .await;
+    let (enqueue, notifications) = client.read_until_response(enqueue_id).await;
+    collected_notifications.extend(notifications);
+    let operation_id = assert_operation_envelope(&enqueue).to_string();
+    action_operation_ids.push(operation_id.clone());
+    assert_eq!(enqueue["result"]["outcome"]["id"], json!("injection-1"));
+    assert_eq!(enqueue["result"]["outcome"]["sequence"], json!(1));
+    assert_eq!(enqueue["result"]["outcome"]["role"], json!("user"));
+    assert_eq!(enqueue["result"]["outcome"]["content"], json!("root user"));
+    assert_eq!(enqueue["result"]["outcome"]["timeout_ms"], json!(250));
+    assert_eq!(enqueue["result"]["outcome"]["created_at_ms"], json!(1));
+    let source_id = enqueue["result"]["outcome"]["source_id"]
+        .as_str()
+        .expect("trusted operation source")
+        .to_string();
+    assert!(source_id.starts_with("rpc:"));
+
+    let batch_id = client
+        .send_request(
+            "turn.injection.enqueue_batch",
+            json!({
+                "session_id": session_id,
+                "agent_id": root_agent,
+                "execution_id": "exec-root",
+                "requests": [
+                    { "role": "system", "content": "system batch" },
+                    { "role": "user", "content": "user batch", "timeout_ms": 0 }
+                ]
+            }),
+        )
+        .await;
+    let (batch, notifications) = client.read_until_response(batch_id).await;
+    collected_notifications.extend(notifications);
+    action_operation_ids.push(assert_operation_envelope(&batch).to_string());
+    let batch_outcome = batch["result"]["outcome"]
+        .as_array()
+        .expect("batch receipts");
+    assert_eq!(batch_outcome.len(), 2);
+    assert_eq!(batch_outcome[0]["id"], json!("injection-2"));
+    assert_eq!(batch_outcome[0]["sequence"], json!(2));
+    assert_eq!(batch_outcome[0]["role"], json!("system"));
+    assert_eq!(batch_outcome[0]["content"], json!("system batch"));
+    assert!(batch_outcome[0]["timeout_ms"].is_null());
+    assert_eq!(batch_outcome[1]["id"], json!("injection-3"));
+    assert_eq!(batch_outcome[1]["sequence"], json!(3));
+    assert_eq!(batch_outcome[1]["role"], json!("user"));
+    assert_eq!(batch_outcome[1]["content"], json!("user batch"));
+    assert_eq!(batch_outcome[1]["timeout_ms"], json!(0));
+    assert_eq!(batch_outcome[1]["source_id"], json!(source_id));
+
+    let list_id = client
+        .send_request(
+            "turn.injection.list",
+            json!({
+                "session_id": session_id,
+                "agent_id": root_agent,
+                "execution_id": "exec-root"
+            }),
+        )
+        .await;
+    let (listed, notifications) = client.read_until_response(list_id).await;
+    collected_notifications.extend(notifications);
+    let listed_ids: Vec<_> = listed["result"]
+        .as_array()
+        .expect("pending injections")
+        .iter()
+        .map(|entry| entry["id"].as_str().expect("pending id"))
+        .collect();
+    assert_eq!(listed_ids, vec!["injection-2", "injection-1", "injection-3"]);
+
+    let pop_id = client
+        .send_request(
+            "turn.injection.pop",
+            json!({
+                "session_id": session_id,
+                "agent_id": root_agent,
+                "execution_id": "exec-root",
+                "role": "user"
+            }),
+        )
+        .await;
+    let (popped, notifications) = client.read_until_response(pop_id).await;
+    collected_notifications.extend(notifications);
+    action_operation_ids.push(assert_operation_envelope(&popped).to_string());
+    assert_eq!(popped["result"]["outcome"]["id"], json!("injection-3"));
+
+    let remove_id = client
+        .send_request(
+            "turn.injection.remove",
+            json!({
+                "session_id": session_id,
+                "agent_id": root_agent,
+                "execution_id": "exec-root",
+                "id": "injection-2"
+            }),
+        )
+        .await;
+    let (removed, notifications) = client.read_until_response(remove_id).await;
+    collected_notifications.extend(notifications);
+    action_operation_ids.push(assert_operation_envelope(&removed).to_string());
+    assert_eq!(removed["result"]["outcome"]["id"], json!("injection-2"));
+
+    let remove_missing_id = client
+        .send_request(
+            "turn.injection.remove",
+            json!({
+                "session_id": session_id,
+                "agent_id": root_agent,
+                "execution_id": "exec-root",
+                "id": "missing-injection"
+            }),
+        )
+        .await;
+    let (remove_missing, notifications) = client.read_until_response(remove_missing_id).await;
+    collected_notifications.extend(notifications);
+    action_operation_ids.push(assert_operation_envelope(&remove_missing).to_string());
+    assert!(remove_missing["result"]["outcome"].is_null());
+
+    let pop_missing_id = client
+        .send_request(
+            "turn.injection.pop",
+            json!({
+                "session_id": session_id,
+                "agent_id": root_agent,
+                "execution_id": "exec-root",
+                "role": "system"
+            }),
+        )
+        .await;
+    let (pop_missing, notifications) = client.read_until_response(pop_missing_id).await;
+    collected_notifications.extend(notifications);
+    action_operation_ids.push(assert_operation_envelope(&pop_missing).to_string());
+    assert!(pop_missing["result"]["outcome"].is_null());
+
+    let stale_id = client
+        .send_request(
+            "turn.injection.enqueue",
+            json!({
+                "session_id": session_id,
+                "agent_id": root_agent,
+                "execution_id": "exec-stale",
+                "role": "user",
+                "content": "stale target"
+            }),
+        )
+        .await;
+    let (stale, notifications) = client.read_until_response(stale_id).await;
+    collected_notifications.extend(notifications);
+    assert_eq!(stale["error"]["code"], json!(-32000));
+    assert_eq!(stale["error"]["message"], json!("Operation failed"));
+    let stale_operation_id = stale["error"]["data"]["operation_id"]
+        .as_str()
+        .expect("correlated failed action operation id")
+        .to_string();
+    assert_eq!(
+        stale["error"]["data"].as_object().expect("error data object").len(),
+        1
+    );
+    action_operation_ids.push(stale_operation_id);
+
+    let final_list_id = client
+        .send_request(
+            "turn.injection.list",
+            json!({
+                "session_id": session_id,
+                "agent_id": root_agent,
+                "execution_id": "exec-root"
+            }),
+        )
+        .await;
+    let (final_list, notifications) = client.read_until_response(final_list_id).await;
+    collected_notifications.extend(notifications);
+    let final_ids: Vec<_> = final_list["result"]
+        .as_array()
+        .expect("final pending injections")
+        .iter()
+        .map(|entry| entry["id"].as_str().expect("final pending id"))
+        .collect();
+    assert_eq!(final_ids, vec!["injection-1"]);
+
+    extension
+        .quiesce(&scope, QuiescePhase::DrainObservers)
+        .await
+        .expect("drain injection operation completions");
+    while collected_notifications.len() < action_operation_ids.len() {
+        collected_notifications.push(client.read_next_frame().await);
+    }
+
+    let mut expected_ids: BTreeSet<_> = action_operation_ids.iter().cloned().collect();
+    assert_eq!(expected_ids.len(), action_operation_ids.len());
+    assert_eq!(collected_notifications.len(), action_operation_ids.len());
+    let mut observed_kinds = Vec::new();
+    for notification in &collected_notifications {
+        assert_eq!(notification["method"], json!("activity.completed"));
+        let params = notification["params"].as_object().expect("activity params");
+        assert!(!params.contains_key("session_id"));
+        let operation_id = params["operation_id"]
+            .as_str()
+            .expect("activity operation id")
+            .to_string();
+        assert!(
+            expected_ids.remove(&operation_id),
+            "unexpected or duplicate activity operation id: {operation_id}"
+        );
+        observed_kinds.push((
+            params["kind"].as_str().expect("activity kind").to_string(),
+            params["status"].as_str().expect("activity status").to_string(),
+        ));
+    }
+    assert!(expected_ids.is_empty());
+    assert_eq!(
+        observed_kinds
+            .iter()
+            .filter(|(kind, status)| {
+                kind.as_str() == "injection.enqueue" && status.as_str() == "failed"
+            })
+            .count(),
+        1
+    );
+    assert_eq!(
+        observed_kinds
+            .iter()
+            .filter(|(kind, status)| {
+                (kind.as_str() == "injection.pop" || kind.as_str() == "injection.remove")
+                    && status.as_str() == "no_op"
+            })
+            .count(),
+        2
+    );
+
+    scope.request_shutdown();
+    finish_run(run_task).await.expect("graceful daemon shutdown");
+}
+
+// Spec: DMN-API-03 / PROTO-API-03 / PROTO-API-06.
+#[tokio::test]
+async fn injection_session_events_respect_scope_cutoff_and_closed_retirement() {
+    let config = api_test_config();
+    let scope = Scope::new_root(document(&config));
+    let controller = Arc::new(MockController::new(&scope));
+    scope
+        .register_service::<dyn SessionController>(controller.clone())
+        .expect("register session controller");
+    let extension = Arc::new(FrontendDaemonExtension::new());
+    initialize_daemon(&extension, &scope).await;
+    let addr = tcp_endpoint(extension.as_ref());
+    let run_task = spawn_run(&extension, &scope);
+    let mut alpha = tcp_client(addr).await;
+    let mut beta = tcp_client(addr).await;
+    let alpha_session = alpha.create_session("injection-events-alpha").await;
+    let beta_session = beta.create_session("injection-events-beta").await;
+    let alpha_scope = controller
+        .session_scope(&SessionId::new(alpha_session.clone()))
+        .expect("alpha live scope");
+    let beta_scope = controller
+        .session_scope(&SessionId::new(beta_session.clone()))
+        .expect("beta live scope");
+    let alpha_target = InjectionTarget {
+        session_id: SessionId::new(alpha_session.clone()),
+        agent_id: AgentId::new(format!("{alpha_session}.agent-0")),
+        execution_id: "exec-alpha".to_string(),
+    };
+    let beta_target = InjectionTarget {
+        session_id: SessionId::new(beta_session.clone()),
+        agent_id: AgentId::new(format!("{beta_session}.agent-0")),
+        execution_id: "exec-beta".to_string(),
+    };
+
+    alpha_scope
+        .event_bus()
+        .publish(
+            &topics::TURN_INJECTION_UPDATED,
+            &alpha_scope,
+            "injection_event_test",
+            None,
+            TurnInjectionUpdatedEvent {
+                target: alpha_target.clone(),
+                id: Some("pre-subscribe".to_string()),
+                source_id: Some("cli:pre".to_string()),
+                status: TurnInjectionStatus::Queued,
+            },
+        )
+        .await
+        .expect("publish pre-subscription injection update");
+    extension
+        .quiesce(&scope, QuiescePhase::DrainObservers)
+        .await
+        .expect("drain pre-subscription event");
+
+    let (alpha_subscription, notifications) = alpha
+        .subscribe_session_events(
+            &alpha_session,
+            &[
+                "turn.injection.updated",
+                "turn.injection.user_committed",
+                "session.deleted",
+            ],
+        )
+        .await;
+    assert!(notifications.is_empty(), "subscriptions never replay");
+    assert_eq!(
+        alpha_subscription["result"]["events"],
+        json!([
+            "turn.injection.updated",
+            "turn.injection.user_committed",
+            "session.deleted"
+        ])
+    );
+    let (beta_subscription, notifications) = beta
+        .subscribe_session_events(&beta_session, &["turn.injection.updated"])
+        .await;
+    assert!(notifications.is_empty());
+    assert_eq!(
+        beta_subscription["result"]["events"],
+        json!(["turn.injection.updated"])
+    );
+
+    let invalid_global_id = alpha
+        .send_request(
+            "events.subscribe",
+            json!({
+                "global": true,
+                "events": ["turn.injection.user_committed"]
+            }),
+        )
+        .await;
+    let (invalid_global, notifications) = alpha.read_until_response(invalid_global_id).await;
+    assert!(notifications.is_empty());
+    assert_fixed_error(&invalid_global, -32602, "Invalid params");
+
+    let updated_event = TurnInjectionUpdatedEvent {
+        target: alpha_target.clone(),
+        id: Some("update-1".to_string()),
+        source_id: Some("cli:1".to_string()),
+        status: TurnInjectionStatus::Queued,
+    };
+    let committed_event = UserInjectionCommittedEvent {
+        target: alpha_target.clone(),
+        id: "commit-1".to_string(),
+        source_id: "cli:1".to_string(),
+        content: "committed alpha".to_string(),
+    };
+    alpha_scope
+        .event_bus()
+        .publish(
+            &topics::TURN_INJECTION_UPDATED,
+            &alpha_scope,
+            "injection_event_test",
+            None,
+            updated_event.clone(),
+        )
+        .await
+        .expect("publish alpha injection update");
+    let child_scope = alpha_scope.fork();
+    child_scope
+        .event_bus()
+        .publish(
+            &topics::TURN_INJECTION_USER_COMMITTED,
+            &child_scope,
+            "injection_event_test",
+            None,
+            committed_event.clone(),
+        )
+        .await
+        .expect("publish child-scoped committed injection");
+    extension
+        .quiesce(&scope, QuiescePhase::DrainObservers)
+        .await
+        .expect("drain alpha injection events");
+    let alpha_events = read_expected_notifications(&mut alpha, 2).await;
+    let updated = alpha_events
+        .iter()
+        .find(|notification| notification["method"] == json!("turn.injection.updated"))
+        .expect("alpha injection update delivered");
+    let committed = alpha_events
+        .iter()
+        .find(|notification| notification["method"] == json!("turn.injection.user_committed"))
+        .expect("alpha committed user injection delivered");
+    assert_eq!(
+        updated["params"],
+        serde_json::to_value(&updated_event).expect("serialize expected update")
+    );
+    assert!(updated["params"].get("content").is_none());
+    assert_eq!(
+        committed["params"],
+        serde_json::to_value(&committed_event).expect("serialize expected committed event")
+    );
+    assert_no_session_notifications(&extension, &scope, &mut beta).await;
+
+    scope
+        .event_bus()
+        .publish(
+            &topics::TURN_INJECTION_UPDATED,
+            &scope,
+            "injection_event_test",
+            None,
+            TurnInjectionUpdatedEvent {
+                target: alpha_target.clone(),
+                id: Some("root-spoof".to_string()),
+                source_id: None,
+                status: TurnInjectionStatus::Queued,
+            },
+        )
+        .await
+        .expect("publish root-lineage spoof");
+    beta_scope
+        .event_bus()
+        .publish(
+            &topics::TURN_INJECTION_UPDATED,
+            &beta_scope,
+            "injection_event_test",
+            None,
+            TurnInjectionUpdatedEvent {
+                target: alpha_target.clone(),
+                id: Some("cross-scope".to_string()),
+                source_id: None,
+                status: TurnInjectionStatus::Queued,
+            },
+        )
+        .await
+        .expect("publish cross-scope spoof");
+    alpha_scope
+        .event_bus()
+        .publish(
+            &topics::TURN_INJECTION_UPDATED,
+            &alpha_scope,
+            "injection_event_test",
+            None,
+            TurnInjectionUpdatedEvent {
+                target: beta_target.clone(),
+                id: Some("wrong-target".to_string()),
+                source_id: None,
+                status: TurnInjectionStatus::Queued,
+            },
+        )
+        .await
+        .expect("publish wrong-target spoof");
+    assert_no_session_notifications(&extension, &scope, &mut alpha).await;
+    assert_no_session_notifications(&extension, &scope, &mut beta).await;
+
+    beta_scope
+        .event_bus()
+        .publish(
+            &topics::TURN_INJECTION_USER_COMMITTED,
+            &beta_scope,
+            "injection_event_test",
+            None,
+            UserInjectionCommittedEvent {
+                target: beta_target.clone(),
+                id: "beta-commit".to_string(),
+                source_id: "cli:beta".to_string(),
+                content: "beta secret".to_string(),
+            },
+        )
+        .await
+        .expect("publish beta committed injection");
+    assert_no_session_notifications(&extension, &scope, &mut beta).await;
+
+    let beta_updated = TurnInjectionUpdatedEvent {
+        target: beta_target.clone(),
+        id: Some("beta-update".to_string()),
+        source_id: Some("cli:beta".to_string()),
+        status: TurnInjectionStatus::Queued,
+    };
+    beta_scope
+        .event_bus()
+        .publish(
+            &topics::TURN_INJECTION_UPDATED,
+            &beta_scope,
+            "injection_event_test",
+            None,
+            beta_updated.clone(),
+        )
+        .await
+        .expect("publish beta injection update");
+    extension
+        .quiesce(&scope, QuiescePhase::DrainObservers)
+        .await
+        .expect("drain beta update");
+    let beta_event = beta.read_next_frame().await;
+    assert_eq!(beta_event["method"], json!("turn.injection.updated"));
+    assert_eq!(
+        beta_event["params"],
+        serde_json::to_value(&beta_updated).expect("serialize expected beta update")
+    );
+
+    let close_id = alpha
+        .send_request("session.close", json!({ "session_id": alpha_session }))
+        .await;
+    let (close, notifications) = alpha.read_until_response(close_id).await;
+    assert_operation_envelope(&close);
+    assert!(notifications.is_empty());
+    assert_eq!(close["result"]["outcome"], json!({ "closed": true }));
+    extension
+        .quiesce(&scope, QuiescePhase::DrainObservers)
+        .await
+        .expect("drain close retirement");
+
+    alpha_scope
+        .event_bus()
+        .publish(
+            &topics::TURN_INJECTION_UPDATED,
+            &alpha_scope,
+            "injection_event_test",
+            None,
+            TurnInjectionUpdatedEvent {
+                target: alpha_target.clone(),
+                id: Some("post-close-update".to_string()),
+                source_id: None,
+                status: TurnInjectionStatus::Closed,
+            },
+        )
+        .await
+        .expect("publish post-close update");
+    alpha_scope
+        .event_bus()
+        .publish(
+            &topics::TURN_INJECTION_USER_COMMITTED,
+            &alpha_scope,
+            "injection_event_test",
+            None,
+            UserInjectionCommittedEvent {
+                target: alpha_target.clone(),
+                id: "post-close-commit".to_string(),
+                source_id: "cli:late".to_string(),
+                content: "must not leak".to_string(),
+            },
+        )
+        .await
+        .expect("publish post-close commit");
+    assert_no_session_notifications(&extension, &scope, &mut alpha).await;
+
+    scope
+        .event_bus()
+        .publish(
+            &topics::SESSION_DELETED,
+            &scope,
+            "injection_event_test",
+            None,
+            SessionDeletedEvent {
+                session_id: SessionId::new(alpha_session.clone()),
+                operation_id: None,
+            },
+        )
+        .await
+        .expect("publish retained deletion event");
+    extension
+        .quiesce(&scope, QuiescePhase::DrainObservers)
+        .await
+        .expect("drain retained deletion");
+    let deleted = alpha.read_next_frame().await;
+    assert_session_notification(&deleted, "session.deleted", &alpha_session);
+
+    let resubscribe_id = alpha
+        .send_request(
+            "events.subscribe",
+            json!({
+                "session_id": alpha_session,
+                "events": ["turn.injection.updated"]
+            }),
+        )
+        .await;
+    let (resubscribe, notifications) = alpha.read_until_response(resubscribe_id).await;
+    assert!(notifications.is_empty());
+    assert_fixed_error(&resubscribe, -32000, "Operation failed");
+
+    scope.request_shutdown();
+    finish_run(run_task).await.expect("graceful daemon shutdown");
+}
+
+// Spec: DMN-API-03 / CMD-API-01 / AGT-API-09.
+#[tokio::test]
+async fn injection_command_completion_uses_selected_live_session_targets() {
+    let config = api_test_config();
+    let scope = Scope::new_root(document(&config));
+    let controller = Arc::new(MockController::new(&scope));
+    scope
+        .register_service::<dyn SessionController>(controller.clone())
+        .expect("register session controller");
+    let registry = Arc::new(CommandRegistry::new());
+    registry
+        .register(Arc::new(RpcInjectionCompletionCommand::new()))
+        .expect("register injection completion fixture");
+    scope
+        .register_service::<CommandRegistry>(registry)
+        .expect("register injection completion registry");
+    let extension = Arc::new(FrontendDaemonExtension::new());
+    initialize_daemon(&extension, &scope).await;
+    let addr = tcp_endpoint(extension.as_ref());
+    let run_task = spawn_run(&extension, &scope);
+    let mut client = tcp_client(addr).await;
+    let session_a = client.create_session("injection-completion-a").await;
+    let session_b = client.create_session("injection-completion-b").await;
+    let target_a_root = InjectionTarget {
+        session_id: SessionId::new(session_a.clone()),
+        agent_id: AgentId::new(format!("{session_a}.agent-0")),
+        execution_id: "exec-a-root-42".to_string(),
+    };
+    let target_a_child = InjectionTarget {
+        session_id: SessionId::new(session_a.clone()),
+        agent_id: AgentId::new(format!("{session_a}.agent-0.child-1")),
+        execution_id: "exec-a-child-7".to_string(),
+    };
+    let target_b_root = InjectionTarget {
+        session_id: SessionId::new(session_b.clone()),
+        agent_id: AgentId::new(format!("{session_b}.agent-0")),
+        execution_id: "exec-b-root-99".to_string(),
+    };
+    controller.set_injection_targets(vec![
+        target_a_root.clone(),
+        target_a_child.clone(),
+        target_b_root.clone(),
+    ]);
+
+    let completion_id = client
+        .send_request(
+            "command.complete",
+            json!({ "input": "/inject to exec-", "session_id": session_a }),
+        )
+        .await;
+    let (completion, notifications) = client.read_until_response(completion_id).await;
+    assert!(notifications.is_empty());
+    let candidates = completion["result"]["candidates"]
+        .as_array()
+        .expect("injection target completion candidates");
+    let insertions: BTreeSet<_> = candidates
+        .iter()
+        .map(|candidate| candidate["insert_text"].as_str().expect("insert text"))
+        .collect();
+    assert_eq!(
+        insertions,
+        BTreeSet::from([
+            target_a_root.execution_id.as_str(),
+            target_a_child.execution_id.as_str()
+        ])
+    );
+    let root_candidate = candidates
+        .iter()
+        .find(|candidate| candidate["insert_text"] == json!(target_a_root.execution_id))
+        .expect("root target candidate");
+    assert!(root_candidate["label"]
+        .as_str()
+        .is_some_and(|label| label.contains("root execution")));
+    assert!(root_candidate["description"]
+        .as_str()
+        .is_some_and(|description| description.starts_with("agent ")));
+    let child_candidate = candidates
+        .iter()
+        .find(|candidate| candidate["insert_text"] == json!(target_a_child.execution_id))
+        .expect("child target candidate");
+    assert!(child_candidate["label"]
+        .as_str()
+        .is_some_and(|label| label.contains("child execution")));
+
+    let prefix_id = client
+        .send_request(
+            "command.complete",
+            json!({ "input": "/inject to exec-a-child", "session_id": session_a }),
+        )
+        .await;
+    let (prefix_completion, notifications) = client.read_until_response(prefix_id).await;
+    assert!(notifications.is_empty());
+    let prefix_candidates = prefix_completion["result"]["candidates"]
+        .as_array()
+        .expect("prefix-filtered injection candidates");
+    assert_eq!(prefix_candidates.len(), 1);
+    assert_eq!(
+        prefix_candidates[0]["insert_text"],
+        json!(target_a_child.execution_id)
+    );
+    assert_eq!(
+        controller.injection_target_queries(),
+        vec![session_a.clone(), session_a.clone()]
+    );
+
+    let global_id = client
+        .send_request("command.complete", json!({ "input": "/inject to " }))
+        .await;
+    let (global_completion, notifications) = client.read_until_response(global_id).await;
+    assert!(notifications.is_empty());
+    let global_candidates = global_completion["result"]["candidates"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert!(global_candidates.iter().all(|candidate| {
+        candidate["insert_text"] != json!(target_a_root.execution_id)
+            && candidate["insert_text"] != json!(target_a_child.execution_id)
+            && candidate["insert_text"] != json!(target_b_root.execution_id)
+    }));
+    assert_eq!(
+        controller.injection_target_queries(),
+        vec![session_a.clone(), session_a.clone()]
+    );
+
+    let other_session_id = client
+        .send_request(
+            "command.complete",
+            json!({ "input": "/inject to ", "session_id": session_b }),
+        )
+        .await;
+    let (other_completion, notifications) = client.read_until_response(other_session_id).await;
+    assert!(notifications.is_empty());
+    let other_candidates = other_completion["result"]["candidates"]
+        .as_array()
+        .expect("other-session injection candidates");
+    assert_eq!(other_candidates.len(), 1);
+    assert_eq!(
+        other_candidates[0]["insert_text"],
+        json!(target_b_root.execution_id)
+    );
+    assert_eq!(
+        controller.injection_target_queries(),
+        vec![session_a.clone(), session_a.clone(), session_b.clone()]
+    );
+
+    let stale_session = "missing-injection-session";
+    let stale_id = client
+        .send_request(
+            "command.complete",
+            json!({ "input": "/inject to ", "session_id": stale_session }),
+        )
+        .await;
+    let (stale_completion, notifications) = client.read_until_response(stale_id).await;
+    assert!(notifications.is_empty());
+    let stale_candidates = stale_completion["result"]["candidates"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert!(stale_candidates.is_empty());
+    assert_eq!(
+        controller.injection_target_queries(),
+        vec![
+            session_a.clone(),
+            session_a.clone(),
+            session_b.clone(),
+            stale_session.to_string()
+        ]
+    );
+    assert!(controller
+        .session_scope(&SessionId::new(stale_session))
+        .is_none());
+    assert_eq!(controller.sessions().len(), 2);
 
     scope.request_shutdown();
     finish_run(run_task).await.expect("graceful daemon shutdown");

@@ -26,6 +26,8 @@ mod sse;
 mod transport;
 #[cfg(any(feature = "openai", feature = "anthropic", feature = "openai-compat"))]
 mod native_scope;
+#[cfg(feature = "anthropic")]
+mod turn_injection;
 #[cfg(any(feature = "openai", feature = "anthropic", feature = "openai-compat"))]
 use transport::ObservedHttpClient;
 #[cfg(any(feature = "openai", feature = "anthropic", feature = "openai-compat"))]

@@ -6,7 +6,7 @@
 
 use rcode_protocol::{
     CommandAlternative, CommandArgCardinality, CommandArgKind, CommandArgSpec,
-    CommandCandidateSource, CommandGrammar, CommandHistory, CommandInputPolicy,
+    CommandCandidateSource, CommandChoice, CommandGrammar, CommandHistory, CommandInputPolicy,
     CommandInvocation, CommandOptionArity, CommandOptionSpec, CommandOutput,
     CommandRawSyntaxSpec, CommandSpec, ModelCatalogSnapshot, Presentation,
     ProviderModelCatalog,
@@ -15,6 +15,15 @@ use std::path::PathBuf;
 
 const MODEL_LIST_DESCRIPTION: &str = "List providers or browse their models";
 const MODEL_FALLBACKS_DESCRIPTION: &str = "Set or clear fallback models";
+const INJECT_TO_DESCRIPTION: &str =
+    "Target a specific live execution instead of the focused session's root";
+const INJECT_LIST_DESCRIPTION: &str = "List pending injections for the target execution";
+const INJECT_POP_DESCRIPTION: &str = "Withdraw the newest pending injection of the selected role";
+const INJECT_REMOVE_DESCRIPTION: &str = "Withdraw a pending injection by its identifier";
+const INJECT_USER_DESCRIPTION: &str = "Queue the text as a user-role injection";
+const INJECT_SYSTEM_DESCRIPTION: &str = "Queue the text as a system-role injection";
+const INJECT_TIMEOUT_DESCRIPTION: &str =
+    "Interrupt the current iteration after the given milliseconds";
 
 /// Returns the canonical descriptor for Agent's `/new` command.
 ///
@@ -407,6 +416,139 @@ pub fn config_command_spec() -> CommandSpec {
     spec
 }
 
+/// Returns the canonical descriptor for Agent's `/inject` command.
+///
+/// The timeout option value is a single shell-like `Token` because the shared grammar has no
+/// numeric kind; the Agent handler must validate it as a nonnegative decimal millisecond count.
+///
+/// Spec: CMD-API-01
+pub fn inject_command_spec() -> CommandSpec {
+    let mut spec = command_spec(
+        "/inject",
+        "manage pending turn injections",
+        vec![
+            Vec::new(),
+            inject_target_prefix(),
+            vec![inject_action_argument("list", INJECT_LIST_DESCRIPTION)],
+            {
+                let mut arguments = inject_target_prefix();
+                arguments.push(inject_action_argument("list", INJECT_LIST_DESCRIPTION));
+                arguments
+            },
+            vec![
+                inject_action_argument("pop", INJECT_POP_DESCRIPTION),
+                inject_role_argument(),
+            ],
+            {
+                let mut arguments = inject_target_prefix();
+                arguments.push(inject_action_argument("pop", INJECT_POP_DESCRIPTION));
+                arguments.push(inject_role_argument());
+                arguments
+            },
+            vec![
+                inject_action_argument("remove", INJECT_REMOVE_DESCRIPTION),
+                argument(
+                    "id",
+                    CommandArgKind::Token,
+                    CommandArgCardinality::Required,
+                ),
+            ],
+            {
+                let mut arguments = inject_target_prefix();
+                arguments.push(inject_action_argument("remove", INJECT_REMOVE_DESCRIPTION));
+                arguments.push(argument(
+                    "id",
+                    CommandArgKind::Token,
+                    CommandArgCardinality::Required,
+                ));
+                arguments
+            },
+            inject_enqueue_arguments(),
+            {
+                let mut arguments = inject_target_prefix();
+                arguments.extend(inject_enqueue_arguments());
+                arguments
+            },
+        ],
+    );
+    for index in [8, 9] {
+        spec.grammar.alternatives[index]
+            .options
+            .push(inject_timeout_option());
+    }
+    spec
+}
+
+fn inject_target_prefix() -> Vec<CommandArgSpec> {
+    vec![
+        literal_argument(
+            "to",
+            "to",
+            INJECT_TO_DESCRIPTION,
+            CommandArgCardinality::Required,
+        ),
+        context_argument(
+            "execution_id",
+            CommandArgKind::Token,
+            CommandArgCardinality::Required,
+            "injection.targets",
+        ),
+    ]
+}
+
+fn inject_action_argument(value: &str, description: &str) -> CommandArgSpec {
+    literal_argument(
+        "action",
+        value,
+        description,
+        CommandArgCardinality::Required,
+    )
+}
+
+fn inject_role_argument() -> CommandArgSpec {
+    argument(
+        "role",
+        CommandArgKind::Choice {
+            values: vec![
+                CommandChoice {
+                    value: "user".to_string(),
+                    description: INJECT_USER_DESCRIPTION.to_string(),
+                },
+                CommandChoice {
+                    value: "system".to_string(),
+                    description: INJECT_SYSTEM_DESCRIPTION.to_string(),
+                },
+            ],
+        },
+        CommandArgCardinality::Required,
+    )
+}
+
+fn inject_enqueue_arguments() -> Vec<CommandArgSpec> {
+    vec![
+        inject_role_argument(),
+        argument(
+            "text",
+            CommandArgKind::Token,
+            CommandArgCardinality::Required,
+        ),
+    ]
+}
+
+fn inject_timeout_option() -> CommandOptionSpec {
+    CommandOptionSpec {
+        name: "timeout".to_string(),
+        long: "timeout".to_string(),
+        short: None,
+        description: INJECT_TIMEOUT_DESCRIPTION.to_string(),
+        arity: CommandOptionArity::Value {
+            kind: CommandArgKind::Token,
+            candidate_source: None,
+        },
+        repeatable: false,
+    }
+}
+
 fn command_spec(
     name: &str,
     summary: &str,
@@ -478,7 +620,10 @@ fn config_path_argument(cardinality: CommandArgCardinality) -> CommandArgSpec {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rcode_protocol::{parse_command, ProviderModelInfo};
+    use rcode_protocol::{
+        parse_command, CommandCandidateValue, CommandCompletionContext, ProviderModelInfo,
+    };
+    use std::collections::BTreeMap;
 
     fn expected_argument(
         name: &str,
@@ -521,6 +666,26 @@ mod tests {
             key: key.to_string(),
         });
         argument
+    }
+
+    fn expected_choice_argument(
+        name: &str,
+        values: &[(&str, &str)],
+        cardinality: CommandArgCardinality,
+    ) -> CommandArgSpec {
+        expected_argument(
+            name,
+            CommandArgKind::Choice {
+                values: values
+                    .iter()
+                    .map(|(value, description)| CommandChoice {
+                        value: (*value).to_string(),
+                        description: (*description).to_string(),
+                    })
+                    .collect(),
+            },
+            cardinality,
+        )
     }
 
     fn expected_with_syntax_label(
@@ -1197,6 +1362,345 @@ mod tests {
             ),
             config.input_policy
         );
+    }
+
+    #[test]
+    fn inject_constructor_returns_canonical_descriptor() {
+        let to = expected_literal_argument(
+            "to",
+            "to",
+            "Target a specific live execution instead of the focused session's root",
+            CommandArgCardinality::Required,
+        );
+        let execution_id = expected_context_argument(
+            "execution_id",
+            CommandArgKind::Token,
+            CommandArgCardinality::Required,
+            "injection.targets",
+        );
+        let role = expected_choice_argument(
+            "role",
+            &[
+                ("user", "Queue the text as a user-role injection"),
+                ("system", "Queue the text as a system-role injection"),
+            ],
+            CommandArgCardinality::Required,
+        );
+        let list = || {
+            expected_literal_argument(
+                "action",
+                "list",
+                "List pending injections for the target execution",
+                CommandArgCardinality::Required,
+            )
+        };
+        let pop = || {
+            expected_literal_argument(
+                "action",
+                "pop",
+                "Withdraw the newest pending injection of the selected role",
+                CommandArgCardinality::Required,
+            )
+        };
+        let remove = || {
+            expected_literal_argument(
+                "action",
+                "remove",
+                "Withdraw a pending injection by its identifier",
+                CommandArgCardinality::Required,
+            )
+        };
+        let id = || {
+            expected_argument(
+                "id",
+                CommandArgKind::Token,
+                CommandArgCardinality::Required,
+            )
+        };
+        let text = || {
+            expected_argument(
+                "text",
+                CommandArgKind::Token,
+                CommandArgCardinality::Required,
+            )
+        };
+
+        let mut expected = expected_spec(
+            "/inject",
+            "manage pending turn injections",
+            vec![
+                Vec::new(),
+                vec![to.clone(), execution_id.clone()],
+                vec![list()],
+                vec![to.clone(), execution_id.clone(), list()],
+                vec![pop(), role.clone()],
+                vec![to.clone(), execution_id.clone(), pop(), role.clone()],
+                vec![remove(), id()],
+                vec![to.clone(), execution_id.clone(), remove(), id()],
+                vec![role.clone(), text()],
+                vec![to, execution_id, role, text()],
+            ],
+        );
+        let timeout = CommandOptionSpec {
+            name: "timeout".to_string(),
+            long: "timeout".to_string(),
+            short: None,
+            description: "Interrupt the current iteration after the given milliseconds".to_string(),
+            arity: CommandOptionArity::Value {
+                kind: CommandArgKind::Token,
+                candidate_source: None,
+            },
+            repeatable: false,
+        };
+        expected.grammar.alternatives[8].options.push(timeout.clone());
+        expected.grammar.alternatives[9].options.push(timeout);
+
+        assert_eq!(inject_command_spec(), expected);
+    }
+
+    #[test]
+    fn inject_parses_quoted_targeted_timeout_and_queue_actions() {
+        let spec = inject_command_spec();
+
+        assert_parses(&spec, "/inject", &[]);
+        assert_parses(
+            &spec,
+            "/inject to exec-root",
+            &[("to", "to"), ("execution_id", "exec-root")],
+        );
+        assert_parses(&spec, "/inject list", &[("action", "list")]);
+        assert_parses(
+            &spec,
+            "/inject to exec-root list",
+            &[
+                ("to", "to"),
+                ("execution_id", "exec-root"),
+                ("action", "list"),
+            ],
+        );
+        assert_parses(
+            &spec,
+            "/inject pop user",
+            &[("action", "pop"), ("role", "user")],
+        );
+        assert_parses(
+            &spec,
+            "/inject to exec-child pop system",
+            &[
+                ("to", "to"),
+                ("execution_id", "exec-child"),
+                ("action", "pop"),
+                ("role", "system"),
+            ],
+        );
+        assert_parses(
+            &spec,
+            "/inject remove pending-7",
+            &[("action", "remove"), ("id", "pending-7")],
+        );
+        assert_parses(
+            &spec,
+            "/inject to exec-child remove pending-7",
+            &[
+                ("to", "to"),
+                ("execution_id", "exec-child"),
+                ("action", "remove"),
+                ("id", "pending-7"),
+            ],
+        );
+        assert_parses(
+            &spec,
+            r#"/inject user "hello world""#,
+            &[("role", "user"), ("text", "hello world")],
+        );
+        assert_parses(
+            &spec,
+            r#"/inject to exec-child system 'maintain "exact" text' --timeout 250"#,
+            &[
+                ("to", "to"),
+                ("execution_id", "exec-child"),
+                ("role", "system"),
+                ("text", r#"maintain "exact" text"#),
+            ],
+        );
+
+        let invocation = parse_command(
+            "/inject user --timeout 0 immediate",
+            std::slice::from_ref(&spec),
+        )
+        .expect("enqueue accepts a preceding timeout option");
+        assert_eq!(
+            invocation
+                .arguments
+                .iter()
+                .map(|argument| (argument.name.as_str(), argument.value.as_str()))
+                .collect::<Vec<_>>(),
+            [("role", "user"), ("text", "immediate")]
+        );
+        assert_eq!(invocation.options.len(), 1);
+        assert_eq!(invocation.options[0].name, "timeout");
+        assert_eq!(invocation.options[0].value.as_deref(), Some("0"));
+
+        let invocation = parse_command(
+            "/inject --timeout 1000 to exec-root user 'queued'",
+            std::slice::from_ref(&spec),
+        )
+        .expect("targeted enqueue accepts a timeout option before the target prefix");
+        assert_eq!(
+            invocation
+                .arguments
+                .iter()
+                .map(|argument| (argument.name.as_str(), argument.value.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("to", "to"),
+                ("execution_id", "exec-root"),
+                ("role", "user"),
+                ("text", "queued"),
+            ]
+        );
+        assert_eq!(invocation.options[0].name, "timeout");
+        assert_eq!(invocation.options[0].value.as_deref(), Some("1000"));
+
+        for input in [
+            "/inject user",
+            "/inject pop",
+            "/inject remove",
+            "/inject to",
+            "/inject to exec-root user",
+            "/inject user hello world",
+            "/inject list extra",
+            "/inject to exec-root list extra",
+            "/inject pop user extra",
+            "/inject remove pending-7 extra",
+            "/inject admin hello",
+            "/inject pop admin",
+            "/inject user \"unterminated",
+            "/inject list --timeout 1",
+            "/inject pop user --timeout 1",
+            "/inject remove pending-7 --timeout 1",
+            "/inject to exec-root list --timeout 1",
+            "/inject user hello --timeout",
+            "/inject user hello --timeout 1 --timeout 2",
+            "/inject user hello -t 1",
+        ] {
+            assert_rejected(&spec, input);
+        }
+
+        // Unsigned millisecond validation is semantic: the shared grammar carries the option
+        // value as a Token, and the Agent handler must reject signed, non-decimal, empty, or
+        // overflowing values.
+        for raw_timeout in ["-5", "not-a-number"] {
+            let input = format!("/inject user hello --timeout {raw_timeout}");
+            let invocation = parse_command(&input, std::slice::from_ref(&spec))
+                .expect("the shared parser keeps timeout as an unvalidated token");
+            assert_eq!(invocation.options[0].value.as_deref(), Some(raw_timeout));
+        }
+    }
+
+    #[test]
+    fn inject_completion_describes_forms_and_offers_injection_targets() {
+        let commands = [inject_command_spec()];
+
+        assert_completion_descriptions(
+            &commands,
+            "/inject ",
+            &[
+                (
+                    "to",
+                    "Target a specific live execution instead of the focused session's root",
+                ),
+                ("list", "List pending injections for the target execution"),
+                (
+                    "pop",
+                    "Withdraw the newest pending injection of the selected role",
+                ),
+                (
+                    "remove",
+                    "Withdraw a pending injection by its identifier",
+                ),
+                ("user", "Queue the text as a user-role injection"),
+                ("system", "Queue the text as a system-role injection"),
+                (
+                    "--timeout",
+                    "Interrupt the current iteration after the given milliseconds",
+                ),
+            ],
+        );
+        assert_completion_descriptions(
+            &commands,
+            "/inject to exec-child ",
+            &[
+                ("list", "List pending injections for the target execution"),
+                (
+                    "pop",
+                    "Withdraw the newest pending injection of the selected role",
+                ),
+                (
+                    "remove",
+                    "Withdraw a pending injection by its identifier",
+                ),
+                ("user", "Queue the text as a user-role injection"),
+                ("system", "Queue the text as a system-role injection"),
+                (
+                    "--timeout",
+                    "Interrupt the current iteration after the given milliseconds",
+                ),
+            ],
+        );
+        assert_completion_descriptions(
+            &commands,
+            "/inject user --",
+            &[(
+                "--timeout",
+                "Interrupt the current iteration after the given milliseconds",
+            )],
+        );
+
+        let context = CommandCompletionContext {
+            contextual_candidates: BTreeMap::from([(
+                "injection.targets".to_string(),
+                vec![
+                    CommandCandidateValue {
+                        value: "exec-root-42".to_string(),
+                        label: "root execution target".to_string(),
+                        description: "live root execution in the focused session".to_string(),
+                    },
+                    CommandCandidateValue {
+                        value: "exec-child-7".to_string(),
+                        label: "child execution target".to_string(),
+                        description: "live child execution in the focused session".to_string(),
+                    },
+                ],
+            )]),
+            ..CommandCompletionContext::default()
+        };
+        let input = "/inject to exec-c";
+        let result = rcode_protocol::complete_input(input, input.len(), &commands, &context)
+            .expect("an execution_id prefix completes from injection.targets");
+        let candidate = result
+            .candidates
+            .iter()
+            .find(|candidate| candidate.insert_text == "exec-child-7")
+            .expect("matching execution target candidate is offered");
+        assert_eq!(candidate.label, "child execution target");
+        assert_eq!(
+            candidate.description,
+            "live child execution in the focused session"
+        );
+        assert!(!result
+            .candidates
+            .iter()
+            .any(|candidate| candidate.insert_text == "exec-root-42"));
+
+        let input = "/inject to ";
+        let result = rcode_protocol::complete_input(input, input.len(), &commands, &context)
+            .expect("an empty execution_id slot completes from injection.targets");
+        assert!(result.candidates.iter().any(|candidate| {
+            candidate.insert_text == "exec-root-42"
+                && candidate.label == "root execution target"
+                && candidate.description == "live root execution in the focused session"
+        }));
     }
 
 }

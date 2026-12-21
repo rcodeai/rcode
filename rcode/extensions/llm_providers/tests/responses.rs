@@ -3956,3 +3956,76 @@ async fn openai_complete_uses_reasoning_text_when_no_summary_exists() {
         json!(output),
     );
 }
+
+#[tokio::test]
+async fn injection_responses_preserve_positional_system_marker_and_capability() {
+    let output = || {
+        vec![json!({
+            "id": "msg_injection",
+            "type": "message",
+            "status": "completed",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "ok"}],
+        })]
+    };
+    let server = MockServer::start(vec![
+        Reply::json(terminal_response("resp_injection_openai", "gpt-test", output())),
+        Reply::json(terminal_response(
+            "resp_injection_deepseek",
+            "gpt-test",
+            output(),
+        )),
+    ])
+    .await;
+    let scope = Scope::new_root(ConfigDocument::new());
+    for (dialect, provider_id) in [
+        (ResponsesDialect::Openai, "openai-injection"),
+        (ResponsesDialect::Deepseek, "deepseek-injection"),
+    ] {
+        let provider = provider(&server, provider_id, dialect);
+        assert!(
+            provider.positional_system_injection(),
+            "{dialect:?} must advertise positional system injection support"
+        );
+        let mut injection = DialogMessage::system("injected system instruction", 2);
+        injection.extra.insert(
+            "turn_injection".to_string(),
+            json!({"id": "injection-1", "source_id": "cli"}),
+        );
+        let req = request(
+            provider_id,
+            vec![
+                DialogMessage::user("read the file", 1),
+                injection,
+                DialogMessage::assistant("prior answer", Vec::new(), 3),
+                DialogMessage::user("follow up", 4),
+            ],
+            Vec::new(),
+        );
+        provider
+            .complete(&scope, &req)
+            .await
+            .expect("complete positional Responses injection request");
+    }
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2);
+    for recorded in requests {
+        let body = recorded.json();
+        assert_eq!(body["instructions"], json!("Follow the instructions."));
+        let input = body["input"].as_array().expect("Responses input");
+        assert_eq!(
+            input[0],
+            json!({"role": "user", "content": "read the file"})
+        );
+        assert_eq!(
+            input[1],
+            json!({"role": "system", "content": "injected system instruction"})
+        );
+        assert_eq!(
+            input[2],
+            json!({"role": "assistant", "content": "prior answer"})
+        );
+        assert_eq!(input[3], json!({"role": "user", "content": "follow up"}));
+        assert!(!body.to_string().contains("turn_injection"));
+    }
+}

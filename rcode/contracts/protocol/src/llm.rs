@@ -9,6 +9,7 @@ use crate::{
     THINKING_DISPLAY_KEY, TOOL_PRESENTATION_KEY,
 };
 use crate::domain::DebugSafeExtra;
+use crate::history::{projected_system_injection_content, TURN_INJECTION_PROJECTED_KEY};
 use futures_core::Stream;
 use rcode_core::{ConfigStore, CoreError, CoreResult, Scope};
 use serde::ser::SerializeMap;
@@ -207,18 +208,24 @@ struct NativeContinuationMessagePrefix<'a> {
     extra: NativeContinuationExtra<'a>,
 }
 
-struct NativeContinuationExtra<'a>(&'a Map<String, Value>);
+struct NativeContinuationExtra<'a> {
+    map: &'a Map<String, Value>,
+    skip_projected: bool,
+}
 
 impl NativeContinuationExtra<'_> {
     fn filtered_len(&self) -> usize {
-        let mut entry_count = self.0.len();
-        if self.0.contains_key(THINKING_DISPLAY_KEY) {
+        let mut entry_count = self.map.len();
+        if self.map.contains_key(THINKING_DISPLAY_KEY) {
             entry_count -= 1;
         }
-        if self.0.contains_key(PROVIDER_CONTINUATION_KEY) {
+        if self.map.contains_key(PROVIDER_CONTINUATION_KEY) {
             entry_count -= 1;
         }
-        if self.0.contains_key(TOOL_PRESENTATION_KEY) {
+        if self.map.contains_key(TOOL_PRESENTATION_KEY) {
+            entry_count -= 1;
+        }
+        if self.skip_projected && self.map.contains_key(TURN_INJECTION_PROJECTED_KEY) {
             entry_count -= 1;
         }
         entry_count
@@ -231,10 +238,11 @@ impl Serialize for NativeContinuationExtra<'_> {
         S: serde::Serializer,
     {
         let mut map = serializer.serialize_map(Some(self.filtered_len()))?;
-        for (key, value) in self.0 {
+        for (key, value) in self.map {
             if key.as_str() == THINKING_DISPLAY_KEY
                 || key.as_str() == PROVIDER_CONTINUATION_KEY
                 || key.as_str() == TOOL_PRESENTATION_KEY
+                || (self.skip_projected && key.as_str() == TURN_INJECTION_PROJECTED_KEY)
             {
                 continue;
             }
@@ -285,15 +293,28 @@ pub fn native_continuation_prefix_bytes(
 
     let messages = effective_request.messages[..prefix_len]
         .iter()
-        .map(|message| NativeContinuationMessagePrefix {
-            role: message.role,
-            content: &message.content,
-            tool_calls: &message.tool_calls,
-            tool_call_id: message.tool_call_id.as_deref(),
-            extra: NativeContinuationExtra(&message.extra),
+        .map(|message| {
+            let projected = projected_system_injection_content(message);
+            let (role, content) = match projected {
+                Some(content) => (Role::System, content),
+                None => (message.role, message.content.as_str()),
+            };
+            NativeContinuationMessagePrefix {
+                role,
+                content,
+                tool_calls: &message.tool_calls,
+                tool_call_id: message.tool_call_id.as_deref(),
+                extra: NativeContinuationExtra {
+                    map: &message.extra,
+                    skip_projected: projected.is_some(),
+                },
+            }
         })
         .collect();
-    let extra = NativeContinuationExtra(&effective_request.extra);
+    let extra = NativeContinuationExtra {
+        map: &effective_request.extra,
+        skip_projected: false,
+    };
     let extra = if extra.filtered_len() == 0 {
         None
     } else {
@@ -327,6 +348,12 @@ pub trait LlmProvider: Send + Sync {
     /// Synchronous, object-safe capability query. The default keeps legacy providers opted out.
     fn native_continuation(&self) -> Option<NativeContinuationCapability> {
         None
+    }
+    /// Synchronous, object-safe capability query. True preserves injected system messages in
+    /// place; the default keeps legacy providers non-positional so the runtime projects marked
+    /// system injections as labelled user notices at the same positions.
+    fn positional_system_injection(&self) -> bool {
+        false
     }
     async fn complete(&self, scope: &Scope, req: &LlmRequest) -> CoreResult<LlmResponse>;
     async fn stream(&self, scope: &Scope, req: &LlmRequest) -> CoreResult<LlmEventStream>;
@@ -937,5 +964,94 @@ impl ConfiguredProviderOwner {
         drop(state);
         notify_model_catalog_watchers(&registry);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn request(messages: Vec<DialogMessage>) -> LlmRequest {
+        LlmRequest {
+            provider: "third-party".to_string(),
+            model: "model".to_string(),
+            system_prompt: Some("system".to_string()),
+            messages,
+            tools: Vec::new(),
+            temperature: None,
+            max_tokens: None,
+            timeout_ms: None,
+            streaming_timeout_ms: None,
+            max_retries: None,
+            thinking_level: None,
+            extra: Map::new(),
+        }
+    }
+
+    fn marked_system_injection(content: &str, timestamp_ms: u64) -> DialogMessage {
+        let mut message = DialogMessage::system(content, timestamp_ms);
+        message.extra.insert(
+            "turn_injection".to_string(),
+            json!({"id": "injection-1", "source_id": "cli"}),
+        );
+        message
+    }
+
+    fn projected_system_injection(content: &str, timestamp_ms: u64) -> DialogMessage {
+        let mut message = DialogMessage::user(
+            format!("[Turn injection injection-1 from cli]\n{content}"),
+            timestamp_ms,
+        );
+        message.extra.insert(
+            "turn_injection".to_string(),
+            json!({"id": "injection-1", "source_id": "cli"}),
+        );
+        message
+            .extra
+            .insert(TURN_INJECTION_PROJECTED_KEY.to_string(), json!("system"));
+        message
+    }
+
+    #[test]
+    fn injection_native_prefix_canonicalizes_projected_system_notices() {
+        let canonical = request(vec![
+            DialogMessage::user("input", 1),
+            marked_system_injection("system injection body", 2),
+            DialogMessage::assistant("answer", Vec::new(), 3),
+        ]);
+        let mut projected = canonical.clone();
+        projected.messages[1] = projected_system_injection("system injection body", 2);
+
+        for prefix_len in [2usize, 3usize] {
+            assert_eq!(
+                native_continuation_prefix_bytes(&canonical, prefix_len).unwrap(),
+                native_continuation_prefix_bytes(&projected, prefix_len).unwrap(),
+                "projected injection must hash as its canonical system message at prefix {prefix_len}"
+            );
+        }
+
+        let mut invalid_projection = canonical.clone();
+        let mut mismatched_marker = projected_system_injection("system injection body", 2);
+        mismatched_marker.extra.insert(
+            "turn_injection".to_string(),
+            json!({"id": "injection-2", "source_id": "cli"}),
+        );
+        invalid_projection.messages[1] = mismatched_marker;
+        assert_ne!(
+            native_continuation_prefix_bytes(&canonical, 2).unwrap(),
+            native_continuation_prefix_bytes(&invalid_projection, 2).unwrap(),
+            "invalid projected notices keep ordinary role/hash behavior"
+        );
+
+        let mut canonical_user_injection = canonical.clone();
+        let mut user_injection = projected_system_injection("system injection body", 2);
+        user_injection.extra.remove(TURN_INJECTION_PROJECTED_KEY);
+        canonical_user_injection.messages[1] = user_injection;
+        assert_ne!(
+            native_continuation_prefix_bytes(&canonical, 2).unwrap(),
+            native_continuation_prefix_bytes(&canonical_user_injection, 2).unwrap(),
+            "canonical user injections are not reinterpreted as system messages"
+        );
     }
 }

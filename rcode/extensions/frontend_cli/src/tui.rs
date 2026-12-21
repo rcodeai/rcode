@@ -29,11 +29,12 @@ use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use ratatui::{Frame, Terminal};
 use rcode_core::{CoreError, CoreResult, ScopeId};
 use rcode_protocol::{
-    ActivityStatus, AgentId, CommandCompletionContext, CommandInputs, CompletionSession,
-    CommandOutput, LlmThinkingChunkEvent, PresentationTarget, SessionId, SessionReplay,
-    SubagentSummary, SubagentView, ThinkingDisplay, ToolPresentation, ToolPresentationDetail,
-    ToolPresentationMode, ToolPresentationStatus, ToolPreviewKind, ToolReference, TurnDisplayAnchor,
-    TurnDisplayAnchorKind, TurnId, TurnMetricsView, THINKING_DISPLAY_KEY,
+    ActivityStatus, AgentId, CommandCandidateValue, CommandCompletionContext, CommandInputs,
+    CompletionSession, CommandOutput, InjectionRole, InjectionTarget, LlmThinkingChunkEvent,
+    PendingInjection, PresentationTarget, SessionId, SessionReplay, SubagentSummary,
+    SubagentView, ThinkingDisplay, ToolPresentation, ToolPresentationDetail,
+    ToolPresentationMode, ToolPresentationStatus, ToolPreviewKind, ToolReference,
+    TurnDisplayAnchor, TurnDisplayAnchorKind, TurnId, TurnMetricsView, THINKING_DISPLAY_KEY,
 };
 use std::borrow::Cow;
 #[cfg(test)]
@@ -58,6 +59,7 @@ const MAX_TRANSCRIPT_LINES: usize = 2_000;
 const TRIM_BATCH_LINES: usize = 512;
 const MAX_INPUT_LINES: usize = 6;
 const SUBAGENT_COMPLETION_KEY: &str = "subagent_id"; // CLI-API-06
+const INJECTION_TARGETS_COMPLETION_KEY: &str = "injection.targets";
 const MAX_SUBAGENT_NOTICE_ROWS: usize = 4;
 const TOOL_SPINNER_FRAMES: [&str; 10] =
     ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -80,6 +82,45 @@ fn char_display_width(ch: char) -> usize {
 
 fn str_display_width(text: &str) -> usize {
     Span::raw(text).width()
+}
+
+fn pending_injection_preview(content: &str, max_width: usize) -> String {
+    if max_width == 0 {
+        return String::new();
+    }
+    let compact = content
+        .split_whitespace()
+        .map(|word| {
+            word.chars()
+                .map(|ch| {
+                    if ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}') {
+                        ' '
+                    } else {
+                        ch
+                    }
+                })
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    if str_display_width(&compact) <= max_width {
+        return compact;
+    }
+    if max_width == 1 {
+        return "…".to_string();
+    }
+    let mut preview = String::new();
+    let mut width: usize = 0;
+    for ch in compact.chars() {
+        let ch_width = char_display_width(ch);
+        if width.saturating_add(ch_width) > max_width - 1 {
+            break;
+        }
+        preview.push(ch);
+        width = width.saturating_add(ch_width);
+    }
+    preview.push('…');
+    preview
 }
 
 #[derive(Default)]
@@ -4781,7 +4822,10 @@ struct TuiModel {
     rendered_top_status: Vec<StyledText>,
     rendered_status: Vec<StyledText>,
     divider_color: Color,
-    input_blocked: bool,
+    focused_busy: bool,
+    injection_session_id: Option<String>,
+    injection_targets: Vec<InjectionTarget>,
+    pending_injection_users: Vec<PendingInjection>,
     mouse_scroll_enabled: bool,
     selected_index: usize,
     popup_dismissed: bool,
@@ -4853,7 +4897,10 @@ impl TuiModel {
             rendered_top_status: Vec::new(),
             rendered_status: Vec::new(),
             divider_color: validated_divider_color(config),
-            input_blocked: false,
+            focused_busy: false,
+            injection_session_id: None,
+            injection_targets: Vec::new(),
+            pending_injection_users: Vec::new(),
             mouse_scroll_enabled: config.enable_mouse_scroll,
             selected_index: 0,
             popup_dismissed: false,
@@ -5087,13 +5134,6 @@ impl TuiModel {
         if status_items_changed {
             self.status_items.clone_from(view.status_items);
         }
-        let input_blocked = view.focused.map_or(false, |session_id| {
-            view.active_turns.contains_key(session_id) || view.busy.contains(session_id)
-        });
-        if self.input_blocked != input_blocked {
-            self.input_blocked = input_blocked;
-            changed = true;
-        }
         if self.show_thinking != view.show_thinking {
             self.show_thinking = view.show_thinking;
             self.projection.invalidate();
@@ -5110,6 +5150,13 @@ impl TuiModel {
             != view.focused.map(|session_id| session_id.0.as_str())
         {
             self.focus_session(view.focused);
+            changed = true;
+        }
+        let focused_busy = view.focused.is_some_and(|focused| {
+            view.busy.contains(focused) || view.active_turns.contains_key(focused)
+        });
+        if self.focused_busy != focused_busy {
+            self.focused_busy = focused_busy;
             changed = true;
         }
         let model_provider_key = "model.providers";
@@ -5315,6 +5362,138 @@ impl TuiModel {
         input == "/tools"
             || input.starts_with("/tools ")
             || input.starts_with("/tools\t")
+    }
+
+    fn injection_view_matches_focus(&self) -> bool {
+        self.injection_session_id.as_deref().is_some_and(|session_id| {
+            Some(session_id) == self.focused_session_id.as_deref()
+        })
+    }
+
+    fn focused_session_busy(&self) -> bool {
+        self.focused_busy
+    }
+
+    fn focused_injection_target(&self) -> Option<InjectionTarget> {
+        let focused = self.focused_session_id.as_deref()?;
+        if self.injection_session_id.as_deref() != Some(focused) {
+            return None;
+        }
+        let root_agent = format!("{focused}.agent-0");
+        self.injection_targets
+            .iter()
+            .find(|target| target.session_id.0 == focused && target.agent_id.0 == root_agent)
+            .cloned()
+    }
+
+    fn refresh_injection_completion(&mut self) -> bool {
+        let candidates = if self.injection_view_matches_focus() {
+            self.injection_targets
+                .iter()
+                .map(|target| {
+                    let role =
+                        if target.agent_id.0 == format!("{}.agent-0", target.session_id.0) {
+                            "root"
+                        } else {
+                            "child"
+                        };
+                    CommandCandidateValue {
+                        value: target.execution_id.clone(),
+                        label: rcode_protocol::completion_id_label(&target.execution_id, None),
+                        description: format!(
+                            "{role} agent {}",
+                            rcode_protocol::completion_id_label(&target.agent_id.0, None)
+                        ),
+                    }
+                })
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        let key = INJECTION_TARGETS_COMPLETION_KEY;
+        if candidates.is_empty() {
+            self.completion_context
+                .contextual_candidates
+                .remove(key)
+                .is_some()
+        } else if self.completion_context.contextual_candidates.get(key) == Some(&candidates) {
+            false
+        } else {
+            self.completion_context
+                .contextual_candidates
+                .insert(key.to_string(), candidates);
+            true
+        }
+    }
+
+    fn set_injection_view(
+        &mut self,
+        session_id: &SessionId,
+        targets: &[InjectionTarget],
+        pending_users: &[PendingInjection],
+    ) -> bool {
+        let mut changed = false;
+        if self.injection_session_id.as_deref() != Some(session_id.0.as_str()) {
+            self.injection_session_id = Some(session_id.0.clone());
+            changed = true;
+        }
+        let targets = targets
+            .iter()
+            .filter(|target| target.session_id == *session_id)
+            .cloned()
+            .collect::<Vec<_>>();
+        if self.injection_targets != targets {
+            self.injection_targets = targets;
+            changed = true;
+        }
+        let pending_users = pending_users
+            .iter()
+            .filter(|entry| entry.role == InjectionRole::User)
+            .cloned()
+            .collect::<Vec<_>>();
+        if self.pending_injection_users != pending_users {
+            self.pending_injection_users = pending_users;
+            changed = true;
+        }
+        changed |= self.refresh_injection_completion();
+        changed
+    }
+
+    fn pending_injection_lines(&self, width: usize, max_rows: usize) -> Vec<Line<'static>> {
+        if max_rows == 0 || !self.injection_view_matches_focus() {
+            return Vec::new();
+        }
+        let total = self.pending_injection_users.len();
+        if total == 0 {
+            return Vec::new();
+        }
+        let total_text =
+            pending_injection_preview(&format!("Pending user messages: {total}"), width);
+        let mut rows = Vec::with_capacity(max_rows.min(4));
+        rows.push(Line::from(Span::styled(
+            total_text,
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        )));
+        let remaining = max_rows.saturating_sub(1);
+        if remaining == 0 {
+            return rows;
+        }
+        let latest_start = total.saturating_sub(3);
+        let latest = &self.pending_injection_users[latest_start..];
+        let take = remaining.min(latest.len());
+        let start = latest.len().saturating_sub(take);
+        let prefix = if width >= 4 { "  " } else { "" };
+        let content_width = width.saturating_sub(prefix.len());
+        for entry in &latest[start..] {
+            let preview = pending_injection_preview(&entry.content, content_width);
+            rows.push(Line::from(Span::styled(
+                format!("{prefix}{preview}"),
+                Style::default().fg(Color::Gray),
+            )));
+        }
+        rows
     }
 
     fn preserve_bare_subagent_completion_input(&mut self) -> bool {
@@ -5993,11 +6172,29 @@ impl TuiModel {
         self.projection.invalidate();
         self.current_history_seeded = transcript.history_seeded;
         self.focused_session_id = session_id.map(|session_id| session_id.0.clone());
+        self.focused_busy = self.focused_session_id.as_deref().is_some_and(|focused| {
+            self.completion_context
+                .sessions
+                .iter()
+                .any(|session| session.id.0 == focused && session.busy)
+        });
+        if self.injection_session_id.as_deref() != self.focused_session_id.as_deref() {
+            self.injection_session_id = None;
+            self.injection_targets.clear();
+            self.pending_injection_users.clear();
+        }
+        self.refresh_injection_completion();
     }
 
     fn forget_session(&mut self, session_id: &SessionId) {
         if self.focused_session_id.as_deref() == Some(session_id.0.as_str()) {
             self.focus_session(None);
+        }
+        if self.injection_session_id.as_deref() == Some(session_id.0.as_str()) {
+            self.injection_session_id = None;
+            self.injection_targets.clear();
+            self.pending_injection_users.clear();
+            self.refresh_injection_completion();
         }
         self.session_transcripts.remove(&session_id.0);
     }
@@ -6749,6 +6946,7 @@ impl TuiModel {
         // CLI-API-02: configured actions take precedence over built-in key handling.
         let matched = self.bindings.matching_actions(key);
         let mut tier_start = 0;
+        let mut pop_injection_hint = None;
         while tier_start < matched.len() {
             let priority = matched[tier_start].priority();
             let mut tier_end = tier_start;
@@ -6783,16 +6981,34 @@ impl TuiModel {
                         self.insert_char('\n');
                         (true, None)
                     }
+                    KeyAction::PopInjection => {
+                        if self.input.is_empty() {
+                            (
+                                true,
+                                Some(InputEvent::PopInjection(self.focused_injection_target())),
+                            )
+                        } else {
+                            pop_injection_hint =
+                                Some("Clear the input before restoring a pending message.");
+                            (true, None)
+                        }
+                    }
                     KeyAction::Submit => {
                         if self.preserve_bare_subagent_completion_input() {
                             (true, None)
-                        } else if self.input_blocked
-                            && !self.input.trim_start().starts_with('/')
-                        {
-                            (true, None)
                         } else {
                             let line = self.take_input();
-                            (true, Some(InputEvent::Line(line)))
+                            let event = if self.focused_session_busy()
+                                && crate::surface::submitted_line_is_ordinary(&line)
+                            {
+                                InputEvent::InjectLine {
+                                    target: self.focused_injection_target(),
+                                    content: line,
+                                }
+                            } else {
+                                InputEvent::Line(line)
+                            };
+                            (true, Some(event))
                         }
                     }
                 };
@@ -6805,6 +7021,10 @@ impl TuiModel {
             if succeeded {
                 self.private_feedback = None;
                 self.tool_overlay = None;
+                if let Some(hint) = pop_injection_hint {
+                    self.set_private_feedback(hint);
+                    return ModelKeyOutcome::Consumed;
+                }
                 if let Some(event) = input_event {
                     return ModelKeyOutcome::Input(event);
                 }
@@ -7005,6 +7225,61 @@ impl TuiModel {
         self.filter_anchor = None;
         self.projection.clear_deferred_anchor();
         self.projection.invalidate();
+    }
+
+    fn restore_injection_draft(&mut self, content: String) -> bool {
+        if !self.input.is_empty() && self.input != content {
+            return false;
+        }
+        let cursor_was = self.cursor;
+        let input_changed = self.input != content;
+        let history_navigation =
+            self.history_index.is_some() || self.popup_dismissed || self.selected_index != 0;
+        self.input = content;
+        self.cursor = self.input.chars().count();
+        self.clear_history_navigation();
+        self.popup_dismissed = false;
+        self.selected_index = 0;
+        if input_changed {
+            self.note_input_change();
+        }
+        input_changed || cursor_was != self.cursor || history_navigation
+    }
+
+    fn committed_injection(&mut self, session_id: &SessionId, content: &str) -> bool {
+        let trimmed = content.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        if self.focused_session_id.as_deref() == Some(session_id.0.as_str()) {
+            push_user_transcript(
+                &mut self.lines,
+                &mut self.streams,
+                None,
+                trimmed,
+                self.highlight,
+            );
+            finish_transcript_block(&mut self.lines, &mut self.streams, self.highlight);
+            self.projection.invalidate();
+        } else {
+            let transcript = self
+                .session_transcripts
+                .entry(session_id.0.clone())
+                .or_default();
+            push_user_transcript(
+                &mut transcript.lines,
+                &mut transcript.streams,
+                None,
+                trimmed,
+                self.highlight,
+            );
+            finish_transcript_block(
+                &mut transcript.lines,
+                &mut transcript.streams,
+                self.highlight,
+            );
+        }
+        true
     }
 
 
@@ -7374,15 +7649,39 @@ impl TuiModel {
         let bottom_divider_area = chunks[3];
         let status_area = chunks[4];
         let input_area = chunks[5];
+        let pending_desired = if self.injection_view_matches_focus()
+            && !self.pending_injection_users.is_empty()
+        {
+            1 + self.pending_injection_users.len().min(3)
+        } else {
+            0
+        };
+        let pending_height = pending_desired.min(usize::from(body_height).saturating_sub(1));
+        let transcript_height = usize::from(body_height).saturating_sub(pending_height);
+        let transcript_area = ratatui::layout::Rect::new(
+            body_area.x,
+            body_area.y,
+            body_area.width,
+            transcript_height as u16,
+        );
+        let pending_area = ratatui::layout::Rect::new(
+            body_area.x,
+            body_area.y.saturating_add(transcript_height as u16),
+            body_area.width,
+            pending_height as u16,
+        );
         self.render_status_items(frame, header_area, &self.rendered_top_status);
         self.render_divider(frame, divider_area);
         self.render_input(frame, input_area, &input_rows);
         drop(input_rows);
         if self.private_feedback.is_some() {
-            self.render_private_feedback(frame, body_area);
+            self.render_private_feedback(frame, transcript_area);
         } else {
-            self.render_transcript(frame, body_area);
-            self.render_popup(frame, body_area);
+            self.render_transcript(frame, transcript_area);
+            self.render_popup(frame, transcript_area);
+        }
+        if pending_height > 0 {
+            self.render_pending_injections(frame, pending_area, pending_height);
         }
         self.render_divider(frame, bottom_divider_area);
         self.render_status_items(frame, status_area, &self.rendered_status);
@@ -8133,6 +8432,27 @@ impl TuiModel {
         );
     }
 
+    fn render_pending_injections(
+        &self,
+        frame: &mut Frame,
+        area: ratatui::layout::Rect,
+        max_rows: usize,
+    ) {
+        if area.width == 0 || area.height == 0 || max_rows == 0 {
+            return;
+        }
+        let content = transcript_reading::horizontal_content_area(area);
+        let width = usize::from(content.width);
+        if width == 0 {
+            return;
+        }
+        let rows = self.pending_injection_lines(width, max_rows);
+        if rows.is_empty() {
+            return;
+        }
+        frame.render_widget(Paragraph::new(rows), content);
+    }
+
     fn render_status_items(
         &self,
         frame: &mut Frame,
@@ -8621,6 +8941,29 @@ impl<B: Backend + Send> Surface for TuiSurface<B> {
             self.draw_io()
         } else {
             Ok(())
+        }
+    }
+    fn set_injection_view(
+        &mut self,
+        session_id: &SessionId,
+        targets: &[InjectionTarget],
+        pending_users: &[PendingInjection],
+    ) {
+        if self.model.set_injection_view(session_id, targets, pending_users) {
+            let _ = self.draw_io();
+        }
+    }
+    fn restore_injection_draft(&mut self, content: String) {
+        if self.model.restore_injection_draft(content) {
+            let _ = self.draw_io();
+        }
+    }
+    fn committed_injection(&mut self, session_id: &SessionId, content: &str) {
+        if self.model.committed_injection(session_id, content)
+            && self.model.transcript_overlay_clear()
+            && self.model.route_is_focused(Some(session_id))
+        {
+            let _ = self.draw_io();
         }
     }
 
@@ -18064,7 +18407,17 @@ mod tests {
         };
         model.apply_view(&view);
 
-        assert!(model.input_blocked);
+        assert!(model
+            .completion_context
+            .sessions
+            .iter()
+            .any(|completion| completion.id == sessions[0].session_id && completion.busy));
+        let root_target = InjectionTarget {
+            session_id: sessions[0].session_id.clone(),
+            agent_id: AgentId::new("session-1.agent-0"),
+            execution_id: "exec-root".to_string(),
+        };
+        model.set_injection_view(&sessions[0].session_id, &[root_target.clone()], &[]);
         let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
         assert_eq!(
             model.bindings.matching_actions(&ctrl_c),
@@ -18097,14 +18450,470 @@ mod tests {
         type_input(&mut model, "blocked");
         assert_eq!(
             model.handle_key(&KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
-            ModelKeyOutcome::Consumed
+            ModelKeyOutcome::Input(InputEvent::InjectLine {
+                target: Some(root_target),
+                content: "blocked".to_string(),
+            })
         );
-        assert_eq!(model.input, "blocked", "busy guard keeps the draft unsubmitted");
-        let guarded = render_buffer_at(&mut model, 80, 16);
+        assert!(model.input.is_empty(), "busy ordinary input is submitted for enqueue");
+        assert!(model
+            .lines
+            .iter()
+            .all(|line| !line.text.contains("blocked")));
+        let submitted = render_buffer_at(&mut model, 80, 16);
         assert_eq!(
-            buffer_row_text(&guarded, input_row).trim(),
-            "rcode> blocked"
+            buffer_row_text(&submitted, input_row).trim(),
+            "rcode>"
         );
+    }
+
+    #[test]
+    fn pop_injection_binding_requires_empty_draft_and_customizes() {
+        let config = CliConfig::default();
+        let ctrl_p = KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL);
+        let mut model = TuiModel::new(&config);
+        apply_test_view(&mut model, &config, &[], &[]);
+        assert_eq!(model.action(&ctrl_p), Some(KeyAction::PopInjection));
+        assert_eq!(
+            model.handle_key(&ctrl_p),
+            ModelKeyOutcome::Input(InputEvent::PopInjection(None))
+        );
+
+        type_input(&mut model, "draft");
+        assert_eq!(model.handle_key(&ctrl_p), ModelKeyOutcome::Consumed);
+        assert_eq!(model.input, "draft");
+        assert!(model.private_feedback.is_some());
+        let rendered = render_text(&mut model);
+        assert!(rendered.contains("Clear the input before restoring a pending message."));
+        assert_eq!(
+            model.handle_key(&ctrl_p),
+            ModelKeyOutcome::Consumed,
+            "other-input dismissal closes the hint and keeps the draft"
+        );
+        assert_eq!(model.input, "draft");
+
+        let mut custom = CliConfig::default();
+        custom.keybindings.pop_injection = "alt+p".to_string();
+        let mut custom_model = TuiModel::new(&custom);
+        apply_test_view(&mut custom_model, &custom, &[], &[]);
+        let alt_p = KeyEvent::new(KeyCode::Char('p'), KeyModifiers::ALT);
+        assert_eq!(custom_model.action(&ctrl_p), None);
+        assert_eq!(custom_model.action(&alt_p), Some(KeyAction::PopInjection));
+        assert_eq!(
+            custom_model.handle_key(&alt_p),
+            ModelKeyOutcome::Input(InputEvent::PopInjection(None))
+        );
+    }
+
+    #[test]
+    fn busy_without_snapshot_and_idle_classification_and_pinned_pop_stay_exact() {
+        let config = CliConfig::default();
+        let resolved = ResolvedFrontendConfig {
+            cli: config,
+            shared: SharedFrontendTemplates::default(),
+        };
+        let mut model = TuiModel::new(&resolved.cli);
+        let sessions = vec![session("session-a", None), session("session-b", None)];
+        let session_a = sessions[0].session_id.clone();
+        let session_b = sessions[1].session_id.clone();
+        let status_items = BTreeMap::new();
+        let busy = HashSet::new();
+        let mut active_turns = HashMap::new();
+        active_turns.insert(session_a.clone(), rcode_protocol::TurnId::new("turn-a"));
+        {
+            let view = UiView {
+                config: &resolved,
+                command_specs: &[],
+                command_inputs: Arc::new(Default::default()),
+                model_catalog: Arc::new(Default::default()),
+                sessions: &sessions,
+                preferred_session_directory: None,
+                registered_caller_spellings: &HashSet::new(),
+                history: &[],
+                focused: Some(&session_a),
+                active_turns: &active_turns,
+                busy: &busy,
+                prompt_explicit: false,
+                status_items: &status_items,
+                tool_summaries: &[],
+                show_thinking: false,
+            };
+            model.apply_view(&view);
+        }
+        type_input(&mut model, "busy without snapshot");
+        assert_eq!(
+            model.handle_key(&KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            ModelKeyOutcome::Input(InputEvent::InjectLine {
+                target: None,
+                content: "busy without snapshot".to_string(),
+            })
+        );
+        type_input(&mut model, "   ");
+        assert_eq!(
+            model.handle_key(&KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            ModelKeyOutcome::Input(InputEvent::Line("   ".to_string()))
+        );
+
+        let target_a = InjectionTarget {
+            session_id: session_a.clone(),
+            agent_id: AgentId::new("session-a.agent-0"),
+            execution_id: "exec-a".to_string(),
+        };
+        let child_target_a = InjectionTarget {
+            session_id: session_a.clone(),
+            agent_id: AgentId::new("session-a.agent-1"),
+            execution_id: "exec-child".to_string(),
+        };
+        model.set_injection_view(&session_a, &[child_target_a, target_a.clone()], &[]);
+        let ctrl_p = KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL);
+        let pinned = model.handle_key(&ctrl_p);
+        model.focus_session(Some(&session_b));
+        assert_eq!(
+            pinned,
+            ModelKeyOutcome::Input(InputEvent::PopInjection(Some(target_a.clone()))),
+            "withdrawal intent keeps the target captured before focus changed"
+        );
+        assert_eq!(
+            model.handle_key(&ctrl_p),
+            ModelKeyOutcome::Input(InputEvent::PopInjection(None))
+        );
+
+        active_turns.clear();
+        model.focus_session(Some(&session_a));
+        {
+            let view = UiView {
+                config: &resolved,
+                command_specs: &[],
+                command_inputs: Arc::new(Default::default()),
+                model_catalog: Arc::new(Default::default()),
+                sessions: &sessions,
+                preferred_session_directory: None,
+                registered_caller_spellings: &HashSet::new(),
+                history: &[],
+                focused: Some(&session_a),
+                active_turns: &active_turns,
+                busy: &busy,
+                prompt_explicit: false,
+                status_items: &status_items,
+                tool_summaries: &[],
+                show_thinking: false,
+            };
+            model.apply_view(&view);
+        }
+        model.set_injection_view(&session_a, &[target_a], &[]);
+        type_input(&mut model, "idle prompt");
+        assert_eq!(
+            model.handle_key(&KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            ModelKeyOutcome::Input(InputEvent::Line("idle prompt".to_string()))
+        );
+    }
+
+    #[test]
+    fn pending_injection_block_pins_latest_three_above_bottom_divider() {
+        let config = CliConfig::default();
+        let shared = SharedFrontendTemplates::default();
+        let session = SessionId::new("session-pending");
+        let mut surface = test_surface_sized(&config, &shared, 60, 16);
+        surface.model.focus_session(Some(&session));
+        surface
+            .model
+            .push(OutputKind::Content, "transcript body", false);
+        let target = InjectionTarget {
+            session_id: session.clone(),
+            agent_id: AgentId::new("session-pending.agent-0"),
+            execution_id: "exec-root".to_string(),
+        };
+        let mut pending = (1..=5)
+            .map(|index| PendingInjection {
+                id: format!("injection-{index}"),
+                sequence: index,
+                role: InjectionRole::User,
+                content: format!("message-{index}"),
+                timeout_ms: None,
+                created_at_ms: index,
+                source_id: "test".to_string(),
+            })
+            .collect::<Vec<_>>();
+        pending.push(PendingInjection {
+            id: "injection-system".to_string(),
+            sequence: 6,
+            role: InjectionRole::System,
+            content: "system-secret".to_string(),
+            timeout_ms: None,
+            created_at_ms: 6,
+            source_id: "test".to_string(),
+        });
+        surface.set_injection_view(&session, &[target], &pending);
+
+        let buffer = surface.terminal.backend().buffer();
+        let rows = (0..usize::from(buffer.area.height))
+            .map(|row| content_row_text(buffer, row as u16))
+            .collect::<Vec<_>>();
+        let position = |text: &str| {
+            rows.iter()
+                .position(|row| row.contains(text))
+                .unwrap_or_else(|| panic!("missing pending row {text:?}: {rows:?}"))
+        };
+        let total_row = position("Pending user messages: 5");
+        let third = position("message-3");
+        let fourth = position("message-4");
+        let fifth = position("message-5");
+        assert!(total_row < third && third < fourth && fourth < fifth);
+        assert!(!rows
+            .iter()
+            .any(|row| row.contains("message-1")
+                || row.contains("message-2")
+                || row.contains("system-secret")));
+        let bottom_divider = (0..usize::from(buffer.area.height))
+            .filter(|&row| buffer_row_text(buffer, row as u16).contains('─'))
+            .last()
+            .expect("bottom divider is visible");
+        assert!(fifth < bottom_divider);
+        assert!(position("transcript body") < total_row);
+        let raw_total = buffer_row_text(buffer, total_row as u16);
+        assert!(raw_total.starts_with(' '), "pending block aligns the TUI content margin");
+        assert_eq!(raw_total.chars().nth(1), Some('P'));
+    }
+
+    #[test]
+    fn pending_injection_block_hides_on_focus_change_and_preserves_scroll() {
+        let config = CliConfig::default();
+        let shared = SharedFrontendTemplates::default();
+        let session = SessionId::new("session-scroll");
+        let other = SessionId::new("session-other");
+        let mut model = TuiModel::new_with_templates(&config, &shared);
+        model.focus_session(Some(&session));
+        let long_transcript = (0..30)
+            .map(|index| format!("line-{index:02}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        model.push(OutputKind::Content, &long_transcript, false);
+        let target = InjectionTarget {
+            session_id: session.clone(),
+            agent_id: AgentId::new("session-scroll.agent-0"),
+            execution_id: "exec-scroll".to_string(),
+        };
+        let pending = vec![PendingInjection {
+            id: "injection-1".to_string(),
+            sequence: 1,
+            role: InjectionRole::User,
+            content: "pending user".to_string(),
+            timeout_ms: None,
+            created_at_ms: 1,
+            source_id: "test".to_string(),
+        }];
+        render_buffer_at(&mut model, 40, 16);
+        assert!(model.scroll_transcript(ScrollMotion::PageUp));
+        let anchor = manual_transcript_anchor(&model);
+        model.set_injection_view(&session, std::slice::from_ref(&target), &pending);
+        let buffer = render_buffer_at(&mut model, 40, 16);
+        let rows = (0..usize::from(buffer.area.height))
+            .map(|row| content_row_text(&buffer, row as u16))
+            .collect::<Vec<_>>();
+        assert!(rows.iter().any(|row| row.contains("Pending user messages: 1")));
+        assert_eq!(manual_transcript_anchor(&model), anchor);
+        assert!(model
+            .completion_context
+            .contextual_candidates
+            .contains_key("injection.targets"));
+
+        model.focus_session(Some(&other));
+        let buffer = render_buffer_at(&mut model, 40, 16);
+        let rows = (0..usize::from(buffer.area.height))
+            .map(|row| content_row_text(&buffer, row as u16))
+            .collect::<Vec<_>>();
+        assert!(!rows.iter().any(|row| row.contains("Pending user messages")));
+        assert!(!model
+            .completion_context
+            .contextual_candidates
+            .contains_key("injection.targets"));
+
+        model.focus_session(Some(&session));
+        model.set_injection_view(&session, std::slice::from_ref(&target), &pending);
+        for (width, height) in [(8, 5), (8, 4), (4, 3), (1, 1)] {
+            let tiny = render_buffer_at(&mut model, width, height);
+            assert_eq!(tiny.area.width, width);
+            assert_eq!(tiny.area.height, height);
+        }
+    }
+
+    #[test]
+    fn injection_targets_drive_dynamic_completion_candidates() {
+        let config = CliConfig::default();
+        let session = SessionId::new("session-complete");
+        let other = SessionId::new("session-other");
+        let mut model = TuiModel::new(&config);
+        apply_test_view(&mut model, &config, &[], &[]);
+        model
+            .completion_specs
+            .push(rcode_command_contract::inject_command_spec());
+        model.focus_session(Some(&session));
+        let targets = vec![
+            InjectionTarget {
+                session_id: session.clone(),
+                agent_id: AgentId::new("session-complete.agent-0"),
+                execution_id: "exec-root".to_string(),
+            },
+            InjectionTarget {
+                session_id: session.clone(),
+                agent_id: AgentId::new("session-complete.agent-1"),
+                execution_id: "exec-child".to_string(),
+            },
+            InjectionTarget {
+                session_id: other,
+                agent_id: AgentId::new("session-other.agent-0"),
+                execution_id: "exec-other".to_string(),
+            },
+        ];
+        model.set_injection_view(&session, &targets, &[]);
+        let candidates = model
+            .completion_context
+            .contextual_candidates
+            .get("injection.targets")
+            .expect("injection target candidates exist");
+        assert_eq!(
+            candidates
+                .iter()
+                .map(|candidate| candidate.value.as_str())
+                .collect::<Vec<_>>(),
+            vec!["exec-root", "exec-child"]
+        );
+        assert!(candidates.iter().all(|candidate| !candidate.label.is_empty()));
+
+        type_input(&mut model, "/inject to ");
+        let popup = model
+            .completion_popup()
+            .expect("execution_id completion popup opens");
+        assert_eq!(popup.candidates.len(), 2);
+        assert_eq!(
+            popup
+                .candidates
+                .iter()
+                .map(|candidate| candidate.insert_text.as_str())
+                .collect::<Vec<_>>(),
+            vec!["exec-root", "exec-child"]
+        );
+        assert!(model.complete_selected());
+        assert_eq!(model.input.trim_end(), "/inject to exec-root");
+    }
+
+    #[test]
+    fn surface_injection_flow_restores_draft_and_echoes_committed_once() {
+        let config = CliConfig::default();
+        let shared = SharedFrontendTemplates::default();
+        let session = SessionId::new("session-commit");
+        let mut surface = test_surface_sized(&config, &shared, 60, 16);
+        surface.model.focus_session(Some(&session));
+        let pending = vec![PendingInjection {
+            id: "injection-queued".to_string(),
+            sequence: 1,
+            role: InjectionRole::User,
+            content: "queued pending message".to_string(),
+            timeout_ms: None,
+            created_at_ms: 1,
+            source_id: "test".to_string(),
+        }];
+        surface.set_injection_view(&session, &[], &pending);
+        let rows = surface_rows(&surface);
+        assert!(rows
+            .iter()
+            .any(|row| row.contains("queued pending message")));
+        assert!(surface
+            .model
+            .lines
+            .iter()
+            .all(|line| !line.text.contains("queued pending message")));
+
+        surface.committed_injection(&session, "committed busy message");
+        assert_eq!(
+            surface
+                .model
+                .lines
+                .iter()
+                .filter(|line| line.text == "committed busy message")
+                .count(),
+            1
+        );
+        assert!(surface
+            .model
+            .lines
+            .iter()
+            .filter(|line| line.text == "committed busy message")
+            .all(|line| line.user && line.prompt.is_none()));
+        let rows = surface_rows(&surface);
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row.contains("committed busy message"))
+                .count(),
+            1
+        );
+
+        surface.model.input = "manual draft".to_string();
+        surface.model.cursor = "manual draft".chars().count();
+        surface.restore_injection_draft("withdrawn pending".to_string());
+        assert_eq!(surface.model.input, "manual draft");
+        surface.model.input.clear();
+        surface.model.cursor = 0;
+        surface.restore_injection_draft("withdrawn pending".to_string());
+        assert_eq!(surface.model.input, "withdrawn pending");
+        assert_eq!(
+            surface.model.cursor,
+            "withdrawn pending".chars().count()
+        );
+        let rows = surface_rows(&surface);
+        assert!(rows
+            .iter()
+            .any(|row| row.contains("rcode> withdrawn pending")));
+
+        let background = SessionId::new("session-background");
+        surface.committed_injection(&background, "background committed");
+        let rows = surface_rows(&surface);
+        assert!(!rows
+            .iter()
+            .any(|row| row.contains("background committed")));
+        surface.model.focus_session(Some(&background));
+        surface.draw_io().expect("draws focused background transcript");
+        let rows = surface_rows(&surface);
+        assert!(rows
+            .iter()
+            .any(|row| row.contains("background committed")));
+    }
+
+    #[test]
+    fn committed_injection_preserves_manual_scroll_anchor_and_user_style() {
+        let config = CliConfig::default();
+        let shared = SharedFrontendTemplates::default();
+        let session = SessionId::new("session-manual-scroll");
+        let mut model = TuiModel::new_with_templates(&config, &shared);
+        model.focus_session(Some(&session));
+        let long_transcript = (0..30)
+            .map(|index| format!("line-{index:02}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        model.push(OutputKind::Content, &long_transcript, false);
+        render_buffer_at(&mut model, 40, 16);
+        assert!(model.scroll_transcript(ScrollMotion::PageUp));
+        let anchor = manual_transcript_anchor(&model);
+        assert!(model.committed_injection(&session, "committed while scrolled"));
+        let buffer = render_buffer_at(&mut model, 40, 16);
+        let rows = (0..usize::from(buffer.area.height))
+            .map(|row| content_row_text(&buffer, row as u16))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            manual_transcript_anchor(&model),
+            anchor,
+            "committed echo must not reset a manual scroll anchor"
+        );
+        assert!(!rows
+            .iter()
+            .any(|row| row.contains("committed while scrolled")));
+        let committed = model
+            .lines
+            .iter()
+            .find(|line| line.text == "committed while scrolled")
+            .expect("committed line is appended");
+        assert!(committed.user);
+        assert!(committed.prompt.is_none());
     }
 
     #[test]

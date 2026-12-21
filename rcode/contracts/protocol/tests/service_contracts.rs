@@ -2296,3 +2296,126 @@ fn status_templates_use_defaults_only_for_missing_fields() {
         assert_eq!(format!("{error:?}"), "ExpectedStringArray");
     }
 }
+
+#[test]
+fn session_controller_injection_methods_default_to_unsupported() {
+    let controller: Arc<dyn SessionController> = Arc::new(RecordingController::default());
+    let session_id = SessionId::new("session-inject");
+    let target = InjectionTarget {
+        session_id: session_id.clone(),
+        agent_id: AgentId::new("agent-root"),
+        execution_id: "execution-1".to_string(),
+    };
+    let request = InjectionRequest {
+        role: InjectionRole::User,
+        content: "next".to_string(),
+        timeout_ms: None,
+    };
+
+    for error in [
+        poll_ready(controller.list_injection_targets(&session_id))
+            .expect_err("default injection target listing is unsupported"),
+        poll_ready(controller.list_injections(&target))
+            .expect_err("default injection listing is unsupported"),
+    ] {
+        assert!(matches!(
+            error,
+            CoreError::External { extension, message }
+                if extension == "session_controller"
+                    && (message == "list_injection_targets is unsupported"
+                        || message == "list_injections is unsupported")
+        ));
+    }
+
+    let issuer = OperationIdIssuer::new();
+    let (operation, _) = root_operation(&issuer);
+    let enqueue_error = poll_ready(controller.enqueue_injection(
+        operation,
+        &target,
+        request.clone(),
+    ))
+    .expect_err("default single enqueue is unsupported");
+    assert!(matches!(
+        enqueue_error,
+        CoreError::External { extension, message }
+            if extension == "session_controller"
+                && message == "enqueue_injection is unsupported"
+    ));
+
+    let (operation, _) = root_operation(&issuer);
+    let batch_error = poll_ready(controller.enqueue_injections(
+        operation,
+        &target,
+        vec![request],
+    ))
+    .expect_err("default batch enqueue is unsupported");
+    assert!(matches!(
+        batch_error,
+        CoreError::External { extension, message }
+            if extension == "session_controller"
+                && message == "enqueue_injections is unsupported"
+    ));
+
+    let (operation, _) = root_operation(&issuer);
+    let pop_error = poll_ready(controller.pop_injection(
+        operation,
+        &target,
+        InjectionRole::User,
+    ))
+    .expect_err("default pop is unsupported");
+    assert!(matches!(
+        pop_error,
+        CoreError::External { extension, message }
+            if extension == "session_controller"
+                && message == "pop_injection is unsupported"
+    ));
+
+    let (operation, _) = root_operation(&issuer);
+    let remove_error = poll_ready(controller.remove_injection(
+        operation,
+        &target,
+        "injection-1",
+    ))
+    .expect_err("default remove is unsupported");
+    assert!(matches!(
+        remove_error,
+        CoreError::External { extension, message }
+            if extension == "session_controller"
+                && message == "remove_injection is unsupported"
+    ));
+}
+
+struct PositionalSystemProvider;
+
+#[async_trait]
+impl LlmProvider for PositionalSystemProvider {
+    fn id(&self) -> &str {
+        "positional-system"
+    }
+
+    fn positional_system_injection(&self) -> bool {
+        true
+    }
+
+    async fn complete(&self, _scope: &Scope, _req: &LlmRequest) -> CoreResult<LlmResponse> {
+        Err(CoreError::External {
+            extension: "protocol-test".to_string(),
+            message: "unused provider method".to_string(),
+        })
+    }
+
+    async fn stream(&self, _scope: &Scope, _req: &LlmRequest) -> CoreResult<LlmEventStream> {
+        Err(CoreError::External {
+            extension: "protocol-test".to_string(),
+            message: "unused provider method".to_string(),
+        })
+    }
+}
+
+#[test]
+fn llm_provider_positional_system_injection_capability_defaults_false() {
+    let legacy: Arc<dyn LlmProvider> = Arc::new(StubProvider);
+    assert!(!legacy.positional_system_injection());
+    let positional: Arc<dyn LlmProvider> = Arc::new(PositionalSystemProvider);
+    assert!(positional.positional_system_injection());
+}

@@ -128,3 +128,7 @@ Daemon clients must explicitly subscribe to the global notification scope before
 Catalog access does not add any `[frontend.daemon]` settings. `provider.list` and `model.list` read the committed catalog without contacting providers; `model.refresh` is an explicit, session-independent action that may contact enabled providers whose adapters support discovery.
 
 It can reach a configured custom endpoint, so expose the daemon only to trusted clients. Background discovery is controlled by each provider's `auto_discover` policy. See the [daemon JSON-RPC reference](/presets/daemon#model-catalog-methods) and [LLM provider discovery configuration](/configuration/llm-providers#model-catalog-and-discovery).
+
+## Turn injection
+
+Turn injection adds no `[frontend.daemon]` settings. Clients use the `turn.injection.*` methods and shared `/inject` command documented in the [daemon guide](/presets/daemon#turn-injection), with explicit live-session subscriptions for `turn.injection.updated` and `turn.injection.user_committed`.
