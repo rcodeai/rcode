@@ -1418,8 +1418,8 @@ mod tests {
         ActivityStatus, AgentId, DialogMessage, FinishReason, LlmResponseChunkEvent,
         LlmResponseCompletedEvent, OperationMessage, OperationSource, SessionId,
         SessionMetadataUpdatedEvent, SubagentCompletedEvent, TokenUsage, ToolPresentation,
-        ToolPresentationMode, ToolPresentationStatus, TurnCompletionStatus, TurnId,
-        TurnStartedEvent,
+        ToolPresentationMode, ToolPresentationStatus, ToolPreview, ToolPreviewKind,
+        TurnCompletionStatus, TurnId, TurnStartedEvent,
     };
 
     fn session() -> SessionId {
@@ -1509,6 +1509,8 @@ mod tests {
             content: Some("out".to_string()),
             duration_ms: None,
             turn_interval: None,
+            preview: None,
+            result_markdown: None,
         }
     }
 
@@ -1550,9 +1552,11 @@ mod tests {
             BusEvent::LlmThinking(event) => format!("thinking:{}", event.delta),
             BusEvent::LlmChunk(event) => format!("chunk:{}", event.delta),
             BusEvent::LlmCompleted(_) => "completed".to_string(),
-            BusEvent::ToolPresentation(event) => {
-                format!("tool:{}", event.content.clone().unwrap_or_default())
-            }
+            BusEvent::ToolPresentation(event) => match (&event.preview, &event.content) {
+                (Some(preview), _) => format!("tool:{}", preview.message),
+                (None, Some(content)) => format!("tool:{content}"),
+                (None, None) => format!("tool:{}", event.title),
+            },
             BusEvent::TurnStarted(_) => "turn.started".to_string(),
             BusEvent::TurnCompleted(_) => "turn.completed".to_string(),
             BusEvent::SessionMetadataUpdated(meta) => {
@@ -1732,10 +1736,10 @@ mod tests {
         );
     }
 
-    /// A typed launch replacement and spawn keep their sequence ahead of dependent child preview
-    /// activity queued concurrently, without broadly prioritizing spawn over unrelated events.
+    /// A parent launch preview replacement and child spawn keep their sequence ahead of queued
+    /// child tool activity, without broadly prioritizing spawn over unrelated events.
     #[tokio::test]
-    async fn spawn_precedes_queued_child_preview_activity_after_launch_replacement() {
+    async fn spawn_precedes_queued_child_tool_activity_after_parent_launch_preview_update() {
         let (scope, mut events) = streams();
         let session_scope = scope.fork();
         let root_agent_scope = session_scope.fork();
@@ -1747,7 +1751,13 @@ mod tests {
 
         let mut launch = tool_output();
         launch.agent_id = parent.clone();
-        launch.content = Some("launch".to_string());
+        launch.content = None;
+        launch.preview = Some(ToolPreview {
+            title: "Launch".to_string(),
+            message: "launch".to_string(),
+            max_lines: 2,
+            kind: ToolPreviewKind::Tool,
+        });
         publish(
             &root_turn_scope,
             &topics::TOOL_PRESENTATION_UPDATED,
@@ -1777,7 +1787,13 @@ mod tests {
         child_tool.name = "read_file".to_string();
         child_tool.title = "read_file".to_string();
         child_tool.is_root = false;
-        child_tool.content = Some("child-tool".to_string());
+        child_tool.content = None;
+        child_tool.preview = Some(ToolPreview {
+            title: "Read".to_string(),
+            message: "child-tool".to_string(),
+            max_lines: 1,
+            kind: ToolPreviewKind::Tool,
+        });
         publish(
             &child_turn_scope,
             &topics::TOOL_PRESENTATION_STARTED,

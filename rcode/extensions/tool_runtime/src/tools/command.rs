@@ -14,8 +14,9 @@ use futures_util::future::{self, Either};
 use futures_util::pin_mut;
 use rcode_core::{CoreError, CoreResult, Scope};
 use rcode_protocol::{
-    topics, ParamType, Tool, ToolCallRequest, ToolDefinition, ToolPresentationHandle,
-    ToolPresentationHints, ToolPresentationMode, WorkspacePolicy,
+    ParamType, Tool, ToolCallRequest, ToolCallResult, ToolDefinition, ToolPresentationHandle,
+    ToolPresentationHints, ToolPresentationMode, ToolPreview, ToolPreviewKind, WorkspacePolicy,
+    TOOL_PRESENTATION_LIVE_PREVIEW_MAX_BYTES,
 };
 use serde_json::{Map, Value};
 use std::io::ErrorKind;
@@ -27,6 +28,9 @@ use tokio::process::{Child, Command};
 
 /// Reserved built-in name shared by registration, execution dispatch, and detection.
 pub(crate) const EXECUTE_COMMAND_TOOL_NAME: &str = "execute_command";
+const COMMAND_PREVIEW_TITLE: &str = "Execute command";
+const COMMAND_DISPLAY_ID: &str = "rcode.execute_command";
+const COMMAND_PREVIEW_MAX_LINES: u16 = 8;
 const PROGRAM_ARGUMENT: &str = "program";
 const ARGS_ARGUMENT: &str = "args";
 const CWD_ARGUMENT: &str = "cwd";
@@ -78,9 +82,26 @@ impl Tool for ExecuteCommandTool {
     fn presentation(&self, _call: &ToolCallRequest) -> ToolPresentationHints {
         ToolPresentationHints {
             mode: ToolPresentationMode::Stream,
-            title: Some("Execute command".to_string()),
+            title: Some(COMMAND_PREVIEW_TITLE.to_string()),
             summary: Some("Command output stream".to_string()),
         }
+    }
+
+    fn display_id(&self) -> Option<&str> {
+        Some(COMMAND_DISPLAY_ID)
+    }
+
+    /// Presents canonical command output as literal Markdown code using a fence longer than any
+    /// backtick run in the output, so command output cannot inject or close the fence.
+    ///
+    /// Spec: TOOL-API-03, TOOL-API-04, PROTO-API-13
+    fn render_result(
+        &self,
+        _call: &ToolCallRequest,
+        result: &ToolCallResult,
+        _extra: Option<&Map<String, Value>>,
+    ) -> Option<String> {
+        fenced_markdown(&result.output)
     }
 
     async fn execute(
@@ -371,6 +392,7 @@ struct ChunkEmitter<'a> {
     budget: usize,
     emitted: usize,
     exhausted: bool,
+    preview_message: String,
     stdout: Utf8Stream,
     stderr: Utf8Stream,
 }
@@ -391,6 +413,7 @@ impl<'a> ChunkEmitter<'a> {
             budget,
             emitted: 0,
             exhausted: false,
+            preview_message: String::new(),
             stdout: Utf8Stream::new(),
             stderr: Utf8Stream::new(),
         }
@@ -429,9 +452,15 @@ impl<'a> ChunkEmitter<'a> {
             text
         };
         self.emitted = self.emitted.saturating_add(chunk.len());
-        let snapshot = self
-            .presentation
-            .and_then(|presentation| presentation.chunk(&chunk));
+        if let Some(presentation) = self.presentation {
+            append_preview_tail(&mut self.preview_message, &chunk);
+            presentation.set_preview(Some(ToolPreview {
+                title: COMMAND_PREVIEW_TITLE.to_string(),
+                message: self.preview_message.clone(),
+                max_lines: COMMAND_PREVIEW_MAX_LINES,
+                kind: ToolPreviewKind::Tool,
+            }));
+        }
         if let (Some(identity), Some(call_id)) = (self.identity, self.call_id) {
             events::publish_output_chunk(
                 self.scope,
@@ -440,14 +469,6 @@ impl<'a> ChunkEmitter<'a> {
                 stream,
                 chunk,
                 self.presentation,
-            )
-            .await;
-        }
-        if let Some(snapshot) = snapshot {
-            events::publish_presentation(
-                self.scope,
-                &topics::TOOL_PRESENTATION_UPDATED,
-                snapshot,
             )
             .await;
         }
@@ -559,6 +580,50 @@ fn decode_output(collected: Vec<u8>) -> String {
         Ok(text) => text,
         Err(error) => String::from_utf8_lossy(&error.into_bytes()).into_owned(),
     }
+}
+
+/// Keeps the command preview message as a UTF-8-bounded tail within the live preview budget.
+fn append_preview_tail(tail: &mut String, text: &str) {
+    tail.push_str(text);
+    if tail.len() > TOOL_PRESENTATION_LIVE_PREVIEW_MAX_BYTES {
+        let mut cut = tail.len() - TOOL_PRESENTATION_LIVE_PREVIEW_MAX_BYTES;
+        while cut < tail.len() && !tail.is_char_boundary(cut) {
+            cut += 1;
+        }
+        tail.drain(..cut);
+    }
+}
+
+fn longest_backtick_run(text: &str) -> usize {
+    let mut longest = 0;
+    let mut run = 0;
+    for character in text.chars() {
+        if character == '`' {
+            run += 1;
+            longest = longest.max(run);
+        } else {
+            run = 0;
+        }
+    }
+    longest
+}
+
+/// Wraps canonical command output in a Markdown code fence that command output cannot close.
+fn fenced_markdown(output: &str) -> Option<String> {
+    if output.is_empty() {
+        return None;
+    }
+    let fence_length = longest_backtick_run(output).saturating_add(1).max(3);
+    let fence = "`".repeat(fence_length);
+    let mut markdown = String::with_capacity(output.len() + fence_length * 2 + 2);
+    markdown.push_str(&fence);
+    markdown.push('\n');
+    markdown.push_str(output);
+    if !output.ends_with('\n') {
+        markdown.push('\n');
+    }
+    markdown.push_str(&fence);
+    Some(markdown)
 }
 
 #[cfg(test)]

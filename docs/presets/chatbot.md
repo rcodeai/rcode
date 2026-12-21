@@ -165,42 +165,56 @@ This read-only output is not appended to the parent conversation or sent as mode
 
 ### Tool presentation and `/tools`
 
-Tool calls in the focused session's root transcript render from display-only `ToolPresentation` snapshots (`PROTO-API-13`, `CLI-API-10`), both live and when a stored session is reopened.
+Tool calls in the focused session's root transcript render from display-only `ToolPresentation` snapshots (`PROTO-API-13`, `CLI-API-10`), both live and when a stored session is reopened. Each execution has a stable `execution_id`; updates replace one TUI row or block in place, stale or duplicate revisions are ignored, and a terminal snapshot seals it. Presentation never changes execution, model-facing results, hooks, or feedback.
 
-Each execution has a stable `execution_id` and updates one TUI row or block in place; stale or duplicate revisions are ignored, and a terminal snapshot seals the execution. Presentation is display-only: it never changes tool execution, model-facing results, hooks, or feedback.
+Raw canonical tool output is never inserted into the transcript by a presentation mode. It remains available only through explicit detail (`/tools <execution_id>` or daemon `session.tools.view`). Visible content comes from a live provider preview and an optional final Markdown frame.
 
 The display modes are:
 
-- `inline`: show the body directly.
-- `collapsible`: show the summary with the body accessible on demand; this is the generic default. Failed collapsible calls keep their failed status visible but require explicit inspection for the body.
-- `stream`: show the summary plus a bounded rolling preview of live output (up to 4096 UTF-8 bytes), replaced by the final body at completion.
-- `reference`: link to typed child detail without repeating its body. In the TUI, a running reference may show a subdued, bounded, inert live preview of its linked child's current execution, showing only one latest visible activity—recent thinking, answer text, or a tool name—that replaces the prior one as new activity arrives, and respecting the current thinking and tool visibility settings. The child detail resolves only through `/subagent`; a missing detail remains explicitly unavailable.
+- `inline`: direct declared detail policy with no collapsible body; a nonempty callback result still renders as a framed Markdown result below the tool.
+- `collapsible`: generic default; header and summary stay visible and canonical detail requires explicit inspection. Failed calls keep their failure visible without showing raw output automatically.
+- `stream`: intended for live updates; a provider preview (bounded to 4096 UTF-8 bytes) replaces prior content while running, and the final result is optional Markdown below the tool.
+- `reference`: links to typed child detail without repeating any bridge body. A running reference may carry one latest visible child preview; child detail resolves only through `/subagent`, and a missing detail remains explicitly unavailable.
 
 Statuses are `running`, `succeeded`, `failed`, `cancelled`, and `outcome_unknown`. `outcome_unknown` is a display-only terminal state for interrupted work whose outcome was not observed; it does not create a raw completion event or metric.
 
-`truncated` marks a bounded body. The TUI renders a known tool duration as seconds with three decimals and a ` s` suffix, with elapsed time subdued. Live running TUI headers show a one-cell Braille spinner at 100 ms intervals; its timer advances only while at least one running marker is visible, and replay and terminal rows are static.
+`truncated` marks a bounded canonical detail. The TUI renders a known tool duration as seconds with three decimals and a ` s` suffix, with elapsed time subdued. Live running TUI headers show a one-cell Braille spinner at 100 ms intervals; its timer advances only while at least one running marker is visible, and replay and terminal rows are static.
 
-Built-in `execute_command` calls use `stream`; `spawn_subagent` and `spawn_custom_subagent` use `reference` with the launched child's ID; other built-in tools use the generic `collapsible` projection.
+A tool preview contains `title`, `message` (plain text), `max_lines` (1–32 visual rows), and `kind` (`status`, `thinking`, `answer`, or `tool`). The producer keeps the combined title prefix and message tail within 4096 UTF-8 bytes. Previews are revisioned replacements, never synthetic raw chunks, and are cleared on settlement, cancellation, or ownership loss.
 
-Legacy stored tool messages without valid presentation metadata use the same generic `collapsible` projection in message order with a stable session-local `legacy-…` execution ID. Result text is never parsed to infer a name, status, or reference. See [CLI frontend configuration](/configuration/frontend-cli#tool-presentation) for the full display and replay rules.
+Clients use different colors for title and message, prioritize the single-line title, and truncate only its end with an ellipsis if necessary. The wrapped message keeps its latest rows within `max_lines`, marking a clipped beginning with an ellipsis. Insert `: ` only between a visible title and visible message text; if no message fits, show only the title. Apply this at the client's width.
+
+A tool may implement the optional deterministic callback `Tool::render_result(&self, call, result, extra) -> Option<String>`, defaulting to `None`. It is called once after hooks, output limits, and validation with the original call, canonical result, and optional accepted provider display object. Callback failure or panic never changes execution or re-executes tools.
+
+Nonempty returned Markdown renders directly below the tool inside a four-sided frame without horizontal padding. The header is embedded in the top edge with the frame corner replacing the status glyph, aligned with unframed headers, preserving state color and status information. Tools without a result are not framed.
+
+Sanitize previews and Markdown, wrap inside borders at available width, and preserve the outer transcript inset. Rendered Markdown is limited to 64 KiB including an explicit `[truncated]` omission marker at a UTF-8 boundary, identical live and restored. Frames are local paint only and never alter history, Plain output, or daemon events.
+
+`ToolPresentationHandle::submit_extra` accepts one provider display object per invocation, at most 16 KiB as compact JSON; duplicate, late, or oversized submissions are rejected. Only a confirmed result retains it, stored as optional `DialogMessage.extra.tool_presentation.provider_extra` beside the canonical result. It is excluded from LLM input, hooks, raw events, presentation DTOs, accounting, fingerprints, and cache identity; callback Markdown is never stored.
+
+Optional stable `display_id` and display eligibility are recorded in compact metadata, never DTOs. Replay validates the ordered batch, position, session, call, and tool attribution, pairs the visible provider, and supplies saved extra only when `display_id` matches. Missing or ambiguous provenance, unknown outcomes, unavailable providers, empty returns, and references produce no frame; tools are never re-executed.
 
 Only the focused session's root execution text, thinking, and root tool presentations enter the main transcript. Child chunks, child tool rows, and child answer bodies are never appended to the parent.
 
-A running child reference's live preview shows only one latest visible activity at a time, replacing the prior activity as new visible thinking, answer text, or a tool name arrives; it respects the current thinking and tool visibility settings and remains live-only. It is transient presentation only. It uses the exact linked child's authoritative session and execution identity, never guesses, inherited history, arguments, or bridge text, and is retired when that execution completes or ownership is lost. It adds no parent messages, persistence, replay, model input, or event payloads; explicit inspection and navigation remain available.
+Built-in `execute_command` calls use `stream`; `spawn_subagent`, `spawn_custom_subagent`, and `resume_subagent` use `reference` with the launched or continued child's ID; other built-in tools use the generic `collapsible` projection. `execute_command` pushes a bounded `tool` preview and renders canonical output as literal Markdown code through its callback.
 
-`show_tool_output = false` hides inline bodies, stream previews, and live child previews in both live and replayed transcripts while keeping concise tool summaries. Explicit inspection with `/tools` and `/subagent` remains available.
+Legacy stored tool messages without valid presentation metadata use the generic `collapsible` projection in message order with a stable session-local `legacy-…` execution ID. Result text is never parsed to infer a name, status, or reference. See [CLI frontend configuration](/configuration/frontend-cli#tool-presentation) for the complete display and replay rules.
 
-Plain prints at most one start and one terminal summary per execution. A failed `collapsible` body is not shown automatically and requires explicit inspection.
+A running child reference's preview uses only one latest visible activity from the exact linked child's authoritative session and execution identity, never guessed history, arguments, or bridge text. It is live-only, retired on completion or ownership loss, and adds no parent messages, persistence, model input, or event payloads.
+
+Previews and framed results honor `show_tool_output` and thinking visibility. `show_tool_output = false` hides live previews and framed results in live and replayed transcripts while keeping concise headers and summaries; explicit `/tools` and `/subagent` inspection remains available.
+
+Plain prints at most one start and one terminal summary per execution. A failed `collapsible` call is not shown automatically and requires explicit inspection.
 
 In the TUI `/tools` result popup, `Tab`/`Shift+Tab` selects list entries and `Enter` inspects; in detail, `Space` toggles expansion, `Left` collapses, and `Right` expands. When child references exist, `Tab`/`Shift+Tab` selects a child and `Enter` follows it; otherwise `Enter` toggles expansion.
 
 `Up`/`Down`, `PageUp`/`PageDown`, `Home`, and `End` scroll the popup, and `Esc` closes it. These actions remain local, do not submit input or change focus, and do not infer tool policy from a tool name.
 
-`/tools` lists the focused session's root tool executions in invocation order, including current live work and settled history. `/tools <execution_id>` shows one private detail. In Plain mode the result is one-shot text; in the TUI it is shown locally in the result popup.
+`/tools` lists the focused session's root tool executions in invocation order, including current live work and settled history. `/tools <execution_id>` shows one private detail, including its canonical `content` body. In Plain mode the result is one-shot text; in the TUI it is shown locally in the result popup.
 
 TUI `/tools ` completion offers the focused session's execution IDs with short-ID/title labels and status, mode, and optional-summary descriptions. `Tab` inserts the full exact ID.
 
-Both forms are available while the session is busy, do not attach a session or change focus, and do not write to the conversation, model input, or input history. Reference detail points to child inspection (`/subagent <child_agent_id>`) and never exposes the bridge body.
+Both forms are available while the session is busy, do not attach a session or change focus, and do not write to the conversation, model input, or input history. Reference detail points to child inspection (`/subagent <child_agent_id>`) and never exposes the bridge body. Previews and Markdown are sanitized inert data, never executed as markup or terminal commands.
 
 ```text
 /tools

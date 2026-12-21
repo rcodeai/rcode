@@ -23,11 +23,12 @@ use rcode_protocol::{
     CommandInputSource, CommandInvocation, CommandKind, CommandOutput, CommandRawSyntaxSource,
     CommandRawSyntaxSpec, CommandRegistry, CommandSpec, CommandTerminal, ContextMode,
     DialogMessage, FinishReason, FrontendPresentationEvent, LlmEventStream, LlmProvider,
-    LlmRequest, LlmResponse, LlmResponseChunkEvent, LlmResponseCompletedEvent, LiveSessionStatus,
-    MetricsReader, ModelCatalogUpdatedEvent, ModelCatalogProducer, ModelCatalogSnapshot,
-    ModelCatalogStatus, ProviderModelCatalog, ProviderModelInfo, ModelFieldPatch,
-    OperationContext, OperationId, OperationIdIssuer, OperationReloader, OperationResult,
-    PluginProviderOwner, Presentation, ProviderRegistry, RawSyntax, RawSyntaxEntry,
+    LlmRequest, LlmResponse, LlmResponseChunkEvent, LlmResponseCompletedEvent,
+    LiveSessionStatus, MetricsReader, ModelCatalogUpdatedEvent, ModelCatalogProducer,
+    ModelCatalogSnapshot, ModelCatalogStatus, ProviderModelCatalog, ProviderModelInfo,
+    ModelFieldPatch, OperationContext, OperationId, OperationIdIssuer,
+    OperationReloader, OperationResult, PluginProviderOwner, Presentation, ProviderRegistry,
+    RawSyntax, RawSyntaxEntry,
     SessionCloseOutcome,
     SessionClosedEvent, SessionController, SessionCreatedEvent, SessionDeleteOutcome,
     SessionDeleteStatus, SessionDeletedEvent, SessionId, SessionMeta, SessionMetadataUpdatedEvent,
@@ -35,7 +36,8 @@ use rcode_protocol::{
     StatusBarUpdatedEvent, StoreModelPatchOutcome, SubagentCompletedEvent, SubagentSpawnedEvent,
     SegmentedCandidate, TokenUsage, ToolCallCompletedEvent, ToolCallRequest, ToolCallResult,
     ToolFeedback, ToolCallStartedEvent, ToolOutputChunkEvent, ToolPresentation,
-    ToolPresentationMode, ToolPresentationStatus, ToolReference, TurnCancelOutcome,
+    ToolPresentationMode, ToolPresentationStatus, ToolPreview, ToolPreviewKind, ToolReference,
+    TurnCancelOutcome,
     TurnCompletedEvent,
     TurnCacheUsage, TurnCompletionStatus, TurnId, TurnInterval, TurnMetricCount,
     TurnMetricsPage, TurnMetricsRecord,
@@ -8119,9 +8121,22 @@ async fn session_subagents_view_omits_nested_reference_bridge_body() {
         extra: serde_json::Map::new(),
     };
     presentation.write_metadata(&mut tool_message);
+    let mut projected = SubagentMessage::from_dialog(&tool_message);
+    {
+        let projected_presentation = projected
+            .presentation
+            .as_mut()
+            .expect("reference presentation projected from metadata");
+        projected_presentation.preview = Some(ToolPreview {
+            title: "Nested child".to_string(),
+            message: "visible child activity".to_string(),
+            max_lines: 1,
+            kind: ToolPreviewKind::Thinking,
+        });
+        assert!(projected_presentation.result_markdown.is_none());
+    }
     let mut view = api_subagent_view(summary.clone(), "inherited parent context");
-    view.messages
-        .push(SubagentMessage::from_dialog(&tool_message));
+    view.messages.push(projected);
     controller.set_subagents(session_id, Some(vec![summary]));
     controller.set_subagent_view(session_id, child_agent_id, Some(view));
     scope
@@ -8153,6 +8168,19 @@ async fn session_subagents_view_omits_nested_reference_bridge_body() {
         messages[1]["presentation"]["references"],
         json!([{ "kind": "subagent", "child_agent_id": "nested-child-agent" }])
     );
+    assert_eq!(
+        messages[1]["presentation"]["preview"],
+        json!({
+            "title": "Nested child",
+            "message": "visible child activity",
+            "max_lines": 1,
+            "kind": "thinking",
+        })
+    );
+    assert!(messages[1]["presentation"]
+        .get("result_markdown")
+        .is_none());
+    assert!(messages[1]["presentation"].get("content").is_none());
     assert!(
         !view_response.to_string().contains(bridge_body),
         "nested reference bridge body must stay out of RPC"
@@ -8241,6 +8269,231 @@ async fn session_subagents_reads_accept_legacy_summaries_without_titles() {
     assert!(view["result"]["summary"].get("retryable").is_none());
     assert!(view["result"]["summary"].get("created_at").is_none());
     assert!(view["result"]["summary"].get("resumed_at").is_none());
+
+    scope.request_shutdown();
+    finish_run(run_task).await.expect("daemon shutdown");
+}
+
+// Spec: DMN-API-03 / DMN-API-06 / PROTO-API-06 / PROTO-API-13.
+#[tokio::test]
+async fn session_subagents_view_serializes_preview_and_callback_results() {
+    let config = api_test_config();
+    let scope = Scope::new_root(document(&config));
+    let session_id = "preview-result-session";
+    let session_scope = scope.fork();
+    let meta = session_meta(session_id);
+    let controller = Arc::new(ApiTestController::new(scope.id(), Vec::new()));
+    controller.add_live(
+        meta.clone(),
+        api_live_status(&meta, session_scope.id(), false, false, Some(0)),
+        None,
+    );
+    let child_agent_id = "preview-result-agent";
+    let summary = api_subagent_summary(child_agent_id, "preview-result-parent-agent");
+    let mut presentation =
+        api_tool_presentation(session_id, "exec-child-preview", "child content");
+    presentation.agent_id = AgentId::new(child_agent_id);
+    presentation.is_root = false;
+    presentation.mode = ToolPresentationMode::Reference;
+    presentation.status = ToolPresentationStatus::Running;
+    presentation.content = None;
+    presentation.references = vec![ToolReference::Subagent {
+        child_agent_id: AgentId::new("nested-preview-child"),
+    }];
+    presentation.preview = Some(ToolPreview {
+        title: "Child status".to_string(),
+        message: "child is thinking".to_string(),
+        max_lines: 2,
+        kind: ToolPreviewKind::Thinking,
+    });
+    let mut completed = presentation.clone();
+    completed.execution_id = "exec-child-done".to_string();
+    completed.call_id = "call-exec-child-done".to_string();
+    completed.status = ToolPresentationStatus::Succeeded;
+    completed.revision += 1;
+    completed.mode = ToolPresentationMode::Collapsible;
+    completed.content = Some("child tool output".to_string());
+    completed.preview = None;
+    completed.result_markdown = Some("**callback result**".to_string());
+
+    let mut view = api_subagent_view(summary.clone(), "inherited parent context");
+    view.messages.push(SubagentMessage {
+        role: rcode_protocol::Role::Tool,
+        content: String::new(),
+        tool_call_names: Vec::new(),
+        thinking: None,
+        anchor: None,
+        presentation: Some(presentation.clone()),
+    });
+    view.messages.push(SubagentMessage {
+        role: rcode_protocol::Role::Tool,
+        content: "child tool output".to_string(),
+        tool_call_names: Vec::new(),
+        thinking: None,
+        anchor: None,
+        presentation: Some(completed.clone()),
+    });
+    view.live
+        .push(rcode_protocol::SubagentActivity::ToolStarted {
+            call_id: presentation.call_id.clone(),
+            name: presentation.name.clone(),
+            presentation: Some(presentation.clone()),
+        });
+    view.live
+        .push(rcode_protocol::SubagentActivity::ToolCompleted {
+            call_id: completed.call_id.clone(),
+            name: completed.name.clone(),
+            is_error: false,
+            content: "child tool output".to_string(),
+            truncated: false,
+            duration_ms: 9,
+            delegated: false,
+            presentation: Some(completed),
+        });
+    let expected_view = view.clone();
+    controller.set_subagents(session_id, Some(vec![summary.clone()]));
+    controller.set_subagent_view(session_id, child_agent_id, Some(view));
+
+    let legacy_child_agent_id = "legacy-preview-agent";
+    let legacy_summary =
+        api_subagent_summary(legacy_child_agent_id, "preview-result-parent-agent");
+    let mut legacy_presentation =
+        serde_json::to_value(&presentation).expect("serialize legacy presentation");
+    {
+        let object = legacy_presentation
+            .as_object_mut()
+            .expect("presentation is an object");
+        object.remove("preview");
+        object.remove("result_markdown");
+    }
+    let legacy_view: SubagentView = serde_json::from_value(json!({
+        "summary": serde_json::to_value(&legacy_summary).expect("serialize legacy summary"),
+        "messages": [{
+            "role": "tool",
+            "content": "",
+            "presentation": legacy_presentation,
+        }],
+        "live": [],
+        "metrics": [],
+        "truncated": false,
+    }))
+    .expect("deserialize legacy subagent view and presentation without display fields");
+    let legacy_message_presentation = legacy_view.messages[0]
+        .presentation
+        .as_ref()
+        .expect("legacy tool presentation retained");
+    assert!(legacy_message_presentation.preview.is_none());
+    assert!(legacy_message_presentation.result_markdown.is_none());
+    controller.set_subagent_view(session_id, legacy_child_agent_id, Some(legacy_view.clone()));
+
+    scope
+        .register_service::<dyn SessionController>(controller.clone())
+        .expect("register session controller");
+    let extension = Arc::new(FrontendDaemonExtension::new());
+    initialize_daemon(&extension, &scope).await;
+    let addr = tcp_endpoint(extension.as_ref());
+    let run_task = spawn_run(&extension, &scope);
+    let mut client = tcp_client(addr).await;
+
+    let view_id = client
+        .send_request(
+            "session.subagents.view",
+            json!({
+                "session_id": session_id,
+                "child_agent_id": child_agent_id,
+            }),
+        )
+        .await;
+    let (view_response, notifications) = client.read_until_response(view_id).await;
+    assert!(notifications.is_empty());
+    assert_eq!(
+        view_response["result"],
+        serde_json::to_value(&expected_view).expect("serialize expected view")
+    );
+    let message_presentation = &view_response["result"]["messages"][1]["presentation"];
+    assert_eq!(
+        message_presentation["preview"],
+        json!({
+            "title": "Child status",
+            "message": "child is thinking",
+            "max_lines": 2,
+            "kind": "thinking",
+        })
+    );
+    assert!(message_presentation.get("result_markdown").is_none());
+    assert!(message_presentation.get("content").is_none());
+    let settled_message_presentation =
+        &view_response["result"]["messages"][2]["presentation"];
+    assert_eq!(
+        settled_message_presentation["execution_id"],
+        json!("exec-child-done")
+    );
+    assert!(settled_message_presentation.get("preview").is_none());
+    assert_eq!(
+        settled_message_presentation["content"],
+        json!("child tool output")
+    );
+    assert_eq!(
+        settled_message_presentation["result_markdown"],
+        json!("**callback result**")
+    );
+    let live_started = &view_response["result"]["live"][1]["data"]["presentation"];
+    assert_eq!(
+        live_started["preview"],
+        json!({
+            "title": "Child status",
+            "message": "child is thinking",
+            "max_lines": 2,
+            "kind": "thinking",
+        })
+    );
+    let live_completed = &view_response["result"]["live"][2]["data"]["presentation"];
+    assert!(live_completed.get("preview").is_none());
+    assert_eq!(
+        live_completed["result_markdown"],
+        json!("**callback result**")
+    );
+    assert_eq!(live_completed["content"], json!("child tool output"));
+
+    let legacy_id = client
+        .send_request(
+            "session.subagents.view",
+            json!({
+                "session_id": session_id,
+                "child_agent_id": legacy_child_agent_id,
+            }),
+        )
+        .await;
+    let (legacy_response, notifications) = client.read_until_response(legacy_id).await;
+    assert!(notifications.is_empty());
+    assert_eq!(
+        legacy_response["result"],
+        serde_json::to_value(&legacy_view).expect("serialize legacy view")
+    );
+    let legacy_presentation_json = &legacy_response["result"]["messages"][0]["presentation"];
+    assert!(legacy_presentation_json.get("preview").is_none());
+    assert!(legacy_presentation_json.get("result_markdown").is_none());
+    assert!(legacy_presentation_json.get("content").is_none());
+    assert_eq!(
+        legacy_response["result"]["summary"]["child_agent_id"],
+        json!(legacy_child_agent_id)
+    );
+
+    let calls = controller.calls();
+    assert_eq!(
+        calls.subagent_view_calls,
+        vec![
+            (session_id.to_string(), child_agent_id.to_string()),
+            (session_id.to_string(), legacy_child_agent_id.to_string()),
+        ]
+    );
+    assert_eq!(calls.live_status_calls.len(), 4);
+    assert!(calls.attach_calls.is_empty());
+    assert_eq!(calls.create_calls, 0);
+    assert_eq!(calls.stored_list_calls, 0);
+    assert!(calls.tool_list_calls.is_empty());
+    assert!(calls.tool_view_calls.is_empty());
+    assert!(calls.subagent_list_calls.is_empty());
 
     scope.request_shutdown();
     finish_run(run_task).await.expect("daemon shutdown");
@@ -16770,6 +17023,8 @@ fn api_tool_presentation(
         content: Some(content.to_string()),
         duration_ms: None,
         turn_interval: None,
+        preview: None,
+        result_markdown: None,
     }
 }
 
@@ -16843,16 +17098,30 @@ async fn tool_presentation_subscriptions_are_explicit_root_fenced_and_unsubscrib
     );
     assert!(subscribe_notifications.is_empty(), "subscriptions do not replay");
 
-    let started = api_tool_presentation(&session_id, "exec-root", "live preview");
+    let mut started = api_tool_presentation(&session_id, "exec-root", "live preview");
+    started.preview = Some(ToolPreview {
+        title: "Running command".to_string(),
+        message: "live preview".to_string(),
+        max_lines: 3,
+        kind: ToolPreviewKind::Status,
+    });
     let mut updated = started.clone();
     updated.revision = 2;
     updated.summary = "streaming".to_string();
     updated.content = Some("live preview update".to_string());
+    updated.preview = Some(ToolPreview {
+        title: "Streaming command".to_string(),
+        message: "live preview update".to_string(),
+        max_lines: 4,
+        kind: ToolPreviewKind::Tool,
+    });
     let mut completed = updated.clone();
     completed.revision = 3;
     completed.status = ToolPresentationStatus::Succeeded;
     completed.summary = "succeeded".to_string();
     completed.content = Some("final output".to_string());
+    completed.preview = None;
+    completed.result_markdown = Some("**final output**".to_string());
     completed.duration_ms = Some(7);
     completed.turn_interval = Some(TurnInterval {
         record_id: "root-presentation-record".to_string(),
@@ -17039,6 +17308,37 @@ async fn tool_presentation_subscriptions_are_explicit_root_fenced_and_unsubscrib
     assert_eq!(
         by_method.get("tool.presentation.completed"),
         Some(&serde_json::to_value(&completed).expect("serialize completed presentation"))
+    );
+    assert_eq!(
+        by_method["tool.presentation.started"]["preview"],
+        json!({
+            "title": "Running command",
+            "message": "live preview",
+            "max_lines": 3,
+            "kind": "status",
+        })
+    );
+    assert!(by_method["tool.presentation.started"]
+        .get("result_markdown")
+        .is_none());
+    assert_eq!(
+        by_method["tool.presentation.updated"]["preview"],
+        json!({
+            "title": "Streaming command",
+            "message": "live preview update",
+            "max_lines": 4,
+            "kind": "tool",
+        })
+    );
+    assert!(by_method["tool.presentation.updated"]
+        .get("result_markdown")
+        .is_none());
+    assert!(by_method["tool.presentation.completed"]
+        .get("preview")
+        .is_none());
+    assert_eq!(
+        by_method["tool.presentation.completed"]["result_markdown"],
+        json!("**final output**")
     );
     assert!(by_method["tool.presentation.started"]
         .get("turn_interval")
@@ -17317,11 +17617,18 @@ async fn session_tools_reads_page_live_work_bounds_and_private_detail() {
     live_tool.revision = 2;
     live_tool.summary = "running live preview".to_string();
     live_tool.truncated = true;
+    live_tool.preview = Some(ToolPreview {
+        title: "Analyzing".to_string(),
+        message: "reading αβγ".to_string(),
+        max_lines: 5,
+        kind: ToolPreviewKind::Thinking,
+    });
     let mut finished_tool = api_tool_presentation(session_id, "exec-done", "done");
     finished_tool.status = ToolPresentationStatus::Succeeded;
     finished_tool.summary = "succeeded".to_string();
     finished_tool.revision = 3;
     finished_tool.duration_ms = Some(25);
+    finished_tool.result_markdown = Some("**callback result**".to_string());
     controller.set_tool_presentations(
         session_id,
         Some(vec![live_tool.clone(), finished_tool.clone()]),
@@ -17357,14 +17664,26 @@ async fn session_tools_reads_page_live_work_bounds_and_private_detail() {
     assert_eq!(items[0]["execution_id"], json!("exec-live"));
     assert_eq!(items[0]["status"], json!("running"));
     assert_eq!(items[0]["truncated"], json!(true));
-    assert!(items[0].get("content").is_none(), "list summaries omit bodies");
+    assert!(
+        items[0].get("content").is_none(),
+        "list summaries omit canonical bodies"
+    );
+    assert!(
+        items[0].get("preview").is_none()
+            && items[0].get("result_markdown").is_none(),
+        "list summaries omit display bodies"
+    );
     assert_eq!(
         items[0]["references"],
         json!([{ "kind": "subagent", "child_agent_id": "child-tool-agent" }])
     );
     assert_eq!(items[1]["execution_id"], json!("exec-done"));
     assert_eq!(items[1]["duration_ms"], json!(25));
-    assert!(items[1].get("content").is_none());
+    assert!(
+        items[1].get("content").is_none()
+            && items[1].get("preview").is_none()
+            && items[1].get("result_markdown").is_none()
+    );
     assert_eq!(page["next_cursor"], Value::Null);
 
     let calls = controller.calls();
@@ -17436,6 +17755,16 @@ async fn session_tools_reads_page_live_work_bounds_and_private_detail() {
         detail["presentation"]["references"],
         json!([{ "kind": "subagent", "child_agent_id": "child-tool-agent" }])
     );
+    assert_eq!(
+        detail["presentation"]["preview"],
+        json!({
+            "title": "Analyzing",
+            "message": "reading αβγ",
+            "max_lines": 5,
+            "kind": "thinking",
+        })
+    );
+    assert!(detail["presentation"].get("result_markdown").is_none());
     assert_eq!(detail["next_offset"], Value::Null);
 
     let slice_id = client
@@ -17469,6 +17798,21 @@ async fn session_tools_reads_page_live_work_bounds_and_private_detail() {
     assert!(notifications.is_empty());
     assert_eq!(tail_response["result"]["presentation"]["content"], json!("γ"));
     assert_eq!(tail_response["result"]["next_offset"], Value::Null);
+
+    let done_view_id = client
+        .send_request(
+            "session.tools.view",
+            json!({ "session_id": session_id, "execution_id": "exec-done" }),
+        )
+        .await;
+    let (done_view_response, notifications) = client.read_until_response(done_view_id).await;
+    assert!(notifications.is_empty());
+    let done_detail = &done_view_response["result"]["presentation"];
+    assert_eq!(done_detail["execution_id"], json!("exec-done"));
+    assert_eq!(done_detail["content"], json!("done"));
+    assert!(done_detail.get("preview").is_none());
+    assert_eq!(done_detail["result_markdown"], json!("**callback result**"));
+    assert_eq!(done_view_response["result"]["next_offset"], Value::Null);
 
     let split_offset_id = client
         .send_request(
@@ -17629,6 +17973,7 @@ async fn session_tools_reads_page_live_work_bounds_and_private_detail() {
             (session_id.to_string(), "exec-live".to_string(), 0, 16_384),
             (session_id.to_string(), "exec-live".to_string(), 2, 2),
             (session_id.to_string(), "exec-live".to_string(), 4, 2),
+            (session_id.to_string(), "exec-done".to_string(), 0, 16_384),
             (session_id.to_string(), "exec-live".to_string(), 1, 2),
             (session_id.to_string(), "exec-foreign".to_string(), 0, 16_384),
             (other_session_id.to_string(), "exec-live".to_string(), 0, 16_384),

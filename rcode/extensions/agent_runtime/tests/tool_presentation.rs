@@ -14,11 +14,14 @@ use rcode_agent_runtime::AgentRuntimeConfig;
 use rcode_core::{BoxFuture, CoreError, CoreResult, HookOutcome, Scope, ScopeId};
 use rcode_protocol::{
     hooks, keys, topics, AgentContextState, AgentId, ChildConversation, ContextMode, DialogMessage,
-    LlmRequest, LlmRequestHookPayload, LlmResponse, LlmResponseHookPayload, Role, SessionStore,
-    SubagentResume, SubagentSpec, SubagentSpawner, ToolCallRequest, ToolCallResult, ToolExecutor, ToolPresentation,
-    ToolPresentationHandle, ToolPresentationHints, ToolPresentationMode,
-    ToolPresentationStatus, ToolReference, TurnCompletionStatus, TurnId, TOOL_PRESENTATION_KEY,
+    LlmRequest, LlmRequestHookPayload, LlmResponse, LlmResponseHookPayload, ParamType,
+    ParameterSpec, Role, SessionStore, SubagentResume, SubagentSpec, SubagentSpawner, Tool,
+    ToolCallRequest, ToolCallResult, ToolDefinition, ToolExecutor, ToolPresentation,
+    ToolPresentationHandle, ToolPresentationHints, ToolPresentationMode, ToolPresentationOwner,
+    ToolPresentationStatus, ToolReference, ToolRegistry, ToolReservation, ToolVisibility,
+    TurnCompletionStatus, TurnId, TOOL_PRESENTATION_KEY,
 };
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -1622,4 +1625,875 @@ async fn presented_anonymous_child_publishes_reference_update_at_launch() {
 #[tokio::test]
 async fn presented_child_with_unchanged_title_publishes_reference_update_at_launch() {
     presented_child_launch_publishes_reference_update(Some("spawn_subagent")).await;
+}
+
+fn provider_extra(label: &str, wire_secret: &str) -> serde_json::Map<String, serde_json::Value> {
+    let mut extra = serde_json::Map::new();
+    extra.insert("label".to_string(), serde_json::json!(label));
+    extra.insert("wire_secret".to_string(), serde_json::json!(wire_secret));
+    extra
+}
+
+fn render_probe_definition() -> ToolDefinition {
+    ToolDefinition {
+        name: "render_probe".to_string(),
+        description: "Replay display projection probe".to_string(),
+        parameters: vec![ParameterSpec {
+            name: "tag".to_string(),
+            description: "Scenario tag".to_string(),
+            param_type: ParamType::String,
+            required: true,
+            default: None,
+        }],
+        raw_json_schema: None,
+    }
+}
+
+struct ReplayProbeTool {
+    observations: Mutex<
+        Vec<(
+            String,
+            String,
+            Option<serde_json::Map<String, serde_json::Value>>,
+        )>,
+    >,
+    execute_calls: AtomicUsize,
+}
+
+impl ReplayProbeTool {
+    fn new() -> Self {
+        Self {
+            observations: Mutex::new(Vec::new()),
+            execute_calls: AtomicUsize::new(0),
+        }
+    }
+}
+
+#[async_trait]
+impl Tool for ReplayProbeTool {
+    fn definition(&self) -> ToolDefinition {
+        render_probe_definition()
+    }
+
+    fn display_id(&self) -> Option<&str> {
+        Some("render_probe_stable")
+    }
+
+    async fn execute(
+        &self,
+        _scope: &Scope,
+        _workspace_policy: &rcode_protocol::WorkspacePolicy,
+        _args: serde_json::Map<String, serde_json::Value>,
+    ) -> CoreResult<String> {
+        self.execute_calls.fetch_add(1, Ordering::SeqCst);
+        Err(CoreError::Config(
+            "render probe must not execute during display projection".to_string(),
+        ))
+    }
+
+    fn render_result(
+        &self,
+        call: &ToolCallRequest,
+        result: &ToolCallResult,
+        extra: Option<&serde_json::Map<String, serde_json::Value>>,
+    ) -> Option<String> {
+        let tag = call
+            .arguments
+            .get("tag")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("missing");
+        self.observations.lock().unwrap().push((
+            format!("{tag}:{}", call.id),
+            result.output.clone(),
+            extra.cloned(),
+        ));
+        let label = extra
+            .and_then(|extra| extra.get("label"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("none");
+        Some(format!(
+            "rendered[{tag}] {} => {} [{label}]",
+            call.id, result.output
+        ))
+    }
+}
+
+struct MismatchDisplayTool;
+
+#[async_trait]
+impl Tool for MismatchDisplayTool {
+    fn definition(&self) -> ToolDefinition {
+        render_probe_definition()
+    }
+
+    fn display_id(&self) -> Option<&str> {
+        Some("render_probe_other")
+    }
+
+    async fn execute(
+        &self,
+        _scope: &Scope,
+        _workspace_policy: &rcode_protocol::WorkspacePolicy,
+        _args: serde_json::Map<String, serde_json::Value>,
+    ) -> CoreResult<String> {
+        Err(CoreError::Config(
+            "mismatched display tool must not execute".to_string(),
+        ))
+    }
+
+    fn render_result(
+        &self,
+        _call: &ToolCallRequest,
+        _result: &ToolCallResult,
+        _extra: Option<&serde_json::Map<String, serde_json::Value>>,
+    ) -> Option<String> {
+        Some("mismatched provider display".to_string())
+    }
+}
+
+struct ProviderBindingExecutor;
+
+#[async_trait]
+impl ToolExecutor for ProviderBindingExecutor {
+    async fn execute_batch(
+        &self,
+        _scope: &Scope,
+        _batch_id: String,
+        _calls: Vec<ToolCallRequest>,
+    ) -> CoreResult<Vec<ToolCallResult>> {
+        Err(CoreError::Config(
+            "provider binding executor requires presented dispatch".to_string(),
+        ))
+    }
+
+    async fn execute_batch_presented(
+        &self,
+        scope: &Scope,
+        _batch_id: String,
+        calls: Vec<ToolCallRequest>,
+        presentations: Vec<ToolPresentationHandle>,
+    ) -> CoreResult<Vec<ToolCallResult>> {
+        let registry = scope.service::<ToolRegistry>().ok_or_else(|| {
+            CoreError::Config("provider binding executor requires a tool registry".to_string())
+        })?;
+        let mut results = Vec::with_capacity(calls.len());
+        for (call, presentation) in calls.into_iter().zip(presentations) {
+            let tool = registry.get(&call.name).ok_or_else(|| {
+                CoreError::Config(format!("unknown test tool: {}", call.name))
+            })?;
+            presentation.bind_provider(tool, call.clone());
+            let tag = call
+                .arguments
+                .get("tag")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("missing");
+            let extra = match tag {
+                "first" => provider_extra("first-extra", "ROOT_EXTRA_SECRET_FIRST"),
+                "second" => provider_extra("second-extra", "ROOT_EXTRA_SECRET_SECOND"),
+                _ => provider_extra(&format!("{tag}-extra"), "ROOT_EXTRA_SECRET_OTHER"),
+            };
+            presentation
+                .submit_extra(extra.clone())
+                .expect("submit provider extra");
+            assert!(
+                presentation.submit_extra(extra).is_err(),
+                "duplicate provider extra must be rejected"
+            );
+            presentation.close_extra();
+            assert!(
+                presentation
+                    .submit_extra(serde_json::Map::new())
+                    .is_err(),
+                "late provider extra after execution return must be rejected"
+            );
+            let output = format!("out:{tag}");
+            results.push(ToolCallResult {
+                call_id: call.id,
+                name: call.name,
+                output,
+                is_error: false,
+                truncated: false,
+            });
+        }
+        Ok(results)
+    }
+}
+
+#[tokio::test]
+async fn provider_callback_renders_restored_history_detail_and_child_inspection() {
+    within(async {
+        let config = AgentRuntimeConfig {
+            default_provider: "fake".to_string(),
+            stream_responses: false,
+            ..AgentRuntimeConfig::default()
+        };
+        let batch_counter = Arc::new(AtomicUsize::new(0));
+        let seen_requests = Arc::new(Mutex::new(Vec::<String>::new()));
+        let responder: Respond = {
+            let batch_counter = Arc::clone(&batch_counter);
+            let seen_requests = Arc::clone(&seen_requests);
+            Arc::new(move |_scope: Scope, request: LlmRequest, _index: usize| -> BoxFuture<
+                'static,
+                CoreResult<LlmResponse>,
+            > {
+                let batch_counter = Arc::clone(&batch_counter);
+                let seen_requests = Arc::clone(&seen_requests);
+                Box::pin(async move {
+                    let snapshot = serde_json::to_string(&(&request.messages, &request.extra))
+                        .unwrap_or_default();
+                    seen_requests.lock().unwrap().push(snapshot);
+                    if last_role(&request) == Some(Role::Tool) {
+                        return Ok(common::text_response("done"));
+                    }
+                    let batch = batch_counter.fetch_add(1, Ordering::SeqCst);
+                    let tag = if batch == 0 { "first" } else { "second" };
+                    Ok(common::tool_response(
+                        "working",
+                        vec![common::tool_call(
+                            "call-repeat",
+                            "render_probe",
+                            &[("tag", serde_json::json!(tag))],
+                        )],
+                    ))
+                })
+            })
+        };
+        let provider = FakeProvider::new("fake", responder);
+        let store = MemoryStore::new();
+        let probe = Arc::new(ReplayProbeTool::new());
+        let reservation_slot = Arc::new(Mutex::new(None::<ToolReservation>));
+        let executor = Arc::new(ProviderBindingExecutor);
+        let harness = Harness::start(&config, {
+            let provider = Arc::clone(&provider);
+            let store = Arc::clone(&store);
+            let probe = Arc::clone(&probe);
+            let reservation_slot = Arc::clone(&reservation_slot);
+            let executor = Arc::clone(&executor);
+            move |root, providers, tools| {
+                providers.declare_provider(as_provider(provider));
+                root.register_service::<dyn SessionStore>(as_store(store))
+                    .unwrap();
+                let executor: Arc<dyn ToolExecutor> = executor;
+                root.register_service::<dyn ToolExecutor>(executor).unwrap();
+                let reservation = tools.reserve("render_probe").expect("reserve probe tool");
+                let tool: Arc<dyn Tool> = probe;
+                tools
+                    .register_reserved(&reservation, tool, ToolVisibility::Visible)
+                    .expect("register probe tool");
+                *reservation_slot.lock().unwrap() = Some(reservation);
+            }
+        })
+        .await;
+        let session = harness.create_session().await;
+        let session_id = session.session_id.clone();
+        let root_agent = AgentId::new(format!("{}.agent-0", session_id.0));
+        let child_agent = AgentId::new("restored-child");
+        let mut presentation_events =
+            harness.subscribe(&topics::TOOL_PRESENTATION_COMPLETED);
+        store.seed_child_conversation(
+            &session_id,
+            ChildConversation {
+                child_agent_id: child_agent.clone(),
+                parent_agent_id: root_agent.clone(),
+                role: None,
+                title: Some("Restored child".to_string()),
+                context_mode: ContextMode::Isolated,
+                created_at: Some(1),
+                resumed_at: None,
+            },
+        );
+        let child_call = common::tool_call(
+            "child-repeat",
+            "render_probe",
+            &[("tag", serde_json::json!("child-first"))],
+        );
+        let child_result = ToolCallResult {
+            call_id: "child-repeat".to_string(),
+            name: "render_probe".to_string(),
+            output: "out:child-first".to_string(),
+            is_error: false,
+            truncated: false,
+        };
+        let child_extra = provider_extra("child-extra", "CHILD_EXTRA_SECRET");
+        let child_owner = ToolPresentationOwner::new(ToolPresentation::running(
+            session_id.clone(),
+            child_agent.clone(),
+            TurnId::new("restored-child-turn"),
+            "restored-child-execution".to_string(),
+            None,
+            false,
+            &child_call,
+        ));
+        let child_tool: Arc<dyn Tool> = probe.clone();
+        child_owner
+            .handle()
+            .bind_provider(child_tool, child_call.clone());
+        child_owner
+            .handle()
+            .submit_extra(child_extra.clone())
+            .expect("submit child provider extra");
+        assert!(
+            child_owner
+                .handle()
+                .submit_extra(provider_extra("duplicate", "DUPLICATE_SECRET"))
+                .is_err(),
+            "duplicate child provider extra must be rejected"
+        );
+        child_owner.handle().close_extra();
+        assert!(
+            child_owner
+                .handle()
+                .submit_extra(serde_json::Map::new())
+                .is_err(),
+            "late child provider extra after close must be rejected"
+        );
+        child_owner
+            .finish(
+                ToolPresentationStatus::Succeeded,
+                Some(&child_result),
+            )
+            .expect("seal seeded child tool");
+        let mut child_message = DialogMessage::tool_result(&child_result, 3);
+        child_owner.write_metadata(&mut child_message);
+
+        let mismatch_call = common::tool_call(
+            "child-mismatch",
+            "render_probe",
+            &[("tag", serde_json::json!("child-mismatch"))],
+        );
+        let mismatch_result = ToolCallResult {
+            call_id: "child-mismatch".to_string(),
+            name: "render_probe".to_string(),
+            output: "out:child-mismatch".to_string(),
+            is_error: false,
+            truncated: false,
+        };
+        let mismatch_owner = ToolPresentationOwner::new(ToolPresentation::running(
+            session_id.clone(),
+            child_agent.clone(),
+            TurnId::new("restored-child-turn"),
+            "restored-child-mismatch-execution".to_string(),
+            None,
+            false,
+            &mismatch_call,
+        ));
+        let mismatch_tool: Arc<dyn Tool> = Arc::new(MismatchDisplayTool);
+        mismatch_owner
+            .handle()
+            .bind_provider(mismatch_tool, mismatch_call.clone());
+        mismatch_owner
+            .handle()
+            .submit_extra(provider_extra(
+                "mismatch-extra",
+                "MISMATCH_EXTRA_SECRET",
+            ))
+            .expect("submit mismatched provider extra");
+        mismatch_owner.handle().close_extra();
+        mismatch_owner
+            .finish(
+                ToolPresentationStatus::Succeeded,
+                Some(&mismatch_result),
+            )
+            .expect("seal mismatched child tool");
+        let mut mismatch_message = DialogMessage::tool_result(&mismatch_result, 4);
+        mismatch_owner.write_metadata(&mut mismatch_message);
+        store.seed_messages(
+            &session_id,
+            &child_agent,
+            vec![
+                DialogMessage::user("child task", 1),
+                DialogMessage::assistant(
+                    "child batch",
+                    vec![child_call, mismatch_call],
+                    2,
+                ),
+                child_message,
+                mismatch_message,
+                DialogMessage::assistant("child done", Vec::new(), 5),
+            ],
+        );
+        let seeded_child_history = store.messages(&session_id, &child_agent);
+        let seeded_matching = seeded_child_history
+            .iter()
+            .find(|message| {
+                message.role == Role::Tool && message.content == "out:child-first"
+            })
+            .expect("seeded matching child tool");
+        let seeded_matching_metadata = seeded_matching
+            .extra
+            .get(TOOL_PRESENTATION_KEY)
+            .expect("seeded matching metadata");
+        assert_eq!(
+            seeded_matching_metadata
+                .get("display_id")
+                .and_then(serde_json::Value::as_str),
+            Some("render_probe_stable")
+        );
+        assert!(seeded_matching_metadata.get("provider_extra").is_some());
+        let seeded_mismatch = seeded_child_history
+            .iter()
+            .find(|message| {
+                message.role == Role::Tool && message.content == "out:child-mismatch"
+            })
+            .expect("seeded mismatched child tool");
+        let seeded_mismatch_metadata = seeded_mismatch
+            .extra
+            .get(TOOL_PRESENTATION_KEY)
+            .expect("seeded mismatch metadata");
+        assert_eq!(
+            seeded_mismatch_metadata
+                .get("display_id")
+                .and_then(serde_json::Value::as_str),
+            Some("render_probe_other")
+        );
+        assert_eq!(
+            seeded_mismatch_metadata.get("display_eligible"),
+            Some(&serde_json::Value::Bool(true))
+        );
+        assert!(
+            seeded_mismatch_metadata.get("provider_extra").is_some(),
+            "mismatch case must carry saved extra but fail stable ID matching"
+        );
+        store.seed_direct_child_recovery(
+            &session_id,
+            &child_agent,
+            &root_agent,
+            None,
+            ContextMode::Isolated,
+        );
+        probe.observations.lock().unwrap().clear();
+
+        let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+        harness.submit(&session_id, "turn-first", "first").await;
+        let first =
+            Harness::next_completion(&mut completed, &TurnId::new("turn-first")).await;
+        assert_eq!(first.status, TurnCompletionStatus::Completed);
+        harness.submit(&session_id, "turn-second", "second").await;
+        let second =
+            Harness::next_completion(&mut completed, &TurnId::new("turn-second")).await;
+        assert_eq!(second.status, TurnCompletionStatus::Completed);
+
+        assert_eq!(
+            probe.execute_calls.load(Ordering::SeqCst),
+            0,
+            "display projection must not re-execute tools"
+        );
+        let live_observations = probe.observations.lock().unwrap().clone();
+        assert_eq!(live_observations.len(), 2);
+        assert!(live_observations.contains(&(
+            "first:call-repeat".to_string(),
+            "out:first".to_string(),
+            Some(provider_extra("first-extra", "ROOT_EXTRA_SECRET_FIRST")),
+        )));
+        assert!(live_observations.contains(&(
+            "second:call-repeat".to_string(),
+            "out:second".to_string(),
+            Some(provider_extra(
+                "second-extra",
+                "ROOT_EXTRA_SECRET_SECOND"
+            )),
+        )));
+        let mut presentation_event_count = 0usize;
+        while let Some(Some(event)) = presentation_events.recv().now_or_never() {
+            presentation_event_count += 1;
+            let event_json =
+                serde_json::to_string(&event.payload).expect("serialize presentation event");
+            assert!(event_json.contains("\"execution_id\""));
+            assert!(!event_json.contains("\"provider_extra\""));
+            assert!(!event_json.contains("ROOT_EXTRA_SECRET_"));
+        }
+        assert!(
+            presentation_event_count >= 2,
+            "settlement must publish terminal presentation events"
+        );
+        let seen_requests = seen_requests.lock().unwrap().clone();
+        assert!(!seen_requests.is_empty());
+        for request in &seen_requests {
+            assert!(!request.contains("\"provider_extra\""));
+            assert!(!request.contains("ROOT_EXTRA_SECRET_"));
+            assert!(!request.contains("CHILD_EXTRA_SECRET"));
+            assert!(!request.contains("first-extra"));
+            assert!(!request.contains("second-extra"));
+        }
+
+        probe.observations.lock().unwrap().clear();
+        let live_page = harness
+            .controller
+            .list_tool_presentations(&session_id, None, 50)
+            .await
+            .expect("live tool list")
+            .expect("tool presentations are supported");
+        assert!(
+            probe.observations.lock().unwrap().is_empty(),
+            "list endpoints must not invoke provider callbacks"
+        );
+        let live_page_json = serde_json::to_string(&live_page).expect("serialize live page");
+        assert!(!live_page_json.contains("\"provider_extra\""));
+        assert!(!live_page_json.contains("ROOT_EXTRA_SECRET_"));
+        assert_eq!(live_page.items.len(), 2);
+        assert!(live_page.items.iter().all(|item| {
+            item.call_id == "call-repeat"
+                && item.content.is_none()
+                && item.preview.is_none()
+                && item.result_markdown.is_none()
+        }));
+        let live_execution_ids: Vec<_> = live_page
+            .items
+            .iter()
+            .map(|item| item.execution_id.clone())
+            .collect();
+        assert_ne!(live_execution_ids[0], live_execution_ids[1]);
+
+        let root_history = store.messages(&session_id, &root_agent);
+        let stored_tool_messages: Vec<_> = root_history
+            .iter()
+            .filter(|message| message.role == Role::Tool)
+            .collect();
+        assert_eq!(stored_tool_messages.len(), 2);
+        for (message, (label, secret, output)) in stored_tool_messages.iter().zip([
+            ("first-extra", "ROOT_EXTRA_SECRET_FIRST", "out:first"),
+            ("second-extra", "ROOT_EXTRA_SECRET_SECOND", "out:second"),
+        ]) {
+            assert_eq!(message.content.as_str(), output);
+            assert!(!message.content.contains(secret));
+            let metadata = message
+                .extra
+                .get(TOOL_PRESENTATION_KEY)
+                .expect("compact tool presentation metadata");
+            assert_eq!(
+                metadata.get("provider_extra"),
+                Some(&serde_json::Value::Object(provider_extra(label, secret)))
+            );
+            assert_eq!(
+                metadata.get("display_eligible"),
+                Some(&serde_json::Value::Bool(true))
+            );
+            assert_eq!(
+                metadata.get("display_id").and_then(serde_json::Value::as_str),
+                Some("render_probe_stable")
+            );
+            assert!(metadata.get("content").is_none());
+            assert!(metadata.get("preview").is_none());
+            assert!(metadata.get("result_markdown").is_none());
+        }
+
+        harness
+            .controller
+            .close_session(
+                common::operation_context(),
+                &session_id,
+                "restore callback test".to_string(),
+            )
+            .await
+            .expect("close live session before restore");
+        probe.observations.lock().unwrap().clear();
+
+        let replay = harness
+            .controller
+            .load_session_replay(&session_id, 0)
+            .await
+            .expect("load restored replay")
+            .expect("replay is supported");
+        let tool_positions: Vec<usize> = replay
+            .root_messages
+            .iter()
+            .enumerate()
+            .filter_map(|(index, message)| (message.role == Role::Tool).then_some(index))
+            .collect();
+        assert_eq!(replay.tool_results.keys().copied().collect::<Vec<_>>(), tool_positions);
+        assert_eq!(
+            replay
+                .tool_results
+                .get(&tool_positions[0])
+                .map(String::as_str),
+            Some("rendered[first] call-repeat => out:first [first-extra]")
+        );
+        assert_eq!(
+            replay
+                .tool_results
+                .get(&tool_positions[1])
+                .map(String::as_str),
+            Some("rendered[second] call-repeat => out:second [second-extra]")
+        );
+        let replay_results_json =
+            serde_json::to_string(&replay.tool_results).expect("serialize replay results");
+        assert!(!replay_results_json.contains("\"provider_extra\""));
+        assert!(!replay_results_json.contains("ROOT_EXTRA_SECRET_"));
+        let replay_root_tool_messages: Vec<_> = replay
+            .root_messages
+            .iter()
+            .filter(|message| message.role == Role::Tool)
+            .collect();
+        assert_eq!(replay_root_tool_messages.len(), 2);
+        for message in &replay_root_tool_messages {
+            let metadata = message
+                .extra
+                .get(TOOL_PRESENTATION_KEY)
+                .expect("sanitized replay keeps presentation metadata");
+            assert!(
+                metadata.get("provider_extra").is_none(),
+                "frontend replay copy must redact private provider extra"
+            );
+            assert!(
+                metadata.get("display_id").is_none(),
+                "frontend replay copy must redact private provider ID"
+            );
+            assert!(
+                metadata.get("display_eligible").is_none(),
+                "frontend replay copy must redact private display eligibility"
+            );
+            assert!(metadata.get("execution_id").is_some());
+            let message_json =
+                serde_json::to_string(message).expect("serialize replay tool message");
+            assert!(!message_json.contains("\"provider_extra\""));
+            assert!(!message_json.contains("\"display_id\""));
+            assert!(!message_json.contains("\"display_eligible\""));
+            assert!(!message_json.contains("render_probe_stable"));
+            assert!(!message_json.contains("ROOT_EXTRA_SECRET_"));
+        }
+        let replay_json = serde_json::to_string(&(&replay.root_messages, &replay.tool_results))
+            .expect("serialize replay fields");
+        assert!(!replay_json.contains("\"provider_extra\""));
+        assert!(!replay_json.contains("\"display_id\""));
+        assert!(!replay_json.contains("\"display_eligible\""));
+        assert!(!replay_json.contains("render_probe_stable"));
+        assert!(!replay_json.contains("ROOT_EXTRA_SECRET_"));
+        let stored_after_replay = store.messages(&session_id, &root_agent);
+        let stored_after_replay_tools: Vec<_> = stored_after_replay
+            .iter()
+            .filter(|message| message.role == Role::Tool)
+            .collect();
+        assert_eq!(stored_after_replay_tools.len(), 2);
+        for (message, secret) in stored_after_replay_tools
+            .iter()
+            .zip(["ROOT_EXTRA_SECRET_FIRST", "ROOT_EXTRA_SECRET_SECOND"])
+        {
+            let metadata = message
+                .extra
+                .get(TOOL_PRESENTATION_KEY)
+                .expect("stored history keeps presentation metadata");
+            assert_eq!(
+                metadata.get("display_eligible"),
+                Some(&serde_json::Value::Bool(true))
+            );
+            assert_eq!(
+                metadata.get("display_id").and_then(serde_json::Value::as_str),
+                Some("render_probe_stable")
+            );
+            assert!(
+                metadata
+                    .get("provider_extra")
+                    .and_then(|extra| extra.get("wire_secret"))
+                    .and_then(serde_json::Value::as_str)
+                    == Some(secret),
+                "replay redaction must preserve stored history"
+            );
+        }
+        let replay_observations = probe.observations.lock().unwrap().clone();
+        assert!(replay_observations.contains(&(
+            "first:call-repeat".to_string(),
+            "out:first".to_string(),
+            Some(provider_extra("first-extra", "ROOT_EXTRA_SECRET_FIRST")),
+        )));
+        assert!(replay_observations.contains(&(
+            "second:call-repeat".to_string(),
+            "out:second".to_string(),
+            Some(provider_extra(
+                "second-extra",
+                "ROOT_EXTRA_SECRET_SECOND"
+            )),
+        )));
+
+        harness
+            .controller
+            .attach_session(common::operation_context(), &session_id)
+            .await
+            .expect("reattach restored session");
+        probe.observations.lock().unwrap().clear();
+        let restored_page = harness
+            .controller
+            .list_tool_presentations(&session_id, None, 50)
+            .await
+            .expect("restored tool list")
+            .expect("tool presentations are supported");
+        assert!(
+            probe.observations.lock().unwrap().is_empty(),
+            "restored list endpoints must not invoke provider callbacks"
+        );
+        let restored_execution_ids: Vec<_> = restored_page
+            .items
+            .iter()
+            .map(|item| item.execution_id.clone())
+            .collect();
+        assert_eq!(restored_execution_ids, live_execution_ids);
+        assert!(restored_page.items.iter().all(|item| {
+            item.call_id == "call-repeat"
+                && item.content.is_none()
+                && item.preview.is_none()
+                && item.result_markdown.is_none()
+        }));
+
+        let restored_page_json =
+            serde_json::to_string(&restored_page).expect("serialize restored page");
+        assert!(!restored_page_json.contains("\"provider_extra\""));
+        assert!(!restored_page_json.contains("ROOT_EXTRA_SECRET_"));
+
+        probe.observations.lock().unwrap().clear();
+        for (execution_id, (tag, label, secret, output)) in restored_execution_ids
+            .iter()
+            .zip([
+                (
+                    "first",
+                    "first-extra",
+                    "ROOT_EXTRA_SECRET_FIRST",
+                    "out:first",
+                ),
+                (
+                    "second",
+                    "second-extra",
+                    "ROOT_EXTRA_SECRET_SECOND",
+                    "out:second",
+                ),
+            ])
+        {
+            probe.observations.lock().unwrap().clear();
+            let detail = harness
+                .controller
+                .view_tool_presentation(&session_id, execution_id, 0, 4096)
+                .await
+                .expect("restored detail")
+                .expect("tool detail is supported");
+            let observations = probe.observations.lock().unwrap().clone();
+            assert_eq!(
+                observations.len(),
+                1,
+                "detail renders only its requested invocation"
+            );
+            assert_eq!(
+                observations[0],
+                (
+                    format!("{tag}:call-repeat"),
+                    output.to_string(),
+                    Some(provider_extra(label, secret)),
+                )
+            );
+            assert_eq!(detail.presentation.call_id, "call-repeat");
+            assert_eq!(detail.presentation.content.as_deref(), Some(output));
+            let expected = format!("rendered[{tag}] call-repeat => {output} [{label}]");
+            assert_eq!(
+                detail.presentation.result_markdown.as_deref(),
+                Some(expected.as_str())
+            );
+            let detail_json = serde_json::to_string(&detail).expect("serialize restored detail");
+            assert!(!detail_json.contains("\"provider_extra\""));
+            assert!(!detail_json.contains("ROOT_EXTRA_SECRET_"));
+        }
+
+        probe.observations.lock().unwrap().clear();
+        let child_view = harness
+            .controller
+            .inspect_subagent(&session_id, &child_agent)
+            .await
+            .expect("child inspection")
+            .expect("registered child");
+        let child_observations = probe.observations.lock().unwrap().clone();
+        assert_eq!(
+            child_observations.len(),
+            1,
+            "only the matching stable provider ID may invoke the callback"
+        );
+        assert!(child_observations.iter().any(|(call, output, extra)| {
+            call == "child-first:child-repeat"
+                && output == "out:child-first"
+                && extra.as_ref() == Some(&child_extra)
+        }));
+        let child_json = serde_json::to_string(&child_view).expect("serialize child view");
+        assert!(!child_json.contains("\"provider_extra\""));
+        assert!(!child_json.contains("\"display_id\""));
+        assert!(!child_json.contains("\"display_eligible\""));
+        assert!(!child_json.contains("CHILD_EXTRA_SECRET"));
+        assert!(!child_json.contains("MISMATCH_EXTRA_SECRET"));
+        let child_tool = child_view
+            .messages
+            .iter()
+            .find(|message| {
+                message.role == Role::Tool && message.content == "out:child-first"
+            })
+            .expect("child tool message projection");
+        assert_eq!(
+            child_tool
+                .presentation
+                .as_ref()
+                .and_then(|presentation| presentation.result_markdown.as_deref()),
+            Some("rendered[child-first] child-repeat => out:child-first [child-extra]")
+        );
+        let mismatch_child_tool = child_view
+            .messages
+            .iter()
+            .find(|message| {
+                message.role == Role::Tool && message.content == "out:child-mismatch"
+            })
+            .expect("mismatched child tool projection");
+        assert_eq!(
+            mismatch_child_tool
+                .presentation
+                .as_ref()
+                .and_then(|presentation| presentation.result_markdown.as_deref()),
+            None,
+            "mismatched stable provider ID must omit its own frame"
+        );
+
+        let reservation = reservation_slot
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("probe reservation");
+        harness
+            .tools
+            .set_visibility(&reservation, ToolVisibility::Hidden)
+            .expect("hide probe tool");
+        probe.observations.lock().unwrap().clear();
+        let fallback_replay = harness
+            .controller
+            .load_session_replay(&session_id, 0)
+            .await
+            .expect("load replay without visible provider")
+            .expect("replay is supported");
+        assert!(fallback_replay.tool_results.is_empty());
+        let fallback_detail = harness
+            .controller
+            .view_tool_presentation(&session_id, &restored_execution_ids[0], 0, 4096)
+            .await
+            .expect("restored detail without visible provider")
+            .expect("tool detail is supported");
+        assert_eq!(fallback_detail.presentation.content.as_deref(), Some("out:first"));
+        assert_eq!(fallback_detail.presentation.result_markdown, None);
+        let fallback_child = harness
+            .controller
+            .inspect_subagent(&session_id, &child_agent)
+            .await
+            .expect("child inspection without visible provider")
+            .expect("registered child");
+        let fallback_child_tool = fallback_child
+            .messages
+            .iter()
+            .find(|message| {
+                message.role == Role::Tool && message.content == "out:child-first"
+            })
+            .expect("child tool message projection without visible provider");
+        assert_eq!(
+            fallback_child_tool
+                .presentation
+                .as_ref()
+                .and_then(|presentation| presentation.result_markdown.as_deref()),
+            None
+        );
+        assert!(
+            probe.observations.lock().unwrap().is_empty(),
+            "unavailable providers must not be invoked"
+        );
+        assert_eq!(probe.execute_calls.load(Ordering::SeqCst), 0);
+        harness.stop().await;
+    })
+    .await;
 }

@@ -27,8 +27,8 @@ use rcode_protocol::{
     OperationId, OperationMessage, OperationSource, SessionId, SessionModelConfig,
     SubagentCompletedEvent, SubagentResult, SubagentResultHookPayload, SubagentRoleInfo,
     SubagentResume, SubagentSpawnHookPayload, SubagentSpawner, SubagentSpec, ToolFeedback,
-    ToolPresentationHandle, ToolPresentationHints, ToolPresentationStatus, TurnCompletionStatus,
-    TurnId, TurnMetricsRecord, TurnMetricsView, TurnState, WorkspacePolicy,
+    ToolPresentationHandle, ToolPresentationHints, ToolPresentationStatus, ToolRegistry,
+    TurnCompletionStatus, TurnId, TurnMetricsRecord, TurnMetricsView, TurnState, WorkspacePolicy,
 };
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -954,14 +954,47 @@ impl RuntimeCore {
         let initial_model = initial_candidate.model.clone();
 
         let turn_id = TurnId::new(format!("turn-{}", Uuid::new_v4()));
+        let registry = parent_scope.service::<ToolRegistry>();
         let display_guard = session.child_displays.begin(
+            &session.session_id,
             child_agent_id.clone(),
             task.as_deref().map(task_summary),
             turn_id.clone(),
             None,
             retained_history.as_deref().unwrap_or(&[]),
             retained_history.is_some(),
+            registry.as_deref(),
         );
+        if let Some(candidate) = presentation.as_ref() {
+            // Bind only the exact active validated launch handle matching the child launch
+            // identity; the handle retains all preview authority.
+            if let Some(active) = session.tool_presentations.active_handle(candidate) {
+                let snapshot = active.snapshot();
+                let expected_parent =
+                    crate::tool_presentation::parent_tool_execution_id(parent_scope)
+                        .ok()
+                        .flatten();
+                let turn_state = parent_scope
+                    .get_inherited(&keys::TURN_STATE)
+                    .ok()
+                    .flatten();
+                let valid = snapshot.status == ToolPresentationStatus::Running
+                    && !snapshot.execution_id.is_empty()
+                    && snapshot.session_id == session.session_id
+                    && snapshot.session_id == parent.session_id
+                    && snapshot.agent_id == parent.agent_id
+                    && snapshot.is_root == (parent.depth == 0)
+                    && snapshot.parent_execution_id == expected_parent
+                    && turn_state.as_ref().is_some_and(|state| {
+                        snapshot.session_id == state.session_id
+                            && snapshot.agent_id == state.agent_id
+                            && snapshot.turn_id == state.turn_id
+                    });
+                if valid {
+                    display_guard.bind_preview(active);
+                }
+            }
+        }
         drop(retained_history);
 
         let settlement = parent_scope
@@ -1234,6 +1267,9 @@ impl RuntimeCore {
             }
             None => run.await,
         };
+        // The child execution is no longer live for preview purposes from here through
+        // settlement, cancellation and completion hooks.
+        display_guard.retire_preview();
         let mut settlement_failed = false;
         if let Err(error) = settlement.settle_scope_tree(&turn_scope, &self.root).await {
             settlement_failed = true;

@@ -5,10 +5,11 @@
 use crate::util::lock_or_recover;
 use rcode_core::{CoreError, CoreResult, Scope, StateKey};
 use rcode_protocol::{
-    topics, AgentId, DialogMessage, SessionId, ToolCallRequest, ToolCallResult, ToolPresentation,
-    ToolPresentationHandle, ToolPresentationOwner, ToolPresentationStatus, ToolReference, TurnId,
+    topics, AgentId, DialogMessage, Role, SessionId, ToolCallRequest, ToolCallResult,
+    ToolPresentation, ToolPresentationHandle, ToolPresentationOwner, ToolPresentationStatus,
+    ToolReference, ToolRegistry, TurnId, TOOL_PRESENTATION_KEY,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Mutex;
 
 /// Private inherited linkage from a launching tool invocation into the spawned child execution.
@@ -175,21 +176,72 @@ pub(crate) fn seal_invocation(
     owner.finish(status, result)
 }
 
-/// Writes compact display metadata onto the canonical tool message before it is persisted.
-pub(crate) fn write_presentation_metadata(
-    owner: &ToolPresentationOwner,
-    sealed: Option<&ToolPresentation>,
-    message: &mut DialogMessage,
-) {
-    let fallback;
-    let snapshot = match sealed {
-        Some(snapshot) => snapshot,
-        None => {
-            fallback = owner.handle().snapshot();
-            &fallback
+/// Projects display-only Markdown results from ordered persisted tool history.
+///
+/// Missing provider registry support is a safe fallback to no rendered frames; callbacks run
+/// only through the shared zero-I/O projection and never re-execute tools.
+pub(crate) fn history_result_markdown(
+    session_id: &SessionId,
+    messages: &[DialogMessage],
+    registry: Option<&ToolRegistry>,
+) -> BTreeMap<usize, String> {
+    match registry {
+        Some(registry) => ToolPresentation::history_results(session_id, messages, registry),
+        None => BTreeMap::new(),
+    }
+}
+
+/// Projects display-only Markdown for one persisted tool message without running other callbacks.
+pub(crate) fn history_result_at(
+    session_id: &SessionId,
+    messages: &[DialogMessage],
+    registry: Option<&ToolRegistry>,
+    index: usize,
+) -> Option<String> {
+    registry.and_then(|registry| {
+        ToolPresentation::history_result_at(session_id, messages, registry, index)
+    })
+}
+
+/// Removes private provider display metadata from a frontend replay copy after projection.
+///
+/// Stored history is never modified. Public presentation metadata and malformed top-level
+/// metadata are left untouched so shared legacy/reference redaction keeps ownership.
+pub(crate) fn redact_replay_messages(messages: &mut [DialogMessage]) {
+    for message in messages {
+        let Some(presentation) = message.extra.get_mut(TOOL_PRESENTATION_KEY) else {
+            continue;
+        };
+        let Some(metadata) = presentation.as_object_mut() else {
+            continue;
+        };
+        metadata.remove("provider_extra");
+        metadata.remove("display_id");
+        metadata.remove("display_eligible");
+    }
+}
+
+/// Resolves the absolute tool-message index for one validated persisted execution identity.
+///
+/// The ordered summary projection shares the exact metadata and legacy identity rules used by
+/// detail reads, so repeated call IDs within different batches remain distinct.
+pub(crate) fn persisted_tool_message_index(
+    session_id: &SessionId,
+    messages: &[DialogMessage],
+    execution_id: &str,
+) -> Option<usize> {
+    let summaries = ToolPresentation::history_summaries(session_id, messages);
+    let mut rows = summaries.into_iter();
+    for (index, message) in messages.iter().enumerate() {
+        if message.role != Role::Tool {
+            continue;
         }
-    };
-    snapshot.write_metadata(message);
+        let row = rows.next()?;
+        if row.execution_id == execution_id {
+            return Some(index);
+        }
+    }
+    None
 }
 
 fn has_valid_linkage(presentation: &ToolPresentation) -> bool {
@@ -451,7 +503,7 @@ mod tests {
             totals: TurnMetricsTotals::default(),
         });
         let mut message = DialogMessage::tool_result(&result, 1);
-        write_presentation_metadata(&owner, Some(&sealed), &mut message);
+        sealed.write_metadata(&mut message);
 
         let metadata = message
             .extra

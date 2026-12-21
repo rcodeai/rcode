@@ -10,7 +10,7 @@ use crate::config::{
 };
 use crate::keys::{KeyAction, ParsedKeybindings};
 use crate::surface::{
-    AnswerOrigin, AnswerOutputHandle, ChildPreviewFragment, InputEvent, OutputKind,
+    AnswerOrigin, AnswerOutputHandle, InputEvent, OutputKind,
     SessionNoticeOrigin, SessionNoticeSource, Surface, UiView,
 };
 use async_trait::async_trait;
@@ -32,11 +32,13 @@ use rcode_protocol::{
     ActivityStatus, AgentId, CommandCompletionContext, CommandInputs, CompletionSession,
     CommandOutput, LlmThinkingChunkEvent, PresentationTarget, SessionId, SessionReplay,
     SubagentSummary, SubagentView, ThinkingDisplay, ToolPresentation, ToolPresentationDetail,
-    ToolPresentationMode, ToolPresentationStatus, ToolReference, TurnDisplayAnchor,
+    ToolPresentationMode, ToolPresentationStatus, ToolPreviewKind, ToolReference, TurnDisplayAnchor,
     TurnDisplayAnchorKind, TurnId, TurnMetricsView, THINKING_DISPLAY_KEY,
 };
 use std::borrow::Cow;
-use std::cell::OnceCell;
+#[cfg(test)]
+use std::cell::Cell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::IsTerminal;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -48,6 +50,7 @@ use tokio::sync::mpsc;
 
 mod markdown;
 mod status_format;
+mod tool_render;
 mod transcript_reading;
 mod subagent_inspection;
 
@@ -1631,6 +1634,7 @@ struct VisualBuffer {
     window_start: Option<usize>,
     matched_anchor: Option<usize>,
     same_source_fallback: Option<(usize, usize)>,
+    same_block_fallback: Option<(usize, (usize, usize))>,
     successor_fallback: Option<usize>,
     predecessor_fallback: Option<usize>,
     last_anchor: Option<transcript_reading::TranscriptAnchor>,
@@ -1650,6 +1654,7 @@ impl VisualBuffer {
             window_start,
             matched_anchor: None,
             same_source_fallback: None,
+            same_block_fallback: None,
             successor_fallback: None,
             predecessor_fallback: None,
             last_anchor: None,
@@ -1673,6 +1678,14 @@ impl VisualBuffer {
                     let distance = anchor.visual_row.abs_diff(target.visual_row);
                     if self.same_source_fallback.is_none_or(|(_, best)| distance < best) {
                         self.same_source_fallback = Some((index, distance));
+                    }
+                } else if anchor.block == target.block {
+                    let distance = (
+                        anchor.source_line.abs_diff(target.source_line),
+                        anchor.visual_row.abs_diff(target.visual_row),
+                    );
+                    if self.same_block_fallback.is_none_or(|(_, best)| distance < best) {
+                        self.same_block_fallback = Some((index, distance));
                     }
                 } else if (anchor.block, anchor.source_line) > (target.block, target.source_line) {
                     self.successor_fallback.get_or_insert(index);
@@ -1763,6 +1776,7 @@ impl VisualBuffer {
         let fallback = self
             .same_source_fallback
             .map(|(index, _)| index)
+            .or_else(|| self.same_block_fallback.map(|(index, _)| index))
             .or(self.successor_fallback)
             .or(self.predecessor_fallback)
             .or_else(|| (self.total > 0).then(|| self.total - 1));
@@ -2590,196 +2604,111 @@ struct StreamCursor {
     next_source_line: usize,
 }
 
+struct ToolResultCache {
+    source: String,
+    highlight: bool,
+    rendered: markdown::RenderedBlock,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct ToolLayoutKey {
+    width: usize,
+    highlight: bool,
+    show_tool_output: bool,
+    show_thinking: bool,
+    epoch: u64,
+}
+
+#[derive(Clone)]
+struct CachedToolVisualRow {
+    line: Line<'static>,
+    source_line: usize,
+    visual_row: usize,
+}
+
+struct ToolLayoutCache {
+    key: ToolLayoutKey,
+    rows: Vec<CachedToolVisualRow>,
+}
+
 struct ToolExecutionState {
     presentation: ToolPresentation,
     block: u64,
     live: bool,
     metrics: Option<TurnMetricsView>,
     footer: Option<StyledText>,
+    result: Option<ToolResultCache>,
+    trimmed: bool,
+    layout_epoch: u64,
+    layout: RefCell<Option<ToolLayoutCache>>,
 }
 
-const CHILD_PREVIEW_PART_MAX_BYTES: usize = 512;
-const CHILD_PREVIEW_TOOL_NAME_MAX_CHARS: usize = 48;
-const MAX_CHILD_PREVIEWS: usize = 64;
-const MAX_CHILD_PREVIEW_BYTES: usize = 32 * 1024;
-const CHILD_PREVIEW_INDENT: &str = "  ";
-
-#[derive(Clone, PartialEq, Eq, Hash)]
-struct ChildPreviewKey {
-    session_id: String,
-    execution_id: String,
-    child_agent_id: String,
+fn invalidate_tool_layout(state: &mut ToolExecutionState) {
+    state.layout_epoch = state.layout_epoch.wrapping_add(1);
+    state.layout.borrow_mut().take();
 }
 
-#[derive(Default)]
-struct ChildPreviewTail {
-    text: String,
+fn strip_tool_display_payloads(presentation: &mut ToolPresentation) {
+    presentation.content = None;
+    presentation.preview = None;
+    presentation.result_markdown = None;
 }
 
-impl ChildPreviewTail {
-    fn append(&mut self, fragment: &str) {
-        if fragment.is_empty() {
-            return;
-        }
-        if fragment.len() >= CHILD_PREVIEW_PART_MAX_BYTES {
-            let mut start = fragment.len() - CHILD_PREVIEW_PART_MAX_BYTES;
-            while start < fragment.len() && !fragment.is_char_boundary(start) {
-                start += 1;
-            }
-            self.text.clear();
-            self.text.push_str(&fragment[start..]);
-            return;
-        }
-        self.text.push_str(fragment);
-        if self.text.len() > CHILD_PREVIEW_PART_MAX_BYTES {
-            let mut cut = self.text.len() - CHILD_PREVIEW_PART_MAX_BYTES;
-            while cut < self.text.len() && !self.text.is_char_boundary(cut) {
-                cut += 1;
-            }
-            self.text.drain(..cut);
-        }
-    }
+fn release_trimmed_tool_payloads(state: &mut ToolExecutionState) {
+    strip_tool_display_payloads(&mut state.presentation);
+    state.result = None;
+    state.live = false;
+    state.metrics = None;
+    state.footer = None;
+    state.trimmed = true;
+    invalidate_tool_layout(state);
 }
 
-#[derive(Default)]
-struct ChildPreview {
-    activity: Option<ChildPreviewActivity>,
+fn refresh_tool_result_cache(state: &mut ToolExecutionState, highlight: bool) -> bool {
+    let source = (state.presentation.mode != ToolPresentationMode::Reference)
+        .then_some(state.presentation.result_markdown.as_deref())
+        .flatten()
+        .filter(|source| !source.is_empty());
+    let Some(source) = source else {
+        let changed = state.result.take().is_some();
+        if changed {
+            invalidate_tool_layout(state);
+        }
+        return changed;
+    };
+    if let Some(cache) = &state.result {
+        if cache.highlight == highlight && cache.source == source {
+            return false;
+        }
+    }
+    let lines = source.lines().collect::<Vec<_>>();
+    let rendered = markdown::render_block(
+        &lines,
+        LineKind::Text.style(),
+        &markdown::Carry::default(),
+        highlight,
+    );
+    let changed = if rendered.rows.is_empty() {
+        state.result.take().is_some()
+    } else {
+        state.result = Some(ToolResultCache {
+            source: source.to_string(),
+            highlight,
+            rendered,
+        });
+        true
+    };
+    if changed {
+        invalidate_tool_layout(state);
+    }
+    changed
 }
 
-enum ChildPreviewActivity {
-    Thinking(ChildPreviewTail),
-    Answer(ChildPreviewTail),
-    Tool(String),
-}
-
-fn child_preview_fit_tail(text: &str, max_width: usize) -> String {
-    if max_width == 0 {
-        return String::new();
-    }
-    if str_display_width(text) <= max_width {
-        return text.to_string();
-    }
-    let mut characters = Vec::new();
-    let mut used = 0usize;
-    let budget = max_width.saturating_sub(1);
-    for character in text.chars().rev() {
-        let width = char_display_width(character);
-        if width > 0 && used.saturating_add(width) > budget {
-            break;
+fn refresh_streams_tool_highlight(streams: &mut TranscriptStreams, highlight: bool) {
+    for state in streams.tool_executions.values_mut() {
+        if !state.trimmed {
+            refresh_tool_result_cache(state, highlight);
         }
-        used = used.saturating_add(width);
-        characters.push(character);
-    }
-    characters.reverse();
-    let mut rendered = String::with_capacity(3 + text.len().min(max_width));
-    rendered.push('…');
-    rendered.extend(characters);
-    rendered
-}
-
-fn render_child_preview_activity(
-    label: &str,
-    content: &str,
-    width: usize,
-    indent: &str,
-) -> Option<String> {
-    let fixed_width = str_display_width(indent).saturating_add(str_display_width(label));
-    let available = width.checked_sub(fixed_width)?;
-    if available == 0 {
-        return None;
-    }
-    let mut rendered = String::from(indent);
-    rendered.push_str(label);
-    rendered.push_str(&child_preview_fit_tail(content, available));
-    Some(rendered)
-}
-
-impl ChildPreview {
-    fn append(&mut self, fragment: ChildPreviewFragment<'_>) {
-        match fragment {
-            ChildPreviewFragment::Thinking(text) => self.append_text(true, text),
-            ChildPreviewFragment::Answer(text) => self.append_text(false, text),
-            ChildPreviewFragment::Tool(name) => self.set_tool(name),
-        }
-    }
-
-    fn append_text(&mut self, thinking: bool, fragment: &str) {
-        if fragment.is_empty() {
-            return;
-        }
-        let same_kind = if thinking {
-            matches!(&self.activity, Some(ChildPreviewActivity::Thinking(_)))
-        } else {
-            matches!(&self.activity, Some(ChildPreviewActivity::Answer(_)))
-        };
-        if !same_kind {
-            self.activity = Some(if thinking {
-                ChildPreviewActivity::Thinking(ChildPreviewTail::default())
-            } else {
-                ChildPreviewActivity::Answer(ChildPreviewTail::default())
-            });
-        }
-        if let Some(ChildPreviewActivity::Thinking(tail))
-        | Some(ChildPreviewActivity::Answer(tail)) = &mut self.activity
-        {
-            tail.append(fragment);
-        }
-    }
-
-    fn set_tool(&mut self, name: &str) {
-        self.activity = crate::display::single_line_display_text(name)
-            .map(|name| {
-                crate::display::truncate_chars(&name, CHILD_PREVIEW_TOOL_NAME_MAX_CHARS)
-            })
-            .map(ChildPreviewActivity::Tool);
-    }
-
-    fn byte_len(&self) -> usize {
-        match &self.activity {
-            Some(ChildPreviewActivity::Thinking(tail))
-            | Some(ChildPreviewActivity::Answer(tail)) => tail.text.len(),
-            Some(ChildPreviewActivity::Tool(name)) => name.len(),
-            None => 0,
-        }
-    }
-
-    fn render_row(&self, width: usize, show_thinking: bool) -> Option<String> {
-        if width == 0 {
-            return None;
-        }
-        let (label, content) = match &self.activity {
-            None => return None,
-            Some(ChildPreviewActivity::Thinking(tail)) => {
-                if !show_thinking {
-                    return None;
-                }
-                (
-                    "thinking: ",
-                    crate::display::single_line_display_text(&tail.text)?,
-                )
-            }
-            Some(ChildPreviewActivity::Answer(tail)) => (
-                "answer: ",
-                crate::display::single_line_display_text(&tail.text)?,
-            ),
-            Some(ChildPreviewActivity::Tool(name)) => (
-                "tools: ",
-                crate::display::single_line_display_text(name)?,
-            ),
-        };
-        let preferred_indent = if width >= 4 { CHILD_PREVIEW_INDENT } else { "" };
-        if let Some(row) = render_child_preview_activity(label, &content, width, preferred_indent)
-        {
-            return Some(row);
-        }
-        if !preferred_indent.is_empty() {
-            if let Some(row) = render_child_preview_activity(label, &content, width, "") {
-                return Some(row);
-            }
-        }
-        let combined = format!("{label}{content}");
-        let row = child_preview_fit_tail(&combined, width);
-        (!row.is_empty()).then_some(row)
     }
 }
 
@@ -2794,6 +2723,8 @@ struct TranscriptStreams {
     inspector_tools: HashMap<(TurnId, String), StreamCursor>,
     tool_executions: HashMap<String, ToolExecutionState>,
     last_finished_order: Option<u64>,
+    #[cfg(test)]
+    tool_layout_render_count: Cell<usize>,
 }
 
 impl TranscriptStreams {
@@ -2927,7 +2858,7 @@ fn mark_answer_source_incomplete(streams: &mut TranscriptStreams, block: u64) {
 
 fn trim_transcript_lines(
     lines: &mut Vec<TuiLine>,
-    streams: &TranscriptStreams,
+    streams: &mut TranscriptStreams,
     current_cursor: Option<&StreamCursor>,
 ) -> TrimmedSources {
     if lines.len() <= MAX_TRANSCRIPT_LINES {
@@ -2941,6 +2872,18 @@ fn trim_transcript_lines(
         .iter()
         .skip(excess)
         .filter_map(|line| line.block)
+        .collect::<HashSet<_>>();
+    let evicted_tool_blocks = lines
+        .iter()
+        .take(excess)
+        .filter_map(|line| line.block)
+        .filter(|block| !surviving_blocks.contains(block))
+        .filter(|block| {
+            streams
+                .tool_executions
+                .values()
+                .any(|state| state.block == *block)
+        })
         .collect::<HashSet<_>>();
     let mut advanced = Vec::new();
     {
@@ -2985,6 +2928,15 @@ fn trim_transcript_lines(
             trimmed.dirty.push(block);
         } else {
             trimmed.evicted.push((block, carry));
+        }
+    }
+    for block in evicted_tool_blocks {
+        if let Some(state) = streams
+            .tool_executions
+            .values_mut()
+            .find(|state| state.block == block)
+        {
+            release_trimmed_tool_payloads(state);
         }
     }
     trimmed
@@ -3555,84 +3507,11 @@ fn paint_live_tool_spinner(line: &mut Line<'static>, frame: &str) -> bool {
     true
 }
 
-fn tool_presentation_block_lines(
+fn make_tool_block_line(
     presentation: &ToolPresentation,
-    show_tool_output: bool,
-    show_reference_ids: bool,
-) -> Vec<(String, LineKind)> {
-    let failed = presentation.status == ToolPresentationStatus::Failed;
-    let body_kind = if failed { LineKind::Error } else { LineKind::Text };
-    let mut rendered = Vec::new();
-    match presentation.mode {
-        ToolPresentationMode::Reference => {
-            if show_reference_ids {
-                for child in crate::display::tool_reference_ids(presentation) {
-                    rendered.push((format!("  child: {child}"), LineKind::Text));
-                }
-            }
-        }
-        ToolPresentationMode::Inline => {
-            if show_tool_output {
-                if let Some(content) = presentation
-                    .content
-                    .as_deref()
-                    .filter(|content| !content.is_empty())
-                {
-                    let content = content.strip_suffix('\n').unwrap_or(content);
-                    for line in content.split('\n') {
-                        rendered.push((format!("  {line}"), body_kind));
-                    }
-                }
-            }
-        }
-        ToolPresentationMode::Stream => {
-            if show_tool_output {
-                if let Some(content) = presentation
-                    .content
-                    .as_deref()
-                    .filter(|content| !content.is_empty())
-                {
-                    let (preview, clipped) = crate::display::stream_preview_content(content);
-                    let preview = preview.strip_suffix('\n').unwrap_or(preview);
-                    for (index, line) in preview.split('\n').enumerate() {
-                        let prefix = if index == 0 && clipped { "  …" } else { "  " };
-                        rendered.push((format!("{prefix}{line}"), body_kind));
-                    }
-                }
-                if presentation.truncated {
-                    rendered.push(("  (truncated)".to_string(), LineKind::Notice));
-                }
-            }
-        }
-        ToolPresentationMode::Collapsible => {}
-    }
-    rendered
-}
-
-fn tool_single_child_reference(presentation: &ToolPresentation) -> Option<&AgentId> {
-    let mut references = presentation.references.iter();
-    match references.next() {
-        Some(ToolReference::Subagent { child_agent_id }) if references.next().is_none() => {
-            Some(child_agent_id)
-        }
-        _ => None,
-    }
-}
-
-fn child_preview_line(text: &str) -> Line<'static> {
-    let style = Style::default()
-        .fg(Color::DarkGray)
-        .add_modifier(Modifier::DIM);
-    Line::from(Span::styled(text.to_string(), style))
-}
-
-fn make_tool_block_lines(
-    presentation: &ToolPresentation,
-    show_tool_output: bool,
-    show_reference_ids: bool,
     block: u64,
     display_order: (u64, u8),
-) -> Vec<TuiLine> {
+) -> TuiLine {
     let turn = Some(Arc::new(presentation.turn_id.clone()));
     let header_kind = if presentation.status == ToolPresentationStatus::Failed {
         LineKind::Error
@@ -3640,30 +3519,7 @@ fn make_tool_block_lines(
         LineKind::Text
     };
     let header = tool_header_styled(presentation, 0);
-    let mut lines = vec![make_formatted_tool_line(
-        header,
-        header_kind,
-        turn.clone(),
-        block,
-        0,
-        display_order,
-    )];
-    for (index, (text, kind)) in
-        tool_presentation_block_lines(presentation, show_tool_output, show_reference_ids)
-            .into_iter()
-            .enumerate()
-    {
-        let styled = styled_plain_text(&text, kind.style());
-        lines.push(make_formatted_tool_line(
-            styled,
-            kind,
-            turn.clone(),
-            block,
-            index + 1,
-            display_order,
-        ));
-    }
-    lines
+    make_formatted_tool_line(header, header_kind, turn, block, 0, display_order)
 }
 
 fn make_formatted_tool_line(
@@ -3689,16 +3545,12 @@ fn make_formatted_tool_line(
     line
 }
 
-fn replace_tool_block_lines(
-    lines: &mut Vec<TuiLine>,
-    block: u64,
-    replacement: Vec<TuiLine>,
-) -> bool {
+fn replace_tool_block_line(lines: &mut Vec<TuiLine>, block: u64, replacement: TuiLine) -> bool {
     let Some(first) = lines.iter().position(|line| line.block == Some(block)) else {
         return false;
     };
     lines.retain(|line| line.block != Some(block));
-    lines.splice(first..first, replacement);
+    lines.insert(first, replacement);
     true
 }
 
@@ -3714,19 +3566,10 @@ fn append_new_tool_block(
     lines: &mut Vec<TuiLine>,
     streams: &mut TranscriptStreams,
     presentation: &ToolPresentation,
-    show_tool_output: bool,
-    show_reference_ids: bool,
 ) -> u64 {
     streams.next_block += 1;
     let block = streams.next_block;
-    let block_lines = make_tool_block_lines(
-        presentation,
-        show_tool_output,
-        show_reference_ids,
-        block,
-        (block, 0),
-    );
-    lines.extend(block_lines);
+    lines.push(make_tool_block_line(presentation, block, (block, 0)));
     finish_transcript_block_at(lines, streams, block, false);
     streams.display_order.take();
     block
@@ -3736,16 +3579,23 @@ fn merge_tool_presentation_in(
     lines: &mut Vec<TuiLine>,
     streams: &mut TranscriptStreams,
     presentation: &ToolPresentation,
-    show_tool_output: bool,
-    show_reference_ids: bool,
     root_only: bool,
     live: bool,
+    highlight: bool,
     templates: &[String],
 ) -> bool {
     if presentation.execution_id.is_empty() || (root_only && !presentation.is_root) {
         return false;
     }
     if let Some(state) = streams.tool_executions.get_mut(&presentation.execution_id) {
+        if state.trimmed {
+            if state.presentation.accepts(presentation) {
+                let mut identity = presentation.clone();
+                strip_tool_display_payloads(&mut identity);
+                state.presentation = identity;
+            }
+            return false;
+        }
         if !state.presentation.accepts(presentation) {
             if state.metrics.is_none() {
                 if let Some(metrics) =
@@ -3770,78 +3620,41 @@ fn merge_tool_presentation_in(
             .metrics
             .as_ref()
             .and_then(|metrics| format_turn_footer(metrics, templates));
+        invalidate_tool_layout(state);
+        refresh_tool_result_cache(state, highlight);
         let block = state.block;
         let display_order = tool_block_display_order(lines, block);
-        let replacement = make_tool_block_lines(
-            presentation,
-            show_tool_output,
-            show_reference_ids,
-            block,
-            display_order,
-        );
-        if replace_tool_block_lines(lines, block, replacement) {
+        let replacement = make_tool_block_line(presentation, block, display_order);
+        if replace_tool_block_line(lines, block, replacement) {
             streams.display_order.take();
             return true;
         }
-        let block = append_new_tool_block(
-            lines,
-            streams,
-            presentation,
-            show_tool_output,
-            show_reference_ids,
-        );
         if let Some(state) = streams.tool_executions.get_mut(&presentation.execution_id) {
-            state.block = block;
+            release_trimmed_tool_payloads(state);
         }
-        return true;
+        return false;
     }
     let metrics = live_tool_interval_metrics(presentation);
     let footer = metrics
         .as_ref()
         .and_then(|metrics| format_turn_footer(metrics, templates));
-    let block = append_new_tool_block(
-        lines,
-        streams,
-        presentation,
-        show_tool_output,
-        show_reference_ids,
-    );
-    streams.tool_executions.insert(
-        presentation.execution_id.clone(),
-        ToolExecutionState {
-            presentation: presentation.clone(),
-            block,
-            live,
-            metrics,
-            footer,
-        },
-    );
-    true
-}
-
-fn rerender_tool_blocks(
-    lines: &mut Vec<TuiLine>,
-    streams: &mut TranscriptStreams,
-    show_tool_output: bool,
-    show_reference_ids: bool,
-) {
-    let blocks = streams
+    let block = append_new_tool_block(lines, streams, presentation);
+    let mut state = ToolExecutionState {
+        presentation: presentation.clone(),
+        block,
+        live,
+        metrics,
+        footer,
+        result: None,
+        trimmed: false,
+        layout_epoch: 0,
+        layout: RefCell::new(None),
+    };
+    refresh_tool_result_cache(&mut state, highlight);
+    streams
         .tool_executions
-        .values()
-        .map(|state| (state.block, state.presentation.clone()))
-        .collect::<Vec<_>>();
-    for (block, presentation) in blocks {
-        let display_order = tool_block_display_order(lines, block);
-        let replacement = make_tool_block_lines(
-            &presentation,
-            show_tool_output,
-            show_reference_ids,
-            block,
-            display_order,
-        );
-        replace_tool_block_lines(lines, block, replacement);
-    }
-    streams.display_order.take();
+        .insert(presentation.execution_id.clone(), state);
+    true
 }
 
 fn push_transcript(
@@ -4224,7 +4037,6 @@ fn append_dialog_message(
     final_anchor: Option<TurnDisplayAnchor>,
     highlight: bool,
     tool_presentation: Option<ToolPresentation>,
-    show_tool_output: bool,
     root_only_tools: bool,
     templates: &[String],
 ) {
@@ -4296,10 +4108,9 @@ fn append_dialog_message(
                     lines,
                     streams,
                     &presentation,
-                    show_tool_output,
-                    false,
                     root_only_tools,
                     false,
+                    highlight,
                     templates,
                 ) {
                     finish_transcript_block(lines, streams, highlight);
@@ -4362,7 +4173,7 @@ fn merge_transcript_prefix(
     streams: &mut TranscriptStreams,
     mut prefix_lines: Vec<TuiLine>,
     mut prefix_streams: TranscriptStreams,
-    show_tool_output: bool,
+    highlight: bool,
     templates: &[String],
 ) {
     if prefix_lines.is_empty() {
@@ -4398,6 +4209,7 @@ fn merge_transcript_prefix(
         .collect();
     for state in prefix_streams.tool_executions.values_mut() {
         state.block += tail_block_offset;
+        invalidate_tool_layout(state);
     }
 
     for line in lines.iter_mut() {
@@ -4430,13 +4242,37 @@ fn merge_transcript_prefix(
                 state.presentation.clone(),
                 state.live,
                 state.metrics.clone(),
+                state.trimmed,
             )
         })
         .collect::<Vec<_>>();
-    for (execution_id, tail_block, tail_presentation, tail_live, tail_metrics) in tail_tools {
-        let Some(prefix_state) = prefix_streams.tool_executions.get_mut(&execution_id) else {
+    for (
+        execution_id,
+        tail_block,
+        tail_presentation,
+        tail_live,
+        tail_metrics,
+        tail_trimmed,
+    ) in tail_tools
+    {
+        let Some(mut prefix_state) = prefix_streams.tool_executions.remove(&execution_id) else {
             continue;
         };
+        if tail_trimmed {
+            let prefix_block = prefix_state.block;
+            remove_tail_block(&mut prefix_lines, &mut prefix_streams, prefix_block, None);
+            if let Some(tail_state) = streams.tool_executions.get_mut(&execution_id) {
+                if tail_state.trimmed && tail_state.presentation.accepts(&prefix_state.presentation) {
+                    let mut identity = prefix_state.presentation;
+                    strip_tool_display_payloads(&mut identity);
+                    tail_state.presentation = identity;
+                }
+            }
+            continue;
+        }
+        if prefix_state.trimmed {
+            continue;
+        }
         if prefix_state.metrics.is_none() && tail_metrics.is_some() {
             prefix_state.metrics = tail_metrics.clone();
         }
@@ -4446,21 +4282,19 @@ fn merge_transcript_prefix(
             if tail_metrics.is_some() {
                 prefix_state.metrics = tail_metrics;
             }
+            invalidate_tool_layout(&mut prefix_state);
+            refresh_tool_result_cache(&mut prefix_state, highlight);
             let block = prefix_state.block;
             let display_order = tool_block_display_order(&prefix_lines, block);
-            let replacement = make_tool_block_lines(
-                &prefix_state.presentation,
-                show_tool_output,
-                false,
-                block,
-                display_order,
-            );
-            replace_tool_block_lines(&mut prefix_lines, block, replacement);
+            let replacement =
+                make_tool_block_line(&prefix_state.presentation, block, display_order);
+            replace_tool_block_line(&mut prefix_lines, block, replacement);
         }
         prefix_state.footer = prefix_state
             .metrics
             .as_ref()
             .and_then(|metrics| format_turn_footer(metrics, templates));
+        prefix_streams.tool_executions.insert(execution_id, prefix_state);
         remove_tail_block(
             lines,
             streams,
@@ -4534,7 +4368,7 @@ fn seed_transcript_history(
     messages: &[rcode_protocol::DialogMessage],
     root_retries: &[rcode_protocol::SessionReplayRootRetry],
     highlight: bool,
-    show_tool_output: bool,
+    tool_results: &BTreeMap<usize, String>,
     templates: &[String],
 ) {
     seed_transcript_history_with_child_agent(
@@ -4547,7 +4381,7 @@ fn seed_transcript_history(
         root_retries,
         highlight,
         None,
-        show_tool_output,
+        tool_results,
         templates,
     );
 }
@@ -4562,7 +4396,7 @@ fn seed_transcript_history_with_child_agent(
     root_retries: &[rcode_protocol::SessionReplayRootRetry],
     highlight: bool,
     child_agent_id: Option<&AgentId>,
-    show_tool_output: bool,
+    tool_results: &BTreeMap<usize, String>,
     templates: &[String],
 ) {
     if *history_seeded {
@@ -4589,7 +4423,13 @@ fn seed_transcript_history_with_child_agent(
             });
             let tool_presentation = (message.role == rcode_protocol::Role::Tool)
                 .then(|| tool_presentations.next())
-                .flatten();
+                .flatten()
+                .map(|mut presentation| {
+                    if let Some(markdown) = tool_results.get(&message_index) {
+                        presentation.result_markdown = Some(markdown.clone());
+                    }
+                    presentation
+                });
             append_dialog_message(
                 lines,
                 stream_open,
@@ -4598,7 +4438,6 @@ fn seed_transcript_history_with_child_agent(
                 final_anchor,
                 highlight,
                 tool_presentation,
-                show_tool_output,
                 child_agent_id.is_none(),
                 templates,
             );
@@ -4619,7 +4458,7 @@ fn seed_transcript_history_with_child_agent(
             root_retries,
             highlight,
             child_agent_id,
-            show_tool_output,
+            tool_results,
             templates,
         );
         merge_transcript_prefix(
@@ -4627,7 +4466,7 @@ fn seed_transcript_history_with_child_agent(
             streams,
             prefix_lines,
             prefix_streams,
-            show_tool_output,
+            highlight,
             templates,
         );
     }
@@ -4711,7 +4550,7 @@ fn tool_overlay_references(presentation: &ToolPresentation) -> Vec<AgentId> {
         .references
         .iter()
         .map(|reference| {
-            let rcode_protocol::ToolReference::Subagent { child_agent_id } = reference;
+            let ToolReference::Subagent { child_agent_id } = reference;
             child_agent_id.clone()
         })
         .collect()
@@ -4951,8 +4790,6 @@ struct TuiModel {
     subagent_inspection: Option<subagent_inspection::SubagentInspection>,
     subagent_summaries: Vec<SubagentSummary>,
     tool_summaries: Vec<ToolPresentation>,
-    child_previews: HashMap<ChildPreviewKey, ChildPreview>,
-    child_preview_order: VecDeque<ChildPreviewKey>,
     hidden_notifications: Vec<String>,
     notification_grouping: NotificationGrouping,
     filter_anchor: Option<transcript_reading::TranscriptAnchor>,
@@ -5025,8 +4862,6 @@ impl TuiModel {
             subagent_inspection: None,
             subagent_summaries: Vec::new(),
             tool_summaries: Vec::new(),
-            child_previews: HashMap::new(),
-            child_preview_order: VecDeque::new(),
             hidden_notifications: config.hidden_notifications.clone(),
             notification_grouping: config.notification_grouping,
             filter_anchor: None,
@@ -5121,8 +4956,15 @@ impl TuiModel {
         let highlight = self.highlight;
         refresh_all_markdown_blocks(&mut self.lines, highlight);
         refresh_all_markdown_blocks(&mut self.global_transcript.lines, highlight);
+        refresh_streams_tool_highlight(&mut self.streams, highlight);
+        refresh_streams_tool_highlight(&mut self.global_transcript.streams, highlight);
         for transcript in self.session_transcripts.values_mut() {
             refresh_all_markdown_blocks(&mut transcript.lines, highlight);
+            refresh_streams_tool_highlight(&mut transcript.streams, highlight);
+        }
+        if let Some(inspection) = self.subagent_inspection.as_mut() {
+            refresh_all_markdown_blocks(&mut inspection.transcript.lines, highlight);
+            refresh_streams_tool_highlight(&mut inspection.transcript.streams, highlight);
         }
         self.projection.invalidate();
     }
@@ -5140,30 +4982,6 @@ impl TuiModel {
     }
 
     fn refresh_tool_output_blocks(&mut self) {
-        let show_tool_output = self.show_tool_output;
-        rerender_tool_blocks(&mut self.lines, &mut self.streams, show_tool_output, false);
-        rerender_tool_blocks(
-            &mut self.global_transcript.lines,
-            &mut self.global_transcript.streams,
-            show_tool_output,
-            false,
-        );
-        for transcript in self.session_transcripts.values_mut() {
-            rerender_tool_blocks(
-                &mut transcript.lines,
-                &mut transcript.streams,
-                show_tool_output,
-                false,
-            );
-        }
-        if let Some(inspection) = self.subagent_inspection.as_mut() {
-            rerender_tool_blocks(
-                &mut inspection.transcript.lines,
-                &mut inspection.transcript.streams,
-                show_tool_output,
-                true,
-            );
-        }
         self.projection.invalidate();
     }
 
@@ -5931,13 +5749,14 @@ impl TuiModel {
         presentation: &ToolPresentation,
         _show_tool_output: bool,
     ) -> bool {
-        let show_tool_output = self.show_tool_output;
         let focused_route = session_id.is_none()
             || session_id.map(|id| id.0.as_str()) == self.focused_session_id.as_deref();
         if focused_route && presentation.is_root {
             let mut rows = self.tool_summaries.clone();
             let mut summary = presentation.clone();
             summary.content = None;
+            summary.preview = None;
+            summary.result_markdown = None;
             if let Some(existing) = rows
                 .iter_mut()
                 .find(|row| row.execution_id == summary.execution_id)
@@ -5955,10 +5774,9 @@ impl TuiModel {
                 &mut self.lines,
                 &mut self.streams,
                 presentation,
-                show_tool_output,
-                false,
                 true,
                 true,
+                self.highlight,
                 &self.turn_footer,
             );
             if changed {
@@ -5974,88 +5792,13 @@ impl TuiModel {
                 &mut transcript.lines,
                 &mut transcript.streams,
                 presentation,
-                show_tool_output,
-                false,
                 true,
                 true,
+                self.highlight,
                 &self.turn_footer,
             )
         } else {
             false
-        }
-    }
-
-    fn write_child_preview(
-        &mut self,
-        session_id: &SessionId,
-        execution_id: &str,
-        child_agent_id: &AgentId,
-        fragment: ChildPreviewFragment<'_>,
-    ) -> bool {
-        let empty = match fragment {
-            ChildPreviewFragment::Thinking(text)
-            | ChildPreviewFragment::Answer(text)
-            | ChildPreviewFragment::Tool(text) => text.is_empty(),
-        };
-        if empty || execution_id.is_empty() || child_agent_id.0.is_empty() {
-            return false;
-        }
-        let key = ChildPreviewKey {
-            session_id: session_id.0.clone(),
-            execution_id: execution_id.to_string(),
-            child_agent_id: child_agent_id.0.clone(),
-        };
-        self.child_previews
-            .entry(key.clone())
-            .or_default()
-            .append(fragment);
-        self.child_preview_order
-            .retain(|candidate| candidate != &key);
-        self.child_preview_order.push_back(key);
-        self.trim_child_preview_capacity();
-        self.projection.invalidate();
-        true
-    }
-
-    fn clear_child_preview(
-        &mut self,
-        session_id: &SessionId,
-        execution_id: &str,
-        child_agent_id: &AgentId,
-    ) -> bool {
-        let key = ChildPreviewKey {
-            session_id: session_id.0.clone(),
-            execution_id: execution_id.to_string(),
-            child_agent_id: child_agent_id.0.clone(),
-        };
-        let removed = self.child_previews.remove(&key).is_some();
-        if removed {
-            self.child_preview_order
-                .retain(|candidate| candidate != &key);
-            self.projection.invalidate();
-        }
-        removed
-    }
-
-    fn trim_child_preview_capacity(&mut self) {
-        while self.child_previews.len() > MAX_CHILD_PREVIEWS {
-            let Some(oldest) = self.child_preview_order.pop_front() else {
-                break;
-            };
-            self.child_previews.remove(&oldest);
-        }
-        while self.child_previews.len() > 1
-            && self
-                .child_previews
-                .values()
-                .map(ChildPreview::byte_len)
-                .sum::<usize>()
-                > MAX_CHILD_PREVIEW_BYTES
-        {
-            let Some(oldest) = self.child_preview_order.pop_front() else {
-                break;
-            };
-            self.child_previews.remove(&oldest);
         }
     }
 
@@ -6257,17 +6000,6 @@ impl TuiModel {
             self.focus_session(None);
         }
         self.session_transcripts.remove(&session_id.0);
-        if self
-            .child_previews
-            .keys()
-            .any(|key| key.session_id == session_id.0)
-        {
-            self.child_previews
-                .retain(|key, _| key.session_id != session_id.0);
-            self.child_preview_order
-                .retain(|key| key.session_id != session_id.0);
-            self.projection.invalidate();
-        }
     }
 
     fn seed_session_history(
@@ -6275,7 +6007,7 @@ impl TuiModel {
         session_id: &SessionId,
         messages: &[rcode_protocol::DialogMessage],
     ) -> bool {
-        let show_tool_output = self.show_tool_output;
+        let tool_results = BTreeMap::new();
         if self.focused_session_id.as_deref() == Some(session_id.0.as_str()) {
             let previous_len = self.lines.len();
             let was_seeded = self.current_history_seeded;
@@ -6288,7 +6020,7 @@ impl TuiModel {
                 messages,
                 &[],
                 self.highlight,
-                show_tool_output,
+                &tool_results,
                 &self.turn_footer,
             );
             let changed = !was_seeded || self.lines.len() != previous_len;
@@ -6309,7 +6041,7 @@ impl TuiModel {
                 messages,
                 &[],
                 self.highlight,
-                show_tool_output,
+                &tool_results,
                 &self.turn_footer,
             );
             !was_seeded || transcript.lines.len() != previous_len
@@ -6321,7 +6053,6 @@ impl TuiModel {
         session_id: &SessionId,
         replay: SessionReplay,
     ) -> Vec<String> {
-        let show_tool_output = self.show_tool_output;
         let root_messages = &replay.root_messages;
         if self.focused_session_id.as_deref() == Some(session_id.0.as_str()) {
             let previous_len = self.lines.len();
@@ -6335,7 +6066,7 @@ impl TuiModel {
                 root_messages,
                 &replay.root_retries,
                 self.highlight,
-                show_tool_output,
+                &replay.tool_results,
                 &self.turn_footer,
             );
             if !was_seeded || self.lines.len() != previous_len {
@@ -6359,7 +6090,7 @@ impl TuiModel {
                 root_messages,
                 &replay.root_retries,
                 self.highlight,
-                show_tool_output,
+                &replay.tool_results,
                 &self.turn_footer,
             );
             retained_replay_record_ids(
@@ -7703,38 +7434,12 @@ impl TuiModel {
                     .map(|footer| (state.block, footer))
             })
             .collect::<HashMap<u64, &StyledText>>();
-        let child_previews_by_block = if self.show_tool_output {
-            self.focused_session_id
-                .as_deref()
-                .map(|session| {
-                    self.streams
-                        .tool_executions
-                        .iter()
-                        .filter_map(|(execution_id, state)| {
-                            let presentation = &state.presentation;
-                            if !presentation.is_root
-                                || presentation.session_id.0.as_str() != session
-                                || presentation.mode != ToolPresentationMode::Reference
-                                || presentation.status != ToolPresentationStatus::Running
-                            {
-                                return None;
-                            }
-                            let child = tool_single_child_reference(presentation)?;
-                            let key = ChildPreviewKey {
-                                session_id: session.to_string(),
-                                execution_id: execution_id.clone(),
-                                child_agent_id: child.0.clone(),
-                            };
-                            let preview = self.child_previews.get(&key)?;
-                            let row = preview.render_row(width, self.show_thinking)?;
-                            Some((state.block, row))
-                        })
-                        .collect::<HashMap<u64, String>>()
-                })
-                .unwrap_or_default()
-        } else {
-            HashMap::new()
-        };
+        let tool_blocks = self
+            .streams
+            .tool_executions
+            .values()
+            .map(|state| (state.block, state))
+            .collect::<HashMap<u64, &ToolExecutionState>>();
         let ordered = self.streams.display_order.get_or_init(|| {
             if self.lines.windows(2).all(|pair| pair[0].display_order <= pair[1].display_order) {
                 Vec::new()
@@ -7826,10 +7531,98 @@ impl TuiModel {
                 active_notification_block = None;
             }
             has_visible_content = true;
+            let emitted = block_emitted.entry(block).or_insert(0);
+            if let Some(state) = tool_blocks.get(&block) {
+                let key = ToolLayoutKey {
+                    width,
+                    highlight: self.highlight,
+                    show_tool_output: self.show_tool_output,
+                    show_thinking: self.show_thinking,
+                    epoch: state.layout_epoch,
+                };
+                let cached_rows = {
+                    let layout = state.layout.borrow();
+                    layout
+                        .as_ref()
+                        .and_then(|cache| (cache.key == key).then(|| cache.rows.clone()))
+                };
+                let rows = match cached_rows {
+                    Some(rows) => rows,
+                    None => {
+                        let preview = if self.show_tool_output {
+                            state.presentation.preview.as_ref().filter(|preview| {
+                                self.show_thinking || preview.kind != ToolPreviewKind::Thinking
+                            })
+                        } else {
+                            None
+                        };
+                        let result = if self.show_tool_output {
+                            state.result.as_ref().map(|cache| &cache.rendered)
+                        } else {
+                            None
+                        };
+                        let fallback_header = line
+                            .formatted
+                            .is_none()
+                            .then(|| tool_header_styled(&state.presentation, 0));
+                        let header = line
+                            .formatted
+                            .as_deref()
+                            .or(fallback_header.as_ref())
+                            .expect("tool block has a header");
+                        #[cfg(test)]
+                        self.streams.tool_layout_render_count.set(
+                            self.streams
+                                .tool_layout_render_count
+                                .get()
+                                .saturating_add(1),
+                        );
+                        let rows = tool_render::render_tool(
+                            header,
+                            preview,
+                            result,
+                            width,
+                            self.highlight,
+                        )
+                        .into_iter()
+                        .map(|row| CachedToolVisualRow {
+                            line: row.line,
+                            source_line: row.source_line,
+                            visual_row: row.visual_row,
+                        })
+                        .collect::<Vec<_>>();
+                        *state.layout.borrow_mut() = Some(ToolLayoutCache {
+                            key,
+                            rows: rows.clone(),
+                        });
+                        rows
+                    }
+                };
+                let mut last_source_line = 0;
+                for CachedToolVisualRow {
+                    line,
+                    source_line,
+                    visual_row,
+                } in rows
+                {
+                    last_source_line = source_line;
+                    *emitted += 1;
+                    let anchor = transcript_reading::TranscriptAnchor {
+                        block,
+                        source_line,
+                        visual_row,
+                    };
+                    visual_lines.push(Some(anchor), || line);
+                }
+                last_is_layout = false;
+                if tool_footers.contains_key(&block) {
+                    pending_tool_footer = Some((block, last_source_line));
+                }
+                continue;
+            }
             let prompt = *block_prompts
                 .entry(block)
                 .or_insert_with(|| line.prompt.as_deref());
-            let emitted = block_emitted.entry(block).or_insert(0);
             let mut answer_visible = false;
             let mut visible_text = false;
             if let Some(items) = &line.rows {
@@ -7971,20 +7764,6 @@ impl TuiModel {
                         || Line::from(vec![Span::styled(text, transcript_line_style(line))]),
                     );
                     *emitted += 1;
-                }
-            }
-            if line.source_line == 0 {
-                if let Some(preview) = child_previews_by_block.get(&block) {
-                    let row = child_preview_line(preview);
-                    push_projected_transcript_row(
-                        &mut visual_lines,
-                        &mut active_user,
-                        &mut last_is_layout,
-                        block,
-                        0,
-                        false,
-                        || row,
-                    );
                 }
             }
             if line.answer && answer_visible {
@@ -9138,43 +8917,6 @@ impl<B: Backend + Send> Surface for TuiSurface<B> {
         Ok(())
     }
 
-    async fn write_child_preview(
-        &mut self,
-        session_id: &SessionId,
-        execution_id: &str,
-        child_agent_id: &AgentId,
-        fragment: ChildPreviewFragment<'_>,
-    ) -> CoreResult<()> {
-        let changed = self
-            .model
-            .write_child_preview(session_id, execution_id, child_agent_id, fragment);
-        if changed
-            && self.model.transcript_overlay_clear()
-            && self.model.focused_session_id.as_deref() == Some(session_id.0.as_str())
-        {
-            self.draw()?;
-        }
-        Ok(())
-    }
-
-    async fn clear_child_preview(
-        &mut self,
-        session_id: &SessionId,
-        execution_id: &str,
-        child_agent_id: &AgentId,
-    ) -> CoreResult<()> {
-        let changed = self
-            .model
-            .clear_child_preview(session_id, execution_id, child_agent_id);
-        if changed
-            && self.model.transcript_overlay_clear()
-            && self.model.focused_session_id.as_deref() == Some(session_id.0.as_str())
-        {
-            self.draw()?;
-        }
-        Ok(())
-    }
-
     async fn show_tool_list(&mut self, rows: &[ToolPresentation]) -> CoreResult<()> {
         self.model.show_tool_list(rows);
         self.draw()
@@ -9852,6 +9594,8 @@ mod tests {
             references: Vec::new(),
             parent_execution_id: None,
             content: content.map(str::to_string),
+            preview: None,
+            result_markdown: None,
             duration_ms: None,
             turn_interval: None,
         }
@@ -11401,6 +11145,7 @@ mod tests {
                 },
             ],
             root_retries: Vec::new(),
+            tool_results: BTreeMap::new(),
         };
         let mut model = TuiModel::new_with_templates(&config, &shared);
         model.focus_session(Some(&session_id));
@@ -11623,6 +11368,7 @@ mod tests {
                 anchor: nested_child.clone(),
             }],
             root_retries: Vec::new(),
+            tool_results: BTreeMap::new(),
         };
         let mut model = TuiModel::new_with_templates(&config, &shared);
         model.focus_session(Some(&session_id));
@@ -12076,6 +11822,7 @@ mod tests {
                 root_messages,
                 child_replies: Vec::new(),
                 root_retries: Vec::new(),
+                tool_results: BTreeMap::new(),
             },
         );
         assert!(retained_ids.len() < 700);
@@ -12612,6 +12359,7 @@ mod tests {
                 ],
                 child_replies: Vec::new(),
                 root_retries: Vec::new(),
+                tool_results: BTreeMap::new(),
             },
         );
         assert_eq!(retained_ids, vec!["root-record"]);
@@ -12763,6 +12511,7 @@ mod tests {
                 attempt_record_id: retry_final.record_id.clone(),
                 attempt_turn_id: attempt_turn.clone(),
             }],
+            tool_results: BTreeMap::new(),
         };
         let mut model = TuiModel::new_with_templates(&config, &shared);
         model.focus_session(Some(&session_id));
@@ -12841,6 +12590,7 @@ mod tests {
             ],
             child_replies: Vec::new(),
             root_retries: Vec::new(),
+            tool_results: BTreeMap::new(),
         };
         let mut model = TuiModel::new_with_templates(&config, &shared);
         model.focus_session(Some(&session_id));
@@ -12883,6 +12633,7 @@ mod tests {
                 root_messages: vec![tool_message],
                 child_replies: Vec::new(),
                 root_retries: Vec::new(),
+                tool_results: BTreeMap::new(),
             },
         );
         assert!(retained_without_anchor.is_empty());
@@ -13710,13 +13461,14 @@ mod tests {
     }
 
     #[test]
-    fn tool_presentation_visibility_reprojects_inert_output() {
+    fn tool_presentation_visibility_reprojects_preview_and_result_but_not_raw_content() {
         let mut config = CliConfig::default();
         config.show_tool_output = false;
+        config.show_thinking = true;
         let session = SessionId::new("tool-visibility");
         let mut model = TuiModel::new(&config);
         model.focus_session(Some(&session));
-        let presentation = tool_presentation_snapshot(
+        let mut presentation = tool_presentation_snapshot(
             &session,
             "execution-visibility",
             "call-visibility",
@@ -13725,27 +13477,51 @@ mod tests {
             ToolPresentationStatus::Running,
             Some("**raw tool output**"),
         );
+        presentation.preview = Some(rcode_protocol::ToolPreview {
+            title: "Working".to_string(),
+            message: "reading input".to_string(),
+            kind: ToolPreviewKind::Status,
+            max_lines: 2,
+        });
 
         assert!(model.write_tool_presentation(Some(&session), &presentation, true));
         let hidden = transcript_text(&model, 80).join("\n");
         assert!(hidden.contains("⠋ Read file · read_file · running"));
-        assert!(!hidden.contains("**raw tool output**"));
+        assert!(!hidden.contains("reading input"));
+        assert!(!hidden.contains("raw tool output"));
 
         config.show_tool_output = true;
         model.set_config(&config, &SharedFrontendTemplates::default(), false);
+        let visible_preview = transcript_text(&model, 80).join("\n");
+        assert!(visible_preview.contains("reading input"));
+        assert!(!visible_preview.contains("raw tool output"));
+
+        presentation.revision = 2;
+        presentation.preview = None;
+        presentation.result_markdown = Some("**final result** body".to_string());
+        assert!(model.write_tool_presentation(Some(&session), &presentation, true));
         let visible = transcript_text(&model, 80).join("\n");
-        assert!(visible.contains("**raw tool output**"));
+        assert!(visible.contains("final result body"));
+        assert!(!visible.contains("reading input"));
+        assert!(!visible.contains("raw tool output"));
         let output = model
             .transcript_visual_lines(80)
             .into_iter()
             .flat_map(|line| line.spans)
-            .find(|span| span.content.contains("**raw tool output**"))
-            .expect("tool output is visible");
-        assert!(!output.style.add_modifier.contains(Modifier::BOLD));
+            .find(|span| span.content.contains("final"))
+            .expect("tool result is visible");
+        assert!(output.style.add_modifier.contains(Modifier::BOLD));
+
+        config.show_tool_output = false;
+        model.set_config(&config, &SharedFrontendTemplates::default(), false);
+        let hidden_result = transcript_text(&model, 80).join("\n");
+        assert!(hidden_result.contains("⠋ Read file · read_file · running"));
+        assert!(!hidden_result.contains("final result body"));
+        assert!(!hidden_result.contains("raw tool output"));
     }
 
     #[test]
-    fn running_reference_shows_muted_live_child_preview_and_respects_visibility() {
+    fn live_preview_updates_replace_in_place_and_respect_visibility() {
         let mut config = CliConfig::default();
         config.show_tool_output = true;
         config.show_thinking = true;
@@ -13767,446 +13543,151 @@ mod tests {
         presentation.references = vec![ToolReference::Subagent {
             child_agent_id: child.clone(),
         }];
+        presentation.preview = Some(rcode_protocol::ToolPreview {
+            title: "Planning".to_string(),
+            message: "plan alpha".to_string(),
+            kind: ToolPreviewKind::Thinking,
+            max_lines: 2,
+        });
         assert!(model.write_tool_presentation(Some(&session), &presentation, true));
-        let preview_rows = |model: &TuiModel| {
-            transcript_text(model, 200)
-                .into_iter()
-                .filter(|line| {
-                    line.contains("thinking: ")
-                        || line.contains("answer: ")
-                        || line.contains("tools: ")
-                })
-                .collect::<Vec<_>>()
-        };
-
-        assert!(model.write_child_preview(
-            &session,
-            "exec-preview",
-            &child,
-            ChildPreviewFragment::Thinking("plan alpha\n"),
-        ));
-        assert!(model.write_child_preview(
-            &session,
-            "exec-preview",
-            &child,
-            ChildPreviewFragment::Thinking("plan beta\nplan gamma"),
-        ));
-        let rows = preview_rows(&model);
-        assert_eq!(rows.len(), 1, "{rows:?}");
-        assert!(rows[0].contains("thinking: plan alpha plan beta plan gamma"));
-        assert!(!rows[0].contains("answer:"));
-        assert!(!rows[0].contains("tools:"));
-        assert!(!rows[0].contains('\n'));
-        assert!(!rows[0].contains('\t'));
-        let output = transcript_text(&model, 200).join("\n");
+        let transcript = |model: &TuiModel| transcript_text(model, 200).join("\n");
+        let output = transcript(&model);
+        assert!(output.contains("Planning: plan alpha"), "{output}");
         assert!(!output.contains("child-preview-123"));
         assert!(!output.contains("child: "));
         assert!(model.lines.iter().all(|line| {
-            !line.text.contains("plan gamma") && !line.text.contains("thinking:")
+            !line.text.contains("plan alpha")
+                && !line.text.contains("Planning")
         }));
-        let visual = model.transcript_visual_lines(200);
-        let preview_visual_rows = visual
-            .iter()
-            .filter(|line| {
-                line.spans
-                    .iter()
-                    .map(|span| span.content.as_ref())
-                    .collect::<String>()
-                    .contains("thinking: ")
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(preview_visual_rows.len(), 1);
-        assert!(!preview_visual_rows[0].spans.is_empty());
-        for span in &preview_visual_rows[0].spans {
-            assert_eq!(span.style.fg, Some(Color::DarkGray));
-            assert!(span.style.add_modifier.contains(Modifier::DIM));
-        }
+        let buffer = render_transcript_buffer(&mut model, 80, 12);
+        let frame = (0..buffer.area.height)
+            .map(|row| content_row_text(&buffer, row))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(frame.contains("plan alpha"), "{frame}");
+        assert!(frame.contains("Launch"), "{frame}");
+        assert!(!frame.contains("child-preview-123"), "{frame}");
 
-        assert!(model.write_child_preview(
-            &session,
-            "exec-preview",
-            &child,
-            ChildPreviewFragment::Tool("read_file"),
-        ));
-        let rows = preview_rows(&model);
-        assert_eq!(rows.len(), 1, "{rows:?}");
-        assert!(rows[0].contains("tools: read_file"), "{rows:?}");
-        assert!(!rows[0].contains("thinking:"));
-        assert!(!rows[0].contains("plan gamma"));
+        presentation.revision = 1;
+        presentation.preview = Some(rcode_protocol::ToolPreview {
+            title: "Planning".to_string(),
+            message: "plan beta".to_string(),
+            kind: ToolPreviewKind::Thinking,
+            max_lines: 2,
+        });
+        assert!(model.write_tool_presentation(Some(&session), &presentation, true));
+        let output = transcript(&model);
+        assert_eq!(output.matches("Planning:").count(), 1, "{output}");
+        assert!(output.contains("plan beta"), "{output}");
+        assert!(!output.contains("plan alpha"), "{output}");
 
-        assert!(model.write_child_preview(
-            &session,
-            "exec-preview",
-            &child,
-            ChildPreviewFragment::Tool("search"),
-        ));
-        let rows = preview_rows(&model);
-        assert_eq!(rows.len(), 1, "{rows:?}");
-        assert!(rows[0].contains("tools: search"), "{rows:?}");
-        assert!(!rows[0].contains("read_file"));
-        assert!(!rows[0].contains("thinking:"));
+        presentation.revision = 2;
+        presentation.preview = Some(rcode_protocol::ToolPreview {
+            title: "Working".to_string(),
+            message: "read_file".to_string(),
+            kind: ToolPreviewKind::Tool,
+            max_lines: 1,
+        });
+        assert!(model.write_tool_presentation(Some(&session), &presentation, true));
+        let output = transcript(&model);
+        assert!(output.contains("Working: read_file"), "{output}");
+        assert!(!output.contains("plan beta"), "{output}");
 
-        assert!(model.write_child_preview(
-            &session,
-            "exec-preview",
-            &child,
-            ChildPreviewFragment::Answer("draft one\ndraft two\n"),
-        ));
-        assert!(model.write_child_preview(
-            &session,
-            "exec-preview",
-            &child,
-            ChildPreviewFragment::Answer("draft three\ndraft four"),
-        ));
-        let rows = preview_rows(&model);
-        assert_eq!(rows.len(), 1, "{rows:?}");
-        assert!(rows[0].contains("answer: draft one draft two draft three draft four"));
-        assert!(!rows[0].contains("tools:"));
-        assert!(!rows[0].contains("search"));
-        assert!(!rows[0].contains("plan gamma"));
-
-        assert!(model.write_child_preview(
-            &session,
-            "exec-preview",
-            &child,
-            ChildPreviewFragment::Thinking("next thought\n"),
-        ));
-        assert!(model.write_child_preview(
-            &session,
-            "exec-preview",
-            &child,
-            ChildPreviewFragment::Thinking("recent thought"),
-        ));
-        let rows = preview_rows(&model);
-        assert_eq!(rows.len(), 1, "{rows:?}");
-        assert!(rows[0].contains("thinking: next thought recent thought"));
-        assert!(!rows[0].contains("draft"));
-        assert!(!rows[0].contains("answer:"));
-        assert!(!rows[0].contains("tools:"));
-        assert!(!rows[0].contains("plan gamma"));
-
+        presentation.revision = 3;
+        presentation.preview = Some(rcode_protocol::ToolPreview {
+            title: "Planning".to_string(),
+            message: "hidden thought".to_string(),
+            kind: ToolPreviewKind::Thinking,
+            max_lines: 2,
+        });
+        assert!(model.write_tool_presentation(Some(&session), &presentation, true));
         model.show_thinking = false;
         model.projection.invalidate();
-        let hidden_thinking = transcript_text(&model, 200).join("\n");
-        assert!(preview_rows(&model).is_empty());
+        let hidden_thinking = transcript(&model);
+        assert!(!hidden_thinking.contains("hidden thought"));
         assert!(hidden_thinking.contains("Launch"));
-        assert!(!hidden_thinking.contains("thinking:"));
-        assert!(!hidden_thinking.contains("next thought"));
-        assert!(!hidden_thinking.contains("draft"));
-        assert!(!hidden_thinking.contains("answer:"));
-        assert!(!hidden_thinking.contains("tools:"));
+
+        presentation.revision = 4;
+        presentation.preview = Some(rcode_protocol::ToolPreview {
+            title: "Working".to_string(),
+            message: "tool running".to_string(),
+            kind: ToolPreviewKind::Tool,
+            max_lines: 1,
+        });
+        assert!(model.write_tool_presentation(Some(&session), &presentation, true));
+        assert!(transcript(&model).contains("Working: tool running"));
 
         model.show_thinking = true;
         model.projection.invalidate();
-        assert!(preview_rows(&model)
-            .iter()
-            .any(|row| row.contains("thinking: next thought recent thought")));
         config.show_tool_output = false;
         model.set_config(&config, &SharedFrontendTemplates::default(), false);
-        let hidden_output = transcript_text(&model, 200).join("\n");
+        let hidden_output = transcript(&model);
         assert!(hidden_output.contains("Launch"));
-        assert!(preview_rows(&model).is_empty());
-        assert!(!hidden_output.contains("next thought"));
-        assert!(!hidden_output.contains("draft"));
-        assert!(!hidden_output.contains("tools:"));
+        assert!(!hidden_output.contains("tool running"));
 
         config.show_tool_output = true;
         model.set_config(&config, &SharedFrontendTemplates::default(), false);
-        assert!(transcript_text(&model, 200)
-            .join("\n")
-            .contains("next thought"));
-        assert!(model.clear_child_preview(&session, "exec-preview", &child));
-        let cleared = transcript_text(&model, 200).join("\n");
-        assert!(preview_rows(&model).is_empty());
-        assert!(!cleared.contains("next thought"));
-        assert!(!cleared.contains("draft"));
-        assert!(cleared.contains("Launch"));
-    }
+        assert!(transcript(&model).contains("Working: tool running"));
 
-    #[test]
-    fn reference_preview_truncates_bounds_and_retires_on_settlement_or_forget() {
-        let mut config = CliConfig::default();
-        config.show_tool_output = true;
-        config.show_thinking = true;
-        let session = SessionId::new("preview-bounds");
-        let child = AgentId::new("child-bounds");
-        let mut model = TuiModel::new(&config);
-        model.focus_session(Some(&session));
-        let mut presentation = tool_presentation_snapshot(
-            &session,
-            "exec-bounds",
-            "call-bounds",
-            0,
-            ToolPresentationMode::Reference,
-            ToolPresentationStatus::Running,
-            None,
-        );
-        presentation.references = vec![ToolReference::Subagent {
-            child_agent_id: child.clone(),
-        }];
+        presentation.revision = 5;
+        presentation.status = ToolPresentationStatus::Succeeded;
+        presentation.preview = None;
         assert!(model.write_tool_presentation(Some(&session), &presentation, true));
-        let long = format!("oldest-marker {}recent tail", "x".repeat(600));
-        assert!(model.write_child_preview(
-            &session,
-            "exec-bounds",
-            &child,
-            ChildPreviewFragment::Answer(&long),
-        ));
-        let truncated = transcript_text(&model, 80).join("\n");
-        assert!(truncated.contains("recent tail"));
-        assert!(!truncated.contains("oldest-marker"));
-        assert!(model.write_child_preview(
-            &session,
-            "exec-bounds",
-            &child,
-            ChildPreviewFragment::Answer(
-                "\nrecent line two\nrecent line three\nrecent line four",
-            ),
-        ));
-        let tailed = transcript_text(&model, 80);
-        let tailed_join = tailed.join("\n");
-        assert!(tailed_join.contains("recent line four"));
-        assert!(!tailed_join.contains("oldest-marker"));
-        assert_eq!(
-            tailed
-                .iter()
-                .filter(|line| line.contains("answer: "))
-                .count(),
-            1,
-            "{tailed:?}"
-        );
-        assert!(tailed.len() <= 3, "preview rows stay bounded: {tailed:?}");
-
-        let mut bounded = TuiModel::new(&config);
-        for index in 0..(MAX_CHILD_PREVIEWS + 4) {
-            let other_session = SessionId::new(format!("other-preview-{index}"));
-            let other_child = AgentId::new(format!("other-child-{index}"));
-            let thinking = "t".repeat(400);
-            let answer = "a".repeat(400);
-            assert!(bounded.write_child_preview(
-                &other_session,
-                "exec",
-                &other_child,
-                ChildPreviewFragment::Thinking(&thinking),
-            ));
-            assert!(bounded.write_child_preview(
-                &other_session,
-                "exec",
-                &other_child,
-                ChildPreviewFragment::Answer(&answer),
-            ));
-        }
-        assert!(bounded.child_previews.len() <= MAX_CHILD_PREVIEWS);
-        let total_bytes = bounded
-            .child_previews
-            .values()
-            .map(ChildPreview::byte_len)
-            .sum::<usize>();
-        assert!(total_bytes <= MAX_CHILD_PREVIEW_BYTES, "{total_bytes}");
-
-        let mut settled = presentation.clone();
-        settled.revision = 1;
-        settled.status = ToolPresentationStatus::Succeeded;
-        settled.duration_ms = Some(12);
-        assert!(model.write_tool_presentation(Some(&session), &settled, true));
-        let settled_text = transcript_text(&model, 80).join("\n");
-        assert!(settled_text.contains("0.012 s"));
-        assert!(!settled_text.contains("recent line four"));
-        assert!(model.clear_child_preview(&session, "exec-bounds", &child));
-
-        let parked = SessionId::new("preview-parked");
-        let parked_child = AgentId::new("parked-child");
-        assert!(model.write_child_preview(
-            &parked,
-            "exec-parked",
-            &parked_child,
-            ChildPreviewFragment::Answer("parked text"),
-        ));
-        assert!(model
-            .child_previews
-            .keys()
-            .any(|key| key.session_id == parked.0));
-        model.forget_session(&parked);
-        assert!(!model
-            .child_previews
-            .keys()
-            .any(|key| key.session_id == parked.0));
+        let settled = transcript(&model);
+        assert!(settled.contains("Launch"));
+        assert!(!settled.contains("tool running"));
+        assert!(!settled.contains("child-preview-123"));
     }
 
     #[test]
-    fn running_reference_preview_is_one_muted_row_across_mixed_unicode_and_widths() {
+    fn tool_frames_resize_and_preserve_reading_anchor_and_footer_placement() {
         let mut config = CliConfig::default();
         config.show_tool_output = true;
-        config.show_thinking = true;
-        let session = SessionId::new("preview-mixed-widths");
-        let child = AgentId::new("child-mixed-widths");
-        let mut model = TuiModel::new(&config);
-        model.focus_session(Some(&session));
-        let mut presentation = tool_presentation_snapshot(
-            &session,
-            "exec-mixed",
-            "call-mixed",
-            0,
-            ToolPresentationMode::Reference,
-            ToolPresentationStatus::Running,
-            None,
-        );
-        presentation.references = vec![ToolReference::Subagent {
-            child_agent_id: child.clone(),
-        }];
-        assert!(model.write_tool_presentation(Some(&session), &presentation, true));
-        let widths = [200usize, 80, 40, 24, 16, 14, 12, 8, 4, 2, 1];
-        let base_rows = widths
-            .iter()
-            .map(|&width| (width, model.transcript_visual_lines(width).len()))
-            .collect::<Vec<_>>();
-        assert!(model.write_child_preview(
-            &session,
-            "exec-mixed",
-            &child,
-            ChildPreviewFragment::Thinking("第一行\n\t第二行    thinking尾"),
-        ));
-        let thinking = model
-            .child_previews
-            .values()
-            .next()
-            .expect("thinking preview")
-            .render_row(200, true)
-            .expect("wide thinking row");
-        assert!(thinking.contains("thinking: 第一行 第二行 thinking尾"), "{thinking:?}");
-        assert!(!thinking.contains("answer:"));
-        assert!(!thinking.contains("tools:"));
-        assert!(model.write_child_preview(
-            &session,
-            "exec-mixed",
-            &child,
-            ChildPreviewFragment::Tool("搜索工具"),
-        ));
-        let tool = model
-            .child_previews
-            .values()
-            .next()
-            .expect("tool preview")
-            .render_row(200, true)
-            .expect("wide tool row");
-        assert!(tool.contains("tools: 搜索工具"), "{tool:?}");
-        assert!(!tool.contains("thinking:"));
-        assert!(!tool.contains("第一行"));
-        assert!(model.write_child_preview(
-            &session,
-            "exec-mixed",
-            &child,
-            ChildPreviewFragment::Tool("another_very_long_tool_name"),
-        ));
-        let replaced_tool = model
-            .child_previews
-            .values()
-            .next()
-            .expect("replaced tool preview")
-            .render_row(200, true)
-            .expect("replaced tool row");
-        assert!(
-            replaced_tool.contains("tools: another_very_long_tool_name"),
-            "{replaced_tool:?}"
-        );
-        assert!(!replaced_tool.contains("搜索工具"));
-        assert!(model.write_child_preview(
-            &session,
-            "exec-mixed",
-            &child,
-            ChildPreviewFragment::Answer("alpha  \n beta\tanswer尾"),
-        ));
-        let preview = model
-            .child_previews
-            .values()
-            .next()
-            .expect("mixed preview");
-        for &(width, base) in &base_rows {
-            let visual = model.transcript_visual_lines(width);
-            assert_eq!(
-                visual.len(),
-                base + 1,
-                "width {width}: preview must add exactly one visual row"
-            );
-            let row = preview
-                .render_row(width, true)
-                .expect("narrow preview row");
-            assert!(
-                str_display_width(&row) <= width,
-                "width {width}: preview exceeds cells: {row:?}"
-            );
-            assert!(
-                !row.chars().any(char::is_control),
-                "width {width}: preview has control chars: {row:?}"
-            );
-            let texts = visual
-                .iter()
-                .map(|line| {
-                    line.spans
-                        .iter()
-                        .map(|span| span.content.as_ref())
-                        .collect::<String>()
-                })
-                .collect::<Vec<_>>();
-            assert!(
-                texts.iter().any(|text| text == &row),
-                "width {width}: preview row missing from {texts:?}"
-            );
-        }
-        let full = preview.render_row(200, true).expect("wide row");
-        assert!(full.contains("answer: alpha beta answer尾"), "{full:?}");
-        assert!(!full.contains("thinking:"));
-        assert!(!full.contains("tools:"));
-        assert!(!full.contains("第一行"));
-        assert!(!full.contains("another_very_long_tool_name"));
-        assert!(!full.trim_start().contains("  "), "{full:?}");
-
-        let fits = preview.render_row(40, true).expect("fitting row");
-        assert!(str_display_width(&fits) <= 40, "{fits:?}");
-        assert!(fits.contains("answer: alpha beta answer尾"), "{fits:?}");
-
-        let narrow = preview.render_row(14, true).expect("CJK narrow row");
-        assert!(str_display_width(&narrow) <= 14, "{narrow:?}");
-        assert!(narrow.contains("answer: "), "{narrow:?}");
-        assert!(narrow.contains('…'), "{narrow:?}");
-        assert!(narrow.contains('尾'), "{narrow:?}");
-
-        let tighter = preview.render_row(12, true).expect("tighter CJK row");
-        assert!(str_display_width(&tighter) <= 12, "{tighter:?}");
-        assert!(tighter.contains("answer: "), "{tighter:?}");
-        assert!(tighter.contains('…'), "{tighter:?}");
-
-        let minimal = preview.render_row(1, true).expect("minimal row");
-        assert!(str_display_width(&minimal) <= 1, "{minimal:?}");
-    }
-
-    #[test]
-    fn child_preview_updates_preserve_reading_anchor() {
-        let mut config = CliConfig::default();
-        config.show_tool_output = true;
+        let mut shared = SharedFrontendTemplates::default();
+        shared.top_status_bar.clear();
+        shared.status_bar.clear();
+        shared.turn_footer = vec!["out {turn_output_tokens}".to_string()];
         let session = SessionId::new("preview-anchor");
-        let child = AgentId::new("child-anchor");
-        let mut model = TuiModel::new(&config);
+        let mut model = TuiModel::new_with_templates(&config, &shared);
         model.focus_session(Some(&session));
         let mut running = tool_presentation_snapshot(
             &session,
             "exec-anchor",
             "call-anchor",
             0,
-            ToolPresentationMode::Reference,
+            ToolPresentationMode::Collapsible,
             ToolPresentationStatus::Running,
-            None,
+            Some("raw body must stay hidden"),
         );
-        running.references = vec![ToolReference::Subagent {
-            child_agent_id: child.clone(),
-        }];
+        running.result_markdown = Some(
+            "framed result with a long sentence that wraps across narrow widths cleanly"
+                .to_string(),
+        );
         assert!(model.write_tool_presentation(Some(&session), &running, true));
-        assert!(model.write_child_preview(
-            &session,
-            "exec-anchor",
-            &child,
-            ChildPreviewFragment::Answer("first"),
-        ));
+        assert!(model.lines.iter().all(|line| {
+            !line.text.contains("framed result")
+                && !line.text.contains("raw body must stay hidden")
+        }));
+        let narrow = model.transcript_visual_lines(30);
+        assert!(narrow.len() > 1);
+        assert!(narrow.iter().any(|line| {
+            line.spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect::<String>()
+                .contains("framed result")
+        }));
+        for line in &narrow {
+            let width = line.spans.iter().map(|span| str_display_width(&span.content)).sum::<usize>();
+            assert!(width <= 30, "visual row exceeds width: {line:?}");
+        }
+        let frame = render_transcript_buffer(&mut model, 30, 12);
+        let frame_text = (0..frame.area.height)
+            .map(|row| content_row_text(&frame, row))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(frame_text.contains("framed result"), "{frame_text}");
+
         let after = tool_presentation_snapshot(
             &session,
             "exec-after",
@@ -14216,12 +13697,35 @@ mod tests {
             ToolPresentationStatus::Succeeded,
             None,
         );
+        let mut after = after;
+        after.result_markdown = Some("later tool result".to_string());
         assert!(model.write_tool_presentation(Some(&session), &after, true));
+        let footer_metrics = interval_metrics(
+            "root-record",
+            None,
+            &AgentId::new("tool-agent"),
+            &TurnId::new("tool-turn"),
+            vec![turn_interval(
+                "root-record",
+                0,
+                Some("exec-anchor"),
+                17,
+                400,
+            )],
+            99,
+        );
+        assert!(model.hydrate_turn_footer_metrics(&session, vec![footer_metrics]));
         let after_block = model
             .streams
             .tool_executions
             .get("exec-after")
             .expect("second tool block")
+            .block;
+        let first_block = model
+            .streams
+            .tool_executions
+            .get("exec-anchor")
+            .expect("first tool block")
             .block;
         let (_, _, rows, _, _) = model.transcript_visual_projection(80, None, None, None);
         let target = rows
@@ -14230,25 +13734,479 @@ mod tests {
             .find(|anchor| anchor.block == after_block)
             .expect("reading anchor on later tool row");
 
-        assert!(model.write_child_preview(
-            &session,
-            "exec-anchor",
-            &child,
-            ChildPreviewFragment::Answer("\nsecond\nthird\nfourth"),
-        ));
+        running.revision = 1;
+        running.result_markdown = Some("updated framing result".to_string());
+        assert!(model.write_tool_presentation(Some(&session), &running, true));
         let (_, _, window, matched, _) =
             model.transcript_visual_projection(80, None, Some(target), None);
         assert!(matched.is_some());
         assert!(window.iter().any(|row| row.anchor == Some(target)));
-        assert!(model.clear_child_preview(&session, "exec-anchor", &child));
+
         let (_, _, window, matched, _) =
-            model.transcript_visual_projection(80, None, Some(target), None);
+            model.transcript_visual_projection(30, None, Some(target), None);
         assert!(matched.is_some());
         assert!(window.iter().any(|row| row.anchor == Some(target)));
+        let projected_at_30 = transcript_text(&model, 30);
+        let joined = projected_at_30.join("\n");
+        let position = |needle: &str| {
+            projected_at_30
+                .iter()
+                .position(|line| line.contains(needle))
+                .unwrap_or_else(|| panic!("missing {needle:?} in {projected_at_30:?}"))
+        };
+        assert!(joined.contains("out 17"));
+        assert!(position("updated framing result") < position("out 17"));
+        assert!(position("out 17") < position("later tool result"));
+        let (_, _, rows, _, _) = model.transcript_visual_projection(30, None, None, None);
+        assert!(rows.iter().any(|row| {
+            row.anchor.is_some_and(|anchor| anchor.block == first_block)
+                && row
+                    .line
+                    .spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
+                    .contains("out 17")
+        }));
     }
 
     #[test]
-    fn failed_collapsible_tool_presentation_hides_body_preview() {
+    fn cleared_tool_body_anchor_falls_back_to_same_tool_header() {
+        let mut config = CliConfig::default();
+        config.show_tool_output = true;
+        let session = SessionId::new("tool-clear-anchor");
+        let mut model = TuiModel::new(&config);
+        model.focus_session(Some(&session));
+        let mut first = tool_presentation_snapshot(
+            &session,
+            "exec-clear-first",
+            "call-clear-first",
+            0,
+            ToolPresentationMode::Collapsible,
+            ToolPresentationStatus::Running,
+            None,
+        );
+        first.result_markdown = Some("first tool body".to_string());
+        assert!(model.write_tool_presentation(Some(&session), &first, true));
+        let mut second = tool_presentation_snapshot(
+            &session,
+            "exec-clear-second",
+            "call-clear-second",
+            1,
+            ToolPresentationMode::Collapsible,
+            ToolPresentationStatus::Succeeded,
+            None,
+        );
+        second.title = "Second tool".to_string();
+        second.result_markdown = Some("second tool body".to_string());
+        assert!(model.write_tool_presentation(Some(&session), &second, true));
+        let first_block = model
+            .streams
+            .tool_executions
+            .get("exec-clear-first")
+            .expect("first tool state")
+            .block;
+        let (_, _, rows, _, _) = model.transcript_visual_projection(80, None, None, None);
+        let body_anchor = rows
+            .iter()
+            .filter_map(|row| row.anchor)
+            .find(|anchor| anchor.block == first_block && anchor.source_line > 0)
+            .expect("first tool body anchor");
+        assert!(rows.iter().any(|row| {
+            row.anchor == Some(body_anchor)
+                && row
+                    .line
+                    .spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
+                    .contains("first tool body")
+        }));
+        model.reading = TranscriptReading::Manual(body_anchor);
+        let _ = render_transcript_rows(&mut model, 80, 12);
+
+        first.revision = 1;
+        first.status = ToolPresentationStatus::Succeeded;
+        first.result_markdown = None;
+        assert!(model.write_tool_presentation(Some(&session), &first, true));
+        let after_clear = render_transcript_rows(&mut model, 80, 12);
+        let header_anchor = transcript_reading::TranscriptAnchor {
+            block: first_block,
+            source_line: 0,
+            visual_row: 0,
+        };
+        assert_eq!(model.reading, TranscriptReading::Manual(header_anchor));
+        assert!(after_clear.iter().any(|row| row.contains("Read file")));
+        let resized = render_transcript_rows(&mut model, 30, 12);
+        assert_eq!(model.reading, TranscriptReading::Manual(header_anchor));
+        assert!(resized.iter().any(|row| row.contains("Read file")));
+        let projected = transcript_text(&model, 80);
+        assert!(!projected.iter().any(|row| row.contains("first tool body")));
+        assert!(projected.iter().any(|row| row.contains("second tool body")));
+    }
+
+    #[test]
+    fn trim_evicts_tool_payloads_preserves_revision_identity_and_blocks_rehydration() {
+        let mut config = CliConfig::default();
+        config.show_tool_output = true;
+        let session = SessionId::new("tool-trim-payloads");
+        let mut model = TuiModel::new(&config);
+        model.focus_session(Some(&session));
+        let mut presentation = tool_presentation_snapshot(
+            &session,
+            "exec-trim",
+            "call-trim",
+            4,
+            ToolPresentationMode::Collapsible,
+            ToolPresentationStatus::Running,
+            Some("raw trimmed payload"),
+        );
+        presentation.preview = Some(rcode_protocol::ToolPreview {
+            title: "Working".to_string(),
+            message: "trimmed preview".to_string(),
+            kind: ToolPreviewKind::Tool,
+            max_lines: 1,
+        });
+        presentation.result_markdown = Some("**trimmed** rendered body".to_string());
+        assert!(model.write_tool_presentation(Some(&session), &presentation, true));
+        let block = model
+            .streams
+            .tool_executions
+            .get("exec-trim")
+            .expect("tool state")
+            .block;
+        let _ = model.transcript_visual_lines(80);
+        {
+            let state = model
+                .streams
+                .tool_executions
+                .get("exec-trim")
+                .expect("tool state");
+            assert!(!state.trimmed);
+            assert!(state.result.is_some());
+            assert!(state.layout.borrow().is_some());
+        }
+
+        let flood = "flood\n".repeat(MAX_TRANSCRIPT_LINES + 5);
+        model.push_turn_for_session(
+            Some(&session),
+            &TurnId::new("trim-flood"),
+            OutputKind::Content,
+            &flood,
+            false,
+        );
+        assert!(model.lines.iter().all(|line| line.block != Some(block)));
+        {
+            let state = model
+                .streams
+                .tool_executions
+                .get("exec-trim")
+                .expect("trimmed tool keeps revision identity");
+            assert!(state.trimmed);
+            assert_eq!(state.presentation.execution_id, "exec-trim");
+            assert_eq!(state.presentation.revision, 4);
+            assert_eq!(state.presentation.status, ToolPresentationStatus::Running);
+            assert!(state.presentation.content.is_none());
+            assert!(state.presentation.preview.is_none());
+            assert!(state.presentation.result_markdown.is_none());
+            assert!(state.result.is_none());
+            assert!(state.layout.borrow().is_none());
+        }
+
+        let stale = tool_presentation_snapshot(
+            &session,
+            "exec-trim",
+            "call-trim",
+            4,
+            ToolPresentationMode::Collapsible,
+            ToolPresentationStatus::Running,
+            Some("stale raw body"),
+        );
+        let mut stale = stale;
+        stale.result_markdown = Some("stale trimmed body".to_string());
+        assert!(!model.write_tool_presentation(Some(&session), &stale, true));
+        {
+            let state = model
+                .streams
+                .tool_executions
+                .get("exec-trim")
+                .expect("trimmed tool keeps revision identity");
+            assert!(state.trimmed);
+            assert_eq!(state.presentation.revision, 4);
+            assert!(state.presentation.content.is_none());
+            assert!(state.presentation.result_markdown.is_none());
+            assert!(state.result.is_none());
+        }
+        assert!(!transcript_text(&model, 80)
+            .iter()
+            .any(|row| row.contains("stale trimmed body")));
+
+        presentation.revision = 5;
+        presentation.status = ToolPresentationStatus::Succeeded;
+        presentation.content = Some("rehydrated raw".to_string());
+        presentation.preview = Some(rcode_protocol::ToolPreview {
+            title: "Working".to_string(),
+            message: "rehydrated preview".to_string(),
+            kind: ToolPreviewKind::Tool,
+            max_lines: 1,
+        });
+        presentation.result_markdown = Some("rehydrated body".to_string());
+        assert!(!model.write_tool_presentation(Some(&session), &presentation, true));
+        {
+            let state = model
+                .streams
+                .tool_executions
+                .get("exec-trim")
+                .expect("trimmed tool keeps revision identity");
+            assert!(state.trimmed);
+            assert_eq!(state.presentation.revision, 5);
+            assert_eq!(state.presentation.status, ToolPresentationStatus::Succeeded);
+            assert!(state.presentation.content.is_none());
+            assert!(state.presentation.preview.is_none());
+            assert!(state.presentation.result_markdown.is_none());
+            assert!(state.result.is_none());
+            assert!(state.layout.borrow().is_none());
+        }
+        assert!(model.lines.iter().all(|line| line.block != Some(block)));
+        let projected = transcript_text(&model, 80);
+        assert!(!projected.iter().any(|row| row.contains("rehydrated")));
+        assert!(!projected.iter().any(|row| row.contains("trimmed rendered body")));
+
+        presentation.revision = 6;
+        presentation.result_markdown = Some("too late trimmed body".to_string());
+        assert!(!model.write_tool_presentation(Some(&session), &presentation, true));
+        let state = model
+            .streams
+            .tool_executions
+            .get("exec-trim")
+            .expect("trimmed tool keeps revision identity");
+        assert_eq!(state.presentation.revision, 5);
+        assert!(state.presentation.result_markdown.is_none());
+        assert!(state.result.is_none());
+        assert!(!transcript_text(&model, 80)
+            .iter()
+            .any(|row| row.contains("too late trimmed body")));
+    }
+
+    #[test]
+    fn preview_invalidation_reuses_cached_tool_layouts_across_blocks_and_widths() {
+        let mut config = CliConfig::default();
+        config.show_tool_output = true;
+        let session = SessionId::new("tool-layout-cache");
+        let mut model = TuiModel::new(&config);
+        model.focus_session(Some(&session));
+        let mut first = tool_presentation_snapshot(
+            &session,
+            "exec-cache-first",
+            "call-cache-first",
+            1,
+            ToolPresentationMode::Collapsible,
+            ToolPresentationStatus::Succeeded,
+            None,
+        );
+        first.result_markdown = Some("first cached result".to_string());
+        assert!(model.write_tool_presentation(Some(&session), &first, true));
+        let _ = model.transcript_visual_lines(80);
+        assert_eq!(model.streams.tool_layout_render_count.get(), 1);
+
+        let mut second = tool_presentation_snapshot(
+            &session,
+            "exec-cache-second",
+            "call-cache-second",
+            0,
+            ToolPresentationMode::Collapsible,
+            ToolPresentationStatus::Running,
+            None,
+        );
+        second.preview = Some(rcode_protocol::ToolPreview {
+            title: "Planning".to_string(),
+            message: "step one".to_string(),
+            kind: ToolPreviewKind::Tool,
+            max_lines: 2,
+        });
+        assert!(model.write_tool_presentation(Some(&session), &second, true));
+        let _ = model.transcript_visual_lines(80);
+        assert_eq!(model.streams.tool_layout_render_count.get(), 2);
+
+        second.revision = 1;
+        second.preview = Some(rcode_protocol::ToolPreview {
+            title: "Planning".to_string(),
+            message: "step two".to_string(),
+            kind: ToolPreviewKind::Tool,
+            max_lines: 2,
+        });
+        assert!(model.write_tool_presentation(Some(&session), &second, true));
+        let _ = model.transcript_visual_lines(80);
+        assert_eq!(model.streams.tool_layout_render_count.get(), 3);
+        let _ = model.transcript_visual_lines(80);
+        assert_eq!(model.streams.tool_layout_render_count.get(), 3);
+
+        let _ = model.transcript_visual_lines(60);
+        assert_eq!(model.streams.tool_layout_render_count.get(), 5);
+        let _ = model.transcript_visual_lines(60);
+        assert_eq!(model.streams.tool_layout_render_count.get(), 5);
+
+        model.highlight = !model.highlight;
+        model.refresh_projection_highlight();
+        let _ = model.transcript_visual_lines(60);
+        assert_eq!(model.streams.tool_layout_render_count.get(), 7);
+        let _ = model.transcript_visual_lines(60);
+        assert_eq!(model.streams.tool_layout_render_count.get(), 7);
+    }
+
+    #[test]
+    fn long_title_framed_failure_keeps_explicit_status() {
+        let mut config = CliConfig::default();
+        config.show_tool_output = true;
+        let session = SessionId::new("tool-long-failure");
+        let mut model = TuiModel::new(&config);
+        model.focus_session(Some(&session));
+        let mut presentation = tool_presentation_snapshot(
+            &session,
+            "exec-long-failure",
+            "call-long-failure",
+            1,
+            ToolPresentationMode::Collapsible,
+            ToolPresentationStatus::Failed,
+            None,
+        );
+        presentation.title = "A very long failing tool title ".repeat(8);
+        presentation.result_markdown = Some("failure body".to_string());
+        assert!(model.write_tool_presentation(Some(&session), &presentation, true));
+        let projected = transcript_text(&model, 48);
+        let header = projected
+            .iter()
+            .find(|line| line.contains('┌'))
+            .expect("framed failure header");
+        assert!(header.contains("failed"), "{header}");
+        assert!(str_display_width(header) <= 48, "{header:?}");
+        assert!(projected.iter().any(|line| line.contains("failure body")));
+    }
+
+    #[test]
+    fn live_and_replayed_tool_markdown_frames_render_by_original_message_index() {
+        let mut config = CliConfig::default();
+        config.show_tool_output = true;
+        let session = SessionId::new("tool-replay-frame");
+        let replayed = tool_presentation_snapshot(
+            &session,
+            "execution-replay",
+            "call-replay",
+            1,
+            ToolPresentationMode::Collapsible,
+            ToolPresentationStatus::Succeeded,
+            Some("raw content hidden in transcript"),
+        );
+        let mut tool_message = rcode_protocol::DialogMessage {
+            role: rcode_protocol::Role::Tool,
+            content: "raw content hidden in transcript".to_string(),
+            tool_calls: Vec::new(),
+            tool_call_id: Some("call-replay".to_string()),
+            timestamp_ms: 2,
+            extra: serde_json::Map::new(),
+        };
+        replayed.write_metadata(&mut tool_message);
+        let mut tool_results = BTreeMap::new();
+        tool_results.insert(2, "**replayed** result body".to_string());
+        let root_input = root_anchor(
+            &session,
+            &AgentId::new("tool-agent"),
+            &TurnId::new("tool-turn"),
+            "tool-replay-record",
+            TurnDisplayAnchorKind::ExecutionInput,
+        );
+        let replay = SessionReplay {
+            root_messages: vec![
+                replay_message(rcode_protocol::Role::User, "prompt", Some(root_input)),
+                replay_message(rcode_protocol::Role::Assistant, "answer", None),
+                tool_message,
+            ],
+            child_replies: Vec::new(),
+            root_retries: Vec::new(),
+            tool_results,
+        };
+        let mut model = TuiModel::new(&config);
+        model.focus_session(Some(&session));
+        assert!(model.lines.is_empty());
+        let retained = model.seed_session_replay(&session, replay);
+        assert_eq!(retained, vec!["tool-replay-record"]);
+        let frame = render_transcript_buffer(&mut model, 60, 16);
+        let frame_text = (0..frame.area.height)
+            .map(|row| content_row_text(&frame, row))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(frame_text.contains("replayed result body"), "{frame_text}");
+        assert!(!frame_text.contains("raw content hidden in transcript"));
+        assert!(model.lines.iter().all(|line| {
+            !line.text.contains("replayed result body")
+                && !line.text.contains("raw content hidden")
+        }));
+
+        let mut live = TuiModel::new(&config);
+        live.focus_session(Some(&session));
+        let mut live_presentation = replayed.clone();
+        live_presentation.revision = 1;
+        live_presentation.status = ToolPresentationStatus::Running;
+        live_presentation.result_markdown = Some("**replayed** result body".to_string());
+        live_presentation.content = Some("raw content hidden in transcript".to_string());
+        assert!(live.write_tool_presentation(Some(&session), &live_presentation, true));
+        let live_frame = render_transcript_buffer(&mut live, 60, 16);
+        let live_text = (0..live_frame.area.height)
+            .map(|row| content_row_text(&live_frame, row))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(live_text.contains("replayed result body"), "{live_text}");
+        assert!(!live_text.contains("raw content hidden in transcript"));
+        let span_bold = live
+            .transcript_visual_lines(60)
+            .into_iter()
+            .flat_map(|line| line.spans)
+            .any(|span| {
+                span.content.contains("replayed")
+                    && span.style.add_modifier.contains(Modifier::BOLD)
+            });
+        assert!(span_bold, "live markdown result is highlighted as parsed Markdown");
+        let cached = model
+            .streams
+            .tool_executions
+            .get("execution-replay")
+            .and_then(|state| state.result.as_ref())
+            .expect("replayed result is cached");
+        assert!(cached.source.contains("result body"));
+        let mut terminal_refresh = replayed.clone();
+        terminal_refresh.revision = 2;
+        terminal_refresh.result_markdown = Some("**replayed** late body".to_string());
+        assert!(!model.write_tool_presentation(Some(&session), &terminal_refresh, true));
+        let after_terminal_refresh = transcript_text(&model, 60).join("\n");
+        assert!(after_terminal_refresh.contains("replayed result body"));
+        assert!(!after_terminal_refresh.contains("late body"));
+
+        let mut settled = live_presentation.clone();
+        settled.revision = 2;
+        settled.status = ToolPresentationStatus::Succeeded;
+        settled.result_markdown = Some("**replayed** updated body".to_string());
+        assert!(live.write_tool_presentation(Some(&session), &settled, true));
+        let cached = live
+            .streams
+            .tool_executions
+            .get("execution-replay")
+            .and_then(|state| state.result.as_ref())
+            .expect("updated result is cached");
+        assert!(cached.source.contains("updated body"));
+        let updated = transcript_text(&live, 60).join("\n");
+        assert!(updated.contains("updated body"));
+        assert!(!updated.contains("replayed result body"));
+        let mut late = settled.clone();
+        late.revision = 3;
+        late.result_markdown = Some("**replayed** too late".to_string());
+        assert!(!live.write_tool_presentation(Some(&session), &late, true));
+        let after_late = transcript_text(&live, 60).join("\n");
+        assert!(after_late.contains("updated body"));
+        assert!(!after_late.contains("too late"));
+    }
+
+    #[test]
+    fn failed_collapsible_tool_presentation_hides_raw_body_and_keeps_header() {
         let mut config = CliConfig::default();
         config.show_tool_output = true;
         let session = SessionId::new("tool-collapsible-failed");
@@ -14269,10 +14227,15 @@ mod tests {
         assert!(visible.contains("✗ Read file · read_file · failed"));
         assert!(!visible.contains("secret failed body"));
         assert!(!visible.contains("second line"));
+        assert!(model.lines.iter().all(|line| {
+            !line.text.contains("secret failed body") && !line.text.contains("second line")
+        }));
     }
 
     #[test]
     fn replay_and_live_tool_presentations_dedupe_by_execution_revision() {
+        let mut config = CliConfig::default();
+        config.show_tool_output = true;
         let session = SessionId::new("tool-replay");
         let replayed = tool_presentation_snapshot(
             &session,
@@ -14280,12 +14243,12 @@ mod tests {
             "call-replay",
             1,
             ToolPresentationMode::Stream,
-            ToolPresentationStatus::Succeeded,
-            Some("final live result"),
+            ToolPresentationStatus::Running,
+            Some("raw replay content"),
         );
         let mut message = rcode_protocol::DialogMessage {
             role: rcode_protocol::Role::Tool,
-            content: "final live result".to_string(),
+            content: "raw replay content".to_string(),
             tool_calls: Vec::new(),
             tool_call_id: Some("call-replay".to_string()),
             timestamp_ms: 1,
@@ -14310,17 +14273,28 @@ mod tests {
         };
         child_presentation.write_metadata(&mut child_message);
 
-        let mut model = TuiModel::new(&CliConfig::default());
+        let mut tool_results = BTreeMap::new();
+        tool_results.insert(0, "final live result".to_string());
+        let mut model = TuiModel::new(&config);
         model.focus_session(Some(&session));
-        model.seed_session_history(&session, &[message, child_message]);
+        model.seed_session_replay(
+            &session,
+            SessionReplay {
+                root_messages: vec![message, child_message],
+                child_replies: Vec::new(),
+                root_retries: Vec::new(),
+                tool_results,
+            },
+        );
         assert_eq!(
             transcript_text(&model, 80)
                 .iter()
-                .filter(|line| line.starts_with("✓ Read file"))
+                .filter(|line| line.contains("Read file · read_file"))
                 .count(),
             1
         );
-
+        assert!(transcript_text(&model, 80).join("\n").contains("final live result"));
+        assert!(!transcript_text(&model, 80).join("\n").contains("raw replay content"));
         assert!(!transcript_text(&model, 80).join("\n").contains("child-only body"));
 
         assert!(!model.write_tool_presentation(Some(&session), &replayed, true));
@@ -14329,12 +14303,40 @@ mod tests {
         assert!(!model.write_tool_presentation(Some(&session), &stale, true));
         let rows = transcript_text(&model, 80);
         let visible = rows.join("\n");
-        assert_eq!(rows.iter().filter(|line| line.starts_with("✓ Read file")).count(), 1);
+        assert_eq!(
+            rows.iter()
+                .filter(|line| line.contains("Read file · read_file"))
+                .count(),
+            1
+        );
         assert_eq!(
             rows.iter().filter(|line| line.contains("final live result")).count(),
             1
         );
         assert!(!visible.contains("stale duplicate"));
+        assert!(!visible.contains("raw replay content"));
+
+        let mut updated = replayed.clone();
+        updated.revision = 2;
+        updated.status = ToolPresentationStatus::Succeeded;
+        updated.result_markdown = Some("updated live result".to_string());
+        assert!(model.write_tool_presentation(Some(&session), &updated, true));
+        let updated_rows = transcript_text(&model, 80);
+        assert_eq!(
+            updated_rows
+                .iter()
+                .filter(|line| line.contains("updated live result"))
+                .count(),
+            1
+        );
+        assert!(!updated_rows.join("\n").contains("final live result"));
+        let mut late = updated.clone();
+        late.revision = 3;
+        late.result_markdown = Some("too late live result".to_string());
+        assert!(!model.write_tool_presentation(Some(&session), &late, true));
+        let after_late = transcript_text(&model, 80).join("\n");
+        assert!(after_late.contains("updated live result"));
+        assert!(!after_late.contains("too late"));
 
         assert!(!model.write_tool_presentation(Some(&session), &child_presentation, true));
         assert!(!transcript_text(&model, 80).join("\n").contains("child-only body"));
@@ -15519,16 +15521,14 @@ mod tests {
             Some(&session), &turn, OutputKind::Content, "```rust\nlet message = \"", true,
         );
         let block = model.streams.answers.get(&answer_key).unwrap().block;
-        let flood_presentation = tool_presentation_snapshot(
-            &session,
-            "code-flood",
-            "code-flood-call",
-            1,
-            ToolPresentationMode::Inline,
-            ToolPresentationStatus::Running,
-            Some(&flood_content),
+        let flood_turn = TurnId::new("code-flood-turn");
+        model.push_turn_for_session(
+            Some(&session),
+            &flood_turn,
+            OutputKind::Content,
+            &flood_content,
+            false,
         );
-        assert!(model.write_tool_presentation(Some(&session), &flood_presentation, true));
         assert!(model.lines.iter().all(|line| line.block != Some(block)));
         assert!(model.streams.answers.get(&answer_key).unwrap().carry.has_pending_code());
 
@@ -15604,16 +15604,14 @@ mod tests {
         let discarded_block = model.streams.answers.get(&discarded_key).unwrap().block;
         let blocks = [generic_block, replaced_block, finished_block, thinking_block];
 
-        let flood_presentation = tool_presentation_snapshot(
-            &session,
-            "carry-flood",
-            "carry-flood-call",
-            1,
-            ToolPresentationMode::Inline,
-            ToolPresentationStatus::Running,
-            Some(&flood_content),
+        let flood_turn = TurnId::new("carry-flood-turn");
+        model.push_turn_for_session(
+            Some(&session),
+            &flood_turn,
+            OutputKind::Content,
+            &flood_content,
+            false,
         );
-        assert!(model.write_tool_presentation(Some(&session), &flood_presentation, true));
         assert!(model.lines.iter().all(|line| !blocks.contains(&line.block.unwrap_or(0))));
         assert!(model.streams.answers.get(&discarded_key).unwrap().carry.has_pending_code());
         model.finish_turn_stream_for_session(Some(&session), &discarded);
@@ -15692,6 +15690,8 @@ mod tests {
             extra: serde_json::Map::new(),
         };
         durable_shared.write_metadata(&mut durable_tool_message);
+        let mut tool_results = BTreeMap::new();
+        tool_results.insert(2, "stale durable result".to_string());
         let replay = SessionReplay {
             root_messages: vec![
                 replay_message(
@@ -15708,19 +15708,22 @@ mod tests {
             ],
             child_replies: Vec::new(),
             root_retries: Vec::new(),
+            tool_results,
         };
         let mut live_shared = durable_shared.clone();
         live_shared.revision = 2;
-        live_shared.content = Some("fresh live result".to_string());
-        let live_only = tool_presentation_snapshot(
+        live_shared.content = Some("raw fresh live content".to_string());
+        live_shared.result_markdown = Some("fresh live result".to_string());
+        let mut live_only = tool_presentation_snapshot(
             &session_id,
             "execution-live",
             "call-live",
             1,
             ToolPresentationMode::Inline,
             ToolPresentationStatus::Succeeded,
-            Some("live only result"),
+            Some("raw live only content"),
         );
+        live_only.result_markdown = Some("live only result".to_string());
         let answer_agent = AgentId::new("first-focus-answer-agent");
         let answer_turn = TurnId::new("first-focus-answer-turn");
         let parked_origin = answer_origin(&session_id, &answer_agent, &answer_turn, scope_id());
@@ -15759,12 +15762,15 @@ mod tests {
         );
         assert!(!source
             .iter()
-            .any(|line| line.contains("stale durable result")));
+            .any(|line| line.contains("stale durable result")
+                || line.contains("raw fresh live content")
+                || line.contains("raw live only content")));
 
         let mut completed_shared = live_shared.clone();
         completed_shared.revision = 3;
         completed_shared.status = ToolPresentationStatus::Succeeded;
-        completed_shared.content = Some("completed live result".to_string());
+        completed_shared.content = Some("raw completed live content".to_string());
+        completed_shared.result_markdown = Some("completed live result".to_string());
         assert!(model.write_tool_presentation(Some(&session_id), &completed_shared, true));
         let updated = transcript_text(&model, 80);
         assert_eq!(
@@ -15791,7 +15797,8 @@ mod tests {
             .any(|line| line.contains("fresh live result")));
         assert!(!updated
             .iter()
-            .any(|line| line.contains("stale durable result")));
+            .any(|line| line.contains("stale durable result")
+                || line.contains("raw completed live content")));
 
         assert_eq!(model.transcript_generation, parked_generation);
         let parked_line = model
@@ -15826,15 +15833,16 @@ mod tests {
         let mut model = TuiModel::new(&CliConfig::default());
         let session = SessionId::new("parked-tool-session");
         let other_session = SessionId::new("other-tool-session");
-        let presentation = tool_presentation_snapshot(
+        let mut presentation = tool_presentation_snapshot(
             &session,
             "execution-parked",
             "call-parked",
             1,
             ToolPresentationMode::Inline,
             ToolPresentationStatus::Succeeded,
-            Some("parked session output"),
+            Some("raw parked content stays hidden"),
         );
+        presentation.result_markdown = Some("parked session output".to_string());
 
         assert!(model.write_tool_presentation(Some(&session), &presentation, true));
         assert!(model.lines.is_empty());
@@ -15842,8 +15850,9 @@ mod tests {
         assert!(!transcript_text(&model, 80).join("\n").contains("parked session output"));
         model.focus_session(Some(&session));
         let visible = transcript_text(&model, 80).join("\n");
-        assert!(visible.contains("✓ Read file · read_file · succeeded"));
+        assert!(visible.contains("Read file · read_file · succeeded"));
         assert!(visible.contains("parked session output"));
+        assert!(!visible.contains("raw parked content stays hidden"));
     }
 
 

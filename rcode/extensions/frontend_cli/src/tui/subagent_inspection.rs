@@ -463,7 +463,7 @@ fn seed_inspected_history(
             transcript.highlight,
         );
     }
-    let trimmed = trim_transcript_lines(&mut transcript.lines, &transcript.streams, None);
+    let trimmed = trim_transcript_lines(&mut transcript.lines, &mut transcript.streams, None);
     apply_trim(
         &mut transcript.lines,
         &mut transcript.streams,
@@ -507,7 +507,6 @@ fn append_inspected_message(
         anchor,
         transcript.highlight,
         None,
-        transcript.show_tool_output,
         false,
         &transcript.turn_footer,
     );
@@ -522,10 +521,9 @@ fn append_inspected_tool_presentation(
         &mut transcript.lines,
         &mut transcript.streams,
         presentation,
-        transcript.show_tool_output,
-        true,
         false,
         live,
+        transcript.highlight,
         &transcript.turn_footer,
     );
     if merged {
@@ -633,10 +631,21 @@ fn remap_reading(previous: &TuiModel, replacement: &TuiModel) -> TranscriptReadi
     let TranscriptReading::Manual(anchor) = previous.reading else {
         return TranscriptReading::FollowTail;
     };
-    let Some(source_index) = previous.lines.iter().position(|line| {
+    if let Some(anchor) = remap_tool_reading(previous, replacement, anchor) {
+        return TranscriptReading::Manual(anchor);
+    }
+    let source_index = match previous.lines.iter().position(|line| {
         line.block == Some(anchor.block) && line.source_line == anchor.source_line
-    }) else {
-        return TranscriptReading::FollowTail;
+    }) {
+        Some(index) => index,
+        None => match previous
+            .lines
+            .iter()
+            .position(|line| line.block == Some(anchor.block))
+        {
+            Some(index) => index,
+            None => return TranscriptReading::FollowTail,
+        },
     };
     let source = &previous.lines[source_index];
     let source_anchor = answer_anchor(&previous.streams, source);
@@ -673,6 +682,42 @@ fn remap_reading(previous: &TuiModel, replacement: &TuiModel) -> TranscriptReadi
     }
     clamped_anchor(replacement, source_index)
         .map_or(TranscriptReading::FollowTail, TranscriptReading::Manual)
+}
+
+fn remap_tool_reading(
+    previous: &TuiModel,
+    replacement: &TuiModel,
+    anchor: TranscriptAnchor,
+) -> Option<TranscriptAnchor> {
+    let execution_id = previous
+        .streams
+        .tool_executions
+        .iter()
+        .find_map(|(execution_id, state)| {
+            (state.block == anchor.block).then_some(execution_id)
+        })?;
+    let state = replacement.streams.tool_executions.get(execution_id)?;
+    let has_visible_body = replacement.show_tool_output
+        && (state.result.is_some()
+            || state
+                .presentation
+                .preview
+                .as_ref()
+                .is_some_and(|preview| {
+                    replacement.show_thinking || preview.kind != ToolPreviewKind::Thinking
+                }));
+    if anchor.source_line > 0 && !has_visible_body {
+        return Some(TranscriptAnchor {
+            block: state.block,
+            source_line: 0,
+            visual_row: 0,
+        });
+    }
+    Some(TranscriptAnchor {
+        block: state.block,
+        source_line: anchor.source_line,
+        visual_row: anchor.visual_row,
+    })
 }
 
 fn answer_anchor<'a>(

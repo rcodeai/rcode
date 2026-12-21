@@ -3250,7 +3250,7 @@ fn child_display_dtos_are_safe_and_roundtrip() {
         truncated: false,
     };
     assert_roundtrip(summary);
-    assert_roundtrip(view);
+    assert_roundtrip(view.clone());
 
     let encoded_completion = serde_json::to_value(SubagentActivity::ToolCompleted {
         call_id: "call-1".to_string(),
@@ -3451,6 +3451,13 @@ fn child_tool_activity_presentation_roundtrips_and_borrowed_events_expose_snapsh
     presentation.status = ToolPresentationStatus::Succeeded;
     presentation.revision = 1;
     presentation.content = Some("activity-body".to_string());
+    presentation.preview = Some(ToolPreview {
+        title: "Read file".to_string(),
+        message: "following the latest output".to_string(),
+        max_lines: 4,
+        kind: ToolPreviewKind::Tool,
+    });
+    presentation.result_markdown = Some("**rendered result**".to_string());
     let started = ToolCallStartedEvent {
         session_id: SessionId::new("session-presentation"),
         agent_id: AgentId::new("agent-root"),
@@ -3552,6 +3559,19 @@ fn child_tool_activity_presentation_roundtrips_and_borrowed_events_expose_snapsh
     for activity in activities {
         let encoded = serde_json::to_value(&activity).expect("serialize presented activity");
         assert!(encoded["data"].get("presentation").is_some());
+        assert_eq!(
+            encoded["data"]["presentation"]["preview"],
+            json!({
+                "title": "Read file",
+                "message": "following the latest output",
+                "max_lines": 4,
+                "kind": "tool"
+            })
+        );
+        assert_eq!(
+            encoded["data"]["presentation"]["result_markdown"],
+            json!("**rendered result**")
+        );
         assert_roundtrip(activity);
     }
 }

@@ -5,7 +5,7 @@
 use crate::surface::OutputKind;
 use rcode_protocol::{
     SessionId, ToolPresentation, ToolPresentationDetail, ToolPresentationMode,
-    ToolPresentationStatus, ToolReference, TOOL_PRESENTATION_LIVE_PREVIEW_MAX_BYTES,
+    ToolPresentationStatus, ToolReference,
 };
 use std::collections::HashMap;
 
@@ -143,27 +143,6 @@ pub(crate) fn tool_reference_ids(presentation: &ToolPresentation) -> Vec<String>
         .collect()
 }
 
-pub(crate) fn stream_preview_content(content: &str) -> (&str, bool) {
-    if content.len() <= TOOL_PRESENTATION_LIVE_PREVIEW_MAX_BYTES {
-        return (content, false);
-    }
-    let mut start = content.len() - TOOL_PRESENTATION_LIVE_PREVIEW_MAX_BYTES;
-    while start < content.len() && !content.is_char_boundary(start) {
-        start += 1;
-    }
-    (&content[start..], start > 0)
-}
-
-fn tool_preview_for_mode(presentation: &ToolPresentation) -> Option<String> {
-    let content = presentation.content.as_deref().filter(|content| !content.is_empty())?;
-    let text = match presentation.mode {
-        ToolPresentationMode::Inline => content,
-        ToolPresentationMode::Stream => stream_preview_content(content).0,
-        ToolPresentationMode::Collapsible | ToolPresentationMode::Reference => return None,
-    };
-    (!text.is_empty()).then(|| text.to_string())
-}
-
 pub(crate) fn plain_tool_presentation(
     presentation: &ToolPresentation,
     show_tool_output: bool,
@@ -173,7 +152,7 @@ pub(crate) fn plain_tool_presentation(
 
 fn plain_tool_presentation_for(
     presentation: &ToolPresentation,
-    show_tool_output: bool,
+    _show_tool_output: bool,
     require_root: bool,
 ) -> Option<(OutputKind, String)> {
     if require_root && !presentation.is_root {
@@ -201,39 +180,6 @@ fn plain_tool_presentation_for(
     } else {
         OutputKind::Content
     };
-    if show_tool_output && presentation.mode != ToolPresentationMode::Reference {
-        if let Some(content) = presentation.content.as_deref().filter(|content| !content.is_empty())
-        {
-            if presentation.status == ToolPresentationStatus::Failed {
-                if presentation.mode != ToolPresentationMode::Collapsible {
-                    let snippet = truncate_chars(
-                        &single_line_display_text(content).unwrap_or_default(),
-                        200,
-                    );
-                    if !snippet.is_empty() {
-                        line.push_str(": ");
-                        line.push_str(&snippet);
-                    }
-                }
-            } else if presentation.status != ToolPresentationStatus::Running {
-                if let Some(preview) = tool_preview_for_mode(presentation) {
-                    let snippet = truncate_chars(&preview, 400);
-                    if !snippet.is_empty() {
-                        line.push('\n');
-                        line.push_str(&snippet);
-                    }
-                }
-            }
-        }
-    }
-    if presentation.mode == ToolPresentationMode::Reference {
-        for child in tool_reference_ids(presentation) {
-            line.push_str("\n  child ");
-            line.push_str(&child);
-            line.push_str(" · inspect with /subagent ");
-            line.push_str(&child);
-        }
-    }
     Some((kind, line))
 }
 
@@ -304,6 +250,21 @@ pub(crate) fn tool_detail_lines(detail: &ToolPresentationDetail) -> Vec<String> 
         && presentation.mode != ToolPresentationMode::Reference
     {
         lines.push("truncated: yes".to_string());
+    }
+    if let Some(preview) = presentation.preview.as_ref() {
+        if let Some(title) = single_line_display_text(&preview.title) {
+            lines.push(format!("preview: {title}"));
+        }
+        if !preview.message.is_empty() {
+            lines.push(format!("preview message:\n{}", preview.message));
+        }
+    }
+    if let Some(markdown) = presentation
+        .result_markdown
+        .as_deref()
+        .filter(|markdown| !markdown.is_empty())
+    {
+        lines.push(format!("result markdown:\n{markdown}"));
     }
     let references = tool_reference_ids(presentation);
     if presentation.mode == ToolPresentationMode::Reference {
@@ -639,7 +600,8 @@ mod tests {
     use rcode_protocol::{
         AgentId, ContextMode, Role, SessionId, SubagentActivity, SubagentMessage,
         SubagentSummary, SubagentView, ToolPresentation, ToolPresentationDetail,
-        ToolPresentationMode, ToolPresentationStatus, ToolReference, TurnId,
+        ToolPresentationMode, ToolPresentationStatus, ToolPreview, ToolPreviewKind,
+        ToolReference, TurnId,
     };
 
     fn test_presentation(
@@ -669,6 +631,8 @@ mod tests {
             content: Some(content.to_string()),
             duration_ms: Some(4),
             turn_interval: None,
+            preview: None,
+            result_markdown: None,
         }
     }
 
@@ -783,7 +747,7 @@ mod tests {
     }
 
     #[test]
-    fn plain_tool_presentation_hides_failed_collapsible_and_reference_bodies() {
+    fn plain_tool_presentation_omits_raw_bodies_previews_and_inline_child_ids() {
         let mut failed_collapsible = test_presentation(
             "exec-fail-collapsible",
             ToolPresentationMode::Collapsible,
@@ -799,7 +763,7 @@ mod tests {
         assert!(text.contains("[tool] Shell error · permission denied"), "{text}");
         assert!(!text.contains("collapsible secret body"), "{text}");
 
-        let failed_inline = test_presentation(
+        let mut failed_inline = test_presentation(
             "exec-fail-inline",
             ToolPresentationMode::Inline,
             ToolPresentationStatus::Failed,
@@ -807,9 +771,36 @@ mod tests {
             "inline failure detail",
             true,
         );
+        failed_inline.summary = "inline failure summary".to_string();
         let (_, text) = plain_tool_presentation(&failed_inline, true)
             .expect("root failed inline presentation renders");
-        assert!(text.contains("inline failure detail"), "{text}");
+        assert!(
+            text.contains("[tool] Shell error · inline failure summary"),
+            "{text}"
+        );
+        assert!(!text.contains("inline failure detail"), "{text}");
+
+        let mut succeeded_inline = test_presentation(
+            "exec-inline",
+            ToolPresentationMode::Inline,
+            ToolPresentationStatus::Succeeded,
+            1,
+            "raw inline detail",
+            true,
+        );
+        succeeded_inline.preview = Some(ToolPreview {
+            title: "Status".to_string(),
+            message: "live preview body".to_string(),
+            max_lines: 3,
+            kind: ToolPreviewKind::Tool,
+        });
+        succeeded_inline.result_markdown = Some("**result frame body**".to_string());
+        let (_, text) = plain_tool_presentation(&succeeded_inline, true)
+            .expect("root succeeded inline presentation renders");
+        assert!(text.contains("[tool] Shell ok (4 ms)"), "{text}");
+        for leaked in ["raw inline detail", "live preview body", "result frame body"] {
+            assert!(!text.contains(leaked), "{leaked} leaked into: {text}");
+        }
 
         let mut reference = test_presentation(
             "exec-reference",
@@ -826,10 +817,9 @@ mod tests {
         }];
         let (_, text) = plain_tool_presentation(&reference, true)
             .expect("root reference presentation renders");
-        assert!(
-            text.contains("  child child-2 · inspect with /subagent child-2"),
-            "{text}"
-        );
+        assert!(text.contains("[tool] Subagent ok (4 ms)"), "{text}");
+        assert!(!text.contains("child-2"), "{text}");
+        assert!(!text.contains("inspect with /subagent"), "{text}");
         assert!(!text.contains("presentation bridge body"), "{text}");
 
         let child_scoped = test_presentation(
@@ -882,7 +872,7 @@ mod tests {
             "starting preview",
             false,
         );
-        let chunk = test_presentation(
+        let mut chunk = test_presentation(
             "exec-live",
             ToolPresentationMode::Inline,
             ToolPresentationStatus::Running,
@@ -890,7 +880,13 @@ mod tests {
             "PARTIAL BRIDGE BODY",
             false,
         );
-        let completed = test_presentation(
+        chunk.preview = Some(ToolPreview {
+            title: "Live".to_string(),
+            message: "PREVIEW LEAK BODY".to_string(),
+            max_lines: 2,
+            kind: ToolPreviewKind::Tool,
+        });
+        let mut completed = test_presentation(
             "exec-live",
             ToolPresentationMode::Inline,
             ToolPresentationStatus::Succeeded,
@@ -898,6 +894,8 @@ mod tests {
             "final body",
             false,
         );
+        completed.summary = "completed summary".to_string();
+        completed.result_markdown = Some("**RESULT FRAME LEAK**".to_string());
         let view = SubagentView {
             summary: test_summary(),
             messages: vec![
@@ -948,17 +946,23 @@ mod tests {
         let output = plain_subagent_view(&view, false, true);
         assert!(output.contains("assistant: working"), "{output}");
         assert!(
-            output.contains("  child child-2 · inspect with /subagent child-2"),
-            "{output}"
+            !output.contains("child-2"),
+            "transcript tool rows never render inline child IDs: {output}"
+        );
+        assert!(
+            !output.contains("inspect with /subagent"),
+            "transcript tool rows never render inline child IDs: {output}"
         );
         assert_eq!(output.matches("[tool] Shell started").count(), 1, "{output}");
         assert_eq!(
-            output.matches("[tool] Shell ok (4 ms)").count(),
+            output
+                .matches("[tool] Shell ok (4 ms) · completed summary")
+                .count(),
             1,
             "{output}"
         );
+        assert!(output.contains("[tool] Subagent ok (4 ms)"), "{output}");
         assert!(output.contains("[tool] tool ok"), "{output}");
-        assert!(output.contains("final body"), "{output}");
         for leaked in [
             "BRIDGE LEAK BODY",
             "PRESENTATION BRIDGE BODY",
@@ -966,17 +970,20 @@ mod tests {
             "RAW CHUNK LEAK",
             "raw completion bridge",
             "LEGACY RAW BODY",
+            "final body",
+            "PREVIEW LEAK BODY",
+            "RESULT FRAME LEAK",
         ] {
             assert!(!output.contains(leaked), "{leaked} leaked into: {output}");
         }
 
         let hidden = plain_subagent_view(&view, false, false);
         assert!(hidden.contains("[tool] Shell started"), "{hidden}");
-        assert!(hidden.contains("[tool] Shell ok (4 ms)"), "{hidden}");
-        assert!(!hidden.contains("final body"), "{hidden}");
         assert!(
-            hidden.contains("  child child-2 · inspect with /subagent child-2"),
+            hidden.contains("[tool] Shell ok (4 ms) · completed summary"),
             "{hidden}"
         );
+        assert!(!hidden.contains("final body"), "{hidden}");
+        assert!(!hidden.contains("child-2"), "{hidden}");
     }
 }

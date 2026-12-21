@@ -34,6 +34,7 @@ struct BatchIdentity {
 enum BatchOutcome {
     PreDispatch,
     Dispatched,
+    Recording,
     Known,
     Unknown,
     Invalid,
@@ -860,44 +861,67 @@ impl ToolBatch {
                 "tool results are not aligned with the enrolled tool batch".to_string(),
             ));
         }
-        let mut state = lock_or_recover(&self.entry.state);
-        if state.failure.is_some()
-            || !matches!(
-                state.outcome,
-                BatchOutcome::PreDispatch | BatchOutcome::Dispatched
-            )
+        if self
+            .entry
+            .calls
+            .iter()
+            .zip(results)
+            .any(|(call, result)| result.call_id != call.id || result.name != call.name)
         {
             return Err(CoreError::Config(
-                "tool batch no longer accepts validated results".to_string(),
+                "tool results are not aligned with the enrolled tool batch".to_string(),
             ));
         }
+        {
+            let mut state = lock_or_recover(&self.entry.state);
+            if state.failure.is_some()
+                || !matches!(
+                    state.outcome,
+                    BatchOutcome::PreDispatch | BatchOutcome::Dispatched
+                )
+            {
+                return Err(CoreError::Config(
+                    "tool batch no longer accepts validated results".to_string(),
+                ));
+            }
+            state.outcome = BatchOutcome::Recording;
+        }
         let mut pending = Vec::with_capacity(results.len());
+        let mut writes = Vec::with_capacity(results.len());
         for (result, owner) in results.iter().zip(&self.entry.presentations) {
+            if !record_metrics {
+                owner.handle().discard_extra();
+            }
             let sealed = crate::tool_presentation::seal_invocation(
                 owner,
                 crate::tool_presentation::status_for_result(result),
                 Some(result),
             );
             let mut message = DialogMessage::tool_result(result, now_ms());
-            crate::tool_presentation::write_presentation_metadata(
-                owner,
-                sealed.as_ref(),
-                &mut message,
-            );
+            owner.write_metadata(&mut message);
             if let Some(snapshot) = sealed {
+                crate::child_display::apply_settled_presentation(
+                    &self.entry.scope,
+                    &snapshot,
+                );
                 pending.push(snapshot);
             }
-            state.writes.push_back(append_owned(
+            writes.push(append_owned(
                 Arc::clone(lease),
                 self.entry.identity.agent_id.clone(),
                 message,
             ));
         }
-        state.outcome = BatchOutcome::Known;
-        state.pending_presentations.extend(pending);
-        let observe = record_metrics && !state.metrics_observed;
-        state.metrics_observed |= record_metrics;
-        drop(state);
+        let observe;
+        {
+            let mut state = lock_or_recover(&self.entry.state);
+            state.outcome = BatchOutcome::Known;
+            state.writes.extend(writes);
+            state.pending_presentations.extend(pending);
+            observe = record_metrics && !state.metrics_observed;
+            state.metrics_observed |= record_metrics;
+        }
+        self.entry.wakeup.notify_waiters();
         if observe {
             execution_metrics.observe_tools(results);
         }
@@ -928,6 +952,10 @@ impl ToolBatch {
         }
         self.registry.remove(&self.entry);
         for snapshot in snapshots {
+            crate::child_display::apply_settled_presentation(
+                &self.entry.scope,
+                &snapshot,
+            );
             crate::tool_presentation::publish_completed(&self.entry.scope, snapshot).await;
         }
     }
@@ -1030,6 +1058,7 @@ async fn publish_interrupted_presentations(entry: &Arc<ToolBatchEntry>) {
         }
     }
     for presentation in presentations {
+        crate::child_display::apply_settled_presentation(&entry.scope, &presentation);
         crate::tool_presentation::publish_completed(&entry.scope, presentation).await;
     }
 }
@@ -1053,92 +1082,112 @@ async fn drive_entry(
         }
         let next = {
             let mut state = lock_or_recover(&entry.state);
-            if let Some(message) = &state.failure {
-                return Err(previous_write_error(message));
-            }
-            if !state.writes.is_empty() {
-                continue;
-            }
-            match state.outcome {
-                BatchOutcome::PreDispatch if settle_unresolved => {
-                    state.outcome = BatchOutcome::Known;
-                    for (call, owner) in entry.calls.iter().zip(&entry.presentations) {
-                        let result = ToolCallResult {
-                            call_id: call.id.clone(),
-                            name: call.name.clone(),
-                            output: "tool call was not dispatched".to_string(),
-                            is_error: true,
-                            truncated: false,
-                        };
-                        let sealed = crate::tool_presentation::seal_invocation(
-                            owner,
-                            ToolPresentationStatus::Failed,
-                            Some(&result),
-                        );
-                        let mut message = DialogMessage::tool_result(&result, now_ms());
-                        crate::tool_presentation::write_presentation_metadata(
-                            owner,
-                            sealed.as_ref(),
-                            &mut message,
-                        );
-                        if let Some(snapshot) = sealed {
-                            state.pending_presentations.push_back(snapshot);
-                        }
-                        state.writes.push_back(append_owned(
-                            Arc::clone(&entry.lease),
-                            entry.identity.agent_id.clone(),
-                            message,
-                        ));
+            if state.outcome == BatchOutcome::Recording {
+                DriveNext::WaitRecording
+            } else {
+                if let Some(message) = &state.failure {
+                    return Err(previous_write_error(message));
+                }
+                if !state.writes.is_empty() {
+                    continue;
+                }
+                match state.outcome {
+                    BatchOutcome::PreDispatch if settle_unresolved => {
+                        state.outcome = BatchOutcome::Recording;
+                        DriveNext::SealUndispatched
                     }
-                    DriveNext::Continue
-                }
-                BatchOutcome::Dispatched if settle_unresolved => {
-                    state.outcome = BatchOutcome::Unknown;
-                    for (call, owner) in entry.calls.iter().zip(&entry.presentations) {
-                        let sealed = crate::tool_presentation::seal_invocation(
-                            owner,
-                            ToolPresentationStatus::OutcomeUnknown,
-                            None,
-                        );
-                        let mut marker =
-                            DialogMessage::tool_outcome_unknown(call.id.clone(), now_ms());
-                        crate::tool_presentation::write_presentation_metadata(
-                            owner,
-                            sealed.as_ref(),
-                            &mut marker,
-                        );
-                        if let Some(snapshot) = sealed {
-                            state.pending_presentations.push_back(snapshot);
+                    BatchOutcome::Dispatched if settle_unresolved => {
+                        state.outcome = BatchOutcome::Unknown;
+                        for (call, owner) in entry.calls.iter().zip(&entry.presentations) {
+                            let sealed = crate::tool_presentation::seal_invocation(
+                                owner,
+                                ToolPresentationStatus::OutcomeUnknown,
+                                None,
+                            );
+                            let mut marker =
+                                DialogMessage::tool_outcome_unknown(call.id.clone(), now_ms());
+                            owner.write_metadata(&mut marker);
+                            if let Some(snapshot) = sealed {
+                                crate::child_display::apply_settled_presentation(
+                                    &entry.scope,
+                                    &snapshot,
+                                );
+                                state.pending_presentations.push_back(snapshot);
+                            }
+                            state.writes.push_back(append_owned(
+                                Arc::clone(&entry.lease),
+                                entry.identity.agent_id.clone(),
+                                marker,
+                            ));
                         }
-                        state.writes.push_back(append_owned(
-                            Arc::clone(&entry.lease),
-                            entry.identity.agent_id.clone(),
-                            marker,
-                        ));
+                        DriveNext::Continue
                     }
-                    DriveNext::Continue
+                    BatchOutcome::Known if finish_known || settle_unresolved => {
+                        state.outcome = BatchOutcome::Complete;
+                        DriveNext::Complete
+                    }
+                    BatchOutcome::Unknown if settle_unresolved => {
+                        state.outcome = BatchOutcome::Complete;
+                        DriveNext::Complete
+                    }
+                    BatchOutcome::Invalid => {
+                        state.outcome = BatchOutcome::Complete;
+                        DriveNext::Return
+                    }
+                    BatchOutcome::Complete => {
+                        state.outcome = BatchOutcome::Complete;
+                        DriveNext::Complete
+                    }
+                    _ => DriveNext::Return,
                 }
-                BatchOutcome::Known if finish_known || settle_unresolved => {
-                    state.outcome = BatchOutcome::Complete;
-                    DriveNext::Complete
-                }
-                BatchOutcome::Unknown if settle_unresolved => {
-                    state.outcome = BatchOutcome::Complete;
-                    DriveNext::Complete
-                }
-                BatchOutcome::Invalid => {
-                    state.outcome = BatchOutcome::Complete;
-                    DriveNext::Return
-                }
-                BatchOutcome::Complete => {
-                    state.outcome = BatchOutcome::Complete;
-                    DriveNext::Complete
-                }
-                _ => DriveNext::Return,
             }
         };
         match next {
             DriveNext::Continue => continue,
+            DriveNext::WaitRecording => {
+                wait_while_recording(entry).await;
+                continue;
+            }
+            DriveNext::SealUndispatched => {
+                let mut pending = Vec::with_capacity(entry.calls.len());
+                let mut writes = Vec::with_capacity(entry.calls.len());
+                for (call, owner) in entry.calls.iter().zip(&entry.presentations) {
+                    let result = ToolCallResult {
+                        call_id: call.id.clone(),
+                        name: call.name.clone(),
+                        output: "tool call was not dispatched".to_string(),
+                        is_error: true,
+                        truncated: false,
+                    };
+                    owner.handle().discard_extra();
+                    let sealed = crate::tool_presentation::seal_invocation(
+                        owner,
+                        ToolPresentationStatus::Failed,
+                        Some(&result),
+                    );
+                    let mut message = DialogMessage::tool_result(&result, now_ms());
+                    owner.write_metadata(&mut message);
+                    if let Some(snapshot) = sealed {
+                        crate::child_display::apply_settled_presentation(
+                            &entry.scope,
+                            &snapshot,
+                        );
+                        pending.push(snapshot);
+                    }
+                    writes.push(append_owned(
+                        Arc::clone(&entry.lease),
+                        entry.identity.agent_id.clone(),
+                        message,
+                    ));
+                }
+                let mut state = lock_or_recover(&entry.state);
+                state.outcome = BatchOutcome::Known;
+                state.pending_presentations.extend(pending);
+                state.writes.extend(writes);
+                drop(state);
+                entry.wakeup.notify_waiters();
+                continue;
+            }
             DriveNext::Complete => {
                 publish_completed_batch(entry).await;
                 return Ok(());
@@ -1148,8 +1197,22 @@ async fn drive_entry(
     }
 }
 
+async fn wait_while_recording(entry: &ToolBatchEntry) {
+    loop {
+        let notified = entry.wakeup.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if lock_or_recover(&entry.state).outcome != BatchOutcome::Recording {
+            return;
+        }
+        notified.await;
+    }
+}
+
 enum DriveNext {
     Continue,
+    WaitRecording,
+    SealUndispatched,
     Complete,
     Return,
 }

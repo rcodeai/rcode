@@ -2601,9 +2601,68 @@ fn tool_presentation(
         content: content.map(str::to_string),
         duration_ms: None,
         turn_interval: None,
+        preview: None,
+        result_markdown: None,
     }
 }
 
+
+fn tool_preview(
+    title: &str,
+    message: &str,
+    max_lines: u16,
+    kind: rcode_protocol::ToolPreviewKind,
+) -> rcode_protocol::ToolPreview {
+    rcode_protocol::ToolPreview {
+        title: title.to_string(),
+        message: message.to_string(),
+        max_lines,
+        kind,
+    }
+}
+
+fn child_tool_presentation(
+    child_id: &rcode_protocol::AgentId,
+    session_id: &rcode_protocol::SessionId,
+    execution_id: &str,
+    title: &str,
+) -> ToolPresentation {
+    let mut presentation = tool_presentation(
+        execution_id,
+        title,
+        ToolPresentationMode::Collapsible,
+        ToolPresentationStatus::Running,
+        "running",
+        Vec::new(),
+        None,
+    );
+    presentation.session_id = session_id.clone();
+    presentation.agent_id = child_id.clone();
+    presentation.turn_id = rcode_protocol::TurnId::new("child-preview-turn");
+    presentation.name = "search".to_string();
+    presentation.is_root = false;
+    presentation.parent_execution_id = Some("root-execution".to_string());
+    presentation
+}
+
+fn inspector_transcript_lines(surface: &TuiSurface<TestBackend>) -> Vec<String> {
+    surface
+        .model
+        .subagent_inspection
+        .as_ref()
+        .expect("child inspector is open")
+        .transcript
+        .transcript_visual_lines(80)
+        .into_iter()
+        .map(|line| {
+            line.spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect::<String>()
+        })
+        .filter(|line| !line.is_empty())
+        .collect()
+}
 
 #[tokio::test]
 async fn cli_api_06_subagent_completion_tracks_live_children_and_preserves_bare_input() {
@@ -3942,13 +4001,28 @@ async fn cli_api_10_child_inspector_shows_typed_references_without_bridge_conten
         .expect("child A inspector is open")
         .transcript;
     let lines = &transcript.lines;
+    assert!(
+        lines.iter().all(|line| !line.text.contains("child-referenced")
+            && !line.text.contains("child:")),
+        "replay and live tool rows never render an inline child ID"
+    );
+    let linked = transcript
+        .streams
+        .tool_executions
+        .values()
+        .filter(|state| {
+            state.presentation.references.iter().any(|reference| {
+                matches!(
+                    reference,
+                    rcode_protocol::ToolReference::Subagent { child_agent_id }
+                        if child_agent_id == &child_b
+                )
+            })
+        })
+        .count();
     assert_eq!(
-        lines
-            .iter()
-            .filter(|line| line.text == "  child: child-referenced")
-            .count(),
-        2,
-        "both the settled and completed live references retain the typed child link"
+        linked, 2,
+        "the settled replay and completed live rows retain explicit typed links"
     );
     let live_rows = lines
         .iter()
@@ -3963,17 +4037,25 @@ async fn cli_api_10_child_inspector_shows_typed_references_without_bridge_conten
                 && !line.text.contains("child-other")),
         "no bridge body or untyped name-derived child link is projected"
     );
+    assert!(
+        inspector_transcript_lines(&surface)
+            .iter()
+            .all(|line| !line.contains("child-referenced") && !line.contains("child:")),
+        "replayed and live visual tool rows hide inline child IDs"
+    );
 
     let inspected_screen = rendered(&draw_rows(&mut surface));
-    assert!(inspected_screen.contains("child: child-referenced"));
+    assert!(inspected_screen.contains("Nested history child"));
+    assert!(inspected_screen.contains("Nested live child"));
     assert!(inspected_screen.contains("child A summary"));
+    assert!(!inspected_screen.contains("child-referenced"));
     assert!(!inspected_screen.contains("CHILD-B-ONLY-AFTER-OPEN"));
 
     let mut no_output_config = config.clone();
     no_output_config.show_tool_output = false;
     apply_tui_test_view(&mut surface, &no_output_config, true);
     let hidden_screen = rendered(&draw_rows(&mut surface));
-    assert!(hidden_screen.contains("child: child-referenced"));
+    assert!(!hidden_screen.contains("child-referenced"));
     assert!(!hidden_screen.contains("PRIVATE-LIVE-CHUNK-BRIDGE"));
     assert!(!hidden_screen.contains("PRIVATE-HISTORY-BRIDGE"));
 
@@ -3982,6 +4064,577 @@ async fn cli_api_10_child_inspector_shows_typed_references_without_bridge_conten
     let opened_screen = rendered(&draw_rows(&mut surface));
     assert!(opened_screen.contains("CHILD-B-ONLY-AFTER-OPEN"));
     assert!(!opened_screen.contains("PRIVATE-HISTORY-BRIDGE"));
+}
+
+#[tokio::test]
+async fn subagent_inspector_active_preview_visibility_replacement_and_result_markdown() {
+    let config = CliConfig::default();
+    let (mut surface, _) = test_surface(&config, 96, 28);
+    let summary = subagent_summary("child-preview", true);
+    let child_id = summary.child_agent_id.clone();
+    let session_id = rcode_protocol::SessionId::new("child-preview-session");
+    let referenced = rcode_protocol::AgentId::new("child-linked");
+    let call_id = "call-child-preview".to_string();
+    let mut running = child_tool_presentation(
+        &child_id,
+        &session_id,
+        "child-preview-exec",
+        "Inspect preview",
+    );
+    running.revision = 1;
+    running.preview = Some(tool_preview(
+        "Searching files",
+        "indexing source tree",
+        2,
+        rcode_protocol::ToolPreviewKind::Status,
+    ));
+    let mut view = rcode_protocol::SubagentView {
+        summary: summary.clone(),
+        messages: vec![subagent_message(
+            rcode_protocol::Role::User,
+            "inspect the child",
+        )],
+        live: vec![rcode_protocol::SubagentActivity::ToolStarted {
+            call_id: call_id.clone(),
+            name: "search".to_string(),
+            presentation: Some(running.clone()),
+        }],
+        metrics: Vec::new(),
+        truncated: false,
+    };
+    surface.set_subagents(std::slice::from_ref(&view.summary));
+    surface.begin_subagent(&child_id);
+    surface.show_subagent(&view);
+
+    let first_screen = rendered(&draw_rows(&mut surface));
+    assert!(first_screen.contains("Inspect preview"), "{first_screen}");
+    assert!(first_screen.contains("Searching files"), "{first_screen}");
+    assert!(
+        first_screen.contains("indexing source tree"),
+        "{first_screen}"
+    );
+    assert_eq!(
+        first_screen.matches("Inspect preview").count(),
+        1,
+        "one tool row renders one header:\n{first_screen}"
+    );
+    assert!(
+        !first_screen.contains('│'),
+        "a tool without result Markdown stays unframed:\n{first_screen}"
+    );
+
+    let mut replaced = running.clone();
+    replaced.revision = 2;
+    replaced.preview = Some(tool_preview(
+        "Searching files",
+        "replacement preview tail",
+        2,
+        rcode_protocol::ToolPreviewKind::Status,
+    ));
+    view.live = vec![rcode_protocol::SubagentActivity::ToolStarted {
+        call_id: call_id.clone(),
+        name: "search".to_string(),
+        presentation: Some(replaced),
+    }];
+    let before_replacement = surface.model.render_count;
+    surface.show_subagent(&view);
+    assert_eq!(
+        surface.model.render_count,
+        before_replacement + 1,
+        "a preview-only replacement redraws once"
+    );
+    let replaced_screen = rendered(&draw_rows(&mut surface));
+    assert!(
+        replaced_screen.contains("replacement preview tail"),
+        "{replaced_screen}"
+    );
+    assert!(
+        !replaced_screen.contains("indexing source tree"),
+        "{replaced_screen}"
+    );
+    assert_eq!(
+        replaced_screen.matches("Inspect preview").count(),
+        1,
+        "preview replacement updates one tool row:\n{replaced_screen}"
+    );
+
+    let mut thinking = running.clone();
+    thinking.revision = 3;
+    thinking.preview = Some(tool_preview(
+        "Thinking",
+        "THINKING-PREVIEW-TAIL",
+        3,
+        rcode_protocol::ToolPreviewKind::Thinking,
+    ));
+    view.live = vec![rcode_protocol::SubagentActivity::ToolStarted {
+        call_id: call_id.clone(),
+        name: "search".to_string(),
+        presentation: Some(thinking),
+    }];
+    surface.show_subagent(&view);
+    let hidden_thinking_screen = rendered(&draw_rows(&mut surface));
+    assert!(
+        !hidden_thinking_screen.contains("THINKING-PREVIEW-TAIL"),
+        "thinking previews hide while show_thinking is off:\n{hidden_thinking_screen}"
+    );
+
+    let mut thinking_config = config.clone();
+    thinking_config.show_thinking = true;
+    apply_tui_test_view(&mut surface, &thinking_config, true);
+    let shown_thinking_screen = rendered(&draw_rows(&mut surface));
+    assert!(
+        shown_thinking_screen.contains("THINKING-PREVIEW-TAIL"),
+        "thinking previews show when thinking visibility is enabled:\n{shown_thinking_screen}"
+    );
+
+    let mut hidden_config = thinking_config.clone();
+    hidden_config.show_tool_output = false;
+    apply_tui_test_view(&mut surface, &hidden_config, true);
+    let hidden_tool_screen = rendered(&draw_rows(&mut surface));
+    assert!(
+        hidden_tool_screen.contains("Inspect preview"),
+        "{hidden_tool_screen}"
+    );
+    assert!(
+        !hidden_tool_screen.contains("THINKING-PREVIEW-TAIL"),
+        "{hidden_tool_screen}"
+    );
+    apply_tui_test_view(&mut surface, &thinking_config, true);
+
+    let mut settled = running.clone();
+    settled.revision = 4;
+    settled.status = ToolPresentationStatus::Succeeded;
+    settled.summary = "succeeded".to_string();
+    settled.duration_ms = Some(1_500);
+    settled.preview = None;
+    settled.references = vec![rcode_protocol::ToolReference::Subagent {
+        child_agent_id: referenced.clone(),
+    }];
+    settled.result_markdown = Some("## Result summary\n\n**RESULT-DONE**".to_string());
+    view.live = vec![
+        rcode_protocol::SubagentActivity::ToolStarted {
+            call_id: call_id.clone(),
+            name: "search".to_string(),
+            presentation: Some(running.clone()),
+        },
+        rcode_protocol::SubagentActivity::ToolCompleted {
+            call_id: call_id.clone(),
+            name: "search".to_string(),
+            is_error: false,
+            content: "RAW-SETTLED-BODY".to_string(),
+            truncated: false,
+            duration_ms: 1_500,
+            delegated: false,
+            presentation: Some(settled),
+        },
+    ];
+    let before_settlement = surface.model.render_count;
+    surface.show_subagent(&view);
+    assert_eq!(
+        surface.model.render_count,
+        before_settlement + 1,
+        "settlement clears the preview and redraws once"
+    );
+    let settled_lines = inspector_transcript_lines(&surface);
+    assert!(
+        settled_lines
+            .iter()
+            .all(|line| !line.contains("child-linked") && !line.contains("child:")),
+        "settled child rows hide inline reference IDs: {settled_lines:?}"
+    );
+    let explicit_link_retained = surface
+        .model
+        .subagent_inspection
+        .as_ref()
+        .expect("child inspector is open")
+        .transcript
+        .streams
+        .tool_executions
+        .values()
+        .any(|state| {
+            state.presentation.references
+                == vec![rcode_protocol::ToolReference::Subagent {
+                    child_agent_id: referenced.clone(),
+                }]
+        });
+    assert!(
+        explicit_link_retained,
+        "the explicit typed reference remains available on the model"
+    );
+    let settled_screen = rendered(&draw_rows(&mut surface));
+    assert!(
+        !settled_screen.contains("THINKING-PREVIEW-TAIL"),
+        "{settled_screen}"
+    );
+    assert!(settled_screen.contains("Inspect preview"), "{settled_screen}");
+    assert!(settled_screen.contains("succeeded"), "{settled_screen}");
+    assert!(settled_screen.contains("1.500 s"), "{settled_screen}");
+    assert!(settled_screen.contains("Result summary"), "{settled_screen}");
+    assert!(settled_screen.contains("RESULT-DONE"), "{settled_screen}");
+    assert!(
+        !settled_screen.contains("**RESULT-DONE**"),
+        "{settled_screen}"
+    );
+    assert!(
+        !settled_screen.contains("RAW-SETTLED-BODY"),
+        "{settled_screen}"
+    );
+    assert!(!settled_screen.contains("child-linked"), "{settled_screen}");
+    assert!(
+        settled_screen.contains('│'),
+        "result Markdown renders inside a frame:\n{settled_screen}"
+    );
+
+    let mut settled_no_output = thinking_config.clone();
+    settled_no_output.show_tool_output = false;
+    apply_tui_test_view(&mut surface, &settled_no_output, true);
+    let hidden_result_screen = rendered(&draw_rows(&mut surface));
+    assert!(
+        hidden_result_screen.contains("Inspect preview"),
+        "{hidden_result_screen}"
+    );
+    assert!(
+        !hidden_result_screen.contains("RESULT-DONE"),
+        "{hidden_result_screen}"
+    );
+    assert!(
+        !hidden_result_screen.contains('│'),
+        "hidden tool output removes the result frame:\n{hidden_result_screen}"
+    );
+}
+
+#[tokio::test]
+async fn subagent_inspector_preview_replacement_preserves_manual_scroll_and_clears() {
+    let mut config = CliConfig::default();
+    config.show_tool_output = true;
+    let (mut surface, _) = test_surface(&config, 80, 24);
+    let summary = subagent_summary("child-preview-scroll", true);
+    let child_id = summary.child_agent_id.clone();
+    let session_id = rcode_protocol::SessionId::new("child-preview-scroll-session");
+    let call_id = "call-preview-scroll".to_string();
+    let mut running = child_tool_presentation(
+        &child_id,
+        &session_id,
+        "child-preview-scroll-exec",
+        "Scroll tool",
+    );
+    running.revision = 1;
+    running.preview = Some(tool_preview(
+        "Scroll preview",
+        "PREVIEW-BEFORE",
+        2,
+        rcode_protocol::ToolPreviewKind::Status,
+    ));
+    let answer = "AFTER-PREVIEW-ROW-01\nAFTER-PREVIEW-ROW-02";
+    let mut view = rcode_protocol::SubagentView {
+        summary,
+        messages: (0..40)
+            .map(|index| {
+                subagent_message(
+                    rcode_protocol::Role::System,
+                    &format!("CHILD-SCROLL-ENTRY-{index:02}"),
+                )
+            })
+            .collect(),
+        live: vec![
+            rcode_protocol::SubagentActivity::ToolStarted {
+                call_id: call_id.clone(),
+                name: "search".to_string(),
+                presentation: Some(running.clone()),
+            },
+            rcode_protocol::SubagentActivity::Answer(answer.to_string()),
+        ],
+        metrics: Vec::new(),
+        truncated: false,
+    };
+    surface.set_subagents(std::slice::from_ref(&view.summary));
+    surface.begin_subagent(&child_id);
+    surface.show_subagent(&view);
+    let tail_screen = rendered(&draw_rows(&mut surface));
+    assert!(tail_screen.contains("PREVIEW-BEFORE"), "{tail_screen}");
+
+    assert_eq!(
+        process_inputs_again(&mut surface, vec![key(KeyCode::PageUp, KeyModifiers::NONE)]).await,
+        None
+    );
+    let manual_rows = draw_rows(&mut surface);
+    let manual_screen = rendered(&manual_rows);
+    assert!(!manual_screen.contains("PREVIEW-BEFORE"), "{manual_screen}");
+    assert!(
+        matches!(
+            surface
+                .model
+                .subagent_inspection
+                .as_ref()
+                .expect("child inspector is open")
+                .transcript
+                .reading,
+            transcript_reading::TranscriptReading::Manual(_)
+        ),
+        "PageUp establishes a manual child reading anchor"
+    );
+
+    let mut replaced = running.clone();
+    replaced.revision = 2;
+    replaced.preview = Some(tool_preview(
+        "Scroll preview",
+        "PREVIEW-AFTER-1\nPREVIEW-AFTER-2\nPREVIEW-AFTER-3",
+        6,
+        rcode_protocol::ToolPreviewKind::Status,
+    ));
+    view.live = vec![
+        rcode_protocol::SubagentActivity::ToolStarted {
+            call_id: call_id.clone(),
+            name: "search".to_string(),
+            presentation: Some(replaced.clone()),
+        },
+        rcode_protocol::SubagentActivity::Answer(answer.to_string()),
+    ];
+    let before_replacement = surface.model.render_count;
+    surface.show_subagent(&view);
+    assert_eq!(
+        surface.model.render_count,
+        before_replacement + 1,
+        "preview replacement redraws once"
+    );
+    let after_rows = draw_rows(&mut surface);
+    assert_eq!(
+        after_rows, manual_rows,
+        "manual child scroll stays stable across a preview replacement"
+    );
+    assert!(
+        matches!(
+            surface
+                .model
+                .subagent_inspection
+                .as_ref()
+                .expect("child inspector is open")
+                .transcript
+                .reading,
+            transcript_reading::TranscriptReading::Manual(_)
+        ),
+        "preview replacement keeps the manual reading anchor"
+    );
+    assert!(
+        !rendered(&after_rows).contains("PREVIEW-AFTER-1"),
+        "the replacement preview stays below the manual viewport"
+    );
+
+    assert_eq!(
+        process_inputs_again(&mut surface, vec![key(KeyCode::End, KeyModifiers::NONE)]).await,
+        None
+    );
+    let tail_replaced_screen = rendered(&draw_rows(&mut surface));
+    assert!(
+        tail_replaced_screen.contains("PREVIEW-AFTER-1"),
+        "{tail_replaced_screen}"
+    );
+    assert!(
+        !tail_replaced_screen.contains("PREVIEW-BEFORE"),
+        "{tail_replaced_screen}"
+    );
+    assert_eq!(
+        tail_replaced_screen.matches("Scroll tool").count(),
+        1,
+        "preview replacement keeps one tool block:\n{tail_replaced_screen}"
+    );
+
+    let mut cleared = replaced;
+    cleared.revision = 3;
+    cleared.preview = None;
+    view.live = vec![
+        rcode_protocol::SubagentActivity::ToolStarted {
+            call_id: call_id.clone(),
+            name: "search".to_string(),
+            presentation: Some(cleared),
+        },
+        rcode_protocol::SubagentActivity::Answer(answer.to_string()),
+    ];
+    surface.show_subagent(&view);
+    let cleared_screen = rendered(&draw_rows(&mut surface));
+    assert!(
+        !cleared_screen.contains("PREVIEW-AFTER-"),
+        "clearing replaces the preview without leaving stale rows:\n{cleared_screen}"
+    );
+    assert!(cleared_screen.contains("Scroll tool"), "{cleared_screen}");
+    assert_eq!(
+        cleared_screen.matches("Scroll tool").count(),
+        1,
+        "clearing keeps one tool block:\n{cleared_screen}"
+    );
+}
+
+#[tokio::test]
+async fn subagent_inspector_preview_replacement_keeps_tool_body_anchor() {
+    let mut config = CliConfig::default();
+    config.show_tool_output = true;
+    let (mut surface, _) = test_surface(&config, 80, 18);
+    let summary = subagent_summary("child-preview-body-anchor", true);
+    let child_id = summary.child_agent_id.clone();
+    let session_id = rcode_protocol::SessionId::new("child-preview-body-anchor-session");
+    let call_id = "call-preview-body-anchor".to_string();
+    let mut running = child_tool_presentation(
+        &child_id,
+        &session_id,
+        "child-preview-body-anchor-exec",
+        "Body tool",
+    );
+    running.revision = 1;
+    running.preview = Some(tool_preview(
+        "Scroll preview",
+        "BODY-PREVIEW-BEFORE",
+        2,
+        rcode_protocol::ToolPreviewKind::Status,
+    ));
+    let answer = (0..20)
+        .map(|index| format!("BODY-ANSWER-ROW-{index:02}"))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let mut view = rcode_protocol::SubagentView {
+        summary,
+        messages: Vec::new(),
+        live: vec![
+            rcode_protocol::SubagentActivity::ToolStarted {
+                call_id: call_id.clone(),
+                name: "search".to_string(),
+                presentation: Some(running.clone()),
+            },
+            rcode_protocol::SubagentActivity::Answer(answer.clone()),
+        ],
+        metrics: Vec::new(),
+        truncated: false,
+    };
+    surface.set_subagents(std::slice::from_ref(&view.summary));
+    surface.begin_subagent(&child_id);
+    surface.show_subagent(&view);
+
+    let tool_block = surface
+        .model
+        .subagent_inspection
+        .as_ref()
+        .expect("child inspector is open")
+        .transcript
+        .streams
+        .tool_executions
+        .values()
+        .next()
+        .expect("child tool block exists")
+        .block;
+    {
+        let transcript = &mut surface
+            .model
+            .subagent_inspection
+            .as_mut()
+            .expect("child inspector is open")
+            .transcript;
+        transcript.reading = transcript_reading::TranscriptReading::Manual(
+            transcript_reading::TranscriptAnchor {
+                block: tool_block,
+                source_line: 1,
+                visual_row: 0,
+            },
+        );
+        transcript.projection.invalidate();
+    }
+    let before_screen = rendered(&draw_rows(&mut surface));
+    assert!(
+        before_screen.contains("BODY-PREVIEW-BEFORE"),
+        "the manual anchor shows the preview body row:\n{before_screen}"
+    );
+    assert!(
+        matches!(
+            surface
+                .model
+                .subagent_inspection
+                .as_ref()
+                .expect("child inspector is open")
+                .transcript
+                .reading,
+            transcript_reading::TranscriptReading::Manual(_)
+        ),
+        "manual preview-body reading stays anchored"
+    );
+
+    let mut replaced = running;
+    replaced.revision = 2;
+    replaced.preview = Some(tool_preview(
+        "Scroll preview",
+        "BODY-PREVIEW-AFTER",
+        2,
+        rcode_protocol::ToolPreviewKind::Status,
+    ));
+    view.live = vec![
+        rcode_protocol::SubagentActivity::ToolStarted {
+            call_id: call_id.clone(),
+            name: "search".to_string(),
+            presentation: Some(replaced.clone()),
+        },
+        rcode_protocol::SubagentActivity::Answer(answer.clone()),
+    ];
+    surface.show_subagent(&view);
+    let after_screen = rendered(&draw_rows(&mut surface));
+    assert!(
+        after_screen.contains("BODY-PREVIEW-AFTER"),
+        "{after_screen}"
+    );
+    assert!(!after_screen.contains("BODY-PREVIEW-BEFORE"), "{after_screen}");
+    assert!(
+        matches!(
+            surface
+                .model
+                .subagent_inspection
+                .as_ref()
+                .expect("child inspector is open")
+                .transcript
+                .reading,
+            transcript_reading::TranscriptReading::Manual(_)
+        ),
+        "preview replacement stays anchored on the tool body row"
+    );
+
+    let mut cleared = replaced;
+    cleared.revision = 3;
+    cleared.preview = None;
+    view.live = vec![
+        rcode_protocol::SubagentActivity::ToolStarted {
+            call_id,
+            name: "search".to_string(),
+            presentation: Some(cleared),
+        },
+        rcode_protocol::SubagentActivity::Answer(answer),
+    ];
+    surface.show_subagent(&view);
+    let cleared_screen = rendered(&draw_rows(&mut surface));
+    assert!(
+        cleared_screen.contains("Body tool"),
+        "clearing the preview keeps the surviving tool header in view instead of the next block:\n{cleared_screen}"
+    );
+    assert!(
+        !cleared_screen.contains("BODY-PREVIEW-AFTER"),
+        "{cleared_screen}"
+    );
+    let transcript = &surface
+        .model
+        .subagent_inspection
+        .as_ref()
+        .expect("child inspector is open")
+        .transcript;
+    let block = transcript
+        .streams
+        .tool_executions
+        .values()
+        .next()
+        .expect("child tool block exists")
+        .block;
+    assert_eq!(
+        transcript.reading,
+        transcript_reading::TranscriptReading::Manual(transcript_reading::TranscriptAnchor {
+            block,
+            source_line: 0,
+            visual_row: 0,
+        }),
+        "clearing the preview remaps the body anchor to the surviving tool header"
+    );
 }
 
 #[tokio::test]

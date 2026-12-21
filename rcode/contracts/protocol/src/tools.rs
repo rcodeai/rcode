@@ -94,6 +94,35 @@ pub trait Tool: Send + Sync {
     ) -> CoreResult<String> {
         self.execute(scope, workspace_policy, args).await
     }
+    /// Renders deterministic display-only Markdown from the original assistant call, the
+    /// validated canonical tool result after hooks and output limits, and the optional accepted
+    /// provider display object.
+    ///
+    /// The default returns `None`, meaning no result frame is rendered. Implementations must be
+    /// pure display projection: never re-execute the tool, never mutate execution state, and
+    /// never read bridge output as Markdown. Empty returns produce no frame.
+    ///
+    /// Spec: PROTO-API-04, PROTO-API-13
+    fn render_result(
+        &self,
+        _call: &ToolCallRequest,
+        _result: &ToolCallResult,
+        _extra: Option<&serde_json::Map<String, serde_json::Value>>,
+    ) -> Option<String> {
+        None
+    }
+
+    /// Returns this provider's optional stable display identity for replay verification.
+    ///
+    /// A nonempty stable ID lets persisted display metadata prove that a saved provider display
+    /// object still belongs to the currently resolved visible provider. The default returns
+    /// `None` and is recorded as absent; saved provider extras are never replayed without a
+    /// matching stable ID.
+    ///
+    /// Spec: PROTO-API-13
+    fn display_id(&self) -> Option<&str> {
+        None
+    }
 }
 
 fn current_valid_definition(name: &str, tool: &dyn Tool) -> Option<ToolDefinition> {

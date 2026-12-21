@@ -295,6 +295,36 @@ Publish `topics::STATUS_BAR_UPDATED` when a value changes: set `session_id` and 
 
 See [shared frontend templates and daemon projections](/configuration/frontend#tui-providers-daemon-status-apis-and-prompt-distinction) and [daemon status RPC](/presets/daemon#methods).
 
+## Tool presentation providers
+
+Tools control only display hints and display projections for their invocations; they never change canonical results, hooks, model input, or feedback. `Tool::presentation(&self, call)` returns `ToolPresentationHints { mode, title?, summary? }`, defaulting to the generic `collapsible` mode with no live body.
+
+A tool that needs live updates overrides `Tool::execute_presented` and uses the supplied `ToolPresentationHandle`; the default delegates unchanged to `Tool::execute`. `ToolPresentationHandle::set_preview(Option<ToolPreview>)` replaces or clears a transient preview with a revisioned snapshot, never a synthetic raw chunk.
+
+`ToolPreview` is plain display text with this shape:
+
+```json
+{"title":"string","message":"string","max_lines":8,"kind":"status"}
+```
+
+`kind` is `status`, `thinking`, `answer`, or `tool`. Producers supply `max_lines` 1–32 (normalized) and keep the combined title prefix and message tail within 4096 UTF-8 bytes. Unchanged or sealed updates are suppressed, and terminal snapshots omit `preview`. Revisioned preview replacements are published for the invoking tool, including parent-agent tools, and are cleared on settlement, cancellation, or ownership loss.
+
+`Tool::render_result(&self, call, result, extra)` optionally returns deterministic display-only Markdown and defaults to `None`. The unique invocation owner calls it once after hooks, output limits, and batch validation, passing the original assistant call, canonical `ToolCallResult`, and optional accepted provider extra. Panics or failures never alter execution or re-execute the tool; reference bridges are excluded.
+
+Nonempty Markdown is capped at 64 KiB including an explicit `[truncated]` omission marker at a UTF-8 boundary. It is never stored in history or metadata: live events and replayed sessions recompute it through the same validated provider callback. Clients render it as a framed Markdown result below the tool according to shared clipping and visibility rules.
+
+`ToolPresentationHandle::submit_extra(Map<String, Value>)` accepts one provider display object per invocation, at most 16 KiB as compact JSON. Duplicate, late, or oversized submissions are rejected without replacing accepted data, and submission closes at execution return or cancellation. Only a confirmed result retains it; unobserved, malformed, rejected, or unknown outcomes discard it.
+
+Accepted extra persists only as optional `DialogMessage.extra.tool_presentation.provider_extra` beside the canonical tool result. It is storage metadata, not conversation content: exclude it from model input, hooks, raw events, presentation DTOs, token accounting, continuation fingerprints, and cache identity. Callback Markdown is never stored there.
+
+Optionally return a stable nonempty `Tool::display_id(&self)` to verify replay ownership. Display eligibility and that ID are recorded in compact private metadata, never emitted in presentation DTOs. Replay validates the ordered assistant batch, position, session, call, and tool attribution, then pairs the current provider and passes saved extra only when the stable ID matches.
+
+Missing or ambiguous provenance, unknown outcomes, unavailable providers, or empty callbacks produce no frame; a valid `outcome_unknown` suppresses only its own frame. Malformed private fields must not disable reference redaction. Legacy tool messages without valid presentation metadata project as generic `collapsible` rows without inferring presentation from result text.
+
+Built-in `execute_command` declares `stream`, pushes a bounded `tool` preview, and renders canonical output as literal Markdown through a backtick fence longer than any run in the output. Subagent spawn and resume tools declare `reference` links to their child IDs; a running reference may show one latest visible child preview without exposing bridge bodies.
+
+See [CLI frontend configuration](/configuration/frontend-cli#tool-presentation) for renderer rules and [daemon tool presentation RPC](/presets/daemon#tool-presentation) for wire fields, reads, and client clipping behavior.
+
 ## Shared slash commands
 
 In `init`, obtain the root registry with `scope.get_or_init_service(CommandRegistry::default)` and register a `SharedCommand`. A command's `spec()` declares its canonical `name`, optional `aliases`, required `summary`, `grammar`, and `input_policy` (omitted from JSON at its default). The nonblank `summary` describes the command name and aliases.

@@ -112,6 +112,20 @@ fn tool_presentation_dto_roundtrips_all_modes_statuses_and_references() {
     assert!(initial_json.get("content").is_none());
     assert!(initial_json.get("duration_ms").is_none());
     assert!(initial_json.get("turn_interval").is_none());
+    assert!(initial_json.get("preview").is_none());
+    assert!(initial_json.get("result_markdown").is_none());
+
+    for (kind, wire) in [
+        (ToolPreviewKind::Status, "status"),
+        (ToolPreviewKind::Thinking, "thinking"),
+        (ToolPreviewKind::Answer, "answer"),
+        (ToolPreviewKind::Tool, "tool"),
+    ] {
+        assert_eq!(serde_json::to_value(kind).expect("serialize preview kind"), json!(wire));
+        let decoded: ToolPreviewKind =
+            serde_json::from_value(json!(wire)).expect("deserialize preview kind");
+        assert_eq!(decoded, kind);
+    }
 
     let full = ToolPresentation {
         session_id: session_id(),
@@ -132,6 +146,13 @@ fn tool_presentation_dto_roundtrips_all_modes_statuses_and_references() {
         content: Some("body".to_string()),
         duration_ms: Some(25),
         turn_interval: None,
+        preview: Some(ToolPreview {
+            title: "Child".to_string(),
+            message: "thinking tail".to_string(),
+            max_lines: 3,
+            kind: ToolPreviewKind::Thinking,
+        }),
+        result_markdown: Some("**done**".to_string()),
     };
     let encoded = serde_json::to_string(&full).expect("serialize full presentation");
     let decoded: ToolPresentation =
@@ -142,6 +163,29 @@ fn tool_presentation_dto_roundtrips_all_modes_statuses_and_references() {
     assert_eq!(encoded_value["status"], json!("outcome_unknown"));
     assert_eq!(encoded_value["duration_ms"], json!(25));
     assert_eq!(encoded_value["parent_execution_id"], json!("exec-parent"));
+    assert_eq!(
+        encoded_value["preview"],
+        json!({
+            "title": "Child",
+            "message": "thinking tail",
+            "max_lines": 3,
+            "kind": "thinking"
+        })
+    );
+    assert_eq!(encoded_value["result_markdown"], json!("**done**"));
+    let legacy_without_display_fields: ToolPresentation =
+        serde_json::from_value({
+            let mut value = encoded_value.clone();
+            let object = value
+                .as_object_mut()
+                .expect("presentation JSON object");
+            object.remove("preview");
+            object.remove("result_markdown");
+            value
+        })
+        .expect("legacy presentation without display fields deserializes");
+    assert_eq!(legacy_without_display_fields.preview, None);
+    assert_eq!(legacy_without_display_fields.result_markdown, None);
 }
 
 #[test]
@@ -1084,4 +1128,71 @@ fn turn_interval_is_live_only_and_never_serialized_into_metadata() {
     assert_eq!(fallback.len(), 1);
     assert!(fallback[0].execution_id.starts_with("legacy-"));
     assert_eq!(fallback[0].turn_interval, None);
+}
+
+#[test]
+fn provider_extra_storage_metadata_is_absent_from_presentation_and_child_wire() {
+    const SENTINEL: &str = "provider-extra-wire-sentinel";
+    let session = session_id();
+    let call = tool_call("call-extra", "read_file");
+    let result = result_for("call-extra", "read_file", "canonical result", false, false);
+    let owner = ToolPresentationOwner::new(running_root(&call, "exec-extra"));
+    let finished = owner
+        .finish(ToolPresentationStatus::Succeeded, Some(&result))
+        .expect("finish");
+    let mut message = DialogMessage::tool_result(&result, 42);
+    finished.write_metadata(&mut message);
+    message
+        .extra
+        .get_mut(TOOL_PRESENTATION_KEY)
+        .and_then(Value::as_object_mut)
+        .expect("tool presentation metadata object")
+        .insert(
+            "provider_extra".to_string(),
+            json!({"display": SENTINEL, "items": [1, {"nested": SENTINEL}]}),
+        );
+    assert_eq!(
+        message.extra[TOOL_PRESENTATION_KEY]["provider_extra"]["display"],
+        json!(SENTINEL)
+    );
+
+    let history = ToolPresentation::history(&session, &[message.clone()]);
+    assert_eq!(history.len(), 1);
+    assert_eq!(
+        history[0].execution_id, finished.execution_id,
+        "metadata carrying provider_extra remains valid presentation metadata"
+    );
+    let summaries = ToolPresentation::history_summaries(&session, &[message.clone()]);
+    let detail = ToolPresentation::history_detail(
+        &session,
+        &[message.clone()],
+        &finished.execution_id,
+        0,
+        TOOL_PRESENTATION_DETAIL_DEFAULT_LIMIT,
+    )
+    .expect("detail read")
+    .expect("presentation exists");
+    let presentations = [
+        history[0].clone(),
+        summaries[0].clone(),
+        detail.presentation,
+    ];
+    for presentation in presentations {
+        let encoded = serde_json::to_string(&presentation).expect("serialize presentation");
+        assert!(!encoded.contains("provider_extra"));
+        assert!(!encoded.contains(SENTINEL));
+    }
+
+    let projected = SubagentMessage::from_dialog(&message);
+    assert_eq!(
+        projected
+            .presentation
+            .as_ref()
+            .expect("child projection retains presentation")
+            .execution_id,
+        finished.execution_id
+    );
+    let projected_json = serde_json::to_string(&projected).expect("serialize child message");
+    assert!(!projected_json.contains("provider_extra"));
+    assert!(!projected_json.contains(SENTINEL));
 }

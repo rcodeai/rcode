@@ -107,6 +107,16 @@ Use the public typed hook constants in `rcode-protocol` for core protocol hooks 
 
 For tools and other shared capabilities, use the public protocol registry/service and preserve caller-supplied snapshots such as `&WorkspacePolicy`. Keep operations within the requested capabilities and output limits.
 
+### Tool presentation
+
+Tool providers control only display hints and projections, never execution, model input, hooks, or feedback. Override `Tool::presentation` to return `ToolPresentationHints` (`mode`, optional `title` and `summary`); the default is the generic `collapsible` mode with no live body. Network and streaming tools should declare `stream`, and subagent bridge tools should declare `reference` with typed child links.
+
+For live updates, override `Tool::execute_presented` and use the supplied `ToolPresentationHandle::set_preview(Some(ToolPreview))` (or `None` to clear). `ToolPreview` carries plain-text `title` and `message`, `kind` (`status`, `thinking`, `answer`, or `tool`), and `max_lines` (normalized to 1–32 visual rows); title plus message tail stay within 4096 UTF-8 bytes. Previews are revisioned replacements, cleared on settlement, cancellation, or ownership loss, and never stored or replayed.
+
+Optionally override `Tool::render_result` to return deterministic display-only Markdown from the original assistant call, final `ToolCallResult`, and accepted provider extra; the default returns `None`. It runs once after hooks, output limits, and validation, must never re-execute the tool or perform I/O, and is capped at 64 KiB with an explicit `[truncated]` omission marker. Callback Markdown is never stored; replay recomputes it.
+
+Use `ToolPresentationHandle::submit_extra` to supply one provider display object per invocation, at most 16 KiB as compact JSON; duplicate, late, or oversized submissions are rejected. Only a confirmed result retains it, stored under `DialogMessage.extra.tool_presentation.provider_extra` and excluded from model input, hooks, raw events, DTOs, token accounting, fingerprints, and cache identity. Return a stable `Tool::display_id` so replay can verify the provider before passing saved extra; unmatched or unknown cases produce no frame. See the [provider guide](../../docs/developer/extensions.md#tool-presentation-providers) and [CLI renderer rules](../../docs/configuration/frontend-cli.md#tool-presentation).
+
 ### Provider Ownership
 
 `ProviderRegistry` is one root-scoped service; extensions must reuse it and child scopes must not create or shadow it. Declare each plugin ID exactly once during `init`, before the root config store freezes. The declaration returns a `PluginProviderOwner` limited to that exact ID:

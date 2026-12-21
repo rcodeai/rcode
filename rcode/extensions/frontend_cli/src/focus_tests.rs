@@ -1946,6 +1946,7 @@ async fn replay_loads_once_and_hydrates_only_the_surface_retained_records() {
             replay_child_reply(&session, &child, &turn, "unretained-child"),
         ],
         root_retries: Vec::new(),
+        tool_results: BTreeMap::new(),
     };
     let retained_metrics = replay_metrics("retained-child", &child, &turn);
     let controller = replay_controller(
@@ -2005,6 +2006,7 @@ async fn active_replay_hydrates_only_projected_live_tool_intervals() {
         root_messages: vec![DialogMessage::user("root history", 1)],
         child_replies: Vec::new(),
         root_retries: Vec::new(),
+        tool_results: BTreeMap::new(),
     };
     let controller = replay_controller(&scope, Some(replay), Vec::new());
     let active_row = rcode_protocol::ToolPresentation {
@@ -2024,6 +2026,8 @@ async fn active_replay_hydrates_only_projected_live_tool_intervals() {
         references: Vec::new(),
         parent_execution_id: None,
         content: None,
+        preview: None,
+        result_markdown: None,
         duration_ms: None,
         turn_interval: Some(rcode_protocol::TurnInterval {
             record_id: "root-record".to_string(),
@@ -2123,6 +2127,7 @@ async fn authoritative_replay_errors_do_not_fall_back_to_legacy_history() {
             root_messages: vec![DialogMessage::user("history", 1)],
             child_replies: Vec::new(),
             root_retries: Vec::new(),
+            tool_results: BTreeMap::new(),
         }),
         Vec::new(),
     );
@@ -2161,6 +2166,7 @@ async fn exact_metric_errors_leave_replayed_answers_seeded_without_footers() {
             "child-record",
         )],
         root_retries: Vec::new(),
+        tool_results: BTreeMap::new(),
     };
     let mut controller = replay_controller(&scope, Some(replay.clone()), Vec::new());
     Arc::get_mut(&mut controller)
@@ -2199,6 +2205,7 @@ async fn unavailable_exact_metrics_leave_replayed_answers_seeded_without_footers
             "child-record",
         )],
         root_retries: Vec::new(),
+        tool_results: BTreeMap::new(),
     };
     let mut controller = replay_controller(&scope, Some(replay.clone()), Vec::new());
     Arc::get_mut(&mut controller)
@@ -2234,6 +2241,7 @@ async fn plain_surface_keeps_legacy_history_without_replay_or_exact_metric_reads
             root_messages: vec![DialogMessage::user("replay history", 1)],
             child_replies: Vec::new(),
             root_retries: Vec::new(),
+            tool_results: BTreeMap::new(),
         }),
         Vec::new(),
     );

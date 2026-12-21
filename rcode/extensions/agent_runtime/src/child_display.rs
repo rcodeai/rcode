@@ -1,13 +1,15 @@
 use crate::util::lock_or_recover;
 use rcode_core::{Scope, StateKey};
 use rcode_protocol::{
-    keys, ChildDisplayEvent, ChildDisplaySink, DialogMessage, Role, SubagentActivity,
-    SubagentMessage, ThinkingDisplay, ToolFeedback, ToolPresentation, ToolPresentationMode,
-    ToolPresentationStatus, ToolReference, TurnDisplayAnchor, TurnDisplayAnchorKind, TurnId,
-    THINKING_DISPLAY_KEY, TOOL_PRESENTATION_KEY,
+    keys, ChildDisplayEvent, ChildDisplaySink, DialogMessage, Role, SessionId,
+    SubagentActivity, SubagentMessage, ThinkingDisplay, ToolFeedback, ToolPresentation,
+    ToolPresentationHandle,
+    ToolPresentationMode, ToolPresentationStatus, ToolPreview, ToolPreviewKind, ToolReference,
+    ToolRegistry, TurnDisplayAnchor, TurnDisplayAnchorKind, TurnId, THINKING_DISPLAY_KEY,
+    TOOL_PRESENTATION_KEY,
 };
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::mem::size_of;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -19,6 +21,8 @@ const MAX_BASELINE_ITEMS: usize = MAX_CAPTURE_ITEMS / 2;
 const MAX_ITEM_BYTES: usize = 32 * 1024;
 const MAX_ACTIVITY_PRESENTATION_BYTES: usize = MAX_ITEM_BYTES / 2;
 const MAX_TASK_SUMMARY_BYTES: usize = 1024;
+const MAX_PREVIEW_TEXT_TAIL_BYTES: usize = 512;
+const MAX_PREVIEW_TOOL_NAME_CHARS: usize = 48;
 
 #[derive(Debug, Default)]
 pub(crate) struct ChildDisplays {
@@ -27,22 +31,32 @@ pub(crate) struct ChildDisplays {
 }
 
 impl ChildDisplays {
-    pub(crate) fn project_history(messages: &[DialogMessage]) -> (Vec<SubagentMessage>, bool) {
+    pub(crate) fn project_history(
+        session_id: &SessionId,
+        messages: &[DialogMessage],
+        registry: Option<&ToolRegistry>,
+    ) -> (Vec<SubagentMessage>, bool) {
+        let result_markdown = registry
+            .map(|registry| ToolPresentation::history_results(session_id, messages, registry))
+            .unwrap_or_default();
         project_history_with_limits(
             messages,
             None,
             MAX_BASELINE_BYTES,
             MAX_BASELINE_ITEMS,
+            &result_markdown,
         )
     }
     pub(crate) fn begin(
         &self,
+        session_id: &SessionId,
         child: rcode_protocol::AgentId,
         task_summary: Option<String>,
         turn_id: TurnId,
         input_anchor: Option<TurnDisplayAnchor>,
         baseline: &[DialogMessage],
         baseline_seeded: bool,
+        registry: Option<&ToolRegistry>,
     ) -> ChildDisplayGuard {
         let generation = ChildDisplayGeneration(
             self.next_generation
@@ -50,23 +64,32 @@ impl ChildDisplays {
                 .wrapping_add(1),
         );
         let execution = Arc::new(ChildDisplayExecution {
+            session_id: session_id.clone(),
             state: Mutex::new(CaptureState::new(
+                session_id,
                 generation,
                 task_summary,
                 turn_id,
                 input_anchor,
                 baseline,
                 baseline_seeded,
+                registry,
             )),
+            preview: Mutex::new(PreviewDispatch::default()),
         });
-        lock_or_recover(&self.executions).insert(child.clone(), Arc::clone(&execution));
+        let replaced = lock_or_recover(&self.executions)
+            .insert(child.clone(), Arc::clone(&execution));
+        // A new execution generation retires the replaced binding's preview without touching
+        // any other invocation's handle.
+        if let Some(replaced) = replaced {
+            replaced.retire_preview();
+        }
         ChildDisplayGuard {
             executions: Arc::clone(&self.executions),
             child,
             execution,
         }
     }
-
 
     pub(crate) fn snapshot(
         &self,
@@ -133,6 +156,17 @@ pub(crate) struct ChildDisplayGuard {
 }
 
 impl ChildDisplayGuard {
+    /// Binds the exact validated launch handle to this current child display generation.
+    pub(crate) fn bind_preview(&self, handle: ToolPresentationHandle) {
+        self.execution.bind_preview(handle);
+    }
+
+    /// Retires the bound preview handle on settlement, cancellation or ownership loss while
+    /// preserving the display projection until the guard is dropped. Never clears a foreign call.
+    pub(crate) fn retire_preview(&self) {
+        self.execution.retire_preview();
+    }
+
     pub(crate) fn set_input_anchor(&self, anchor: Option<TurnDisplayAnchor>) {
         lock_or_recover(&self.execution.state).set_input_anchor(anchor);
     }
@@ -146,30 +180,151 @@ impl ChildDisplayGuard {
 
 impl Drop for ChildDisplayGuard {
     fn drop(&mut self) {
-        let executions = lock_or_recover(&self.executions);
-        if executions
-            .get(&self.child)
-            .is_some_and(|current| Arc::ptr_eq(current, &self.execution))
         {
-            lock_or_recover(&self.execution.state).clear_for_idle();
+            let executions = lock_or_recover(&self.executions);
+            if executions
+                .get(&self.child)
+                .is_some_and(|current| Arc::ptr_eq(current, &self.execution))
+            {
+                lock_or_recover(&self.execution.state).clear_for_idle();
+            }
         }
+        // Only this execution's bound handle is cleared; a replaced generation's binding is
+        // already retired and foreign invocations are never touched.
+        self.execution.retire_preview();
     }
+}
+
+#[derive(Debug, Default)]
+struct PreviewDispatch {
+    handle: Option<ToolPresentationHandle>,
+    sent: Option<ToolPreview>,
 }
 
 #[derive(Debug)]
 struct ChildDisplayExecution {
+    session_id: SessionId,
     state: Mutex<CaptureState>,
+    preview: Mutex<PreviewDispatch>,
 }
 
 impl ChildDisplayExecution {
-    fn seed_history(&self, messages: &[DialogMessage]) {
-        lock_or_recover(&self.state).seed_history(messages);
+    fn seed_history(&self, messages: &[DialogMessage], registry: Option<&ToolRegistry>) {
+        {
+            let state = lock_or_recover(&self.state);
+            if !state.running || state.baseline_seeded {
+                return;
+            }
+        }
+        // Provider result callbacks run before any capture lock is held.
+        let result_markdown = registry
+            .map(|registry| {
+                ToolPresentation::history_results(&self.session_id, messages, registry)
+            })
+            .unwrap_or_default();
+        let mut state = lock_or_recover(&self.state);
+        if !state.running || state.baseline_seeded {
+            return;
+        }
+        state.seed_history(messages, &result_markdown);
+    }
+
+    fn bind_preview(&self, handle: ToolPresentationHandle) {
+        // Dispatch lock serializes preview replacements and clears around the provider callback;
+        // the capture state lock is never held while calling into the handle.
+        let mut dispatch = lock_or_recover(&self.preview);
+        let latest = {
+            let state = lock_or_recover(&self.state);
+            if !state.running || !state.preview_active {
+                return;
+            }
+            state.latest_preview.clone()
+        };
+        let previous = dispatch.handle.replace(handle.clone());
+        dispatch.sent = None;
+        if let Some(previous) = previous {
+            if !previous.same_invocation(&handle) {
+                previous.close_preview();
+            }
+        }
+        if let Some(latest) = latest {
+            dispatch.sent = Some(latest.clone());
+            handle.set_preview(Some(latest));
+        }
+    }
+
+    fn forward_preview(&self) {
+        let mut dispatch = lock_or_recover(&self.preview);
+        let Some(handle) = dispatch.handle.clone() else {
+            return;
+        };
+        let latest = {
+            let state = lock_or_recover(&self.state);
+            if !state.running || !state.preview_active {
+                return;
+            }
+            state.latest_preview.clone()
+        };
+        let Some(latest) = latest else {
+            return;
+        };
+        if dispatch.sent.as_ref() == Some(&latest) {
+            return;
+        }
+        dispatch.sent = Some(latest.clone());
+        handle.set_preview(Some(latest));
+    }
+
+    fn retire_preview(&self) {
+        let mut dispatch = lock_or_recover(&self.preview);
+        {
+            let mut state = lock_or_recover(&self.state);
+            state.preview_active = false;
+            state.latest_preview = None;
+            state.latest_pending_space = false;
+        }
+        dispatch.sent = None;
+        if let Some(handle) = dispatch.handle.take() {
+            handle.close_preview();
+        }
+    }
+
+    fn retire_preview_for(&self, sealed: &ToolPresentation) {
+        if sealed.status == ToolPresentationStatus::Running {
+            return;
+        }
+        let handle = {
+            let mut dispatch = lock_or_recover(&self.preview);
+            let matches = dispatch
+                .handle
+                .as_ref()
+                .is_some_and(|handle| same_tool_invocation(&handle.snapshot(), sealed));
+            if !matches {
+                return;
+            }
+            let handle = dispatch
+                .handle
+                .take()
+                .expect("matched preview handle must remain bound");
+            dispatch.sent = None;
+            {
+                let mut state = lock_or_recover(&self.state);
+                state.preview_active = false;
+                state.latest_preview = None;
+                state.latest_pending_space = false;
+            }
+            handle
+        };
+        handle.close_preview();
     }
 }
 
 impl ChildDisplaySink for ChildDisplayExecution {
     fn record(&self, event: ChildDisplayEvent<'_>) {
-        lock_or_recover(&self.state).record(event);
+        let changed = lock_or_recover(&self.state).record(event);
+        if changed {
+            self.forward_preview();
+        }
     }
 }
 
@@ -178,7 +333,8 @@ const CHILD_DISPLAY_CAPTURE: StateKey<Arc<ChildDisplayExecution>> =
 
 pub(crate) fn seed_history(scope: &Scope, messages: &[DialogMessage]) {
     if let Ok(Some(execution)) = scope.get_inherited(&CHILD_DISPLAY_CAPTURE) {
-        execution.seed_history(messages);
+        let registry = scope.service::<ToolRegistry>();
+        execution.seed_history(messages, registry.as_deref());
     }
 }
 
@@ -201,6 +357,7 @@ struct ToolCallCapture {
 struct CaptureState {
     generation: ChildDisplayGeneration,
     running: bool,
+    preview_active: bool,
     task_summary: Option<String>,
     turn_id: TurnId,
     input_anchor: Option<TurnDisplayAnchor>,
@@ -209,24 +366,62 @@ struct CaptureState {
     live: Vec<SubagentActivity>,
     live_tool_generations: Vec<Option<u64>>,
     active_tool_calls: HashMap<String, ToolCallCapture>,
+    completed_tool_calls: HashSet<String>,
     next_tool_generation: u64,
     partial_call: Option<PartialCall>,
+    latest_preview: Option<ToolPreview>,
+    latest_pending_space: bool,
     retained_bytes: usize,
     truncated: bool,
 }
 
+fn preview_for_text(thinking: bool, message: String) -> ToolPreview {
+    let (title, kind) = if thinking {
+        ("Thinking", ToolPreviewKind::Thinking)
+    } else {
+        ("Answer", ToolPreviewKind::Answer)
+    };
+    ToolPreview {
+        title: title.to_string(),
+        message,
+        max_lines: 1,
+        kind,
+    }
+}
+
+fn preview_for_tool(message: String) -> ToolPreview {
+    ToolPreview {
+        title: "Tool".to_string(),
+        message,
+        max_lines: 1,
+        kind: ToolPreviewKind::Tool,
+    }
+}
+
 impl CaptureState {
     fn new(
+        session_id: &SessionId,
         generation: ChildDisplayGeneration,
         task_summary: Option<String>,
         turn_id: TurnId,
         input_anchor: Option<TurnDisplayAnchor>,
         baseline: &[DialogMessage],
         baseline_seeded: bool,
+        registry: Option<&ToolRegistry>,
     ) -> Self {
+        let result_markdown = if baseline_seeded {
+            registry
+                .map(|registry| {
+                    ToolPresentation::history_results(session_id, baseline, registry)
+                })
+                .unwrap_or_default()
+        } else {
+            BTreeMap::new()
+        };
         let mut state = Self {
             generation,
             running: true,
+            preview_active: true,
             task_summary: None,
             turn_id,
             input_anchor: None,
@@ -235,8 +430,11 @@ impl CaptureState {
             live: Vec::new(),
             live_tool_generations: Vec::new(),
             active_tool_calls: HashMap::new(),
+            completed_tool_calls: HashSet::new(),
             next_tool_generation: 1,
             partial_call: None,
+            latest_preview: None,
+            latest_pending_space: false,
             retained_bytes: size_of::<Self>(),
             truncated: false,
         };
@@ -275,6 +473,7 @@ impl CaptureState {
                 None,
                 byte_limit,
                 MAX_BASELINE_ITEMS,
+                &result_markdown,
             );
             state.truncated |= truncated;
             for message in projected {
@@ -287,7 +486,11 @@ impl CaptureState {
         state
     }
 
-    fn seed_history(&mut self, messages: &[DialogMessage]) {
+    fn seed_history(
+        &mut self,
+        messages: &[DialogMessage],
+        result_markdown: &BTreeMap<usize, String>,
+    ) {
         if !self.running || self.baseline_seeded {
             return;
         }
@@ -298,6 +501,7 @@ impl CaptureState {
             Some(&self.turn_id),
             byte_limit,
             MAX_BASELINE_ITEMS,
+            result_markdown,
         );
         self.truncated |= truncated;
         for message in projected {
@@ -327,6 +531,7 @@ impl CaptureState {
 
     fn clear_for_idle(&mut self) {
         self.running = false;
+        self.preview_active = false;
         self.task_summary = None;
         self.turn_id = TurnId::new(String::new());
         self.input_anchor = None;
@@ -335,23 +540,47 @@ impl CaptureState {
         self.live = Vec::new();
         self.live_tool_generations = Vec::new();
         self.active_tool_calls = HashMap::new();
+        self.completed_tool_calls = HashSet::new();
         self.next_tool_generation = 1;
         self.partial_call = None;
+        self.latest_preview = None;
+        self.latest_pending_space = false;
         self.retained_bytes = size_of::<Self>();
         self.truncated = false;
     }
 
-    fn record(&mut self, event: ChildDisplayEvent<'_>) {
+    fn record(&mut self, event: ChildDisplayEvent<'_>) -> bool {
         if !self.running {
-            return;
+            return false;
         }
         match event {
-            ChildDisplayEvent::Input(text) => self.push_message(Role::User, text, true),
-            ChildDisplayEvent::System(text) => self.push_message(Role::System, text, false),
-            ChildDisplayEvent::Thinking(text) => self.append_partial(true, text),
-            ChildDisplayEvent::Answer(text) => self.append_partial(false, text),
-            ChildDisplayEvent::Completed(message) => self.completed(message),
-            ChildDisplayEvent::Error(message) => self.error(message),
+            ChildDisplayEvent::Input(text) => {
+                self.push_message(Role::User, text, true);
+                false
+            }
+            ChildDisplayEvent::System(text) => {
+                self.push_message(Role::System, text, false);
+                false
+            }
+            ChildDisplayEvent::Thinking(text) => {
+                let changed = self.append_preview_text(true, text);
+                self.append_partial(true, text);
+                changed
+            }
+            ChildDisplayEvent::Answer(text) => {
+                let changed = self.append_preview_text(false, text);
+                self.append_partial(false, text);
+                changed
+            }
+            ChildDisplayEvent::Completed(message) => {
+                let changed = self.preview_completed(message);
+                self.completed(message);
+                changed
+            }
+            ChildDisplayEvent::Error(message) => {
+                self.error(message);
+                false
+            }
             ChildDisplayEvent::ToolStarted { event, presentation } => {
                 self.tool_started(event, presentation)
             }
@@ -361,6 +590,81 @@ impl CaptureState {
             ChildDisplayEvent::ToolCompleted { event, presentation } => {
                 self.tool_completed(event, presentation)
             }
+        }
+    }
+
+    fn set_preview_activity(&mut self, preview: ToolPreview) -> bool {
+        if !self.preview_active || self.latest_preview.as_ref() == Some(&preview) {
+            return false;
+        }
+        self.latest_preview = Some(preview);
+        true
+    }
+
+    fn append_preview_text(&mut self, thinking: bool, fragment: &str) -> bool {
+        if fragment.is_empty() {
+            return false;
+        }
+        let expected_kind = if thinking {
+            ToolPreviewKind::Thinking
+        } else {
+            ToolPreviewKind::Answer
+        };
+        let same_kind = self
+            .latest_preview
+            .as_ref()
+            .is_some_and(|preview| preview.kind == expected_kind);
+        if !same_kind {
+            let sanitized = preview_text_tail(fragment);
+            if sanitized.is_empty() {
+                return false;
+            }
+            self.latest_pending_space = false;
+            return self.set_preview_activity(preview_for_text(thinking, sanitized));
+        }
+        let Some(existing) = self.latest_preview.as_ref() else {
+            return false;
+        };
+        let mut text = existing.message.clone();
+        let mut pending_space = self.latest_pending_space;
+        append_preview_fragment(&mut text, &mut pending_space, fragment);
+        self.latest_pending_space = pending_space;
+        self.set_preview_activity(preview_for_text(thinking, text))
+    }
+
+    fn set_latest_preview_tool(&mut self, name: &str) -> bool {
+        let name = preview_tool_name(name);
+        if name.is_empty() {
+            return false;
+        }
+        self.latest_pending_space = false;
+        self.set_preview_activity(preview_for_tool(name))
+    }
+
+    fn preview_completed(&mut self, message: &DialogMessage) -> bool {
+        if message.role != Role::Assistant || message.content.is_empty() {
+            return false;
+        }
+        let text = preview_text_tail(&message.content);
+        if text.is_empty() {
+            return false;
+        }
+        self.latest_pending_space = false;
+        self.set_preview_activity(preview_for_text(false, text))
+    }
+
+    fn remember_completed_tool_call(&mut self, call_id: &str) {
+        if self.completed_tool_calls.contains(call_id)
+            || self.completed_tool_calls.len() >= MAX_CAPTURE_ITEMS
+        {
+            return;
+        }
+        let bytes = size_of::<String>().saturating_add(call_id.len());
+        if self.retained_bytes.saturating_add(bytes) <= MAX_CAPTURE_BYTES {
+            self.retained_bytes = self.retained_bytes.saturating_add(bytes);
+            self.completed_tool_calls.insert(call_id.to_owned());
+        } else {
+            self.truncated = true;
         }
     }
 
@@ -592,11 +896,17 @@ impl CaptureState {
         &mut self,
         event: &rcode_protocol::ToolCallStartedEvent,
         presentation: Option<&ToolPresentation>,
-    ) {
+    ) -> bool {
         let call_id = event.call.id.as_str();
+        let duplicate_start = self.active_tool_calls.contains_key(call_id);
+        let preview_changed = if !duplicate_start {
+            self.set_latest_preview_tool(&event.call.name)
+        } else {
+            false
+        };
         if call_id.len() > MAX_ITEM_BYTES / 2 {
             self.truncated = true;
-            return;
+            return preview_changed;
         }
         self.begin_tool_call(call_id, presentation);
         let reference = self
@@ -609,14 +919,14 @@ impl CaptureState {
             .saturating_add(call_id.len());
         if self.item_count() >= MAX_CAPTURE_ITEMS || base_size > MAX_ITEM_BYTES {
             self.truncated = true;
-            return;
+            return preview_changed;
         }
         let total_cap = MAX_ITEM_BYTES.min(
             MAX_CAPTURE_BYTES.saturating_sub(self.retained_bytes),
         );
         if base_size > total_cap {
             self.truncated = true;
-            return;
+            return preview_changed;
         }
         let room = total_cap.saturating_sub(base_size);
         let presentation_budget = (room / 2).min(MAX_ACTIVITY_PRESENTATION_BYTES);
@@ -648,20 +958,29 @@ impl CaptureState {
             name: name.to_owned(),
             presentation: activity_presentation,
         });
+        preview_changed
     }
 
     fn tool_chunk(
         &mut self,
         event: &rcode_protocol::ToolOutputChunkEvent,
         presentation: Option<&ToolPresentation>,
-    ) {
+    ) -> bool {
         if event.call_id.len().saturating_add(event.stream.len()) > MAX_ITEM_BYTES / 2 {
             self.truncated = true;
-            return;
+            return false;
         }
+        let had_active_call = self.active_tool_calls.contains_key(&event.call_id);
         let Some(generation) = self.current_tool_call_generation(&event.call_id, presentation)
         else {
-            return;
+            return false;
+        };
+        let preview_changed = if !had_active_call {
+            presentation
+                .map(|snapshot| self.set_latest_preview_tool(&snapshot.name))
+                .unwrap_or(false)
+        } else {
+            false
         };
         let reference = self
             .active_tool_calls
@@ -670,10 +989,10 @@ impl CaptureState {
             || presentation.is_some_and(presentation_is_reference);
         if reference {
             // Reference presentations never carry bridge content or chunks into a parent view.
-            return;
+            return preview_changed;
         }
         if event.chunk.is_empty() {
-            return;
+            return preview_changed;
         }
         let last_index = self.live.len().checked_sub(1).filter(|index| {
             self.live_tool_generations.get(*index) == Some(&Some(generation))
@@ -687,7 +1006,7 @@ impl CaptureState {
             if self.append_tool_chunk(index, &event.chunk, presentation, false) {
                 self.mark_tool_call_streamed(&event.call_id, generation);
             }
-            return;
+            return preview_changed;
         }
         let base_size = size_of::<SubagentActivity>()
             .saturating_add(size_of::<Option<u64>>())
@@ -695,14 +1014,14 @@ impl CaptureState {
             .saturating_add(event.stream.len());
         if self.item_count() >= MAX_CAPTURE_ITEMS || base_size > MAX_ITEM_BYTES {
             self.truncated = true;
-            return;
+            return preview_changed;
         }
         let total_cap = MAX_ITEM_BYTES.min(
             MAX_CAPTURE_BYTES.saturating_sub(self.retained_bytes),
         );
         if base_size > total_cap {
             self.truncated = true;
-            return;
+            return preview_changed;
         }
         let room = total_cap.saturating_sub(base_size);
         let presentation_budget = (room / 2).min(MAX_ACTIVITY_PRESENTATION_BYTES);
@@ -730,7 +1049,7 @@ impl CaptureState {
             self.truncated = true;
         }
         if text.is_empty() {
-            return;
+            return preview_changed;
         }
         let activity = SubagentActivity::ToolChunk {
             call_id: event.call_id.clone(),
@@ -741,6 +1060,7 @@ impl CaptureState {
         if self.push_activity_with_tool_generation(activity, Some(generation)) {
             self.mark_tool_call_streamed(&event.call_id, generation);
         }
+        preview_changed
     }
 
     fn append_tool_chunk(
@@ -827,23 +1147,150 @@ impl CaptureState {
         true
     }
 
+    fn replace_tool_activity_presentations(
+        &mut self,
+        updates: Vec<(usize, usize)>,
+        presentation: &ToolPresentation,
+    ) -> bool {
+        if updates.is_empty() {
+            return false;
+        }
+        let new_bytes = tool_presentation_size(presentation);
+        let old_total = updates
+            .iter()
+            .fold(0usize, |total, (_, old)| total.saturating_add(*old));
+        let new_total = new_bytes.saturating_mul(updates.len());
+        let all_retained = self
+            .retained_bytes
+            .saturating_sub(old_total)
+            .saturating_add(new_total);
+        let all_items_fit = updates.iter().all(|(index, old)| {
+            activity_size(&self.live[*index])
+                .saturating_sub(*old)
+                .saturating_add(new_bytes)
+                <= MAX_ITEM_BYTES
+        });
+        if all_items_fit && all_retained <= MAX_CAPTURE_BYTES {
+            for (index, _) in updates {
+                if let Some(slot) = tool_activity_presentation_slot(&mut self.live[index]) {
+                    *slot = Some(presentation.clone());
+                }
+            }
+            self.retained_bytes = all_retained;
+            return true;
+        }
+        // Keep the newest retained rows authoritative while honoring item/capture budgets.
+        self.truncated = true;
+        let mut retained = self.retained_bytes;
+        let mut updated = false;
+        for (index, old) in updates.into_iter().rev() {
+            let base = activity_size(&self.live[index]).saturating_sub(old);
+            let item_fits = base.saturating_add(new_bytes) <= MAX_ITEM_BYTES;
+            let next = retained.saturating_sub(old).saturating_add(new_bytes);
+            if item_fits && next <= MAX_CAPTURE_BYTES {
+                if let Some(slot) = tool_activity_presentation_slot(&mut self.live[index]) {
+                    *slot = Some(presentation.clone());
+                    retained = next;
+                    updated = true;
+                }
+            } else if old > 0 {
+                // Dropping an oversized stale presentation is preferable to keeping Running.
+                if let Some(slot) = tool_activity_presentation_slot(&mut self.live[index]) {
+                    *slot = None;
+                    retained = retained.saturating_sub(old);
+                    updated = true;
+                }
+            }
+        }
+        self.retained_bytes = retained;
+        updated
+    }
+
+    /// Applies an externally sealed terminal snapshot to every retained row of that exact
+    /// invocation before its live handle is retired.
+    fn apply_settled_tool_presentation(&mut self, sealed: &ToolPresentation) -> bool {
+        let Some((mut bounded, mut clipped)) = bounded_presentation(
+            sealed,
+            false,
+            MAX_ACTIVITY_PRESENTATION_BYTES,
+            None,
+        ) else {
+            self.truncated = true;
+            return false;
+        };
+        let reference = bounded.mode == ToolPresentationMode::Reference;
+        if !reference {
+            if let Some(content) = sealed.content.as_deref() {
+                if !content.is_empty() {
+                    let remaining = MAX_ACTIVITY_PRESENTATION_BYTES
+                        .saturating_sub(tool_presentation_size(&bounded));
+                    let piece = prefix(content, remaining);
+                    if piece.len() < content.len() {
+                        bounded.truncated = true;
+                        clipped = true;
+                    }
+                    if !piece.is_empty() {
+                        bounded.content = Some(piece.to_owned());
+                    }
+                }
+            }
+        }
+        if bounded.status != ToolPresentationStatus::Running {
+            bounded.preview = None;
+        }
+        if clipped {
+            self.truncated = true;
+        }
+        let mut updates = Vec::new();
+        for (index, activity) in self.live.iter().enumerate() {
+            let slot = match activity {
+                SubagentActivity::ToolStarted {
+                    presentation: slot, ..
+                }
+                | SubagentActivity::ToolChunk {
+                    presentation: slot, ..
+                }
+                | SubagentActivity::ToolCompleted {
+                    presentation: slot, ..
+                } => slot,
+                _ => continue,
+            };
+            let Some(existing) = slot.as_ref() else {
+                // Without retained invocation identity, sealed result attachment cannot prove
+                // provenance; leave the row independent rather than matching by bare call id.
+                continue;
+            };
+            if !same_tool_invocation(existing, &bounded) {
+                continue;
+            }
+            updates.push((index, tool_presentation_size(existing)));
+        }
+        self.replace_tool_activity_presentations(updates, &bounded)
+    }
+
     fn tool_completed(
         &mut self,
         event: &rcode_protocol::ToolCallCompletedEvent,
         presentation: Option<&ToolPresentation>,
-    ) {
+    ) -> bool {
         let call_id = event.result.call_id.as_str();
         if call_id.len() > MAX_ITEM_BYTES / 2 {
             self.truncated = true;
-            return;
+            return false;
         }
         let capture = self.remove_tool_call(call_id);
+        let first_completion = !self.completed_tool_calls.contains(call_id);
+        let preview_changed = if capture.is_none() && first_completion {
+            // A rejection before start still exposes its tool name without inventing a start;
+            // a duplicate completion never rolls the latest preview back to an older call.
+            self.set_latest_preview_tool(&event.result.name)
+        } else {
+            false
+        };
+        self.remember_completed_tool_call(call_id);
         let tracked_reference = capture
             .as_ref()
             .is_some_and(|capture| capture.reference);
-        let tracked_presentation = capture
-            .as_ref()
-            .and_then(|capture| capture.presentation.clone());
         let streamed = capture.as_ref().is_some_and(|capture| capture.streamed);
         let reference =
             tracked_reference || presentation.is_some_and(presentation_is_reference);
@@ -861,21 +1308,18 @@ impl CaptureState {
             .saturating_add(call_id.len());
         if self.item_count() >= MAX_CAPTURE_ITEMS || base_size > MAX_ITEM_BYTES {
             self.truncated = true;
-            return;
+            return preview_changed;
         }
         let total_cap = MAX_ITEM_BYTES.min(
             MAX_CAPTURE_BYTES.saturating_sub(self.retained_bytes),
         );
         if base_size > total_cap {
             self.truncated = true;
-            return;
+            return preview_changed;
         }
         let room = total_cap.saturating_sub(base_size);
 
-        let source_presentation = match presentation {
-            Some(snapshot) => Some(snapshot),
-            None => tracked_presentation.as_ref(),
-        };
+        let source_presentation = presentation;
         let mut completed_presentation = source_presentation.and_then(|snapshot| {
             bounded_presentation(
                 snapshot,
@@ -883,30 +1327,28 @@ impl CaptureState {
                 room.min(MAX_ACTIVITY_PRESENTATION_BYTES),
                 None,
             )
-            .map(|(snapshot, _)| snapshot)
+            .map(|(mut snapshot, _clipped)| {
+                // Raw completion is not the authoritative sealed outcome: never synthesize a
+                // terminal status, advance or retag revision, or attach premature result/preview.
+                if snapshot.status != ToolPresentationStatus::Running {
+                    let previous_status = snapshot.status;
+                    snapshot.status = ToolPresentationStatus::Running;
+                    if snapshot.summary == tool_presentation_status_label(previous_status) {
+                        snapshot.summary = tool_presentation_status_label(
+                            ToolPresentationStatus::Running,
+                        )
+                        .to_string();
+                    }
+                    snapshot.duration_ms = None;
+                }
+                snapshot.preview = None;
+                snapshot.result_markdown = None;
+                if reference {
+                    snapshot.mode = ToolPresentationMode::Reference;
+                }
+                snapshot
+            })
         });
-        if let Some(snapshot) = completed_presentation.as_mut() {
-            if let Some(tracked) = tracked_presentation.as_ref() {
-                extend_presentation_references(snapshot, &tracked.references);
-            }
-            let previous_status = snapshot.status;
-            let terminal_status = if event.result.is_error {
-                ToolPresentationStatus::Failed
-            } else {
-                ToolPresentationStatus::Succeeded
-            };
-            snapshot.status = terminal_status;
-            if snapshot.summary == tool_presentation_status_label(previous_status) {
-                snapshot.summary = tool_presentation_status_label(terminal_status).to_string();
-            }
-            snapshot.truncated = event.result.truncated;
-            snapshot.duration_ms = Some(event.duration_ms);
-            snapshot.revision = snapshot.revision.saturating_add(1);
-            if reference {
-                snapshot.mode = ToolPresentationMode::Reference;
-            }
-            snapshot.content = None;
-        }
         let mut presentation_bytes = completed_presentation
             .as_ref()
             .map_or(0, tool_presentation_size);
@@ -976,6 +1418,7 @@ impl CaptureState {
             delegated,
             presentation: completed_presentation,
         });
+        preview_changed
     }
 
     fn begin_tool_call(
@@ -1180,12 +1623,98 @@ fn adjust_partial_index(index: &mut Option<usize>, removed: usize) {
     }
 }
 
+fn append_preview_fragment(text: &mut String, pending_space: &mut bool, fragment: &str) {
+    for character in fragment.chars() {
+        if character.is_control() || character.is_whitespace() {
+            if !text.is_empty() {
+                *pending_space = true;
+            }
+        } else {
+            if *pending_space {
+                text.push(' ');
+                *pending_space = false;
+            }
+            text.push(character);
+        }
+    }
+    trim_preview_text_tail(text, MAX_PREVIEW_TEXT_TAIL_BYTES);
+}
+
+fn trim_preview_text_tail(text: &mut String, max_bytes: usize) {
+    if text.len() <= max_bytes {
+        return;
+    }
+    let mut start = text.len() - max_bytes;
+    while start < text.len() && !text.is_char_boundary(start) {
+        start += 1;
+    }
+    text.drain(..start);
+    while text.starts_with(' ') {
+        text.remove(0);
+    }
+}
+
+fn preview_text_tail(raw: &str) -> String {
+    let mut text = String::new();
+    let mut pending_space = false;
+    append_preview_fragment(&mut text, &mut pending_space, raw);
+    text
+}
+
+fn preview_tool_name(raw: &str) -> String {
+    let mut name = String::new();
+    let mut pending_space = false;
+    let mut count = 0usize;
+    for character in raw.chars() {
+        if character.is_control() || character.is_whitespace() {
+            if !name.is_empty() {
+                pending_space = true;
+            }
+            continue;
+        }
+        if pending_space {
+            if count >= MAX_PREVIEW_TOOL_NAME_CHARS {
+                break;
+            }
+            name.push(' ');
+            count += 1;
+            pending_space = false;
+        }
+        if count >= MAX_PREVIEW_TOOL_NAME_CHARS {
+            break;
+        }
+        name.push(character);
+        count += 1;
+    }
+    name
+}
+
 fn prefix(text: &str, max_bytes: usize) -> &str {
     let mut end = text.len().min(max_bytes);
     while !text.is_char_boundary(end) {
         end -= 1;
     }
     &text[..end]
+}
+
+fn tool_presentation_metadata_display_size(value: &Value) -> usize {
+    let Value::Object(object) = value else {
+        return json_value_size(value);
+    };
+    object.iter().fold(2usize, |total, (key, value)| {
+        if matches!(
+            key.as_str(),
+            "provider_extra" | "display_eligible" | "display_id"
+        ) {
+            total
+        } else {
+            total
+                .saturating_add(key.len())
+                .saturating_add(3)
+                .saturating_add(json_value_size(value))
+                .saturating_add(1)
+        }
+    })
 }
 
 fn dialog_message_size(message: &DialogMessage) -> usize {
@@ -1213,7 +1742,7 @@ fn dialog_message_size(message: &DialogMessage) -> usize {
     }
     if message.role == Role::Tool {
         if let Some(value) = message.extra.get(TOOL_PRESENTATION_KEY) {
-            bytes = bytes.saturating_add(json_value_size(value));
+            bytes = bytes.saturating_add(tool_presentation_metadata_display_size(value));
         }
     }
     if let Some(value) = message
@@ -1247,17 +1776,52 @@ fn message_size(message: &SubagentMessage) -> usize {
     bytes
 }
 
+fn clip_projected_markdown(message: &mut SubagentMessage, limit: usize) -> bool {
+    let markdown = {
+        let Some(presentation) = message.presentation.as_mut() else {
+            return false;
+        };
+        let Some(markdown) = presentation.result_markdown.take() else {
+            return false;
+        };
+        markdown
+    };
+    if markdown.is_empty() {
+        return false;
+    }
+    let base = message_size(message);
+    if base > limit {
+        if let Some(presentation) = message.presentation.as_mut() {
+            presentation.result_markdown = Some(markdown);
+        }
+        return false;
+    }
+    let available = limit.saturating_sub(base);
+    let piece = prefix(&markdown, available);
+    let clipped = piece.len() < markdown.len();
+    if let Some(presentation) = message.presentation.as_mut() {
+        if clipped {
+            presentation.truncated = true;
+        }
+        if !piece.is_empty() {
+            presentation.result_markdown = Some(piece.to_owned());
+        }
+    }
+    clipped
+}
+
 fn project_history_with_limits(
     messages: &[DialogMessage],
     current_turn: Option<&TurnId>,
     max_bytes: usize,
     max_items: usize,
+    result_markdown: &BTreeMap<usize, String>,
 ) -> (Vec<SubagentMessage>, bool) {
     let mut projected = Vec::with_capacity(messages.len().min(max_items));
     let mut retained_bytes = 0usize;
     let mut truncated = false;
 
-    for message in messages.iter().rev() {
+    for (index, message) in messages.iter().enumerate().rev() {
         if message.role == Role::User
             && current_turn.is_some_and(|turn_id| {
                 message.turn_display_anchor().is_some_and(|anchor| {
@@ -1277,8 +1841,23 @@ fn project_history_with_limits(
             truncated = true;
             continue;
         }
-        let display_message = SubagentMessage::from_dialog(message);
-        let bytes = message_size(&display_message);
+        let mut display_message = SubagentMessage::from_dialog(message);
+        if display_message.role == Role::Tool {
+            if let (Some(presentation), Some(markdown)) = (
+                display_message.presentation.as_mut(),
+                result_markdown.get(&index),
+            ) {
+                if presentation.mode != ToolPresentationMode::Reference && !markdown.is_empty() {
+                    presentation.result_markdown = Some(markdown.clone());
+                }
+            }
+        }
+        let allowed = MAX_ITEM_BYTES.min(max_bytes.saturating_sub(retained_bytes));
+        let mut bytes = message_size(&display_message);
+        if bytes > allowed && clip_projected_markdown(&mut display_message, allowed) {
+            truncated = true;
+            bytes = message_size(&display_message);
+        }
         if bytes > MAX_ITEM_BYTES || retained_bytes.saturating_add(bytes) > max_bytes {
             truncated = true;
             continue;
@@ -1294,6 +1873,37 @@ fn presentation_is_reference(presentation: &ToolPresentation) -> bool {
     presentation.mode == ToolPresentationMode::Reference
 }
 
+fn same_tool_invocation(left: &ToolPresentation, right: &ToolPresentation) -> bool {
+    left.session_id == right.session_id
+        && left.agent_id == right.agent_id
+        && left.turn_id == right.turn_id
+        && left.execution_id == right.execution_id
+        && left.call_id == right.call_id
+        && left.name == right.name
+        && left.is_root == right.is_root
+        && left.parent_execution_id == right.parent_execution_id
+}
+
+fn tool_activity_presentation_slot(
+    activity: &mut SubagentActivity,
+) -> Option<&mut Option<ToolPresentation>> {
+    match activity {
+        SubagentActivity::ToolStarted {
+            presentation: slot,
+            ..
+        }
+        | SubagentActivity::ToolChunk {
+            presentation: slot,
+            ..
+        }
+        | SubagentActivity::ToolCompleted {
+            presentation: slot,
+            ..
+        } => Some(slot),
+        _ => None,
+    }
+}
+
 fn tool_presentation_status_label(status: ToolPresentationStatus) -> &'static str {
     match status {
         ToolPresentationStatus::Running => "running",
@@ -1302,6 +1912,12 @@ fn tool_presentation_status_label(status: ToolPresentationStatus) -> &'static st
         ToolPresentationStatus::Cancelled => "cancelled",
         ToolPresentationStatus::OutcomeUnknown => "outcome_unknown",
     }
+}
+
+fn tool_preview_size(preview: &ToolPreview) -> usize {
+    size_of::<ToolPreview>()
+        .saturating_add(preview.title.len())
+        .saturating_add(preview.message.len())
 }
 
 fn tool_presentation_base_size(presentation: &ToolPresentation) -> usize {
@@ -1320,6 +1936,9 @@ fn tool_presentation_base_size(presentation: &ToolPresentation) -> usize {
                 .as_ref()
                 .map_or(0, String::len),
         );
+    if let Some(preview) = presentation.preview.as_ref() {
+        bytes = bytes.saturating_add(tool_preview_size(preview));
+    }
     for reference in &presentation.references {
         bytes = bytes
             .saturating_add(size_of::<ToolReference>())
@@ -1333,6 +1952,12 @@ fn tool_presentation_base_size(presentation: &ToolPresentation) -> usize {
 fn tool_presentation_size(presentation: &ToolPresentation) -> usize {
     tool_presentation_base_size(presentation)
         .saturating_add(presentation.content.as_ref().map_or(0, String::len))
+        .saturating_add(
+            presentation
+                .result_markdown
+                .as_ref()
+                .map_or(0, String::len),
+        )
 }
 
 fn bounded_presentation(
@@ -1365,6 +1990,8 @@ fn bounded_presentation(
         content: None,
         duration_ms: presentation.duration_ms,
         turn_interval: presentation.turn_interval.clone(),
+        preview: presentation.preview.clone(),
+        result_markdown: None,
     };
     let base = tool_presentation_base_size(&copy);
     if base > max_bytes {
@@ -1372,17 +1999,32 @@ fn bounded_presentation(
     }
     let mut clipped = false;
     if !reference {
+        let mut used = base;
         if let (Some(limit), Some(content)) =
             (content_limit, presentation.content.as_deref())
         {
-            let limit = limit.min(max_bytes.saturating_sub(base));
+            let limit = limit.min(max_bytes.saturating_sub(used));
             if limit > 0 && !content.is_empty() {
                 let piece = prefix(content, limit);
                 if piece.len() < content.len() {
                     copy.truncated = true;
                     clipped = true;
                 }
+                used = used.saturating_add(piece.len());
                 copy.content = Some(piece.to_owned());
+            }
+        }
+        if let Some(markdown) = presentation.result_markdown.as_deref() {
+            if !markdown.is_empty() {
+                let remaining = max_bytes.saturating_sub(used);
+                let piece = prefix(markdown, remaining);
+                if piece.len() < markdown.len() {
+                    copy.truncated = true;
+                    clipped = true;
+                }
+                if !piece.is_empty() {
+                    copy.result_markdown = Some(piece.to_owned());
+                }
             }
         }
     }
@@ -1488,6 +2130,17 @@ pub(crate) fn record(scope: &Scope, event: ChildDisplayEvent<'_>) {
     }
 }
 
+/// Applies an authoritative sealed invocation snapshot to the inherited child display capture.
+///
+/// Called by settlement before retiring the live presentation handle, so retained start/chunk/
+/// completion rows carry the exact terminal outcome instead of a stale Running snapshot.
+pub(crate) fn apply_settled_presentation(scope: &Scope, presentation: &ToolPresentation) {
+    if let Ok(Some(execution)) = scope.get_inherited(&CHILD_DISPLAY_CAPTURE) {
+        lock_or_recover(&execution.state).apply_settled_tool_presentation(presentation);
+        execution.retire_preview_for(presentation);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1495,8 +2148,11 @@ mod tests {
     use rcode_protocol::{
         AgentId, SessionId, ToolCallCompletedEvent, ToolCallRequest, ToolCallResult,
         ToolCallStartedEvent, ToolOutputChunkEvent, ToolPresentation, ToolPresentationHints,
-        ToolPresentationMode, ToolPresentationOwner, ToolPresentationStatus, ToolReference,
+        ToolPresentationMode, ToolPresentationOwner, ToolPresentationStatus, ToolPreview,
+        ToolPreviewKind, ToolReference, ToolRegistry,
     };
+    use serde_json::Value;
+    use std::collections::BTreeMap;
 
     fn tool_completed(
         session_id: SessionId,
@@ -1535,12 +2191,14 @@ mod tests {
         let baseline = [DialogMessage::system("inherited context", 1)];
         let displays = ChildDisplays::default();
         let guard = displays.begin(
+            &SessionId::new("session-a".to_string()),
             child.clone(),
             Some("task summary".to_string()),
             TurnId::new("turn-a".to_string()),
             None,
             &baseline,
             true,
+            None,
         );
         guard.attach(&child_scope);
 
@@ -1584,12 +2242,14 @@ mod tests {
         assert!(displays.is_current_generation(&child, &initial.generation));
 
         let first_guard = displays.begin(
+            &SessionId::new("session-generation".to_string()),
             child.clone(),
             Some("first task".to_string()),
             TurnId::new("turn-first".to_string()),
             None,
             &[],
             true,
+            None,
         );
         let first = displays.snapshot(&child);
         assert!(first.running);
@@ -1603,12 +2263,14 @@ mod tests {
         assert!(displays.is_current_generation(&child, &first.generation));
 
         let second_guard = displays.begin(
+            &SessionId::new("session-generation".to_string()),
             child.clone(),
             Some("second task".to_string()),
             TurnId::new("turn-second".to_string()),
             None,
             &[],
             true,
+            None,
         );
         second_guard.attach(&second_scope);
         let second = displays.snapshot(&child);
@@ -1646,15 +2308,17 @@ mod tests {
             task,
         ];
         let mut state = CaptureState::new(
+            &SessionId::new("session-seed".to_string()),
             ChildDisplayGeneration(1),
             Some("task summary".to_string()),
             turn_id,
             None,
             &[],
             false,
+            None,
         );
 
-        state.seed_history(&history);
+        state.seed_history(&history, &BTreeMap::new());
 
         assert_eq!(state.baseline.len(), 2);
         assert_eq!(state.baseline[0].role, Role::System);
@@ -1672,7 +2336,11 @@ mod tests {
             })
             .collect();
 
-        let (messages, truncated) = ChildDisplays::project_history(&history);
+        let (messages, truncated) = ChildDisplays::project_history(
+            &SessionId::new("session-projection".to_string()),
+            &history,
+            None,
+        );
 
         assert!(truncated);
         assert!(messages.len() < history.len());
@@ -1703,12 +2371,14 @@ mod tests {
     #[test]
     fn repeated_stream_reconciliation_charges_replaced_bytes_once() {
         let mut state = CaptureState::new(
+            &SessionId::new("session-accounting".to_string()),
             ChildDisplayGeneration(1),
             None,
             TurnId::new("turn-accounting".to_string()),
             None,
             &[],
             true,
+            None,
         );
         let streamed = "p".repeat(4_000);
 
@@ -1744,6 +2414,13 @@ mod tests {
                     .iter()
                     .map(|(call_id, capture)| tool_call_capture_size(call_id, capture))
                     .fold(0usize, usize::saturating_add),
+            )
+            .saturating_add(
+                state
+                    .completed_tool_calls
+                    .iter()
+                    .map(|call_id| size_of::<String>().saturating_add(call_id.len()))
+                    .fold(0usize, usize::saturating_add),
             );
         assert_eq!(state.retained_bytes, retained_bytes);
         assert!(state.retained_bytes <= MAX_CAPTURE_BYTES);
@@ -1756,12 +2433,14 @@ mod tests {
         let child = AgentId::new("child-tool".to_string());
         let displays = ChildDisplays::default();
         let _guard = displays.begin(
+            &SessionId::new("session-tool".to_string()),
             child.clone(),
             Some("tool task".to_string()),
             TurnId::new("turn-tool".to_string()),
             None,
             &[],
             true,
+            None,
         );
         _guard.attach(&turn_scope);
         let session_id = SessionId::new("session-tool".to_string());
@@ -1866,12 +2545,14 @@ mod tests {
         let child = AgentId::new("child-diagnostics".to_string());
         let displays = ChildDisplays::default();
         let _guard = displays.begin(
+            &SessionId::new("session-diagnostics".to_string()),
             child.clone(),
             Some("diagnostic task".to_string()),
             TurnId::new("turn-diagnostics".to_string()),
             None,
             &[],
             true,
+            None,
         );
         _guard.attach(&turn_scope);
         let session_id = SessionId::new("session-diagnostics".to_string());
@@ -1962,12 +2643,14 @@ mod tests {
         };
         let displays = ChildDisplays::default();
         let _guard = displays.begin(
+            &session_id,
             child.clone(),
             Some("reference task".to_string()),
             turn_id.clone(),
             None,
             &[],
             true,
+            None,
         );
         _guard.attach(&turn_scope);
         let owner = ToolPresentationOwner::new(ToolPresentation::running(
@@ -1988,6 +2671,12 @@ mod tests {
         let mut started_snapshot = handle.snapshot();
         assert_eq!(started_snapshot.mode, ToolPresentationMode::Reference);
         started_snapshot.content = Some("started bridge body sentinel".to_string());
+        started_snapshot.preview = Some(ToolPreview {
+            title: "Answer".to_string(),
+            message: "running child preview".to_string(),
+            max_lines: 1,
+            kind: ToolPreviewKind::Answer,
+        });
         let started = ToolCallStartedEvent {
             session_id: session_id.clone(),
             agent_id: child.clone(),
@@ -2001,6 +2690,20 @@ mod tests {
                 presentation: Some(&started_snapshot),
             },
         );
+        let running = displays.snapshot(&child);
+        assert!(matches!(
+            &running.live[0],
+            SubagentActivity::ToolStarted {
+                presentation: Some(presentation),
+                ..
+            } if presentation.mode == ToolPresentationMode::Reference
+                && presentation.content.is_none()
+                && presentation.references.is_empty()
+                && presentation
+                    .preview
+                    .as_ref()
+                    .is_some_and(|preview| preview.message == "running child preview")
+        ));
         let chunk = ToolOutputChunkEvent {
             session_id: session_id.clone(),
             agent_id: child.clone(),
@@ -2038,6 +2741,40 @@ mod tests {
             },
         );
 
+        let provisional = displays.snapshot(&child);
+        assert!(matches!(
+            &provisional.live[0],
+            SubagentActivity::ToolStarted {
+                presentation: Some(presentation),
+                ..
+            } if presentation.mode == ToolPresentationMode::Reference
+                && presentation.status == ToolPresentationStatus::Running
+                && presentation.content.is_none()
+                && presentation
+                    .preview
+                    .as_ref()
+                    .is_some_and(|preview| preview.message == "running child preview")
+        ));
+        assert!(matches!(
+            &provisional.live[1],
+            SubagentActivity::ToolCompleted {
+                content,
+                presentation,
+                ..
+            } if content.is_empty()
+                && presentation.as_ref().is_some_and(|presentation| {
+                    presentation.mode == ToolPresentationMode::Reference
+                        && presentation.status == ToolPresentationStatus::Running
+                        && presentation.preview.is_none()
+                        && presentation.result_markdown.is_none()
+                        && presentation.content.is_none()
+                })
+        ));
+        let sealed = owner
+            .finish(ToolPresentationStatus::Succeeded, Some(&completed.result))
+            .expect("reference presentation seals");
+        apply_settled_presentation(&turn_scope, &sealed);
+
         let display = displays.snapshot(&child);
         assert_eq!(display.live.len(), 2);
         assert!(matches!(
@@ -2046,8 +2783,14 @@ mod tests {
                 presentation: Some(presentation),
                 ..
             } if presentation.mode == ToolPresentationMode::Reference
+                && presentation.status == ToolPresentationStatus::Succeeded
                 && presentation.content.is_none()
-                && presentation.references.is_empty()
+                && presentation.preview.is_none()
+                && presentation.result_markdown.is_none()
+                && presentation.references
+                    == vec![ToolReference::Subagent {
+                        child_agent_id: nested.clone()
+                    }]
         ));
         let (content, presentation) = match &display.live[1] {
             SubagentActivity::ToolCompleted {
@@ -2083,6 +2826,7 @@ mod tests {
             "chunk bridge body sentinel",
             "completed bridge body sentinel",
             "B answer sentinel",
+            "running child preview",
         ] {
             assert!(!rendered.contains(sentinel), "debug leaked {sentinel}");
             assert!(!encoded.contains(sentinel), "json leaked {sentinel}");
@@ -2101,7 +2845,7 @@ mod tests {
             arguments: Default::default(),
         };
         let owner = ToolPresentationOwner::new(ToolPresentation::running(
-            session_id,
+            session_id.clone(),
             child,
             turn_id,
             "exec-settled".to_string(),
@@ -2130,7 +2874,8 @@ mod tests {
         sealed.write_metadata(&mut message);
         assert!(message.content.contains("B answer sentinel"));
 
-        let (projected, truncated) = ChildDisplays::project_history(&[message]);
+        let (projected, truncated) =
+            ChildDisplays::project_history(&session_id, &[message], None);
         assert!(!truncated);
         assert_eq!(projected.len(), 1);
         assert_eq!(projected[0].role, Role::Tool);
@@ -2152,5 +2897,1481 @@ mod tests {
         let encoded = serde_json::to_string(&projected).expect("serialize settled projection");
         assert!(!rendered.contains("B answer sentinel"));
         assert!(!encoded.contains("B answer sentinel"));
+    }
+
+    fn preview_handle(
+        session_id: SessionId,
+        agent_id: AgentId,
+        turn_id: TurnId,
+        execution_id: &str,
+        call: &ToolCallRequest,
+    ) -> ToolPresentationHandle {
+        ToolPresentationOwner::new(ToolPresentation::running(
+            session_id,
+            agent_id,
+            turn_id,
+            execution_id.to_string(),
+            None,
+            false,
+            call,
+        ))
+        .handle()
+    }
+
+    #[test]
+    fn bound_handle_receives_latest_single_row_previews_without_capture_lock_callback() {
+        let root = Scope::new_root(ConfigDocument::new());
+        let child_scope = root.fork();
+        let child = AgentId::new("child-preview".to_string());
+        let owner = AgentId::new("owner-preview".to_string());
+        let owner_turn = TurnId::new("owner-turn".to_string());
+        let turn_id = TurnId::new("child-turn".to_string());
+        let session_id = SessionId::new("session-preview".to_string());
+        let displays = Arc::new(ChildDisplays::default());
+        let guard = displays.begin(
+            &session_id,
+            child.clone(),
+            None,
+            turn_id.clone(),
+            None,
+            &[],
+            true,
+            None,
+        );
+        guard.attach(&child_scope);
+        let call = ToolCallRequest {
+            id: "exec-preview-call".to_string(),
+            name: "spawn_subagent".to_string(),
+            arguments: Default::default(),
+        };
+        let handle = preview_handle(
+            session_id.clone(),
+            owner,
+            owner_turn,
+            "exec-preview",
+            &call,
+        );
+        let callback_displays = Arc::downgrade(&displays);
+        let callback_child = child.clone();
+        handle.set_preview_notifier(Some(Arc::new(move || {
+            if let Some(displays) = callback_displays.upgrade() {
+                let snapshot = displays.snapshot(&callback_child);
+                let _ = snapshot.running;
+            }
+        })));
+        guard.bind_preview(handle.clone());
+        assert_eq!(handle.snapshot().preview, None);
+
+        record(&child_scope, ChildDisplayEvent::Thinking("  plan\n\tstep  "));
+        let preview = handle.snapshot().preview.expect("thinking preview");
+        assert_eq!(preview.title, "Thinking");
+        assert_eq!(preview.message, "plan step");
+        assert_eq!(preview.max_lines, 1);
+        assert_eq!(preview.kind, ToolPreviewKind::Thinking);
+        assert_ne!(preview.title, preview.message);
+        let thinking_revision = handle.snapshot().revision;
+
+        record(&child_scope, ChildDisplayEvent::Answer("alpha "));
+        record(&child_scope, ChildDisplayEvent::Answer(" beta"));
+        assert_eq!(
+            handle.snapshot().preview,
+            Some(ToolPreview {
+                title: "Answer".to_string(),
+                message: "alpha beta".to_string(),
+                max_lines: 1,
+                kind: ToolPreviewKind::Answer,
+            })
+        );
+        assert!(handle.snapshot().revision > thinking_revision);
+        let completed = DialogMessage::assistant("alpha beta", Vec::new(), 1);
+        record(&child_scope, ChildDisplayEvent::Completed(&completed));
+        assert_eq!(
+            handle
+                .snapshot()
+                .preview
+                .as_ref()
+                .map(|preview| preview.message.as_str()),
+            Some("alpha beta")
+        );
+        let unchanged_revision = handle.snapshot().revision;
+        record(&child_scope, ChildDisplayEvent::Completed(&completed));
+        assert_eq!(
+            handle.snapshot().revision,
+            unchanged_revision,
+            "unchanged preview suppresses a revision bump"
+        );
+
+        let long = format!("{}\u{00e9}", "x".repeat(600));
+        record(&child_scope, ChildDisplayEvent::Answer(&long));
+        let preview = handle.snapshot().preview.expect("latest answer");
+        assert_eq!(preview.title, "Answer");
+        assert_eq!(preview.kind, ToolPreviewKind::Answer);
+        assert_eq!(preview.message.len(), MAX_PREVIEW_TEXT_TAIL_BYTES);
+        assert!(preview.message.ends_with('\u{00e9}'));
+
+        let started = ToolCallStartedEvent {
+            session_id: session_id.clone(),
+            agent_id: child.clone(),
+            turn_id: turn_id.clone(),
+            call: ToolCallRequest {
+                id: "call-a".to_string(),
+                name: format!("  read\nfile{}", "z".repeat(80)),
+                arguments: Default::default(),
+            },
+        };
+        record(
+            &child_scope,
+            ChildDisplayEvent::ToolStarted {
+                event: &started,
+                presentation: None,
+            },
+        );
+        let preview = handle.snapshot().preview.expect("latest tool");
+        assert_eq!(preview.title, "Tool");
+        assert_eq!(preview.kind, ToolPreviewKind::Tool);
+        assert_ne!(preview.title, preview.message);
+        assert_eq!(preview.max_lines, 1);
+        assert_eq!(preview.message.chars().count(), MAX_PREVIEW_TOOL_NAME_CHARS);
+        assert!(preview.message.starts_with("read file"));
+
+        let chunk = ToolOutputChunkEvent {
+            session_id: session_id.clone(),
+            agent_id: child.clone(),
+            turn_id: turn_id.clone(),
+            call_id: "call-a".to_string(),
+            stream: "stdout".to_string(),
+            chunk: "output sentinel".to_string(),
+        };
+        record(
+            &child_scope,
+            ChildDisplayEvent::ToolChunk {
+                event: &chunk,
+                presentation: None,
+            },
+        );
+        record(
+            &child_scope,
+            ChildDisplayEvent::ToolStarted {
+                event: &started,
+                presentation: None,
+            },
+        );
+        let started_b = ToolCallStartedEvent {
+            session_id: session_id.clone(),
+            agent_id: child.clone(),
+            turn_id: turn_id.clone(),
+            call: ToolCallRequest {
+                id: "call-b".to_string(),
+                name: "shell".to_string(),
+                arguments: Default::default(),
+            },
+        };
+        record(
+            &child_scope,
+            ChildDisplayEvent::ToolStarted {
+                event: &started_b,
+                presentation: None,
+            },
+        );
+        assert_eq!(
+            handle
+                .snapshot()
+                .preview
+                .as_ref()
+                .map(|preview| (preview.title.as_str(), preview.message.as_str())),
+            Some(("Tool", "shell"))
+        );
+        // A duplicate start and chunk of an older call must not steal the latest activity.
+        record(
+            &child_scope,
+            ChildDisplayEvent::ToolStarted {
+                event: &started,
+                presentation: None,
+            },
+        );
+        record(
+            &child_scope,
+            ChildDisplayEvent::ToolChunk {
+                event: &chunk,
+                presentation: None,
+            },
+        );
+        assert_eq!(
+            handle
+                .snapshot()
+                .preview
+                .as_ref()
+                .map(|preview| preview.message.as_str()),
+            Some("shell")
+        );
+        let completed_a = tool_completed(
+            session_id.clone(),
+            child.clone(),
+            turn_id.clone(),
+            "call-a",
+            &started.call.name,
+            "output sentinel",
+            false,
+            false,
+            ToolFeedback::Standard,
+        );
+        record(
+            &child_scope,
+            ChildDisplayEvent::ToolCompleted {
+                event: &completed_a,
+                presentation: None,
+            },
+        );
+        assert_eq!(
+            handle
+                .snapshot()
+                .preview
+                .as_ref()
+                .map(|preview| preview.message.as_str()),
+            Some("shell")
+        );
+        let rejected = tool_completed(
+            session_id,
+            child.clone(),
+            turn_id,
+            "call-rejected",
+            "  reject\tme ",
+            "not allowed",
+            true,
+            false,
+            ToolFeedback::Standard,
+        );
+        record(
+            &child_scope,
+            ChildDisplayEvent::ToolCompleted {
+                event: &rejected,
+                presentation: None,
+            },
+        );
+        assert_eq!(
+            handle
+                .snapshot()
+                .preview
+                .as_ref()
+                .map(|preview| (preview.title.as_str(), preview.message.as_str())),
+            Some(("Tool", "reject me"))
+        );
+        let started_new = ToolCallStartedEvent {
+            session_id: SessionId::new("session-preview".to_string()),
+            agent_id: child.clone(),
+            turn_id: TurnId::new("child-turn".to_string()),
+            call: ToolCallRequest {
+                id: "call-new".to_string(),
+                name: "newer".to_string(),
+                arguments: Default::default(),
+            },
+        };
+        record(
+            &child_scope,
+            ChildDisplayEvent::ToolStarted {
+                event: &started_new,
+                presentation: None,
+            },
+        );
+        // A duplicate completion of the rejected call must not roll back the newer preview.
+        record(
+            &child_scope,
+            ChildDisplayEvent::ToolCompleted {
+                event: &rejected,
+                presentation: None,
+            },
+        );
+        assert_eq!(
+            handle
+                .snapshot()
+                .preview
+                .as_ref()
+                .map(|preview| preview.message.as_str()),
+            Some("newer")
+        );
+        let empty_completed = DialogMessage::assistant("", Vec::new(), 2);
+        record(
+            &child_scope,
+            ChildDisplayEvent::Completed(&empty_completed),
+        );
+        assert_eq!(
+            handle
+                .snapshot()
+                .preview
+                .as_ref()
+                .map(|preview| preview.message.as_str()),
+            Some("newer")
+        );
+        guard.retire_preview();
+        assert_eq!(handle.snapshot().preview, None);
+        record(&child_scope, ChildDisplayEvent::Answer("after retire"));
+        assert_eq!(handle.snapshot().preview, None);
+        assert!(displays.snapshot(&child).running);
+    }
+
+    #[test]
+    fn preview_binding_retires_on_replacement_drop_without_clearing_foreign_calls() {
+        let root = Scope::new_root(ConfigDocument::new());
+        let first_scope = root.fork();
+        let second_scope = root.fork();
+        let other_scope = root.fork();
+        let child = AgentId::new("child-binding".to_string());
+        let other = AgentId::new("other-binding".to_string());
+        let owner = AgentId::new("owner-binding".to_string());
+        let turn_id = TurnId::new("owner-turn".to_string());
+        let session_id = SessionId::new("session-binding".to_string());
+        let call = ToolCallRequest {
+            id: "launch-call".to_string(),
+            name: "spawn_subagent".to_string(),
+            arguments: Default::default(),
+        };
+        let displays = ChildDisplays::default();
+
+        let first_handle = preview_handle(
+            session_id.clone(),
+            owner.clone(),
+            turn_id.clone(),
+            "exec-first",
+            &call,
+        );
+        let first = displays.begin(
+            &session_id,
+            child.clone(),
+            None,
+            TurnId::new("first-turn".to_string()),
+            None,
+            &[],
+            true,
+            None,
+        );
+        first.attach(&first_scope);
+        first.bind_preview(first_handle.clone());
+        record(&first_scope, ChildDisplayEvent::Answer("first"));
+        assert_eq!(
+            first_handle.snapshot().preview,
+            Some(ToolPreview {
+                title: "Answer".to_string(),
+                message: "first".to_string(),
+                max_lines: 1,
+                kind: ToolPreviewKind::Answer,
+            })
+        );
+
+        // Replacing the generation retires the old preview and binds only the new handle.
+        let second_handle = preview_handle(
+            session_id.clone(),
+            owner.clone(),
+            turn_id.clone(),
+            "exec-second",
+            &call,
+        );
+        let second = displays.begin(
+            &session_id,
+            child.clone(),
+            None,
+            TurnId::new("second-turn".to_string()),
+            None,
+            &[],
+            true,
+            None,
+        );
+        second.attach(&second_scope);
+        assert_eq!(first_handle.snapshot().preview, None);
+        second.bind_preview(second_handle.clone());
+        record(&second_scope, ChildDisplayEvent::Answer("second"));
+        assert_eq!(
+            second_handle
+                .snapshot()
+                .preview
+                .as_ref()
+                .map(|preview| preview.message.as_str()),
+            Some("second")
+        );
+
+        // Dropping the stale guard and recording stale events must neither clear the fresh
+        // binding nor expose stale activity.
+        drop(first);
+        record(&first_scope, ChildDisplayEvent::Answer("stale"));
+        assert_eq!(
+            second_handle
+                .snapshot()
+                .preview
+                .as_ref()
+                .map(|preview| preview.message.as_str()),
+            Some("second")
+        );
+        assert!(displays.snapshot(&child).running);
+
+        let other_handle = preview_handle(
+            session_id.clone(),
+            owner,
+            turn_id,
+            "exec-other",
+            &call,
+        );
+        let other_guard = displays.begin(
+            &session_id,
+            other.clone(),
+            None,
+            TurnId::new("other-turn".to_string()),
+            None,
+            &[],
+            true,
+            None,
+        );
+        other_guard.attach(&other_scope);
+        other_guard.bind_preview(other_handle.clone());
+        record(&other_scope, ChildDisplayEvent::Answer("other"));
+        assert_eq!(
+            other_handle
+                .snapshot()
+                .preview
+                .as_ref()
+                .map(|preview| preview.message.as_str()),
+            Some("other")
+        );
+
+        // Dropping one child clears only its own bound handle, never a foreign invocation.
+        drop(second);
+        assert_eq!(second_handle.snapshot().preview, None);
+        assert_eq!(
+            other_handle
+                .snapshot()
+                .preview
+                .as_ref()
+                .map(|preview| preview.message.as_str()),
+            Some("other")
+        );
+        drop(other_guard);
+        assert_eq!(other_handle.snapshot().preview, None);
+
+        // A stale guard cannot bind after its generation was replaced.
+        let replaced = displays.begin(
+            &SessionId::new("session-binding".to_string()),
+            child.clone(),
+            None,
+            TurnId::new("replaced-turn".to_string()),
+            None,
+            &[],
+            true,
+            None,
+        );
+        let live = displays.begin(
+            &SessionId::new("session-binding".to_string()),
+            child.clone(),
+            None,
+            TurnId::new("live-turn".to_string()),
+            None,
+            &[],
+            true,
+            None,
+        );
+        let stale_handle = preview_handle(
+            SessionId::new("session-binding".to_string()),
+            AgentId::new("owner-binding".to_string()),
+            TurnId::new("owner-turn".to_string()),
+            "exec-stale",
+            &ToolCallRequest {
+                id: "launch-call".to_string(),
+                name: "spawn_subagent".to_string(),
+                arguments: Default::default(),
+            },
+        );
+        replaced.bind_preview(stale_handle.clone());
+        record(&first_scope, ChildDisplayEvent::Answer("still stale"));
+        assert_eq!(stale_handle.snapshot().preview, None);
+        drop(replaced);
+        assert_eq!(stale_handle.snapshot().preview, None);
+        drop(live);
+    }
+
+    #[test]
+    fn live_completed_and_reference_presentations_keep_or_suppress_display_fields() {
+        let root = Scope::new_root(ConfigDocument::new());
+        let turn_scope = root.fork();
+        let child = AgentId::new("child-live-fields".to_string());
+        let session_id = SessionId::new("session-live-fields".to_string());
+        let turn_id = TurnId::new("turn-live-fields".to_string());
+        let displays = ChildDisplays::default();
+        let guard = displays.begin(
+            &session_id,
+            child.clone(),
+            Some("live fields".to_string()),
+            turn_id.clone(),
+            None,
+            &[],
+            true,
+            None,
+        );
+        guard.attach(&turn_scope);
+        let call = ToolCallRequest {
+            id: "call-live".to_string(),
+            name: "render".to_string(),
+            arguments: Default::default(),
+        };
+        let owner = ToolPresentationOwner::new(ToolPresentation::running(
+            session_id.clone(),
+            child.clone(),
+            turn_id.clone(),
+            "exec-live".to_string(),
+            None,
+            false,
+            &call,
+        ));
+        let handle = owner.handle();
+        let started = ToolCallStartedEvent {
+            session_id: session_id.clone(),
+            agent_id: child.clone(),
+            turn_id: turn_id.clone(),
+            call: call.clone(),
+        };
+        let mut started_snapshot = handle.snapshot();
+        started_snapshot.revision = 5;
+        started_snapshot.preview = Some(ToolPreview {
+            title: "Tool".to_string(),
+            message: "starting".to_string(),
+            max_lines: 1,
+            kind: ToolPreviewKind::Tool,
+        });
+        record(
+            &turn_scope,
+            ChildDisplayEvent::ToolStarted {
+                event: &started,
+                presentation: Some(&started_snapshot),
+            },
+        );
+        let chunk = ToolOutputChunkEvent {
+            session_id: session_id.clone(),
+            agent_id: child.clone(),
+            turn_id: turn_id.clone(),
+            call_id: call.id.clone(),
+            stream: "stdout".to_string(),
+            chunk: "chunk".to_string(),
+        };
+        let mut chunk_snapshot = handle.snapshot();
+        chunk_snapshot.revision = 7;
+        chunk_snapshot.preview = Some(ToolPreview {
+            title: "Tool".to_string(),
+            message: "chunk tail".to_string(),
+            max_lines: 1,
+            kind: ToolPreviewKind::Tool,
+        });
+        record(
+            &turn_scope,
+            ChildDisplayEvent::ToolChunk {
+                event: &chunk,
+                presentation: Some(&chunk_snapshot),
+            },
+        );
+        let mut completed_snapshot = handle.snapshot();
+        completed_snapshot.preview = None;
+        completed_snapshot.result_markdown = None;
+        let completed = tool_completed(
+            session_id.clone(),
+            child.clone(),
+            turn_id.clone(),
+            &call.id,
+            &call.name,
+            "body",
+            false,
+            false,
+            ToolFeedback::Standard,
+        );
+        record(
+            &turn_scope,
+            ChildDisplayEvent::ToolCompleted {
+                event: &completed,
+                presentation: Some(&completed_snapshot),
+            },
+        );
+
+        let ref_call = ToolCallRequest {
+            id: "call-ref-live".to_string(),
+            name: "spawn_subagent".to_string(),
+            arguments: Default::default(),
+        };
+        let ref_owner = ToolPresentationOwner::new(ToolPresentation::running(
+            session_id.clone(),
+            child.clone(),
+            turn_id.clone(),
+            "exec-ref-live".to_string(),
+            None,
+            false,
+            &ref_call,
+        ));
+        ref_owner.handle().configure(ToolPresentationHints {
+            mode: ToolPresentationMode::Reference,
+            title: Some("Child".to_string()),
+            summary: Some("running".to_string()),
+        });
+        let mut ref_completed = ref_owner.handle().snapshot();
+        ref_completed.status = ToolPresentationStatus::Succeeded;
+        ref_completed.revision = ref_completed.revision.saturating_add(1);
+        ref_completed.preview = Some(ToolPreview {
+            title: "Tool".to_string(),
+            message: "reference preview".to_string(),
+            max_lines: 1,
+            kind: ToolPreviewKind::Tool,
+        });
+        ref_completed.result_markdown = Some("**bridge markdown sentinel**".to_string());
+        let ref_completed_event = tool_completed(
+            session_id,
+            child.clone(),
+            turn_id,
+            &ref_call.id,
+            &ref_call.name,
+            "bridge body sentinel",
+            false,
+            false,
+            ToolFeedback::Standard,
+        );
+        record(
+            &turn_scope,
+            ChildDisplayEvent::ToolCompleted {
+                event: &ref_completed_event,
+                presentation: Some(&ref_completed),
+            },
+        );
+
+        let provisional = displays.snapshot(&child);
+        assert!(matches!(
+            &provisional.live[0],
+            SubagentActivity::ToolStarted {
+                presentation: Some(presentation),
+                ..
+            } if presentation.status == ToolPresentationStatus::Running
+                && presentation.revision == started_snapshot.revision
+                && presentation
+                    .preview
+                    .as_ref()
+                    .is_some_and(|preview| preview.message == "starting")
+        ));
+        assert!(matches!(
+            &provisional.live[1],
+            SubagentActivity::ToolChunk {
+                presentation: Some(presentation),
+                ..
+            } if presentation.status == ToolPresentationStatus::Running
+                && presentation.revision == chunk_snapshot.revision
+                && presentation
+                    .preview
+                    .as_ref()
+                    .is_some_and(|preview| preview.message == "chunk tail")
+        ));
+        assert!(matches!(
+            &provisional.live[2],
+            SubagentActivity::ToolCompleted {
+                presentation: Some(presentation),
+                ..
+            } if presentation.status == ToolPresentationStatus::Running
+                && presentation.revision == completed_snapshot.revision
+                && presentation.preview.is_none()
+                && presentation.result_markdown.is_none()
+        ));
+        assert!(matches!(
+            &provisional.live[3],
+            SubagentActivity::ToolCompleted {
+                presentation: Some(presentation),
+                content,
+                ..
+            } if presentation.mode == ToolPresentationMode::Reference
+                && presentation.status == ToolPresentationStatus::Running
+                && presentation.preview.is_none()
+                && presentation.result_markdown.is_none()
+                && content.is_empty()
+        ));
+
+        let mut sealed = owner.handle().snapshot();
+        sealed.status = ToolPresentationStatus::Succeeded;
+        sealed.revision = 8;
+        sealed.preview = None;
+        sealed.result_markdown = None;
+        apply_settled_presentation(&turn_scope, &sealed);
+
+        let display = displays.snapshot(&child);
+        assert!(matches!(
+            &display.live[0],
+            SubagentActivity::ToolStarted {
+                presentation: Some(presentation),
+                ..
+            } if presentation.status == ToolPresentationStatus::Succeeded
+                && presentation.preview.is_none()
+                && presentation.result_markdown.is_none()
+                && presentation.revision == 8
+        ));
+        assert!(matches!(
+            &display.live[1],
+            SubagentActivity::ToolChunk {
+                presentation: Some(presentation),
+                ..
+            } if presentation.status == ToolPresentationStatus::Succeeded
+                && presentation.preview.is_none()
+                && presentation.result_markdown.is_none()
+                && presentation.revision == 8
+        ));
+        assert!(matches!(
+            &display.live[2],
+            SubagentActivity::ToolCompleted {
+                presentation: Some(presentation),
+                ..
+            } if presentation.status == ToolPresentationStatus::Succeeded
+                && presentation.preview.is_none()
+                && presentation.result_markdown.is_none()
+                && presentation.revision == 8
+        ));
+        assert!(matches!(
+            &display.live[3],
+            SubagentActivity::ToolCompleted {
+                presentation: Some(presentation),
+                content,
+                ..
+            } if presentation.mode == ToolPresentationMode::Reference
+                && presentation.status == ToolPresentationStatus::Running
+                && presentation.preview.is_none()
+                && presentation.result_markdown.is_none()
+                && content.is_empty()
+        ));
+        let encoded = serde_json::to_string(&display.live).expect("serialize live activities");
+        assert!(!encoded.contains("bridge markdown sentinel"));
+        assert!(!encoded.contains("bridge body sentinel"));
+        assert!(!encoded.contains("starting"));
+        assert!(!encoded.contains("chunk tail"));
+    }
+
+    #[test]
+    fn settled_presentation_hook_updates_retained_invocation_rows() {
+        let root = Scope::new_root(ConfigDocument::new());
+        let turn_scope = root.fork();
+        let child = AgentId::new("child-sealed-hook".to_string());
+        let session_id = SessionId::new("session-sealed-hook".to_string());
+        let turn_id = TurnId::new("turn-sealed-hook".to_string());
+        let displays = ChildDisplays::default();
+        let guard = displays.begin(
+            &session_id,
+            child.clone(),
+            Some("sealed hook".to_string()),
+            turn_id.clone(),
+            None,
+            &[],
+            true,
+            None,
+        );
+        guard.attach(&turn_scope);
+        let call = ToolCallRequest {
+            id: "call-sealed".to_string(),
+            name: "shell".to_string(),
+            arguments: Default::default(),
+        };
+        let owner = ToolPresentationOwner::new(ToolPresentation::running(
+            session_id.clone(),
+            child.clone(),
+            turn_id.clone(),
+            "exec-sealed".to_string(),
+            None,
+            false,
+            &call,
+        ));
+        let started_snapshot = owner.handle().snapshot();
+        let started = ToolCallStartedEvent {
+            session_id: session_id.clone(),
+            agent_id: child.clone(),
+            turn_id: turn_id.clone(),
+            call: call.clone(),
+        };
+        record(
+            &turn_scope,
+            ChildDisplayEvent::ToolStarted {
+                event: &started,
+                presentation: Some(&started_snapshot),
+            },
+        );
+        let chunk = ToolOutputChunkEvent {
+            session_id: session_id.clone(),
+            agent_id: child.clone(),
+            turn_id: turn_id.clone(),
+            call_id: call.id.clone(),
+            stream: "stdout".to_string(),
+            chunk: "chunk body".to_string(),
+        };
+        let mut chunk_snapshot = owner.handle().snapshot();
+        chunk_snapshot.revision = started_snapshot.revision.saturating_add(1);
+        record(
+            &turn_scope,
+            ChildDisplayEvent::ToolChunk {
+                event: &chunk,
+                presentation: Some(&chunk_snapshot),
+            },
+        );
+        let completed_event = tool_completed(
+            session_id,
+            child.clone(),
+            turn_id,
+            &call.id,
+            &call.name,
+            "body",
+            false,
+            false,
+            ToolFeedback::Standard,
+        );
+        let mut completed_snapshot = owner.handle().snapshot();
+        completed_snapshot.status = ToolPresentationStatus::Succeeded;
+        completed_snapshot.revision = chunk_snapshot.revision.saturating_add(1);
+        completed_snapshot.result_markdown = Some("early result".to_string());
+        record(
+            &turn_scope,
+            ChildDisplayEvent::ToolCompleted {
+                event: &completed_event,
+                presentation: Some(&completed_snapshot),
+            },
+        );
+
+        let provisional = displays.snapshot(&child);
+        assert!(matches!(
+            &provisional.live[0],
+            SubagentActivity::ToolStarted {
+                presentation: Some(presentation),
+                ..
+            } if presentation.status == ToolPresentationStatus::Running
+                && presentation.revision == started_snapshot.revision
+        ));
+        assert!(matches!(
+            &provisional.live[1],
+            SubagentActivity::ToolChunk {
+                presentation: Some(presentation),
+                ..
+            } if presentation.status == ToolPresentationStatus::Running
+                && presentation.revision == chunk_snapshot.revision
+        ));
+        assert!(matches!(
+            &provisional.live[2],
+            SubagentActivity::ToolCompleted {
+                presentation: Some(presentation),
+                ..
+            } if presentation.status == ToolPresentationStatus::Running
+                && presentation.revision == completed_snapshot.revision
+                && presentation.preview.is_none()
+                && presentation.result_markdown.is_none()
+        ));
+
+        let mut sealed = owner.handle().snapshot();
+        sealed.status = ToolPresentationStatus::Succeeded;
+        // Deliberately no newer revision than the provisional terminal snapshot: the sealed
+        // result must still supersede it rather than being blocked as stale.
+        sealed.revision = completed_snapshot.revision;
+        sealed.duration_ms = Some(42);
+        sealed.result_markdown = Some("**sealed result**".to_string());
+        sealed.preview = Some(ToolPreview {
+            title: "Tool".to_string(),
+            message: "stale sealed preview".to_string(),
+            max_lines: 1,
+            kind: ToolPreviewKind::Tool,
+        });
+        apply_settled_presentation(&turn_scope, &sealed);
+
+        let display = displays.snapshot(&child);
+        assert_eq!(display.live.len(), 3);
+        for index in 0..3 {
+            let presentation = match &display.live[index] {
+                SubagentActivity::ToolStarted {
+                    presentation: Some(presentation),
+                    ..
+                }
+                | SubagentActivity::ToolChunk {
+                    presentation: Some(presentation),
+                    ..
+                }
+                | SubagentActivity::ToolCompleted {
+                    presentation: Some(presentation),
+                    ..
+                } => presentation,
+                other => panic!("expected retained tool row, got {other:?}"),
+            };
+            assert_eq!(presentation.status, ToolPresentationStatus::Succeeded);
+            assert_eq!(presentation.revision, sealed.revision);
+            assert_eq!(presentation.duration_ms, Some(42));
+            assert_eq!(
+                presentation.result_markdown.as_deref(),
+                Some("**sealed result**")
+            );
+            assert!(presentation.preview.is_none());
+        }
+    }
+
+    #[test]
+    fn settled_reconciliation_requires_exact_identity_and_keeps_repeated_call_ids_distinct() {
+        let root = Scope::new_root(ConfigDocument::new());
+        let turn_scope = root.fork();
+        let child = AgentId::new("child-reconcile".to_string());
+        let session_id = SessionId::new("session-reconcile".to_string());
+        let turn_id = TurnId::new("turn-reconcile".to_string());
+        let call = ToolCallRequest {
+            id: "repeated-call".to_string(),
+            name: "shell".to_string(),
+            arguments: Default::default(),
+        };
+        let orphan_call = ToolCallRequest {
+            id: "orphan-call".to_string(),
+            name: "shell".to_string(),
+            arguments: Default::default(),
+        };
+        let displays = ChildDisplays::default();
+        let guard = displays.begin(
+            &session_id,
+            child.clone(),
+            Some("reconciliation".to_string()),
+            turn_id.clone(),
+            None,
+            &[],
+            true,
+            None,
+        );
+        guard.attach(&turn_scope);
+
+        let first_owner = ToolPresentationOwner::new(ToolPresentation::running(
+            session_id.clone(),
+            child.clone(),
+            turn_id.clone(),
+            "exec-first".to_string(),
+            None,
+            false,
+            &call,
+        ));
+        let second_owner = ToolPresentationOwner::new(ToolPresentation::running(
+            session_id.clone(),
+            child.clone(),
+            turn_id.clone(),
+            "exec-second".to_string(),
+            None,
+            false,
+            &call,
+        ));
+        let first_started = first_owner.handle().snapshot();
+        let second_started = second_owner.handle().snapshot();
+
+        let started_event = ToolCallStartedEvent {
+            session_id: session_id.clone(),
+            agent_id: child.clone(),
+            turn_id: turn_id.clone(),
+            call: call.clone(),
+        };
+        record(
+            &turn_scope,
+            ChildDisplayEvent::ToolStarted {
+                event: &started_event,
+                presentation: Some(&first_started),
+            },
+        );
+        let mut forged_completion = first_started.clone();
+        forged_completion.status = ToolPresentationStatus::Succeeded;
+        forged_completion.result_markdown = Some("**forged first result**".to_string());
+        let first_completed_event = tool_completed(
+            session_id.clone(),
+            child.clone(),
+            turn_id.clone(),
+            &call.id,
+            &call.name,
+            "first output",
+            false,
+            false,
+            ToolFeedback::Standard,
+        );
+        record(
+            &turn_scope,
+            ChildDisplayEvent::ToolCompleted {
+                event: &first_completed_event,
+                presentation: Some(&forged_completion),
+            },
+        );
+
+        record(
+            &turn_scope,
+            ChildDisplayEvent::ToolStarted {
+                event: &started_event,
+                presentation: Some(&second_started),
+            },
+        );
+        let mut provisional_second = second_started.clone();
+        provisional_second.result_markdown = Some("**forged second result**".to_string());
+        let second_completed_event = tool_completed(
+            session_id.clone(),
+            child.clone(),
+            turn_id.clone(),
+            &call.id,
+            &call.name,
+            "second output",
+            false,
+            false,
+            ToolFeedback::Standard,
+        );
+        record(
+            &turn_scope,
+            ChildDisplayEvent::ToolCompleted {
+                event: &second_completed_event,
+                presentation: Some(&provisional_second),
+            },
+        );
+
+        let orphan_owner = ToolPresentationOwner::new(ToolPresentation::running(
+            session_id.clone(),
+            child.clone(),
+            turn_id.clone(),
+            "exec-orphan".to_string(),
+            None,
+            false,
+            &orphan_call,
+        ));
+        let orphan_started = orphan_owner.handle().snapshot();
+        let orphan_started_event = ToolCallStartedEvent {
+            session_id: session_id.clone(),
+            agent_id: child.clone(),
+            turn_id: turn_id.clone(),
+            call: orphan_call.clone(),
+        };
+        record(
+            &turn_scope,
+            ChildDisplayEvent::ToolStarted {
+                event: &orphan_started_event,
+                presentation: Some(&orphan_started),
+            },
+        );
+        let orphan_completed_event = tool_completed(
+            session_id.clone(),
+            child.clone(),
+            turn_id.clone(),
+            &orphan_call.id,
+            &orphan_call.name,
+            "orphan output",
+            false,
+            false,
+            ToolFeedback::Standard,
+        );
+        record(
+            &turn_scope,
+            ChildDisplayEvent::ToolCompleted {
+                event: &orphan_completed_event,
+                presentation: None,
+            },
+        );
+
+        let rows_for =
+            |display: &ChildDisplaySnapshot, execution_id: &str| -> Vec<ToolPresentation> {
+                display
+                    .live
+                    .iter()
+                    .filter_map(|activity| match activity {
+                        SubagentActivity::ToolStarted {
+                            presentation: Some(presentation),
+                            ..
+                        }
+                        | SubagentActivity::ToolChunk {
+                            presentation: Some(presentation),
+                            ..
+                        }
+                        | SubagentActivity::ToolCompleted {
+                            presentation: Some(presentation),
+                            ..
+                        } if presentation.execution_id == execution_id => {
+                            Some(presentation.clone())
+                        }
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            };
+
+        let provisional = displays.snapshot(&child);
+        assert_eq!(provisional.live.len(), 6);
+        let first_rows = rows_for(&provisional, "exec-first");
+        assert_eq!(first_rows.len(), 2);
+        for presentation in &first_rows {
+            assert_eq!(presentation.status, ToolPresentationStatus::Running);
+            assert_eq!(presentation.revision, first_started.revision);
+            assert!(presentation.preview.is_none());
+            assert!(presentation.result_markdown.is_none());
+        }
+        let second_rows = rows_for(&provisional, "exec-second");
+        assert_eq!(second_rows.len(), 2);
+        for presentation in &second_rows {
+            assert_eq!(presentation.status, ToolPresentationStatus::Running);
+            assert_eq!(presentation.revision, second_started.revision);
+            assert!(presentation.preview.is_none());
+            assert!(presentation.result_markdown.is_none());
+        }
+        assert!(matches!(
+            &provisional.live[4],
+            SubagentActivity::ToolStarted {
+                presentation: Some(presentation),
+                ..
+            } if presentation.execution_id == "exec-orphan"
+        ));
+        assert!(matches!(
+            &provisional.live[5],
+            SubagentActivity::ToolCompleted {
+                presentation: None,
+                ..
+            }
+        ));
+
+        let mut stale = ToolPresentation::running(
+            session_id.clone(),
+            child.clone(),
+            turn_id.clone(),
+            "exec-stale".to_string(),
+            None,
+            false,
+            &call,
+        );
+        stale.status = ToolPresentationStatus::Succeeded;
+        stale.revision = 99;
+        stale.result_markdown = Some("**stale result**".to_string());
+        apply_settled_presentation(&turn_scope, &stale);
+        let after_stale = displays.snapshot(&child);
+        assert_eq!(after_stale.live.len(), 6);
+        for execution_id in ["exec-first", "exec-second"] {
+            for presentation in rows_for(&after_stale, execution_id) {
+                assert_eq!(presentation.status, ToolPresentationStatus::Running);
+                assert!(presentation.result_markdown.is_none());
+            }
+        }
+        assert!(!format!("{:?}", after_stale.live).contains("stale result"));
+
+        let mut orphan_sealed = orphan_owner.handle().snapshot();
+        orphan_sealed.status = ToolPresentationStatus::Succeeded;
+        orphan_sealed.revision = 1;
+        orphan_sealed.result_markdown = Some("**orphan result**".to_string());
+        apply_settled_presentation(&turn_scope, &orphan_sealed);
+        let after_orphan = displays.snapshot(&child);
+        assert_eq!(after_orphan.live.len(), 6);
+        assert!(matches!(
+            &after_orphan.live[4],
+            SubagentActivity::ToolStarted {
+                presentation: Some(presentation),
+                ..
+            } if presentation.status == ToolPresentationStatus::Succeeded
+                && presentation.result_markdown.as_deref() == Some("**orphan result**")
+        ));
+        assert!(matches!(
+            &after_orphan.live[5],
+            SubagentActivity::ToolCompleted {
+                presentation: None,
+                ..
+            }
+        ));
+
+        let mut first_sealed = first_owner.handle().snapshot();
+        first_sealed.status = ToolPresentationStatus::Succeeded;
+        first_sealed.revision = 4;
+        first_sealed.duration_ms = Some(11);
+        first_sealed.result_markdown = Some("**first result**".to_string());
+        apply_settled_presentation(&turn_scope, &first_sealed);
+        let after_first = displays.snapshot(&child);
+        let first_rows = rows_for(&after_first, "exec-first");
+        assert_eq!(first_rows.len(), 2);
+        for presentation in &first_rows {
+            assert_eq!(presentation.status, ToolPresentationStatus::Succeeded);
+            assert_eq!(presentation.revision, 4);
+            assert_eq!(presentation.duration_ms, Some(11));
+            assert_eq!(
+                presentation.result_markdown.as_deref(),
+                Some("**first result**")
+            );
+            assert!(presentation.preview.is_none());
+        }
+        let second_rows = rows_for(&after_first, "exec-second");
+        assert_eq!(second_rows.len(), 2);
+        for presentation in &second_rows {
+            assert_eq!(presentation.status, ToolPresentationStatus::Running);
+            assert!(presentation.result_markdown.is_none());
+        }
+
+        let mut second_sealed = second_owner.handle().snapshot();
+        second_sealed.status = ToolPresentationStatus::Failed;
+        second_sealed.revision = 3;
+        second_sealed.duration_ms = Some(22);
+        second_sealed.result_markdown = Some("**second result**".to_string());
+        apply_settled_presentation(&turn_scope, &second_sealed);
+        let after_second = displays.snapshot(&child);
+        let second_rows = rows_for(&after_second, "exec-second");
+        assert_eq!(second_rows.len(), 2);
+        for presentation in &second_rows {
+            assert_eq!(presentation.status, ToolPresentationStatus::Failed);
+            assert_eq!(presentation.revision, 3);
+            assert_eq!(presentation.duration_ms, Some(22));
+            assert_eq!(
+                presentation.result_markdown.as_deref(),
+                Some("**second result**")
+            );
+            assert!(presentation.preview.is_none());
+        }
+        let first_rows = rows_for(&after_second, "exec-first");
+        assert_eq!(first_rows.len(), 2);
+        for presentation in &first_rows {
+            assert_eq!(presentation.status, ToolPresentationStatus::Succeeded);
+            assert_eq!(
+                presentation.result_markdown.as_deref(),
+                Some("**first result**")
+            );
+        }
+    }
+
+    #[test]
+    fn provider_extra_metadata_is_ignored_for_display_budget_and_projection() {
+        let child = AgentId::new("child-provider-extra".to_string());
+        let session_id = SessionId::new("session-provider-extra".to_string());
+        let turn_id = TurnId::new("turn-provider-extra".to_string());
+        let call = ToolCallRequest {
+            id: "call-provider-extra".to_string(),
+            name: "render".to_string(),
+            arguments: Default::default(),
+        };
+        let result = ToolCallResult {
+            call_id: call.id.clone(),
+            name: call.name.clone(),
+            output: "body".to_string(),
+            is_error: false,
+            truncated: false,
+        };
+        let mut presentation = ToolPresentation::running(
+            session_id.clone(),
+            child,
+            turn_id,
+            "exec-provider-extra".to_string(),
+            None,
+            false,
+            &call,
+        );
+        presentation.status = ToolPresentationStatus::Succeeded;
+        presentation.revision = 1;
+        let mut message = DialogMessage::tool_result(&result, 1);
+        presentation.write_metadata(&mut message);
+        let display_size_without_extra = dialog_message_size(&message);
+        let mut metadata = message
+            .extra
+            .get(TOOL_PRESENTATION_KEY)
+            .cloned()
+            .expect("presentation metadata");
+        let metadata_object = metadata.as_object_mut().expect("metadata object");
+        metadata_object.insert("display_eligible".to_string(), Value::Bool(true));
+        metadata_object.insert("display_id".to_string(), Value::String("render".to_string()));
+        metadata_object.insert(
+            "provider_extra".to_string(),
+            serde_json::json!({"blob": "x".repeat(12 * 1024)}),
+        );
+        message
+            .extra
+            .insert(TOOL_PRESENTATION_KEY.to_string(), metadata);
+        assert_eq!(dialog_message_size(&message), display_size_without_extra);
+
+        let (projected, truncated) =
+            ChildDisplays::project_history(&session_id, &[message], None);
+        assert!(!truncated);
+        assert_eq!(projected.len(), 1);
+        assert_eq!(
+            projected[0]
+                .presentation
+                .as_ref()
+                .map(|presentation| presentation.execution_id.as_str()),
+            Some("exec-provider-extra")
+        );
+        let encoded = serde_json::to_string(&projected).expect("serialize projection");
+        assert!(!encoded.contains("provider_extra"));
+        assert!(!encoded.contains("display_eligible"));
+        assert!(!encoded.contains("display_id"));
+        assert!(!encoded.contains(&"x".repeat(1024)));
+    }
+
+    struct MarkdownTool;
+
+    #[async_trait::async_trait]
+    impl rcode_protocol::Tool for MarkdownTool {
+        fn definition(&self) -> rcode_protocol::ToolDefinition {
+            rcode_protocol::ToolDefinition {
+                name: "render".to_string(),
+                description: "renders result markdown".to_string(),
+                parameters: Vec::new(),
+                raw_json_schema: None,
+            }
+        }
+
+        async fn execute(
+            &self,
+            _scope: &Scope,
+            _workspace_policy: &rcode_protocol::WorkspacePolicy,
+            _args: serde_json::Map<String, Value>,
+        ) -> rcode_core::CoreResult<String> {
+            Ok(String::new())
+        }
+
+        fn render_result(
+            &self,
+            call: &ToolCallRequest,
+            result: &ToolCallResult,
+            _extra: Option<&serde_json::Map<String, Value>>,
+        ) -> Option<String> {
+            (!result.output.is_empty())
+                .then(|| format!("**{}**: {}", call.name, result.output))
+        }
+    }
+
+    #[test]
+    fn history_results_restore_child_result_markdown_for_settled_and_resumed_baseline() {
+        let session_id = SessionId::new("session-markdown".to_string());
+        let child = AgentId::new("child-markdown".to_string());
+        let turn_id = TurnId::new("turn-markdown".to_string());
+        let call = ToolCallRequest {
+            id: "call-markdown".to_string(),
+            name: "render".to_string(),
+            arguments: Default::default(),
+        };
+        let registry = Arc::new(ToolRegistry::new());
+        registry
+            .register(Arc::new(MarkdownTool))
+            .expect("register markdown tool");
+        let assistant = DialogMessage::assistant("calling", vec![call.clone()], 1);
+        let result = ToolCallResult {
+            call_id: call.id.clone(),
+            name: call.name.clone(),
+            output: "body".to_string(),
+            is_error: false,
+            truncated: false,
+        };
+        let mut message = DialogMessage::tool_result(&result, 2);
+        let mut presentation = ToolPresentation::running(
+            session_id.clone(),
+            child.clone(),
+            turn_id.clone(),
+            "exec-markdown".to_string(),
+            None,
+            false,
+            &call,
+        );
+        presentation.status = ToolPresentationStatus::Succeeded;
+        presentation.revision = 1;
+        presentation.write_metadata(&mut message);
+        let history = vec![assistant.clone(), message.clone()];
+
+        let (projected, truncated) = ChildDisplays::project_history(
+            &session_id,
+            &history,
+            Some(registry.as_ref()),
+        );
+        assert!(!truncated);
+        assert_eq!(projected.len(), 2);
+        let tool = projected
+            .iter()
+            .find(|message| message.role == Role::Tool)
+            .expect("projected tool message");
+        assert_eq!(
+            tool.presentation
+                .as_ref()
+                .and_then(|presentation| presentation.result_markdown.as_deref()),
+            Some("**render**: body")
+        );
+
+        let (other_session_projected, _) = ChildDisplays::project_history(
+            &SessionId::new("session-markdown-other".to_string()),
+            &history,
+            Some(registry.as_ref()),
+        );
+        let other_session_tool = other_session_projected
+            .iter()
+            .find(|message| message.role == Role::Tool)
+            .expect("projected tool message for other session");
+        assert_eq!(
+            other_session_tool
+                .presentation
+                .as_ref()
+                .and_then(|presentation| presentation.result_markdown.as_deref()),
+            None
+        );
+
+        let repeated_assistant = DialogMessage::assistant("calling again", vec![call.clone()], 3);
+        let repeated_result = ToolCallResult {
+            call_id: call.id.clone(),
+            name: call.name.clone(),
+            output: "second body".to_string(),
+            is_error: false,
+            truncated: false,
+        };
+        let mut repeated_message = DialogMessage::tool_result(&repeated_result, 4);
+        let mut repeated_presentation = presentation.clone();
+        repeated_presentation.execution_id = "exec-markdown-repeat".to_string();
+        repeated_presentation.write_metadata(&mut repeated_message);
+        let repeated_history = vec![
+            assistant.clone(),
+            message.clone(),
+            repeated_assistant,
+            repeated_message,
+        ];
+        let (repeated_projected, repeated_truncated) = ChildDisplays::project_history(
+            &session_id,
+            &repeated_history,
+            Some(registry.as_ref()),
+        );
+        assert!(!repeated_truncated);
+        let repeated_results: Vec<_> = repeated_projected
+            .iter()
+            .filter(|message| message.role == Role::Tool)
+            .filter_map(|message| {
+                message
+                    .presentation
+                    .as_ref()
+                    .and_then(|presentation| presentation.result_markdown.as_deref())
+            })
+            .collect();
+        assert_eq!(
+            repeated_results,
+            vec!["**render**: body", "**render**: second body"]
+        );
+
+        let baseline = [
+            DialogMessage::system("inherited", 0),
+            assistant.clone(),
+            message,
+        ];
+        let state = CaptureState::new(
+            &session_id,
+            ChildDisplayGeneration(1),
+            None,
+            turn_id,
+            None,
+            &baseline,
+            true,
+            Some(registry.as_ref()),
+        );
+        let tool = state
+            .baseline
+            .iter()
+            .find(|message| message.role == Role::Tool)
+            .expect("resumed baseline tool message");
+        assert_eq!(
+            tool.presentation
+                .as_ref()
+                .and_then(|presentation| presentation.result_markdown.as_deref()),
+            Some("**render**: body")
+        );
+
+        let mut reference_presentation = presentation;
+        reference_presentation.mode = ToolPresentationMode::Reference;
+        let mut reference_message = DialogMessage::tool_result(&result, 3);
+        reference_presentation.write_metadata(&mut reference_message);
+        let reference_history = [
+            DialogMessage::assistant("calling", vec![call], 1),
+            reference_message,
+        ];
+        let (projected, _) = ChildDisplays::project_history(
+            &session_id,
+            &reference_history,
+            Some(registry.as_ref()),
+        );
+        let tool = projected
+            .iter()
+            .find(|message| message.role == Role::Tool)
+            .expect("projected reference tool message");
+        assert_eq!(
+            tool.presentation
+                .as_ref()
+                .and_then(|presentation| presentation.result_markdown.as_deref()),
+            None
+        );
     }
 }

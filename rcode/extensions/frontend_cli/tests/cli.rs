@@ -37,7 +37,8 @@ use rcode_protocol::{
     SessionStore, SharedCommand, StatusBarUpdatedEvent, StoreDeleteOutcome,
     StoreModelPatchOutcome, SubagentSpawnedEvent, TokenUsage, ToolPresentation,
     ToolPresentationDetail, ToolPresentationMode, ToolPresentationPage, ToolPresentationStatus,
-    TurnCancelOutcome, TurnCompletedEvent, TurnCompletionStatus, TurnId, TurnStartedEvent,
+    ToolPreview, ToolPreviewKind, TurnCancelOutcome, TurnCompletedEvent, TurnCompletionStatus,
+    TurnId, TurnStartedEvent,
 };
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, VecDeque};
@@ -1960,6 +1961,8 @@ fn tool_presentation_fixture(
         references: Vec::new(),
         parent_execution_id: None,
         content: None,
+        preview: None,
+        result_markdown: None,
         duration_ms: None,
         turn_interval: None,
     }
@@ -3627,6 +3630,12 @@ async fn submits_focused_turn_and_isolates_background_events() {
     );
     first_started.mode = ToolPresentationMode::Inline;
     first_started.summary = "reading first result".to_string();
+    first_started.preview = Some(ToolPreview {
+        title: "Read".to_string(),
+        message: "first-preview-body".to_string(),
+        max_lines: 2,
+        kind: ToolPreviewKind::Tool,
+    });
     publish(
         &scope,
         &topics::TOOL_PRESENTATION_STARTED,
@@ -3644,6 +3653,12 @@ async fn submits_focused_turn_and_isolates_background_events() {
     );
     second_started.mode = ToolPresentationMode::Inline;
     second_started.summary = "reading second result".to_string();
+    second_started.preview = Some(ToolPreview {
+        title: "Read".to_string(),
+        message: "second-preview-body".to_string(),
+        max_lines: 2,
+        kind: ToolPreviewKind::Tool,
+    });
     publish(
         &scope,
         &topics::TOOL_PRESENTATION_STARTED,
@@ -3656,6 +3671,8 @@ async fn submits_focused_turn_and_isolates_background_events() {
     second_completed.status = ToolPresentationStatus::Succeeded;
     second_completed.summary = "second result".to_string();
     second_completed.content = Some("second-tool-data".to_string());
+    second_completed.preview = None;
+    second_completed.result_markdown = Some("**second-result-markdown**".to_string());
     second_completed.duration_ms = Some(7);
     publish(
         &scope,
@@ -3669,6 +3686,8 @@ async fn submits_focused_turn_and_isolates_background_events() {
     first_completed.status = ToolPresentationStatus::Succeeded;
     first_completed.summary = "first result".to_string();
     first_completed.content = Some("first-tool-data".to_string());
+    first_completed.preview = None;
+    first_completed.result_markdown = Some("**first-result-markdown**".to_string());
     first_completed.duration_ms = Some(3);
     publish(
         &scope,
@@ -3767,9 +3786,12 @@ async fn submits_focused_turn_and_isolates_background_events() {
     )
     .await;
     publish_output_barrier(&scope, &mut terminal, "tool-presentation-barrier").await;
-    terminal.wait_for("[tool] read started").await;
-    terminal.wait_for("second-tool-data").await;
-    terminal.wait_for("first-tool-data").await;
+    terminal
+        .wait_for("[tool] read ok (7 ms) · second result")
+        .await;
+    terminal
+        .wait_for("[tool] read ok (3 ms) · first result")
+        .await;
 
     publish(
         &scope,
@@ -3814,15 +3836,34 @@ async fn submits_focused_turn_and_isolates_background_events() {
 
     assert!(output.contains("focused-delta"), "{output}");
     assert!(!output.contains("background-delta"), "{output}");
-    assert!(
-        output.contains("second-tool-data") && output.contains("first-tool-data"),
-        "interleaved root executions retain their own final content: {output}"
+    assert_eq!(
+        output.matches("[tool] read started").count(),
+        2,
+        "each root execution prints one start line: {output}"
     );
-    assert!(!output.contains("child-private-tool-data"), "{output}");
-    assert!(!output.contains("child-private-answer"), "{output}");
-    assert!(!output.contains("background-tool-data"), "{output}");
     assert!(
-        output.contains("[tool] write file error") && output.contains("permission denied"),
+        output.contains("[tool] read ok (7 ms) · second result")
+            && output.contains("[tool] read ok (3 ms) · first result"),
+        "interleaved root executions retain their own terminal summaries: {output}"
+    );
+    for leaked in [
+        "first-tool-data",
+        "second-tool-data",
+        "first-preview-body",
+        "second-preview-body",
+        "first-result-markdown",
+        "second-result-markdown",
+        "child-private-tool-data",
+        "child-private-answer",
+        "child secret tool",
+        "background-tool-data",
+        "background tool",
+        "permission denied",
+    ] {
+        assert!(!output.contains(leaked), "{leaked} leaked into: {output}");
+    }
+    assert!(
+        output.contains("[tool] write file error · write rejected"),
         "failed tool presentations retain their concise failure notice: {output}"
     );
 }
@@ -3861,6 +3902,13 @@ async fn plain_tools_command_lists_body_free_presentations_and_inspects_details(
     presentation.status = ToolPresentationStatus::Succeeded;
     presentation.revision = 1;
     presentation.content = Some("private tool result body".to_string());
+    presentation.preview = Some(ToolPreview {
+        title: "Inspecting".to_string(),
+        message: "private preview body".to_string(),
+        max_lines: 2,
+        kind: ToolPreviewKind::Status,
+    });
+    presentation.result_markdown = Some("**private result markdown**".to_string());
     presentation.duration_ms = Some(9);
     controller.set_tool_presentations(vec![presentation]);
 
@@ -3871,11 +3919,17 @@ async fn plain_tools_command_lists_body_free_presentations_and_inspects_details(
     terminal.wait_for("execution-inspect").await;
     terminal.drain_available();
     assert!(terminal.output.contains("Read file · succeeded · collapsible"));
-    assert!(
-        !terminal.output.contains("private tool result body"),
-        "the /tools list must not include presentation content: {}",
-        terminal.output
-    );
+    for body_leak in [
+        "private tool result body",
+        "private preview body",
+        "private result markdown",
+    ] {
+        assert!(
+            !terminal.output.contains(body_leak),
+            "the /tools list must not include presentation detail: {}",
+            terminal.output
+        );
+    }
 
     terminal.send_line("/tools execution-inspect").await;
     terminal.wait_for("private tool result body").await;
@@ -3884,6 +3938,14 @@ async fn plain_tools_command_lists_body_free_presentations_and_inspects_details(
     let output = terminal.drain().await;
     extension.shutdown(&scope).await.expect("shutdown");
     assert!(output.contains("content:\nprivate tool result body"), "{output}");
+    assert!(
+        output.contains("preview: Inspecting\npreview message:\nprivate preview body"),
+        "explicit /tools inspection exposes live preview detail: {output}"
+    );
+    assert!(
+        output.contains("result markdown:\n**private result markdown**"),
+        "explicit /tools inspection exposes result Markdown: {output}"
+    );
 }
 
 #[tokio::test]
@@ -3917,6 +3979,12 @@ async fn plain_tool_presentations_suppress_repeated_starts_and_hide_failed_colla
     for revision in 1..3 {
         let mut update = stream_tool.clone();
         update.revision = revision;
+        update.preview = Some(ToolPreview {
+            title: "Stream".to_string(),
+            message: "preview body should stay out of Plain output".to_string(),
+            max_lines: 2,
+            kind: ToolPreviewKind::Tool,
+        });
         publish(&scope, &topics::TOOL_PRESENTATION_UPDATED, update).await;
     }
     let mut completed = stream_tool;
@@ -3924,6 +3992,8 @@ async fn plain_tool_presentations_suppress_repeated_starts_and_hide_failed_colla
     completed.status = ToolPresentationStatus::Succeeded;
     completed.summary = "stream complete".to_string();
     completed.content = Some("stream final body".to_string());
+    completed.preview = None;
+    completed.result_markdown = Some("**stream result markdown**".to_string());
     completed.duration_ms = Some(12);
     publish(&scope, &topics::TOOL_PRESENTATION_COMPLETED, completed).await;
 
@@ -3940,6 +4010,7 @@ async fn plain_tool_presentations_suppress_repeated_starts_and_hide_failed_colla
     failed_collapsible.status = ToolPresentationStatus::Failed;
     failed_collapsible.summary = "write rejected".to_string();
     failed_collapsible.content = Some("collapsible secret body".to_string());
+    failed_collapsible.result_markdown = Some("**failed result markdown**".to_string());
     failed_collapsible.duration_ms = Some(4);
     controller.set_tool_presentations(vec![failed_collapsible.clone()]);
     publish(
@@ -3950,7 +4021,9 @@ async fn plain_tool_presentations_suppress_repeated_starts_and_hide_failed_colla
     .await;
 
     publish_output_barrier(&scope, &mut terminal, "tool-presentation-regression-barrier").await;
-    terminal.wait_for("stream final body").await;
+    terminal
+        .wait_for("[tool] stream tool ok (12 ms) · stream complete")
+        .await;
     terminal.drain_available();
     assert_eq!(
         terminal.occurrences("[tool] stream tool started"),
@@ -3963,9 +4036,21 @@ async fn plain_tool_presentations_suppress_repeated_starts_and_hide_failed_colla
         "failed collapsible keeps its concise failure notice: {}",
         terminal.output
     );
+    for leaked in [
+        "stream final body",
+        "preview body should stay out of Plain output",
+        "stream result markdown",
+        "collapsible secret body",
+    ] {
+        assert!(
+            !terminal.output.contains(leaked),
+            "{leaked} leaked into plain transcript: {}",
+            terminal.output
+        );
+    }
     assert!(
-        !terminal.output.contains("collapsible secret body"),
-        "failed collapsible body stays hidden until explicit inspection: {}",
+        !terminal.output.contains("failed result markdown"),
+        "failed collapsible markdown stays out of plain transcript: {}",
         terminal.output
     );
 
@@ -3980,6 +4065,10 @@ async fn plain_tool_presentations_suppress_repeated_starts_and_hide_failed_colla
     assert!(
         output.contains("content:\ncollapsible secret body"),
         "explicit /tools inspection exposes the failed body: {output}"
+    );
+    assert!(
+        output.contains("result markdown:\n**failed result markdown**"),
+        "explicit /tools inspection exposes result Markdown: {output}"
     );
 }
 #[tokio::test]
@@ -5877,7 +5966,6 @@ async fn hot_reload_updates_config_live_and_persists_history_on_shutdown() {
     );
     assert!(!terminal.output.contains("pre-reload-hidden-body"));
     assert!(!terminal.output.contains("pre-reload-child-body"));
-
     let updated = CliConfig {
         prompt: "live> ".to_string(),
         history_file: Some(history_path.clone()),
@@ -5916,6 +6004,13 @@ async fn hot_reload_updates_config_live_and_persists_history_on_shutdown() {
     post_tool.status = ToolPresentationStatus::Succeeded;
     post_tool.summary = "post reload summary".to_string();
     post_tool.content = Some("post-reload-body".to_string());
+    post_tool.preview = Some(ToolPreview {
+        title: "Post".to_string(),
+        message: "post-reload-preview".to_string(),
+        max_lines: 2,
+        kind: ToolPreviewKind::Tool,
+    });
+    post_tool.result_markdown = Some("**post-reload-markdown**".to_string());
     post_tool.duration_ms = Some(5);
     publish(
         &scope,
@@ -5944,8 +6039,9 @@ async fn hot_reload_updates_config_live_and_persists_history_on_shutdown() {
         post_child_tool,
     )
     .await;
-    terminal.wait_for("[tool] post tool ok (5 ms)").await;
-    terminal.wait_for("post-reload-body").await;
+    terminal
+        .wait_for("[tool] post tool ok (5 ms) · post reload summary")
+        .await;
 
     terminal.send_line("/help").await;
     terminal.wait_for("commands:").await;
@@ -5956,12 +6052,22 @@ async fn hot_reload_updates_config_live_and_persists_history_on_shutdown() {
     extension.shutdown(&scope).await.expect("shutdown");
     assert!(!terminal_output.contains("config reloaded: v1 -> v2"), "{terminal_output}");
     assert!(
-        terminal_output.contains("post-reload-body"),
-        "enabled tool previews appear after configuration reload: {terminal_output}"
+        terminal_output.contains("[tool] post tool ok (5 ms) · post reload summary"),
+        "plain summaries stay concise after configuration reload: {terminal_output}"
     );
-    assert!(!terminal_output.contains("pre-reload-hidden-body"));
-    assert!(!terminal_output.contains("pre-reload-child-body"));
-    assert!(!terminal_output.contains("post-reload-child-body"));
+    for leaked in [
+        "pre-reload-hidden-body",
+        "pre-reload-child-body",
+        "post-reload-body",
+        "post-reload-preview",
+        "post-reload-markdown",
+        "post-reload-child-body",
+    ] {
+        assert!(
+            !terminal_output.contains(leaked),
+            "{leaked} leaked into plain transcript: {terminal_output}"
+        );
+    }
 
     let history = std::fs::read_to_string(&history_path).expect("history file is persisted");
     for expected in ["/help", "/exit"] {

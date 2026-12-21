@@ -22,17 +22,18 @@ use rcode_protocol::topics;
 use rcode_protocol::{
     keys, session_metadata_keys, ActivityStatus, AgentContextState, AgentId, AgentLaunchKind,
     AgentMailbox, AgentMailboxMessage, AgentRecovery, AgentRetryProvenance, ArtifactStore,
-    ChildConversation, ContextMode, DialogMessage, LiveSessionStatus, ModelSpec, OperationContext,
-    OperationId, OperationResult, SessionCloseOutcome, SessionClosedEvent, SessionController,
-    SessionCreatedEvent, SessionDeleteOutcome, SessionDeleteStatus, SessionDeletedEvent,
-    SessionId, SessionLease, SessionMeta, SessionMetadataUpdatedEvent, SessionModelConfig,
-    SessionModelPatch, SessionReplay, SessionReplayChildReply, SessionReplayRootRetry,
-    SessionStore, StatusBarItemProvider, StatusBarRegistry, StatusBarUpdatedEvent,
-    StoreDeleteOutcome, StoreModelPatchOutcome, SubagentActivity, SubagentMessage,
-    SubagentSpawner, SubagentSummary, SubagentView, TokenUsage, ToolPresentation,
-    ToolPresentationDetail, ToolPresentationPage, ToolPresentationStatus, TurnCancelOutcome,
-    TurnCompletedEvent, TurnCompletionStatus, TurnDisplayAnchor, TurnDisplayAnchorKind, TurnId,
-    TurnMetricsPage, TurnMetricsSummary, TurnMetricsView, TurnSubmittedEvent,
+    ChildConversation, ContextMode, DialogMessage, LiveSessionStatus, ModelSpec,
+    OperationContext, OperationId, OperationResult, SessionCloseOutcome, SessionClosedEvent,
+    SessionController, SessionCreatedEvent, SessionDeleteOutcome, SessionDeleteStatus,
+    SessionDeletedEvent, SessionId, SessionLease, SessionMeta, SessionMetadataUpdatedEvent,
+    SessionModelConfig, SessionModelPatch, SessionReplay, SessionReplayChildReply,
+    SessionReplayRootRetry, SessionStore, StatusBarItemProvider, StatusBarRegistry,
+    StatusBarUpdatedEvent, StoreDeleteOutcome, StoreModelPatchOutcome, SubagentActivity,
+    SubagentMessage, SubagentSpawner, SubagentSummary, SubagentView, TokenUsage,
+    ToolPresentation, ToolPresentationDetail, ToolPresentationPage, ToolPresentationStatus,
+    ToolRegistry, TurnCancelOutcome, TurnCompletedEvent, TurnCompletionStatus,
+    TurnDisplayAnchor, TurnDisplayAnchorKind, TurnId, TurnMetricsPage, TurnMetricsSummary,
+    TurnMetricsView, TurnSubmittedEvent,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::{poll_fn, Future};
@@ -833,6 +834,63 @@ fn attach_active_tool_intervals_to_view(
                 presentation: Some(presentation),
                 ..
             } => attach_active_tool_interval(active, session_id, presentation),
+            _ => {}
+        }
+    }
+}
+
+/// Replaces one view presentation only from the exact authoritative invocation and a newer
+/// revision, never regressing or borrowing another session/owner/turn/execution snapshot.
+fn refresh_live_presentation(
+    session_id: &SessionId,
+    live: &[ToolPresentation],
+    current: &mut ToolPresentation,
+) {
+    if current.session_id != *session_id {
+        return;
+    }
+    let replacement = live
+        .iter()
+        .filter_map(|candidate| {
+            (candidate.session_id == *session_id
+                && candidate.agent_id == current.agent_id
+                && candidate.turn_id == current.turn_id
+                && candidate.execution_id == current.execution_id
+                && candidate.revision > current.revision
+                && current.accepts(candidate))
+            .then_some(candidate)
+        })
+        .max_by_key(|candidate| candidate.revision);
+    if let Some(candidate) = replacement {
+        *current = candidate.clone();
+    }
+}
+
+fn refresh_view_presentations(
+    session_id: &SessionId,
+    live: &[ToolPresentation],
+    messages: &mut [SubagentMessage],
+    activities: &mut [SubagentActivity],
+) {
+    for message in messages.iter_mut() {
+        if let Some(presentation) = message.presentation.as_mut() {
+            refresh_live_presentation(session_id, live, presentation);
+        }
+    }
+    for activity in activities.iter_mut() {
+        match activity {
+            SubagentActivity::Message(message) => {
+                if let Some(presentation) = message.presentation.as_mut() {
+                    refresh_live_presentation(session_id, live, presentation);
+                }
+            }
+            SubagentActivity::ToolStarted { presentation, .. }
+            | SubagentActivity::ToolChunk { presentation, .. }
+            | SubagentActivity::ToolCompleted { presentation, .. } => {
+                if let Some(presentation) = presentation.as_mut() {
+                    refresh_live_presentation(session_id, live, presentation);
+                }
+            }
             _ => {}
         }
     }
@@ -4006,6 +4064,7 @@ async fn build_session_replay(
             root_messages,
             child_replies: Vec::new(),
             root_retries,
+            tool_results: BTreeMap::new(),
         });
     }
 
@@ -4016,6 +4075,7 @@ async fn build_session_replay(
                 root_messages,
                 child_replies: Vec::new(),
                 root_retries,
+                tool_results: BTreeMap::new(),
             });
         }
     };
@@ -4321,6 +4381,7 @@ async fn build_session_replay(
         root_messages,
         child_replies,
         root_retries,
+        tool_results: BTreeMap::new(),
     })
 }
 
@@ -4998,9 +5059,19 @@ impl SessionController for RuntimeCore {
         };
         let release = lease.release().await;
         match (replay, release) {
-            (Ok(replay), Ok(())) => Ok(replay),
-            (Err(error), _) => Err(error),
+            (Ok(Some(mut replay)), Ok(())) => {
+                let registry = self.root.service::<ToolRegistry>();
+                replay.tool_results = crate::tool_presentation::history_result_markdown(
+                    session_id,
+                    &replay.root_messages,
+                    registry.as_deref(),
+                );
+                crate::tool_presentation::redact_replay_messages(&mut replay.root_messages);
+                Ok(Some(replay))
+            }
+            (Ok(None), Ok(())) => Ok(None),
             (Ok(_), Err(error)) => Err(error),
+            (Err(error), _) => Err(error),
         }
     }
 
@@ -5069,6 +5140,10 @@ impl SessionController for RuntimeCore {
         let scope_id = handle.scope.id();
         self.ensure_current_inspection_session(&handle, scope_id)?;
         let root_agent_id = Self::inspection_root_agent(&handle)?;
+        let tool_registry = handle
+            .scope
+            .service::<ToolRegistry>()
+            .or_else(|| self.root.service::<ToolRegistry>());
         let inspection_lease = self.acquire_child_inspection_lease(&handle).await?;
 
         let outcome: CoreResult<Option<SubagentView>> = tokio::select! {
@@ -5096,7 +5171,7 @@ impl SessionController for RuntimeCore {
                 let active_children = lock_or_recover(&handle.active_children).clone();
                 let running = active_children.contains(child_agent_id) || display.running;
                 let task_summary = display.task_summary;
-                let (messages, live, mut truncated) = if display.running {
+                let (mut messages, mut live, mut truncated) = if display.running {
                     (display.messages, display.live, display.truncated)
                 } else {
                     let (messages, truncated) = {
@@ -5110,7 +5185,11 @@ impl SessionController for RuntimeCore {
                         {
                             return Err(CoreError::Cancelled);
                         }
-                        crate::child_display::ChildDisplays::project_history(&history)
+                        crate::child_display::ChildDisplays::project_history(
+                            session_id,
+                            &history,
+                            tool_registry.as_deref(),
+                        )
                     };
                     (messages, Vec::new(), truncated)
                 };
@@ -5208,6 +5287,19 @@ impl SessionController for RuntimeCore {
                     task_summary,
                 )
                 .await;
+                if !handle
+                    .child_displays
+                    .is_current_generation(child_agent_id, &display_generation)
+                {
+                    return Err(CoreError::Cancelled);
+                }
+                let live_tool_snapshots = handle.tool_presentations.snapshots();
+                refresh_view_presentations(
+                    session_id,
+                    &live_tool_snapshots,
+                    &mut messages,
+                    &mut live,
+                );
                 Ok(Some(SubagentView {
                     summary,
                     messages,
@@ -5287,11 +5379,31 @@ impl SessionController for RuntimeCore {
         let scope_id = handle.scope.id();
         self.ensure_current_inspection_session(&handle, scope_id)?;
         let root_agent_id = Self::inspection_root_agent(&handle)?;
+        let tool_registry = handle
+            .scope
+            .service::<ToolRegistry>()
+            .or_else(|| self.root.service::<ToolRegistry>());
         let (live, messages) = self.read_root_tool_state(&handle).await?;
         self.ensure_current_inspection_session(&handle, scope_id)?;
         if let Some(mut detail) =
             ToolPresentation::history_detail(session_id, &messages, execution_id, offset, limit)?
         {
+            if let Some(registry) = tool_registry.as_deref() {
+                if let Some(index) = crate::tool_presentation::persisted_tool_message_index(
+                    session_id,
+                    &messages,
+                    execution_id,
+                ) {
+                    if let Some(markdown) = crate::tool_presentation::history_result_at(
+                        session_id,
+                        &messages,
+                        Some(registry),
+                        index,
+                    ) {
+                        detail.presentation.result_markdown = Some(markdown);
+                    }
+                }
+            }
             attach_active_tool_interval(
                 &self.active_turn_intervals,
                 session_id,
@@ -6022,12 +6134,14 @@ mod child_inspection_tests {
         }
 
         let active = handle.child_displays.begin(
+            &session_id,
             retryable_child.clone(),
             Some("active task".to_string()),
             TurnId::new("active-child-turn"),
             None,
             &[],
             false,
+            None,
         );
         let listed_active = runtime
             .list_subagents(&session_id)
@@ -7668,8 +7782,8 @@ mod turn_status_tests {
     use super::*;
     use crate::execution_metrics::ExecutionMetrics;
     use rcode_protocol::{
-        TokenMeasurements, ToolCallResult, TurnInterval, TurnMetricCount, TurnMetricsRecord,
-        TurnMetricsTotals,
+        TokenMeasurements, ToolCallResult, ToolReference, TurnInterval, TurnMetricCount,
+        TurnMetricsRecord, TurnMetricsTotals,
     };
 
     fn status_totals(completed: u64, input: u64, output: u64) -> TurnMetricsTotals {
@@ -8757,6 +8871,124 @@ mod turn_status_tests {
             .await;
         runtime.clear_worker_turn(&handle, &root_turn);
     }
+
+    #[test]
+    fn child_view_refresh_uses_exact_newer_live_snapshot_without_foreign_or_regressing_data() {
+        let session = SessionId::new("refresh-session");
+        let child = AgentId::new("refresh-child");
+        let turn = TurnId::new("refresh-turn");
+        let nested = AgentId::new("refresh-nested");
+        let request = rcode_protocol::ToolCallRequest {
+            id: "call-refresh".to_string(),
+            name: "spawn".to_string(),
+            arguments: serde_json::Map::new(),
+        };
+        let mut stale = ToolPresentation::running(
+            session.clone(),
+            child.clone(),
+            turn.clone(),
+            "exec-refresh".to_string(),
+            None,
+            false,
+            &request,
+        );
+        stale.revision = 1;
+        let mut newer = stale.clone();
+        newer.revision = 3;
+        newer.references = vec![ToolReference::Subagent {
+            child_agent_id: nested.clone(),
+        }];
+        let mut foreign_session = newer.clone();
+        foreign_session.session_id = SessionId::new("foreign-refresh-session");
+        foreign_session.revision = 9;
+        let mut foreign_owner = newer.clone();
+        foreign_owner.agent_id = AgentId::new("foreign-refresh-owner");
+        foreign_owner.revision = 9;
+        let mut foreign_turn = newer.clone();
+        foreign_turn.turn_id = TurnId::new("foreign-refresh-turn");
+        foreign_turn.revision = 9;
+        let mut foreign_execution = newer.clone();
+        foreign_execution.execution_id = "exec-foreign-refresh".to_string();
+        foreign_execution.revision = 9;
+
+        let mut messages = vec![SubagentMessage {
+            role: rcode_protocol::Role::Assistant,
+            content: String::new(),
+            tool_call_names: Vec::new(),
+            thinking: None,
+            anchor: None,
+            presentation: Some(stale.clone()),
+        }];
+        let mut activities = vec![SubagentActivity::ToolStarted {
+            call_id: "call-refresh".to_string(),
+            name: "spawn".to_string(),
+            presentation: Some(stale.clone()),
+        }];
+        refresh_view_presentations(
+            &session,
+            &[
+                foreign_session,
+                foreign_owner,
+                foreign_turn,
+                foreign_execution,
+                newer.clone(),
+            ],
+            &mut messages,
+            &mut activities,
+        );
+        let refreshed_message = messages[0]
+            .presentation
+            .as_ref()
+            .expect("message presentation");
+        assert_eq!(refreshed_message.revision, 3);
+        assert_eq!(
+            refreshed_message.references,
+            vec![ToolReference::Subagent {
+                child_agent_id: nested
+            }]
+        );
+        match &activities[0] {
+            SubagentActivity::ToolStarted {
+                presentation: Some(presentation),
+                ..
+            } => {
+                assert_eq!(presentation.revision, 3);
+                assert_eq!(presentation.references, refreshed_message.references);
+            }
+            other => panic!("expected refreshed tool started presentation, got {other:?}"),
+        }
+
+        let mut high = stale.clone();
+        high.revision = 5;
+        messages[0].presentation = Some(high.clone());
+        let mut high_activity = vec![SubagentActivity::ToolStarted {
+            call_id: "call-refresh".to_string(),
+            name: "spawn".to_string(),
+            presentation: Some(high.clone()),
+        }];
+        refresh_view_presentations(
+            &session,
+            std::slice::from_ref(&newer),
+            &mut messages,
+            &mut high_activity,
+        );
+        assert_eq!(
+            messages[0]
+                .presentation
+                .as_ref()
+                .expect("message presentation")
+                .revision,
+            5
+        );
+        match &high_activity[0] {
+            SubagentActivity::ToolStarted {
+                presentation: Some(presentation),
+                ..
+            } => assert_eq!(presentation.revision, 5),
+            other => panic!("expected preserved high revision, got {other:?}"),
+        }
+    }
+
 }
 /// Weak root-service binding to `RuntimeCore`; service registrations never retain their scope.
 pub(crate) struct RuntimeServiceBinding {

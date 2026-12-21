@@ -6,18 +6,23 @@
 mod common;
 
 use async_trait::async_trait;
-use common::{call, caller, config_document, execute, init, register_tool, section, section_with};
-use rcode_core::{BoxFuture, CoreResult, EventReceiver, HookOutcome, Scope, ScopeFilter};
+use common::{
+    call, caller, caller_with_allowed, config_document, execute, init, register_tool, section,
+    section_with,
+};
+use rcode_core::{BoxFuture, CoreError, CoreResult, EventReceiver, HookOutcome, Scope, ScopeFilter};
 use rcode_protocol::{
-    hooks, keys, topics, AgentId, ChildDisplayEvent, ChildDisplaySink, ParamType, SessionId,
-    SubagentResult, SubagentResume, SubagentRoleInfo, SubagentSpawner, SubagentSpec, TokenUsage,
-    Tool, ToolCallRequest, ToolDefinition, ToolExecutor, ToolPresentation,
-    ToolPresentationHandle, ToolPresentationHints, ToolPresentationMode, ToolPresentationStatus,
-    ToolReference, ToolResultHookPayload, TurnId, WorkspacePolicy,
+    hooks, keys, topics, AgentId, ChildDisplayEvent, ChildDisplaySink, DialogMessage, ParamType,
+    ParameterSpec, SessionId, SubagentResult, SubagentResume, SubagentRoleInfo, SubagentSpawner,
+    SubagentSpec, TokenUsage, Tool, ToolCallRequest, ToolCallResult, ToolDefinition,
+    ToolExecuteHookPayload, ToolExecutor, ToolPresentation, ToolPresentationHandle,
+    ToolPresentationHints, ToolPresentationMode, ToolPresentationStatus, ToolPreview,
+    ToolPreviewKind, ToolReference, ToolResultHookPayload, TurnId, WorkspacePolicy,
 };
 use serde_json::{json, Map, Value};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tempfile::TempDir;
 use tokio::sync::Notify;
 
@@ -47,6 +52,7 @@ async fn builtin_tools_declare_stream_and_reference_modes() {
 
     let registry = common::registry(&root);
     let command = registry.get("execute_command").expect("execute_command");
+    assert_eq!(command.display_id(), Some("rcode.execute_command"));
     let command_call = call("cmd", "execute_command", json!({ "program": "sh" }));
     let command_hints = command.presentation(&command_call);
     assert_eq!(command_hints.mode, ToolPresentationMode::Stream);
@@ -1280,4 +1286,820 @@ async fn spawn_subagent_child_capture_suppresses_reference_body_and_supplies_pre
         }
         other => panic!("expected completed event, got {other:?}"),
     }
+}
+
+struct PushPreviewTool;
+
+#[async_trait]
+impl Tool for PushPreviewTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "push_preview".to_string(),
+            description: "pushes provider previews".to_string(),
+            parameters: Vec::new(),
+            raw_json_schema: None,
+        }
+    }
+
+    fn presentation(&self, _call: &ToolCallRequest) -> ToolPresentationHints {
+        ToolPresentationHints {
+            mode: ToolPresentationMode::Inline,
+            title: Some("Push".to_string()),
+            summary: Some("pushing".to_string()),
+        }
+    }
+
+    fn display_id(&self) -> Option<&str> {
+        Some("test.push_preview")
+    }
+
+    fn render_result(
+        &self,
+        call: &ToolCallRequest,
+        result: &ToolCallResult,
+        _extra: Option<&Map<String, Value>>,
+    ) -> Option<String> {
+        if result.call_id == call.id && !result.output.is_empty() {
+            Some(format!("**{}**", result.output))
+        } else {
+            None
+        }
+    }
+
+    async fn execute(
+        &self,
+        _scope: &Scope,
+        _workspace_policy: &WorkspacePolicy,
+        _arguments: Map<String, Value>,
+    ) -> CoreResult<String> {
+        Ok("push output".to_string())
+    }
+
+    async fn execute_presented(
+        &self,
+        _scope: &Scope,
+        _workspace_policy: &WorkspacePolicy,
+        _arguments: Map<String, Value>,
+        presentation: ToolPresentationHandle,
+    ) -> CoreResult<String> {
+        presentation.set_preview(Some(ToolPreview {
+            title: "Push".to_string(),
+            message: "first".to_string(),
+            max_lines: 4,
+            kind: ToolPreviewKind::Status,
+        }));
+        tokio::task::yield_now().await;
+        presentation.set_preview(Some(ToolPreview {
+            title: "Push".to_string(),
+            message: "second".to_string(),
+            max_lines: 4,
+            kind: ToolPreviewKind::Answer,
+        }));
+        // Synchronous final push exercises the executor's final flush without a scheduler tick.
+        presentation.set_preview(Some(ToolPreview {
+            title: "Push".to_string(),
+            message: "final".to_string(),
+            max_lines: 4,
+            kind: ToolPreviewKind::Tool,
+        }));
+        Ok("push output".to_string())
+    }
+}
+
+#[tokio::test]
+async fn custom_provider_preview_push_flushes_final_update_and_renders_replay_parity() {
+    let temp = TempDir::new().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir(&workspace).expect("workspace dir");
+    let root = Scope::new_root(config_document(section(&workspace)));
+    register_tool(&root, Arc::new(PushPreviewTool)).expect("push preview registration");
+    let _extension = init(&root).await;
+    let caller = caller(&root);
+
+    let mut started = caller
+        .event_bus()
+        .subscribe_observer(&topics::TOOL_PRESENTATION_STARTED, ScopeFilter::All)
+        .expect("presentation started subscription");
+    let mut updated = caller
+        .event_bus()
+        .subscribe_observer(&topics::TOOL_PRESENTATION_UPDATED, ScopeFilter::All)
+        .expect("presentation updated subscription");
+    let mut completed = caller
+        .event_bus()
+        .subscribe_observer(&topics::TOOL_PRESENTATION_COMPLETED, ScopeFilter::All)
+        .expect("presentation completed subscription");
+    let mut raw_chunks = caller
+        .event_bus()
+        .subscribe_observer(&topics::TOOL_CALL_OUTPUT_CHUNK, ScopeFilter::All)
+        .expect("raw chunk subscription");
+
+    let request = call("push-call", "push_preview", json!({}));
+    let results = execute(&caller, vec![request.clone()]).await;
+    assert_eq!(results[0].output, "push output");
+    assert!(!results[0].is_error);
+
+    let started = drain(&mut started);
+    let updated = drain(&mut updated);
+    let completed = drain(&mut completed);
+    assert!(drain(&mut raw_chunks).is_empty(), "no fabricated raw chunks");
+    assert_eq!(started.len(), 1);
+    assert!(started[0].preview.is_none());
+    assert!(!updated.is_empty(), "expected provider-pushed preview updates");
+    let mut revision = started[0].revision;
+    let mut last_live_preview: Option<&ToolPreview> = None;
+    let mut last_live_revision = None;
+    for update in &updated {
+        assert_eq!(update.execution_id, started[0].execution_id);
+        assert_eq!(update.status, ToolPresentationStatus::Running);
+        assert!(update.revision > revision);
+        revision = update.revision;
+        if let Some(preview) = update.preview.as_ref() {
+            assert_eq!(preview.title, "Push");
+            assert!(preview.message.len() <= 4_096);
+            assert!((1_u16..=32).contains(&preview.max_lines));
+            last_live_preview = Some(preview);
+            last_live_revision = Some(update.revision);
+        }
+    }
+    let last_preview = last_live_preview.expect("final preview");
+    assert_eq!(last_preview.message, "final");
+    assert_eq!(last_preview.kind, ToolPreviewKind::Tool);
+    let cleared = updated.last().expect("cleared preview replacement");
+    assert!(cleared.preview.is_none(), "execution return must clear preview");
+    assert!(
+        cleared.revision > last_live_revision.unwrap_or(started[0].revision),
+        "clearing revision must be newer than the final preview"
+    );
+    assert_eq!(completed.len(), 1);
+    assert!(completed[0].preview.is_none());
+    assert!(completed[0].revision > revision);
+    assert_eq!(
+        completed[0].result_markdown.as_deref(),
+        Some("**push output**")
+    );
+
+    let messages = vec![
+        DialogMessage::assistant("calling", vec![request], 1),
+        DialogMessage::tool_result(&results[0], 2),
+    ];
+    let registry = common::registry(&root);
+    let replay = ToolPresentation::history_results(
+        &started[0].session_id,
+        &messages,
+        registry.as_ref(),
+    );
+    assert_eq!(
+        replay.get(&1).map(String::as_str),
+        completed[0].result_markdown.as_deref()
+    );
+}
+
+#[tokio::test]
+async fn managed_provider_preview_push_publishes_and_clears_without_sealing() {
+    let temp = TempDir::new().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir(&workspace).expect("workspace dir");
+    let root = Scope::new_root(config_document(section(&workspace)));
+    register_tool(&root, Arc::new(PushPreviewTool)).expect("push preview registration");
+    let _extension = init(&root).await;
+    let caller = caller(&root);
+
+    let request = call("managed-push", "push_preview", json!({}));
+    let handle = ToolPresentationHandle::new(ToolPresentation::running(
+        SessionId::new("session-1"),
+        AgentId::new("agent-1"),
+        TurnId::new("turn-1"),
+        "managed-push-exec".to_string(),
+        None,
+        true,
+        &request,
+    ));
+    let mut updated = caller
+        .event_bus()
+        .subscribe_observer(&topics::TOOL_PRESENTATION_UPDATED, ScopeFilter::All)
+        .expect("presentation updated subscription");
+    let mut completed = caller
+        .event_bus()
+        .subscribe_observer(&topics::TOOL_PRESENTATION_COMPLETED, ScopeFilter::All)
+        .expect("presentation completed subscription");
+
+    let executor = caller
+        .require_service::<dyn ToolExecutor>()
+        .expect("tool executor service");
+    let results = executor
+        .execute_batch_presented(
+            &caller,
+            "managed-push-batch".to_string(),
+            vec![request],
+            vec![handle.clone()],
+        )
+        .await
+        .expect("managed presented batch");
+    assert_eq!(results[0].output, "push output");
+
+    let updated = drain(&mut updated);
+    assert!(!updated.is_empty());
+    let final_preview_revision = updated
+        .iter()
+        .filter_map(|update| {
+            update
+                .preview
+                .as_ref()
+                .filter(|preview| preview.message == "final")
+                .map(|_| update.revision)
+        })
+        .max()
+        .expect("final preview update");
+    let cleared = updated.last().expect("cleared preview replacement");
+    assert!(cleared.preview.is_none());
+    assert!(cleared.revision > final_preview_revision);
+    let snapshot = handle.snapshot();
+    assert_eq!(snapshot.status, ToolPresentationStatus::Running);
+    assert!(snapshot.preview.is_none());
+    assert!(snapshot.result_markdown.is_none());
+    let revision = snapshot.revision;
+    handle.set_preview(Some(ToolPreview {
+        title: "Late".to_string(),
+        message: "late".to_string(),
+        max_lines: 4,
+        kind: ToolPreviewKind::Tool,
+    }));
+    let snapshot = handle.snapshot();
+    assert!(snapshot.preview.is_none(), "late preview writes must be revoked");
+    assert_eq!(snapshot.revision, revision);
+    assert!(drain(&mut completed).is_empty());
+}
+
+struct ExtraProviderTool {
+    callbacks: Arc<AtomicUsize>,
+    seen_extra: Arc<Mutex<Option<Map<String, Value>>>>,
+    fail: bool,
+}
+
+#[async_trait]
+impl Tool for ExtraProviderTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "extra_provider".to_string(),
+            description: "submits provider extra display data".to_string(),
+            parameters: Vec::new(),
+            raw_json_schema: None,
+        }
+    }
+
+    fn presentation(&self, _call: &ToolCallRequest) -> ToolPresentationHints {
+        ToolPresentationHints {
+            mode: ToolPresentationMode::Inline,
+            title: Some("Extra".to_string()),
+            summary: Some("extra summary".to_string()),
+        }
+    }
+
+    fn display_id(&self) -> Option<&str> {
+        Some("test.extra_provider")
+    }
+
+    fn render_result(
+        &self,
+        call: &ToolCallRequest,
+        result: &ToolCallResult,
+        extra: Option<&Map<String, Value>>,
+    ) -> Option<String> {
+        self.callbacks.fetch_add(1, Ordering::SeqCst);
+        let extra = extra?;
+        *self.seen_extra.lock().expect("seen extra lock") = Some(extra.clone());
+        if result.call_id == call.id && extra.get("phase") == Some(&json!("done")) {
+            Some(format!("extra:{}", result.output))
+        } else {
+            None
+        }
+    }
+
+    async fn execute(
+        &self,
+        _scope: &Scope,
+        _workspace_policy: &WorkspacePolicy,
+        _arguments: Map<String, Value>,
+    ) -> CoreResult<String> {
+        Ok("plain".to_string())
+    }
+
+    async fn execute_presented(
+        &self,
+        _scope: &Scope,
+        _workspace_policy: &WorkspacePolicy,
+        _arguments: Map<String, Value>,
+        presentation: ToolPresentationHandle,
+    ) -> CoreResult<String> {
+        let mut extra = Map::new();
+        extra.insert("phase".to_string(), json!("done"));
+        extra.insert("count".to_string(), json!(2));
+        presentation.submit_extra(extra.clone())?;
+        assert!(
+            presentation.submit_extra(extra).is_err(),
+            "duplicate submission must be rejected"
+        );
+        if self.fail {
+            Err(CoreError::External {
+                extension: "test".to_string(),
+                message: "confirmed failure".to_string(),
+            })
+        } else {
+            Ok("extra output".to_string())
+        }
+    }
+}
+
+#[tokio::test]
+async fn custom_provider_submit_extra_invokes_result_callback_once_for_confirmed_result() {
+    let temp = TempDir::new().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir(&workspace).expect("workspace dir");
+    let root = Scope::new_root(config_document(section(&workspace)));
+    let callbacks = Arc::new(AtomicUsize::new(0));
+    let seen_extra = Arc::new(Mutex::new(None));
+    register_tool(
+        &root,
+        Arc::new(ExtraProviderTool {
+            callbacks: Arc::clone(&callbacks),
+            seen_extra: Arc::clone(&seen_extra),
+            fail: false,
+        }),
+    )
+    .expect("extra provider registration");
+    let _extension = init(&root).await;
+    let caller = caller(&root);
+
+    let mut completed = caller
+        .event_bus()
+        .subscribe_observer(&topics::TOOL_PRESENTATION_COMPLETED, ScopeFilter::All)
+        .expect("presentation completed subscription");
+    let results = execute(
+        &caller,
+        vec![call("extra-call", "extra_provider", json!({}))],
+    )
+    .await;
+    assert_eq!(results[0].output, "extra output");
+    assert!(!results[0].is_error);
+    assert_eq!(
+        callbacks.load(Ordering::SeqCst),
+        1,
+        "result callback must run exactly once for a confirmed result"
+    );
+    let completed = drain(&mut completed);
+    assert_eq!(completed.len(), 1);
+    assert!(completed[0].preview.is_none());
+    assert_eq!(
+        completed[0].result_markdown.as_deref(),
+        Some("extra:extra output")
+    );
+    let extra = seen_extra
+        .lock()
+        .expect("seen extra lock")
+        .clone()
+        .expect("accepted extra supplied to callback");
+    assert_eq!(extra.get("phase"), Some(&json!("done")));
+    assert_eq!(extra.get("count"), Some(&json!(2)));
+}
+
+#[tokio::test]
+async fn custom_provider_submit_extra_retains_extra_for_confirmed_error_result() {
+    let temp = TempDir::new().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir(&workspace).expect("workspace dir");
+    let root = Scope::new_root(config_document(section(&workspace)));
+    let callbacks = Arc::new(AtomicUsize::new(0));
+    let seen_extra = Arc::new(Mutex::new(None));
+    register_tool(
+        &root,
+        Arc::new(ExtraProviderTool {
+            callbacks: Arc::clone(&callbacks),
+            seen_extra: Arc::clone(&seen_extra),
+            fail: true,
+        }),
+    )
+    .expect("extra provider registration");
+    let _extension = init(&root).await;
+    let caller = caller(&root);
+
+    let mut completed = caller
+        .event_bus()
+        .subscribe_observer(&topics::TOOL_PRESENTATION_COMPLETED, ScopeFilter::All)
+        .expect("presentation completed subscription");
+    let results = execute(
+        &caller,
+        vec![call("extra-error-call", "extra_provider", json!({}))],
+    )
+    .await;
+    assert!(results[0].is_error);
+    assert!(results[0].output.contains("confirmed failure"));
+    assert_eq!(
+        callbacks.load(Ordering::SeqCst),
+        1,
+        "result callback must run exactly once for a confirmed error result"
+    );
+    let completed = drain(&mut completed);
+    assert_eq!(completed.len(), 1);
+    assert_eq!(completed[0].status, ToolPresentationStatus::Failed);
+    let markdown = completed[0]
+        .result_markdown
+        .as_deref()
+        .expect("confirmed error result markdown");
+    assert!(markdown.starts_with("extra:"));
+    assert!(markdown.contains("confirmed failure"));
+    assert!(
+        seen_extra
+            .lock()
+            .expect("seen extra lock")
+            .as_ref()
+            .is_some_and(|extra| extra.get("phase") == Some(&json!("done"))),
+        "confirmed error result must supply accepted extra"
+    );
+}
+
+struct LatePreviewTool {
+    handle: Arc<Mutex<Option<ToolPresentationHandle>>>,
+}
+
+#[async_trait]
+impl Tool for LatePreviewTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "late_preview".to_string(),
+            description: "records its handle for late preview mutation checks".to_string(),
+            parameters: Vec::new(),
+            raw_json_schema: None,
+        }
+    }
+
+    fn presentation(&self, _call: &ToolCallRequest) -> ToolPresentationHints {
+        ToolPresentationHints {
+            mode: ToolPresentationMode::Inline,
+            title: Some("Late".to_string()),
+            summary: Some("late preview".to_string()),
+        }
+    }
+
+    async fn execute(
+        &self,
+        _scope: &Scope,
+        _workspace_policy: &WorkspacePolicy,
+        _arguments: Map<String, Value>,
+    ) -> CoreResult<String> {
+        Ok("plain".to_string())
+    }
+
+    async fn execute_presented(
+        &self,
+        _scope: &Scope,
+        _workspace_policy: &WorkspacePolicy,
+        _arguments: Map<String, Value>,
+        presentation: ToolPresentationHandle,
+    ) -> CoreResult<String> {
+        presentation.set_preview(Some(ToolPreview {
+            title: "Late".to_string(),
+            message: "live".to_string(),
+            max_lines: 2,
+            kind: ToolPreviewKind::Tool,
+        }));
+        *self.handle.lock().expect("late handle lock") = Some(presentation);
+        tokio::task::yield_now().await;
+        Ok("late output".to_string())
+    }
+}
+
+fn block_after_execute<'a>(
+    _scope: &'a Scope,
+    _payload: &'a mut ToolResultHookPayload,
+    started: Arc<Notify>,
+    release: Arc<Notify>,
+) -> BoxFuture<'a, CoreResult<HookOutcome>> {
+    Box::pin(async move {
+        started.notify_one();
+        release.notified().await;
+        Ok(HookOutcome::Continue)
+    })
+}
+
+#[tokio::test]
+async fn preview_late_mutation_is_revoked_and_clearing_revision_published_before_delayed_after_hook() {
+    let temp = TempDir::new().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir(&workspace).expect("workspace dir");
+    let root = Scope::new_root(config_document(section(&workspace)));
+    let handle_slot = Arc::new(Mutex::new(None));
+    register_tool(
+        &root,
+        Arc::new(LatePreviewTool { handle: Arc::clone(&handle_slot) }),
+    )
+    .expect("late preview registration");
+    let after_started = Arc::new(Notify::new());
+    let after_release = Arc::new(Notify::new());
+    let hook_started = Arc::clone(&after_started);
+    let hook_release = Arc::clone(&after_release);
+    root.hooks()
+        .register(&hooks::TOOL_AFTER_EXECUTE, 0, move |scope, payload| {
+            block_after_execute(
+                scope,
+                payload,
+                Arc::clone(&hook_started),
+                Arc::clone(&hook_release),
+            )
+        })
+        .expect("after hook registration");
+    let _extension = init(&root).await;
+    let caller = caller(&root);
+
+    let mut updated = caller
+        .event_bus()
+        .subscribe_observer(&topics::TOOL_PRESENTATION_UPDATED, ScopeFilter::All)
+        .expect("presentation updated subscription");
+    let mut completed = caller
+        .event_bus()
+        .subscribe_observer(&topics::TOOL_PRESENTATION_COMPLETED, ScopeFilter::All)
+        .expect("presentation completed subscription");
+    let task = tokio::spawn({
+        let caller = caller.clone();
+        async move { execute(&caller, vec![call("late-call", "late_preview", json!({}))]).await }
+    });
+
+    after_started.notified().await;
+    let handle = handle_slot
+        .lock()
+        .expect("late handle lock")
+        .clone()
+        .expect("captured handle");
+    let snapshot = handle.snapshot();
+    assert_eq!(snapshot.status, ToolPresentationStatus::Running);
+    assert!(snapshot.preview.is_none(), "preview must be cleared before after-hook");
+    let revision = snapshot.revision;
+    handle.set_preview(Some(ToolPreview {
+        title: "Late".to_string(),
+        message: "late mutation".to_string(),
+        max_lines: 2,
+        kind: ToolPreviewKind::Tool,
+    }));
+    let snapshot = handle.snapshot();
+    assert!(snapshot.preview.is_none(), "late preview writes must be revoked");
+    assert_eq!(snapshot.revision, revision);
+
+    let updates = drain(&mut updated);
+    let live = updates
+        .iter()
+        .find(|update| {
+            update
+                .preview
+                .as_ref()
+                .is_some_and(|preview| preview.message == "live")
+        })
+        .expect("live preview update");
+    let cleared = updates
+        .iter()
+        .rev()
+        .find(|update| update.preview.is_none())
+        .expect("cleared preview replacement");
+    assert_eq!(cleared.status, ToolPresentationStatus::Running);
+    assert!(cleared.revision > live.revision);
+
+    after_release.notify_one();
+    let results = tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("batch task timeout")
+        .expect("batch task");
+    assert_eq!(results[0].output, "late output");
+    let completed = drain(&mut completed);
+    assert_eq!(completed.len(), 1);
+    assert!(completed[0].preview.is_none());
+}
+
+struct RejectRenderTool {
+    callbacks: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl Tool for RejectRenderTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "reject_render".to_string(),
+            description: "requires one value".to_string(),
+            parameters: vec![ParameterSpec {
+                name: "value".to_string(),
+                description: "required value".to_string(),
+                param_type: ParamType::String,
+                required: true,
+                default: None,
+            }],
+            raw_json_schema: None,
+        }
+    }
+
+    fn presentation(&self, _call: &ToolCallRequest) -> ToolPresentationHints {
+        ToolPresentationHints {
+            mode: ToolPresentationMode::Inline,
+            title: Some("Reject".to_string()),
+            summary: Some("reject render".to_string()),
+        }
+    }
+
+    fn display_id(&self) -> Option<&str> {
+        Some("test.reject_render")
+    }
+
+    fn render_result(
+        &self,
+        _call: &ToolCallRequest,
+        _result: &ToolCallResult,
+        _extra: Option<&Map<String, Value>>,
+    ) -> Option<String> {
+        self.callbacks.fetch_add(1, Ordering::SeqCst);
+        Some("synthetic frame".to_string())
+    }
+
+    async fn execute(
+        &self,
+        _scope: &Scope,
+        _workspace_policy: &WorkspacePolicy,
+        _arguments: Map<String, Value>,
+    ) -> CoreResult<String> {
+        Ok("plain".to_string())
+    }
+
+    async fn execute_presented(
+        &self,
+        _scope: &Scope,
+        _workspace_policy: &WorkspacePolicy,
+        _arguments: Map<String, Value>,
+        _presentation: ToolPresentationHandle,
+    ) -> CoreResult<String> {
+        Ok("executed".to_string())
+    }
+}
+
+fn short_circuit_before_execute<'a>(
+    _scope: &'a Scope,
+    payload: &'a mut ToolExecuteHookPayload,
+) -> BoxFuture<'a, CoreResult<HookOutcome>> {
+    Box::pin(async move {
+        payload.short_circuit_result = Some(ToolCallResult {
+            call_id: payload.call.id.clone(),
+            name: payload.call.name.clone(),
+            output: "short-circuited".to_string(),
+            is_error: false,
+            truncated: false,
+        });
+        Ok(HookOutcome::ShortCircuit)
+    })
+}
+
+#[tokio::test]
+async fn rejected_calls_and_short_circuit_do_not_render_provider_results() {
+    let temp = TempDir::new().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir(&workspace).expect("workspace dir");
+    let root = Scope::new_root(config_document(section(&workspace)));
+    let callbacks = Arc::new(AtomicUsize::new(0));
+    register_tool(
+        &root,
+        Arc::new(RejectRenderTool { callbacks: Arc::clone(&callbacks) }),
+    )
+    .expect("reject render registration");
+    let _extension = init(&root).await;
+    let base_caller = caller(&root);
+    let mut completed = base_caller
+        .event_bus()
+        .subscribe_observer(&topics::TOOL_PRESENTATION_COMPLETED, ScopeFilter::All)
+        .expect("presentation completed subscription");
+
+    let results = execute(
+        &base_caller,
+        vec![call("argument-reject", "reject_render", json!({}))],
+    )
+    .await;
+    assert!(results[0].is_error);
+    let completed = drain(&mut completed);
+    assert_eq!(completed.len(), 1);
+    assert_eq!(completed[0].status, ToolPresentationStatus::Failed);
+    assert!(completed[0].result_markdown.is_none());
+    assert_eq!(callbacks.load(Ordering::SeqCst), 0);
+
+    let restricted = caller_with_allowed(&root, Some(vec!["other".to_string()]));
+    let mut completed = restricted
+        .event_bus()
+        .subscribe_observer(&topics::TOOL_PRESENTATION_COMPLETED, ScopeFilter::All)
+        .expect("restricted completed subscription");
+    let results = execute(
+        &restricted,
+        vec![call(
+            "permission-reject",
+            "reject_render",
+            json!({ "value": "ok" }),
+        )],
+    )
+    .await;
+    assert!(results[0].is_error);
+    let completed = drain(&mut completed);
+    assert_eq!(completed.len(), 1);
+    assert_eq!(completed[0].status, ToolPresentationStatus::Failed);
+    assert!(completed[0].result_markdown.is_none());
+    assert_eq!(callbacks.load(Ordering::SeqCst), 0);
+
+    root.hooks()
+        .register(&hooks::TOOL_BEFORE_EXECUTE, 0, short_circuit_before_execute)
+        .expect("short circuit hook registration");
+    let short_caller = caller(&root);
+    let mut completed = short_caller
+        .event_bus()
+        .subscribe_observer(&topics::TOOL_PRESENTATION_COMPLETED, ScopeFilter::All)
+        .expect("short circuit completed subscription");
+    let results = execute(
+        &short_caller,
+        vec![call("short-circuit", "reject_render", json!({ "value": "ok" }))],
+    )
+    .await;
+    assert!(!results[0].is_error);
+    assert_eq!(results[0].output, "short-circuited");
+    let completed = drain(&mut completed);
+    assert_eq!(completed.len(), 1);
+    assert_eq!(completed[0].status, ToolPresentationStatus::Succeeded);
+    assert!(completed[0].result_markdown.is_none());
+    assert_eq!(callbacks.load(Ordering::SeqCst), 0);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn command_result_markdown_escapes_fences_and_matches_history_replay() {
+    let temp = TempDir::new().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir(&workspace).expect("workspace dir");
+    let root = Scope::new_root(config_document(section_with(
+        &workspace,
+        json!({ "allowed_commands": ["sh"], "max_output_bytes": 4_096 }),
+    )));
+    let _extension = init(&root).await;
+    let caller = caller(&root);
+
+    let mut updated = caller
+        .event_bus()
+        .subscribe_observer(&topics::TOOL_PRESENTATION_UPDATED, ScopeFilter::All)
+        .expect("presentation updated subscription");
+    let mut completed = caller
+        .event_bus()
+        .subscribe_observer(&topics::TOOL_PRESENTATION_COMPLETED, ScopeFilter::All)
+        .expect("presentation completed subscription");
+    let request = call(
+        "fence-call",
+        "execute_command",
+        json!({
+            "program": "sh",
+            "args": ["-c", "printf 'before\\n```\\nafter'"]
+        }),
+    );
+    let results = execute(&caller, vec![request.clone()]).await;
+    assert!(!results[0].is_error, "{}", results[0].output);
+    assert_eq!(results[0].output, "before\n```\nafter");
+
+    let updated = drain(&mut updated);
+    assert!(!updated.is_empty(), "expected streaming command preview updates");
+    for update in &updated {
+        assert!(update.content.is_none());
+        if let Some(preview) = update.preview.as_ref() {
+            assert_eq!(preview.title, "Execute command");
+            assert_eq!(preview.kind, ToolPreviewKind::Tool);
+            assert!(preview.message.len() <= 4_096);
+        }
+    }
+    let last_live = updated
+        .iter()
+        .rev()
+        .find_map(|update| update.preview.as_ref().map(|preview| (preview, update.revision)))
+        .expect("command preview update");
+    assert_eq!(last_live.0.message, "before\n```\nafter");
+    let cleared = updated.last().expect("cleared command preview replacement");
+    assert!(cleared.preview.is_none());
+    assert!(cleared.revision > last_live.1);
+    let completed = drain(&mut completed);
+    assert_eq!(completed.len(), 1);
+    assert!(completed[0].preview.is_none());
+    let live_markdown = completed[0]
+        .result_markdown
+        .as_deref()
+        .expect("execute_command result markdown");
+    assert!(
+        live_markdown.starts_with("````\n"),
+        "fence must escape output backticks: {live_markdown:?}"
+    );
+    assert!(live_markdown.ends_with("\n````"), "{live_markdown:?}");
+    assert!(live_markdown.contains("before\n```\nafter"));
+
+    let messages = vec![
+        DialogMessage::assistant("running", vec![request], 1),
+        DialogMessage::tool_result(&results[0], 2),
+    ];
+    let registry = common::registry(&root);
+    let replay = ToolPresentation::history_results(
+        &SessionId::new("session-1"),
+        &messages,
+        registry.as_ref(),
+    );
+    assert_eq!(replay.get(&1).map(String::as_str), Some(live_markdown));
 }

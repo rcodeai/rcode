@@ -3,14 +3,16 @@
 //! Spec: PROTO-API-13
 
 use crate::{
-    AgentId, DialogMessage, Role, SessionId, ToolCallRequest, ToolCallResult, TurnId,
-    TurnInterval, TOOL_RESULT_IS_ERROR_KEY, TOOL_RESULT_OUTCOME_KEY, TOOL_RESULT_OUTCOME_UNKNOWN,
+    AgentId, DialogMessage, Role, SessionId, Tool, ToolCallRequest, ToolCallResult, ToolRegistry,
+    TurnId, TurnInterval, TOOL_RESULT_IS_ERROR_KEY, TOOL_RESULT_OUTCOME_KEY,
+    TOOL_RESULT_OUTCOME_UNKNOWN,
 };
 use rcode_core::{CoreError, CoreResult};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use serde_json::{Map, Value};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Deref;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
@@ -29,6 +31,11 @@ pub const TOOL_PRESENTATION_DETAIL_DEFAULT_LIMIT: usize = 16_384;
 pub const TOOL_PRESENTATION_DETAIL_MAX_LIMIT: usize = 16_384;
 /// Maximum UTF-8 byte length retained by a live rolling preview.
 pub const TOOL_PRESENTATION_LIVE_PREVIEW_MAX_BYTES: usize = 4_096;
+/// Maximum compact JSON byte length of one accepted provider display object.
+pub const TOOL_PRESENTATION_PROVIDER_EXTRA_MAX_BYTES: usize = 16 * 1024;
+/// Maximum UTF-8 byte length of one rendered result Markdown frame including its marker.
+pub const TOOL_PRESENTATION_RESULT_MARKDOWN_MAX_BYTES: usize = 64 * 1024;
+const TOOL_PRESENTATION_RESULT_TRUNCATION_MARKER: &str = "\n\n[truncated]";
 
 /// How a frontend should display the projected tool invocation.
 ///
@@ -86,6 +93,32 @@ pub enum ToolReference {
     Subagent { child_agent_id: AgentId },
 }
 
+/// Visibility class of a provider-pushed live tool preview.
+///
+/// Spec: PROTO-API-13
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolPreviewKind {
+    Status,
+    Thinking,
+    Answer,
+    Tool,
+}
+
+/// Bounded transient live preview pushed by a tool provider for one invocation.
+///
+/// `max_lines` is normalized to `1..=32` visual rows and the combined `title` prefix plus
+/// `message` tail is kept within [`TOOL_PRESENTATION_LIVE_PREVIEW_MAX_BYTES`] UTF-8 bytes.
+///
+/// Spec: PROTO-API-13
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolPreview {
+    pub title: String,
+    pub message: String,
+    pub max_lines: u16,
+    pub kind: ToolPreviewKind,
+}
+
 /// Self-contained display snapshot for one tool invocation.
 ///
 /// Spec: PROTO-API-13
@@ -115,6 +148,14 @@ pub struct ToolPresentation {
     /// Never serialized into message metadata.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_interval: Option<TurnInterval>,
+    /// Transient provider-pushed live preview. Never serialized into message metadata and cleared
+    /// on settlement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<ToolPreview>,
+    /// Deterministic display-only Markdown rendered from the canonical tool result. Never
+    /// serialized into message metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_markdown: Option<String>,
 }
 
 impl ToolPresentation {
@@ -150,6 +191,8 @@ impl ToolPresentation {
             content: None,
             duration_ms: None,
             turn_interval: None,
+            preview: None,
+            result_markdown: None,
         }
     }
 
@@ -157,16 +200,30 @@ impl ToolPresentation {
     ///
     /// The canonical message body is never copied into metadata, unrelated `extra` entries are
     /// preserved, and a mismatched role/call identity or invalid linkage leaves the message
-    /// unchanged.
+    /// unchanged. Snapshot-only callers persist legacy absence of provider extra; sealed owners
+    /// use [`ToolPresentationOwner::write_metadata`] to include their accepted object.
     ///
     /// Spec: PROTO-API-13
     pub fn write_metadata(&self, message: &mut DialogMessage) {
+        self.write_metadata_with_display(message, None);
+    }
+
+    fn write_metadata_with_display(
+        &self,
+        message: &mut DialogMessage,
+        display: Option<&SealedDisplayRecord>,
+    ) {
         if message.role != Role::Tool
             || message.tool_call_id.as_deref() != Some(self.call_id.as_str())
             || !self.is_valid_linkage()
         {
             return;
         }
+        let display_eligible = display.map(|display| display.eligible);
+        let display_id = display.and_then(|display| display.display_id.as_deref());
+        let provider_extra = display
+            .and_then(|display| display.provider_extra.as_ref())
+            .filter(|extra| provider_extra_within_budget(extra));
         let metadata = ToolPresentationMetadataRef {
             version: 1,
             session_id: &self.session_id,
@@ -185,6 +242,9 @@ impl ToolPresentation {
             references: &self.references,
             parent_execution_id: self.parent_execution_id.as_deref(),
             duration_ms: self.duration_ms,
+            display_eligible,
+            display_id,
+            provider_extra,
         };
         if let Ok(value) = serde_json::to_value(metadata) {
             message
@@ -218,6 +278,73 @@ impl ToolPresentation {
         messages: &[DialogMessage],
     ) -> Vec<ToolPresentation> {
         project_history(session_id, messages, false)
+    }
+
+    /// Projects deterministic display-only Markdown results for ordered replay.
+    ///
+    /// Each returned entry is keyed by the absolute zero-based tool message index in `messages`.
+    /// Every assistant tool batch is validated in full—unique ordered calls, exact ordered tool
+    /// results, and valid public metadata session/call/name attribution under `session_id`—
+    /// before any provider callback runs. A batch attribution failure suppresses the whole batch;
+    /// a valid unknown outcome or reference frame suppresses only itself. Private display fields
+    /// are validated separately and a malformed private value omits only its own frame. Legacy
+    /// no-extra messages keep ordered unambiguous matching. Provider callbacks run without
+    /// holding registry locks and never re-execute tools.
+    ///
+    /// Spec: PROTO-API-13
+    pub fn history_results(
+        session_id: &SessionId,
+        messages: &[DialogMessage],
+        registry: &ToolRegistry,
+    ) -> BTreeMap<usize, String> {
+        let mut results = BTreeMap::new();
+        for (assistant_index, message) in messages.iter().enumerate() {
+            if message.role != Role::Assistant || message.tool_calls.is_empty() {
+                continue;
+            }
+            if !assistant_batch_valid(session_id, messages, assistant_index, message) {
+                continue;
+            }
+            for (call_index, call) in message.tool_calls.iter().enumerate() {
+                let Some(result_index) = assistant_index
+                    .checked_add(call_index)
+                    .and_then(|index| index.checked_add(1))
+                else {
+                    continue;
+                };
+                let Some(result_message) = messages.get(result_index) else {
+                    continue;
+                };
+                if let Some(markdown) =
+                    history_result_markdown(session_id, call, result_message, registry)
+                {
+                    results.insert(result_index, markdown);
+                }
+            }
+        }
+        results
+    }
+
+    /// Renders only the requested ordered tool-message index after validating its full batch.
+    ///
+    /// The batch preflight matches [`ToolPresentation::history_results`], but provider callbacks
+    /// run only for `index`; other frames in the owning batch are neither rendered nor invoked.
+    ///
+    /// Spec: PROTO-API-13
+    pub fn history_result_at(
+        session_id: &SessionId,
+        messages: &[DialogMessage],
+        registry: &ToolRegistry,
+        index: usize,
+    ) -> Option<String> {
+        let (assistant_index, call_index) = locate_ordered_result(messages, index)?;
+        let assistant = messages.get(assistant_index)?;
+        if !assistant_batch_valid(session_id, messages, assistant_index, assistant) {
+            return None;
+        }
+        let call = assistant.tool_calls.get(call_index)?;
+        let result_message = messages.get(index)?;
+        history_result_markdown(session_id, call, result_message, registry)
     }
 
     /// Projects one bounded UTF-8 byte range of a historical presentation's body.
@@ -350,8 +477,29 @@ struct HandleInner {
     presentation: ToolPresentation,
     started: Instant,
     sealed: bool,
+    finishing: bool,
     title_override: Option<String>,
     summary_override: Option<String>,
+    provider: Option<BoundProvider>,
+    preview_notifier: Option<Arc<dyn Fn() + Send + Sync>>,
+    preview_closed: bool,
+    provider_extra: Option<Map<String, Value>>,
+    extra_closed: bool,
+    render_revoked: bool,
+    display_record: Option<SealedDisplayRecord>,
+}
+
+#[derive(Clone)]
+struct SealedDisplayRecord {
+    eligible: bool,
+    display_id: Option<String>,
+    provider_extra: Option<Map<String, Value>>,
+}
+
+#[derive(Clone)]
+struct BoundProvider {
+    tool: Arc<dyn Tool>,
+    call: ToolCallRequest,
 }
 
 impl std::fmt::Debug for ToolPresentationHandle {
@@ -379,8 +527,16 @@ impl ToolPresentationHandle {
                 presentation: initial,
                 started: Instant::now(),
                 sealed,
+                finishing: false,
                 title_override: None,
                 summary_override: None,
+                provider: None,
+                preview_notifier: None,
+                preview_closed: false,
+                provider_extra: None,
+                extra_closed: false,
+                render_revoked: false,
+                display_record: None,
             })),
         }
     }
@@ -403,12 +559,150 @@ impl ToolPresentationHandle {
         self.lock().presentation.clone()
     }
 
+    /// Replaces or clears this invocation's transient live preview.
+    ///
+    /// `max_lines` is normalized to `1..=32`; the title prefix and message tail are kept within
+    /// [`TOOL_PRESENTATION_LIVE_PREVIEW_MAX_BYTES`] UTF-8 bytes at code-point boundaries. Sealed
+    /// handles and unchanged values are suppressed without a revision change. An optional
+    /// notifier runs outside the handle lock only when an update is applied.
+    ///
+    /// Spec: PROTO-API-13
+    pub fn set_preview(&self, preview: Option<ToolPreview>) {
+        let preview = preview.map(normalize_preview);
+        let notifier = {
+            let mut inner = self.lock();
+            if inner.sealed
+                || inner.finishing
+                || inner.preview_closed
+                || inner.presentation.preview == preview
+            {
+                return;
+            }
+            inner.presentation.preview = preview;
+            inner.presentation.revision = inner.presentation.revision.saturating_add(1);
+            inner.preview_notifier.clone()
+        };
+        invoke_preview_notifier(notifier);
+    }
+
+    /// Revokes future preview writes and clears any live preview with one revisioned replacement.
+    ///
+    /// The closing gate and clear happen atomically under the handle lock; an applied clearing
+    /// revision notifies outside the lock once. Closing an already closed, empty, sealed, or
+    /// finishing invocation is suppressed without a revision change.
+    ///
+    /// Spec: PROTO-API-13
+    pub fn close_preview(&self) {
+        let notifier = {
+            let mut inner = self.lock();
+            if inner.sealed || inner.finishing {
+                return;
+            }
+            inner.preview_closed = true;
+            if inner.presentation.preview.take().is_none() {
+                return;
+            }
+            inner.presentation.revision = inner.presentation.revision.saturating_add(1);
+            inner.preview_notifier.clone()
+        };
+        invoke_preview_notifier(notifier);
+    }
+
+    /// Installs or removes the scoped notifier invoked after applied preview changes.
+    ///
+    /// The notifier is always called outside the handle lock and its panics are contained.
+    ///
+    /// Spec: PROTO-API-13
+    pub fn set_preview_notifier(&self, notifier: Option<Arc<dyn Fn() + Send + Sync>>) {
+        self.lock().preview_notifier = notifier;
+    }
+
+    /// Accepts one provider display object for this invocation as compact JSON.
+    ///
+    /// The object must serialize to at most [`TOOL_PRESENTATION_PROVIDER_EXTRA_MAX_BYTES`]
+    /// compact JSON bytes. Submissions are rejected without replacing accepted data when closed,
+    /// late, duplicate, oversized, or unserializable. Successful acceptance is frozen when the
+    /// executor closes submission or the unique owner seals the invocation.
+    ///
+    /// Spec: PROTO-API-13
+    pub fn submit_extra(&self, extra: Map<String, Value>) -> CoreResult<()> {
+        let compact_len = compact_json_len(&extra)
+            .ok_or_else(|| provider_extra_error("invalid tool provider extra object"))?;
+        let mut inner = self.lock();
+        if inner.sealed || inner.finishing || inner.extra_closed {
+            return Err(provider_extra_error(
+                "tool provider extra submission is closed",
+            ));
+        }
+        if inner.provider_extra.is_some() {
+            return Err(provider_extra_error(
+                "tool provider extra was already accepted",
+            ));
+        }
+        if compact_len > TOOL_PRESENTATION_PROVIDER_EXTRA_MAX_BYTES {
+            return Err(provider_extra_error(
+                "tool provider extra exceeds the compact JSON byte budget",
+            ));
+        }
+        inner.provider_extra = Some(extra);
+        Ok(())
+    }
+
+    /// Closes provider-extra submission at execution return or cancellation, retaining any
+    /// already accepted object for final rendering and metadata.
+    ///
+    /// Spec: PROTO-API-13
+    pub fn close_extra(&self) {
+        let mut inner = self.lock();
+        if inner.sealed || inner.finishing {
+            return;
+        }
+        inner.extra_closed = true;
+    }
+
+    /// Closes provider-extra submission, discards any accepted object, and permanently revokes
+    /// provider result rendering even before a provider is bound.
+    ///
+    /// Executors call this for unobserved, malformed, rejected, simulated, or unknown outcomes
+    /// so no provider callback runs and no provider extra is persisted.
+    ///
+    /// Spec: PROTO-API-13
+    pub fn discard_extra(&self) {
+        let mut inner = self.lock();
+        if inner.sealed || inner.finishing {
+            return;
+        }
+        inner.provider_extra = None;
+        inner.extra_closed = true;
+        inner.render_revoked = true;
+    }
+
+    /// Captures the resolved provider and original assistant call for result rendering.
+    ///
+    /// Binding is accepted only before sealing, only once, and only when the call identity
+    /// matches this invocation's `call_id` and `name`. Binding never changes the snapshot or its
+    /// revision.
+    ///
+    /// Spec: PROTO-API-13
+    pub fn bind_provider(&self, tool: Arc<dyn Tool>, call: ToolCallRequest) {
+        let mut inner = self.lock();
+        if inner.sealed
+            || inner.finishing
+            || inner.provider.is_some()
+            || call.id != inner.presentation.call_id
+            || call.name != inner.presentation.name
+        {
+            return;
+        }
+        inner.provider = Some(BoundProvider { tool, call });
+    }
+
     /// Applies declared title/mode/summary hints without changing identity or outcome.
     ///
     /// Spec: PROTO-API-13
     pub fn configure(&self, hints: ToolPresentationHints) {
         let mut inner = self.lock();
-        if inner.sealed {
+        if inner.sealed || inner.finishing {
             return;
         }
         let ToolPresentationHints {
@@ -453,6 +747,7 @@ impl ToolPresentationHandle {
     pub fn add_child(&self, id: AgentId) {
         let mut inner = self.lock();
         if inner.sealed
+            || inner.finishing
             || id.0.is_empty()
             || id == inner.presentation.agent_id
             || inner.presentation.references.iter().any(|reference| {
@@ -478,6 +773,7 @@ impl ToolPresentationHandle {
     pub fn chunk(&self, text: &str) -> Option<ToolPresentation> {
         let mut inner = self.lock();
         if inner.sealed
+            || inner.finishing
             || text.is_empty()
             || inner.presentation.mode == ToolPresentationMode::Reference
         {
@@ -527,12 +823,48 @@ impl ToolPresentationOwner {
         self.handle.clone()
     }
 
+    /// Writes compact version-1 metadata from the sealed snapshot and sealed private display
+    /// record onto the canonical tool message.
+    ///
+    /// This is a no-op until this owner has sealed, so provisional/running state is never
+    /// persisted. Every sealed owner writes an explicit `display_eligible` result (including
+    /// negatives for synthetic outcomes); a confirmed display-eligible outcome may also carry
+    /// the provider's stable `display_id` and accepted `provider_extra`. Callback Markdown and
+    /// transient previews are never included.
+    ///
+    /// Spec: PROTO-API-13
+    pub fn write_metadata(&self, message: &mut DialogMessage) {
+        let (presentation, record) = {
+            let inner = self.handle.lock();
+            if !inner.sealed {
+                return;
+            }
+            let record = inner
+                .display_record
+                .clone()
+                .unwrap_or(SealedDisplayRecord {
+                    eligible: false,
+                    display_id: None,
+                    provider_extra: None,
+                });
+            (inner.presentation.clone(), record)
+        };
+        presentation.write_metadata_with_display(message, Some(&record));
+    }
+
     /// Seals this invocation once with a terminal status and elapsed milliseconds.
     ///
-    /// A `Running` status is rejected without sealing. The provided result contributes only the
-    /// display body and truncation flag to non-reference presentations; the summary never copies
-    /// the body, and a mismatched call identity never injects foreign content. Missing results
-    /// (including unknown settlement) never invent one.
+    /// A `Running` status is rejected without sealing. The provided result contributes raw
+    /// content and truncation only when both its call ID and name match this invocation; the
+    /// summary never copies the body. Missing, unknown, or mismatched results never invent
+    /// content and are persisted as explicitly display-ineligible synthetic outcomes. The unique
+    /// owner freezes the terminal outcome and accepted provider extra before invoking the bound
+    /// provider once outside all locks; callback failures or panics are contained and never
+    /// change execution, reference-mode bridges never render, and
+    /// [`ToolPresentationHandle::discard_extra`] permanently revokes render eligibility. Rendered Markdown is capped at
+    /// [`TOOL_PRESENTATION_RESULT_MARKDOWN_MAX_BYTES`] including an omission marker. Any live
+    /// preview is closed and cleared, and the terminal snapshot plus rendered Markdown are
+    /// installed atomically so no provisional terminal state is observable without its result.
     ///
     /// Spec: PROTO-API-13
     pub fn finish(
@@ -543,33 +875,127 @@ impl ToolPresentationOwner {
         if !status.is_terminal() {
             return None;
         }
-        let mut inner = self.handle.lock();
-        if inner.sealed {
-            return None;
-        }
-        let elapsed_ms = u64::try_from(inner.started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        inner.presentation.status = status;
-        if inner.summary_override.is_none() {
-            inner.presentation.summary = status.label().to_string();
-        }
-        match result {
-            Some(result) if result.call_id == inner.presentation.call_id => {
-                inner.presentation.truncated = result.truncated;
-                if inner.presentation.mode == ToolPresentationMode::Reference {
-                    inner.presentation.content = None;
-                } else {
-                    inner.presentation.content = Some(result.output.clone());
+        let (
+            provider,
+            frozen_extra,
+            rendered_mode,
+            staged,
+            had_preview,
+            pre_render_eligible,
+        ) = {
+            let mut inner = self.handle.lock();
+            if inner.sealed || inner.finishing {
+                return None;
+            }
+            inner.finishing = true;
+            inner.extra_closed = true;
+            inner.preview_closed = true;
+            let mode = inner.presentation.mode;
+            let matches_result = result.is_some_and(|result| {
+                result.call_id == inner.presentation.call_id
+                    && result.name == inner.presentation.name
+            });
+            let pre_render_eligible = status != ToolPresentationStatus::OutcomeUnknown
+                && matches_result
+                && mode != ToolPresentationMode::Reference
+                && !inner.render_revoked
+                && inner.provider.is_some();
+            let frozen_extra = if pre_render_eligible {
+                inner.provider_extra.clone()
+            } else {
+                inner.provider_extra = None;
+                None
+            };
+            let elapsed_ms =
+                u64::try_from(inner.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let mut staged = inner.presentation.clone();
+            staged.status = status;
+            if inner.summary_override.is_none() {
+                staged.summary = status.label().to_string();
+            }
+            match result {
+                Some(result) if matches_result => {
+                    staged.truncated = result.truncated;
+                    if mode == ToolPresentationMode::Reference {
+                        staged.content = None;
+                    } else {
+                        staged.content = Some(result.output.clone());
+                    }
                 }
+                _ if mode == ToolPresentationMode::Reference => {
+                    staged.content = None;
+                }
+                _ => {}
             }
-            _ if inner.presentation.mode == ToolPresentationMode::Reference => {
-                inner.presentation.content = None;
+            let had_preview = staged.preview.take().is_some();
+            staged.result_markdown = None;
+            staged.duration_ms = Some(elapsed_ms);
+            staged.revision = staged.revision.saturating_add(1);
+            (
+                inner.provider.clone(),
+                frozen_extra,
+                mode,
+                staged,
+                had_preview,
+                pre_render_eligible,
+            )
+        };
+        let (rendered, rendered_eligible, declared_display_id) = if pre_render_eligible {
+            match (provider.as_ref(), result) {
+                (Some(bound), Some(result)) => {
+                    let display_id = safe_display_id(bound.tool.as_ref());
+                    let projection = project_render_result(
+                        bound.tool.as_ref(),
+                        &bound.call,
+                        result,
+                        frozen_extra.as_ref(),
+                        status,
+                        rendered_mode,
+                    );
+                    (
+                        projection.markdown,
+                        !projection.reference,
+                        display_id,
+                    )
+                }
+                _ => (None, false, None),
             }
-            _ => {}
-        }
-        inner.presentation.duration_ms = Some(elapsed_ms);
-        inner.presentation.revision = inner.presentation.revision.saturating_add(1);
-        inner.sealed = true;
-        Some(inner.presentation.clone())
+        } else {
+            (None, false, None)
+        };
+        let (snapshot, notifier) = {
+            let mut inner = self.handle.lock();
+            if inner.sealed || !inner.finishing {
+                return None;
+            }
+            let mut finalized = staged;
+            finalized.result_markdown = if rendered_eligible { rendered } else { None };
+            inner.presentation = finalized;
+            inner.sealed = true;
+            inner.finishing = false;
+            inner.provider_extra = None;
+            inner.display_record = Some(SealedDisplayRecord {
+                eligible: rendered_eligible,
+                display_id: if rendered_eligible {
+                    declared_display_id
+                } else {
+                    None
+                },
+                provider_extra: if rendered_eligible {
+                    frozen_extra
+                } else {
+                    None
+                },
+            });
+            let notifier = if had_preview {
+                inner.preview_notifier.clone()
+            } else {
+                None
+            };
+            (inner.presentation.clone(), notifier)
+        };
+        invoke_preview_notifier(notifier);
+        Some(snapshot)
     }
 }
 
@@ -663,7 +1089,7 @@ pub fn tool_presentation_detail(
     } else {
         row.content.as_deref()
     };
-    detail_from_summary(summary_without_body(row), content, offset, limit)
+    detail_from_summary(without_body(row), content, offset, limit)
 }
 
 fn validate_detail_limit(limit: usize) -> CoreResult<()> {
@@ -723,7 +1149,7 @@ fn detail_from_summary(
     })
 }
 
-fn summary_without_body(row: &ToolPresentation) -> ToolPresentation {
+fn without_body(row: &ToolPresentation) -> ToolPresentation {
     ToolPresentation {
         session_id: row.session_id.clone(),
         agent_id: row.agent_id.clone(),
@@ -743,7 +1169,20 @@ fn summary_without_body(row: &ToolPresentation) -> ToolPresentation {
         content: None,
         duration_ms: row.duration_ms,
         turn_interval: row.turn_interval.clone(),
+        preview: row.preview.clone(),
+        result_markdown: if row.mode == ToolPresentationMode::Reference {
+            None
+        } else {
+            row.result_markdown.clone()
+        },
     }
+}
+
+fn summary_without_body(row: &ToolPresentation) -> ToolPresentation {
+    let mut summary = without_body(row);
+    summary.preview = None;
+    summary.result_markdown = None;
+    summary
 }
 
 fn tool_presentation_error(message: &'static str) -> CoreError {
@@ -753,11 +1192,299 @@ fn tool_presentation_error(message: &'static str) -> CoreError {
     }
 }
 
+fn provider_extra_error(message: &'static str) -> CoreError {
+    CoreError::External {
+        extension: "rcode-protocol".to_string(),
+        message: message.to_string(),
+    }
+}
+
+fn compact_json_len(value: &impl Serialize) -> Option<usize> {
+    serde_json::to_vec(value).ok().map(|bytes| bytes.len())
+}
+
+fn provider_extra_within_budget(extra: &Map<String, Value>) -> bool {
+    compact_json_len(extra)
+        .is_some_and(|len| len <= TOOL_PRESENTATION_PROVIDER_EXTRA_MAX_BYTES)
+}
+
 fn fallback_title(name: &str) -> String {
     if name.is_empty() {
         "tool".to_string()
     } else {
         name.to_string()
+    }
+}
+
+fn normalize_preview(mut preview: ToolPreview) -> ToolPreview {
+    preview.max_lines = preview.max_lines.clamp(1, 32);
+    let budget = TOOL_PRESENTATION_LIVE_PREVIEW_MAX_BYTES;
+    if preview.title.len() > budget {
+        truncate_utf8_prefix(&mut preview.title, budget);
+        preview.message.clear();
+    } else {
+        let remaining = budget - preview.title.len();
+        retain_utf8_tail(&mut preview.message, remaining);
+    }
+    preview
+}
+
+fn truncate_utf8_prefix(target: &mut String, max_bytes: usize) {
+    if target.len() <= max_bytes {
+        return;
+    }
+    let mut end = max_bytes.min(target.len());
+    while end > 0 && !target.is_char_boundary(end) {
+        end -= 1;
+    }
+    target.truncate(end);
+}
+
+fn retain_utf8_tail(target: &mut String, max_bytes: usize) {
+    if target.len() <= max_bytes {
+        return;
+    }
+    if max_bytes == 0 {
+        target.clear();
+        return;
+    }
+    let mut start = target.len() - max_bytes;
+    while start < target.len() && !target.is_char_boundary(start) {
+        start += 1;
+    }
+    target.drain(..start);
+}
+
+fn invoke_preview_notifier(notifier: Option<Arc<dyn Fn() + Send + Sync>>) {
+    if let Some(notifier) = notifier {
+        let _ = catch_unwind(AssertUnwindSafe(|| notifier()));
+    }
+}
+
+fn batch_calls_valid(calls: &[ToolCallRequest]) -> bool {
+    let mut ids = HashSet::with_capacity(calls.len());
+    calls.iter().all(|call| {
+        !call.id.is_empty() && !call.name.is_empty() && ids.insert(call.id.as_str())
+    })
+}
+
+fn locate_ordered_result(messages: &[DialogMessage], index: usize) -> Option<(usize, usize)> {
+    for (assistant_index, message) in messages.iter().enumerate() {
+        if assistant_index >= index {
+            break;
+        }
+        if message.role != Role::Assistant || message.tool_calls.is_empty() {
+            continue;
+        }
+        let offset = index - assistant_index - 1;
+        if offset < message.tool_calls.len() {
+            return Some((assistant_index, offset));
+        }
+    }
+    None
+}
+
+fn assistant_batch_valid(
+    session_id: &SessionId,
+    messages: &[DialogMessage],
+    assistant_index: usize,
+    assistant: &DialogMessage,
+) -> bool {
+    if assistant.role != Role::Assistant
+        || assistant.tool_calls.is_empty()
+        || assistant.extra.contains_key(TOOL_RESULT_IS_ERROR_KEY)
+        || assistant.extra.contains_key(TOOL_RESULT_OUTCOME_KEY)
+        || !batch_calls_valid(&assistant.tool_calls)
+    {
+        return false;
+    }
+    for (call_index, call) in assistant.tool_calls.iter().enumerate() {
+        let Some(result_index) = assistant_index
+            .checked_add(call_index)
+            .and_then(|index| index.checked_add(1))
+        else {
+            return false;
+        };
+        let Some(result_message) = messages.get(result_index) else {
+            return false;
+        };
+        if result_message.role != Role::Tool
+            || !result_message.tool_calls.is_empty()
+            || result_message.tool_call_id.as_deref() != Some(call.id.as_str())
+        {
+            return false;
+        }
+        if result_message.extra.contains_key(TOOL_PRESENTATION_KEY) {
+            let Some(decoded) = metadata_details(Some(session_id), result_message, false) else {
+                return false;
+            };
+            if decoded.presentation.call_id != call.id
+                || decoded.presentation.name != call.name
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn history_result_markdown(
+    session_id: &SessionId,
+    call: &ToolCallRequest,
+    message: &DialogMessage,
+    registry: &ToolRegistry,
+) -> Option<String> {
+    if message.extra.contains_key(TOOL_RESULT_OUTCOME_KEY) {
+        return None;
+    }
+    let metadata = if message.extra.contains_key(TOOL_PRESENTATION_KEY) {
+        let decoded = metadata_details(Some(session_id), message, false)?;
+        if decoded.presentation.call_id != call.id || decoded.presentation.name != call.name {
+            return None;
+        }
+        Some(decoded)
+    } else {
+        None
+    };
+    if metadata.as_ref().is_some_and(|decoded| {
+        decoded.presentation.status == ToolPresentationStatus::OutcomeUnknown
+            || decoded.presentation.status == ToolPresentationStatus::Running
+            || decoded.presentation.mode == ToolPresentationMode::Reference
+    }) {
+        return None;
+    }
+    let is_error = match message.extra.get(TOOL_RESULT_IS_ERROR_KEY) {
+        Some(Value::Bool(is_error)) => *is_error,
+        Some(_) => return None,
+        None => false,
+    };
+    let tool = registry.get(&call.name)?;
+    let presentation = metadata.as_ref().map(|decoded| &decoded.presentation);
+    let status = match presentation {
+        Some(presentation) => presentation.status,
+        None if is_error => ToolPresentationStatus::Failed,
+        None => ToolPresentationStatus::Succeeded,
+    };
+    let mode = presentation
+        .map(|presentation| presentation.mode)
+        .unwrap_or(ToolPresentationMode::Collapsible);
+    if mode == ToolPresentationMode::Reference {
+        return None;
+    }
+    let extra = match decode_private_display_metadata(message) {
+        PrivateDisplayMetadata::Legacy => None,
+        PrivateDisplayMetadata::Malformed => return None,
+        PrivateDisplayMetadata::Declared { eligible: false, .. } => return None,
+        PrivateDisplayMetadata::Declared {
+            eligible: true,
+            display_id,
+            provider_extra,
+        } => {
+            if safe_display_id(tool.as_ref()) != display_id {
+                return None;
+            }
+            if provider_extra.is_some() && display_id.is_none() {
+                return None;
+            }
+            provider_extra
+        }
+    };
+    let result = ToolCallResult {
+        call_id: call.id.clone(),
+        name: call.name.clone(),
+        output: message.content.clone(),
+        is_error,
+        truncated: presentation.is_some_and(|presentation| presentation.truncated),
+    };
+    render_result_markdown(
+        tool.as_ref(),
+        call,
+        &result,
+        extra.as_ref(),
+        status,
+        mode,
+    )
+}
+
+struct RenderProjection {
+    markdown: Option<String>,
+    reference: bool,
+}
+
+fn project_render_result(
+    tool: &dyn Tool,
+    call: &ToolCallRequest,
+    result: &ToolCallResult,
+    extra: Option<&Map<String, Value>>,
+    status: ToolPresentationStatus,
+    mode: ToolPresentationMode,
+) -> RenderProjection {
+    if !status.is_terminal()
+        || status == ToolPresentationStatus::OutcomeUnknown
+        || mode == ToolPresentationMode::Reference
+        || call.id.is_empty()
+        || call.name.is_empty()
+        || result.call_id != call.id
+        || result.name != call.name
+    {
+        return RenderProjection {
+            markdown: None,
+            reference: mode == ToolPresentationMode::Reference,
+        };
+    }
+    match catch_unwind(AssertUnwindSafe(|| {
+        if tool.presentation(call).mode == ToolPresentationMode::Reference {
+            return RenderProjection {
+                markdown: None,
+                reference: true,
+            };
+        }
+        let markdown = tool
+            .render_result(call, result, extra)
+            .and_then(cap_result_markdown);
+        RenderProjection {
+            markdown,
+            reference: false,
+        }
+    })) {
+        Ok(projection) => projection,
+        Err(_) => RenderProjection {
+            markdown: None,
+            reference: false,
+        },
+    }
+}
+
+fn render_result_markdown(
+    tool: &dyn Tool,
+    call: &ToolCallRequest,
+    result: &ToolCallResult,
+    extra: Option<&Map<String, Value>>,
+    status: ToolPresentationStatus,
+    mode: ToolPresentationMode,
+) -> Option<String> {
+    project_render_result(tool, call, result, extra, status, mode).markdown
+}
+
+fn cap_result_markdown(markdown: String) -> Option<String> {
+    if markdown.trim().is_empty() {
+        return None;
+    }
+    if markdown.len() <= TOOL_PRESENTATION_RESULT_MARKDOWN_MAX_BYTES {
+        return Some(markdown);
+    }
+    let budget = TOOL_PRESENTATION_RESULT_MARKDOWN_MAX_BYTES
+        .saturating_sub(TOOL_PRESENTATION_RESULT_TRUNCATION_MARKER.len());
+    let mut truncated = markdown;
+    truncate_utf8_prefix(&mut truncated, budget);
+    truncated.push_str(TOOL_PRESENTATION_RESULT_TRUNCATION_MARKER);
+    Some(truncated)
+}
+
+fn safe_display_id(tool: &dyn Tool) -> Option<String> {
+    match catch_unwind(AssertUnwindSafe(|| tool.display_id().map(str::to_string))) {
+        Ok(Some(display_id)) if !display_id.is_empty() => Some(display_id),
+        _ => None,
     }
 }
 
@@ -802,10 +1529,17 @@ struct ToolPresentationMetadataRef<'a> {
     parent_execution_id: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     duration_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    display_eligible: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    display_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    provider_extra: Option<&'a Map<String, Value>>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+#[allow(dead_code)]
 struct ToolPresentationMetadata {
     version: u32,
     session_id: SessionId,
@@ -826,6 +1560,75 @@ struct ToolPresentationMetadata {
     parent_execution_id: Option<String>,
     #[serde(default)]
     duration_ms: Option<u64>,
+    // Private display fields are validated separately from the public presentation contract so
+    // malformed private values never invalidate metadata decoding or reference redaction.
+    #[serde(default, rename = "display_eligible")]
+    _display_eligible: Option<Value>,
+    #[serde(default, rename = "display_id")]
+    _display_id: Option<Value>,
+    #[serde(default, rename = "provider_extra")]
+    _provider_extra: Option<Value>,
+}
+
+struct DecodedMetadata {
+    presentation: ToolPresentation,
+}
+
+enum PrivateDisplayMetadata {
+    Legacy,
+    Malformed,
+    Declared {
+        eligible: bool,
+        display_id: Option<String>,
+        provider_extra: Option<Map<String, Value>>,
+    },
+}
+
+fn decode_private_display_metadata(message: &DialogMessage) -> PrivateDisplayMetadata {
+    let Some(value) = message.extra.get(TOOL_PRESENTATION_KEY) else {
+        return PrivateDisplayMetadata::Legacy;
+    };
+    let Some(object) = value.as_object() else {
+        return PrivateDisplayMetadata::Malformed;
+    };
+    let has_eligible = object.contains_key("display_eligible");
+    let has_id = object.contains_key("display_id");
+    let has_extra = object.contains_key("provider_extra");
+    if !has_eligible && !has_id && !has_extra {
+        return PrivateDisplayMetadata::Legacy;
+    }
+    let eligible = match object.get("display_eligible") {
+        Some(Value::Bool(eligible)) => *eligible,
+        _ => return PrivateDisplayMetadata::Malformed,
+    };
+    let display_id = if has_id {
+        match object.get("display_id") {
+            Some(Value::String(display_id)) if !display_id.is_empty() => {
+                Some(display_id.clone())
+            }
+            _ => return PrivateDisplayMetadata::Malformed,
+        }
+    } else {
+        None
+    };
+    let provider_extra = if has_extra {
+        match object.get("provider_extra") {
+            Some(Value::Object(extra)) if provider_extra_within_budget(extra) => {
+                Some(extra.clone())
+            }
+            _ => return PrivateDisplayMetadata::Malformed,
+        }
+    } else {
+        None
+    };
+    if provider_extra.is_some() && display_id.is_none() {
+        return PrivateDisplayMetadata::Malformed;
+    }
+    PrivateDisplayMetadata::Declared {
+        eligible,
+        display_id,
+        provider_extra,
+    }
 }
 
 fn project_history(
@@ -893,6 +1696,14 @@ fn metadata_presentation(
     message: &DialogMessage,
     include_body: bool,
 ) -> Option<ToolPresentation> {
+    metadata_details(expected_session, message, include_body).map(|decoded| decoded.presentation)
+}
+
+fn metadata_details(
+    expected_session: Option<&SessionId>,
+    message: &DialogMessage,
+    include_body: bool,
+) -> Option<DecodedMetadata> {
     let tool_call_id = message.tool_call_id.as_deref()?;
     let value = message.extra.get(TOOL_PRESENTATION_KEY)?;
     let metadata: ToolPresentationMetadata = serde_json::from_value(value.clone()).ok()?;
@@ -921,6 +1732,8 @@ fn metadata_presentation(
         content: None,
         duration_ms: metadata.duration_ms,
         turn_interval: None,
+        preview: None,
+        result_markdown: None,
     };
     if !presentation.is_valid_linkage() {
         return None;
@@ -928,7 +1741,7 @@ fn metadata_presentation(
     if include_body && presentation.mode != ToolPresentationMode::Reference {
         presentation.content = Some(message.content.clone());
     }
-    Some(presentation)
+    Some(DecodedMetadata { presentation })
 }
 
 fn legacy_identity_hash(session_id: &SessionId, message: &DialogMessage) -> u64 {
@@ -990,6 +1803,8 @@ fn legacy_presentation(
         },
         duration_ms: None,
         turn_interval: None,
+        preview: None,
+        result_markdown: None,
     }
 }
 
@@ -1008,5 +1823,1785 @@ fn legacy_status(message: &DialogMessage) -> ToolPresentationStatus {
         ToolPresentationStatus::Failed
     } else {
         ToolPresentationStatus::Succeeded
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ToolDefinition, ToolPresentationHints, ToolVisibility, WorkspacePolicy};
+    use rcode_core::{CoreResult, Scope};
+    use serde_json::{json, Map, Value};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Barrier;
+
+    type RenderFn =
+        dyn Fn(&ToolCallRequest, &ToolCallResult, Option<&Map<String, Value>>) -> Option<String>
+            + Send
+            + Sync
+            + 'static;
+
+    struct ProviderTool {
+        name: String,
+        mode: ToolPresentationMode,
+        display_id: Option<String>,
+        render: Option<Arc<RenderFn>>,
+        valid: Arc<AtomicBool>,
+    }
+
+    impl ProviderTool {
+        fn new(name: &str, mode: ToolPresentationMode) -> Self {
+            Self {
+                name: name.to_string(),
+                mode,
+                display_id: None,
+                render: None,
+                valid: Arc::new(AtomicBool::new(true)),
+            }
+        }
+
+        fn with_display_id(mut self, display_id: &str) -> Self {
+            self.display_id = Some(display_id.to_string());
+            self
+        }
+
+        fn with_render<F>(mut self, render: F) -> Self
+        where
+            F: Fn(&ToolCallRequest, &ToolCallResult, Option<&Map<String, Value>>) -> Option<String>
+                + Send
+                + Sync
+                + 'static,
+        {
+            self.render = Some(Arc::new(render));
+            self
+        }
+
+        fn with_valid(mut self, valid: Arc<AtomicBool>) -> Self {
+            self.valid = valid;
+            self
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Tool for ProviderTool {
+        fn definition(&self) -> ToolDefinition {
+            ToolDefinition {
+                name: if self.valid.load(Ordering::SeqCst) {
+                    self.name.clone()
+                } else {
+                    String::new()
+                },
+                description: "provider display test tool".to_string(),
+                parameters: Vec::new(),
+                raw_json_schema: None,
+            }
+        }
+
+        fn presentation(&self, _call: &ToolCallRequest) -> ToolPresentationHints {
+            ToolPresentationHints {
+                mode: self.mode,
+                title: None,
+                summary: None,
+            }
+        }
+
+        async fn execute(
+            &self,
+            _scope: &Scope,
+            _workspace_policy: &WorkspacePolicy,
+            _args: Map<String, Value>,
+        ) -> CoreResult<String> {
+            Ok(String::new())
+        }
+
+        fn render_result(
+            &self,
+            call: &ToolCallRequest,
+            result: &ToolCallResult,
+            extra: Option<&Map<String, Value>>,
+        ) -> Option<String> {
+            self.render
+                .as_ref()
+                .and_then(|render| render(call, result, extra))
+        }
+
+        fn display_id(&self) -> Option<&str> {
+            self.display_id.as_deref()
+        }
+    }
+
+    fn call(id: &str, name: &str) -> ToolCallRequest {
+        ToolCallRequest {
+            id: id.to_string(),
+            name: name.to_string(),
+            arguments: Map::new(),
+        }
+    }
+
+    fn call_with_tag(id: &str, name: &str, tag: &str) -> ToolCallRequest {
+        let mut arguments = Map::new();
+        arguments.insert("tag".to_string(), json!(tag));
+        ToolCallRequest {
+            id: id.to_string(),
+            name: name.to_string(),
+            arguments,
+        }
+    }
+
+    fn result_for(
+        call_id: &str,
+        name: &str,
+        output: &str,
+        is_error: bool,
+        truncated: bool,
+    ) -> ToolCallResult {
+        ToolCallResult {
+            call_id: call_id.to_string(),
+            name: name.to_string(),
+            output: output.to_string(),
+            is_error,
+            truncated,
+        }
+    }
+
+    fn extra_map(value: Value) -> Map<String, Value> {
+        value.as_object().cloned().expect("provider extra object")
+    }
+
+    fn running(call: &ToolCallRequest, execution_id: &str) -> ToolPresentation {
+        ToolPresentation::running(
+            SessionId::new("session"),
+            AgentId::new("agent"),
+            TurnId::new("turn"),
+            execution_id.to_string(),
+            None,
+            true,
+            call,
+        )
+    }
+
+    fn message_with_metadata(
+        result: &ToolCallResult,
+        mode: ToolPresentationMode,
+        status: ToolPresentationStatus,
+        truncated: bool,
+    ) -> DialogMessage {
+        let call = call(&result.call_id, &result.name);
+        let mut presentation = running(&call, "exec-metadata");
+        presentation.mode = mode;
+        presentation.status = status;
+        presentation.truncated = truncated;
+        presentation.revision = 1;
+        let mut message = DialogMessage::tool_result(result, 1);
+        presentation.write_metadata(&mut message);
+        message
+    }
+
+    #[test]
+    fn preview_updates_are_bounded_deduped_revisioned_and_notify_outside_lock() {
+        let request = call("call-preview", "stream_command");
+        let owner = ToolPresentationOwner::new(running(&request, "exec-preview"));
+        let handle = owner.handle();
+
+        let notifications = Arc::new(AtomicUsize::new(0));
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let notifier_handle = handle.clone();
+        let notifier_count = Arc::clone(&notifications);
+        let notifier_observed = Arc::clone(&observed);
+        handle.set_preview_notifier(Some(Arc::new(move || {
+            let snapshot = notifier_handle.snapshot();
+            notifier_observed.lock().unwrap().push(snapshot.revision);
+            notifier_count.fetch_add(1, Ordering::SeqCst);
+        })));
+
+        let initial = handle.snapshot();
+        handle.set_preview(Some(ToolPreview {
+            title: "Running".to_string(),
+            message: "first".to_string(),
+            max_lines: 0,
+            kind: ToolPreviewKind::Status,
+        }));
+        let first = handle.snapshot();
+        assert_eq!(first.revision, initial.revision + 1);
+        assert_eq!(
+            first.preview,
+            Some(ToolPreview {
+                title: "Running".to_string(),
+                message: "first".to_string(),
+                max_lines: 1,
+                kind: ToolPreviewKind::Status,
+            })
+        );
+        assert_eq!(notifications.load(Ordering::SeqCst), 1);
+        assert_eq!(*observed.lock().unwrap(), vec![first.revision]);
+
+        handle.set_preview(Some(ToolPreview {
+            title: "Running".to_string(),
+            message: "first".to_string(),
+            max_lines: 1,
+            kind: ToolPreviewKind::Status,
+        }));
+        assert_eq!(
+            handle.snapshot(),
+            first,
+            "unchanged previews are suppressed"
+        );
+        assert_eq!(notifications.load(Ordering::SeqCst), 1);
+
+        let huge_title = format!("T{}", "é".repeat(2_500));
+        handle.set_preview(Some(ToolPreview {
+            title: huge_title,
+            message: "tail-must-not-fit".to_string(),
+            max_lines: 99,
+            kind: ToolPreviewKind::Tool,
+        }));
+        let title_only = handle.snapshot();
+        assert!(title_only.revision > first.revision);
+        let preview = title_only.preview.expect("bounded title preview");
+        assert_eq!(preview.max_lines, 32);
+        assert!(preview.title.len() <= TOOL_PRESENTATION_LIVE_PREVIEW_MAX_BYTES);
+        assert!(preview.title.starts_with('T'));
+        assert!(preview.message.is_empty());
+        assert!(preview.title.chars().all(|character| !character.is_control()));
+
+        let long_message = format!("HEAD-{}", "é".repeat(3_000));
+        handle.set_preview(Some(ToolPreview {
+            title: "Title".to_string(),
+            message: long_message,
+            max_lines: 8,
+            kind: ToolPreviewKind::Answer,
+        }));
+        let tail = handle.snapshot();
+        let preview = tail.preview.expect("tail preview");
+        assert_eq!(preview.title, "Title");
+        assert!(preview.title.len() + preview.message.len() <= 4_096);
+        assert!(preview.message.len() <= 4_096 - preview.title.len());
+        assert!(preview.message.chars().all(|character| character == 'é'));
+        assert!(!preview.message.contains("HEAD-"));
+        assert_eq!(notifications.load(Ordering::SeqCst), 3);
+
+        handle.set_preview(None);
+        let cleared = handle.snapshot();
+        assert!(cleared.revision > tail.revision);
+        assert_eq!(cleared.preview, None);
+        assert_eq!(notifications.load(Ordering::SeqCst), 4);
+
+        handle.set_preview(Some(ToolPreview {
+            title: "Final".to_string(),
+            message: "before seal".to_string(),
+            max_lines: 2,
+            kind: ToolPreviewKind::Thinking,
+        }));
+        let before_finish = handle.snapshot();
+        assert!(before_finish.preview.is_some());
+        let finished = owner
+            .finish(ToolPresentationStatus::Succeeded, None)
+            .expect("finish seals");
+        assert_eq!(finished.preview, None, "settlement clears preview");
+        assert!(finished.revision > before_finish.revision);
+        assert_eq!(notifications.load(Ordering::SeqCst), 6);
+
+        let sealed_revision = finished.revision;
+        handle.set_preview(Some(ToolPreview {
+            title: "Late".to_string(),
+            message: "ignored".to_string(),
+            max_lines: 1,
+            kind: ToolPreviewKind::Tool,
+        }));
+        assert_eq!(handle.snapshot(), finished);
+        assert_eq!(handle.snapshot().revision, sealed_revision);
+        assert_eq!(notifications.load(Ordering::SeqCst), 6);
+    }
+
+    #[test]
+    fn finish_renders_bound_provider_from_original_call_and_canonical_result_only() {
+        let request = call_with_tag("call-render", "renderer", "alpha");
+        let owner = ToolPresentationOwner::new(running(&request, "exec-render"));
+        let handle = owner.handle();
+        let seen_call = Arc::new(Mutex::new(None));
+        let seen_result = Arc::new(Mutex::new(None));
+        let callback_status = Arc::new(Mutex::new(None));
+        let callback_handle = handle.clone();
+        let seen_call_capture = Arc::clone(&seen_call);
+        let seen_result_capture = Arc::clone(&seen_result);
+        let callback_status_capture = Arc::clone(&callback_status);
+        let tool = ProviderTool::new("renderer", ToolPresentationMode::Collapsible).with_render(
+            move |call, result, _extra| {
+                *seen_call_capture.lock().unwrap() = Some(call.clone());
+                *seen_result_capture.lock().unwrap() = Some(result.clone());
+                *callback_status_capture.lock().unwrap() =
+                    Some(callback_handle.snapshot().status);
+                Some(format!("```text\n{}\n```", result.output))
+            },
+        );
+        handle.bind_provider(Arc::new(tool), request.clone());
+        handle.set_preview(Some(ToolPreview {
+            title: "Rendering".to_string(),
+            message: "working".to_string(),
+            max_lines: 4,
+            kind: ToolPreviewKind::Tool,
+        }));
+        let canonical = result_for("call-render", "renderer", "canonical-output", false, true);
+        let finished = owner
+            .finish(ToolPresentationStatus::Succeeded, Some(&canonical))
+            .expect("finish seals");
+        assert_eq!(
+            finished.result_markdown.as_deref(),
+            Some("```text\ncanonical-output\n```")
+        );
+        assert_eq!(finished.content.as_deref(), Some("canonical-output"));
+        assert!(finished.truncated);
+        assert_eq!(finished.preview, None);
+        assert_eq!(*seen_call.lock().unwrap(), Some(request.clone()));
+        assert_eq!(*seen_result.lock().unwrap(), Some(canonical.clone()));
+        assert_eq!(
+            *callback_status.lock().unwrap(),
+            Some(ToolPresentationStatus::Running),
+            "provider callback runs before sealing and outside the handle lock"
+        );
+        let sealed_revision = finished.revision;
+        handle.bind_provider(
+            Arc::new(
+                ProviderTool::new("renderer", ToolPresentationMode::Collapsible)
+                    .with_render(|_, _, _| Some("late".to_string())),
+            ),
+            request,
+        );
+        assert_eq!(handle.snapshot().revision, sealed_revision);
+    }
+
+    #[test]
+    fn finish_never_renders_unknown_mismatched_reference_or_empty_results() {
+        struct Case {
+            mode: ToolPresentationMode,
+            status: ToolPresentationStatus,
+            result: Option<ToolCallResult>,
+        }
+        let cases = [
+            Case {
+                mode: ToolPresentationMode::Collapsible,
+                status: ToolPresentationStatus::OutcomeUnknown,
+                result: Some(result_for("call-x", "renderer", "observed", false, false)),
+            },
+            Case {
+                mode: ToolPresentationMode::Collapsible,
+                status: ToolPresentationStatus::Succeeded,
+                result: Some(result_for("call-x", "other-tool", "observed", false, false)),
+            },
+            Case {
+                mode: ToolPresentationMode::Reference,
+                status: ToolPresentationStatus::Succeeded,
+                result: Some(result_for("call-x", "renderer", "bridge", false, false)),
+            },
+            Case {
+                mode: ToolPresentationMode::Collapsible,
+                status: ToolPresentationStatus::Succeeded,
+                result: Some(result_for("other-call", "renderer", "observed", false, false)),
+            },
+            Case {
+                mode: ToolPresentationMode::Collapsible,
+                status: ToolPresentationStatus::Failed,
+                result: None,
+            },
+        ];
+        for case in cases {
+            let request = call("call-x", "renderer");
+            let owner = ToolPresentationOwner::new(running(&request, "exec-case"));
+            let handle = owner.handle();
+            handle.configure(ToolPresentationHints {
+                mode: case.mode,
+                title: None,
+                summary: None,
+            });
+            let calls = Arc::new(AtomicUsize::new(0));
+            let call_count = Arc::clone(&calls);
+            let tool = ProviderTool::new("renderer", case.mode).with_render(move |_, _, _| {
+                call_count.fetch_add(1, Ordering::SeqCst);
+                Some("**must-not-render**".to_string())
+            });
+            handle.bind_provider(Arc::new(tool), request);
+            let finished = owner
+                .finish(case.status, case.result.as_ref())
+                .expect("terminal status seals");
+            assert_eq!(finished.result_markdown, None);
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                0,
+                "ineligible results never invoke the provider"
+            );
+            if case.mode == ToolPresentationMode::Reference {
+                assert_eq!(finished.content, None);
+            }
+        }
+
+        for markdown in [Some(String::new()), Some("  \n".to_string()), None] {
+            let request = call("call-empty", "renderer");
+            let owner = ToolPresentationOwner::new(running(&request, "exec-empty"));
+            let handle = owner.handle();
+            let tool = ProviderTool::new("renderer", ToolPresentationMode::Collapsible)
+                .with_render(move |_, _, _| markdown.clone());
+            handle.bind_provider(Arc::new(tool), request.clone());
+            let canonical = result_for("call-empty", "renderer", "body", false, false);
+            let finished = owner
+                .finish(ToolPresentationStatus::Succeeded, Some(&canonical))
+                .expect("empty return still seals");
+            assert_eq!(finished.result_markdown, None);
+            assert_eq!(finished.content.as_deref(), Some("body"));
+        }
+
+        let request = call("call-bind", "renderer");
+        let owner = ToolPresentationOwner::new(running(&request, "exec-bind"));
+        let handle = owner.handle();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let call_count = Arc::clone(&calls);
+        let tool = ProviderTool::new("renderer", ToolPresentationMode::Collapsible)
+            .with_render(move |_, _, _| {
+                call_count.fetch_add(1, Ordering::SeqCst);
+                Some("**no**".to_string())
+            });
+        handle.bind_provider(Arc::new(tool), call("wrong-id", "renderer"));
+        let canonical = result_for("call-bind", "renderer", "body", false, false);
+        let finished = owner
+            .finish(ToolPresentationStatus::Succeeded, Some(&canonical))
+            .expect("mismatched bind seals without rendering");
+        assert_eq!(finished.result_markdown, None);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn finish_contains_provider_panics_without_changing_execution_outcome() {
+        let request = call("call-panic", "renderer");
+        let owner = ToolPresentationOwner::new(running(&request, "exec-panic"));
+        let handle = owner.handle();
+        let tool = ProviderTool::new("renderer", ToolPresentationMode::Collapsible)
+            .with_render(|_, _, _| panic!("display callback failure"));
+        handle.bind_provider(Arc::new(tool), request.clone());
+        let canonical = result_for("call-panic", "renderer", "body", true, true);
+        let finished = owner
+            .finish(ToolPresentationStatus::Failed, Some(&canonical))
+            .expect("panic does not prevent sealing");
+        assert_eq!(finished.status, ToolPresentationStatus::Failed);
+        assert_eq!(finished.content.as_deref(), Some("body"));
+        assert!(finished.truncated);
+        assert_eq!(finished.result_markdown, None);
+    }
+
+    #[test]
+    fn display_fields_survive_detail_but_are_excluded_from_summaries_and_metadata() {
+        let request = call("call-detail", "renderer");
+        let mut row = running(&request, "exec-detail");
+        row.status = ToolPresentationStatus::Succeeded;
+        row.revision = 1;
+        row.content = Some("aé😀z".to_string());
+        row.preview = Some(ToolPreview {
+            title: "Detail".to_string(),
+            message: "live tail".to_string(),
+            max_lines: 3,
+            kind: ToolPreviewKind::Answer,
+        });
+        row.result_markdown = Some("**rendered**".to_string());
+
+        let detail = tool_presentation_detail(&row, 1, 2).expect("detail slice");
+        assert_eq!(detail.presentation.content.as_deref(), Some("é"));
+        assert_eq!(detail.presentation.preview, row.preview);
+        assert_eq!(detail.presentation.result_markdown, row.result_markdown);
+        assert_eq!(detail.next_offset, Some(3));
+
+        let page = tool_presentation_page(std::slice::from_ref(&row), None, 10)
+            .expect("page");
+        assert_eq!(page.items[0].content, None);
+        assert_eq!(page.items[0].preview, None);
+        assert_eq!(page.items[0].result_markdown, None);
+
+        let mut reference = row.clone();
+        reference.mode = ToolPresentationMode::Reference;
+        reference.result_markdown = Some("bridge".to_string());
+        let reference_detail =
+            tool_presentation_detail(&reference, 0, TOOL_PRESENTATION_DETAIL_DEFAULT_LIMIT)
+                .expect("reference detail");
+        assert_eq!(reference_detail.presentation.content, None);
+        assert_eq!(reference_detail.presentation.preview, reference.preview);
+        assert_eq!(reference_detail.presentation.result_markdown, None);
+
+        let mut message = DialogMessage::tool_result(
+            &result_for("call-detail", "renderer", "aé😀z", false, true),
+            1,
+        );
+        row.write_metadata(&mut message);
+        let metadata = message
+            .extra
+            .get(TOOL_PRESENTATION_KEY)
+            .expect("metadata written");
+        assert!(metadata.get("preview").is_none());
+        assert!(metadata.get("result_markdown").is_none());
+        assert!(!serde_json::to_string(metadata)
+            .expect("serialize metadata")
+            .contains("rendered"));
+
+        let messages = vec![message.clone()];
+        let history = ToolPresentation::history(&session_id_for_tests(), &messages);
+        let summaries = ToolPresentation::history_summaries(&session_id_for_tests(), &messages);
+        assert_eq!(history[0].preview, None);
+        assert_eq!(history[0].result_markdown, None);
+        assert_eq!(summaries[0].preview, None);
+        assert_eq!(summaries[0].result_markdown, None);
+        let history_detail = ToolPresentation::history_detail(
+            &session_id_for_tests(),
+            &messages,
+            &row.execution_id,
+            0,
+            TOOL_PRESENTATION_DETAIL_DEFAULT_LIMIT,
+        )
+        .expect("history detail")
+        .expect("row present");
+        assert_eq!(history_detail.presentation.preview, None);
+        assert_eq!(history_detail.presentation.result_markdown, None);
+        assert_eq!(
+            history_detail.presentation.content.as_deref(),
+            Some("aé😀z")
+        );
+
+        let mut injected = message;
+        let object = injected
+            .extra
+            .get_mut(TOOL_PRESENTATION_KEY)
+            .and_then(Value::as_object_mut)
+            .expect("metadata object");
+        object.insert(
+            "preview".to_string(),
+            serde_json::to_value(row.preview.clone()).expect("preview value"),
+        );
+        object.insert(
+            "result_markdown".to_string(),
+            json!("**injected**"),
+        );
+        let fallback = ToolPresentation::history(&session_id_for_tests(), &[injected]);
+        assert!(fallback[0].execution_id.starts_with("legacy-"));
+        assert_eq!(fallback[0].preview, None);
+        assert_eq!(fallback[0].result_markdown, None);
+    }
+
+    fn session_id_for_tests() -> SessionId {
+        SessionId::new("session")
+    }
+
+    #[test]
+    fn history_results_pairs_ordered_batches_and_keeps_repeated_call_ids_distinct() {
+        let registry = Arc::new(ToolRegistry::new());
+        let observed_calls = Arc::new(Mutex::new(Vec::new()));
+        let observed_calls_capture = Arc::clone(&observed_calls);
+        let registry_probe = Arc::clone(&registry);
+        registry
+            .register(Arc::new(
+                ProviderTool::new("render", ToolPresentationMode::Collapsible).with_render(
+                    move |call, result, _extra| {
+                        assert!(
+                            registry_probe
+                                .reserve(&format!(
+                                    "probe-{}:{}",
+                                    call.id, result.output
+                                ))
+                                .is_ok(),
+                            "provider callback must run without registry locks"
+                        );
+                        observed_calls_capture.lock().unwrap().push(call.clone());
+                        Some(format!(
+                            "md:{}:{}:{}",
+                            call.id,
+                            call.arguments
+                                .get("tag")
+                                .and_then(Value::as_str)
+                                .unwrap_or(""),
+                            result.output
+                        ))
+                    },
+                ),
+            ))
+            .expect("register render");
+
+        let messages = vec![
+            DialogMessage::user("go", 1),
+            DialogMessage::assistant("", vec![call_with_tag("call-1", "render", "A")], 2),
+            DialogMessage::tool_result(
+                &result_for("call-1", "render", "first", false, false),
+                3,
+            ),
+            DialogMessage::assistant(
+                "",
+                vec![
+                    call_with_tag("call-1", "render", "B"),
+                    call_with_tag("call-2", "render", "C"),
+                ],
+                4,
+            ),
+            DialogMessage::tool_result(
+                &result_for("call-1", "render", "second", false, false),
+                5,
+            ),
+            DialogMessage::tool_result(
+                &result_for("call-2", "render", "third", false, false),
+                6,
+            ),
+        ];
+        let rendered = ToolPresentation::history_results(&session_id_for_tests(), &messages, &registry);
+        assert_eq!(
+            rendered.into_iter().collect::<Vec<_>>(),
+            vec![
+                (2usize, "md:call-1:A:first".to_string()),
+                (4usize, "md:call-1:B:second".to_string()),
+                (5usize, "md:call-2:C:third".to_string()),
+            ]
+        );
+        let seen = observed_calls.lock().unwrap();
+        assert_eq!(seen.len(), 3);
+        assert_eq!(seen[0], call_with_tag("call-1", "render", "A"));
+        assert_eq!(seen[1], call_with_tag("call-1", "render", "B"));
+        assert_eq!(seen[2], call_with_tag("call-2", "render", "C"));
+    }
+
+    #[test]
+    fn history_results_skips_unknown_ambiguous_hidden_invalid_reference_and_empty() {
+        let registry = Arc::new(ToolRegistry::new());
+        let registry_probe = Arc::clone(&registry);
+        registry
+            .register(Arc::new(
+                ProviderTool::new("render", ToolPresentationMode::Collapsible).with_render(
+                    move |call, result, _extra| {
+                        assert!(registry_probe
+                            .reserve(&format!("probe-{}:{}", call.id, result.output))
+                            .is_ok());
+                        Some(format!(
+                            "ok:{}:{}:{}",
+                            call.id, result.is_error, result.truncated
+                        ))
+                    },
+                ),
+            ))
+            .expect("register render");
+        let hidden_reservation = registry.reserve("hidden").expect("reserve hidden");
+        registry
+            .register_reserved(
+                &hidden_reservation,
+                Arc::new(
+                    ProviderTool::new("hidden", ToolPresentationMode::Collapsible)
+                        .with_render(|_, _, _| Some("hidden".to_string())),
+                ),
+                ToolVisibility::Hidden,
+            )
+            .expect("register hidden");
+        let invalid_flag = Arc::new(AtomicBool::new(true));
+        registry
+            .register(Arc::new(
+                ProviderTool::new("invalid", ToolPresentationMode::Collapsible)
+                    .with_valid(Arc::clone(&invalid_flag))
+                    .with_render(|_, _, _| Some("invalid".to_string())),
+            ))
+            .expect("register invalid");
+        invalid_flag.store(false, Ordering::SeqCst);
+        registry
+            .register(Arc::new(
+                ProviderTool::new("bridge", ToolPresentationMode::Reference)
+                    .with_render(|_, _, _| Some("bridge".to_string())),
+            ))
+            .expect("register bridge");
+        registry
+            .register(Arc::new(
+                ProviderTool::new("empty", ToolPresentationMode::Collapsible)
+                    .with_render(|_, _, _| Some(String::new())),
+            ))
+            .expect("register empty");
+        registry
+            .register(Arc::new(ProviderTool::new(
+                "none",
+                ToolPresentationMode::Collapsible,
+            )))
+            .expect("register none");
+
+        let ok_result = result_for("call-ok", "render", "body", false, false);
+        let meta_result = result_for("call-meta", "render", "trimmed", false, true);
+        let messages = vec![
+            DialogMessage::assistant("", vec![call("call-u", "render")], 1),
+            DialogMessage::tool_outcome_unknown("call-u".to_string(), 2),
+            DialogMessage::assistant("", vec![call("call-ok", "render")], 3),
+            DialogMessage::tool_result(&ok_result, 4),
+            DialogMessage::assistant("", vec![call("call-h", "hidden")], 5),
+            DialogMessage::tool_result(
+                &result_for("call-h", "hidden", "hidden body", false, false),
+                6,
+            ),
+            DialogMessage::assistant("", vec![call("call-i", "invalid")], 7),
+            DialogMessage::tool_result(
+                &result_for("call-i", "invalid", "invalid body", false, false),
+                8,
+            ),
+            DialogMessage::assistant("", vec![call("call-b", "bridge")], 9),
+            DialogMessage::tool_result(
+                &result_for("call-b", "bridge", "bridge body", false, false),
+                10,
+            ),
+            DialogMessage::assistant("", vec![call("call-e", "empty")], 11),
+            DialogMessage::tool_result(
+                &result_for("call-e", "empty", "empty body", false, false),
+                12,
+            ),
+            DialogMessage::assistant("", vec![call("call-n", "none")], 13),
+            DialogMessage::tool_result(
+                &result_for("call-n", "none", "none body", false, false),
+                14,
+            ),
+            DialogMessage::assistant("", vec![call("call-malformed", "render")], 15),
+            {
+                let mut malformed = DialogMessage::tool_result(
+                    &result_for("call-malformed", "render", "body", false, false),
+                    16,
+                );
+                malformed
+                    .extra
+                    .insert(TOOL_RESULT_IS_ERROR_KEY.to_string(), json!("true"));
+                malformed
+            },
+            DialogMessage::assistant("", vec![call("call-refmeta", "render")], 17),
+            message_with_metadata(
+                &result_for("call-refmeta", "render", "body", false, false),
+                ToolPresentationMode::Reference,
+                ToolPresentationStatus::Succeeded,
+                false,
+            ),
+            DialogMessage::assistant("", vec![call("call-unkmeta", "render")], 19),
+            message_with_metadata(
+                &result_for("call-unkmeta", "render", "body", false, false),
+                ToolPresentationMode::Collapsible,
+                ToolPresentationStatus::OutcomeUnknown,
+                false,
+            ),
+            DialogMessage::assistant(
+                "",
+                vec![call("call-dup", "render"), call("call-dup", "render")],
+                21,
+            ),
+            DialogMessage::tool_result(
+                &result_for("call-dup", "render", "one", false, false),
+                22,
+            ),
+            DialogMessage::tool_result(
+                &result_for("call-dup", "render", "two", false, false),
+                23,
+            ),
+            DialogMessage::assistant("", vec![call("call-meta", "render")], 24),
+            message_with_metadata(
+                &meta_result,
+                ToolPresentationMode::Collapsible,
+                ToolPresentationStatus::Succeeded,
+                true,
+            ),
+            DialogMessage::tool_result(
+                &result_for("call-stray", "render", "stray", false, false),
+                26,
+            ),
+            DialogMessage::assistant(
+                "",
+                vec![
+                    call_with_tag("call-o1", "render", "O1"),
+                    call_with_tag("call-o2", "render", "O2"),
+                ],
+                27,
+            ),
+            DialogMessage::tool_result(
+                &result_for("call-o2", "render", "two", false, false),
+                28,
+            ),
+            DialogMessage::tool_result(
+                &result_for("call-o1", "render", "one", false, false),
+                29,
+            ),
+        ];
+        let rendered = ToolPresentation::history_results(&session_id_for_tests(), &messages, &registry);
+        assert_eq!(
+            rendered.into_iter().collect::<Vec<_>>(),
+            vec![
+                (3usize, "ok:call-ok:false:false".to_string()),
+                (24usize, "ok:call-meta:false:true".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn submit_extra_accepts_once_rejects_bad_submissions_and_discard_clears() {
+        let request = call("call-extra", "renderer");
+        let owner = ToolPresentationOwner::new(running(&request, "exec-extra"));
+        let handle = owner.handle();
+        let accepted = extra_map(json!({"kind": "table", "rows": [1, 2]}));
+        let oversized = extra_map(json!({
+            "payload": "x".repeat(TOOL_PRESENTATION_PROVIDER_EXTRA_MAX_BYTES)
+        }));
+
+        assert!(handle.submit_extra(oversized).is_err());
+        assert!(handle.submit_extra(accepted.clone()).is_ok());
+        assert!(
+            handle
+                .submit_extra(extra_map(json!({"kind": "replacement"})))
+                .is_err(),
+            "duplicate submissions are rejected"
+        );
+        handle.close_extra();
+        assert!(
+            handle
+                .submit_extra(extra_map(json!({"kind": "late"})))
+                .is_err(),
+            "closed submission rejects late writes"
+        );
+
+        let discarded_owner =
+            ToolPresentationOwner::new(running(&request, "exec-discard-extra"));
+        let discarded = discarded_owner.handle();
+        let mut message = DialogMessage::tool_result(
+            &result_for("call-extra", "renderer", "body", false, false),
+            1,
+        );
+        discarded_owner.write_metadata(&mut message);
+        assert!(
+            !message.extra.contains_key(TOOL_PRESENTATION_KEY),
+            "unsealed owners never write provisional metadata"
+        );
+        assert!(discarded.submit_extra(accepted.clone()).is_ok());
+        discarded.discard_extra();
+        discarded.discard_extra();
+        discarded.close_extra();
+        assert!(discarded
+            .submit_extra(extra_map(json!({"kind": "late"})))
+            .is_err());
+        let canonical = result_for("call-extra", "renderer", "body", false, false);
+        discarded_owner
+            .finish(ToolPresentationStatus::Succeeded, Some(&canonical))
+            .expect("discarded owner seals");
+        let mut message = DialogMessage::tool_result(&canonical, 2);
+        discarded_owner.write_metadata(&mut message);
+        let metadata = message
+            .extra
+            .get(TOOL_PRESENTATION_KEY)
+            .expect("sealed metadata");
+        assert!(metadata.get("provider_extra").is_none());
+    }
+
+    #[test]
+    fn finish_freezes_extra_once_before_callback_and_owner_metadata_persists_it() {
+        let request = call_with_tag("call-freeze", "renderer", "alpha");
+        let owner = ToolPresentationOwner::new(running(&request, "exec-freeze"));
+        let handle = owner.handle();
+        let accepted = extra_map(json!({"tag": "v1", "count": 2}));
+        assert!(handle.submit_extra(accepted.clone()).is_ok());
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let callback_handle = handle.clone();
+        let expected_extra = accepted.clone();
+        let call_count = Arc::clone(&calls);
+        let observed_capture = Arc::clone(&observed);
+        let tool = ProviderTool::new("renderer", ToolPresentationMode::Collapsible)
+            .with_display_id("renderer-v1")
+            .with_render(
+            move |_call, _result, extra| {
+                call_count.fetch_add(1, Ordering::SeqCst);
+                let late_rejected = callback_handle
+                    .submit_extra(extra_map(json!({"late": true})))
+                    .is_err();
+                let status = callback_handle.snapshot().status;
+                observed_capture
+                    .lock()
+                    .unwrap()
+                    .push((extra.cloned(), late_rejected, status));
+                assert_eq!(extra, Some(&expected_extra));
+                Some("**frozen**".to_string())
+            },
+        );
+        handle.bind_provider(Arc::new(tool), request.clone());
+        let live_json = serde_json::to_value(handle.snapshot()).expect("live presentation JSON");
+        assert!(live_json.get("provider_extra").is_none());
+        assert!(live_json.get("result_markdown").is_none());
+
+        let canonical = result_for("call-freeze", "renderer", "canonical", false, false);
+        let barrier = Arc::new(Barrier::new(2));
+        let left_owner = owner.clone();
+        let right_owner = owner.clone();
+        let left_result = canonical.clone();
+        let right_result = canonical.clone();
+        let left_barrier = Arc::clone(&barrier);
+        let right_barrier = Arc::clone(&barrier);
+        let left = std::thread::spawn(move || {
+            left_barrier.wait();
+            left_owner.finish(ToolPresentationStatus::Succeeded, Some(&left_result))
+        });
+        let right = std::thread::spawn(move || {
+            right_barrier.wait();
+            right_owner.finish(ToolPresentationStatus::Succeeded, Some(&right_result))
+        });
+        let left = left.join().expect("left finish thread");
+        let right = right.join().expect("right finish thread");
+        let winner = match (left, right) {
+            (Some(presentation), None) | (None, Some(presentation)) => presentation,
+            other => panic!("exactly one finish must win, got {other:?}"),
+        };
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "the unique owner invokes the provider once"
+        );
+        let observed = observed.lock().unwrap().clone();
+        assert_eq!(observed.len(), 1);
+        assert_eq!(observed[0].0, Some(accepted.clone()));
+        assert!(observed[0].1, "extra is frozen before the callback");
+        assert_eq!(observed[0].2, ToolPresentationStatus::Running);
+        assert_eq!(winner.result_markdown.as_deref(), Some("**frozen**"));
+        assert_eq!(winner.preview, None);
+        assert_eq!(handle.snapshot(), winner);
+
+        assert!(handle
+            .submit_extra(extra_map(json!({"late": true})))
+            .is_err());
+        handle.close_extra();
+        handle.discard_extra();
+        let mut message = DialogMessage::tool_result(&canonical, 7);
+        message
+            .extra
+            .insert("opaque_extension".to_string(), json!({"kept": true}));
+        owner.write_metadata(&mut message);
+        let metadata = message
+            .extra
+            .get(TOOL_PRESENTATION_KEY)
+            .expect("owner metadata");
+        assert_eq!(
+            metadata.get("provider_extra"),
+            Some(&json!({"tag": "v1", "count": 2}))
+        );
+        assert_eq!(metadata.get("display_eligible"), Some(&json!(true)));
+        assert_eq!(metadata.get("display_id"), Some(&json!("renderer-v1")));
+        assert!(metadata.get("result_markdown").is_none());
+        assert!(metadata.get("preview").is_none());
+        assert_eq!(message.extra.get("opaque_extension"), Some(&json!({"kept": true})));
+    }
+
+    #[test]
+    fn finish_discards_extra_for_unknown_or_mismatched_results() {
+        let request = call("call-discard", "renderer");
+        let cases: [(ToolPresentationStatus, Option<ToolCallResult>, Option<String>); 3] = [
+            (
+                ToolPresentationStatus::OutcomeUnknown,
+                Some(result_for("call-discard", "renderer", "observed", false, false)),
+                None,
+            ),
+            (
+                ToolPresentationStatus::Succeeded,
+                Some(result_for("call-discard", "other-tool", "observed", false, false)),
+                None,
+            ),
+            (ToolPresentationStatus::Succeeded, None, None),
+        ];
+        for (status, result, expected_markdown) in cases {
+            let owner = ToolPresentationOwner::new(running(&request, "exec-discard-case"));
+            let handle = owner.handle();
+            assert!(handle
+                .submit_extra(extra_map(json!({"tag": "keep?"})))
+                .is_ok());
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let seen_capture = Arc::clone(&seen);
+            let tool = ProviderTool::new("renderer", ToolPresentationMode::Collapsible)
+                .with_render(move |_, _, extra| {
+                    seen_capture.lock().unwrap().push(extra.cloned());
+                    Some("**must-not-render**".to_string())
+                });
+            handle.bind_provider(Arc::new(tool), request.clone());
+            let finished = owner
+                .finish(status, result.as_ref())
+                .expect("terminal status seals");
+            assert_eq!(finished.result_markdown, expected_markdown);
+            assert_eq!(seen.lock().unwrap().len(), 0);
+            let message_result =
+                result_for("call-discard", "renderer", "observed", false, false);
+            let mut message = DialogMessage::tool_result(&message_result, 3);
+            owner.write_metadata(&mut message);
+            let metadata = message
+                .extra
+                .get(TOOL_PRESENTATION_KEY)
+                .expect("sealed metadata");
+            assert_eq!(metadata.get("display_eligible"), Some(&json!(false)));
+            assert!(metadata.get("provider_extra").is_none());
+        }
+
+        let owner = ToolPresentationOwner::new(running(&request, "exec-discarded"));
+        let handle = owner.handle();
+        assert!(handle
+            .submit_extra(extra_map(json!({"tag": "discard-before-finish"})))
+            .is_ok());
+        handle.discard_extra();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_capture = Arc::clone(&seen);
+        let tool = ProviderTool::new("renderer", ToolPresentationMode::Collapsible)
+            .with_display_id("renderer-v1")
+            .with_render(move |_, _, extra| {
+                seen_capture.lock().unwrap().push(extra.cloned());
+                Some("**rendered**".to_string())
+            });
+        handle.bind_provider(Arc::new(tool), request.clone());
+        let canonical = result_for("call-discard", "renderer", "observed", false, false);
+        let finished = owner
+            .finish(ToolPresentationStatus::Succeeded, Some(&canonical))
+            .expect("finish after discard");
+        assert_eq!(finished.result_markdown, None);
+        assert!(seen.lock().unwrap().is_empty());
+        let mut message = DialogMessage::tool_result(&canonical, 4);
+        owner.write_metadata(&mut message);
+        let metadata = message
+            .extra
+            .get(TOOL_PRESENTATION_KEY)
+            .expect("sealed metadata");
+        assert_eq!(metadata.get("display_eligible"), Some(&json!(false)));
+        assert!(metadata.get("display_id").is_none());
+        assert!(metadata.get("provider_extra").is_none());
+    }
+
+    #[test]
+    fn history_results_replays_valid_provider_extra_and_treats_invalid_or_legacy_as_absent() {
+        let registry = Arc::new(ToolRegistry::new());
+        let seen_extras = Arc::new(Mutex::new(Vec::new()));
+        let seen_capture = Arc::clone(&seen_extras);
+        let live_tool = Arc::new(
+            ProviderTool::new("render", ToolPresentationMode::Collapsible)
+                .with_display_id("render-v1")
+                .with_render(move |_call, _result, extra| {
+                    seen_capture.lock().unwrap().push(extra.cloned());
+                    let tag = extra
+                        .and_then(|extra| extra.get("tag"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("none");
+                    Some(format!("md:{tag}"))
+                }),
+        );
+        let registered_tool: Arc<dyn Tool> = live_tool.clone();
+        registry
+            .register(registered_tool)
+            .expect("register render");
+
+        let accepted = extra_map(json!({"tag": "v1"}));
+        let live_call = call("call-live-extra", "render");
+        let live_owner =
+            ToolPresentationOwner::new(running(&live_call, "exec-live-extra"));
+        let live_handle = live_owner.handle();
+        assert!(live_handle.submit_extra(accepted.clone()).is_ok());
+        live_handle.bind_provider(live_tool, live_call.clone());
+        let live_result = result_for("call-live-extra", "render", "body", false, false);
+        let live_sealed = live_owner
+            .finish(ToolPresentationStatus::Succeeded, Some(&live_result))
+            .expect("live finish");
+        assert_eq!(live_sealed.result_markdown.as_deref(), Some("md:v1"));
+        let mut live_message = DialogMessage::tool_result(&live_result, 10);
+        live_owner.write_metadata(&mut live_message);
+        let live_metadata = live_message
+            .extra
+            .get(TOOL_PRESENTATION_KEY)
+            .expect("live metadata");
+        assert_eq!(live_metadata.get("provider_extra"), Some(&json!({"tag": "v1"})));
+        assert_eq!(live_metadata.get("display_eligible"), Some(&json!(true)));
+        assert_eq!(live_metadata.get("display_id"), Some(&json!("render-v1")));
+        seen_extras.lock().unwrap().clear();
+
+        let legacy_message = DialogMessage::tool_result(
+            &result_for("call-legacy", "render", "body", false, false),
+            11,
+        );
+        let absent_call = call("call-absent", "render");
+        let absent_presentation = {
+            let mut presentation = running(&absent_call, "exec-absent");
+            presentation.status = ToolPresentationStatus::Succeeded;
+            presentation.revision = 1;
+            presentation
+        };
+        let mut absent_message = DialogMessage::tool_result(
+            &result_for("call-absent", "render", "body", false, false),
+            12,
+        );
+        absent_presentation.write_metadata(&mut absent_message);
+        assert!(absent_message
+            .extra
+            .get(TOOL_PRESENTATION_KEY)
+            .expect("absent metadata")
+            .get("provider_extra")
+            .is_none());
+
+        let oversized_call = call("call-oversized-meta", "render");
+        let oversized_presentation = {
+            let mut presentation = running(&oversized_call, "exec-oversized-meta");
+            presentation.status = ToolPresentationStatus::Succeeded;
+            presentation.revision = 1;
+            presentation
+        };
+        let mut oversized_message = DialogMessage::tool_result(
+            &result_for("call-oversized-meta", "render", "body", false, false),
+            13,
+        );
+        oversized_presentation.write_metadata(&mut oversized_message);
+        oversized_message
+            .extra
+            .get_mut(TOOL_PRESENTATION_KEY)
+            .and_then(Value::as_object_mut)
+            .expect("metadata object")
+            .insert(
+                "provider_extra".to_string(),
+                json!({"payload": "x".repeat(TOOL_PRESENTATION_PROVIDER_EXTRA_MAX_BYTES)}),
+            );
+
+        let messages = vec![
+            DialogMessage::assistant("", vec![live_call], 1),
+            live_message,
+            DialogMessage::assistant("", vec![call("call-legacy", "render")], 2),
+            legacy_message,
+            DialogMessage::assistant("", vec![absent_call], 3),
+            absent_message,
+            DialogMessage::assistant("", vec![oversized_call], 4),
+            oversized_message,
+        ];
+        let session = session_id_for_tests();
+        let rendered = ToolPresentation::history_results(&session, &messages, &registry);
+        assert_eq!(
+            rendered.into_iter().collect::<Vec<_>>(),
+            vec![
+                (1usize, "md:v1".to_string()),
+                (3usize, "md:none".to_string()),
+                (5usize, "md:none".to_string()),
+            ]
+        );
+        assert_eq!(
+            *seen_extras.lock().unwrap(),
+            vec![Some(accepted), None, None]
+        );
+        assert_eq!(
+            ToolPresentation::history_result_at(&session, &messages, &registry, 5)
+                .as_deref(),
+            Some("md:none")
+        );
+        assert_eq!(
+            ToolPresentation::history_result_at(&session, &messages, &registry, 7),
+            None
+        );
+        let decoded_history = ToolPresentation::history(&session, &messages[6..8]);
+        assert_eq!(
+            decoded_history[0].execution_id, "exec-oversized-meta",
+            "malformed private display fields never invalidate public metadata decode"
+        );
+    }
+
+    #[test]
+    fn close_preview_atomically_gates_writes_and_clears_with_one_revision() {
+        let request = call("call-close-preview", "renderer");
+        let owner = ToolPresentationOwner::new(running(&request, "exec-close-preview"));
+        let handle = owner.handle();
+        let notifications = Arc::new(AtomicUsize::new(0));
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let notifier_handle = handle.clone();
+        let notifier_count = Arc::clone(&notifications);
+        let notifier_observed = Arc::clone(&observed);
+        handle.set_preview_notifier(Some(Arc::new(move || {
+            let snapshot = notifier_handle.snapshot();
+            notifier_observed
+                .lock()
+                .unwrap()
+                .push((snapshot.revision, snapshot.preview));
+            notifier_count.fetch_add(1, Ordering::SeqCst);
+        })));
+
+        let preview = ToolPreview {
+            title: "Running".to_string(),
+            message: "streaming".to_string(),
+            max_lines: 2,
+            kind: ToolPreviewKind::Tool,
+        };
+        handle.set_preview(Some(preview.clone()));
+        let live = handle.snapshot();
+        assert_eq!(live.preview, Some(preview.clone()));
+        assert_eq!(notifications.load(Ordering::SeqCst), 1);
+
+        handle.close_preview();
+        let cleared = handle.snapshot();
+        assert_eq!(cleared.preview, None);
+        assert_eq!(cleared.revision, live.revision + 1);
+        assert_eq!(notifications.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            observed.lock().unwrap().last().cloned(),
+            Some((cleared.revision, None::<ToolPreview>))
+        );
+
+        handle.close_preview();
+        handle.set_preview(Some(preview.clone()));
+        assert_eq!(handle.snapshot(), cleared);
+        assert_eq!(notifications.load(Ordering::SeqCst), 2);
+
+        let finished = owner
+            .finish(ToolPresentationStatus::Succeeded, None)
+            .expect("close_preview does not prevent sealing");
+        assert_eq!(finished.preview, None);
+        assert!(finished.revision > cleared.revision);
+        assert_eq!(notifications.load(Ordering::SeqCst), 2);
+        handle.close_preview();
+        handle.set_preview(Some(preview));
+        assert_eq!(handle.snapshot(), finished);
+    }
+
+    #[test]
+    fn discard_extra_before_bind_revokes_render_and_persists_explicit_negative() {
+        let session = session_id_for_tests();
+        let registry = Arc::new(ToolRegistry::new());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let call_count = Arc::clone(&calls);
+        let tool = Arc::new(
+            ProviderTool::new("renderer", ToolPresentationMode::Collapsible)
+                .with_display_id("renderer-v1")
+                .with_render(move |_, _, _| {
+                    call_count.fetch_add(1, Ordering::SeqCst);
+                    Some("**must-not-render**".to_string())
+                }),
+        );
+        let registered: Arc<dyn Tool> = tool.clone();
+        registry.register(registered).expect("register renderer");
+
+        let request = call("call-revoked", "renderer");
+        let owner = ToolPresentationOwner::new(running(&request, "exec-revoked"));
+        let handle = owner.handle();
+        handle.discard_extra();
+        assert!(handle
+            .submit_extra(extra_map(json!({"late": true})))
+            .is_err());
+        handle.bind_provider(tool, request.clone());
+        let canonical = result_for("call-revoked", "renderer", "body", false, false);
+        let finished = owner
+            .finish(ToolPresentationStatus::Succeeded, Some(&canonical))
+            .expect("revoked owner still seals");
+        assert_eq!(finished.result_markdown, None);
+        assert_eq!(finished.content.as_deref(), Some("body"));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let mut message = DialogMessage::tool_result(&canonical, 1);
+        owner.write_metadata(&mut message);
+        let metadata = message
+            .extra
+            .get(TOOL_PRESENTATION_KEY)
+            .expect("sealed metadata");
+        assert_eq!(metadata.get("display_eligible"), Some(&json!(false)));
+        assert!(metadata.get("display_id").is_none());
+        assert!(metadata.get("provider_extra").is_none());
+
+        let messages = vec![
+            DialogMessage::assistant("", vec![call("call-revoked", "renderer")], 0),
+            message,
+        ];
+        assert!(ToolPresentation::history_results(&session, &messages, &registry).is_empty());
+        assert_eq!(
+            ToolPresentation::history_result_at(&session, &messages, &registry, 1),
+            None
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        let owner = ToolPresentationOwner::new(running(&request, "exec-revoked-extra"));
+        let handle = owner.handle();
+        assert!(handle
+            .submit_extra(extra_map(json!({"tag": "discarded"})))
+            .is_ok());
+        handle.discard_extra();
+        let second_call_count = Arc::clone(&calls);
+        handle.bind_provider(
+            Arc::new(
+                ProviderTool::new("renderer", ToolPresentationMode::Collapsible)
+                    .with_display_id("renderer-v1")
+                    .with_render(move |_, _, _| {
+                        second_call_count.fetch_add(1, Ordering::SeqCst);
+                        Some("**must-not-render**".to_string())
+                    }),
+            ),
+            request.clone(),
+        );
+        let finished = owner
+            .finish(ToolPresentationStatus::Succeeded, Some(&canonical))
+            .expect("revoked extra owner seals");
+        assert_eq!(finished.result_markdown, None);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let mut message = DialogMessage::tool_result(&canonical, 2);
+        owner.write_metadata(&mut message);
+        let metadata = message
+            .extra
+            .get(TOOL_PRESENTATION_KEY)
+            .expect("sealed metadata");
+        assert_eq!(metadata.get("display_eligible"), Some(&json!(false)));
+        assert!(metadata.get("provider_extra").is_none());
+    }
+
+    #[test]
+    fn malformed_private_metadata_preserves_reference_redaction_and_omits_only_frame() {
+        let session = session_id_for_tests();
+        let request = call("call-ref-private", "bridge");
+        let result = result_for("call-ref-private", "bridge", "bridge body", false, false);
+        let mut presentation = running(&request, "exec-ref-private");
+        presentation.mode = ToolPresentationMode::Reference;
+        presentation.status = ToolPresentationStatus::Succeeded;
+        presentation.revision = 1;
+        let mut message = DialogMessage::tool_result(&result, 1);
+        presentation.write_metadata(&mut message);
+        let metadata = message
+            .extra
+            .get_mut(TOOL_PRESENTATION_KEY)
+            .and_then(Value::as_object_mut)
+            .expect("metadata object");
+        metadata.insert("display_eligible".to_string(), json!("not-a-bool"));
+        metadata.insert("display_id".to_string(), json!(""));
+        metadata.insert(
+            "provider_extra".to_string(),
+            json!({"payload": "x".repeat(TOOL_PRESENTATION_PROVIDER_EXTRA_MAX_BYTES)}),
+        );
+
+        let history = ToolPresentation::history(&session, &[message.clone()]);
+        assert_eq!(history[0].execution_id, "exec-ref-private");
+        assert_eq!(history[0].mode, ToolPresentationMode::Reference);
+        assert_eq!(history[0].content, None);
+        let detail = ToolPresentation::history_detail(
+            &session,
+            &[message.clone()],
+            "exec-ref-private",
+            0,
+            TOOL_PRESENTATION_DETAIL_DEFAULT_LIMIT,
+        )
+        .expect("detail read")
+        .expect("reference row preserved");
+        assert_eq!(detail.presentation.mode, ToolPresentationMode::Reference);
+        assert_eq!(detail.presentation.content, None);
+        assert_eq!(detail.presentation.result_markdown, None);
+
+        let registry = Arc::new(ToolRegistry::new());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let call_count = Arc::clone(&calls);
+        registry
+            .register(Arc::new(
+                ProviderTool::new("bridge", ToolPresentationMode::Reference)
+                    .with_display_id("bridge-v1")
+                    .with_render(move |_, _, _| {
+                        call_count.fetch_add(1, Ordering::SeqCst);
+                        Some("**bridge**".to_string())
+                    }),
+            ))
+            .expect("register bridge");
+        let messages = vec![
+            DialogMessage::assistant("", vec![request], 0),
+            message,
+        ];
+        assert!(ToolPresentation::history_results(&session, &messages, &registry).is_empty());
+        assert_eq!(
+            ToolPresentation::history_result_at(&session, &messages, &registry, 1),
+            None
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn replay_validates_whole_batches_and_unknown_suppresses_only_its_own_frame() {
+        let session = session_id_for_tests();
+        let registry = Arc::new(ToolRegistry::new());
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let observed_capture = Arc::clone(&observed);
+        registry
+            .register(Arc::new(
+                ProviderTool::new("render", ToolPresentationMode::Collapsible)
+                    .with_display_id("render-v1")
+                    .with_render(move |call, _, _| {
+                        observed_capture.lock().unwrap().push(call.id.clone());
+                        Some(format!("md:{}", call.id))
+                    }),
+            ))
+            .expect("register render");
+
+        let unknown_call = call("call-unknown", "render");
+        let ok_call = call("call-ok", "render");
+        let unknown_message = message_with_metadata(
+            &result_for("call-unknown", "render", "unknown", false, false),
+            ToolPresentationMode::Collapsible,
+            ToolPresentationStatus::OutcomeUnknown,
+            false,
+        );
+        let ok_message = DialogMessage::tool_result(
+            &result_for("call-ok", "render", "ok", false, false),
+            3,
+        );
+        let batch = vec![
+            DialogMessage::assistant("", vec![unknown_call, ok_call], 1),
+            unknown_message,
+            ok_message,
+        ];
+        let rendered = ToolPresentation::history_results(&session, &batch, &registry);
+        assert_eq!(
+            rendered.into_iter().collect::<Vec<_>>(),
+            vec![(2usize, "md:call-ok".to_string())]
+        );
+        assert_eq!(*observed.lock().unwrap(), vec!["call-ok".to_string()]);
+
+        observed.lock().unwrap().clear();
+        assert_eq!(
+            ToolPresentation::history_result_at(&session, &batch, &registry, 1),
+            None
+        );
+        assert!(observed.lock().unwrap().is_empty());
+        assert_eq!(
+            ToolPresentation::history_result_at(&session, &batch, &registry, 2).as_deref(),
+            Some("md:call-ok")
+        );
+        assert_eq!(
+            *observed.lock().unwrap(),
+            vec!["call-ok".to_string()],
+            "history_result_at renders only its requested index"
+        );
+        assert_eq!(
+            ToolPresentation::history_result_at(&session, &batch, &registry, 99),
+            None
+        );
+
+        observed.lock().unwrap().clear();
+        let mut mismatched_name = message_with_metadata(
+            &result_for("call-m2", "render", "two", false, false),
+            ToolPresentationMode::Collapsible,
+            ToolPresentationStatus::Succeeded,
+            false,
+        );
+        mismatched_name
+            .extra
+            .get_mut(TOOL_PRESENTATION_KEY)
+            .and_then(Value::as_object_mut)
+            .expect("metadata object")
+            .insert("name".to_string(), json!("other-tool"));
+        let invalid_name_batch = vec![
+            DialogMessage::assistant(
+                "",
+                vec![call("call-m1", "render"), call("call-m2", "render")],
+                4,
+            ),
+            DialogMessage::tool_result(
+                &result_for("call-m1", "render", "one", false, false),
+                5,
+            ),
+            mismatched_name,
+        ];
+        assert!(ToolPresentation::history_results(&session, &invalid_name_batch, &registry)
+            .is_empty());
+        assert_eq!(
+            ToolPresentation::history_result_at(&session, &invalid_name_batch, &registry, 1),
+            None
+        );
+        assert!(observed.lock().unwrap().is_empty());
+
+        let mut wrong_session = message_with_metadata(
+            &result_for("call-s2", "render", "two", false, false),
+            ToolPresentationMode::Collapsible,
+            ToolPresentationStatus::Succeeded,
+            false,
+        );
+        wrong_session
+            .extra
+            .get_mut(TOOL_PRESENTATION_KEY)
+            .and_then(Value::as_object_mut)
+            .expect("metadata object")
+            .insert("session_id".to_string(), json!("foreign-session"));
+        let invalid_session_batch = vec![
+            DialogMessage::assistant(
+                "",
+                vec![call("call-s1", "render"), call("call-s2", "render")],
+                6,
+            ),
+            DialogMessage::tool_result(
+                &result_for("call-s1", "render", "one", false, false),
+                7,
+            ),
+            wrong_session,
+        ];
+        assert!(ToolPresentation::history_results(&session, &invalid_session_batch, &registry)
+            .is_empty());
+        assert!(observed.lock().unwrap().is_empty());
+
+        let duplicate_batch = vec![
+            DialogMessage::assistant(
+                "",
+                vec![call("call-dup", "render"), call("call-dup", "render")],
+                8,
+            ),
+            DialogMessage::tool_result(
+                &result_for("call-dup", "render", "one", false, false),
+                9,
+            ),
+            DialogMessage::tool_result(
+                &result_for("call-dup", "render", "two", false, false),
+                10,
+            ),
+        ];
+        assert!(ToolPresentation::history_results(&session, &duplicate_batch, &registry).is_empty());
+        assert!(observed.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn replay_requires_matching_stable_display_id_before_passing_saved_extra() {
+        let session = session_id_for_tests();
+        let extra = extra_map(json!({"tag": "saved"}));
+        let registry = Arc::new(ToolRegistry::new());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_capture = Arc::clone(&seen);
+        let live_tool = Arc::new(
+            ProviderTool::new("render", ToolPresentationMode::Collapsible)
+                .with_display_id("render-v1")
+                .with_render(move |_call, _result, extra| {
+                    seen_capture.lock().unwrap().push(extra.cloned());
+                    Some("md".to_string())
+                }),
+        );
+        let registered: Arc<dyn Tool> = live_tool.clone();
+        registry.register(registered).expect("register render");
+
+        let request = call("call-id-proof", "render");
+        let owner = ToolPresentationOwner::new(running(&request, "exec-id-proof"));
+        let handle = owner.handle();
+        assert!(handle.submit_extra(extra.clone()).is_ok());
+        handle.bind_provider(live_tool, request.clone());
+        let result = result_for("call-id-proof", "render", "body", false, false);
+        owner
+            .finish(ToolPresentationStatus::Succeeded, Some(&result))
+            .expect("seal");
+        let mut message = DialogMessage::tool_result(&result, 1);
+        owner.write_metadata(&mut message);
+        let metadata = message
+            .extra
+            .get(TOOL_PRESENTATION_KEY)
+            .expect("metadata");
+        assert_eq!(metadata.get("display_eligible"), Some(&json!(true)));
+        assert_eq!(metadata.get("display_id"), Some(&json!("render-v1")));
+        assert_eq!(metadata.get("provider_extra"), Some(&json!({"tag": "saved"})));
+        seen.lock().unwrap().clear();
+
+        let messages = vec![DialogMessage::assistant("", vec![request], 0), message.clone()];
+        let rendered = ToolPresentation::history_results(&session, &messages, &registry);
+        assert_eq!(
+            rendered.into_iter().collect::<Vec<_>>(),
+            vec![(1usize, "md".to_string())]
+        );
+        assert_eq!(*seen.lock().unwrap(), vec![Some(extra.clone())]);
+
+        seen.lock().unwrap().clear();
+        let mismatch_registry = Arc::new(ToolRegistry::new());
+        let mismatch_seen = Arc::new(Mutex::new(Vec::new()));
+        let mismatch_capture = Arc::clone(&mismatch_seen);
+        mismatch_registry
+            .register(Arc::new(
+                ProviderTool::new("render", ToolPresentationMode::Collapsible)
+                    .with_display_id("render-v2")
+                    .with_render(move |_call, _result, extra| {
+                        mismatch_capture.lock().unwrap().push(extra.cloned());
+                        Some("md".to_string())
+                    }),
+            ))
+            .expect("register mismatched render");
+        assert!(ToolPresentation::history_results(&session, &messages, &mismatch_registry)
+            .is_empty());
+        assert!(mismatch_seen.lock().unwrap().is_empty());
+
+        let mut wrong_metadata_id = message.clone();
+        wrong_metadata_id
+            .extra
+            .get_mut(TOOL_PRESENTATION_KEY)
+            .and_then(Value::as_object_mut)
+            .expect("metadata object")
+            .insert("display_id".to_string(), json!("render-v2"));
+        let wrong_id_messages = vec![
+            DialogMessage::assistant("", vec![call("call-id-proof", "render")], 0),
+            wrong_metadata_id,
+        ];
+        assert!(ToolPresentation::history_results(&session, &wrong_id_messages, &registry)
+            .is_empty());
+        assert!(seen.lock().unwrap().is_empty());
+
+        let mut no_id_metadata = message.clone();
+        no_id_metadata
+            .extra
+            .get_mut(TOOL_PRESENTATION_KEY)
+            .and_then(Value::as_object_mut)
+            .expect("metadata object")
+            .remove("display_id");
+        let no_id_messages = vec![
+            DialogMessage::assistant("", vec![call("call-id-proof", "render")], 0),
+            no_id_metadata,
+        ];
+        assert!(ToolPresentation::history_results(&session, &no_id_messages, &registry)
+            .is_empty());
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "saved extra is never passed without stable ID proof"
+        );
+
+        let mut negative_metadata = message.clone();
+        negative_metadata
+            .extra
+            .get_mut(TOOL_PRESENTATION_KEY)
+            .and_then(Value::as_object_mut)
+            .expect("metadata object")
+            .insert("display_eligible".to_string(), json!(false));
+        let negative_messages = vec![
+            DialogMessage::assistant("", vec![call("call-id-proof", "render")], 0),
+            negative_metadata,
+        ];
+        assert!(ToolPresentation::history_results(&session, &negative_messages, &registry)
+            .is_empty());
+        assert!(seen.lock().unwrap().is_empty());
+
+        let no_id_registry = Arc::new(ToolRegistry::new());
+        let no_id_seen = Arc::new(Mutex::new(Vec::new()));
+        let no_id_capture = Arc::clone(&no_id_seen);
+        let no_id_tool = Arc::new(
+            ProviderTool::new("render", ToolPresentationMode::Collapsible).with_render(
+                move |_call, _result, extra| {
+                    no_id_capture.lock().unwrap().push(extra.cloned());
+                    Some("md:none".to_string())
+                },
+            ),
+        );
+        let no_id_registered: Arc<dyn Tool> = no_id_tool.clone();
+        no_id_registry
+            .register(no_id_registered)
+            .expect("register no-id render");
+        let no_id_request = call("call-no-id", "render");
+        let no_id_owner =
+            ToolPresentationOwner::new(running(&no_id_request, "exec-no-id"));
+        let no_id_handle = no_id_owner.handle();
+        assert!(no_id_handle.submit_extra(extra.clone()).is_ok());
+        no_id_handle.bind_provider(no_id_tool.clone(), no_id_request.clone());
+        let no_id_result = result_for("call-no-id", "render", "body", false, false);
+        no_id_owner
+            .finish(ToolPresentationStatus::Succeeded, Some(&no_id_result))
+            .expect("seal no-id");
+        let mut no_id_extra_message = DialogMessage::tool_result(&no_id_result, 2);
+        no_id_owner.write_metadata(&mut no_id_extra_message);
+        let no_id_metadata = no_id_extra_message
+            .extra
+            .get(TOOL_PRESENTATION_KEY)
+            .expect("no-id metadata");
+        assert_eq!(no_id_metadata.get("display_eligible"), Some(&json!(true)));
+        assert!(no_id_metadata.get("display_id").is_none());
+        assert_eq!(no_id_metadata.get("provider_extra"), Some(&json!({"tag": "saved"})));
+        no_id_seen.lock().unwrap().clear();
+        let no_id_extra_messages = vec![
+            DialogMessage::assistant("", vec![no_id_request.clone()], 0),
+            no_id_extra_message,
+        ];
+        assert!(
+            ToolPresentation::history_results(&session, &no_id_extra_messages, &no_id_registry)
+                .is_empty()
+        );
+        assert!(no_id_seen.lock().unwrap().is_empty());
+
+        let no_extra_owner =
+            ToolPresentationOwner::new(running(&no_id_request, "exec-no-id-no-extra"));
+        let no_extra_handle = no_extra_owner.handle();
+        no_extra_handle.bind_provider(no_id_tool, no_id_request.clone());
+        let no_extra_result = result_for("call-no-id", "render", "body", false, false);
+        no_extra_owner
+            .finish(ToolPresentationStatus::Succeeded, Some(&no_extra_result))
+            .expect("seal no-id no-extra");
+        let mut no_extra_message = DialogMessage::tool_result(&no_extra_result, 3);
+        no_extra_owner.write_metadata(&mut no_extra_message);
+        no_id_seen.lock().unwrap().clear();
+        let no_extra_messages = vec![
+            DialogMessage::assistant("", vec![no_id_request], 0),
+            no_extra_message,
+        ];
+        let rendered = ToolPresentation::history_results(
+            &session,
+            &no_extra_messages,
+            &no_id_registry,
+        );
+        assert_eq!(
+            rendered.into_iter().collect::<Vec<_>>(),
+            vec![(1usize, "md:none".to_string())]
+        );
+        assert_eq!(*no_id_seen.lock().unwrap(), vec![None]);
+    }
+
+    #[test]
+    fn final_markdown_is_capped_on_utf8_boundary_identically_live_and_replayed() {
+        let session = session_id_for_tests();
+        let huge = format!("{}TAIL-SENTINEL", "é".repeat(40_000));
+        let rendered_markdown = Arc::new(huge);
+        let render_source = Arc::clone(&rendered_markdown);
+        let tool = Arc::new(
+            ProviderTool::new("render", ToolPresentationMode::Collapsible)
+                .with_display_id("render-cap")
+                .with_render(move |_call, _result, _extra| Some(render_source.as_ref().clone())),
+        );
+        let registry = Arc::new(ToolRegistry::new());
+        let registered: Arc<dyn Tool> = tool.clone();
+        registry.register(registered).expect("register render");
+        let request = call("call-cap", "render");
+        let owner = ToolPresentationOwner::new(running(&request, "exec-cap"));
+        let handle = owner.handle();
+        handle.bind_provider(tool, request.clone());
+        let result = result_for("call-cap", "render", "body", false, false);
+        let finished = owner
+            .finish(ToolPresentationStatus::Succeeded, Some(&result))
+            .expect("seal cap");
+        let live = finished.result_markdown.expect("capped markdown");
+        assert!(live.len() <= TOOL_PRESENTATION_RESULT_MARKDOWN_MAX_BYTES);
+        assert!(live.ends_with(TOOL_PRESENTATION_RESULT_TRUNCATION_MARKER));
+        let prefix_len = live.len() - TOOL_PRESENTATION_RESULT_TRUNCATION_MARKER.len();
+        assert!(live[..prefix_len].chars().all(|character| character == 'é'));
+        assert!(!live.contains("TAIL-SENTINEL"));
+        let mut message = DialogMessage::tool_result(&result, 1);
+        owner.write_metadata(&mut message);
+        let metadata = message
+            .extra
+            .get(TOOL_PRESENTATION_KEY)
+            .expect("metadata");
+        assert!(metadata.get("result_markdown").is_none());
+        let messages = vec![DialogMessage::assistant("", vec![request], 0), message];
+        let replay = ToolPresentation::history_results(&session, &messages, &registry);
+        assert_eq!(replay.get(&1), Some(&live));
+        assert_eq!(
+            ToolPresentation::history_result_at(&session, &messages, &registry, 1).as_deref(),
+            Some(live.as_str())
+        );
+    }
+
+    #[test]
+    fn finish_requires_matching_result_name_and_id_for_raw_content() {
+        let request = call("call-raw", "renderer");
+        let owner = ToolPresentationOwner::new(running(&request, "exec-raw"));
+        let handle = owner.handle();
+        let tool = ProviderTool::new("renderer", ToolPresentationMode::Collapsible)
+            .with_display_id("renderer-v1")
+            .with_render(|_, _, _| Some("**rendered**".to_string()));
+        handle.bind_provider(Arc::new(tool), request);
+        let wrong_name = result_for("call-raw", "other-tool", "foreign-body", false, true);
+        let finished = owner
+            .finish(ToolPresentationStatus::Succeeded, Some(&wrong_name))
+            .expect("mismatched name still seals");
+        assert_eq!(finished.content, None);
+        assert!(!finished.truncated);
+        assert_eq!(finished.result_markdown, None);
+        let mut message = DialogMessage::tool_result(&wrong_name, 1);
+        owner.write_metadata(&mut message);
+        let metadata = message
+            .extra
+            .get(TOOL_PRESENTATION_KEY)
+            .expect("metadata");
+        assert_eq!(metadata.get("display_eligible"), Some(&json!(false)));
+
+        let request = call("call-raw-ok", "renderer");
+        let owner = ToolPresentationOwner::new(running(&request, "exec-raw-ok"));
+        let handle = owner.handle();
+        let tool = ProviderTool::new("renderer", ToolPresentationMode::Collapsible)
+            .with_display_id("renderer-v1")
+            .with_render(|_, _, _| Some("**rendered**".to_string()));
+        handle.bind_provider(Arc::new(tool), request);
+        let matching = result_for("call-raw-ok", "renderer", "canonical-body", false, true);
+        let finished = owner
+            .finish(ToolPresentationStatus::Succeeded, Some(&matching))
+            .expect("matching result seals");
+        assert_eq!(finished.content.as_deref(), Some("canonical-body"));
+        assert!(finished.truncated);
+        assert_eq!(finished.result_markdown.as_deref(), Some("**rendered**"));
     }
 }

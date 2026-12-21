@@ -106,6 +106,9 @@ Child launch tools use a nonblank requested name as the initial display title fo
 Named spawns require atomic registration under `PROTO-API-06`; surface conflicts as tool errors.
 
 Supply presentation metadata to the child capture path for real tool activity. Reference content is excluded from child display capture, not from execution.
+Expose the `PROTO-API-13` provider-pushed preview path to every presented invocation. Publish replacement updates independently of real output chunks; preserve existing raw events. Capture the resolved tool and original call for the result callback. `execute_command` opts into the callback, presenting canonical output as literal Markdown code without interpreting command output as markup. Child tools pass the authorized preview handle to the execution source and never return bridge output as Markdown.
+Close `PROTO-API-13` extra submission when execution returns or is cancelled. No provisional result or child activity invokes the final callback. Standalone owners finalize after result validation without session persistence; managed owners finalize only in Agent Runtime.
+`execute_command` provides a stable display identity per `PROTO-API-13`. Synthetic failures cannot opt into result rendering. Close preview writes at execution return and deliver the clearing revision even when batch settlement is delayed.
 
 
 ### `TOOL-API-04`: Built-in Tools & Security Invariants

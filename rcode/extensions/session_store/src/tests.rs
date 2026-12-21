@@ -44,8 +44,8 @@ use rcode_protocol::{
     ToolCallResult, TurnCancelOutcome, TurnCompletionStatus, TurnCompletedEvent,
     TurnDisplayAnchor, TurnDisplayAnchorKind, TurnId, TurnInterval, TurnMetricsRecord,
     TurnMetricsSummary, TurnMetricsTotals, TurnStreamOutputMetrics, AGENT_RECOVERY_VERSION,
-    PROVIDER_CONTINUATION_KEY, THINKING_DISPLAY_KEY, TOOL_RESULT_IS_ERROR_KEY,
-    TOOL_RESULT_OUTCOME_KEY, TOOL_RESULT_OUTCOME_UNKNOWN,
+    PROVIDER_CONTINUATION_KEY, THINKING_DISPLAY_KEY, TOOL_PRESENTATION_KEY,
+    TOOL_RESULT_IS_ERROR_KEY, TOOL_RESULT_OUTCOME_KEY, TOOL_RESULT_OUTCOME_UNKNOWN,
 };
 use sha2::{Digest, Sha256};
 use rcode_protocol::prompt_cache::{
@@ -1611,6 +1611,89 @@ async fn jsonl_child_resume_is_tagged_durable_and_preserves_legacy_creation_time
 
 
 
+fn tool_presentation_provider_extra() -> Map<String, Value> {
+    json_map(&[
+        ("version", json!(3)),
+        (
+            "blocks",
+            json!([
+                {"type": "diff", "path": "src/lib.rs", "lines": ["+added", "-removed"]},
+                {"type": "opaque", "value": [1, {"nested": true}]}
+            ]),
+        ),
+    ])
+}
+
+fn attach_tool_presentation_provider_extra(
+    message: &mut DialogMessage,
+    session_id: &SessionId,
+    agent_id: &AgentId,
+    call: &ToolCallRequest,
+    result: &ToolCallResult,
+    provider_extra: &Map<String, Value>,
+) {
+    let (mode, status) = if result.is_error {
+        ("collapsible", "failed")
+    } else {
+        ("collapsible", "succeeded")
+    };
+    let metadata = json!({
+        "version": 1,
+        "session_id": session_id,
+        "agent_id": agent_id,
+        "turn_id": TurnId::new("provider-extra-turn"),
+        "execution_id": "exec-provider-extra",
+        "call_id": call.id,
+        "name": call.name,
+        "title": call.name,
+        "summary": status,
+        "is_root": true,
+        "truncated": result.truncated,
+        "revision": 1,
+        "mode": mode,
+        "status": status,
+        "references": [],
+        "duration_ms": 0,
+        "provider_extra": Value::Object(provider_extra.clone()),
+    });
+    message
+        .extra
+        .insert(TOOL_PRESENTATION_KEY.to_string(), metadata);
+}
+
+fn assert_tool_provider_extra(
+    history: &[DialogMessage],
+    expected_messages: usize,
+    tool_message_index: usize,
+    expected_extra: &Map<String, Value>,
+    context: &str,
+) {
+    assert_eq!(
+        history.len(),
+        expected_messages,
+        "{context}: display metadata must not add context entries"
+    );
+    let message = &history[tool_message_index];
+    assert_eq!(
+        message.role,
+        Role::Tool,
+        "{context}: provider_extra must stay attached to its tool message"
+    );
+    assert_eq!(
+        message
+            .extra
+            .get(TOOL_PRESENTATION_KEY)
+            .and_then(|metadata| metadata.get("provider_extra")),
+        Some(&Value::Object(expected_extra.clone())),
+        "{context}: provider_extra must survive unchanged"
+    );
+    assert!(
+        history.iter().enumerate().all(|(index, candidate)| index == tool_message_index
+            || !candidate.extra.contains_key(TOOL_PRESENTATION_KEY)),
+        "{context}: tool presentation metadata must not attach to other entries"
+    );
+}
+
 fn rich_messages() -> Vec<DialogMessage> {
     let mut user = DialogMessage::user("hello", 11);
     user.extra.insert("request_id".to_string(), json!("req-1"));
@@ -1620,7 +1703,7 @@ fn rich_messages() -> Vec<DialogMessage> {
         name: "shell".to_string(),
         arguments: json_map(&[("argv", json!(["ls", "-la"]))]),
     };
-    let mut assistant = DialogMessage::assistant("", vec![tool_call], 12);
+    let mut assistant = DialogMessage::assistant("", vec![tool_call.clone()], 12);
     assistant
         .extra
         .insert("provider".to_string(), json!({"name": "mock", "latency_ms": 7}));
@@ -1642,11 +1725,20 @@ fn rich_messages() -> Vec<DialogMessage> {
         is_error: false,
         truncated: false,
     };
+    let mut tool_message = DialogMessage::tool_result(&result, 13);
+    attach_tool_presentation_provider_extra(
+        &mut tool_message,
+        &SessionId::new("s1-main"),
+        &AgentId::new("main"),
+        &tool_call,
+        &result,
+        &tool_presentation_provider_extra(),
+    );
     vec![
         DialogMessage::system("be helpful", 10),
         user,
         assistant,
-        DialogMessage::tool_result(&result, 13),
+        tool_message,
     ]
 }
 
@@ -1851,9 +1943,14 @@ async fn exercise_contract(store: &dyn SessionStore) -> Snapshot {
             .await
             .expect("append message");
     }
-    assert_eq!(
-        store.load_messages(&main, &main_agent).await.expect("load main history"),
-        messages
+    let loaded_main = store.load_messages(&main, &main_agent).await.expect("load main history");
+    assert_eq!(loaded_main, messages);
+    assert_tool_provider_extra(
+        &loaded_main,
+        messages.len(),
+        3,
+        &tool_presentation_provider_extra(),
+        "round-trip tool metadata",
     );
     assert!(store
         .load_messages(&main, &never_used)
@@ -2002,9 +2099,17 @@ async fn exercise_contract(store: &dyn SessionStore) -> Snapshot {
         .fork_child_messages(&main, &main_agent, &validated_target, None)
         .await
         .expect("fork valid complete history");
-    assert_eq!(
-        store.load_messages(&main, &validated_target).await.expect("validated full history"),
-        messages
+    let validated_history = store
+        .load_messages(&main, &validated_target)
+        .await
+        .expect("validated full history");
+    assert_eq!(validated_history, messages);
+    assert_tool_provider_extra(
+        &validated_history,
+        messages.len(),
+        3,
+        &tool_presentation_provider_extra(),
+        "child fork tool metadata",
     );
 
     // Point-in-time fork, then strict divergence (`STR-ACC-03`, `STR-EXC-04`).
@@ -2012,9 +2117,14 @@ async fn exercise_contract(store: &dyn SessionStore) -> Snapshot {
         .fork_messages(&main, &main_agent, &child_agent)
         .await
         .expect("fork snapshot");
-    assert_eq!(
-        store.load_messages(&main, &child_agent).await.expect("child snapshot"),
-        messages
+    let forked_snapshot = store.load_messages(&main, &child_agent).await.expect("child snapshot");
+    assert_eq!(forked_snapshot, messages);
+    assert_tool_provider_extra(
+        &forked_snapshot,
+        messages.len(),
+        3,
+        &tool_presentation_provider_extra(),
+        "fork snapshot tool metadata",
     );
     let parent_next = DialogMessage::user("parent next", 14);
     let child_next = DialogMessage::user("child next", 15);
@@ -2627,6 +2737,18 @@ async fn jsonl_explicit_layout_contract_survives_reopen() {
             history
         );
     }
+    let reopened_main = reopened
+        .store
+        .load_messages(&SessionId::new("s1-main"), &AgentId::new("main"))
+        .await
+        .expect("reload reopened main history");
+    assert_tool_provider_extra(
+        &reopened_main,
+        5,
+        3,
+        &tool_presentation_provider_extra(),
+        "jsonl reopen tool metadata",
+    );
 }
 
 #[tokio::test]
@@ -3541,7 +3663,7 @@ async fn jsonl_native_continuation_and_tool_error_survive_fork_and_reopen() {
         arguments: json_map(&[("path", json!("src/lib.rs"))]),
     };
     let mut assistant =
-        DialogMessage::assistant("I will inspect the source file.", vec![tool_call], 1_001);
+        DialogMessage::assistant("I will inspect the source file.", vec![tool_call.clone()], 1_001);
     assistant
         .extra
         .insert(PROVIDER_CONTINUATION_KEY.to_string(), continuation_value.clone());
@@ -3553,10 +3675,20 @@ async fn jsonl_native_continuation_and_tool_error_survive_fork_and_reopen() {
         is_error: true,
         truncated: false,
     };
+    let provider_extra = tool_presentation_provider_extra();
+    let mut tool_message = DialogMessage::tool_result(&failed_result, 1_002);
+    attach_tool_presentation_provider_extra(
+        &mut tool_message,
+        &session,
+        &source_agent,
+        &tool_call,
+        &failed_result,
+        &provider_extra,
+    );
     let messages = vec![
         DialogMessage::user("Summarize src/lib.rs.", 1_000),
         assistant,
-        DialogMessage::tool_result(&failed_result, 1_002),
+        tool_message,
         DialogMessage::assistant(
             "I could not read the file because access was denied.",
             Vec::new(),
@@ -3577,8 +3709,24 @@ async fn jsonl_native_continuation_and_tool_error_survive_fork_and_reopen() {
         .fork_messages(&source_agent, &fork_agent)
         .await
         .expect("fork history");
-    assert_eq!(lease.load_messages(&source_agent).await.expect("load source"), messages);
-    assert_eq!(lease.load_messages(&fork_agent).await.expect("load fork"), messages);
+    let source_before_reopen = lease.load_messages(&source_agent).await.expect("load source");
+    let fork_before_reopen = lease.load_messages(&fork_agent).await.expect("load fork");
+    assert_eq!(source_before_reopen, messages);
+    assert_eq!(fork_before_reopen, messages);
+    assert_tool_provider_extra(
+        &source_before_reopen,
+        messages.len(),
+        2,
+        &provider_extra,
+        "source before reopen",
+    );
+    assert_tool_provider_extra(
+        &fork_before_reopen,
+        messages.len(),
+        2,
+        &provider_extra,
+        "fork before reopen",
+    );
     lease.release().await.expect("release lease");
     drop(lease);
     drop(store);
@@ -3595,6 +3743,20 @@ async fn jsonl_native_continuation_and_tool_error_survive_fork_and_reopen() {
         .expect("reload fork history");
     assert_eq!(source_history, messages, "source history must keep its exact order");
     assert_eq!(fork_history, messages, "fork history must keep its exact order");
+    assert_tool_provider_extra(
+        &source_history,
+        messages.len(),
+        2,
+        &provider_extra,
+        "source reopen",
+    );
+    assert_tool_provider_extra(
+        &fork_history,
+        messages.len(),
+        2,
+        &provider_extra,
+        "fork reopen",
+    );
     assert_eq!(
         source_history[1].extra.get(PROVIDER_CONTINUATION_KEY),
         Some(&continuation_value),

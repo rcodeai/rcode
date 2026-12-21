@@ -365,6 +365,47 @@ fn prefix_request(reverse_map_order: bool) -> LlmRequest {
 }
 
 #[test]
+fn provider_extra_metadata_is_excluded_from_continuation_prefix() {
+    const SENTINEL: &str = "provider-extra-prefix-sentinel";
+    let request = prefix_request(false);
+    let base = native_continuation_prefix_bytes(&request, 2).expect("base prefix");
+    let mut with_extra = request.clone();
+    with_extra.messages[1].extra.insert(
+        TOOL_PRESENTATION_KEY.to_string(),
+        json!({
+            "version": 1,
+            "execution_id": "exec-extra",
+            "provider_extra": {"display": SENTINEL, "nested": [1, {"k": SENTINEL}]}
+        }),
+    );
+    let with_extra_bytes =
+        native_continuation_prefix_bytes(&with_extra, 2).expect("prefix with provider extra");
+    assert_eq!(
+        base, with_extra_bytes,
+        "provider_extra storage metadata does not participate in the continuation fingerprint"
+    );
+    let projection = String::from_utf8_lossy(&with_extra_bytes);
+    assert!(!projection.contains("provider_extra"));
+    assert!(!projection.contains(SENTINEL));
+
+    let mut changed_extra = with_extra;
+    changed_extra.messages[1].extra.insert(
+        TOOL_PRESENTATION_KEY.to_string(),
+        json!({
+            "version": 1,
+            "execution_id": "exec-extra",
+            "provider_extra": {"display": "other-provider-extra"}
+        }),
+    );
+    assert_eq!(
+        with_extra_bytes,
+        native_continuation_prefix_bytes(&changed_extra, 2)
+            .expect("prefix with changed provider extra"),
+        "changing provider_extra never changes the continuation fingerprint"
+    );
+}
+
+#[test]
 fn prefix_bytes_are_domain_separated_canonical_and_exclude_unbound_fields() {
     const DOMAIN: &[u8] = b"rcode.provider-continuation.prefix.v2\0";
     let request = prefix_request(false);

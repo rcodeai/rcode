@@ -205,6 +205,9 @@ The turn's pinned `ConfigSnapshot` governs Agent configuration-derived settings,
 
 Project child tools via `PROTO-API-13` for live and settled inspection. Retain typed child links; never copy a nested reference body into its parent view.
 Publish the launch-time typed reference update required by `PROTO-API-13` before child execution begins. Preserve the existing lossy event and session-scope boundaries.
+For `PROTO-API-06` inspection, refresh retained live presentations by exact session, owner, turn and invocation, without regressing revisions. Bind the common `PROTO-API-13` preview handle to the validated launch and fresh child generation, including resume. Forward only the latest thinking, answer or tool name as a single-row preview. Invalidate on settlement, cancellation, ownership loss or generation replacement. Never read nested history for previews or rely on event delivery.
+Use the `PROTO-API-13` result callback for live settlement, root replay, tool detail and authorized child inspection before private arguments are discarded. Keep callback output out of stored messages. Match the original call within its own batch and avoid registry locks during callbacks.
+Seal the validated outcome and invocation-local `provider_extra` together before the unique live callback. Do not run provider code under settlement or capture locks. Reconcile retained child activity from that sealed snapshot before retiring it. Persist the display metadata on the same tool message and omit it from context as required by `PROTO-API-13`.
 
 
 ### `AGT-API-05`: Hierarchical Subagent Collaboration (`SubagentSpawner`)

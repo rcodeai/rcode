@@ -151,10 +151,10 @@ Read methods return their listed result shape directly. Business actions return 
 | `session.create` | Optional `title` (string), `metadata` (string-to-string object), and `directory` (string). A supplied directory must exist; relative paths resolve against the daemon process working directory, and omission defaults to it. | `OperationResult<SessionMeta>` with the created session's canonical absolute `directory`; creation does not change the daemon process working directory. |
 | `session.list` | None; use `{}` or omit `params`. | Existing `SessionMeta` array: active sessions from the controller, or stored sessions from the store when the controller is absent. Recorded directories are included when present. |
 | `session.stored.list` | Strict `{}`. | Array of `{ session_id: string, title: string | null }` safe projections. |
-| `session.subagents.list` | Required `session_id` (string); strict parameter object. | `SubagentSummary[]` for the current live session, including nested children and optional registered `title`, `created_at`, `resumed_at`, `failed`, and `retryable` fields. |
-| `session.subagents.view` | Required `session_id` and `child_agent_id` (strings); strict parameter object. | Display-only `SubagentView` for that child in the current live session, including inherited context and in-flight output; its summary exposes the same optional fields, and child tool messages and live tool activities may carry optional typed `presentation` snapshots. |
-| `session.tools.list` | Strict parameters: required `session_id` (string), optional `cursor` (string), and optional `limit` (integer, default `50`, range `1..=100`). | Private `ToolPresentationPage` of ordered root tool-invocation summaries for the current live session, including in-flight work and settled history; summaries omit `content` and `next_cursor` is `null` when no more rows exist. |
-| `session.tools.view` | Strict parameters: required `session_id` and `execution_id` (strings), optional `offset` (UTF-8 byte offset, default `0`), and optional `limit` (UTF-8 bytes, default `16384`, range `1..=16384`). | Private `ToolPresentationDetail`: the snapshot with the requested `content` slice (omitted when no body or for `reference` mode) and `next_offset` (`null` when complete). |
+| `session.subagents.list` | Required `session_id` (string); strict parameter object. | `SubagentSummary[]` for the current live session, including nested children. Each summary has `child_agent_id`, `parent_agent_id`, `context_mode`, `running`, and optional `role`, `title`, `task_summary`, `created_at`, `resumed_at`, `failed`, `retryable`; absent optional fields are omitted. |
+| `session.subagents.view` | Required `session_id` and `child_agent_id` (strings); strict parameter object. | Display-only `SubagentView` `{ summary, messages, live, metrics, truncated }` for that child in the current live session, including inherited context and in-flight output. Tool messages and live tool activities may carry optional typed `presentation` snapshots with `preview` and `result_markdown`; absent fields are omitted. |
+| `session.tools.list` | Strict parameters: required `session_id` (string), optional `cursor` (string), and optional `limit` (integer, default `50`, range `1..=100`). | Private `ToolPresentationPage` `{ items, next_cursor }` of ordered root tool-invocation summaries for the current live session, including in-flight work and settled history; summaries omit `content`, `preview`, and `result_markdown`, and `next_cursor` is `null` when no more rows exist. |
+| `session.tools.view` | Strict parameters: required `session_id` and `execution_id` (strings), optional `offset` (UTF-8 byte offset, default `0`), and optional `limit` (UTF-8 bytes, default `16384`, range `1..=16384`). | Private `ToolPresentationDetail` `{ presentation, next_offset }`: the snapshot with the requested `content` slice and current or final display fields (`preview`, `result_markdown`); `content` is omitted when absent or for `reference` mode, `result_markdown` is omitted for `reference`, and `next_offset` is `null` when complete. |
 | `session.attach` | Required `session_id` (string). | `OperationResult<{ session_id: string, title: string | null }>` for the attached session. |
 | `session.close` | Required `session_id` (string); optional `reason` (string). | `OperationResult<{ closed: boolean }>`; closes live session state only and does not delete stored data. |
 | `session.delete` | Required `session_id` (string) and `confirm: true` (JSON boolean). | `OperationResult<{ session_id, status: "deleted" \| "not_found" \| "closed_but_not_deleted", was_live: boolean }>`; deletion is a separate confirmed action from close. |
@@ -256,13 +256,69 @@ The list returns `SubagentSummary` rows, including nested children; summaries ma
 
 Active execution takes precedence when projecting child status; for inactive children, `failed` comes from the latest authoritative terminal recovery outcome and input-free retry eligibility is reported independently from current recovery evidence. Unknown evidence is omitted rather than guessed, and retry admission always rechecks.
 
-The view returns a display-only `SubagentView` with the child summary, visible messages, live activity, turn metrics, and a `truncated` flag. These are direct read results, not `OperationResult`s.
+The view returns a display-only `SubagentView` as a direct read result (not an `OperationResult`). It contains `summary`, `messages`, `live`, `metrics` (an array of `TurnMetricsView`), and a boolean `truncated`.
 
-`SubagentView` carries `summary`, `messages`, `live`, `metrics`, and `truncated`. A `SubagentMessage` has `role` and `content`, optional `tool_call_names`, `thinking`, `anchor`, and `presentation`; `presentation` is absent on non-tool messages and is omitted from wire JSON when absent.
+`SubagentView` has these fields; optional fields are omitted from wire JSON when absent. This example shows a reference tool message with a live child preview:
 
-Live `SubagentActivity` entries are `{"kind": ..., "data": ...}` with `kind` one of `message`, `thinking`, `answer`, `error`, `tool_started`, `tool_chunk`, or `tool_completed`; the three tool kinds may carry the same optional `presentation`, omitted when absent, while the other kinds have no `presentation` field.
+```json
+{
+  "summary": {
+    "child_agent_id": "agent-2",
+    "parent_agent_id": "sess-1.agent-0",
+    "role": "reviewer",
+    "title": "Review notes",
+    "context_mode": "isolated",
+    "running": true,
+    "task_summary": "Check the diff",
+    "created_at": 1764806400000,
+    "resumed_at": 1764806500000,
+    "failed": false,
+    "retryable": false
+  },
+  "messages": [
+    {
+      "role": "tool",
+      "content": "",
+      "presentation": {
+        "session_id": "sess-1",
+        "agent_id": "agent-2",
+        "turn_id": "turn-123e4567-e89b-42d3-a456-426614174000",
+        "execution_id": "tool:5:rec-1:0:0",
+        "call_id": "call-1",
+        "name": "execute_command",
+        "title": "Execute command",
+        "summary": "Command output stream",
+        "is_root": false,
+        "truncated": false,
+        "revision": 3,
+        "mode": "reference",
+        "status": "running",
+        "references": [{"kind": "subagent", "child_agent_id": "agent-3"}],
+        "preview": {"title": "Tool", "message": "read_file", "max_lines": 1, "kind": "tool"}
+      }
+    }
+  ],
+  "live": [{"kind": "thinking", "data": "Checking the diff"}],
+  "metrics": [],
+  "truncated": false
+}
+```
 
-A `reference` presentation in a child view keeps its typed `{"kind":"subagent","child_agent_id":"..."}` link and never includes a nested child's bridge body in `content` or any chunk; open that linked child only with its own authorized `session.subagents.view` request.
+`summary` always has `child_agent_id`, `parent_agent_id`, `context_mode` (`isolated`, `forked_snapshot`, or `shared_workspace`), and `running`. Optional `role`, `title`, `task_summary`, `created_at`, `resumed_at`, `failed`, and `retryable` are omitted when absent. List and view expose the same summary fields.
+
+A `SubagentMessage` has `role` and `content`, with optional `tool_call_names` (omitted when empty), `thinking` (`{ turn_id, text }`), `anchor` (validated `TurnDisplayAnchor`), and `presentation`. `presentation` appears only on tool messages and is omitted when absent. Tool arguments, timestamps, and arbitrary metadata are excluded.
+
+Live `SubagentActivity` entries are `{"kind": ..., "data": ...}`. `message` carries a `SubagentMessage`; `thinking`, `answer`, and `error` carry a string. The three tool kinds carry these objects:
+
+- `tool_started`: `{ call_id, name, presentation? }`.
+- `tool_chunk`: `{ call_id, stream, text, presentation? }`.
+- `tool_completed`: `{ call_id, name, is_error, content, truncated, duration_ms, delegated, presentation? }`.
+
+Only the three tool kinds may carry `presentation`, omitted when absent. A presentation on a child tool message or live activity uses the same `ToolPresentation` shape as root data, including optional live `preview` and final `result_markdown`. Reference presentations omit `content` and `result_markdown`, retaining typed links and any current preview.
+
+`session.subagents.view` refreshes retained live tool presentations from the exact authoritative invocation before returning, without regressing revisions. Only a uniquely bound running direct child supplies current activity; nested history is never traversed, and a resumed generation is distinct from its predecessor.
+
+A `reference` presentation in a child view keeps its typed `{"kind":"subagent","child_agent_id":"..."}` link and never includes a nested child's bridge body in `content`, `presentation.content`, or any chunk. Open that linked child only with its own authorized `session.subagents.view` request.
 
 ```json
 {"jsonrpc":"2.0","id":40,"method":"session.subagents.list","params":{"session_id":"sess-1"}}
@@ -296,25 +352,31 @@ Unknown fields, wrong types, or an out-of-range `limit` are rejected as invalid 
 
 A stored-only session must be explicitly attached with `session.attach` first.
 
-These reads do not attach, create an operation ID, publish feedback, or subscribe the connection. Results omit tool arguments, arbitrary message metadata, and private provider data.
+These reads do not attach, create an operation ID, publish feedback, or subscribe the connection. Results omit tool arguments, arbitrary message metadata, private provider display objects, and callback storage metadata.
 
-List summaries omit `content`; `next_cursor` is the previous page's final stable execution identity and is `null` when no more rows exist.
+List summaries omit `content`, `preview`, and `result_markdown`; `next_cursor` is the previous page's final stable execution identity and is `null` when no more rows exist.
 
-Detail reads return only the requested UTF-8 byte range in `presentation.content` with `next_offset` when more content remains (`null` when complete); a `reference` presentation never returns the canonical bridge body, and its `child_agent_id` is resolved only through `session.subagents.view`.
+Detail reads return only the requested UTF-8 byte range in `presentation.content`, with `next_offset` when more content remains (`null` when complete). They also expose the same live or final display fields as events: a running invocation may carry `preview`, and a confirmed finalized invocation may carry `result_markdown` (at most 64 KiB including its explicit `[truncated]` omission marker).
+
+A `reference` presentation never returns canonical bridge content or `result_markdown`; its typed `child_agent_id` is resolved only through `session.subagents.view`. A live reference may still supply its current `preview`.
 
 Historical tool messages without valid presentation metadata use the generic `collapsible` projection with a stable session-local `legacy-…` execution ID; result text is never parsed to infer a name, status, or reference.
 
-A failed `collapsible` call keeps its failed status visible in list summaries; its body is not included there and requires an explicit `session.tools.view` read.
+A failed `collapsible` call keeps its failed status visible in list summaries. Its canonical content and any result frame are absent from the list and require an explicit `session.tools.view` read.
 
 Tool presentation updates are published on three session-scoped topics: `tool.presentation.started`, `tool.presentation.updated`, and `tool.presentation.completed`. A notification's `params` is the `ToolPresentation` object itself (no wrapper).
 
-Only verified current root-agent snapshots are forwarded; child presentations stay with the child view.
+Only snapshots verified as current root-agent invocations are forwarded: `is_root` is `true`, `parent_execution_id` is absent, `execution_id` is nonempty, the agent is the session's root agent, and the event is published under the live root-turn scope. Child presentations stay with `session.subagents.view`.
 
 These topics require explicit `events.subscribe` with a live-session selector and follow the same incarnation, lineage, cutoff, unsubscribe, bounded best-effort delivery, and no-replay rules as other session events. They are never globally subscribable.
 
-A `ToolPresentation` has `session_id`, `agent_id`, `turn_id`, `execution_id`, `call_id`, `name`, `title`, `summary`, `is_root`, `truncated`, `revision`, `mode`, `status`, and `references`; optional `parent_execution_id`, `content`, `duration_ms`, and live-only `turn_interval` are omitted when absent.
+A `ToolPresentation` has `session_id`, `agent_id`, `turn_id`, `execution_id`, `call_id`, `name`, `title`, `summary`, `is_root`, `truncated`, `revision`, `mode`, `status`, and `references`. Optional `parent_execution_id`, `content`, `duration_ms`, `preview`, `result_markdown`, and live-only `turn_interval` are omitted when absent.
 
 `mode` is `inline`, `collapsible`, `stream`, or `reference`; `status` is `running`, `succeeded`, `failed`, `cancelled`, or `outcome_unknown`; each reference is `{"kind":"subagent","child_agent_id":"..."}`.
+
+`preview` is a live-only provider display object `{ "title": string, "message": string, "max_lines": integer, "kind": "status" | "thinking" | "answer" | "tool" }`. `max_lines` is 1–32 visual rows, and the title prefix plus message tail stay within 4096 UTF-8 bytes. Revisions replace prior previews; unchanged or sealed updates are suppressed, and terminal snapshots omit `preview`.
+
+`result_markdown` is the final display-only Markdown returned by a provider callback. It is absent while running, when no callback returns content, for `reference` mode, and for suppressed outcomes. It is limited to 64 KiB including its explicit `[truncated]` omission marker and is identical for live events, restored sessions, and detail reads; it is never stored in history metadata.
 
 Revisions increase within one execution; merge by session and execution identity, ignore stale or duplicate revisions, never concatenate replacement snapshots, and treat a terminal snapshot as sealed.
 
@@ -330,17 +392,17 @@ Raw `tool.event` notifications remain independent and unchanged. Subscribe expli
 
 **List and read tool presentations**
 
-The list returns summary snapshots without bodies. Send `next_cursor` as the exact `cursor` value for the next page.
+The list returns summary snapshots without `content`, `preview`, or `result_markdown`. Send `next_cursor` as the exact `cursor` value for the next page.
 
 ```json
 {"jsonrpc":"2.0","id":42,"method":"session.tools.list","params":{"session_id":"sess-1","limit":2}}
 {"jsonrpc":"2.0","id":42,"result":{"items":[{"session_id":"sess-1","agent_id":"agent-1","turn_id":"turn-123e4567-e89b-42d3-a456-426614174000","execution_id":"tool:5:rec-1:0:0","call_id":"call-1","name":"execute_command","title":"Execute command","summary":"Command output stream","is_root":true,"truncated":false,"revision":2,"mode":"stream","status":"running","references":[]},{"session_id":"sess-1","agent_id":"agent-1","turn_id":"turn-123e4567-e89b-42d3-a456-426614174000","execution_id":"tool:5:rec-1:0:1","call_id":"call-2","name":"spawn_subagent","title":"Spawn subagent","summary":"Child subagent execution","is_root":true,"truncated":false,"revision":3,"mode":"reference","status":"succeeded","references":[{"kind":"subagent","child_agent_id":"agent-2"}],"duration_ms":42}],"next_cursor":"tool:5:rec-1:0:1"}}
 ```
 
-The view returns the requested body slice and `next_offset` when more content remains. For a `reference` presentation, `content` is absent and the child ID is read through `session.subagents.view`.
+The view returns the requested `content` slice, `next_offset` when more content remains, and the applicable live `preview` or final `result_markdown`. For a `reference` presentation, `content` and `result_markdown` are absent, any current `preview` may still appear, and the child ID is read through `session.subagents.view`.
 ```json
 {"jsonrpc":"2.0","id":43,"method":"session.tools.view","params":{"session_id":"sess-1","execution_id":"tool:5:rec-1:0:0"}}
-{"jsonrpc":"2.0","id":43,"result":{"presentation":{"session_id":"sess-1","agent_id":"agent-1","turn_id":"turn-123e4567-e89b-42d3-a456-426614174000","execution_id":"tool:5:rec-1:0:0","call_id":"call-1","name":"execute_command","title":"Execute command","summary":"Command output stream","is_root":true,"truncated":false,"revision":3,"mode":"stream","status":"succeeded","references":[],"content":"example output\n","duration_ms":85},"next_offset":null}}
+{"jsonrpc":"2.0","id":43,"result":{"presentation":{"session_id":"sess-1","agent_id":"agent-1","turn_id":"turn-123e4567-e89b-42d3-a456-426614174000","execution_id":"tool:5:rec-1:0:0","call_id":"call-1","name":"execute_command","title":"Execute command","summary":"Command output stream","is_root":true,"truncated":false,"revision":3,"mode":"stream","status":"succeeded","references":[],"content":"example output\n","duration_ms":85,"result_markdown":"**example output**"},"next_offset":null}}
 ```
 
 **Subscribe to live presentation updates**
@@ -350,10 +412,28 @@ Subscribe with a live-session selector for the presentation topics you need. The
 ```json
 {"jsonrpc":"2.0","id":44,"method":"events.subscribe","params":{"session_id":"sess-1","events":["tool.presentation.started","tool.presentation.updated","tool.presentation.completed"]}}
 {"jsonrpc":"2.0","id":44,"result":{"scope":{"session_id":"sess-1"},"events":["tool.presentation.started","tool.presentation.updated","tool.presentation.completed"]}}
-{"jsonrpc":"2.0","method":"tool.presentation.started","params":{"session_id":"sess-1","agent_id":"agent-1","turn_id":"turn-123e4567-e89b-42d3-a456-426614174000","execution_id":"tool:5:rec-1:0:0","call_id":"call-1","name":"execute_command","title":"Execute command","summary":"Command output stream","is_root":true,"truncated":false,"revision":1,"mode":"stream","status":"running","references":[]}}
-{"jsonrpc":"2.0","method":"tool.presentation.updated","params":{"session_id":"sess-1","agent_id":"agent-1","turn_id":"turn-123e4567-e89b-42d3-a456-426614174000","execution_id":"tool:5:rec-1:0:0","call_id":"call-1","name":"execute_command","title":"Execute command","summary":"Command output stream","is_root":true,"truncated":false,"revision":2,"mode":"stream","status":"running","references":[],"content":"example"}}
-{"jsonrpc":"2.0","method":"tool.presentation.completed","params":{"session_id":"sess-1","agent_id":"agent-1","turn_id":"turn-123e4567-e89b-42d3-a456-426614174000","execution_id":"tool:5:rec-1:0:0","call_id":"call-1","name":"execute_command","title":"Execute command","summary":"Command output stream","is_root":true,"truncated":false,"revision":3,"mode":"stream","status":"succeeded","references":[],"content":"example output\n","duration_ms":85}}
+{"jsonrpc":"2.0","method":"tool.presentation.started","params":{"session_id":"sess-1","agent_id":"agent-1","turn_id":"turn-123e4567-e89b-42d3-a456-426614174000","execution_id":"tool:5:rec-1:0:0","call_id":"call-1","name":"execute_command","title":"Execute command","summary":"Command output stream","is_root":true,"truncated":false,"revision":1,"mode":"stream","status":"running","references":[],"preview":{"title":"Execute command","message":"example","max_lines":8,"kind":"tool"}}}
+{"jsonrpc":"2.0","method":"tool.presentation.updated","params":{"session_id":"sess-1","agent_id":"agent-1","turn_id":"turn-123e4567-e89b-42d3-a456-426614174000","execution_id":"tool:5:rec-1:0:0","call_id":"call-1","name":"execute_command","title":"Execute command","summary":"Command output stream","is_root":true,"truncated":false,"revision":2,"mode":"stream","status":"running","references":[],"preview":{"title":"Execute command","message":"example output","max_lines":8,"kind":"tool"}}}
+{"jsonrpc":"2.0","method":"tool.presentation.completed","params":{"session_id":"sess-1","agent_id":"agent-1","turn_id":"turn-123e4567-e89b-42d3-a456-426614174000","execution_id":"tool:5:rec-1:0:0","call_id":"call-1","name":"execute_command","title":"Execute command","summary":"Command output stream","is_root":true,"truncated":false,"revision":3,"mode":"stream","status":"succeeded","references":[],"content":"example output\n","duration_ms":85,"result_markdown":"**example output**"}}
 ```
+
+**Rendering tool presentations in clients**
+
+Daemon clients receive display-only presentation data and must render it using the shared `PROTO-API-13` rules at their own width. Clients never substitute canonical `content` for an absent callback result and never parse tool names or result text to infer identity, status, or references.
+
+Preview rendering uses distinct colors for the single-line title and message. Prioritize the title, truncating only its end with an ellipsis if necessary. Wrap the message and keep the latest visual rows within `max_lines` (1–32), marking a clipped beginning with an ellipsis.
+
+Insert `: ` only between a visible title and actual visible message text. If no message text fits, show only the title. Apply these rules at the client's width, not at the producing terminal's width.
+
+Clients sanitize previews and Markdown, clip only at UTF-8 code-point and display-width boundaries, and never emit or interpret terminal escape sequences. Honor local tool-output and thinking visibility: `show_tool_output = false` hides live previews and framed results, and `thinking` previews follow the client's thinking-visibility choice. The daemon does not apply these local display preferences.
+
+A nonempty `result_markdown` renders as Markdown directly below its tool inside a four-sided frame without horizontal padding. Embed the tool header in the top edge with the frame corner replacing the status glyph, aligned with unframed headers, preserving status information and its state color.
+
+Do not frame a tool without a result. Wrap content to the available width inside the borders while preserving the outer transcript inset. Frames are local paint only and never change execution identity, stored history, Plain output, or daemon events.
+
+List summaries omit `content`, `preview`, and `result_markdown`. Use the presentation events for live updates and `session.tools.view` or authorized `session.subagents.view` for details, previews, and final display results. Preview data is never replayed; recover after reconnect or dropped updates by reading the current state.
+
+References remain typed links and are resolved only through `session.subagents.view`; never render inline child IDs from presentations or follow guessed IDs. Tool presentations, previews, and Markdown are inert display data, never executable markup or terminal commands.
 
 #### Shared command RPC details
 

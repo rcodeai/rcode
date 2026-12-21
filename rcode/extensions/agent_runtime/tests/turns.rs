@@ -21,7 +21,8 @@ use rcode_protocol::{
     SubagentSpawner, ThinkingDisplay, TokenMeasurements, ToolCallRequest, ToolCallResult,
     ToolExecutor, TurnCompleteHookPayload, TurnCompletionStatus, TurnDisplayAnchorKind, TurnId,
     TurnInputHookPayload, TurnMetricsRecord, TurnMetricsTotals, TurnMetricsView, WorkspacePolicy,
-    PROVIDER_CONTINUATION_KEY, THINKING_DISPLAY_KEY, TURN_DISPLAY_ANCHOR_KEY,
+    PROVIDER_CONTINUATION_KEY, THINKING_DISPLAY_KEY, TOOL_PRESENTATION_KEY,
+    TURN_DISPLAY_ANCHOR_KEY,
 };
 use sha2::{Digest, Sha256};
 use std::num::NonZeroU64;
@@ -2264,13 +2265,39 @@ async fn stored_display_metadata_is_filtered_from_request_copies_without_mutatin
         let meta = harness.create_session().await;
         let agent_id = AgentId::new(format!("{}.agent-0", meta.session_id.0));
         let display = serde_json::json!({ "broken": true });
-        let mut seeded = DialogMessage::assistant("seeded", Vec::new(), 1);
+        let extra_sentinel = "tool-provider-extra-sentinel";
+        let presentation_metadata = serde_json::json!({
+            "version": 1,
+            "provider_extra": {
+                "display": extra_sentinel,
+                "nested": [1, { "k": extra_sentinel }],
+            },
+        });
+        let seeded_call = common::tool_call("seeded-call", "echo", &[]);
+        let mut seeded = DialogMessage::assistant("seeded", vec![seeded_call], 1);
         seeded
             .extra
             .insert(THINKING_DISPLAY_KEY.to_string(), display.clone());
         seeded.extra.insert(
             "keep_meta".to_string(),
             serde_json::Value::String("kept".to_string()),
+        );
+        let mut seeded_tool = DialogMessage::tool_result(
+            &ToolCallResult {
+                call_id: "seeded-call".to_string(),
+                name: "echo".to_string(),
+                output: "seeded-output".to_string(),
+                is_error: false,
+                truncated: false,
+            },
+            2,
+        );
+        seeded_tool
+            .extra
+            .insert(TOOL_PRESENTATION_KEY.to_string(), presentation_metadata.clone());
+        seeded_tool.extra.insert(
+            "keep_tool_meta".to_string(),
+            serde_json::Value::String("kept-tool".to_string()),
         );
         let lease = store
             .lease_session(&meta.session_id)
@@ -2280,6 +2307,10 @@ async fn stored_display_metadata_is_filtered_from_request_copies_without_mutatin
             .append_message(&agent_id, seeded)
             .await
             .expect("seed message");
+        lease
+            .append_message(&agent_id, seeded_tool)
+            .await
+            .expect("seed tool result");
         lease.release().await.expect("release seed lease");
 
         harness.submit(&meta.session_id, "clean", "hi").await;
@@ -2312,6 +2343,36 @@ async fn stored_display_metadata_is_filtered_from_request_copies_without_mutatin
             Some(&serde_json::Value::String("kept".to_string()))
         );
 
+        let assert_tool_presentation_filtered = |request: &LlmRequest| {
+            let seen_tool = request
+                .messages
+                .iter()
+                .find(|message| {
+                    message.role == Role::Tool
+                        && message.tool_call_id.as_deref() == Some("seeded-call")
+                })
+                .expect("seeded tool result visible");
+            assert!(
+                seen_tool.extra.get(TOOL_PRESENTATION_KEY).is_none(),
+                "tool presentation metadata must be filtered from request copies"
+            );
+            assert_eq!(
+                seen_tool.extra.get("keep_tool_meta"),
+                Some(&serde_json::Value::String("kept-tool".to_string()))
+            );
+            let encoded = serde_json::to_string(request).expect("request serializes");
+            assert!(
+                !encoded.contains(extra_sentinel),
+                "provider extra sentinel must not leak into a request"
+            );
+            assert!(
+                !encoded.contains("provider_extra"),
+                "provider extra metadata must not leak into a request"
+            );
+        };
+        assert_tool_presentation_filtered(&request);
+        assert_tool_presentation_filtered(&recorded[0]);
+
         let stored = store.messages(&meta.session_id, &agent_id);
         let stored_seeded = stored
             .iter()
@@ -2325,6 +2386,22 @@ async fn stored_display_metadata_is_filtered_from_request_copies_without_mutatin
         assert_eq!(
             stored_seeded.extra.get("keep_meta"),
             Some(&serde_json::Value::String("kept".to_string()))
+        );
+        let stored_tool = stored
+            .iter()
+            .find(|message| {
+                message.role == Role::Tool
+                    && message.tool_call_id.as_deref() == Some("seeded-call")
+            })
+            .expect("persisted seed tool result");
+        assert_eq!(
+            stored_tool.extra.get(TOOL_PRESENTATION_KEY),
+            Some(&presentation_metadata),
+            "stored history must keep its tool presentation metadata untouched"
+        );
+        assert_eq!(
+            stored_tool.extra.get("keep_tool_meta"),
+            Some(&serde_json::Value::String("kept-tool".to_string()))
         );
         harness.stop().await;
     })

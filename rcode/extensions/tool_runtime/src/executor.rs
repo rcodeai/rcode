@@ -10,21 +10,24 @@ use crate::policy;
 use crate::tools::{
     ResumeSubagentTool, SpawnCustomSubagentTool, SpawnSubagentTool, CALL_ID_ARGUMENT,
 };
-use futures_util::future::{self, Either};
-use futures_util::stream::{self, StreamExt};
 use futures_util::pin_mut;
+use futures_util::stream::{self, StreamExt};
 use rcode_core::{CoreError, CoreResult, EventTopic, HookOutcome, Scope};
 use rcode_protocol::{
     hooks, keys, topics, AgentId, ChildDisplayEvent, SessionId, Tool, ToolBatchCompletedEvent,
     ToolBatchRequestedEvent, ToolCallCompletedEvent, ToolCallRequest, ToolCallResult,
     ToolCallStartedEvent, ToolErrorHookPayload, ToolExecuteHookPayload, ToolExecutor,
     ToolFeedback, ToolPresentation, ToolPresentationHandle, ToolPresentationMode,
-    ToolPresentationOwner, ToolPresentationStatus, ToolRegistry, ToolResultHookPayload, TurnId,
+    ToolPresentationOwner, ToolPresentationStatus, ToolPreview, ToolRegistry,
+    ToolResultHookPayload, TurnId,
 };
 use serde_json::Value;
+use std::future::{poll_fn, Future};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::task::Poll;
 use std::time::{Duration, Instant};
+use tokio::sync::Notify;
 
 static NEXT_STANDALONE_EXECUTION_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -40,6 +43,179 @@ async fn publish_presentation_start(scope: &Scope, presentation: &ToolPresentati
         presentation.snapshot(),
     )
     .await;
+}
+
+/// Per-invocation provider extra submission window guard.
+///
+/// The window stays open while the tool future executes. A returned tool future closes it
+/// immediately so the accepted provider extras can accompany a confirmed result; rejections,
+/// cancellation, timeout, and future drop discard extras instead. The guard disarms after an
+/// explicit close so handing a managed confirmed result to Agent Runtime preserves its extras.
+struct ExtraWindow {
+    presentation: ToolPresentationHandle,
+    state: ExtraWindowState,
+}
+
+enum ExtraWindowState {
+    Open,
+    Returned,
+    Discarded,
+    Finalized,
+}
+
+impl ExtraWindow {
+    fn new(presentation: &ToolPresentationHandle) -> Self {
+        Self {
+            presentation: presentation.clone(),
+            state: ExtraWindowState::Open,
+        }
+    }
+
+    /// Closes submission immediately when the provider future returns.
+    ///
+    /// Spec: PROTO-API-13, TOOL-API-03
+    fn close(&mut self) {
+        if matches!(self.state, ExtraWindowState::Open) {
+            self.presentation.close_extra();
+            self.state = ExtraWindowState::Returned;
+        }
+    }
+
+    /// Disarms drop-time discarding once the confirmed result is about to leave the executor.
+    ///
+    /// Spec: PROTO-API-13, TOOL-API-03
+    fn finalize(&mut self) {
+        if matches!(self.state, ExtraWindowState::Returned) {
+            self.state = ExtraWindowState::Finalized;
+        }
+    }
+
+    /// Discards any accepted or pending submission for rejection, timeout, or cancellation.
+    ///
+    /// Spec: PROTO-API-13, TOOL-API-03
+    fn discard(&mut self) {
+        if !matches!(self.state, ExtraWindowState::Discarded) {
+            self.presentation.discard_extra();
+            self.state = ExtraWindowState::Discarded;
+        }
+    }
+}
+
+impl Drop for ExtraWindow {
+    fn drop(&mut self) {
+        // Ownership loss while the provider future is running or its result is still being
+        // settled must not retain extras or rendering eligibility.
+        if matches!(
+            self.state,
+            ExtraWindowState::Open | ExtraWindowState::Returned
+        ) {
+            self.presentation.discard_extra();
+        }
+    }
+}
+
+/// Scoped preview notification sink for one presented invocation.
+///
+/// The notifier is installed on the invocation handle before the tool future runs and stays
+/// scoped to this invocation's `Notify`. Coalesced notifications wake the executor's execution
+/// race; the latest running snapshot is published only when its preview actually changed. The
+/// guard clears the notifier and any transient preview on settlement, cancellation, or future
+/// drop (ownership loss).
+struct PreviewSubscription {
+    presentation: ToolPresentationHandle,
+    signal: Arc<Notify>,
+    last_preview: Option<ToolPreview>,
+    last_revision: u64,
+    pending_snapshot: Option<ToolPresentation>,
+    active: bool,
+    closed: bool,
+}
+
+impl PreviewSubscription {
+    fn new(presentation: &ToolPresentationHandle) -> Self {
+        let signal = Arc::new(Notify::new());
+        let notifier_signal = Arc::clone(&signal);
+        let notifier: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            notifier_signal.notify_one();
+        });
+        presentation.set_preview_notifier(Some(notifier));
+        let snapshot = presentation.snapshot();
+        Self {
+            presentation: presentation.clone(),
+            signal,
+            last_preview: snapshot.preview,
+            last_revision: snapshot.revision,
+            pending_snapshot: None,
+            active: true,
+            closed: false,
+        }
+    }
+
+    /// Publishes one running replacement snapshot when its live preview changed.
+    ///
+    /// Coalesces notifications, ignores sealed or stale snapshots, and never manufactures raw
+    /// chunk events.
+    ///
+    /// Spec: TOOL-API-03, PROTO-API-13
+    async fn publish_if_changed(&mut self, scope: &Scope) {
+        let snapshot = self.presentation.snapshot();
+        self.publish_if_new(snapshot, scope).await;
+    }
+
+    async fn publish_pending(&mut self, scope: &Scope) {
+        if let Some(snapshot) = self.pending_snapshot.take() {
+            self.publish_if_new(snapshot, scope).await;
+        }
+    }
+
+    async fn publish_if_new(&mut self, snapshot: ToolPresentation, scope: &Scope) {
+        if snapshot.status != ToolPresentationStatus::Running
+            || snapshot.revision <= self.last_revision
+            || snapshot.preview == self.last_preview
+        {
+            return;
+        }
+        self.last_preview = snapshot.preview.clone();
+        self.last_revision = snapshot.revision;
+        events::publish_presentation(scope, &topics::TOOL_PRESENTATION_UPDATED, snapshot).await;
+    }
+
+    /// Atomically revokes preview writes and clears the current preview.
+    ///
+    /// The latest running snapshot is retained for one final coalesced publication before the
+    /// clearing replacement is published. Closing happens synchronously when the tool future
+    /// returns so later mutations are rejected even while settlement is delayed.
+    ///
+    /// Spec: TOOL-API-03, PROTO-API-13
+    fn close(&mut self) {
+        if self.closed {
+            return;
+        }
+        let snapshot = self.presentation.snapshot();
+        if snapshot.status == ToolPresentationStatus::Running && snapshot.preview.is_some() {
+            self.pending_snapshot = Some(snapshot);
+        }
+        self.presentation.close_preview();
+        self.closed = true;
+    }
+
+    /// Removes the scoped notifier after the final and clearing updates were published.
+    ///
+    /// Spec: TOOL-API-03, PROTO-API-13
+    fn finish(mut self) {
+        self.active = false;
+        self.close();
+        self.presentation.set_preview_notifier(None);
+    }
+}
+
+impl Drop for PreviewSubscription {
+    fn drop(&mut self) {
+        if self.active {
+            self.close();
+            self.presentation.set_preview_notifier(None);
+        }
+    }
 }
 
 /// Immutable identity and effective tool allowlist captured once per batch.
@@ -92,6 +268,12 @@ enum SubagentToolDispatch {
 enum ExecutionOutcome {
     Output(String),
     Subagent(SubagentToolOutcome),
+}
+
+enum ExecutionRace<T> {
+    Cancelled,
+    Timed(T),
+    Preview,
 }
 
 pub(crate) enum SubagentToolOutcome {
@@ -240,8 +422,23 @@ impl ToolExecutor for ToolRuntimeExecutor {
         calls: Vec<ToolCallRequest>,
         presentations: Vec<ToolPresentationHandle>,
     ) -> CoreResult<Vec<ToolCallResult>> {
-        let caller = CallerContext::from_scope(scope)?;
-        validate_presented_batch(&caller, &calls, &presentations)?;
+        let caller = match CallerContext::from_scope(scope) {
+            Ok(caller) => match validate_presented_batch(&caller, &calls, &presentations) {
+                Ok(()) => caller,
+                Err(error) => {
+                    for presentation in &presentations {
+                        presentation.discard_extra();
+                    }
+                    return Err(error);
+                }
+            },
+            Err(error) => {
+                for presentation in &presentations {
+                    presentation.discard_extra();
+                }
+                return Err(error);
+            }
+        };
         self.execute_batch_with_presentations(
             scope,
             caller,
@@ -412,6 +609,7 @@ impl ToolRuntimeExecutor {
         presentation: ToolPresentationHandle,
     ) -> (ToolCallResult, ToolPresentationStatus) {
         let started = Instant::now();
+        let mut extra = ExtraWindow::new(&presentation);
 
         let registry = scope
             .service::<ToolRegistry>()
@@ -432,6 +630,9 @@ impl ToolRuntimeExecutor {
                 )
                 .await;
         };
+        // Capture the resolved provider live with the original pre-normalization assistant call
+        // so the sealed owner can invoke the result callback deterministically.
+        presentation.bind_provider(Arc::clone(&tool), call.clone());
         let ToolCallRequest { id, name, arguments } = call;
         // A child scope may shadow the registry service with a foreign tool under the reserved
         // name; name equality alone must never grant it the built-in's internal context.
@@ -511,6 +712,7 @@ impl ToolRuntimeExecutor {
                 } else {
                     ToolPresentationStatus::Succeeded
                 };
+                extra.discard();
                 self.publish_completed(
                     scope,
                     caller,
@@ -667,6 +869,8 @@ impl ToolRuntimeExecutor {
 
         let policy = &workspace_policy;
         let execution_presentation = presentation.clone();
+        let mut preview = PreviewSubscription::new(&presentation);
+        let preview_signal = Arc::clone(&preview.signal);
         let executed = {
             let invocation = async move {
                 match subagent_dispatch {
@@ -710,15 +914,61 @@ impl ToolRuntimeExecutor {
             pin_mut!(timed);
             let cancelled = scope.cancellation().cancelled();
             pin_mut!(cancelled);
-            match future::select(cancelled, timed).await {
-                Either::Left(_) => Err(CoreError::Cancelled),
-                Either::Right((Ok(result), _)) => result,
-                Either::Right((Err(_elapsed), _)) => Err(CoreError::Timeout {
-                    operation: format!("tool '{}'", call.name),
-                    timeout_ms: workspace_policy.default_timeout_ms,
-                }),
+            loop {
+                let race = {
+                    let notified = preview_signal.notified();
+                    pin_mut!(notified);
+                    poll_fn(|cx| {
+                        if cancelled.as_mut().poll(cx).is_ready() {
+                            return Poll::Ready(ExecutionRace::Cancelled);
+                        }
+                        if let Poll::Ready(outcome) = timed.as_mut().poll(cx) {
+                            return Poll::Ready(ExecutionRace::Timed(outcome));
+                        }
+                        if notified.as_mut().poll(cx).is_ready() {
+                            return Poll::Ready(ExecutionRace::Preview);
+                        }
+                        Poll::Pending
+                    })
+                    .await
+                };
+                match race {
+                    ExecutionRace::Preview => preview.publish_if_changed(scope).await,
+                    ExecutionRace::Cancelled => {
+                        extra.discard();
+                        preview.close();
+                        break Err(CoreError::Cancelled);
+                    }
+                    ExecutionRace::Timed(Ok(result)) => {
+                        // Submission and preview writes close immediately when the provider
+                        // future returns, before any settlement await.
+                        extra.close();
+                        preview.close();
+                        break result;
+                    }
+                    ExecutionRace::Timed(Err(_elapsed)) => {
+                        extra.discard();
+                        preview.close();
+                        break Err(CoreError::Timeout {
+                            operation: format!("tool '{}'", call.name),
+                            timeout_ms: workspace_policy.default_timeout_ms,
+                        })
+                    }
+                }
             }
         };
+        // Publish the final coalesced preview for a completed tool future, then the cleared
+        // replacement (or only the clearing revision for an abandoned future when a preview was
+        // previously visible). The notifier stays installed until both publications finish.
+        let abandoned = matches!(
+            &executed,
+            Err(CoreError::Cancelled | CoreError::Timeout { .. })
+        );
+        if !abandoned {
+            preview.publish_pending(scope).await;
+        }
+        preview.publish_if_changed(scope).await;
+        preview.finish();
 
         let output = match executed {
             Ok(ExecutionOutcome::Output(output))
@@ -728,6 +978,7 @@ impl ToolRuntimeExecutor {
                 feedback,
                 ..
             })) => {
+                extra.discard();
                 return self
                     .reject_post_capture_with_feedback(
                         scope,
@@ -744,11 +995,14 @@ impl ToolRuntimeExecutor {
                     .await;
             }
             Err(error) => {
+                if matches!(&error, CoreError::Cancelled | CoreError::Timeout { .. }) {
+                    extra.discard();
+                }
                 let status = match &error {
                     CoreError::Cancelled => ToolPresentationStatus::Cancelled,
                     _ => ToolPresentationStatus::Failed,
                 };
-                return self
+                let outcome = self
                     .reject_post_capture(
                         scope,
                         caller,
@@ -761,6 +1015,8 @@ impl ToolRuntimeExecutor {
                         status,
                     )
                     .await;
+                extra.finalize();
+                return outcome;
             }
         };
 
@@ -786,6 +1042,7 @@ impl ToolRuntimeExecutor {
             .trigger(&hooks::TOOL_AFTER_EXECUTE, scope, &mut after)
             .await
         {
+            extra.discard();
             return self
                 .reject_post_capture(
                     scope,
@@ -817,6 +1074,7 @@ impl ToolRuntimeExecutor {
             ToolFeedback::Standard,
         )
             .await;
+        extra.finalize();
         (result, status)
     }
 
@@ -948,8 +1206,15 @@ impl ToolRuntimeExecutor {
             is_error: true,
             truncated,
         };
-        self.publish_completed(scope, caller, presentation, result.clone(), started, feedback)
-            .await;
+        self.publish_completed(
+            scope,
+            caller,
+            presentation,
+            result.clone(),
+            started,
+            feedback,
+        )
+        .await;
         (result, status)
     }
 
@@ -996,7 +1261,8 @@ impl ToolRuntimeExecutor {
             duration_ms,
             feedback,
         };
-        let presentation_snapshot = events::capture_presentation_snapshot(presentation);
+        let mut presentation_snapshot = events::capture_presentation_snapshot(presentation);
+        presentation_snapshot.preview = None;
         let sanitized: ToolCallCompletedEvent;
         let capture_event = match presentation_snapshot.mode {
             ToolPresentationMode::Reference => {

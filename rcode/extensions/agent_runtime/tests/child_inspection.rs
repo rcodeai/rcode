@@ -4,17 +4,18 @@ mod common;
 
 use common::{
     as_executor, as_provider, as_store, subagent_spec, within, FakeExecutor,
-    FakeProvider, Gate, Harness, MemoryStore,
+    FakeProvider, Gate, Harness, MemoryStore, Respond,
 };
 use async_trait::async_trait;
 use rcode_agent_runtime::AgentRuntimeConfig;
 use rcode_core::{BoxFuture, CoreError, CoreResult, Scope};
 use rcode_protocol::{
     keys, topics, AgentId, ChildDisplayEvent, ChildDisplaySink, ContextMode, DialogMessage,
-    LlmRequest, LlmResponse, Role, SessionStore, SubagentActivity, SubagentSpawner,
-    ToolCallCompletedEvent, ToolCallRequest, ToolCallResult, ToolCallStartedEvent, ToolExecutor,
-    ToolFeedback, ToolPresentationHandle, ToolPresentationHints, ToolPresentationMode,
-    ToolPresentationStatus, ToolReference, TurnCompletionStatus, TurnId,
+    LlmEventStream, LlmProvider, LlmRequest, LlmResponse, LlmStreamEvent, Role, SessionStore,
+    SubagentActivity, SubagentSpawner, ToolCallCompletedEvent, ToolCallRequest, ToolCallResult,
+    ToolCallStartedEvent, ToolExecutor, ToolFeedback, ToolPresentationHandle,
+    ToolPresentationHints, ToolPresentationMode, ToolPresentationStatus, ToolPreview,
+    ToolPreviewKind, ToolReference, TurnCompletionStatus, TurnId,
 };
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -472,7 +473,10 @@ async fn controller_lists_nested_children_and_inspects_resumed_fork_history() {
     .await;
 }
 
-struct NestedReferenceExecutor;
+struct NestedReferenceExecutor {
+    launch_presentation: Arc<Mutex<Option<ToolPresentationHandle>>>,
+    launch_started_revision: Arc<Mutex<Option<u64>>>,
+}
 
 #[async_trait]
 impl ToolExecutor for NestedReferenceExecutor {
@@ -514,6 +518,10 @@ impl ToolExecutor for NestedReferenceExecutor {
             summary: Some("child subagent execution".to_string()),
         });
         let started_snapshot = presentation.snapshot();
+        if call.id == "a-launch" {
+            *self.launch_presentation.lock().unwrap() = Some(presentation.clone());
+            *self.launch_started_revision.lock().unwrap() = Some(started_snapshot.revision);
+        }
         let started_event = ToolCallStartedEvent {
             session_id: turn.session_id.clone(),
             agent_id: context.agent_id.clone(),
@@ -603,20 +611,98 @@ impl ToolExecutor for NestedReferenceExecutor {
     }
 }
 
+struct NestedPreviewProvider {
+    id: String,
+    responder: Respond,
+    b_activity_observed: Gate,
+    release_b_stream: Gate,
+}
+
+impl NestedPreviewProvider {
+    fn new(
+        id: &str,
+        responder: Respond,
+        b_activity_observed: Gate,
+        release_b_stream: Gate,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            id: id.to_string(),
+            responder,
+            b_activity_observed,
+            release_b_stream,
+        })
+    }
+}
+
+#[async_trait]
+impl LlmProvider for NestedPreviewProvider {
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    async fn complete(&self, scope: &Scope, request: &LlmRequest) -> CoreResult<LlmResponse> {
+        (self.responder)(scope.clone(), request.clone(), 0).await
+    }
+
+    async fn stream(&self, scope: &Scope, request: &LlmRequest) -> CoreResult<LlmEventStream> {
+        let response = (self.responder)(scope.clone(), request.clone(), 0).await?;
+        let context = scope
+            .get_inherited(&keys::AGENT_CONTEXT)?
+            .ok_or_else(|| CoreError::Config("missing agent context".to_string()))?;
+        if context.depth == 2 && last_user_content(request) == "child B task" {
+            let observed = self.b_activity_observed.clone();
+            let release = self.release_b_stream.clone();
+            let events = futures_util::stream::unfold(0u8, move |state| {
+                let observed = observed.clone();
+                let release = release.clone();
+                let response = response.clone();
+                async move {
+                    match state {
+                        0 => Some((
+                            Ok(LlmStreamEvent::TextDelta(
+                                "B secret partial".to_string(),
+                            )),
+                            1,
+                        )),
+                        1 => {
+                            // This poll follows the runtime recording and publishing the
+                            // preceding visible delta, with child B still running.
+                            observed.open();
+                            release.wait().await;
+                            Some((Ok(LlmStreamEvent::Completed(response)), 2))
+                        }
+                        _ => None,
+                    }
+                }
+            });
+            return Ok(Box::pin(events));
+        }
+        let content = response.message.content.clone();
+        let mut items: Vec<CoreResult<LlmStreamEvent>> = Vec::with_capacity(2);
+        if !content.is_empty() {
+            items.push(Ok(LlmStreamEvent::TextDelta(content)));
+        }
+        items.push(Ok(LlmStreamEvent::Completed(response)));
+        Ok(Box::pin(futures_util::stream::iter(items)))
+    }
+}
+
 /// Spec: AGT-API-05, PROTO-API-02, PROTO-API-06, PROTO-API-13.
 #[tokio::test]
 async fn nested_reference_inspection_never_leaks_child_body_live_or_settled() {
     within(async {
         let config = AgentRuntimeConfig {
             default_provider: "fake".to_string(),
-            stream_responses: false,
+            stream_responses: true,
             ..AgentRuntimeConfig::default()
         };
         let a_holding = Gate::new();
         let release_a_final = Gate::new();
+        let b_activity_observed = Gate::new();
+        let release_b_stream = Gate::new();
         let a_id = Arc::new(Mutex::new(None::<AgentId>));
         let b_id = Arc::new(Mutex::new(None::<AgentId>));
-        let provider = FakeProvider::new(
+        let provider = NestedPreviewProvider::new(
             "fake",
             Arc::new({
                 let a_holding = a_holding.clone();
@@ -670,15 +756,23 @@ async fn nested_reference_inspection_never_leaks_child_body_live_or_settled() {
                     })
                 }
             }),
+            b_activity_observed.clone(),
+            release_b_stream.clone(),
         );
         let store = MemoryStore::new();
-        let executor = Arc::new(NestedReferenceExecutor);
+        let launch_presentation = Arc::new(Mutex::new(None::<ToolPresentationHandle>));
+        let launch_started_revision = Arc::new(Mutex::new(None::<u64>));
+        let executor = Arc::new(NestedReferenceExecutor {
+            launch_presentation: Arc::clone(&launch_presentation),
+            launch_started_revision: Arc::clone(&launch_started_revision),
+        });
         let harness = Harness::start(&config, {
             let provider = Arc::clone(&provider);
             let store = Arc::clone(&store);
             let executor = Arc::clone(&executor);
             move |root, providers, _tools| {
-                providers.declare_provider(as_provider(provider));
+                let provider: Arc<dyn LlmProvider> = provider;
+                providers.declare_provider(provider);
                 root.register_service::<dyn SessionStore>(as_store(store))
                     .unwrap();
                 let executor: Arc<dyn ToolExecutor> = executor;
@@ -692,7 +786,7 @@ async fn nested_reference_inspection_never_leaks_child_body_live_or_settled() {
         harness
             .submit(&session.session_id, "nested-reference", "parent root task")
             .await;
-        a_holding.wait().await;
+        b_activity_observed.wait().await;
         let child_a = a_id
             .lock()
             .unwrap()
@@ -704,6 +798,90 @@ async fn nested_reference_inspection_never_leaks_child_body_live_or_settled() {
             .clone()
             .expect("child B context captured");
 
+        let running_a = harness
+            .controller
+            .inspect_subagent(&session.session_id, &child_a)
+            .await
+            .expect("running nested child inspection")
+            .expect("child A exists");
+        assert!(running_a.summary.running);
+        let running_launch = running_a
+            .live
+            .iter()
+            .find_map(|activity| match activity {
+                SubagentActivity::ToolStarted {
+                    call_id,
+                    presentation,
+                    ..
+                } if call_id == "a-launch" => presentation.as_ref(),
+                _ => None,
+            })
+            .expect("post-launch running presentation in live child view");
+        assert_eq!(running_launch.mode, ToolPresentationMode::Reference);
+        assert_eq!(running_launch.status, ToolPresentationStatus::Running);
+        assert_eq!(running_launch.content, None);
+        assert_eq!(
+            running_launch.references,
+            vec![ToolReference::Subagent {
+                child_agent_id: child_b.clone()
+            }]
+        );
+        let launch_handle = launch_presentation
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("a-launch presentation handle captured");
+        let started_revision = launch_started_revision
+            .lock()
+            .unwrap()
+            .expect("a-launch started revision captured");
+        let authoritative_running = launch_handle.snapshot();
+        assert_eq!(
+            authoritative_running.status,
+            ToolPresentationStatus::Running
+        );
+        assert!(
+            authoritative_running.revision > started_revision,
+            "nested child activity must refresh the authoritative launch invocation before settlement"
+        );
+        let running_preview: &ToolPreview = running_launch
+            .preview
+            .as_ref()
+            .expect("running nested launch exposes generic preview before settlement");
+        assert_eq!(running_preview.kind, ToolPreviewKind::Answer);
+        assert!(
+            running_preview.message.contains("B secret partial"),
+            "preview must carry nested child latest activity: {running_preview:?}"
+        );
+        assert!(!running_preview.title.is_empty());
+        assert!((1..=32).contains(&running_preview.max_lines));
+        assert_eq!(
+            authoritative_running.preview.as_ref(),
+            Some(running_preview),
+            "view presentation must refresh from the exact authoritative invocation"
+        );
+        assert!(
+            running_launch.revision >= authoritative_running.revision,
+            "refreshed view presentation must not regress the authoritative revision"
+        );
+        assert_eq!(
+            running_launch.result_markdown, None,
+            "no callback result or implicit raw rendering before settlement"
+        );
+        let running_json =
+            serde_json::to_string(&running_a).expect("serialize running A child view");
+        assert!(
+            !running_json.contains("B secret answer"),
+            "running parent child view leaked nested child body: {running_json}"
+        );
+        assert!(
+            !format!("{:?}", running_a).contains("B secret answer"),
+            "running debug view leaked nested child body"
+        );
+
+        release_b_stream.open();
+        a_holding.wait().await;
+
         let live_a = harness
             .controller
             .inspect_subagent(&session.session_id, &child_a)
@@ -711,11 +889,53 @@ async fn nested_reference_inspection_never_leaks_child_body_live_or_settled() {
             .expect("live nested child inspection")
             .expect("child A exists");
         assert!(live_a.summary.running);
+        let authoritative_settled = launch_handle.snapshot();
+        assert_eq!(
+            authoritative_settled.status,
+            ToolPresentationStatus::Succeeded
+        );
+        assert!(
+            authoritative_settled.preview.is_none(),
+            "child settlement must clear the authoritative preview: {:?}",
+            authoritative_settled.preview
+        );
+        assert!(
+            authoritative_settled.revision > authoritative_running.revision,
+            "settlement must advance the authoritative revision"
+        );
+        assert_eq!(authoritative_settled.result_markdown, None);
+        let live_started = live_a
+            .live
+            .iter()
+            .find_map(|activity| match activity {
+                SubagentActivity::ToolStarted {
+                    call_id,
+                    presentation,
+                    ..
+                } if call_id == "a-launch" => presentation.as_ref(),
+                _ => None,
+            })
+            .expect("nested launch start in live child view");
+        assert_eq!(live_started.status, ToolPresentationStatus::Succeeded);
+        assert!(
+            live_started.preview.is_none(),
+            "settled grandchild preview must not remain stale: {:?}",
+            live_started.preview
+        );
+        assert_eq!(live_started.result_markdown, None);
         let live_json =
             serde_json::to_string(&live_a).expect("serialize live A child view");
         assert!(
             !live_json.contains("B secret answer"),
             "live parent child view leaked nested child body: {live_json}"
+        );
+        assert!(
+            !live_json.contains("B secret partial"),
+            "live parent child view retained a stale nested preview: {live_json}"
+        );
+        assert!(
+            !live_json.contains("\"preview\"") && !live_json.contains("\"result_markdown\""),
+            "cleared display fields must be omitted from live child view: {live_json}"
         );
         assert!(
             !format!("{:?}", live_a).contains("B secret answer"),
@@ -748,6 +968,8 @@ async fn nested_reference_inspection_never_leaks_child_body_live_or_settled() {
             ToolPresentationStatus::Succeeded
         );
         assert_eq!(live_presentation.content, None);
+        assert_eq!(live_presentation.preview, None);
+        assert_eq!(live_presentation.result_markdown, None);
         assert_eq!(
             live_presentation.references,
             vec![ToolReference::Subagent {
@@ -775,8 +997,20 @@ async fn nested_reference_inspection_never_leaks_child_body_live_or_settled() {
             "settled parent child view leaked nested child body: {settled_json}"
         );
         assert!(
+            !settled_json.contains("B secret partial"),
+            "settled parent child view retained a stale nested preview: {settled_json}"
+        );
+        assert!(
+            !settled_json.contains("\"preview\"") && !settled_json.contains("\"result_markdown\""),
+            "settled child view must omit cleared display fields: {settled_json}"
+        );
+        assert!(
             !format!("{:?}", settled_a).contains("B secret answer"),
             "settled debug view leaked nested child body"
+        );
+        assert!(
+            !format!("{:?}", settled_a).contains("B secret partial"),
+            "settled debug view retained a stale nested preview"
         );
         let settled_tool = settled_a
             .messages
@@ -798,7 +1032,17 @@ async fn nested_reference_inspection_never_leaks_child_body_live_or_settled() {
             settled_presentation.mode,
             ToolPresentationMode::Reference
         );
+        assert_eq!(
+            settled_presentation.status,
+            ToolPresentationStatus::Succeeded
+        );
+        assert_eq!(
+            settled_presentation.execution_id,
+            running_launch.execution_id
+        );
         assert_eq!(settled_presentation.content, None);
+        assert_eq!(settled_presentation.preview, None);
+        assert_eq!(settled_presentation.result_markdown, None);
         assert_eq!(
             settled_presentation.references,
             vec![ToolReference::Subagent {
