@@ -23,7 +23,7 @@ description: Install the toolchain, configure an LLM provider, choose a frontend
 
 ## Configure `~/.rcode/shared/config.toml`
 
-`rcode-chatbot` and `rcode-daemon` do **not** auto-register an LLM provider just because `OPENAI_API_KEY` is set. Declare at least one provider under `[llm_providers.providers.<id>]`. The default agent model uses provider `"openai"` and model `"gpt-4o-mini"`.
+`rcode-chatbot` and `rcode-daemon` do **not** auto-register an LLM provider just because `OPENAI_API_KEY` is set. Declare at least one provider under `[llm_providers.providers.<id>]`. The default agent primary target is `openai/gpt-4o-mini:default` (provider `"openai"`, model `"gpt-4o-mini"`, thinking level `"default"`, meaning unspecified upstream thinking); overriding it via `[agent_runtime]` defaults applies to new sessions and explicit resets.
 
 By default, `rcode-chatbot` and `rcode-daemon` read `~/.rcode/shared/config.toml` (`$HOME/.rcode/shared/config.toml` on Unix; `%USERPROFILE%\.rcode\shared\config.toml` on Windows).
 

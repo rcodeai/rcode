@@ -806,6 +806,7 @@ mod tests {
         assert!(matches!(error, ConfigReadError::Validation(_)));
     }
 
+    #[cfg(feature = "tui")]
     #[test]
     fn partial_keybindings_default_and_override_pop_injection() {
         let defaults = read(json!({}), Some("/home/user")).expect("default keybindings resolve");

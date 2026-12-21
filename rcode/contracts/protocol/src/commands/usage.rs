@@ -303,7 +303,7 @@ pub fn compact_usage_syntax(spec: &CommandSpec, name: &str) -> CommandSyntax {
 /// compatible alternative is hidden. For example `/session` branch `rm` renders
 /// `rm [{<session_id> confirm|confirm}]`, branch `ls` with a bare alternative renders
 /// `ls [{current|all}]`, and `/model` branch `fallbacks` renders
-/// `fallbacks {clear|<provider/model:level,...>}`.
+/// `fallbacks {clear|reset|<provider/model:level,...>}`.
 ///
 /// Spec: PROTO-API-08
 pub fn compact_branch_label_syntax(
@@ -1297,6 +1297,10 @@ mod tests {
                 ],
                 vec![
                     literal("action", "fallbacks", CommandArgCardinality::Required),
+                    literal("reset", "reset", CommandArgCardinality::Required),
+                ],
+                vec![
+                    literal("action", "fallbacks", CommandArgCardinality::Required),
                     token("fallbacks", CommandArgCardinality::Required),
                 ],
                 vec![
@@ -1305,11 +1309,11 @@ mod tests {
                 ],
             ],
         );
-        model.grammar.alternatives[6].arguments[1].syntax_label =
-            Some("provider/model:level,...".to_string());
-        model.grammar.alternatives[7].arguments[0].syntax_label =
-            Some("provider/model:level".to_string());
         model.grammar.alternatives[7].arguments[1].syntax_label =
+            Some("provider/model:level,...".to_string());
+        model.grammar.alternatives[8].arguments[0].syntax_label =
+            Some("provider/model:level".to_string());
+        model.grammar.alternatives[8].arguments[1].syntax_label =
             Some("provider/model:level".to_string());
         assert_eq!(
             model.compact_usage(),
@@ -1325,7 +1329,7 @@ mod tests {
             compact_branch_label_syntax(&model, &[], "fallbacks")
                 .expect("fallbacks branch label")
                 .text,
-            "fallbacks {clear|<provider/model:level,...>}"
+            "fallbacks {clear|reset|<provider/model:level,...>}"
         );
         assert_eq!(
             compact_hint_syntax(&model, "/model", &["ls"]).text,
@@ -1337,7 +1341,7 @@ mod tests {
         );
         assert_eq!(
             compact_hint_syntax(&model, "/model", &["fallbacks"]).text,
-            "/model fallbacks {clear|<provider/model:level,...>}"
+            "/model fallbacks {clear|reset|<provider/model:level,...>}"
         );
     }
 

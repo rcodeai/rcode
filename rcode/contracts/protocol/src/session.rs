@@ -633,6 +633,7 @@ pub enum ModelFieldPatch<T> {
     Preserve,
     Clear,
     Set(T),
+    SetIfAbsent(T),
 }
 
 /// Independent patches for the primary model and fallback list.
@@ -683,14 +684,16 @@ pub trait SessionStore: Send + Sync {
     /// operations instead; this method never re-enters an existing lease. A missing session
     /// returns the store's `CoreError::External` identity error.
     async fn load_session(&self, session_id: &SessionId) -> CoreResult<SessionMeta>;
-    /// Updates a stored session's `metadata` map under its internally acquired exclusive lease.
-    /// The default returns `CoreError::External` for stores that do not support updates.
+    /// Patches supplied keys of a stored session's `metadata` map under its internally acquired
+    /// exclusive lease: omitted keys survive, `Some` sets (including empty strings), and `None`
+    /// deletes. The controller resolves reserved model-field resets to current defaults before
+    /// dispatch. The default returns `CoreError::External` for stores that do not support updates.
     ///
     /// Spec: PROTO-API-06
     async fn update_session_metadata(
         &self,
         _session_id: &SessionId,
-        _metadata: BTreeMap<String, String>,
+        _metadata: BTreeMap<String, Option<String>>,
     ) -> CoreResult<SessionMeta> {
         Err(CoreError::External {
             extension: "rcode-protocol".to_string(),
@@ -1082,15 +1085,17 @@ pub trait SessionController: Send + Sync {
         operation: OperationContext,
         session_id: &SessionId,
     ) -> CoreResult<OperationResult<SessionDeleteOutcome>>;
-    /// Replaces complete metadata for a live session. Model-only updates use
-    /// `patch_session_model` so unrelated metadata remains untouched.
+    /// Patches supplied keys of a live session's metadata: omitted keys survive, `Some` sets
+    /// (including empty strings), and `None` deletes ordinary keys; `None` for a reserved model
+    /// key copies the corresponding current global default from one configuration snapshot.
+    /// Model-only updates use `patch_session_model` so unrelated metadata remains untouched.
     ///
     /// Spec: PROTO-API-06, PROTO-API-12
     async fn update_session_metadata(
         &self,
         operation: OperationContext,
         session_id: &SessionId,
-        metadata: BTreeMap<String, String>,
+        metadata: BTreeMap<String, Option<String>>,
     ) -> CoreResult<OperationResult<SessionMeta>>;
     /// Applies atomic field-level model changes to a live session.
     async fn patch_session_model(

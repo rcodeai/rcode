@@ -2,10 +2,10 @@
 //!
 //! Spec: CORE-API-06, CTR-EVT-01, CORE-ACC-04
 use crate::error::{CoreError, CoreResult};
-use crate::keys::{DeliveryMode, EventEnvelope, EventTopic};
+use crate::keys::{DeliveryMode, EventEnvelope, EventOwner, EventTopic};
 use crate::scope::{Scope, ScopeId};
 use crate::util::{lock_or_recover, now_ms};
-use std::any::{type_name, Any};
+use std::any::{type_name, Any, TypeId};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -41,7 +41,9 @@ impl<T: Send + Sync + 'static> TopicChannels<T> {
     }
 }
 struct TopicEntry {
-    name: &'static str, type_name: &'static str, delivery: DeliveryMode,
+    name: &'static str, type_name: &'static str, type_id: TypeId, delivery: DeliveryMode,
+    owner_capture: Option<fn(&Scope) -> Option<EventOwner>>,
+    owner_capture_at: Option<&'static std::panic::Location<'static>>,
     channels: Arc<dyn Any + Send + Sync>,
 }
 impl TopicEntry {
@@ -49,6 +51,31 @@ impl TopicEntry {
         Arc::clone(&self.channels).downcast::<TopicChannels<T>>().map_err(|_| {
             CoreError::EventTypeMismatch { topic: self.name.to_string(), expected: self.type_name }
         })
+    }
+    fn ensure_policy<T: Send + Sync + 'static>(&self, topic: &EventTopic<T>) -> CoreResult<()> {
+        let capture_conflict = match (self.owner_capture_at, topic.owner_capture_at()) {
+            (None, None) => false,
+            (Some(registered), Some(requested)) => {
+                registered.file() != requested.file()
+                    || registered.line() != requested.line()
+                    || registered.column() != requested.column()
+            }
+            _ => true,
+        };
+        let reason = if self.delivery != topic.delivery() {
+            Some(format!(
+                "delivery policy {:?} conflicts with registered {:?}",
+                topic.delivery(), self.delivery
+            ))
+        } else if capture_conflict {
+            Some("owner capture policy conflicts with registered policy".to_string())
+        } else {
+            None
+        };
+        match reason {
+            Some(reason) => Err(CoreError::EventPublishFailed { topic: self.name.to_string(), reason }),
+            None => Ok(()),
+        }
     }
 }
 struct EventBusInner {
@@ -67,9 +94,19 @@ impl EventBus {
     }
     fn topic_entry<T: Send + Sync + 'static>(&self, topic: &EventTopic<T>) -> CoreResult<Arc<TopicEntry>> {
         let mut topics = lock_or_recover(&self.inner.topics);
-        if let Some(entry) = topics.get(topic.name()) { return Ok(Arc::clone(entry)); }
+        if let Some(entry) = topics.get(topic.name()) {
+            if entry.type_id != TypeId::of::<T>() {
+                return Err(CoreError::EventTypeMismatch {
+                    topic: topic.name().to_string(), expected: entry.type_name,
+                });
+            }
+            entry.ensure_policy(topic)?;
+            return Ok(Arc::clone(entry));
+        }
         let entry = Arc::new(TopicEntry {
-            name: topic.name(), type_name: type_name::<T>(), delivery: topic.delivery(),
+            name: topic.name(), type_name: type_name::<T>(), type_id: TypeId::of::<T>(),
+            delivery: topic.delivery(), owner_capture: topic.owner_capture(),
+            owner_capture_at: topic.owner_capture_at(),
             channels: Arc::new(TopicChannels::<T>::new()),
         });
         topics.insert(topic.name(), Arc::clone(&entry));
@@ -82,11 +119,13 @@ impl EventBus {
         &self, topic: &EventTopic<T>, scope: &Scope, source: impl Into<String>,
         correlation_id: Option<String>, payload: T,
     ) -> CoreResult<u64> {
-        let channels = self.topic_entry(topic)?.typed::<T>()?;
+        let entry = self.topic_entry(topic)?;
+        let channels = entry.typed::<T>()?;
+        let owner = entry.owner_capture.and_then(|capture| capture(scope));
         let id = self.inner.next_event_id.fetch_add(1, Ordering::Relaxed);
         let envelope = EventEnvelope {
             id, correlation_id, scope_id: scope.id(), scope_lineage: scope.lineage(),
-            topic: topic.name(), source: source.into(), timestamp_ms: now_ms(),
+            owner, topic: topic.name(), source: source.into(), timestamp_ms: now_ms(),
             payload: Arc::new(payload),
         };
         let targets = lock_or_recover(&channels.reliable).iter()

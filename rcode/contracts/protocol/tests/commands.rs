@@ -3649,7 +3649,12 @@ fn csv_clear_literal_and_segmented_sources_keep_grammar_slots_distinct() {
     let command = command_spec_with_alternatives("/fallbacks", &[], "select fallback models", vec![
         vec![arg(
             "clear",
-                literal("clear", "Clear fallback model overrides"),
+                literal("clear", "Clear fallback models to an empty list"),
+            CommandArgCardinality::Required,
+        )],
+        vec![arg(
+            "reset",
+            literal("reset", "Copy the current default fallback models"),
             CommandArgCardinality::Required,
         )],
         vec![arg_with_source(
@@ -3676,7 +3681,7 @@ fn csv_clear_literal_and_segmented_sources_keep_grammar_slots_distinct() {
         .iter()
         .find(|candidate| candidate.insert_text == "clear")
         .expect("the clear literal remains available");
-    assert_eq!(clear.description, "Clear fallback model overrides");
+    assert_eq!(clear.description, "Clear fallback models to an empty list");
     assert!(result
         .candidates
         .iter()
@@ -3688,6 +3693,36 @@ fn csv_clear_literal_and_segmented_sources_keep_grammar_slots_distinct() {
         .any(|argument| argument.name == "clear"));
     assert!(parse_command("/fallbacks clear/", &[command.clone()])
         .expect("provider navigation remains the token grammar branch")
+        .arguments
+        .iter()
+        .any(|argument| argument.name == "specs"));
+
+    let input = "/fallbacks re";
+    let result = complete_input_with_catalog(
+        input,
+        input.len(),
+        &[command.clone()],
+        &CommandCompletionContext::default(),
+        &[],
+        &catalog,
+    )
+    .expect("the reset literal remains completable");
+    let reset = result
+        .candidates
+        .iter()
+        .find(|candidate| candidate.insert_text == "reset")
+        .expect("the reset literal is distinct from clear");
+    assert_eq!(
+        reset.description,
+        "Copy the current default fallback models"
+    );
+    assert!(parse_command("/fallbacks reset", &[command.clone()])
+        .expect("reset remains the literal grammar branch")
+        .arguments
+        .iter()
+        .any(|argument| argument.name == "reset"));
+    assert!(parse_command("/fallbacks reset/", &[command.clone()])
+        .expect("provider navigation remains the token grammar branch after reset")
         .arguments
         .iter()
         .any(|argument| argument.name == "specs"));
@@ -4050,7 +4085,7 @@ fn completion_ignores_undescribed_dynamic_collisions_before_deduplication() {
         )],
         vec![arg(
             "target",
-            literal("clear", "Clear fallback model overrides"),
+            literal("clear", "Clear fallback models to an empty list"),
             CommandArgCardinality::Required,
         )],
     ]);
@@ -4070,7 +4105,7 @@ fn completion_ignores_undescribed_dynamic_collisions_before_deduplication() {
     assert_eq!(result.candidates[0].insert_text, "clear");
     assert_eq!(
         result.candidates[0].description,
-        "Clear fallback model overrides"
+        "Clear fallback models to an empty list"
     );
 }
 

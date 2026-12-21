@@ -5,8 +5,8 @@
 use crate::{
     AgentId, ContextMode, DialogMessage, Role, ThinkingDisplay, ToolCallCompletedEvent,
     ToolCallRequest, ToolCallStartedEvent, ToolOutputChunkEvent, ToolPresentation,
-    ToolPresentationMode, TurnDisplayAnchor, TurnId, TurnMetricsView, TURN_DISPLAY_ANCHOR_KEY,
-    THINKING_DISPLAY_KEY,
+    ToolPresentationMode, ToolPresentationStatus, TurnDisplayAnchor, TurnId, TurnMetricsView,
+    TURN_DISPLAY_ANCHOR_KEY, THINKING_DISPLAY_KEY,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -73,7 +73,8 @@ impl SubagentMessage {
     ///
     /// Tool messages carry a typed presentation snapshot projected from their reserved metadata
     /// before any private extras are discarded. Reference projections retain typed child links
-    /// while their canonical bridge content is removed from every display field.
+    /// while a successful canonical bridge body is removed from every display field; a confirmed
+    /// failed reference retains its canonical error diagnostic.
     pub fn from_dialog(message: &DialogMessage) -> Self {
         let thinking = if message.role == Role::Assistant {
             message
@@ -94,7 +95,11 @@ impl SubagentMessage {
             .is_some_and(|presentation| {
                 presentation.mode == ToolPresentationMode::Reference
             });
-        let content = if is_reference {
+        let retains_failed_reference = presentation.as_ref().is_some_and(|presentation| {
+            presentation.mode == ToolPresentationMode::Reference
+                && presentation.status == ToolPresentationStatus::Failed
+        }) && crate::tool_presentation::confirmed_failure_output(message).is_some();
+        let content = if is_reference && !retains_failed_reference {
             String::new()
         } else {
             message.content.clone()

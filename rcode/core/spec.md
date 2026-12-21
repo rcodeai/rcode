@@ -316,6 +316,7 @@ impl HookRegistry {
 ```
 
 - **`CORE-API-06` (`EventBus`)**: Dual-semantic, scope-aware async pub/sub bus keyed by `EventTopic<T>`.
+  - Capture optional typed ownership per `CTR-EVT-01` from the actual publisher before fan-out. Keep this mechanism domain-neutral and preserve existing scope filters, ordering and delivery behavior.
 
 ```rust
 // Spec: CORE-API-06

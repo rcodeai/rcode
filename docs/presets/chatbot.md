@@ -127,7 +127,7 @@ File custody is permitted only when the OS credential backend is confirmed unava
 | `/session rm [id] confirm` | Delete the focused session with `/session rm confirm`, or the exact explicit ID with `/session rm <id> confirm`. The final `confirm` is required and case-sensitive; bare `/session rm` only prints a warning. |
 | `/subagent [<child_agent_id>]` | Inspect children of the focused session without attaching or changing focus. In Plain mode, bare `/subagent` prints a one-shot list and `/subagent <child_agent_id>` prints one view. In TUI, use dynamic completion to select an exact child ID and open the inspector. This CLI-local read is not a daemon command. |
 | `/tools [<execution_id>]` | List root tool presentations of the focused session, or show one execution's private detail. In Plain mode, bare `/tools` prints a one-shot list and `/tools <execution_id>` prints one view. In TUI mode, the result opens locally; local navigation can expand or collapse tool entries and follow child references in the existing scrollable popup without submitting input. This CLI-local read is not a daemon command. |
-| `/model`<br>`/model ls [<provider> \| --all]`<br>`/model refresh [<provider>]`<br>`/model <provider/model:level> [fallbacks...]`<br>`/model fallbacks <list\|clear>`<br>`/model reset` | Inspect focused-session model overrides; browse or explicitly refresh the process-wide catalog; set the primary model and optional ordered fallbacks; change or clear only the fallback list; or reset both overrides to inherit `agent_runtime` defaults (`CLI-API-06`). |
+| `/model`<br>`/model ls [<provider> \| --all]`<br>`/model refresh [<provider>]`<br>`/model <provider/model:level> [fallbacks...]`<br>`/model fallbacks <list\|clear\|reset>`<br>`/model reset` | Inspect focused-session model selections; browse or explicitly refresh the process-wide catalog; set the primary model and optional ordered fallbacks; change, clear, or reset only the fallback list; or reset both selections to the current `agent_runtime` defaults (`CLI-API-06`). |
 | `/inject`<br>`/inject [to <execution_id>]`<br>`/inject [to <execution_id>] list`<br>`/inject [to <execution_id>] pop {user\|system}`<br>`/inject [to <execution_id>] remove <id>`<br>`/inject [to <execution_id>] {user\|system} [--timeout <ms>] <text>` | Manage pending turn injections for the focused live session root by default or an exact live execution within it. Bare or list is a read; enqueue, pop, and remove are actions. Text is one shell-like token: quote whitespace. Timeout is unsigned milliseconds; omitted waits with no deadline and `0` interrupts immediately. |
 | `/retry` | CLI-local no-argument Action, with help in Plain and TUI and interactive completion in TUI only. Retry the latest interrupted request of the focused live session without adding a new user message. Requires an idle live session with an eligible proven interrupted request; never creates or attaches a session, queues behind active work, or fabricates turn events on rejection. A rejected retry reports private feedback and leaves the conversation transcript unchanged; CLI input recall is separate from conversation history. |
 | `/exit`, `/q` | Request a graceful exit; `/q` is an alias for `/exit`. |
@@ -173,11 +173,13 @@ Raw canonical tool output is never inserted into the transcript by a presentatio
 The display modes are:
 
 - `inline`: direct declared detail policy with no collapsible body; a nonempty callback result still renders as a framed Markdown result below the tool.
-- `collapsible`: generic default; header and summary stay visible and canonical detail requires explicit inspection. Failed calls keep their failure visible without showing raw output automatically.
+- `collapsible`: generic default; header and summary stay visible and canonical detail requires explicit inspection. Failed calls keep a bounded single-line failure reason in the summary without showing the full raw output automatically.
 - `stream`: intended for live updates; a provider preview (bounded to 4096 UTF-8 bytes) replaces prior content while running, and the final result is optional Markdown below the tool.
-- `reference`: links to typed child detail without repeating any bridge body. A running reference may carry one latest visible child preview; child detail resolves only through `/subagent`, and a missing detail remains explicitly unavailable.
+- `reference`: links to typed child detail without repeating any bridge body. A running reference may carry one latest visible child preview; child detail resolves only through `/subagent`, and a missing detail remains explicitly unavailable. A failed reference still shows its bounded failure reason even when no child link was established.
 
 Statuses are `running`, `succeeded`, `failed`, `cancelled`, and `outcome_unknown`. `outcome_unknown` is a display-only terminal state for interrupted work whose outcome was not observed; it does not create a raw completion event or metric.
+
+Confirmed failures with a matching error result show a bounded, terminal-safe single-line reason in the summary in every mode, including `reference` and failed references that never established a child link. It appears once in the terminal header or Plain summary even when previews are collapsed or the start was missed; cancellation, unknown outcomes, and missing results do not invent reasons. The full stored error remains in explicit detail and is not duplicated in notifications.
 
 `truncated` marks a bounded canonical detail. The TUI renders a known tool duration as seconds with three decimals and a ` s` suffix, with elapsed time subdued. Live running TUI headers show a one-cell Braille spinner at 100 ms intervals; its timer advances only while at least one running marker is visible, and replay and terminal rows are static.
 
@@ -205,19 +207,19 @@ A running child reference's preview uses only one latest visible activity from t
 
 Previews and framed results honor `show_tool_output` and thinking visibility. `show_tool_output = false` hides live previews and framed results in live and replayed transcripts while keeping concise headers and summaries; explicit `/tools` and `/subagent` inspection remains available.
 
-Plain prints at most one start and one terminal summary per execution. A failed `collapsible` call is not shown automatically and requires explicit inspection.
+Plain prints at most one start and one terminal summary per execution. Failed calls show the confirmed failure reason once in that summary, while failed `collapsible` bodies require explicit inspection.
 
 In the TUI `/tools` result popup, `Tab`/`Shift+Tab` selects list entries and `Enter` inspects; in detail, `Space` toggles expansion, `Left` collapses, and `Right` expands. When child references exist, `Tab`/`Shift+Tab` selects a child and `Enter` follows it; otherwise `Enter` toggles expansion.
 
 `Up`/`Down`, `PageUp`/`PageDown`, `Home`, and `End` scroll the popup, and `Esc` closes it. These actions remain local, do not submit input or change focus, and do not infer tool policy from a tool name.
 
-`/tools` lists the focused session's root tool executions in invocation order, including current live work and settled history. `/tools <execution_id>` shows one private detail, including its canonical `content` body. In Plain mode the result is one-shot text; in the TUI it is shown locally in the result popup.
+`/tools` lists the focused session's root tool executions in invocation order, including current live work and settled history. `/tools <execution_id>` shows one private detail, including its canonical `content` body when present and the full stored error for a confirmed failure. In Plain mode the result is one-shot text; in the TUI it is shown locally in the result popup.
 
 TUI `/tools ` completion offers the focused session's execution IDs with short-ID/title labels and status, mode, and optional-summary descriptions. `Tab` inserts the full exact ID.
 
 `/inject to ` completion lists the focused session's exact live injection targets with short display labels; `Tab` inserts the full `execution_id`.
 
-Both forms are available while the session is busy, do not attach a session or change focus, and do not write to the conversation, model input, or input history. Reference detail points to child inspection (`/subagent <child_agent_id>`) and never exposes the bridge body. Previews and Markdown are sanitized inert data, never executed as markup or terminal commands.
+Both forms are available while the session is busy, do not attach a session or change focus, and do not write to the conversation, model input, or input history. Reference detail points to child inspection (`/subagent <child_agent_id>`) and never exposes canonical bridge body content; a failed reference still exposes its stored error. Previews and Markdown are sanitized inert data, never executed as markup or terminal commands.
 
 ```text
 /tools
@@ -230,15 +232,20 @@ Both forms are available while the session is busy, do not attach a session or c
 
 `/model refresh [<provider>]` is an explicit session-independent action that may contact an enabled provider whose adapter supports discovery. Automatic network discovery defaults are described in [LLM provider configuration](/configuration/llm-providers#model-catalog-and-discovery).
 
-Complete primary and fallback targets require `provider/model:level`; a suffixless target is rejected. `auto` and `default` are aliases for unspecified upstream thinking and canonicalize to `:default`; `:none` is a distinct explicit level.
+Complete primary and fallback targets require `provider/model:level`; a suffixless target is rejected. Built-in levels are `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, and `max`; any other nonempty token without whitespace, control characters, `:`, or `,` is passed through verbatim as a custom level. `auto` and `default` canonicalize to `:default` (unspecified upstream thinking) and are not aliases for `none`.
 
-The global `default_provider` and `default_model` remain separate fields. Catalog rows help find model names but are not a whitelist.
+New sessions copy both selections from the current `agent_runtime` defaults: `default_provider/default_model:default_thinking_level` and `fallback_models`. Existing sessions keep their stored `model` and `model_fallbacks`; reloading configuration changes only future sessions and explicit resets. When an older stored non-live session is missing either reserved key, attach fills only the missing keys from one current configuration snapshot; present values, including an empty `model_fallbacks = ""`, are preserved exactly. Present suffixless or invalid values are rejected without migration or rewriting. Checkpoint capture and restore preparation require both model keys on every live handle; incomplete live model metadata is rejected before apply, with no startup migration or deferred initialization.
+
+`/model reset` copies both current global values (default primary and fallback list) into session metadata atomically from one configuration snapshot. `/model fallbacks reset` copies only the current global fallback list; `/model fallbacks clear` stores a present empty fallback list. `/model <provider/model:level>` with no fallback arguments also stores an empty fallback list. Reset copies current values, so later reloads do not change the session until reset again. Catalog rows help find model names but are not a whitelist.
 
 ```text
 /model ls --all
 /model refresh openai
-/model openai/gpt-4o:high openai/gpt-4o-mini:default
-/model fallbacks openai/gpt-4o:high,openai/gpt-4o-mini:default
+/model openai/gpt-4o:xhigh openai/gpt-4o-mini:minimal
+/model fallbacks openai/gpt-4o-mini:none,openai/gpt-4o:default
+/model fallbacks clear
+/model fallbacks reset
+/model reset
 ```
 
 ### Operation feedback
@@ -368,7 +375,9 @@ The prefix form `/config show agent_runtime.` matches the same verified segment 
 
 ```text
 [agent_runtime]
-default_provider = "openai"  (default: "openai"; apply: next turn; source: file)
+default_provider = "openai"  (default: "openai"; apply: new session; source: file)
+default_model = "gpt-4o-mini"  (default: "gpt-4o-mini"; apply: new session; source: file)
+default_thinking_level = "default"  (default: "default"; apply: new session; source: file)
 max_retries = 3              (default: 2; apply: next turn; source: environment; origin: 2)
 system_prompt = "Review the diff and summarize it."  (default: none; apply: next turn; source: file)
 

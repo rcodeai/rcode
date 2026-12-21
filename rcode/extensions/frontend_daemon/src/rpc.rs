@@ -29,7 +29,7 @@ use rcode_protocol::{
     RegisteredCommand, AgentId, SessionController, SessionCreatedEvent, SessionDeletedEvent,
     SessionId, SessionMetadataUpdatedEvent, SessionModelPatch, SessionStore, StatusBarRegistry,
     StatusBarUpdatedEvent, SubagentCompletedEvent, SubagentSpawnedEvent, ToolCallCompletedEvent,
-    ToolCallStartedEvent, ToolPresentation, TurnCompletedEvent, TurnId,
+    ToolCallStartedEvent, is_root_tool_presentation, ToolPresentation, TurnCompletedEvent, TurnId,
     TurnInjectionUpdatedEvent, TurnStartedEvent, UserInjectionCommittedEvent,
 };
 use serde::de::DeserializeOwned;
@@ -2605,7 +2605,7 @@ async fn handle_bus_event(
         BusEvent::ToolCompleted(event) => (event.id, event.scope_id, event.scope_lineage.to_vec(), EventName::Tool, Some(event.payload.session_id.clone()), json!({"topic":"tool.call.completed","payload":event.payload.as_ref()}), false, false),
         BusEvent::ToolPresentationStarted(event) => {
             let presentation = event.payload.as_ref();
-            if !root_presentation_eligible(presentation)
+            if !is_root_tool_presentation(event.owner.as_ref(), presentation)
                 || !root_turn_presentation_eligible(
                     scope,
                     &presentation.session_id,
@@ -2620,7 +2620,7 @@ async fn handle_bus_event(
         }
         BusEvent::ToolPresentationUpdated(event) => {
             let presentation = event.payload.as_ref();
-            if !root_presentation_eligible(presentation)
+            if !is_root_tool_presentation(event.owner.as_ref(), presentation)
                 || !root_turn_presentation_eligible(
                     scope,
                     &presentation.session_id,
@@ -2635,7 +2635,7 @@ async fn handle_bus_event(
         }
         BusEvent::ToolPresentationCompleted(event) => {
             let presentation = event.payload.as_ref();
-            if !root_presentation_eligible(presentation)
+            if !is_root_tool_presentation(event.owner.as_ref(), presentation)
                 || !root_turn_presentation_eligible(
                     scope,
                     &presentation.session_id,
@@ -2824,20 +2824,11 @@ async fn handle_bus_event(
     }
 }
 
-// Spec: DMN-API-03 / DMN-API-06. Only the session's deterministic root agent identity may
-// deliver root presentation snapshots into a live session stream.
-fn root_presentation_eligible(presentation: &ToolPresentation) -> bool {
-    presentation.is_root
-        && presentation.parent_execution_id.is_none()
-        && !presentation.execution_id.is_empty()
-        && presentation.agent_id
-            == AgentId::new(format!("{}.agent-0", presentation.session_id.0))
-}
-
-// Spec: DMN-API-06 / PROTO-API-13. Root snapshots must also be published from the production
-// root-turn scope tree: root -> session -> root agent -> turn. Child executions fork below
-// that turn and are rejected even when their payload claims root identity. The root check uses
-// the shared scope lineage head so a nested daemon scope remains safe.
+// Spec: DMN-API-06 / PROTO-API-13. Root provenance is verified from the captured publication
+// owner and payload; this fence independently keeps delivery within the current live session's
+// scope lineage and requires the event scope to be the lineage end. It checks lineage
+// containment against the authoritative live session scope and the shared scope lineage head so
+// nested daemon and intermediate wrapper scopes remain safe without positional depth checks.
 async fn root_turn_presentation_eligible(
     scope: &Scope,
     session_id: &SessionId,
@@ -2848,11 +2839,9 @@ async fn root_turn_presentation_eligible(
         return false;
     };
     let scope_lineage = scope.lineage();
-    lineage.len() == 4
-        && scope_lineage.first().copied() == Some(lineage[0])
-        && lineage[1] == live_scope
-        && lineage[3] == event_scope
+    lineage.contains(&live_scope)
         && lineage.last().copied() == Some(event_scope)
+        && scope_lineage.first().copied() == lineage.first().copied()
 }
 
 fn lifecycle_params(session_id: &SessionId, operation_id: Option<&OperationId>) -> Value {
@@ -3130,6 +3119,7 @@ mod tests {
                 correlation_id: None,
                 scope_id: session_scope.id(),
                 scope_lineage: session_scope.lineage(),
+                owner: None,
                 topic: topics::LLM_RESPONSE_COMPLETED.name(),
                 source: "rpc-test".to_string(),
                 timestamp_ms: 0,

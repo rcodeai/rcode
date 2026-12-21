@@ -43,6 +43,8 @@ See [session store recovery and crash durability](/configuration/session-store#r
 
 Restore accepts compatible older checkpoint generations, but they carry no recovery records and cannot make an interrupted request retryable. Missing legacy fields are not inferred as zero measurements or registrations.
 
+Checkpoint capture and restore preparation require both reserved model keys on every live handle. Incomplete or invalid live model metadata is rejected before apply, without changing checkpoint or session data, and startup performs no migration or deferred initialization for live sessions. Stored non-live sessions remain subject to the ordinary attach rules: missing model keys are conditionally initialized on explicit attach, while present suffixless or invalid values are rejected.
+
 Older recovery records without `streaming_timeout_ms` inherit the recorded request timeout; preserved retry links continue authenticating replay provenance, and missing links are not invented.
 
 Memory and fallback checkpoint restore reconstructs stored conversation, child registrations, effective behavioral settings, inbox, and shared artifact state where captured, but cannot prove retry freshness across restart. Input-free retry is rejected as unverified until a new request supplies fresh evidence.

@@ -596,7 +596,7 @@ impl SessionStore for SessionStoreFacade {
     async fn update_session_metadata(
         &self,
         session_id: &SessionId,
-        metadata: BTreeMap<String, String>,
+        metadata: BTreeMap<String, Option<String>>,
     ) -> CoreResult<SessionMeta> {
         self.backend()?.update_session_metadata(session_id, metadata).await
     }
@@ -673,7 +673,7 @@ impl SessionStore for BackendStore {
     async fn update_session_metadata(
         &self,
         session_id: &SessionId,
-        metadata: BTreeMap<String, String>,
+        metadata: BTreeMap<String, Option<String>>,
     ) -> CoreResult<SessionMeta> {
         id::validate_session_id(session_id)?;
         match self {

@@ -1127,22 +1127,21 @@ fn reject_reason_for(record: &AgentRecovery) -> Option<AgentRetryBlockReason> {
     None
 }
 
-async fn reject_retry(
-    lease: &Arc<dyn SessionLease>,
-    session_id: &SessionId,
-    agent_id: &AgentId,
-    record: AgentRecovery,
-    reason: AgentRetryBlockReason,
-) -> CoreResult<AgentRecovery> {
-    let mut blocked = record;
-    blocked.retry.eligible = false;
-    blocked.retry.block_reason = Some(reason);
-    if blocked.phase != AgentRecoveryPhase::Idle && blocked.phase != AgentRecoveryPhase::Terminal {
-        blocked.phase = AgentRecoveryPhase::Idle;
-        blocked.terminal_outcome = None;
+/// Internal retry-consumption failure distinguishing a typed durable rejection from I/O or
+/// validation failures.
+enum RetryConsumeError {
+    Rejected(AgentRetryBlockReason),
+    Failed(CoreError),
+}
+
+impl From<CoreError> for RetryConsumeError {
+    fn from(error: CoreError) -> Self {
+        Self::Failed(error)
     }
-    let _ = store_record(lease, session_id, agent_id, &blocked, true).await;
-    Err(CoreError::Config(format!(
+}
+
+fn retry_rejected_error(reason: AgentRetryBlockReason) -> CoreError {
+    CoreError::Config(format!(
         "agent retry rejected: {}",
         match reason {
             AgentRetryBlockReason::Completed => "completed",
@@ -1154,16 +1153,34 @@ async fn reject_retry(
             AgentRetryBlockReason::UnverifiedFreshness => "unverified freshness",
             AgentRetryBlockReason::Mismatch => "history mismatch",
         }
-    )))
+    ))
+}
+
+async fn reject_retry(
+    lease: &Arc<dyn SessionLease>,
+    session_id: &SessionId,
+    agent_id: &AgentId,
+    record: AgentRecovery,
+    reason: AgentRetryBlockReason,
+) -> Result<AgentRecovery, RetryConsumeError> {
+    let mut blocked = record;
+    blocked.retry.eligible = false;
+    blocked.retry.block_reason = Some(reason);
+    if blocked.phase != AgentRecoveryPhase::Idle && blocked.phase != AgentRecoveryPhase::Terminal {
+        blocked.phase = AgentRecoveryPhase::Idle;
+        blocked.terminal_outcome = None;
+    }
+    let _ = store_record(lease, session_id, agent_id, &blocked, true).await;
+    Err(RetryConsumeError::Rejected(reason))
 }
 
 async fn consume_retry_inner(
     lease: &Arc<dyn SessionLease>,
     session_id: &SessionId,
     agent_id: &AgentId,
-) -> CoreResult<AgentRecovery> {
+) -> Result<AgentRecovery, RetryConsumeError> {
     let Some(record) = load_record(lease, session_id, agent_id).await? else {
-        return Err(recovery_error("missing recovery record for retry"));
+        return Err(recovery_error("missing recovery record for retry").into());
     };
     if let Some(reason) = reject_reason_for(&record) {
         return reject_retry(lease, session_id, agent_id, record, reason).await;
@@ -1250,13 +1267,21 @@ async fn consume_retry_inner(
 }
 
 /// Durably consumes old eligibility before an explicit child retry hook or dispatch.
+///
+/// Returns the typed rejection reason when the durable record blocks the retry; storage and
+/// validation failures remain ordinary errors.
+///
+/// Spec: AGT-API-05, TOOL-API-04
 pub(crate) async fn consume_child_retry(
     lease: &Arc<dyn SessionLease>,
     session_id: &SessionId,
     child_agent_id: &AgentId,
-) -> CoreResult<()> {
-    let _ = consume_retry_inner(lease, session_id, child_agent_id).await?;
-    Ok(())
+) -> CoreResult<Result<(), AgentRetryBlockReason>> {
+    match consume_retry_inner(lease, session_id, child_agent_id).await {
+        Ok(_) => Ok(Ok(())),
+        Err(RetryConsumeError::Rejected(reason)) => Ok(Err(reason)),
+        Err(RetryConsumeError::Failed(error)) => Err(error),
+    }
 }
 
 /// Durably consumes old eligibility before a root retry dispatch and returns the record.
@@ -1265,7 +1290,12 @@ pub(crate) async fn consume_root_retry(
     session_id: &SessionId,
     agent_id: &AgentId,
 ) -> CoreResult<AgentRecovery> {
-    consume_retry_inner(lease, session_id, agent_id).await
+    consume_retry_inner(lease, session_id, agent_id)
+        .await
+        .map_err(|error| match error {
+            RetryConsumeError::Rejected(reason) => retry_rejected_error(reason),
+            RetryConsumeError::Failed(error) => error,
+        })
 }
 
 /// Captures the active parent recovery owner for a child scope, before or after the child's own

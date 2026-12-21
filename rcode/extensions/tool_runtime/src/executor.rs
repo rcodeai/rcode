@@ -718,6 +718,7 @@ impl ToolRuntimeExecutor {
                     caller,
                     &presentation,
                     result.clone(),
+                    status,
                     started,
                     ToolFeedback::Standard,
                 )
@@ -1070,6 +1071,7 @@ impl ToolRuntimeExecutor {
             caller,
             &presentation,
             result.clone(),
+            status,
             started,
             ToolFeedback::Standard,
         )
@@ -1211,6 +1213,7 @@ impl ToolRuntimeExecutor {
             caller,
             presentation,
             result.clone(),
+            status,
             started,
             feedback,
         )
@@ -1249,10 +1252,14 @@ impl ToolRuntimeExecutor {
         caller: &CallerContext,
         presentation: &ToolPresentationHandle,
         result: ToolCallResult,
+        status: ToolPresentationStatus,
         started: Instant,
         feedback: ToolFeedback,
     ) {
         let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let confirmed_reference_failure = status == ToolPresentationStatus::Failed
+            && result.is_error
+            && feedback == ToolFeedback::Standard;
         let completed_event = ToolCallCompletedEvent {
             session_id: caller.session_id.clone(),
             agent_id: caller.agent_id.clone(),
@@ -1265,7 +1272,7 @@ impl ToolRuntimeExecutor {
         presentation_snapshot.preview = None;
         let sanitized: ToolCallCompletedEvent;
         let capture_event = match presentation_snapshot.mode {
-            ToolPresentationMode::Reference => {
+            ToolPresentationMode::Reference if !confirmed_reference_failure => {
                 sanitized = ToolCallCompletedEvent {
                     session_id: completed_event.session_id.clone(),
                     agent_id: completed_event.agent_id.clone(),

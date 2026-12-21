@@ -10,8 +10,9 @@ use common::{
 };
 use rcode_agent_runtime::{create_extension, AgentRuntimeConfig};
 use rcode_core::{
-    CheckpointBackend, CheckpointParticipation, ConfigDocument, CoreError, DeliveryMode,
-    EngineBuilder, EventReceiver, EventTopic, InMemoryCheckpointBackend, Scope, ScopeFilter,
+    CheckpointBackend, CheckpointParticipation, ConfigDocument, ConfigReloadStatus, CoreError,
+    DeliveryMode, EngineBuilder, EventReceiver, EventTopic, InMemoryCheckpointBackend, Scope,
+    ScopeFilter,
 };
 use rcode_protocol::{
     keys, session_metadata_keys, topics, ActivityStatus, AgentId, DialogMessage, ModelFieldPatch, ModelSpec,
@@ -978,7 +979,17 @@ fn stored_meta(session_id: &str) -> SessionMeta {
         directory: None,
         created_at_ms: 7,
         tags: vec!["stored".to_string()],
-        metadata: BTreeMap::from([("origin".to_string(), "other-process".to_string())]),
+        metadata: BTreeMap::from([
+            ("origin".to_string(), "other-process".to_string()),
+            (
+                session_metadata_keys::MODEL.to_string(),
+                "fake/gpt-4o-mini:default".to_string(),
+            ),
+            (
+                session_metadata_keys::MODEL_FALLBACKS.to_string(),
+                String::new(),
+            ),
+        ]),
         extra: serde_json::Map::new(),
     }
 }
@@ -1743,6 +1754,156 @@ async fn live_session_status_reports_typed_snapshots_and_busy_transitions() {
             _ = background_updates.recv() => panic!("duplicate background idle invalidation"),
             _ = tokio::task::yield_now() => {}
         }
+        harness.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn update_session_metadata_patches_mixed_keys_and_resets_model_from_current_defaults() {
+    within(async {
+        let config = AgentRuntimeConfig {
+            default_provider: "initial".to_string(),
+            default_model: "model-a".to_string(),
+            default_thinking_level: "high".to_string(),
+            fallback_models: vec!["fallback/backup-model:low".to_string()],
+            ..AgentRuntimeConfig::default()
+        };
+        let store = MemoryStore::new();
+        let setup_store = Arc::clone(&store);
+        let harness = Harness::start(&config, move |root, _providers, _tools| {
+            root.register_service::<dyn SessionStore>(as_store(setup_store))
+                .expect("register session store");
+        })
+        .await;
+
+        let initial = harness
+            .controller
+            .create_session(
+                common::operation_context(),
+                Some("metadata patch".to_string()),
+                vec!["tag".to_string()],
+                BTreeMap::from([
+                    ("remove_me".to_string(), "gone".to_string()),
+                    ("retain_me".to_string(), "kept".to_string()),
+                ]),
+                None,
+            )
+            .await
+            .expect("create session")
+            .outcome;
+        assert_eq!(
+            initial
+                .metadata
+                .get(session_metadata_keys::MODEL)
+                .map(String::as_str),
+            Some("initial/model-a:high"),
+            "reserved model keys hold the current selection"
+        );
+        assert_eq!(
+            initial
+                .metadata
+                .get(session_metadata_keys::MODEL_FALLBACKS)
+                .map(String::as_str),
+            Some("fallback/backup-model:low")
+        );
+        assert_eq!(
+            initial.metadata.get("remove_me").map(String::as_str),
+            Some("gone")
+        );
+        assert_eq!(
+            initial.metadata.get("retain_me").map(String::as_str),
+            Some("kept")
+        );
+
+        let mut reloaded = config.clone();
+        reloaded.default_provider = "reloaded".to_string();
+        reloaded.default_model = "model-b".to_string();
+        reloaded.default_thinking_level = "minimal".to_string();
+        reloaded.fallback_models = vec!["reloaded-fallback/fallback-b:max".to_string()];
+        let outcome = harness
+            .config_source
+            .propose_reload(&harness.root, config_document(&reloaded))
+            .await
+            .expect("valid defaults reload");
+        assert_eq!(outcome.status, ConfigReloadStatus::Applied);
+        assert_eq!(
+            harness
+                .controller
+                .list_active_sessions()
+                .await
+                .expect("active sessions"),
+            vec![initial.clone()],
+            "active sessions never inherit reloaded defaults"
+        );
+
+        let mut updated_events = harness.subscribe(&topics::SESSION_METADATA_UPDATED);
+        let (operation, operation_id) = common::operation_context_with_id();
+        let patch = BTreeMap::from([
+            (session_metadata_keys::MODEL.to_string(), None),
+            ("remove_me".to_string(), None),
+            ("set_me".to_string(), Some("added".to_string())),
+        ]);
+        let result = harness
+            .controller
+            .update_session_metadata(operation, &initial.session_id, patch)
+            .await
+            .expect("mixed metadata patch");
+        assert_eq!(result.operation_id, operation_id);
+        let mut expected = initial.clone();
+        expected.metadata.insert(
+            session_metadata_keys::MODEL.to_string(),
+            "reloaded/model-b:minimal".to_string(),
+        );
+        expected.metadata.remove("remove_me");
+        expected
+            .metadata
+            .insert("set_me".to_string(), "added".to_string());
+        assert_eq!(result.outcome, expected);
+        assert_eq!(
+            expected
+                .metadata
+                .get(session_metadata_keys::MODEL_FALLBACKS)
+                .map(String::as_str),
+            Some("fallback/backup-model:low"),
+            "omitted model_fallbacks stays unchanged"
+        );
+        assert_eq!(
+            expected.metadata.get("retain_me").map(String::as_str),
+            Some("kept"),
+            "omitted ordinary metadata stays unchanged"
+        );
+        assert_eq!(
+            harness
+                .controller
+                .list_active_sessions()
+                .await
+                .expect("updated live metadata"),
+            vec![expected.clone()]
+        );
+        assert_eq!(
+            store
+                .load_session(&initial.session_id)
+                .await
+                .expect("stored metadata"),
+            expected
+        );
+        let event = updated_events
+            .recv()
+            .await
+            .expect("metadata update event");
+        assert_eq!(event.payload.meta, expected);
+        assert_eq!(event.payload.operation_id, Some(operation_id));
+        let status = harness
+            .controller
+            .read_live_session_status(&initial.session_id, false)
+            .await
+            .expect("live session status")
+            .expect("patched session is live");
+        assert_eq!(
+            status.primary_model,
+            Some(ModelSpec::parse("reloaded/model-b:minimal").expect("reloaded model"))
+        );
         harness.stop().await;
     })
     .await;

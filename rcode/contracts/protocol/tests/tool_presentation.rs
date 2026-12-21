@@ -698,8 +698,11 @@ fn legacy_projection_identity_is_stable_across_pruning_and_keeps_repeated_call_i
         assert_eq!(presentation.references, Vec::new());
         assert!(presentation.execution_id.starts_with("legacy-"));
         assert!(!presentation.execution_id.contains("first body"));
-        assert!(!presentation.summary.contains("body"));
+        if presentation.status != ToolPresentationStatus::Failed {
+            assert!(!presentation.summary.contains("body"));
+        }
     }
+    assert_eq!(history[1].summary, "second body");
     assert_eq!(
         history
             .iter()
@@ -1195,4 +1198,226 @@ fn provider_extra_storage_metadata_is_absent_from_presentation_and_child_wire() 
     let projected_json = serde_json::to_string(&projected).expect("serialize child message");
     assert!(!projected_json.contains("provider_extra"));
     assert!(!projected_json.contains(SENTINEL));
+}
+
+#[test]
+fn failed_reference_projection_keeps_events_body_free_and_pages_stored_error() {
+    let session = session_id();
+    let call = tool_call("call-failed-ref", "spawn_subagent");
+    let owner = ToolPresentationOwner::new(running_root(&call, "exec-failed-ref"));
+    let handle = owner.handle();
+    handle.configure(ToolPresentationHints {
+        mode: ToolPresentationMode::Reference,
+        title: Some("Child".to_string()),
+        summary: Some("spawn".to_string()),
+    });
+    handle.add_child(AgentId::new("child-failed"));
+    let output = "first failure é😀\nsecond\tline";
+    let reason = "first failure é😀 second line";
+    let result = result_for("call-failed-ref", "spawn_subagent", output, true, true);
+    let finished = owner
+        .finish(ToolPresentationStatus::Failed, Some(&result))
+        .expect("failed reference seals");
+    assert_eq!(finished.status, ToolPresentationStatus::Failed);
+    assert_eq!(finished.summary, reason);
+    assert_eq!(finished.content, None, "reference events stay body-free");
+    assert!(finished.truncated);
+    assert_eq!(
+        finished.references,
+        vec![ToolReference::Subagent {
+            child_agent_id: AgentId::new("child-failed"),
+        }]
+    );
+
+    let mut message = DialogMessage::tool_result(&result, 50);
+    finished.write_metadata(&mut message);
+    let metadata = message
+        .extra
+        .get(TOOL_PRESENTATION_KEY)
+        .expect("failed reference metadata");
+    assert_eq!(metadata["summary"], json!(reason));
+    assert!(metadata.get("content").is_none());
+    assert!(metadata.get("error").is_none());
+    let metadata_json = serde_json::to_string(metadata).expect("metadata json");
+    assert_eq!(
+        metadata_json.matches(reason).count(),
+        1,
+        "the bounded reason is not duplicated in metadata"
+    );
+
+    let messages = vec![message.clone()];
+    let summaries = ToolPresentation::history_summaries(&session, &messages);
+    assert_eq!(summaries.len(), 1);
+    assert_eq!(summaries[0].summary, reason);
+    assert_eq!(summaries[0].content, None);
+    assert_eq!(summaries[0].references, finished.references);
+
+    let history = ToolPresentation::history(&session, &messages);
+    assert_eq!(history[0].summary, reason);
+    assert_eq!(history[0].content.as_deref(), Some(output));
+    let page = tool_presentation_page(&history, None, 10).expect("failed reference page");
+    assert_eq!(page.items[0].summary, reason);
+    assert_eq!(page.items[0].content, None);
+    assert_eq!(page.items[0].references, finished.references);
+
+    let full_detail = ToolPresentation::history_detail(
+        &session,
+        &messages,
+        &finished.execution_id,
+        0,
+        TOOL_PRESENTATION_DETAIL_DEFAULT_LIMIT,
+    )
+    .expect("failed reference detail")
+    .expect("failed reference row");
+    assert_eq!(full_detail.presentation.summary, reason);
+    assert_eq!(full_detail.presentation.content.as_deref(), Some(output));
+    assert_eq!(full_detail.next_offset, None);
+
+    let mut offset = 0;
+    let mut paged = String::new();
+    loop {
+        let detail = ToolPresentation::history_detail(
+            &session,
+            &messages,
+            &finished.execution_id,
+            offset,
+            4,
+        )
+        .expect("paged failed reference detail")
+        .expect("failed reference row");
+        paged.push_str(detail.presentation.content.as_deref().unwrap_or_default());
+        match detail.next_offset {
+            Some(next) => {
+                assert!(next > offset);
+                offset = next;
+            }
+            None => break,
+        }
+    }
+    assert_eq!(paged, output);
+
+    let row = history[0].clone();
+    let row_detail = tool_presentation_detail(&row, 0, 4).expect("stored failed reference row detail");
+    assert_eq!(row_detail.presentation.content.as_deref(), Some("firs"));
+    assert_eq!(row_detail.next_offset, Some(4));
+
+    let projected = SubagentMessage::from_dialog(&message);
+    let presentation = projected
+        .presentation
+        .as_ref()
+        .expect("failed reference child presentation");
+    assert_eq!(presentation.summary, reason);
+    assert_eq!(presentation.content.as_deref(), Some(output));
+    assert_eq!(projected.content, output);
+}
+
+#[test]
+fn failed_reference_legacy_status_summary_and_paging_derive_canonical_error() {
+    let session = session_id();
+    let canonical = "canonical legacy-meta error\nsecond line";
+    let reason = "canonical legacy-meta error second line";
+    let result = result_for("call-stale-meta", "spawn_subagent", canonical, true, false);
+    let call = tool_call("call-stale-meta", "spawn_subagent");
+    let mut stale = running_root(&call, "exec-stale-meta");
+    stale.mode = ToolPresentationMode::Reference;
+    stale.status = ToolPresentationStatus::Failed;
+    stale.summary = "failed".to_string();
+    stale.revision = 1;
+    let mut message = DialogMessage::tool_result(&result, 55);
+    stale.write_metadata(&mut message);
+    let metadata = message
+        .extra
+        .get(TOOL_PRESENTATION_KEY)
+        .expect("legacy status-only metadata");
+    assert_eq!(metadata["summary"], json!("failed"));
+    assert!(metadata.get("content").is_none());
+
+    let messages = vec![message];
+    let summaries = ToolPresentation::history_summaries(&session, &messages);
+    assert_eq!(summaries.len(), 1);
+    assert_eq!(summaries[0].mode, ToolPresentationMode::Reference);
+    assert_eq!(summaries[0].status, ToolPresentationStatus::Failed);
+    assert_eq!(summaries[0].summary, reason);
+    assert_eq!(summaries[0].content, None);
+    let detail = ToolPresentation::history_detail(
+        &session,
+        &messages,
+        &stale.execution_id,
+        0,
+        9,
+    )
+    .expect("legacy metadata failed reference detail")
+    .expect("legacy metadata failed reference row");
+    assert_eq!(detail.presentation.summary, reason);
+    assert_eq!(
+        detail.presentation.content.as_deref(),
+        Some("canonical")
+    );
+    assert_eq!(detail.next_offset, Some(9));
+
+    let legacy_output = "legacy boom\nfull detail";
+    let legacy_result = result_for("call-legacy-fail", "write_file", legacy_output, true, false);
+    let legacy_message = DialogMessage::tool_result(&legacy_result, 56);
+    let legacy_messages = vec![legacy_message];
+    let legacy_summaries = ToolPresentation::history_summaries(&session, &legacy_messages);
+    assert_eq!(legacy_summaries.len(), 1);
+    assert_eq!(legacy_summaries[0].status, ToolPresentationStatus::Failed);
+    assert_eq!(legacy_summaries[0].summary, "legacy boom full detail");
+    assert_eq!(legacy_summaries[0].content, None);
+    let legacy_id = legacy_summaries[0].execution_id.clone();
+    let legacy_detail = ToolPresentation::history_detail(
+        &session,
+        &legacy_messages,
+        &legacy_id,
+        0,
+        6,
+    )
+    .expect("legacy failed detail")
+    .expect("legacy failed row");
+    assert_eq!(legacy_detail.presentation.summary, "legacy boom full detail");
+    assert_eq!(legacy_detail.presentation.content.as_deref(), Some("legacy"));
+    assert_eq!(legacy_detail.next_offset, Some(6));
+
+    let unknown = DialogMessage::tool_outcome_unknown("call-unknown".to_string(), 57);
+    let unknown_summaries = ToolPresentation::history_summaries(&session, &[unknown]);
+    assert_eq!(unknown_summaries.len(), 1);
+    assert_eq!(unknown_summaries[0].status, ToolPresentationStatus::OutcomeUnknown);
+    assert_eq!(unknown_summaries[0].summary, "outcome_unknown");
+
+    let no_result_call = tool_call("call-no-result", "read_file");
+    let no_result_owner =
+        ToolPresentationOwner::new(running_root(&no_result_call, "exec-no-result"));
+    let no_result = no_result_owner
+        .finish(ToolPresentationStatus::Failed, None)
+        .expect("missing result seals without inventing a reason");
+    assert_eq!(no_result.summary, "failed");
+    assert_eq!(no_result.content, None);
+
+    let mismatched = result_for("other-call", "read_file", "other error", true, false);
+    let mismatch_call = tool_call("call-mismatch", "read_file");
+    let mismatch_owner =
+        ToolPresentationOwner::new(running_root(&mismatch_call, "exec-mismatch"));
+    let mismatch = mismatch_owner
+        .finish(ToolPresentationStatus::Failed, Some(&mismatched))
+        .expect("mismatched result seals without a reason");
+    assert_eq!(mismatch.summary, "failed");
+    assert_eq!(mismatch.content, None);
+
+    let huge = format!(
+        "{}\n\u{1b}[31mtail",
+        "x".repeat(TOOL_PRESENTATION_LIVE_PREVIEW_MAX_BYTES + 128)
+    );
+    let huge_call = tool_call("call-huge", "read_file");
+    let huge_result = result_for("call-huge", "read_file", &huge, true, false);
+    let huge_owner = ToolPresentationOwner::new(running_root(&huge_call, "exec-huge"));
+    let huge_finished = huge_owner
+        .finish(ToolPresentationStatus::Failed, Some(&huge_result))
+        .expect("huge failure seals");
+    assert!(huge_finished.summary.len() <= TOOL_PRESENTATION_LIVE_PREVIEW_MAX_BYTES);
+    assert!(huge_finished.summary.ends_with('…'));
+    assert!(!huge_finished
+        .summary
+        .chars()
+        .any(|character| character.is_control()));
+    assert!(huge_finished.summary.starts_with("xxxx"));
 }

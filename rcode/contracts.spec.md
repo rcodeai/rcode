@@ -363,11 +363,13 @@ pub enum DeliveryMode {
 pub struct EventTopic<T: Send + Sync + 'static> {
     name: &'static str,
     delivery: DeliveryMode,
+    owner_capture: Option<fn(&Scope) -> Option<EventOwner>>,
     _marker: std::marker::PhantomData<fn() -> T>,
 }
 
 impl<T: Send + Sync + 'static> EventTopic<T> {
     pub const fn name(&self) -> &'static str;
+    pub const fn with_owner_capture(self, capture: fn(&Scope) -> Option<EventOwner>) -> Self;
     pub const fn delivery(&self) -> DeliveryMode;
 }
 
@@ -377,12 +379,15 @@ pub struct EventEnvelope<T: Send + Sync + 'static> {
     pub correlation_id: Option<String>,
     pub scope_id: ScopeId,
     pub scope_lineage: Arc<[ScopeId]>,
+    pub owner: Option<EventOwner>,
     pub topic: &'static str,
     pub source: String,
     pub timestamp_ms: u64,
     pub payload: Arc<T>,
 }
 ```
+
+- **Publish-time ownership**: `EventOwner` is an immutable process-local `Arc<dyn Any + Send + Sync>` snapshot. A canonical topic may opt into a synchronous, side-effect-free projection of the publishing scope. Capture once at publication, share across deliveries and clones, and never retain the scope or serialize the marker. Unmarked topics carry `None`. Reject conflicting capture policies for the same topic; consumers requiring provenance reject missing or mistyped owners.
 
 - **Zero-Subscriber Safety**: Publishing to a topic with zero active subscribers MUST succeed with `Ok(event_id)`, returning the generated event ID assigned to that publication (essential for headless presets without CLI or observability extensions).
 - **Drain-Time Publication Semantics**: Checkpoint drain ordering is extension-owned (`CTR-INV-02`): the bus adds no shutdown admission latch, drain barrier, or delivery confirmation, and no publish/receive API changes. Compliant publishers are ordered before their consumers and join their publication futures before `DrainProducers` returns, so their already-admitted publications and pre-seal queued events are drained without loss. The bus cannot distinguish enqueue time relative to an extension's `DrainObservers` seal: for a non-compliant publisher racing that seal-to-fence window, the event may be routed, drained/captured, or lost, `publish` may still return `Ok`, and no deterministic outcome is promised. Once the receiver's final fence has completed and its run loop is frozen, later publications to it are not routed or dispatched. Zero-subscriber publications still return `Ok(event_id)` during and after the drain window.

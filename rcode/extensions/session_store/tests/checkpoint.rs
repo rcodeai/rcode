@@ -200,7 +200,7 @@ impl SessionController for MockController {
         &self,
         _operation: OperationContext,
         _session_id: &SessionId,
-        _metadata: BTreeMap<String, String>,
+        _metadata: BTreeMap<String, Option<String>>,
     ) -> CoreResult<OperationResult<SessionMeta>> {
         Err(mock_unused())
     }
@@ -2593,8 +2593,10 @@ async fn jsonl_checkpoint_rejects_legacy_model_metadata_without_file_mutation() 
         "rejected JSONL restore preflight is read-only"
     );
 
-    let mut invalid_metadata = meta.metadata.clone();
-    invalid_metadata.insert("model".to_string(), "legacy-provider/legacy-model".to_string());
+    let invalid_metadata = BTreeMap::from([(
+        "model".to_string(),
+        Some("legacy-provider/legacy-model".to_string()),
+    )]);
     let invalid_meta = jsonl
         .harness
         .store

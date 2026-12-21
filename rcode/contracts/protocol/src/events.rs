@@ -2,12 +2,37 @@
 //!
 //! Spec: PROTO-API-03, PROTO-API-12, CTR-EVT-02, CTR-HOOK-02
 
-use crate::{AgentId, DialogMessage, LlmRequest, LlmResponse, Presentation};
+use crate::domain::is_root_agent_context;
+use crate::{keys, AgentId, DialogMessage, LlmRequest, LlmResponse, Presentation};
 use crate::{FinishReason, SessionId, SessionMeta, SubagentResult, SubagentSpec, TokenUsage};
 use crate::{ContextMode, InjectionTarget, ToolCallRequest, ToolCallResult, ToolPresentation, TurnId, TurnMetricsView};
-use rcode_core::{DeliveryMode, EventTopic, HookErrorPolicy, HookKey, ScopeId};
 use crate::{ActivityCompletedEvent, OperationId, OperationMessage, OperationSource};
+use rcode_core::{DeliveryMode, EventOwner, EventTopic, HookErrorPolicy, HookKey, Scope, ScopeId};
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+
+/// Immutable process-local identity captured from the nearest inherited `agent.context` at
+/// publication (`PROTO-API-03`, `CTR-EVT-01`).
+///
+/// The marker stays on the process-local event envelope and is never serialized.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentEventOwner {
+    pub session_id: SessionId,
+    pub agent_id: AgentId,
+    pub is_root: bool,
+}
+
+/// Projects the nearest inherited agent context into an immutable owner without retaining the
+/// full context (`PROTO-API-03`, `CTR-EVT-01`).
+fn capture_agent_event_owner(scope: &Scope) -> Option<EventOwner> {
+    let context = scope.get_inherited(&keys::AGENT_CONTEXT).ok().flatten()?;
+    let is_root = is_root_agent_context(&context);
+    Some(Arc::new(AgentEventOwner {
+        session_id: context.session_id,
+        agent_id: context.agent_id,
+        is_root,
+    }))
+}
 
 // --- Event Payloads ---
 
@@ -513,9 +538,11 @@ pub mod topics {
     pub const SESSION_TURN_SUBMITTED: EventTopic<TurnSubmittedEvent> =
         EventTopic::new("session.turn.submitted", DeliveryMode::Reliable);
     pub const SESSION_TURN_STARTED: EventTopic<TurnStartedEvent> =
-        EventTopic::new("session.turn.started", DeliveryMode::Broadcast);
+        EventTopic::new("session.turn.started", DeliveryMode::Broadcast)
+            .with_owner_capture(capture_agent_event_owner);
     pub const SESSION_TURN_COMPLETED: EventTopic<TurnCompletedEvent> =
-        EventTopic::new("session.turn.completed", DeliveryMode::Reliable);
+        EventTopic::new("session.turn.completed", DeliveryMode::Reliable)
+            .with_owner_capture(capture_agent_event_owner);
     pub const TURN_INJECTION_UPDATED: EventTopic<TurnInjectionUpdatedEvent> =
         EventTopic::new("turn.injection.updated", DeliveryMode::Broadcast);
     pub const TURN_INJECTION_USER_COMMITTED: EventTopic<UserInjectionCommittedEvent> =
@@ -529,21 +556,28 @@ pub mod topics {
     pub const LLM_REQUEST_SENT: EventTopic<LlmRequestSentEvent> =
         EventTopic::new("llm.request.sent", DeliveryMode::Broadcast);
     pub const LLM_RESPONSE_CHUNK: EventTopic<LlmResponseChunkEvent> =
-        EventTopic::new("llm.response.chunk", DeliveryMode::Broadcast);
+        EventTopic::new("llm.response.chunk", DeliveryMode::Broadcast)
+            .with_owner_capture(capture_agent_event_owner);
     pub const LLM_THINKING_CHUNK: EventTopic<LlmThinkingChunkEvent> =
-        EventTopic::new("llm.thinking.chunk", DeliveryMode::Broadcast);
+        EventTopic::new("llm.thinking.chunk", DeliveryMode::Broadcast)
+            .with_owner_capture(capture_agent_event_owner);
     pub const LLM_RESPONSE_COMPLETED: EventTopic<LlmResponseCompletedEvent> =
-        EventTopic::new("llm.response.completed", DeliveryMode::Broadcast);
+        EventTopic::new("llm.response.completed", DeliveryMode::Broadcast)
+            .with_owner_capture(capture_agent_event_owner);
     pub const LLM_ERROR: EventTopic<LlmErrorEvent> =
-        EventTopic::new("llm.error", DeliveryMode::Broadcast);
+        EventTopic::new("llm.error", DeliveryMode::Broadcast)
+            .with_owner_capture(capture_agent_event_owner);
     pub const TOOL_BATCH_REQUESTED: EventTopic<ToolBatchRequestedEvent> =
         EventTopic::new("tool.batch.requested", DeliveryMode::Broadcast);
     pub const TOOL_PRESENTATION_STARTED: EventTopic<ToolPresentation> =
-        EventTopic::new("tool.presentation.started", DeliveryMode::Broadcast);
+        EventTopic::new("tool.presentation.started", DeliveryMode::Broadcast)
+            .with_owner_capture(capture_agent_event_owner);
     pub const TOOL_PRESENTATION_UPDATED: EventTopic<ToolPresentation> =
-        EventTopic::new("tool.presentation.updated", DeliveryMode::Broadcast);
+        EventTopic::new("tool.presentation.updated", DeliveryMode::Broadcast)
+            .with_owner_capture(capture_agent_event_owner);
     pub const TOOL_PRESENTATION_COMPLETED: EventTopic<ToolPresentation> =
-        EventTopic::new("tool.presentation.completed", DeliveryMode::Broadcast);
+        EventTopic::new("tool.presentation.completed", DeliveryMode::Broadcast)
+            .with_owner_capture(capture_agent_event_owner);
     pub const TOOL_CALL_STARTED: EventTopic<ToolCallStartedEvent> =
         EventTopic::new("tool.call.started", DeliveryMode::Broadcast);
     pub const TOOL_CALL_OUTPUT_CHUNK: EventTopic<ToolOutputChunkEvent> =

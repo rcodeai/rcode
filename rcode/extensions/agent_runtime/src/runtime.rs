@@ -24,7 +24,8 @@ use rcode_protocol::{
     keys, session_metadata_keys, ActivityStatus, AgentContextState, AgentId, AgentLaunchKind,
     AgentMailbox, AgentMailboxMessage, AgentRecovery, AgentRetryProvenance, ArtifactStore,
     ChildConversation, ContextMode, DialogMessage, InjectionRequest, InjectionRole, InjectionTarget,
-    LiveSessionStatus, ModelSpec, OperationContext, OperationId, OperationResult, PendingInjection,
+    LiveSessionStatus, ModelFieldPatch, ModelSpec, OperationContext, OperationId,
+    OperationResult, PendingInjection,
     SessionCloseOutcome, SessionClosedEvent, SessionController, SessionCreatedEvent,
     SessionDeleteOutcome, SessionDeleteStatus, SessionDeletedEvent, SessionId, SessionLease,
     SessionMeta, SessionMetadataUpdatedEvent, SessionModelConfig, SessionModelPatch, SessionReplay,
@@ -881,7 +882,7 @@ impl StatusBarItemProvider for RuntimeStatusProvider {
         self.kind.key()
     }
 
-    fn value(&self, scope: &Scope, session_id: Option<&SessionId>) -> Option<String> {
+    fn value(&self, _scope: &Scope, session_id: Option<&SessionId>) -> Option<String> {
         let Some(runtime) = self.runtime.upgrade() else {
             return Some(String::new());
         };
@@ -894,7 +895,7 @@ impl StatusBarItemProvider for RuntimeStatusProvider {
                 }),
             RuntimeStatusKind::Model => session_id
                 .and_then(|id| live_session(&runtime, id))
-                .map_or_else(String::new, |session| model_status(&runtime, scope, &session)),
+                .map_or_else(String::new, |session| model_status(&session)),
             RuntimeStatusKind::Session => session_id
                 .and_then(|id| live_session(&runtime, id))
                 .map_or_else(String::new, |session| status_session_label(&session)),
@@ -1040,24 +1041,125 @@ fn status_session_label(session: &SessionHandle) -> String {
     }
 }
 
-fn model_status(runtime: &RuntimeCore, scope: &Scope, session: &SessionHandle) -> String {
-    {
-        let meta = lock_or_recover(&session.meta);
-        if let Some(raw) = meta.metadata.get(session_metadata_keys::MODEL) {
-            return ModelSpec::parse(raw)
-                .map(|model| model.to_string())
-                .unwrap_or_default();
-        }
-    }
-
-    runtime.read_config_snapshot(&scope.config())
-        .map(|config| ModelSpec {
-            provider: config.default_provider,
-            model: config.default_model,
-            thinking_level: None,
-        })
+fn model_status(session: &SessionHandle) -> String {
+    let meta = lock_or_recover(&session.meta);
+    meta.metadata
+        .get(session_metadata_keys::MODEL)
+        .and_then(|raw| ModelSpec::parse(raw).ok())
         .map(|model| model.to_string())
         .unwrap_or_default()
+}
+
+fn config_fallback_models(config: &AgentRuntimeConfig) -> CoreResult<Vec<ModelSpec>> {
+    config
+        .fallback_models
+        .iter()
+        .map(|fallback| ModelSpec::parse(fallback))
+        .collect()
+}
+
+/// Fills only absent reserved model selections so present values stay exact (`AGT-API-03`).
+fn materialize_missing_session_model(
+    metadata: &mut BTreeMap<String, String>,
+    config: &AgentRuntimeConfig,
+) -> CoreResult<()> {
+    if !metadata.contains_key(session_metadata_keys::MODEL) {
+        metadata.insert(
+            session_metadata_keys::MODEL.to_string(),
+            config.default_primary()?.to_string(),
+        );
+    }
+    if !metadata.contains_key(session_metadata_keys::MODEL_FALLBACKS) {
+        let fallbacks = config_fallback_models(config)?;
+        metadata.insert(
+            session_metadata_keys::MODEL_FALLBACKS.to_string(),
+            ModelSpec::format_list(&fallbacks),
+        );
+    }
+    Ok(())
+}
+
+/// Missing-only conditional migration patch for attach of stored legacy sessions.
+fn conditional_model_migration_patch(
+    metadata: &BTreeMap<String, String>,
+    config: &AgentRuntimeConfig,
+) -> CoreResult<Option<SessionModelPatch>> {
+    let primary_missing = !metadata.contains_key(session_metadata_keys::MODEL);
+    let fallbacks_missing = !metadata.contains_key(session_metadata_keys::MODEL_FALLBACKS);
+    if !primary_missing && !fallbacks_missing {
+        return Ok(None);
+    }
+    let primary = if primary_missing {
+        ModelFieldPatch::SetIfAbsent(config.default_primary()?)
+    } else {
+        ModelFieldPatch::Preserve
+    };
+    let fallbacks = if fallbacks_missing {
+        ModelFieldPatch::SetIfAbsent(config_fallback_models(config)?)
+    } else {
+        ModelFieldPatch::Preserve
+    };
+    Ok(Some(SessionModelPatch { primary, fallbacks }))
+}
+
+/// Resolves controller `Clear` resets to `Set` from one effective config snapshot (`AGT-API-03`).
+fn resolve_model_patch(
+    runtime: &RuntimeCore,
+    patch: SessionModelPatch,
+) -> CoreResult<SessionModelPatch> {
+    let primary_clear = matches!(&patch.primary, ModelFieldPatch::Clear);
+    let fallbacks_clear = matches!(&patch.fallbacks, ModelFieldPatch::Clear);
+    if !primary_clear && !fallbacks_clear {
+        return Ok(patch);
+    }
+    let config = runtime.read_config_snapshot(&runtime.root.config())?;
+    let primary = match patch.primary {
+        ModelFieldPatch::Clear => ModelFieldPatch::Set(config.default_primary()?),
+        other => other,
+    };
+    let fallbacks = match patch.fallbacks {
+        ModelFieldPatch::Clear => ModelFieldPatch::Set(config_fallback_models(&config)?),
+        other => other,
+    };
+    Ok(SessionModelPatch { primary, fallbacks })
+}
+
+fn validate_metadata_patch(patch: &BTreeMap<String, Option<String>>) -> CoreResult<()> {
+    if let Some(Some(raw)) = patch.get(session_metadata_keys::MODEL) {
+        ModelSpec::parse(raw)?;
+    }
+    if let Some(Some(raw)) = patch.get(session_metadata_keys::MODEL_FALLBACKS) {
+        ModelSpec::parse_list(raw)?;
+    }
+    Ok(())
+}
+
+/// Resolves null model-key deletions to current defaults from one effective config snapshot.
+fn resolve_metadata_patch(
+    runtime: &RuntimeCore,
+    mut patch: BTreeMap<String, Option<String>>,
+) -> CoreResult<BTreeMap<String, Option<String>>> {
+    let resets_primary = matches!(patch.get(session_metadata_keys::MODEL), Some(None));
+    let resets_fallbacks =
+        matches!(patch.get(session_metadata_keys::MODEL_FALLBACKS), Some(None));
+    if resets_primary || resets_fallbacks {
+        let config = runtime.read_config_snapshot(&runtime.root.config())?;
+        if resets_primary {
+            patch.insert(
+                session_metadata_keys::MODEL.to_string(),
+                Some(config.default_primary()?.to_string()),
+            );
+        }
+        if resets_fallbacks {
+            let fallbacks = config_fallback_models(&config)?;
+            patch.insert(
+                session_metadata_keys::MODEL_FALLBACKS.to_string(),
+                Some(ModelSpec::format_list(&fallbacks)),
+            );
+        }
+    }
+    validate_metadata_patch(&patch)?;
+    Ok(patch)
 }
 
 fn push_agent_mailbox(
@@ -2822,7 +2924,7 @@ impl RuntimeCore {
         }
         let directory = canonical_session_directory(directory)?;
 
-        let meta = SessionMeta {
+        let mut meta = SessionMeta {
             session_id: session_id.clone(),
             title,
             directory: Some(directory),
@@ -2832,6 +2934,7 @@ impl RuntimeCore {
             extra: serde_json::Map::new(),
         };
         SessionModelConfig::from_metadata(&meta.metadata)?;
+        materialize_missing_session_model(&mut meta.metadata, &config)?;
         let store = self.resolve_store();
         store.create_session(meta.clone()).await?;
         let (handle, queue_rx) = self.build_live_handle(meta.clone(), store, &config);
@@ -2885,9 +2988,14 @@ impl RuntimeCore {
 
         let config = self.read_config_snapshot(&self.root.config())?;
         let store = self.resolve_store();
-        let meta = store.load_session(session_id).await?;
+        let mut meta = store.load_session(session_id).await?;
         // Spec: AGT-API-03, PROTO-API-01
         SessionModelConfig::from_metadata(&meta.metadata)?;
+        if let Some(patch) = conditional_model_migration_patch(&meta.metadata, &config)? {
+            let outcome = store.patch_session_model(session_id, patch).await?;
+            SessionModelConfig::from_metadata(&outcome.meta.metadata)?;
+            meta = outcome.meta;
+        }
         let (handle, queue_rx) = self.build_live_handle(meta, store, &config);
         {
             let deleting = lock_or_recover(&self.deleting_sessions);
@@ -4704,12 +4812,12 @@ impl SessionController for RuntimeCore {
         }
     }
 
-    /// Replaces a live session's metadata and updates all runtime views of it.
+    /// Applies a key-level metadata patch to a live session and updates all runtime views of it.
     async fn update_session_metadata(
         &self,
         operation: OperationContext,
         session_id: &SessionId,
-        metadata: BTreeMap<String, String>,
+        metadata: BTreeMap<String, Option<String>>,
     ) -> CoreResult<OperationResult<SessionMeta>> {
         let _admission = self.admit_lifecycle()?;
         let operation_id = operation.operation_id().clone();
@@ -4726,11 +4834,11 @@ impl SessionController for RuntimeCore {
                 .cloned()
                 .ok_or_else(|| CoreError::Config(format!("unknown session: {}", session_id.0)))?;
             owner_scope = handle.scope.clone();
-            SessionModelConfig::from_metadata(&metadata)?;
+            let resolved = resolve_metadata_patch(self, metadata)?;
             let previous = handle.meta();
             let updated = handle
                 .store
-                .update_session_metadata(session_id, metadata)
+                .update_session_metadata(session_id, resolved)
                 .await?;
             changed = previous.metadata != updated.metadata;
             *lock_or_recover(&handle.meta) = updated.clone();
@@ -4792,32 +4900,15 @@ impl SessionController for RuntimeCore {
         let Some(handle) = live_session(self, session_id) else {
             return Ok(None);
         };
-        let (title, created_at_ms, session_model) = {
+        let (title, created_at_ms, primary_model) = {
             let meta = lock_or_recover(&handle.meta);
             (
                 meta.title.clone(),
                 meta.created_at_ms,
-                SessionModelConfig::from_metadata(&meta.metadata).ok(),
+                meta.metadata
+                    .get(session_metadata_keys::MODEL)
+                    .and_then(|raw| ModelSpec::parse(raw).ok()),
             )
-        };
-        let primary_model = match session_model {
-            Some(session_model) => match session_model.primary {
-                Some(primary) => Some(primary),
-                None => self
-                    .read_config_snapshot(&self.root.config())
-                    .ok()
-                    .and_then(|config| {
-                    let configured = ModelSpec {
-                        provider: config.default_provider,
-                        model: config.default_model,
-                        thinking_level: None,
-                    };
-                    ModelSpec::parse(&configured.to_string())
-                        .ok()
-                        .filter(|parsed| parsed == &configured)
-                }),
-            },
-            None => None,
         };
         let busy = lock_or_recover(&handle.activity).is_busy();
         let turn_active = lock_or_recover(&handle.active_turn).is_some();
@@ -4909,9 +5000,10 @@ impl SessionController for RuntimeCore {
                 let _ = slot.set(handle.scope.clone());
             }
 
+            let resolved_patch = resolve_model_patch(self, patch)?;
             let outcome = handle
                 .store
-                .patch_session_model(session_id, patch)
+                .patch_session_model(session_id, resolved_patch)
                 .await?;
             changed = outcome.changed;
             *lock_or_recover(&handle.meta) = outcome.meta.clone();
@@ -9415,7 +9507,7 @@ impl SessionController for RuntimeServiceBinding {
         &self,
         operation: OperationContext,
         session_id: &SessionId,
-        metadata: BTreeMap<String, String>,
+        metadata: BTreeMap<String, Option<String>>,
     ) -> CoreResult<OperationResult<SessionMeta>> {
         let runtime = self.upgrade_runtime()?;
         runtime

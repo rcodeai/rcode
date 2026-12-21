@@ -2,12 +2,13 @@
 //!
 //! Spec: PROTO-API-13
 
+use crate::domain::root_agent_id;
 use crate::{
-    AgentId, DialogMessage, Role, SessionId, Tool, ToolCallRequest, ToolCallResult, ToolRegistry,
-    TurnId, TurnInterval, TOOL_RESULT_IS_ERROR_KEY, TOOL_RESULT_OUTCOME_KEY,
-    TOOL_RESULT_OUTCOME_UNKNOWN,
+    AgentEventOwner, AgentId, DialogMessage, Role, SessionId, Tool, ToolCallRequest,
+    ToolCallResult, ToolRegistry, TurnId, TurnInterval, TOOL_RESULT_IS_ERROR_KEY,
+    TOOL_RESULT_OUTCOME_KEY, TOOL_RESULT_OUTCOME_UNKNOWN,
 };
-use rcode_core::{CoreError, CoreResult};
+use rcode_core::{CoreError, CoreResult, EventOwner};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -36,6 +37,7 @@ pub const TOOL_PRESENTATION_PROVIDER_EXTRA_MAX_BYTES: usize = 16 * 1024;
 /// Maximum UTF-8 byte length of one rendered result Markdown frame including its marker.
 pub const TOOL_PRESENTATION_RESULT_MARKDOWN_MAX_BYTES: usize = 64 * 1024;
 const TOOL_PRESENTATION_RESULT_TRUNCATION_MARKER: &str = "\n\n[truncated]";
+const TOOL_PRESENTATION_FAILURE_SUMMARY_MAX_BYTES: usize = TOOL_PRESENTATION_LIVE_PREVIEW_MAX_BYTES;
 
 /// How a frontend should display the projected tool invocation.
 ///
@@ -256,9 +258,12 @@ impl ToolPresentation {
     /// Projects ordered tool-result messages into display snapshots.
     ///
     /// Valid version-1 metadata supplies the stored snapshot and the canonical message supplies
-    /// the full body except for `reference` mode. Missing, unknown, or invalid metadata falls back
-    /// to a generic projection whose identity is derived from the validated message view rather
-    /// than a bare position. Result text is never parsed to infer a name, status, or reference.
+    /// the full body except for a successful `reference` mode; a confirmed failed reference
+    /// restores its canonical error. Confirmed failures always derive a bounded terminal-safe
+    /// summary reason from the canonical error, including legacy status-only summaries. Missing,
+    /// unknown, or invalid metadata falls back to a generic projection whose identity is derived
+    /// from the validated message view rather than a bare position. Result text is never parsed
+    /// to infer a name, status, or reference.
     /// This full-body form is retained for ordered replay; summary and detail reads use
     /// [`ToolPresentation::history_summaries`] and [`ToolPresentation::history_detail`].
     ///
@@ -352,7 +357,8 @@ impl ToolPresentation {
     /// The matching row is selected by stable execution identity, its summary fields are built
     /// without copying the canonical body, and only the requested slice is placed on the
     /// returned presentation. Missing IDs return `Ok(None)`; invalid limits and offsets return
-    /// errors. Reference presentations never expose a canonical bridge body.
+    /// errors. Reference presentations never expose a successful canonical bridge body; a
+    /// confirmed failed reference exposes its stored canonical error through the same paging.
     ///
     /// Spec: PROTO-API-13
     pub fn history_detail(
@@ -372,7 +378,9 @@ impl ToolPresentation {
                 metadata_presentation(Some(session_id), message, false)
             {
                 if presentation.execution_id == execution_id {
-                    let content = if presentation.mode == ToolPresentationMode::Reference {
+                    let content = if presentation.mode == ToolPresentationMode::Reference
+                        && presentation_failure_output(&presentation, message).is_none()
+                    {
                         None
                     } else {
                         Some(message.content.as_str())
@@ -895,6 +903,16 @@ impl ToolPresentationOwner {
                 result.call_id == inner.presentation.call_id
                     && result.name == inner.presentation.name
             });
+            let failure_summary = match result {
+                Some(result)
+                    if status == ToolPresentationStatus::Failed
+                        && matches_result
+                        && result.is_error =>
+                {
+                    failure_summary_reason(&result.output)
+                }
+                _ => None,
+            };
             let pre_render_eligible = status != ToolPresentationStatus::OutcomeUnknown
                 && matches_result
                 && mode != ToolPresentationMode::Reference
@@ -910,7 +928,9 @@ impl ToolPresentationOwner {
                 u64::try_from(inner.started.elapsed().as_millis()).unwrap_or(u64::MAX);
             let mut staged = inner.presentation.clone();
             staged.status = status;
-            if inner.summary_override.is_none() {
+            if let Some(reason) = failure_summary {
+                staged.summary = reason;
+            } else if inner.summary_override.is_none() {
                 staged.summary = status.label().to_string();
             }
             match result {
@@ -1007,6 +1027,29 @@ impl Deref for ToolPresentationOwner {
     }
 }
 
+/// Returns whether a live snapshot carries captured root ownership matching the session's
+/// deterministic root agent and a valid root presentation identity.
+///
+/// Missing or mistyped owners, child owners and spoofed payload claims are rejected. The check is
+/// process-local and never changes wire or replay data.
+///
+/// Spec: PROTO-API-13
+pub fn is_root_tool_presentation(
+    owner: Option<&EventOwner>,
+    presentation: &ToolPresentation,
+) -> bool {
+    let Some(owner) = owner.and_then(|owner| owner.downcast_ref::<AgentEventOwner>()) else {
+        return false;
+    };
+    owner.is_root
+        && owner.session_id == presentation.session_id
+        && owner.agent_id == presentation.agent_id
+        && presentation.agent_id == root_agent_id(&presentation.session_id)
+        && presentation.is_root
+        && presentation.parent_execution_id.is_none()
+        && !presentation.execution_id.is_empty()
+}
+
 /// One ordered page of tool-presentation snapshots.
 ///
 /// Spec: PROTO-API-13
@@ -1074,8 +1117,9 @@ pub fn tool_presentation_page(
 /// Pure UTF-8 byte-range projection of one presentation's content.
 ///
 /// Byte offsets must fall on UTF-8 code-point boundaries and limits must be in `1..=16384`.
-/// Reference presentations never expose a canonical bridge body, and a body whose first code
-/// point cannot fit in the requested byte limit is rejected rather than split or stalled.
+/// Reference presentations never expose a successful canonical bridge body; a confirmed failed
+/// reference exposes its stored canonical error. A body whose first code point cannot fit in the
+/// requested byte limit is rejected rather than split or stalled.
 /// Only the requested slice is cloned into the returned presentation.
 ///
 /// Spec: PROTO-API-13
@@ -1084,7 +1128,9 @@ pub fn tool_presentation_detail(
     offset: usize,
     limit: usize,
 ) -> CoreResult<ToolPresentationDetail> {
-    let content = if row.mode == ToolPresentationMode::Reference {
+    let content = if row.mode == ToolPresentationMode::Reference
+        && row.status != ToolPresentationStatus::Failed
+    {
         None
     } else {
         row.content.as_deref()
@@ -1738,7 +1784,13 @@ fn metadata_details(
     if !presentation.is_valid_linkage() {
         return None;
     }
-    if include_body && presentation.mode != ToolPresentationMode::Reference {
+    let failure_output = presentation_failure_output(&presentation, message);
+    if let Some(reason) = failure_output.and_then(failure_summary_reason) {
+        presentation.summary = reason;
+    }
+    if include_body
+        && (presentation.mode != ToolPresentationMode::Reference || failure_output.is_some())
+    {
         presentation.content = Some(message.content.clone());
     }
     Some(DecodedMetadata { presentation })
@@ -1780,6 +1832,13 @@ fn legacy_presentation(
         format!("legacy-{identity:016x}-{}", occurrence.saturating_add(1))
     };
     let status = legacy_status(message);
+    let summary = if status == ToolPresentationStatus::Failed {
+        confirmed_failure_output(message)
+            .and_then(failure_summary_reason)
+            .unwrap_or_else(|| status.label().to_string())
+    } else {
+        status.label().to_string()
+    };
     ToolPresentation {
         session_id: session_id.clone(),
         agent_id: AgentId::new("legacy"),
@@ -1788,7 +1847,7 @@ fn legacy_presentation(
         call_id: message.tool_call_id.clone().unwrap_or_default(),
         name: "tool".to_string(),
         title: "tool".to_string(),
-        summary: status.label().to_string(),
+        summary,
         is_root: true,
         truncated: false,
         revision: 0,
@@ -1824,6 +1883,62 @@ fn legacy_status(message: &DialogMessage) -> ToolPresentationStatus {
     } else {
         ToolPresentationStatus::Succeeded
     }
+}
+
+/// Returns the canonical output of a persisted message only when it is a confirmed error result.
+pub(crate) fn confirmed_failure_output(message: &DialogMessage) -> Option<&str> {
+    if message.role != Role::Tool
+        || message
+            .extra
+            .get(TOOL_RESULT_OUTCOME_KEY)
+            .and_then(Value::as_str)
+            == Some(TOOL_RESULT_OUTCOME_UNKNOWN)
+        || !matches!(
+            message.extra.get(TOOL_RESULT_IS_ERROR_KEY),
+            Some(Value::Bool(true))
+        )
+    {
+        return None;
+    }
+    Some(message.content.as_str())
+}
+
+fn presentation_failure_output<'a>(
+    presentation: &ToolPresentation,
+    message: &'a DialogMessage,
+) -> Option<&'a str> {
+    if presentation.status != ToolPresentationStatus::Failed {
+        return None;
+    }
+    confirmed_failure_output(message)
+}
+
+fn failure_summary_reason(output: &str) -> Option<String> {
+    let mut reason = String::new();
+    let mut pending_space = false;
+    for character in output.chars() {
+        if character.is_control() || character.is_whitespace() {
+            pending_space = !reason.is_empty();
+        } else {
+            if pending_space {
+                reason.push(' ');
+                pending_space = false;
+            }
+            reason.push(character);
+        }
+    }
+    if reason.is_empty() {
+        return None;
+    }
+    if reason.len() > TOOL_PRESENTATION_FAILURE_SUMMARY_MAX_BYTES {
+        let budget = TOOL_PRESENTATION_FAILURE_SUMMARY_MAX_BYTES.saturating_sub('…'.len_utf8());
+        truncate_utf8_prefix(&mut reason, budget);
+        while reason.ends_with(' ') {
+            reason.pop();
+        }
+        reason.push('…');
+    }
+    Some(reason)
 }
 
 #[cfg(test)]

@@ -22,7 +22,8 @@ use rcode_protocol::{
     LlmRequest, LlmResponse, LlmStreamEvent, ModelFieldPatch, ModelSpec, OperationContext,
     OperationId, OperationIdIssuer, OperationSource, PluginProviderOwner, PromptCacheCandidate,
     PromptCacheContext, PromptCacheStreamCandidate, ProviderRegistry, SessionController, SessionId,
-    SessionMeta, SessionModelPatch, SessionPromptCache, SessionStore, StoreDeleteOutcome,
+    SessionMeta, SessionModelConfig, SessionModelPatch, SessionPromptCache, SessionStore,
+    StoreDeleteOutcome,
     StoreModelPatchOutcome, SubagentResume, SubagentSpawner, ToolCallRequest, ToolCallResult,
     ToolExecutor, ToolRegistry, TokenUsage, TurnId, TurnMetricsRecord, TurnMetricsSummary,
     TurnMetricsTotals, TurnSubmittedEvent,
@@ -1059,6 +1060,53 @@ impl SessionStore for MemoryStore {
             Err(missing_session(session_id))
         }
     }
+    async fn update_session_metadata(
+        &self,
+        session_id: &SessionId,
+        metadata: BTreeMap<String, Option<String>>,
+    ) -> CoreResult<SessionMeta> {
+        let lock = self
+            .inner
+            .locks
+            .lock()
+            .unwrap()
+            .get(session_id)
+            .cloned()
+            .ok_or_else(|| missing_session(session_id))?;
+        let permit = self.acquire_internal(&lock).await?;
+        let current = self
+            .inner
+            .locks
+            .lock()
+            .unwrap()
+            .get(session_id)
+            .map_or(false, |current| Arc::ptr_eq(current, &lock));
+        if !current {
+            self.release_internal(permit);
+            return Err(missing_session(session_id));
+        }
+
+        let mut sessions = self.inner.sessions.lock().unwrap();
+        let Some(meta) = sessions.get_mut(session_id) else {
+            drop(sessions);
+            self.release_internal(permit);
+            return Err(missing_session(session_id));
+        };
+        for (key, value) in metadata {
+            match value {
+                Some(value) => {
+                    meta.metadata.insert(key, value);
+                }
+                None => {
+                    meta.metadata.remove(&key);
+                }
+            }
+        }
+        let meta = meta.clone();
+        drop(sessions);
+        self.release_internal(permit);
+        Ok(meta)
+    }
     async fn patch_session_model(
         &self,
         session_id: &SessionId,
@@ -1091,6 +1139,15 @@ impl SessionStore for MemoryStore {
             self.release_internal(permit);
             return Err(missing_session(session_id));
         };
+        let requires_validation = matches!(&patch.primary, ModelFieldPatch::SetIfAbsent(_))
+            || matches!(&patch.fallbacks, ModelFieldPatch::SetIfAbsent(_));
+        if requires_validation {
+            if let Err(error) = SessionModelConfig::from_metadata(&meta.metadata) {
+                drop(sessions);
+                self.release_internal(permit);
+                return Err(error);
+            }
+        }
         let mut changed = false;
         match patch.primary {
             ModelFieldPatch::Preserve => {}
@@ -1098,10 +1155,22 @@ impl SessionStore for MemoryStore {
                 changed |= meta.metadata.remove(session_metadata_keys::MODEL).is_some();
             }
             ModelFieldPatch::Set(model) => {
-                let value = model.to_string();
-                if meta.metadata.get(session_metadata_keys::MODEL) != Some(&value) {
+                let matches = meta
+                    .metadata
+                    .get(session_metadata_keys::MODEL)
+                    .map_or(false, |raw| {
+                        ModelSpec::parse(raw).map_or(false, |current| current == model)
+                    });
+                if !matches {
                     meta.metadata
-                        .insert(session_metadata_keys::MODEL.to_string(), value);
+                        .insert(session_metadata_keys::MODEL.to_string(), model.to_string());
+                    changed = true;
+                }
+            }
+            ModelFieldPatch::SetIfAbsent(model) => {
+                if !meta.metadata.contains_key(session_metadata_keys::MODEL) {
+                    meta.metadata
+                        .insert(session_metadata_keys::MODEL.to_string(), model.to_string());
                     changed = true;
                 }
             }
@@ -1114,22 +1183,26 @@ impl SessionStore for MemoryStore {
                     .remove(session_metadata_keys::MODEL_FALLBACKS)
                     .is_some();
             }
-            ModelFieldPatch::Set(fallbacks) if fallbacks.is_empty() => {
-                changed |= meta
-                    .metadata
-                    .remove(session_metadata_keys::MODEL_FALLBACKS)
-                    .is_some();
-            }
             ModelFieldPatch::Set(fallbacks) => {
-                let value = ModelSpec::format_list(&fallbacks);
-                if meta
+                let matches = meta
                     .metadata
                     .get(session_metadata_keys::MODEL_FALLBACKS)
-                    != Some(&value)
-                {
+                    .map_or(false, |raw| {
+                        ModelSpec::parse_list(raw).map_or(false, |current| current == fallbacks)
+                    });
+                if !matches {
                     meta.metadata.insert(
                         session_metadata_keys::MODEL_FALLBACKS.to_string(),
-                        value,
+                        ModelSpec::format_list(&fallbacks),
+                    );
+                    changed = true;
+                }
+            }
+            ModelFieldPatch::SetIfAbsent(fallbacks) => {
+                if !meta.metadata.contains_key(session_metadata_keys::MODEL_FALLBACKS) {
+                    meta.metadata.insert(
+                        session_metadata_keys::MODEL_FALLBACKS.to_string(),
+                        ModelSpec::format_list(&fallbacks),
                     );
                     changed = true;
                 }

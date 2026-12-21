@@ -2497,3 +2497,420 @@ async fn provider_callback_renders_restored_history_detail_and_child_inspection(
     })
     .await;
 }
+
+struct PresentedFailedResumeExecutor;
+
+fn resume_status_label(status: TurnCompletionStatus) -> &'static str {
+    match status {
+        TurnCompletionStatus::Completed => "completed",
+        TurnCompletionStatus::ShortCircuited => "short_circuited",
+        TurnCompletionStatus::Cancelled => "cancelled",
+        TurnCompletionStatus::Failed => "failed",
+        TurnCompletionStatus::MaxIterationsReached => "max_iterations_reached",
+    }
+}
+
+#[async_trait]
+impl ToolExecutor for PresentedFailedResumeExecutor {
+    async fn execute_batch(
+        &self,
+        _scope: &Scope,
+        _batch_id: String,
+        _calls: Vec<ToolCallRequest>,
+    ) -> CoreResult<Vec<ToolCallResult>> {
+        Err(CoreError::Config(
+            "resume presentation executor requires presented dispatch".to_string(),
+        ))
+    }
+
+    async fn execute_batch_presented(
+        &self,
+        scope: &Scope,
+        _batch_id: String,
+        calls: Vec<ToolCallRequest>,
+        presentations: Vec<ToolPresentationHandle>,
+    ) -> CoreResult<Vec<ToolCallResult>> {
+        let spawner = scope.require_service::<dyn SubagentSpawner>()?;
+        let mut results = Vec::with_capacity(calls.len());
+        for (call, presentation) in calls.into_iter().zip(presentations) {
+            presentation.configure(ToolPresentationHints {
+                mode: ToolPresentationMode::Reference,
+                title: None,
+                summary: None,
+            });
+            let agent_id = call
+                .arguments
+                .get("agent_id")
+                .and_then(|value| value.as_str())
+                .unwrap_or_default()
+                .to_string();
+            let task = call
+                .arguments
+                .get("task")
+                .and_then(|value| value.as_str())
+                .map(str::to_string);
+            let resume = SubagentResume {
+                agent_id: AgentId::new(agent_id),
+                task,
+                allow_builtin: false,
+                allow_custom: false,
+            };
+            let result = match spawner
+                .resume_subagent_presented(scope, None, resume, presentation.clone())
+                .await
+            {
+                Ok(child) => {
+                    presentation.add_child(child.child_agent_id.clone());
+                    ToolCallResult {
+                        call_id: call.id,
+                        name: call.name,
+                        output: format!(
+                            "child agent id: {}\nsubagent status: {}\n{}",
+                            child.child_agent_id.0,
+                            resume_status_label(child.status),
+                            child.output
+                        ),
+                        is_error: false,
+                        truncated: false,
+                    }
+                }
+                Err(error) => ToolCallResult {
+                    call_id: call.id,
+                    name: call.name,
+                    output: error.to_string(),
+                    is_error: true,
+                    truncated: false,
+                },
+            };
+            results.push(result);
+        }
+        Ok(results)
+    }
+}
+
+#[tokio::test]
+async fn failed_reference_resume_diagnostic_survives_settlement_and_replay() {
+    within(async {
+        let config = AgentRuntimeConfig {
+            default_provider: "fake".to_string(),
+            stream_responses: false,
+            ..AgentRuntimeConfig::default()
+        };
+        let existing_child = AgentId::new("existing-child");
+        let mistyped_id = "existing-child-typo".to_string();
+        let responder: Respond = Arc::new(|scope: Scope, request: LlmRequest, _index: usize| {
+            Box::pin(async move {
+                let context = agent_context(&scope);
+                if context.depth > 0 {
+                    return Ok(common::text_response("child resumed done"));
+                }
+                match request.messages.last() {
+                    Some(message) if message.role == Role::Tool => {
+                        Ok(common::text_response("parent ack"))
+                    }
+                    Some(message) if message.content == "resume-wrong" => {
+                        Ok(common::tool_response(
+                            "issue mistyped resume",
+                            vec![common::tool_call(
+                                "resume-wrong-1",
+                                "resume_subagent",
+                                &[
+                                    ("agent_id", serde_json::json!("existing-child-typo")),
+                                    ("task", serde_json::json!("continue wrong")),
+                                ],
+                            )],
+                        ))
+                    }
+                    Some(message) if message.content == "resume-right" => {
+                        Ok(common::tool_response(
+                            "issue correct resume",
+                            vec![common::tool_call(
+                                "resume-right-1",
+                                "resume_subagent",
+                                &[
+                                    ("agent_id", serde_json::json!("existing-child")),
+                                    ("task", serde_json::json!("continue right")),
+                                ],
+                            )],
+                        ))
+                    }
+                    _ => Ok(common::text_response("unexpected parent input")),
+                }
+            })
+        });
+        let store = MemoryStore::new();
+        let provider = FakeProvider::new("fake", Arc::clone(&responder));
+        let executor = Arc::new(PresentedFailedResumeExecutor);
+        let harness = Harness::start(&config, {
+            let provider = Arc::clone(&provider);
+            let store = Arc::clone(&store);
+            let executor = Arc::clone(&executor);
+            move |root, providers, _tools| {
+                providers.declare_provider(as_provider(provider));
+                root.register_service::<dyn SessionStore>(as_store(store))
+                    .unwrap();
+                let executor: Arc<dyn ToolExecutor> = executor;
+                root.register_service::<dyn ToolExecutor>(executor).unwrap();
+            }
+        })
+        .await;
+        let session = harness.create_session().await;
+        let root_agent = AgentId::new(format!("{}.agent-0", session.session_id.0));
+        store.seed_child_conversation(
+            &session.session_id,
+            ChildConversation {
+                child_agent_id: existing_child.clone(),
+                parent_agent_id: root_agent.clone(),
+                role: None,
+                title: Some("Original child".to_string()),
+                context_mode: ContextMode::Isolated,
+                created_at: Some(1),
+                resumed_at: None,
+            },
+        );
+        store.seed_direct_child_recovery(
+            &session.session_id,
+            &existing_child,
+            &root_agent,
+            None,
+            ContextMode::Isolated,
+        );
+        let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+        let mut presentations = harness.subscribe(&topics::TOOL_PRESENTATION_COMPLETED);
+        harness
+            .submit(&session.session_id, "failed-resume-turn", "resume-wrong")
+            .await;
+        let done = Harness::next_completion(
+            &mut completed,
+            &TurnId::new("failed-resume-turn"),
+        )
+        .await;
+        assert_eq!(done.status, TurnCompletionStatus::Completed);
+
+        let terminal = ready_payloads(&mut presentations);
+        let failed = terminal
+            .iter()
+            .find(|presentation| presentation.call_id == "resume-wrong-1")
+            .expect("failed reference terminal event");
+        assert_eq!(failed.mode, ToolPresentationMode::Reference);
+        assert_eq!(failed.status, ToolPresentationStatus::Failed);
+        assert!(!failed.summary.trim().is_empty());
+        assert_ne!(failed.summary, "failed");
+        assert!(!failed.summary.chars().any(|character| character.is_control()));
+        assert!(
+            failed.summary.contains(mistyped_id.as_str()),
+            "terminal reason must identify the supplied child ID: {:?}",
+            failed.summary
+        );
+        assert!(failed.content.is_none(), "failed reference events stay body-free");
+        assert!(failed.references.is_empty(), "failed lookup has no typed child link");
+        let terminal_summary = failed.summary.clone();
+        let failed_execution_id = failed.execution_id.clone();
+
+        let stored = store.messages(&session.session_id, &root_agent);
+        let failed_message = stored
+            .iter()
+            .find(|message| {
+                message.role == Role::Tool
+                    && message.tool_call_id.as_deref() == Some("resume-wrong-1")
+            })
+            .expect("failed resume message persisted");
+        let error_output = failed_message.content.clone();
+        assert!(error_output.contains(mistyped_id.as_str()), "{error_output}");
+        assert!(
+            error_output.to_ascii_lowercase().contains("session"),
+            "diagnostic must report the lookup scope: {error_output}"
+        );
+        let metadata = failed_message
+            .extra
+            .get(TOOL_PRESENTATION_KEY)
+            .expect("presentation metadata persisted");
+        assert_eq!(
+            metadata.get("summary").and_then(serde_json::Value::as_str),
+            Some(terminal_summary.as_str())
+        );
+        assert!(metadata.get("content").is_none());
+        assert!(metadata.get("output").is_none());
+        assert!(metadata.get("error").is_none());
+
+        let page = harness
+            .controller
+            .list_tool_presentations(&session.session_id, None, 50)
+            .await
+            .expect("settled tool list")
+            .expect("tool presentations are supported");
+        let row = page
+            .items
+            .iter()
+            .find(|row| row.execution_id == failed_execution_id)
+            .expect("failed reference row");
+        assert_eq!(row.status, ToolPresentationStatus::Failed);
+        assert_eq!(row.mode, ToolPresentationMode::Reference);
+        assert_eq!(row.summary, terminal_summary);
+        assert!(row.content.is_none());
+        assert!(row.references.is_empty());
+
+        let first_page = harness
+            .controller
+            .view_tool_presentation(&session.session_id, &failed_execution_id, 0, 16)
+            .await
+            .expect("failed reference paged detail")
+            .expect("tool detail is supported");
+        assert_eq!(first_page.presentation.summary, terminal_summary);
+        let first_content = first_page
+            .presentation
+            .content
+            .clone()
+            .expect("failed reference detail content");
+        assert!(!first_content.is_empty());
+        assert!(error_output.starts_with(&first_content));
+        assert_eq!(first_page.next_offset, Some(first_content.len()));
+        let full_detail = harness
+            .controller
+            .view_tool_presentation(&session.session_id, &failed_execution_id, 0, 16_384)
+            .await
+            .expect("failed reference full detail")
+            .expect("tool detail is supported");
+        assert_eq!(full_detail.presentation.summary, terminal_summary);
+        assert_eq!(
+            full_detail.presentation.content.as_deref(),
+            Some(error_output.as_str())
+        );
+        assert_eq!(full_detail.next_offset, None);
+
+        let mut legacy_stored = store.messages(&session.session_id, &root_agent);
+        let legacy_message = legacy_stored
+            .iter_mut()
+            .find(|message| {
+                message.role == Role::Tool
+                    && message.tool_call_id.as_deref() == Some("resume-wrong-1")
+            })
+            .expect("stored failed resume message");
+        legacy_message
+            .extra
+            .get_mut(TOOL_PRESENTATION_KEY)
+            .and_then(serde_json::Value::as_object_mut)
+            .expect("stored presentation metadata")
+            .insert("summary".to_string(), serde_json::json!("failed"));
+        store.seed_messages(&session.session_id, &root_agent, legacy_stored);
+        harness.stop().await;
+
+        let restarted_provider = FakeProvider::new("fake", Arc::clone(&responder));
+        let restarted_executor = Arc::new(PresentedFailedResumeExecutor);
+        let restarted = Harness::start(&config, {
+            let provider = Arc::clone(&restarted_provider);
+            let store = Arc::clone(&store);
+            let executor = Arc::clone(&restarted_executor);
+            move |root, providers, _tools| {
+                providers.declare_provider(as_provider(provider));
+                root.register_service::<dyn SessionStore>(as_store(store))
+                    .unwrap();
+                let executor: Arc<dyn ToolExecutor> = executor;
+                root.register_service::<dyn ToolExecutor>(executor).unwrap();
+            }
+        })
+        .await;
+        let attached = restarted
+            .controller
+            .attach_session(common::operation_context(), &session.session_id)
+            .await
+            .expect("attach restarted session")
+            .outcome;
+        assert_eq!(attached.session_id, session.session_id);
+
+        let replay = restarted
+            .controller
+            .load_session_replay(&session.session_id, 0)
+            .await
+            .expect("load replay after restart")
+            .expect("replay is supported");
+        let replay_message = replay
+            .root_messages
+            .iter()
+            .find(|message| {
+                message.role == Role::Tool
+                    && message.tool_call_id.as_deref() == Some("resume-wrong-1")
+            })
+            .expect("failed resume in replay messages");
+        assert_eq!(replay_message.content, error_output);
+        let replay_rows = ToolPresentation::history(&session.session_id, &replay.root_messages);
+        let replay_row = replay_rows
+            .iter()
+            .find(|row| row.execution_id == failed_execution_id)
+            .expect("failed reference row in replay projection");
+        assert_eq!(replay_row.status, ToolPresentationStatus::Failed);
+        assert_eq!(replay_row.mode, ToolPresentationMode::Reference);
+        assert_eq!(
+            replay_row.summary, terminal_summary,
+            "replay must re-derive the reason from the canonical error"
+        );
+        assert_eq!(
+            replay_row.content.as_deref(),
+            Some(error_output.as_str()),
+            "replay keeps the failed reference error detail"
+        );
+
+        let restored_page = restarted
+            .controller
+            .list_tool_presentations(&session.session_id, None, 50)
+            .await
+            .expect("restored tool list")
+            .expect("tool presentations are supported");
+        let restored_row = restored_page
+            .items
+            .iter()
+            .find(|row| row.execution_id == failed_execution_id)
+            .expect("restored failed reference row");
+        assert_eq!(restored_row.summary, terminal_summary);
+        assert!(restored_row.content.is_none());
+        let restored_detail = restarted
+            .controller
+            .view_tool_presentation(&session.session_id, &failed_execution_id, 0, 16_384)
+            .await
+            .expect("restored failed reference detail")
+            .expect("tool detail is supported");
+        assert_eq!(restored_detail.presentation.summary, terminal_summary);
+        assert_eq!(
+            restored_detail.presentation.content.as_deref(),
+            Some(error_output.as_str())
+        );
+
+        let mut resumed_completed = restarted.subscribe(&topics::SESSION_TURN_COMPLETED);
+        let mut resumed_presentations =
+            restarted.subscribe(&topics::TOOL_PRESENTATION_COMPLETED);
+        restarted
+            .submit(&session.session_id, "resume-success-turn", "resume-right")
+            .await;
+        let succeeded = Harness::next_completion(
+            &mut resumed_completed,
+            &TurnId::new("resume-success-turn"),
+        )
+        .await;
+        assert_eq!(succeeded.status, TurnCompletionStatus::Completed);
+        let resumed_terminal = ready_payloads(&mut resumed_presentations);
+        let success = resumed_terminal
+            .iter()
+            .find(|presentation| presentation.call_id == "resume-right-1")
+            .expect("successful resume presentation");
+        assert_eq!(success.mode, ToolPresentationMode::Reference);
+        assert_eq!(success.status, ToolPresentationStatus::Succeeded);
+        assert_eq!(success.summary, "succeeded");
+        assert!(success.content.is_none());
+        assert_eq!(
+            success.references,
+            vec![ToolReference::Subagent {
+                child_agent_id: existing_child.clone()
+            }]
+        );
+        let child_history = store.messages(&session.session_id, &existing_child);
+        assert!(
+            child_history
+                .iter()
+                .any(|message| message.role == Role::Assistant
+                    && message.content == "child resumed done"),
+            "the original child must still resume successfully"
+        );
+        restarted.stop().await;
+    })
+    .await;
+}

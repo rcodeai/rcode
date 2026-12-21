@@ -401,7 +401,7 @@ impl SessionStore for GatedStore {
     async fn update_session_metadata(
         &self,
         session_id: &SessionId,
-        metadata: BTreeMap<String, String>,
+        metadata: BTreeMap<String, Option<String>>,
     ) -> CoreResult<SessionMeta> {
         self.inner
             .update_session_metadata(session_id, metadata)
@@ -2599,8 +2599,17 @@ async fn child_deadline_in_tool_dispatch_rejects_omitted_task_resume_as_unknown_
                             )
                             .await
                             .expect_err("unknown tool outcome must reject omitted-task resume");
+                        let message = error.to_string();
                         assert!(
-                            error.to_string().contains("unknown outcome"),
+                            message.contains("unknown outcome"),
+                            "unexpected rejection: {error}"
+                        );
+                        assert!(
+                            message.contains("no automatic replay"),
+                            "unexpected rejection: {error}"
+                        );
+                        assert!(
+                            message.contains("new nonempty 'task'"),
                             "unexpected rejection: {error}"
                         );
                         assert_eq!(provider.call_count(), calls_before);
@@ -2688,8 +2697,17 @@ async fn crashed_child_model_phase_without_settlement_rejects_omitted_task_resum
                         )
                         .await
                         .expect_err("unsettled crash phase must fail closed");
+                    let message = error.to_string();
                     assert!(
-                        error.to_string().contains("unsafe phase"),
+                        message.contains("unsafe phase"),
+                        "unexpected rejection: {error}"
+                    );
+                    assert!(
+                        message.contains("no automatic replay"),
+                        "unexpected rejection: {error}"
+                    );
+                    assert!(
+                        message.contains("new nonempty 'task'"),
                         "unexpected rejection: {error}"
                     );
                     Ok(common::ok_results(&calls))

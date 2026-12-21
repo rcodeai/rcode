@@ -2778,9 +2778,10 @@ mod unix {
             ("ls", "List providers or browse their models"),
             ("--all", "Show models from all providers"),
             ("refresh", "Refresh the model catalog"),
-            ("reset", "Restore the default model and fallbacks"),
-            ("fallbacks", "Set or clear fallback models"),
-            ("clear", "Clear fallback model overrides"),
+            ("reset", "Copy the current default model and fallbacks"),
+            ("fallbacks", "Set, clear, or reset fallback models"),
+            ("clear", "Clear fallback models to an empty list"),
+            ("reset", "Copy the current default fallback models"),
         ] {
             assert!(
                 model_literals

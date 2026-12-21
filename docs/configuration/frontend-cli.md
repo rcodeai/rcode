@@ -154,11 +154,13 @@ Raw canonical tool output is never inserted into the transcript by a presentatio
 | Mode | Display |
 | --- | --- |
 | `inline` | The tool's declared detail policy is direct: the header and summary are shown without a collapsible body, and a nonempty callback result still renders as a framed Markdown result below the tool. |
-| `collapsible` | Generic default when a tool declares no presentation hints. The header and summary stay visible, while canonical detail is available on demand through explicit inspection. Failed calls keep their failed status visible without showing raw output automatically. |
+| `collapsible` | Generic default when a tool declares no presentation hints. The header and summary stay visible, while canonical detail is available on demand through explicit inspection. Failed calls keep a bounded single-line failure reason in the summary without showing the full raw output automatically. |
 | `stream` | Intended for live updates. A provider-pushed preview (bounded to 4096 UTF-8 bytes) replaces prior preview content while running; the final result is optional Markdown below the tool. |
-| `reference` | Links to typed child detail without repeating any bridge body. Child references resolve only through `/subagent` or daemon `session.subagents.view`; missing detail remains explicitly unavailable. A running reference may carry a live child preview. |
+| `reference` | Links to typed child detail without repeating any bridge body. Child references resolve only through `/subagent` or daemon `session.subagents.view`; missing detail remains explicitly unavailable. A running reference may carry a live child preview. A failed reference still shows its bounded failure reason even when no child link was established. |
 
 Statuses are `running`, `succeeded`, `failed`, `cancelled`, and `outcome_unknown`. `outcome_unknown` is a display-only terminal state for interrupted work whose outcome was not observed; it does not fabricate a raw completion event or metric.
+
+Confirmed failures with a matching error result show a bounded, terminal-safe single-line reason in the summary in every mode, including `reference` and failed references that never established a child link. It appears once in the terminal header or Plain summary even when previews are collapsed or the start was missed; cancellation, unknown outcomes, and missing results do not invent reasons. The full stored error remains in explicit detail and is not duplicated in notifications.
 
 `truncated` marks a bounded canonical detail. The TUI renders a known tool duration as seconds with three decimals and a ` s` suffix; elapsed time is subdued. In TUI headers, visible live `running` executions show a one-cell Braille spinner at 100 ms intervals. The animation timer advances only while at least one running marker is visible; replay and terminal rows are static.
 
@@ -214,7 +216,7 @@ Only the focused session's root execution text, thinking, and root tool presenta
 
 A child view renders its own tool presentations from typed child metadata and keeps nested `reference` links for explicit follow-up without bridge text. It uses the same preview and Markdown frame rules, refreshed from the latest authoritative invocation without regressing revisions.
 
-Plain prints at most one start and one terminal summary per execution; a failed `collapsible` call is not shown automatically and requires explicit inspection. Live and replayed transcripts use the same projection, ordering, and spacing, with no replay of live previews.
+Plain prints at most one start and one terminal summary per execution; failed calls show the confirmed failure reason once in that summary, while failed `collapsible` bodies require explicit inspection. Live and replayed transcripts use the same projection, ordering, and spacing, with no replay of live previews.
 
 `show_tool_output = false` suppresses live previews and framed result Markdown in live and replayed transcripts while keeping concise tool headers and summaries and explicit `/tools` and `/subagent` inspection available.
 
@@ -224,9 +226,9 @@ When references exist, `Tab`/`Shift+Tab` selects a child and `Enter` follows it;
 
 These actions stay local, never submit input or change focus, and never infer tool policy from a tool name.
 
-`/tools` lists the focused session's root tool executions in invocation order, including current live work and settled history; `/tools <execution_id>` shows one private detail, including its canonical `content` body.
+`/tools` lists the focused session's root tool executions in invocation order, including current live work and settled history; `/tools <execution_id>` shows one private detail, including its canonical `content` body when present and the full stored error for a confirmed failure.
 
-Both are CLI-local reads available while the session is busy, do not attach a session or change focus, and are not written to the conversation, model input, or input history. Reference detail points to child inspection (`/subagent <child_agent_id>`) and never exposes the bridge body.
+Both are CLI-local reads available while the session is busy, do not attach a session or change focus, and are not written to the conversation, model input, or input history. Reference detail points to child inspection (`/subagent <child_agent_id>`) and never exposes canonical bridge body content; a failed reference still exposes its stored error.
 
 Tool presentation titles, summaries, previews, references, and bodies are inert user-visible data. Previews and Markdown are sanitized and never interpreted or executed as markup or terminal commands.
 
@@ -388,7 +390,9 @@ For a model, completion offers `auto`, `default`, and distinct valid advertised 
 
 Completion reads the cached snapshot and performs no per-keystroke network request.
 
-Catalog rows are suggestions, not a whitelist; a manually entered valid target need not appear in the catalog. See [Agent runtime](/configuration/agent-runtime#model-target-syntax-and-levels) for the complete target syntax, aliases, and custom-token rules.
+Catalog rows are suggestions, not a whitelist; a manually entered valid target need not appear in the catalog. Built-in levels are `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, and `max`; other valid tokens are custom levels, and `auto`/`default` canonicalize to `:default` (unspecified upstream thinking, not `none`).
+
+`/model reset` copies both current `agent_runtime` defaults — the default primary (`default_provider/default_model:default_thinking_level`) and `fallback_models` — into the focused session from one configuration snapshot; `/model fallbacks reset` copies only the current default fallback list, while `/model fallbacks clear` stores a present empty fallback list. Existing sessions keep their stored selections across reloads. See [Agent runtime](/configuration/agent-runtime#model-target-syntax-and-thinking-levels) for the complete target syntax, default materialization, legacy behavior, and examples.
 
 For `/config show [path]`, `/config set <path> <raw TOML>`, and `/config unset <path>`, `Tab` advances through one owner-provided dotted path component at a time, including the following `.` when another component exists. Press `Tab` again to continue; `Up` and `Down` select among sibling suggestions.
 

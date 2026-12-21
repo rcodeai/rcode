@@ -17,7 +17,7 @@ use rcode_core::{
     ScopeFilter, HOOK_CONFIG_VALIDATE, TOPIC_CONFIG_RELOADED, TOPIC_CONFIG_RESTART_REQUIRED,
 };
 use rcode_protocol::{
-    topics, ActivityStatus, AgentId, AgentMetrics, CallerCommand, CallerCommandResult,
+    session_metadata_keys, topics, ActivityStatus, AgentContextState, AgentId, AgentMetrics, CallerCommand, CallerCommandResult,
     CommandAlternative, CommandArgCardinality, CommandArgKind, CommandArgSpec,
     CommandCandidateSource, CommandCaller, CommandConfirmation, CommandContext, CommandGrammar,
     CommandInputSource, CommandInvocation, CommandKind, CommandOutput, CommandRawSyntaxSource,
@@ -26,7 +26,7 @@ use rcode_protocol::{
     LlmRequest, LlmResponse, LlmResponseChunkEvent, LlmResponseCompletedEvent,
     LiveSessionStatus, MetricsReader, ModelCatalogUpdatedEvent, ModelCatalogProducer,
     ModelCatalogSnapshot, ModelCatalogStatus, ProviderModelCatalog, ProviderModelInfo,
-    ModelFieldPatch, OperationContext, OperationId, OperationIdIssuer,
+    ModelFieldPatch, ModelSpec, OperationContext, OperationId, OperationIdIssuer,
     OperationReloader, OperationResult, PluginProviderOwner, Presentation, ProviderRegistry,
     RawSyntax, RawSyntaxEntry,
     SessionCloseOutcome,
@@ -83,6 +83,101 @@ impl MonotonicClock for TestClock {
 
 fn document(config: &DaemonConfig) -> ConfigDocument {
     raw_daemon_document(serde_json::to_value(config).expect("serialize daemon config"))
+}
+
+fn apply_metadata_patch(
+    metadata: &mut BTreeMap<String, String>,
+    patch: BTreeMap<String, Option<String>>,
+) {
+    for (key, value) in patch {
+        match value {
+            Some(value) => {
+                metadata.insert(key, value);
+            }
+            None => {
+                metadata.remove(&key);
+            }
+        }
+    }
+}
+
+const DEFAULT_PRIMARY_MODEL: &str = "openai/gpt-4o-mini:default";
+
+fn resolve_controller_model_patch(patch: SessionModelPatch) -> SessionModelPatch {
+    SessionModelPatch {
+        primary: match patch.primary {
+            ModelFieldPatch::Clear => ModelFieldPatch::Set(
+                ModelSpec::parse(DEFAULT_PRIMARY_MODEL).expect("default primary model spec parses"),
+            ),
+            other => other,
+        },
+        fallbacks: match patch.fallbacks {
+            ModelFieldPatch::Clear => ModelFieldPatch::Set(Vec::new()),
+            other => other,
+        },
+    }
+}
+
+fn apply_model_patch(
+    metadata: &mut BTreeMap<String, String>,
+    patch: SessionModelPatch,
+) -> CoreResult<bool> {
+    let mut changed = false;
+    match patch.primary {
+        ModelFieldPatch::Preserve => {}
+        ModelFieldPatch::Clear => {
+            changed |= metadata.remove(session_metadata_keys::MODEL).is_some();
+        }
+        ModelFieldPatch::Set(model) => {
+            let matches = metadata
+                .get(session_metadata_keys::MODEL)
+                .is_some_and(|raw| {
+                    ModelSpec::parse(raw).map_or(false, |current| current == model)
+                });
+            if !matches {
+                metadata.insert(session_metadata_keys::MODEL.to_string(), model.to_string());
+                changed = true;
+            }
+        }
+        ModelFieldPatch::SetIfAbsent(model) => {
+            if !metadata.contains_key(session_metadata_keys::MODEL) {
+                metadata.insert(session_metadata_keys::MODEL.to_string(), model.to_string());
+                changed = true;
+            }
+        }
+    }
+    match patch.fallbacks {
+        ModelFieldPatch::Preserve => {}
+        ModelFieldPatch::Clear => {
+            changed |= metadata
+                .remove(session_metadata_keys::MODEL_FALLBACKS)
+                .is_some();
+        }
+        ModelFieldPatch::Set(fallbacks) => {
+            let matches = metadata
+                .get(session_metadata_keys::MODEL_FALLBACKS)
+                .is_some_and(|raw| {
+                    ModelSpec::parse_list(raw).map_or(false, |current| current == fallbacks)
+                });
+            if !matches {
+                metadata.insert(
+                    session_metadata_keys::MODEL_FALLBACKS.to_string(),
+                    ModelSpec::format_list(&fallbacks),
+                );
+                changed = true;
+            }
+        }
+        ModelFieldPatch::SetIfAbsent(fallbacks) => {
+            if !metadata.contains_key(session_metadata_keys::MODEL_FALLBACKS) {
+                metadata.insert(
+                    session_metadata_keys::MODEL_FALLBACKS.to_string(),
+                    ModelSpec::format_list(&fallbacks),
+                );
+                changed = true;
+            }
+        }
+    }
+    Ok(changed)
 }
 
 fn raw_daemon_document(section: Value) -> ConfigDocument {
@@ -770,6 +865,10 @@ impl MockController {
             .insert(session_id.0.clone(), replacement.clone());
         replacement
     }
+    fn set_live_session_scope(&self, session_id: &SessionId, scope: Scope) {
+        lock_or_recover(&self.live_scopes)
+            .insert(session_id.0.clone(), scope);
+    }
     fn configure_turn_fixture(&self, chunks: usize, call_events: bool) {
         *lock_or_recover(&self.turn_fixture) = (chunks, call_events);
     }
@@ -1133,7 +1232,7 @@ impl SessionController for MockController {
         &self,
         operation: OperationContext,
         session_id: &SessionId,
-        metadata: BTreeMap<String, String>,
+        metadata: BTreeMap<String, Option<String>>,
     ) -> CoreResult<OperationResult<SessionMeta>> {
         let operation_id = operation.operation_id().clone();
         let (meta, changed) = {
@@ -1142,11 +1241,9 @@ impl SessionController for MockController {
                 .iter_mut()
                 .find(|meta| &meta.session_id == session_id)
                 .ok_or_else(|| CoreError::Config(format!("unknown session: {}", session_id.0)))?;
-            let changed = meta.metadata != metadata;
-            if changed {
-                meta.metadata = metadata;
-            }
-            (meta.clone(), changed)
+            let original = meta.metadata.clone();
+            apply_metadata_patch(&mut meta.metadata, metadata);
+            (meta.clone(), meta.metadata != original)
         };
         let scope = self
             .session_scope(session_id)
@@ -1194,20 +1291,9 @@ impl SessionController for MockController {
                 .iter_mut()
                 .find(|meta| &meta.session_id == session_id)
                 .ok_or_else(|| CoreError::Config(format!("unknown session: {}", session_id.0)))?;
-            let original = meta.metadata.clone();
-            let mut models = SessionModelConfig::from_metadata(&meta.metadata)?;
-            match patch.primary {
-                ModelFieldPatch::Preserve => {}
-                ModelFieldPatch::Clear => models.primary = None,
-                ModelFieldPatch::Set(model) => models.primary = Some(model),
-            }
-            match patch.fallbacks {
-                ModelFieldPatch::Preserve => {}
-                ModelFieldPatch::Clear => models.fallbacks.clear(),
-                ModelFieldPatch::Set(fallbacks) => models.fallbacks = fallbacks,
-            }
-            models.apply_to_metadata(&mut meta.metadata);
-            (meta.clone(), meta.metadata != original)
+            let changed =
+                apply_model_patch(&mut meta.metadata, resolve_controller_model_patch(patch))?;
+            (meta.clone(), changed)
         };
         let scope = self
             .session_scope(session_id)
@@ -5122,8 +5208,11 @@ async fn session_update_model_sets_clears_and_preserves_metadata() {
     let (cleared, _) = client.read_until_response(clear_id).await;
     assert!(operation_ids.insert(assert_operation_envelope(&cleared).to_string()));
     let cleared_metadata = &cleared["result"]["outcome"]["metadata"];
-    assert!(cleared_metadata.get("model").is_none());
-    assert!(cleared_metadata.get("model_fallbacks").is_none());
+    assert_eq!(
+        cleared_metadata["model"],
+        json!("openai/gpt-4o-mini:default")
+    );
+    assert_eq!(cleared_metadata["model_fallbacks"], json!(""));
     assert_eq!(cleared_metadata["client"], json!("models"));
 
     let set_fallbacks_id = client
@@ -5149,9 +5238,10 @@ async fn session_update_model_sets_clears_and_preserves_metadata() {
         .await;
     let (empty_fallbacks_cleared, _) = client.read_until_response(clear_empty_fallbacks_id).await;
     assert!(operation_ids.insert(assert_operation_envelope(&empty_fallbacks_cleared).to_string()));
-    assert!(empty_fallbacks_cleared["result"]["outcome"]["metadata"]
-        .get("model_fallbacks")
-        .is_none());
+    assert_eq!(
+        empty_fallbacks_cleared["result"]["outcome"]["metadata"]["model_fallbacks"],
+        json!("")
+    );
     assert_eq!(
         empty_fallbacks_cleared["result"]["outcome"]["metadata"]["client"],
         json!("models")
@@ -5159,8 +5249,14 @@ async fn session_update_model_sets_clears_and_preserves_metadata() {
     assert_eq!(operation_ids.len(), 6);
 
     let saved = controller.sessions().remove(0);
-    assert!(!saved.metadata.contains_key("model"));
-    assert!(!saved.metadata.contains_key("model_fallbacks"));
+    assert_eq!(
+        saved.metadata.get("model").map(String::as_str),
+        Some("openai/gpt-4o-mini:default")
+    );
+    assert_eq!(
+        saved.metadata.get("model_fallbacks").map(String::as_str),
+        Some("")
+    );
     assert_eq!(saved.metadata.get("client").map(String::as_str), Some("models"));
 
     scope.request_shutdown();
@@ -5204,6 +5300,27 @@ async fn session_update_model_rejects_invalid_specs() {
         .await;
     let (invalid_fallback, _) = client.read_until_response(invalid_fallback_id).await;
     assert_eq!(invalid_fallback["error"]["code"], json!(-32602));
+
+    let suffixless_model_id = client
+        .send_request(
+            "session.update_model",
+            json!({ "session_id": session_id.as_str(), "model": "provider/model" }),
+        )
+        .await;
+    let (suffixless_model, _) = client.read_until_response(suffixless_model_id).await;
+    assert_eq!(suffixless_model["error"]["code"], json!(-32602));
+
+    let suffixless_fallback_id = client
+        .send_request(
+            "session.update_model",
+            json!({
+                "session_id": session_id.as_str(),
+                "fallbacks": ["backup/suffixless"]
+            }),
+        )
+        .await;
+    let (suffixless_fallback, _) = client.read_until_response(suffixless_fallback_id).await;
+    assert_eq!(suffixless_fallback["error"]["code"], json!(-32602));
 
     let saved = controller.sessions().remove(0);
     assert!(!saved.metadata.contains_key("model"));
@@ -7769,14 +7886,14 @@ impl SessionController for ApiTestController {
         &self,
         operation: OperationContext,
         session_id: &SessionId,
-        metadata: BTreeMap<String, String>,
+        metadata: BTreeMap<String, Option<String>>,
     ) -> CoreResult<OperationResult<SessionMeta>> {
         let operation_id = operation.operation_id().clone();
         let mut live = lock_or_recover(&self.live);
         let session = live
             .get_mut(&session_id.0)
             .ok_or_else(|| CoreError::Config("missing test session".to_string()))?;
-        session.meta.metadata = metadata;
+        apply_metadata_patch(&mut session.meta.metadata, metadata);
         Ok(operation_result(operation_id, session.meta.clone()))
     }
 
@@ -7791,20 +7908,10 @@ impl SessionController for ApiTestController {
         let session = live
             .get_mut(&session_id.0)
             .ok_or_else(|| CoreError::Config("missing test session".to_string()))?;
-        let original = session.meta.metadata.clone();
-        let mut models = SessionModelConfig::from_metadata(&session.meta.metadata)?;
-        match patch.primary {
-            ModelFieldPatch::Preserve => {}
-            ModelFieldPatch::Clear => models.primary = None,
-            ModelFieldPatch::Set(model) => models.primary = Some(model),
-        }
-        match patch.fallbacks {
-            ModelFieldPatch::Preserve => {}
-            ModelFieldPatch::Clear => models.fallbacks.clear(),
-            ModelFieldPatch::Set(fallbacks) => models.fallbacks = fallbacks,
-        }
-        models.apply_to_metadata(&mut session.meta.metadata);
-        let changed = session.meta.metadata != original;
+        let changed = apply_model_patch(
+            &mut session.meta.metadata,
+            resolve_controller_model_patch(patch),
+        )?;
         Ok(operation_result(
             operation_id,
             StoreModelPatchOutcome {
@@ -17316,6 +17423,41 @@ async fn superseded_unwritten_confirmation_ready_is_suppressed() {
 
 // --- DMN-API-06 / DMN-ACC-22 / PROTO-API-13: tool presentation streams and reads ---
 
+fn bind_root_agent_context(scope: &Scope, session_id: &str) {
+    scope.set_local(
+        &rcode_protocol::keys::AGENT_CONTEXT,
+        AgentContextState {
+            session_id: SessionId::new(session_id),
+            agent_id: AgentId::new(format!("{session_id}.agent-0")),
+            parent_agent_id: None,
+            depth: 0,
+            context_mode: ContextMode::Isolated,
+            allowed_tools: None,
+            role: None,
+        },
+    );
+}
+
+fn bind_child_agent_context(
+    scope: &Scope,
+    session_id: &str,
+    parent_agent_id: &str,
+    agent_id: &str,
+) {
+    scope.set_local(
+        &rcode_protocol::keys::AGENT_CONTEXT,
+        AgentContextState {
+            session_id: SessionId::new(session_id),
+            agent_id: AgentId::new(agent_id),
+            parent_agent_id: Some(AgentId::new(parent_agent_id)),
+            depth: 1,
+            context_mode: ContextMode::Isolated,
+            allowed_tools: None,
+            role: None,
+        },
+    );
+}
+
 fn api_tool_presentation(
     session_id: &str,
     execution_id: &str,
@@ -17367,13 +17509,37 @@ async fn tool_presentation_subscriptions_are_explicit_root_fenced_and_unsubscrib
         .session_scope(&SessionId::new(session_id.clone()))
         .expect("live session scope");
     let agent_scope = session_scope.fork();
-    let turn_scope = agent_scope.fork_pinned();
-    let child_scope = turn_scope.fork();
+    bind_root_agent_context(&agent_scope, &session_id);
+    // Inherited forks keep the nearest AGENT_CONTEXT while moving past any fixed scope depth.
+    let inherited_scope = agent_scope.fork();
+    let turn_scope = inherited_scope.fork_pinned();
+    let deep_scope = turn_scope.fork();
+    let child_scope = deep_scope.fork();
+    bind_child_agent_context(
+        &child_scope,
+        &session_id,
+        &format!("{session_id}.agent-0"),
+        "child-agent",
+    );
     let child_turn_scope = child_scope.fork_pinned();
+    let forged_root_scope = deep_scope.fork();
+    forged_root_scope.set_local(
+        &rcode_protocol::keys::AGENT_CONTEXT,
+        AgentContextState {
+            session_id: SessionId::new(session_id.clone()),
+            agent_id: AgentId::new(format!("{session_id}.agent-0")),
+            parent_agent_id: Some(AgentId::new("forged-parent")),
+            depth: 1,
+            context_mode: ContextMode::Isolated,
+            allowed_tools: None,
+            role: None,
+        },
+    );
     let other_scope = controller
         .session_scope(&SessionId::new(other_session_id.clone()))
         .expect("other live session scope");
     let other_agent_scope = other_scope.fork();
+    bind_root_agent_context(&other_agent_scope, &other_session_id);
     let other_turn_scope = other_agent_scope.fork_pinned();
     let presentation_events = [
         "tool.presentation.started",
@@ -17389,11 +17555,11 @@ async fn tool_presentation_subscriptions_are_explicit_root_fenced_and_unsubscrib
 
     let pre_subscription =
         api_tool_presentation(&session_id, "exec-pre", "pre-subscribe");
-    turn_scope
+    deep_scope
         .event_bus()
         .publish(
             &topics::TOOL_PRESENTATION_STARTED,
-            &turn_scope,
+            &deep_scope,
             "presentation_test",
             None,
             pre_subscription,
@@ -17481,36 +17647,38 @@ async fn tool_presentation_subscriptions_are_explicit_root_fenced_and_unsubscrib
     child_claim_updated.execution_id = "exec-child-claim-update".to_string();
     let mut session_claim_completed = completed.clone();
     session_claim_completed.execution_id = "exec-session-claim".to_string();
+    let mut forged_root_started = started.clone();
+    forged_root_started.execution_id = "exec-forged-root".to_string();
 
     // Invalid candidates precede valid snapshots on the same topics, so any leak would displace
     // the expected notification.
-    turn_scope
+    deep_scope
         .event_bus()
         .publish(
             &topics::TOOL_PRESENTATION_STARTED,
-            &turn_scope,
+            &deep_scope,
             "presentation_test",
             None,
             child,
         )
         .await
         .expect("publish child presentation");
-    turn_scope
+    deep_scope
         .event_bus()
         .publish(
             &topics::TOOL_PRESENTATION_UPDATED,
-            &turn_scope,
+            &deep_scope,
             "presentation_test",
             None,
             wrong_agent,
         )
         .await
         .expect("publish wrong-agent presentation");
-    turn_scope
+    deep_scope
         .event_bus()
         .publish(
             &topics::TOOL_PRESENTATION_COMPLETED,
-            &turn_scope,
+            &deep_scope,
             "presentation_test",
             None,
             wrong_parent,
@@ -17560,35 +17728,46 @@ async fn tool_presentation_subscriptions_are_explicit_root_fenced_and_unsubscrib
             session_claim_completed,
         )
         .await
-        .expect("publish session-claiming-root completion");
-
-    turn_scope
+        .expect("publish unmarked session-claiming-root completion");
+    forged_root_scope
         .event_bus()
         .publish(
             &topics::TOOL_PRESENTATION_STARTED,
-            &turn_scope,
+            &forged_root_scope,
+            "presentation_test",
+            None,
+            forged_root_started,
+        )
+        .await
+        .expect("publish forged-root start");
+
+    deep_scope
+        .event_bus()
+        .publish(
+            &topics::TOOL_PRESENTATION_STARTED,
+            &deep_scope,
             "presentation_test",
             None,
             started.clone(),
         )
         .await
         .expect("publish root presentation start");
-    turn_scope
+    deep_scope
         .event_bus()
         .publish(
             &topics::TOOL_PRESENTATION_UPDATED,
-            &turn_scope,
+            &deep_scope,
             "presentation_test",
             None,
             updated.clone(),
         )
         .await
         .expect("publish root presentation update");
-    turn_scope
+    deep_scope
         .event_bus()
         .publish(
             &topics::TOOL_PRESENTATION_COMPLETED,
-            &turn_scope,
+            &deep_scope,
             "presentation_test",
             None,
             completed.clone(),
@@ -17711,6 +17890,27 @@ async fn tool_presentation_subscriptions_are_explicit_root_fenced_and_unsubscrib
         })
     );
 
+    // Replacing the live incarnation makes the old scope tree stale even though its captured
+    // root ownership and payload still match; the existing session selector keeps its fence.
+    let mut stale_started = started.clone();
+    stale_started.execution_id = "exec-stale-start".to_string();
+    controller.replace_session_scope(&SessionId::new(session_id.clone()));
+    deep_scope
+        .event_bus()
+        .publish(
+            &topics::TOOL_PRESENTATION_STARTED,
+            &deep_scope,
+            "presentation_test",
+            None,
+            stale_started,
+        )
+        .await
+        .expect("publish stale-incarnation presentation");
+    extension
+        .quiesce(&scope, QuiescePhase::DrainObservers)
+        .await
+        .expect("drain stale presentation");
+
     let (unsubscribe, unsubscribe_notifications) = client
         .unsubscribe_session_events(&session_id, &["tool.presentation.completed"])
         .await;
@@ -17774,6 +17974,61 @@ async fn tool_presentation_subscriptions_are_explicit_root_fenced_and_unsubscrib
     finish_run(run_task).await.expect("graceful daemon shutdown");
 }
 
+// Spec: DMN-API-06 / DMN-ACC-22 / PROTO-API-13.
+#[tokio::test]
+async fn tool_presentation_accepts_session_scope_under_intermediate_wrapper() {
+    let config = api_test_config();
+    let scope = Scope::new_root(document(&config));
+    let controller = Arc::new(MockController::new(&scope));
+    scope
+        .register_service::<dyn SessionController>(controller.clone())
+        .expect("register session controller");
+    let extension = Arc::new(FrontendDaemonExtension::new());
+    initialize_daemon(&extension, &scope).await;
+    let addr = tcp_endpoint(extension.as_ref());
+    let run_task = spawn_run(&extension, &scope);
+    let mut client = tcp_client(addr).await;
+    let session_id = client.create_session("presentation-wrapped-session").await;
+    let wrapper = scope.fork();
+    let session_scope = wrapper.fork();
+    controller.set_live_session_scope(&SessionId::new(session_id.clone()), session_scope.clone());
+    let agent_scope = session_scope.fork();
+    bind_root_agent_context(&agent_scope, &session_id);
+    let turn_scope = agent_scope.fork_pinned();
+    let (subscribe, notifications) = client
+        .subscribe_session_events(&session_id, &["tool.presentation.started"])
+        .await;
+    assert_eq!(
+        subscribe["result"]["events"],
+        json!(["tool.presentation.started"])
+    );
+    assert!(notifications.is_empty());
+    let started = api_tool_presentation(&session_id, "exec-wrapped", "wrapped preview");
+    turn_scope
+        .event_bus()
+        .publish(
+            &topics::TOOL_PRESENTATION_STARTED,
+            &turn_scope,
+            "presentation_test",
+            None,
+            started.clone(),
+        )
+        .await
+        .expect("publish wrapped-session presentation");
+    extension
+        .quiesce(&scope, QuiescePhase::DrainObservers)
+        .await
+        .expect("drain wrapped-session presentation");
+    let notification = client.read_next_frame().await;
+    assert_eq!(notification["method"], json!("tool.presentation.started"));
+    assert_eq!(
+        notification["params"],
+        serde_json::to_value(&started).expect("serialize wrapped presentation")
+    );
+    scope.request_shutdown();
+    finish_run(run_task).await.expect("graceful daemon shutdown");
+}
+
 // Spec: DMN-ACC-22 / DMN-API-06.
 #[tokio::test]
 async fn raw_tool_event_subscriptions_remain_independent_of_presentation_streams() {
@@ -17796,6 +18051,7 @@ async fn raw_tool_event_subscriptions_remain_independent_of_presentation_streams
         .session_scope(&SessionId::new(session_id.clone()))
         .expect("live session scope");
     let agent_scope = session_scope.fork();
+    bind_root_agent_context(&agent_scope, &session_id);
     let turn_scope = agent_scope.fork_pinned();
     let agent_id = AgentId::new(format!("{session_id}.agent-0"));
     let turn_id = TurnId::new("turn-tools");
@@ -18305,6 +18561,179 @@ async fn session_tools_reads_page_live_work_bounds_and_private_detail() {
     assert!(calls.attach_calls.is_empty());
     assert_eq!(calls.create_calls, 0);
     assert_eq!(calls.stored_list_calls, 0);
+
+    scope.request_shutdown();
+    finish_run(run_task).await.expect("graceful daemon shutdown");
+}
+
+// Spec: DMN-ACC-22 / DMN-API-06 / PROTO-API-13.
+#[tokio::test]
+async fn session_tools_failed_reference_list_and_view_expose_protocol_detail() {
+    let config = api_test_config();
+    let scope = Scope::new_root(document(&config));
+    let session_id = "failed-reference-tools-session";
+    let session_scope = scope.fork();
+    let meta = session_meta(session_id);
+    let controller = Arc::new(ApiTestController::new(scope.id(), vec![meta.clone()]));
+    controller.add_live(
+        meta.clone(),
+        api_live_status(&meta, session_scope.id(), false, false, Some(0)),
+        None,
+    );
+    let reason = "configuration error: subagent is not registered";
+    let stored_error = format!(
+        "{reason}\n{}\nEND-FAILED-REFERENCE-DETAIL",
+        "e".repeat(6000)
+    );
+    let build_row = |execution_id: &str, references: Vec<ToolReference>| {
+        let mut presentation =
+            api_tool_presentation(session_id, execution_id, "ignored live content");
+        presentation.mode = ToolPresentationMode::Reference;
+        presentation.status = ToolPresentationStatus::Failed;
+        presentation.summary = "failed".to_string();
+        presentation.duration_ms = Some(34);
+        presentation.references = references;
+        presentation.content = None;
+        let mut message = DialogMessage {
+            role: rcode_protocol::Role::Tool,
+            content: stored_error.clone(),
+            tool_calls: Vec::new(),
+            tool_call_id: Some(presentation.call_id.clone()),
+            timestamp_ms: 1,
+            extra: serde_json::Map::new(),
+        };
+        message.extra.insert(
+            rcode_protocol::TOOL_RESULT_IS_ERROR_KEY.to_string(),
+            Value::Bool(true),
+        );
+        presentation.write_metadata(&mut message);
+        ToolPresentation::history(&SessionId::new(session_id), std::slice::from_ref(&message))
+            .into_iter()
+            .next()
+            .expect("failed reference history projects one row")
+    };
+    let no_links_row = build_row("exec-failed-reference-nolinks", Vec::new());
+    let linked_row = build_row(
+        "exec-failed-reference-link",
+        vec![ToolReference::Subagent {
+            child_agent_id: AgentId::new("child-reference-agent"),
+        }],
+    );
+    for row in [&no_links_row, &linked_row] {
+        assert!(row.summary.starts_with(reason), "{}", row.summary);
+        assert!(!row.summary.contains('\n'), "{}", row.summary);
+        assert!(row.summary.len() < stored_error.len());
+    }
+    controller.set_tool_presentations(
+        session_id,
+        Some(vec![no_links_row, linked_row]),
+    );
+    scope
+        .register_service::<dyn SessionController>(controller.clone())
+        .expect("register session controller");
+    let extension = Arc::new(FrontendDaemonExtension::new());
+    initialize_daemon(&extension, &scope).await;
+    let addr = tcp_endpoint(extension.as_ref());
+    let run_task = spawn_run(&extension, &scope);
+    let mut client = tcp_client(addr).await;
+
+    let list_id = client
+        .send_request(
+            "session.tools.list",
+            json!({ "session_id": session_id }),
+        )
+        .await;
+    let (list_response, notifications) = client.read_until_response(list_id).await;
+    assert!(notifications.is_empty());
+    let items = list_response["result"]["items"]
+        .as_array()
+        .expect("tool list items");
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0]["execution_id"], json!("exec-failed-reference-nolinks"));
+    assert_eq!(items[0]["mode"], json!("reference"));
+    assert_eq!(items[0]["status"], json!("failed"));
+    let no_links_summary = items[0]["summary"].as_str().expect("summary string");
+    assert!(no_links_summary.starts_with(reason), "{no_links_summary}");
+    assert!(!no_links_summary.contains('\n'), "{no_links_summary}");
+    assert_eq!(items[0]["duration_ms"], json!(34));
+    assert_eq!(items[0]["references"], json!([]));
+    assert!(items[0].get("content").is_none());
+    assert_eq!(items[1]["execution_id"], json!("exec-failed-reference-link"));
+    let linked_summary = items[1]["summary"].as_str().expect("summary string");
+    assert!(linked_summary.starts_with(reason), "{linked_summary}");
+    assert!(!linked_summary.contains('\n'), "{linked_summary}");
+    assert_eq!(
+        items[1]["references"],
+        json!([{ "kind": "subagent", "child_agent_id": "child-reference-agent" }])
+    );
+    assert!(items[1].get("content").is_none());
+
+    let mut offset = 0usize;
+    let mut collected = String::new();
+    let mut steps = 0usize;
+    loop {
+        let view_id = client
+            .send_request(
+                "session.tools.view",
+                json!({
+                    "session_id": session_id,
+                    "execution_id": "exec-failed-reference-nolinks",
+                    "offset": offset,
+                    "limit": 512
+                }),
+            )
+            .await;
+        let (view_response, notifications) = client.read_until_response(view_id).await;
+        assert!(notifications.is_empty());
+        let detail = &view_response["result"];
+        assert_eq!(detail["presentation"]["execution_id"], json!("exec-failed-reference-nolinks"));
+        let detail_summary = detail["presentation"]["summary"]
+            .as_str()
+            .expect("summary string");
+        assert!(detail_summary.starts_with(reason), "{detail_summary}");
+        assert!(!detail_summary.contains('\n'), "{detail_summary}");
+        assert_eq!(detail["presentation"]["mode"], json!("reference"));
+        assert_eq!(detail["presentation"]["status"], json!("failed"));
+        assert_eq!(detail["presentation"]["duration_ms"], json!(34));
+        assert_eq!(detail["presentation"]["references"], json!([]));
+        if let Some(chunk) = detail["presentation"]["content"].as_str() {
+            collected.push_str(chunk);
+        }
+        steps += 1;
+        assert!(steps <= 20, "failed reference detail paging terminates");
+        match detail["next_offset"].as_u64() {
+            Some(next) => offset = next as usize,
+            None => break,
+        }
+    }
+    assert_eq!(collected, stored_error);
+    assert!(steps > 1, "detail paging is exercised across multiple pages");
+
+    let linked_view_id = client
+        .send_request(
+            "session.tools.view",
+            json!({
+                "session_id": session_id,
+                "execution_id": "exec-failed-reference-link"
+            }),
+        )
+        .await;
+    let (linked_view, notifications) = client.read_until_response(linked_view_id).await;
+    assert!(notifications.is_empty());
+    let linked_view_summary = linked_view["result"]["presentation"]["summary"]
+        .as_str()
+        .expect("summary string");
+    assert!(linked_view_summary.starts_with(reason), "{linked_view_summary}");
+    assert!(!linked_view_summary.contains('\n'), "{linked_view_summary}");
+    assert_eq!(
+        linked_view["result"]["presentation"]["references"],
+        json!([{ "kind": "subagent", "child_agent_id": "child-reference-agent" }])
+    );
+    assert_eq!(
+        linked_view["result"]["presentation"]["content"],
+        json!(stored_error)
+    );
+    assert_eq!(linked_view["result"]["next_offset"], Value::Null);
 
     scope.request_shutdown();
     finish_run(run_task).await.expect("graceful daemon shutdown");

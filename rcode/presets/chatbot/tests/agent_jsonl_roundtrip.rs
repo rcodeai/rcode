@@ -65,7 +65,7 @@ fn turn_replay_config(data_dir: &Path) -> ConfigDocument {
         rcode_agent_runtime::SubagentRoleConfig {
             description: "Returns a final answer for replay coverage".to_string(),
             model: Some(format!(
-                "{TURN_REPLAY_CHILD_PROVIDER_ID}/chatbot-turn-replay-child-model"
+                "{TURN_REPLAY_CHILD_PROVIDER_ID}/chatbot-turn-replay-child-model:default"
             )),
             ..rcode_agent_runtime::SubagentRoleConfig::default()
         },
@@ -505,7 +505,20 @@ async fn turn_replay_reopens_jsonl_root_and_registered_child_with_exact_metrics(
         .load_session_messages(&session_id)
         .await
         .expect("read ordinary root-only history");
-    assert_eq!(replay.root_messages, ordinary_root_history);
+    let mut expected_replay_root = ordinary_root_history.clone();
+    for message in &mut expected_replay_root {
+        if let Some(metadata) = message
+            .extra
+            .get_mut(rcode_protocol::TOOL_PRESENTATION_KEY)
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            // PROTO-API-06: replay root messages strip private tool-presentation metadata.
+            metadata.remove("provider_extra");
+            metadata.remove("display_id");
+            metadata.remove("display_eligible");
+        }
+    }
+    assert_eq!(replay.root_messages, expected_replay_root);
     let replay_root_input = replay
         .root_messages
         .iter()
@@ -994,6 +1007,26 @@ async fn prompt_cache_jsonl_checkpoint_reopens_and_reuses_only_matching_binding(
     let controller = root
         .require_service::<dyn SessionController>()
         .expect("restored session controller");
+    let store = root
+        .require_service::<dyn SessionStore>()
+        .expect("restored session store");
+    let initial_metadata = store
+        .load_session(&session_id)
+        .await
+        .expect("read restored session metadata");
+    let initial_model = format!("{PROVIDER_ID}/chatbot-roundtrip-model:default");
+    assert_eq!(
+        initial_metadata.metadata.get("model"),
+        Some(&initial_model),
+        "reserved model key holds the current selection"
+    );
+    assert_eq!(
+        initial_metadata
+            .metadata
+            .get("model_fallbacks")
+            .map(String::as_str),
+        Some("")
+    );
     let mut completed = root
         .event_bus()
         .subscribe(&topics::SESSION_TURN_COMPLETED, ScopeFilter::All)
@@ -1016,13 +1049,22 @@ async fn prompt_cache_jsonl_checkpoint_reopens_and_reuses_only_matching_binding(
     assert_eq!(reopened.status, TurnCompletionStatus::Completed);
     assert_eq!(reopened.final_content.as_deref(), Some(ASSISTANT_RESPONSE));
 
+    // PROTO-API-12: the direct metadata mutations carry root operation identities.
+    let issuer = root.get_or_init_service(|| Arc::new(OperationIdIssuer::new()));
+    let seed_operation = OperationContext::new(
+        issuer.issue().expect("issue metadata-seed operation identity"),
+    );
+    let mut seed_metadata = std::collections::BTreeMap::new();
+    seed_metadata.insert("custom".to_string(), Some("preserved".to_string()));
+    controller
+        .update_session_metadata(seed_operation, &session_id, seed_metadata)
+        .await
+        .expect("seed unrelated session metadata");
     let mut metadata = std::collections::BTreeMap::new();
     metadata.insert(
         "model".to_string(),
-        format!("{PROVIDER_ID}/chatbot-roundtrip-model-v2"),
+        Some(format!("{PROVIDER_ID}/chatbot-roundtrip-model-v2:default")),
     );
-    // PROTO-API-12: the direct metadata mutation carries a root operation identity.
-    let issuer = root.get_or_init_service(|| Arc::new(OperationIdIssuer::new()));
     let operation = OperationContext::new(
         issuer.issue().expect("issue model-update operation identity"),
     );
@@ -1030,6 +1072,28 @@ async fn prompt_cache_jsonl_checkpoint_reopens_and_reuses_only_matching_binding(
         .update_session_metadata(operation, &session_id, metadata)
         .await
         .expect("change the model-bound cache identity");
+    let updated_metadata = store
+        .load_session(&session_id)
+        .await
+        .expect("read updated session metadata");
+    let updated_model = format!("{PROVIDER_ID}/chatbot-roundtrip-model-v2:default");
+    assert_eq!(
+        updated_metadata.metadata.get("model"),
+        Some(&updated_model)
+    );
+    assert_eq!(
+        updated_metadata
+            .metadata
+            .get("model_fallbacks")
+            .map(String::as_str),
+        Some(""),
+        "omitted reserved metadata is preserved"
+    );
+    assert_eq!(
+        updated_metadata.metadata.get("custom").map(String::as_str),
+        Some("preserved"),
+        "omitted ordinary metadata is preserved"
+    );
     let changed = submit_turn(
         &root,
         &mut completed,

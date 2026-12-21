@@ -10,6 +10,7 @@ fn snapshot_envelope(id: u64, scope: &Scope) -> EventEnvelope<u64> {
         correlation_id: None,
         scope_id: scope.id(),
         scope_lineage: scope.lineage(),
+        owner: None,
         topic: "snapshot.test",
         source: "test".to_string(),
         timestamp_ms: 0,

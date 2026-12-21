@@ -14,7 +14,7 @@ use rcode_protocol::{
 use std::path::PathBuf;
 
 const MODEL_LIST_DESCRIPTION: &str = "List providers or browse their models";
-const MODEL_FALLBACKS_DESCRIPTION: &str = "Set or clear fallback models";
+const MODEL_FALLBACKS_DESCRIPTION: &str = "Set, clear, or reset fallback models";
 const INJECT_TO_DESCRIPTION: &str =
     "Target a specific live execution instead of the focused session's root";
 const INJECT_LIST_DESCRIPTION: &str = "List pending injections for the target execution";
@@ -129,7 +129,7 @@ pub fn model_command_spec() -> CommandSpec {
             vec![literal_argument(
                 "action",
                 "reset",
-                "Restore the default model and fallbacks",
+                "Copy the current default model and fallbacks",
                 CommandArgCardinality::Required,
             )],
             vec![
@@ -142,7 +142,21 @@ pub fn model_command_spec() -> CommandSpec {
                 literal_argument(
                     "fallback_specs",
                     "clear",
-                    "Clear fallback model overrides",
+                    "Clear fallback models to an empty list",
+                    CommandArgCardinality::Required,
+                ),
+            ],
+            vec![
+                literal_argument(
+                    "action",
+                    "fallbacks",
+                    MODEL_FALLBACKS_DESCRIPTION,
+                    CommandArgCardinality::Required,
+                ),
+                literal_argument(
+                    "fallback_specs",
+                    "reset",
+                    "Copy the current default fallback models",
                     CommandArgCardinality::Required,
                 ),
             ],
@@ -839,20 +853,20 @@ mod tests {
                     vec![expected_literal_argument(
                         "action",
                         "reset",
-                        "Restore the default model and fallbacks",
+                        "Copy the current default model and fallbacks",
                         CommandArgCardinality::Required,
                     )],
                     vec![
                         expected_literal_argument(
                             "action",
                             "fallbacks",
-                            "Set or clear fallback models",
+                            "Set, clear, or reset fallback models",
                             CommandArgCardinality::Required,
                         ),
                         expected_literal_argument(
                             "fallback_specs",
                             "clear",
-                            "Clear fallback model overrides",
+                            "Clear fallback models to an empty list",
                             CommandArgCardinality::Required,
                         ),
                     ],
@@ -860,7 +874,21 @@ mod tests {
                         expected_literal_argument(
                             "action",
                             "fallbacks",
-                            "Set or clear fallback models",
+                            "Set, clear, or reset fallback models",
+                            CommandArgCardinality::Required,
+                        ),
+                        expected_literal_argument(
+                            "fallback_specs",
+                            "reset",
+                            "Copy the current default fallback models",
+                            CommandArgCardinality::Required,
+                        ),
+                    ],
+                    vec![
+                        expected_literal_argument(
+                            "action",
+                            "fallbacks",
+                            "Set, clear, or reset fallback models",
                             CommandArgCardinality::Required,
                         ),
                         expected_with_syntax_label(
@@ -923,8 +951,8 @@ mod tests {
             &[
                 ("ls", "List providers or browse their models"),
                 ("refresh", "Refresh the model catalog"),
-                ("reset", "Restore the default model and fallbacks"),
-                ("fallbacks", "Set or clear fallback models"),
+                ("reset", "Copy the current default model and fallbacks"),
+                ("fallbacks", "Set, clear, or reset fallback models"),
             ],
         );
         assert_completion_descriptions(
@@ -935,7 +963,15 @@ mod tests {
         assert_completion_descriptions(
             &commands,
             "/model fallbacks c",
-            &[("clear", "Clear fallback model overrides")],
+            &[("clear", "Clear fallback models to an empty list")],
+        );
+        assert_completion_descriptions(
+            &commands,
+            "/model fallbacks r",
+            &[(
+                "reset",
+                "Copy the current default fallback models",
+            )],
         );
         assert_completion_descriptions(
             &commands,
@@ -986,6 +1022,7 @@ mod tests {
             &[("action", "refresh"), ("provider", "provider-a")],
         );
         assert_parses(&model, "/model fallbacks clear", &[("action", "fallbacks"), ("fallback_specs", "clear")]);
+        assert_parses(&model, "/model fallbacks reset", &[("action", "fallbacks"), ("fallback_specs", "reset")]);
         assert_parses(
             &model,
             "/model fallbacks openai/gpt-4:default,anthropic/claude-3:high",
@@ -1008,6 +1045,7 @@ mod tests {
         assert_rejected(&model, "/model ls --all extra");
         assert_rejected(&model, "/model reset extra");
         assert_rejected(&model, "/model fallbacks");
+        assert_rejected(&model, "/model fallbacks reset extra");
 
         let config = config_command_spec();
         assert_parses(&config, "/config reload", &[("action", "reload")]);

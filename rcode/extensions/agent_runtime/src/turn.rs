@@ -1488,26 +1488,16 @@ impl RuntimeCore {
         };
         let SessionModelConfig {
             primary,
-            fallbacks: session_fallbacks,
+            fallbacks,
         } = session_model;
-        let fallbacks = if session_fallbacks.is_empty() {
-            match config
-                .fallback_models
-                .iter()
-                .map(|fallback| ModelSpec::parse(fallback))
-                .collect::<CoreResult<Vec<_>>>()
-            {
-                Ok(fallbacks) => fallbacks,
-                Err(error) => return TurnOutcome::failed(error),
+        let primary = match primary {
+            Some(primary) => primary,
+            None => {
+                return TurnOutcome::failed(
+                    "session metadata has no primary model selection",
+                )
             }
-        } else {
-            session_fallbacks
         };
-        let primary = primary.unwrap_or(ModelSpec {
-            provider: config.default_provider.clone(),
-            model: config.default_model.clone(),
-            thinking_level: None,
-        });
         let mut candidates = Vec::with_capacity(1 + fallbacks.len());
         candidates.push(primary);
         candidates.extend(fallbacks);

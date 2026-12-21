@@ -3,7 +3,11 @@
 //!
 //! CTR-INV-07: every test owns its own bus/scope; async synchronization uses channels only.
 
-use rcode_core::{ConfigDocument, CoreError, DeliveryMode, EventBus, EventTopic, Scope, ScopeFilter};
+use rcode_core::{
+    ConfigDocument, CoreError, DeliveryMode, EventBus, EventOwner, EventTopic, Scope, ScopeFilter,
+    ScopeId,
+};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::timeout;
@@ -12,6 +16,39 @@ const RELIABLE: EventTopic<u64> = EventTopic::new("test.reliable", DeliveryMode:
 const BROADCAST: EventTopic<u64> = EventTopic::new("test.broadcast", DeliveryMode::Broadcast);
 const NAMES: EventTopic<String> = EventTopic::new("test.types", DeliveryMode::Reliable);
 const NUMBERS: EventTopic<u32> = EventTopic::new("test.types", DeliveryMode::Broadcast);
+
+struct CaptureProbe {
+    calls: AtomicUsize,
+    marker: AtomicU64,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct CapturedOwner {
+    scope_id: ScopeId,
+    marker: u64,
+}
+
+fn capture_probe(scope: &Scope) -> Option<EventOwner> {
+    let probe = scope.service::<CaptureProbe>()?;
+    probe.calls.fetch_add(1, Ordering::SeqCst);
+    Some(Arc::new(CapturedOwner {
+        scope_id: scope.id(),
+        marker: probe.marker.load(Ordering::SeqCst),
+    }) as EventOwner)
+}
+
+const OWNED: EventTopic<u64> = EventTopic::new("test.owner.snapshot", DeliveryMode::Reliable)
+    .with_owner_capture(capture_probe);
+const UNMARKED: EventTopic<u64> = EventTopic::new("test.owner.unmarked", DeliveryMode::Broadcast);
+const CONFLICT_MARKED: EventTopic<u64> =
+    EventTopic::new("test.owner.conflict", DeliveryMode::Broadcast).with_owner_capture(capture_probe);
+// Same name, payload, delivery, and callback address, but a distinct declaration site.
+const CONFLICT_MARKED_OTHER: EventTopic<u64> =
+    EventTopic::new("test.owner.conflict", DeliveryMode::Broadcast).with_owner_capture(capture_probe);
+const CONFLICT_UNMARKED: EventTopic<u64> =
+    EventTopic::new("test.owner.conflict", DeliveryMode::Broadcast);
+const CONFLICT_DELIVERY: EventTopic<u64> =
+    EventTopic::new("test.owner.conflict", DeliveryMode::Reliable);
 
 fn scope() -> Scope {
     Scope::new_root(ConfigDocument::new())
@@ -140,6 +177,96 @@ async fn observer_subscription_never_backpressures_reliable_producers() {
     let envelope = observer.recv().await.unwrap();
     assert!(observer.lagged_count() > 0);
     assert!(*envelope.payload > 0);
+}
+
+#[tokio::test]
+async fn owner_is_snapshotted_once_at_publish_and_shared_across_deliveries() {
+    let bus = bus();
+    let root = scope();
+    let child = root.fork();
+    let probe = Arc::new(CaptureProbe {
+        calls: AtomicUsize::new(0),
+        marker: AtomicU64::new(7),
+    });
+    root.register_service(Arc::clone(&probe)).unwrap();
+    let mut subscriber = bus.subscribe(&OWNED, ScopeFilter::All).unwrap();
+    let mut observer = bus.subscribe_observer(&OWNED, ScopeFilter::All).unwrap();
+
+    let id = bus.publish(&OWNED, &child, "test", None, 1u64).await.unwrap();
+    assert_eq!(probe.calls.load(Ordering::SeqCst), 1);
+    probe.marker.store(99, Ordering::SeqCst);
+
+    let delivered = subscriber.recv().await.unwrap();
+    let observed = observer.recv().await.unwrap();
+    assert_eq!(delivered.id, id);
+    assert_eq!(observed.id, id);
+    for envelope in [&delivered, &observed] {
+        let owner = envelope.owner.as_ref().expect("owner marker must be captured");
+        assert_eq!(
+            owner.downcast_ref::<CapturedOwner>(),
+            Some(&CapturedOwner { scope_id: child.id(), marker: 7 })
+        );
+    }
+    let delivered_owner = delivered.owner.as_ref().unwrap();
+    let observed_owner = observed.owner.as_ref().unwrap();
+    assert!(Arc::ptr_eq(delivered_owner, observed_owner));
+    let cloned = delivered.clone();
+    assert!(Arc::ptr_eq(cloned.owner.as_ref().unwrap(), delivered_owner));
+    assert_eq!(*cloned.payload, 1);
+}
+
+#[tokio::test]
+async fn unmarked_topic_carries_no_owner() {
+    let bus = bus();
+    let scope = scope();
+    let mut receiver = bus.subscribe(&UNMARKED, ScopeFilter::All).unwrap();
+    bus.publish(&UNMARKED, &scope, "test", None, 5u64).await.unwrap();
+    let envelope = receiver.recv().await.unwrap();
+    assert_eq!(*envelope.payload, 5);
+    assert!(envelope.owner.is_none());
+}
+
+#[tokio::test]
+async fn conflicting_topic_policies_are_rejected() {
+    let bus = bus();
+    let scope = scope();
+    bus.publish(&CONFLICT_UNMARKED, &scope, "test", None, 1u64).await.unwrap();
+    assert!(matches!(
+        bus.publish(&CONFLICT_MARKED, &scope, "test", None, 2u64).await,
+        Err(CoreError::EventPublishFailed { .. })
+    ));
+    assert!(matches!(
+        bus.subscribe(&CONFLICT_MARKED, ScopeFilter::All),
+        Err(CoreError::EventPublishFailed { .. })
+    ));
+    assert!(matches!(
+        bus.subscribe_observer(&CONFLICT_DELIVERY, ScopeFilter::All),
+        Err(CoreError::EventPublishFailed { .. })
+    ));
+    bus.publish(&CONFLICT_UNMARKED, &scope, "test", None, 3u64).await.unwrap();
+
+    let reverse = EventBus::new();
+    reverse.publish(&CONFLICT_MARKED, &scope, "test", None, 1u64).await.unwrap();
+    assert!(matches!(
+        reverse.subscribe_observer(&CONFLICT_UNMARKED, ScopeFilter::All),
+        Err(CoreError::EventPublishFailed { .. })
+    ));
+    assert!(matches!(
+        reverse.publish(&CONFLICT_UNMARKED, &scope, "test", None, 2u64).await,
+        Err(CoreError::EventPublishFailed { .. })
+    ));
+
+    let marked = EventBus::new();
+    marked.publish(&CONFLICT_MARKED, &scope, "test", None, 1u64).await.unwrap();
+    assert!(matches!(
+        marked.publish(&CONFLICT_MARKED_OTHER, &scope, "test", None, 2u64).await,
+        Err(CoreError::EventPublishFailed { .. })
+    ));
+    assert!(matches!(
+        marked.subscribe(&CONFLICT_MARKED_OTHER, ScopeFilter::All),
+        Err(CoreError::EventPublishFailed { .. })
+    ));
+    marked.publish(&CONFLICT_MARKED, &scope, "test", None, 3u64).await.unwrap();
 }
 
 #[tokio::test]

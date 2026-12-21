@@ -7,7 +7,7 @@ use rcode_core::{
     BoxFuture, ConfigSnapshot, ConfigValidationPayload, CoreError, CoreResult, DurationResolver,
     DurationUnit, HookOutcome, Scope, HOOK_CONFIG_VALIDATE,
 };
-use rcode_protocol::ModelSpec;
+use rcode_protocol::{ModelSpec, ThinkingLevel};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -48,6 +48,10 @@ pub struct SubagentRoleConfig {
 pub struct AgentRuntimeConfig {
     pub default_provider: String,
     pub default_model: String,
+    /// Default thinking level paired with `default_provider` and `default_model`.
+    ///
+    /// Spec: AGT-API-02
+    pub default_thinking_level: String,
     /// Ordered model fallbacks used when no session-specific fallback list is configured.
     ///
     /// Spec: AGT-API-02, AGT-ACC-15
@@ -77,6 +81,7 @@ impl Default for AgentRuntimeConfig {
         Self {
             default_provider: defaults::DEFAULT_PROVIDER.to_string(),
             default_model: defaults::DEFAULT_MODEL.to_string(),
+            default_thinking_level: defaults::DEFAULT_THINKING_LEVEL.to_string(),
             fallback_models: Vec::new(),
             subagent_roles: BTreeMap::new(),
             system_prompt: None,
@@ -98,6 +103,35 @@ impl Default for AgentRuntimeConfig {
 }
 
 impl AgentRuntimeConfig {
+    /// Builds the complete default primary model target from the split defaults.
+    ///
+    /// `default` and `auto` map to an unspecified thinking level, while `none` remains explicit.
+    ///
+    /// Spec: AGT-API-02, PROTO-API-01
+    pub(crate) fn default_primary(&self) -> CoreResult<ModelSpec> {
+        let level = self.default_thinking_level.as_str();
+        let thinking_level = match level {
+            "default" | "auto" => None,
+            _ => Some(ThinkingLevel::parse(level).ok_or_else(|| {
+                CoreError::Config("default_thinking_level is invalid".to_string())
+            })?),
+        };
+        let spec = ModelSpec::parse(&format!(
+            "{}/{}:{}",
+            self.default_provider, self.default_model, level
+        ))?;
+        if spec.provider != self.default_provider
+            || spec.model != self.default_model
+            || spec.thinking_level != thinking_level
+        {
+            return Err(CoreError::Config(
+                "default_provider, default_model, and default_thinking_level must form one complete model target"
+                    .to_string(),
+            ));
+        }
+        Ok(spec)
+    }
+
     /// Enforces numeric bounds and fallback-model syntax from `AGT-API-02`.
     pub(crate) fn validate(&self) -> CoreResult<()> {
         let checks = [
@@ -137,6 +171,11 @@ impl AgentRuntimeConfig {
                 )));
             }
         }
+        self.default_primary().map_err(|error| {
+            CoreError::Config(format!(
+                "agent_runtime configuration invalid: default model target is invalid: {error}"
+            ))
+        })?;
         for fallback in &self.fallback_models {
             ModelSpec::parse(fallback)?;
         }
@@ -248,16 +287,30 @@ fn validate_section<'a>(
 
 #[cfg(test)]
 mod tests {
-    use super::{resolve_section, validate_section, SECTION};
+    use super::{resolve_section, validate_section, AgentRuntimeConfig, SECTION};
     use rcode_core::{
         ConfigDocument, ConfigValidationPayload, HookOutcome, Scope,
     };
+    use rcode_protocol::ThinkingLevel;
     use serde_json::{json, Value};
 
     fn document(value: Value) -> ConfigDocument {
         let mut document = ConfigDocument::new();
         document.insert(SECTION.to_string(), value);
         document
+    }
+
+    fn config_with_default_target(
+        provider: &str,
+        model: &str,
+        level: &str,
+    ) -> AgentRuntimeConfig {
+        AgentRuntimeConfig {
+            default_provider: provider.to_string(),
+            default_model: model.to_string(),
+            default_thinking_level: level.to_string(),
+            ..AgentRuntimeConfig::default()
+        }
     }
 
     #[test]
@@ -294,6 +347,7 @@ mod tests {
         })));
         let config = resolve_section(&scope.config()).expect("integer duration");
         assert_eq!(config.request_timeout_ms, 250);
+        assert_eq!(config.default_thinking_level, "default");
         assert_eq!(
             config.streaming_timeout_ms,
             super::AgentRuntimeConfig::default().streaming_timeout_ms
@@ -373,5 +427,149 @@ mod tests {
         assert_eq!(config.streaming_timeout_ms, 120_000);
         assert_eq!(config.tool_batch_timeout_ms, 3_600_000);
         assert_eq!(config.max_tool_iterations, 128);
+        assert_eq!(config.default_thinking_level, "default");
+        assert_eq!(
+            config
+                .default_primary()
+                .expect("default primary target")
+                .to_string(),
+            "openai/gpt-4o-mini:default"
+        );
+    }
+
+    #[test]
+    fn default_primary_preserves_default_auto_and_none_distinction() {
+        let default_target = AgentRuntimeConfig::default()
+            .default_primary()
+            .expect("default primary target");
+        assert_eq!(default_target.provider, "openai");
+        assert_eq!(default_target.model, "gpt-4o-mini");
+        assert_eq!(default_target.thinking_level, None);
+        assert_eq!(default_target.to_string(), "openai/gpt-4o-mini:default");
+
+        for alias in ["default", "auto"] {
+            let target = config_with_default_target("vendor", "model-a", alias)
+                .default_primary()
+                .expect("alias target");
+            assert_eq!(target.thinking_level, None);
+            assert_eq!(target.to_string(), "vendor/model-a:default");
+        }
+
+        let none_target = config_with_default_target("vendor", "model-a", "none")
+            .default_primary()
+            .expect("explicit none target");
+        assert_eq!(none_target.thinking_level, Some(ThinkingLevel::None));
+        assert_eq!(none_target.to_string(), "vendor/model-a:none");
+
+        let custom_target =
+            config_with_default_target("vendor", "model-a", "Vendor-Deep_2")
+                .default_primary()
+                .expect("custom level target");
+        assert_eq!(
+            custom_target.thinking_level,
+            Some(ThinkingLevel::Custom("Vendor-Deep_2".to_string()))
+        );
+    }
+
+    #[test]
+    fn default_target_validation_rejects_invalid_components_and_levels() {
+        for level in ["", "high:extra", "high,low", " high", "high ", "high\n"] {
+            assert!(
+                config_with_default_target("vendor", "model-a", level)
+                    .validate()
+                    .is_err(),
+                "default_thinking_level '{level}' must be rejected"
+            );
+        }
+        for (provider, model) in [
+            ("", "model-a"),
+            ("openai", ""),
+            ("open ai", "model-a"),
+            ("openai", "model a"),
+            ("open/ai", "model-a"),
+        ] {
+            assert!(
+                config_with_default_target(provider, model, "default")
+                    .validate()
+                    .is_err(),
+                "split default target '{provider}/{model}' must be rejected"
+            );
+        }
+        for level in ["default", "auto", "none", "high", "Vendor-Deep_2"] {
+            assert!(config_with_default_target("vendor", "model-a", level)
+                .validate()
+                .is_ok());
+        }
+
+        let mut config = AgentRuntimeConfig::default();
+        config.fallback_models = vec!["vendor/model-b".to_string()];
+        assert!(config.validate().is_err());
+        config.fallback_models = vec!["vendor/model-b:auto".to_string()];
+        assert!(config.validate().is_ok());
+
+        config.subagent_roles.insert(
+            "worker".to_string(),
+            super::SubagentRoleConfig {
+                description: "Worker".to_string(),
+                model: Some("vendor/model-b".to_string()),
+                ..Default::default()
+            },
+        );
+        assert!(config.validate().is_err());
+        config.subagent_roles.get_mut("worker").unwrap().model =
+            Some("vendor/model-c:none".to_string());
+        assert!(config.validate().is_ok());
+    }
+
+    #[tokio::test]
+    async fn hook_validates_default_thinking_level_with_value_free_reason() {
+        let hook_scope = Scope::new_root(ConfigDocument::new());
+        let bindings = crate::config_bindings::register(&hook_scope)
+            .expect("register agent runtime config bindings");
+
+        for level in ["not a level", "high:extra", "high,low"] {
+            let current = Scope::new_root(ConfigDocument::new()).config();
+            let candidate = Scope::new_root(document(json!({
+                "default_thinking_level": level,
+            })))
+            .config();
+            let mut payload = ConfigValidationPayload {
+                current,
+                candidate,
+                changed_sections: vec![SECTION.to_string()],
+                rejection_reason: None,
+            };
+            let outcome = validate_section(&mut payload, std::sync::Arc::clone(&bindings))
+                .await
+                .expect("hook must not return an arbitrary error");
+            assert_eq!(outcome, HookOutcome::ShortCircuit);
+            let reason = payload.rejection_reason.expect("rejection reason");
+            assert!(
+                !reason.contains(level),
+                "reason must not expose '{level}': {reason}"
+            );
+        }
+
+        for level in ["default", "auto", "none", "Vendor-Deep_2"] {
+            let current = Scope::new_root(ConfigDocument::new()).config();
+            let candidate = Scope::new_root(document(json!({
+                "default_thinking_level": level,
+            })))
+            .config();
+            let mut payload = ConfigValidationPayload {
+                current,
+                candidate,
+                changed_sections: vec![SECTION.to_string()],
+                rejection_reason: None,
+            };
+            let outcome = validate_section(&mut payload, std::sync::Arc::clone(&bindings))
+                .await
+                .expect("hook must not return an arbitrary error");
+            assert_eq!(
+                outcome,
+                HookOutcome::Continue,
+                "level '{level}' should pass validation"
+            );
+        }
     }
 }

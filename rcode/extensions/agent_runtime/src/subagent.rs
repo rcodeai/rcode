@@ -23,7 +23,8 @@ use rcode_protocol::keys;
 use rcode_protocol::topics;
 use rcode_protocol::{
     validate_tool_history, ActivityStatus, AgentContextState, AgentId, AgentLaunchKind,
-    AgentMailbox, ChildConversation, ChildDisplayEvent, ContextMode, DialogMessage, ModelSpec,
+    AgentMailbox, AgentRetryBlockReason, ChildConversation, ChildDisplayEvent, ContextMode,
+    DialogMessage, ModelSpec,
     OperationId, OperationMessage, OperationSource, SessionId, SessionModelConfig,
     SubagentCompletedEvent, SubagentResult, SubagentResultHookPayload, SubagentRoleInfo,
     SubagentResume, SubagentSpawnHookPayload, SubagentSpawner, SubagentSpec, ToolFeedback,
@@ -34,6 +35,94 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use uuid::Uuid;
+
+/// Typed, model-facing reasons an explicit child resume is rejected before dispatch.
+///
+/// Spec: AGT-API-05, TOOL-API-04
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ResumeRejection {
+    LookupMiss {
+        requested: AgentId,
+        session_id: SessionId,
+    },
+    Busy {
+        requested: AgentId,
+    },
+    CompletedRequiresTask {
+        requested: AgentId,
+    },
+    UnsafeRetry {
+        requested: AgentId,
+        reason: AgentRetryBlockReason,
+    },
+}
+
+fn child_retry_guidance(reason: AgentRetryBlockReason) -> &'static str {
+    match reason {
+        AgentRetryBlockReason::Completed => {
+            "completed; supply a new nonempty 'task' to continue."
+        }
+        AgentRetryBlockReason::MaxIterationsReached => {
+            "max iterations reached; no automatic replay; supply a new nonempty 'task' to continue."
+        }
+        AgentRetryBlockReason::BudgetExhausted => {
+            "retry budget exhausted; no automatic replay; supply a new nonempty 'task' to continue."
+        }
+        AgentRetryBlockReason::UnknownOutcome => {
+            "unknown outcome; no automatic replay; review the result, then supply a new nonempty 'task' to continue."
+        }
+        AgentRetryBlockReason::DescendantUncertainty => {
+            "descendant uncertainty; no automatic replay; review the result, then supply a new nonempty 'task' to continue."
+        }
+        AgentRetryBlockReason::UnsafePhase => {
+            "unsafe phase; no automatic replay; supply a new nonempty 'task' to continue."
+        }
+        AgentRetryBlockReason::UnverifiedFreshness => {
+            "unverified freshness; no automatic replay; supply a new nonempty 'task' to continue."
+        }
+        AgentRetryBlockReason::Mismatch => {
+            "history mismatch; no automatic replay; supply a new nonempty 'task' to continue."
+        }
+    }
+}
+
+impl ResumeRejection {
+    fn for_retry_barrier(requested: AgentId, reason: AgentRetryBlockReason) -> Self {
+        match reason {
+            AgentRetryBlockReason::Completed => Self::CompletedRequiresTask { requested },
+            reason => Self::UnsafeRetry { requested, reason },
+        }
+    }
+
+    fn message(&self) -> String {
+        match self {
+            Self::LookupMiss {
+                requested,
+                session_id,
+            } => format!(
+                "resume_subagent: no child '{}' in current session '{}'. Copy the exact full ID from spawn_subagent output and retry with task; do not guess another.",
+                requested.0, session_id.0
+            ),
+            Self::Busy { requested } => format!(
+                "resume_subagent: child '{}' is already executing; wait for it to finish before resuming.",
+                requested.0
+            ),
+            Self::CompletedRequiresTask { requested } => format!(
+                "resume_subagent: child '{}' completed; supply a new nonempty 'task' to continue.",
+                requested.0
+            ),
+            Self::UnsafeRetry { requested, reason } => format!(
+                "resume_subagent: child '{}' cannot retry without input: {}",
+                requested.0,
+                child_retry_guidance(*reason)
+            ),
+        }
+    }
+
+    fn into_error(self) -> CoreError {
+        CoreError::Config(self.message())
+    }
+}
 
 #[async_trait]
 impl SubagentSpawner for RuntimeServiceBinding {
@@ -454,61 +543,41 @@ impl RuntimeCore {
             })?),
         };
         let registered_title = spec.name.clone().filter(|name| !name.trim().is_empty());
-        let inherits_session_model =
-            spec.role.as_deref() == Some("task") && config.subagent_roles.is_empty();
-        let session_model = if inherits_session_model {
-            Some(SessionModelConfig::from_metadata(&session.meta().metadata)?)
-        } else {
-            None
-        };
-        let (session_primary, session_fallbacks) = match session_model {
-            Some(settings) => (settings.primary, settings.fallbacks),
-            None => (None, Vec::new()),
-        };
+        let task_role = spec.role.as_deref() == Some("task") && config.subagent_roles.is_empty();
+        let session_model = SessionModelConfig::from_metadata(&session.meta().metadata)?;
+        let session_primary = session_model.primary.ok_or_else(|| {
+            CoreError::Config(
+                "session metadata has no primary model selection".to_string(),
+            )
+        })?;
+        let session_fallbacks = session_model.fallbacks;
         let role_primary = role_config
             .and_then(|role| role.model.as_deref())
             .map(ModelSpec::parse)
             .transpose()?;
-        let mut primary = session_primary
-            .or(role_primary)
-            .unwrap_or(ModelSpec {
-                provider: config.default_provider.clone(),
-                model: config.default_model.clone(),
-                thinking_level: None,
-            });
-        // Spec: AGT-API-02, PROTO-API-01
-        if !inherits_session_model
-            || spec.provider_override.is_some()
-            || spec.model_override.is_some()
-            || spec.thinking_level.is_some()
-        {
-            if let Some(provider) = spec.provider_override.take() {
-                primary.provider = provider;
-            }
-            if let Some(model) = spec.model_override.take() {
-                primary.model = model;
-                primary.thinking_level = spec.thinking_level.take();
-            } else if let Some(thinking_level) = spec.thinking_level.take() {
-                primary.thinking_level = Some(thinking_level);
-            }
+        let mut primary = role_primary.unwrap_or(session_primary);
+        // Precedence: explicit child override > role > session selection; an omitted model
+        // retains the selected thinking level, while an explicit target clears or replaces it.
+        // Spec: AGT-API-02, AGT-API-05, PROTO-API-01
+        if let Some(provider) = spec.provider_override.take() {
+            primary.provider = provider;
         }
-        let fallback_candidates = if inherits_session_model {
-            if session_fallbacks.is_empty() {
-                parse_fallback_models(&config.fallback_models)?
-            } else {
-                session_fallbacks
+        if let Some(model) = spec.model_override.take() {
+            primary.model = model;
+            primary.thinking_level = spec.thinking_level.take();
+        } else if let Some(thinking_level) = spec.thinking_level.take() {
+            primary.thinking_level = Some(thinking_level);
+        }
+        let fallback_candidates = match role_config {
+            Some(role) if !role.fallback_models.is_empty() => {
+                parse_fallback_models(&role.fallback_models)?
             }
-        } else {
-            let fallback_models = role_config
-                .map(|role| role.fallback_models.as_slice())
-                .filter(|fallbacks| !fallbacks.is_empty())
-                .unwrap_or(config.fallback_models.as_slice());
-            parse_fallback_models(fallback_models)?
+            _ => session_fallbacks,
         };
         let mut candidates = Vec::with_capacity(1 + fallback_candidates.len());
         candidates.push(primary);
         candidates.extend(fallback_candidates);
-        let system_prompt = if inherits_session_model {
+        let system_prompt = if task_role {
             config.system_prompt.clone()
         } else {
             spec.system_prompt_override
@@ -679,7 +748,13 @@ impl RuntimeCore {
         let registration = lease
             .load_child_conversation(&resume.agent_id)
             .await?
-            .ok_or_else(|| CoreError::Config("subagent is not registered".to_string()))?;
+            .ok_or_else(|| {
+                ResumeRejection::LookupMiss {
+                    requested: resume.agent_id.clone(),
+                    session_id: parent.session_id.clone(),
+                }
+                .into_error()
+            })?;
         if registration.child_agent_id != resume.agent_id
             || registration.parent_agent_id != parent.agent_id
         {
@@ -815,7 +890,17 @@ impl RuntimeCore {
             )
             .await?;
         } else {
-            recovery::consume_child_retry(&lease, &parent.session_id, &resume.agent_id).await?;
+            match recovery::consume_child_retry(&lease, &parent.session_id, &resume.agent_id)
+                .await?
+            {
+                Ok(()) => {}
+                Err(reason) => {
+                    return Err(
+                        ResumeRejection::for_retry_barrier(resume.agent_id.clone(), reason)
+                            .into_error(),
+                    );
+                }
+            }
         }
 
         // FailFast gate for new input. An input-free retry never reruns input hooks. A hook can
@@ -1413,9 +1498,10 @@ impl<'a> ChildExecutionClaim<'a> {
     ) -> CoreResult<Self> {
         let mut active = lock_or_recover(&session.active_children);
         if !active.insert(child_agent_id.clone()) {
-            return Err(CoreError::Config(
-                "subagent is already executing".to_string(),
-            ));
+            return Err(ResumeRejection::Busy {
+                requested: child_agent_id,
+            }
+            .into_error());
         }
         Ok(Self {
             session,

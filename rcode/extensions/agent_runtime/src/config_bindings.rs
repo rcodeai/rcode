@@ -25,6 +25,7 @@ use std::sync::Arc;
 pub(crate) mod defaults {
     pub(crate) const DEFAULT_PROVIDER: &str = "openai";
     pub(crate) const DEFAULT_MODEL: &str = "gpt-4o-mini";
+    pub(crate) const DEFAULT_THINKING_LEVEL: &str = "default";
     pub(crate) const REQUEST_TIMEOUT_MS: u64 = 120_000;
     pub(crate) const STREAMING_TIMEOUT_MS: u64 = 120_000;
     pub(crate) const MAX_RETRIES: u32 = 2;
@@ -105,7 +106,7 @@ define_field!(
     String,
     defaults::DEFAULT_PROVIDER.to_string(),
     FieldNull::Reject,
-    ApplyTiming::NextTurn,
+    ApplyTiming::NewSession,
     DisclosurePolicy::OwnerSafeProjection,
     PersistenceSensitivity::Ordinary,
     decode_json, "select the default provider for model requests"
@@ -116,10 +117,21 @@ define_field!(
     String,
     defaults::DEFAULT_MODEL.to_string(),
     FieldNull::Reject,
-    ApplyTiming::NextTurn,
+    ApplyTiming::NewSession,
     DisclosurePolicy::OwnerSafeProjection,
     PersistenceSensitivity::Ordinary,
     decode_json, "select the default model for requests"
+);
+define_field!(
+    default_thinking_level,
+    default_thinking_level,
+    String,
+    defaults::DEFAULT_THINKING_LEVEL.to_string(),
+    FieldNull::Reject,
+    ApplyTiming::NewSession,
+    DisclosurePolicy::OwnerSafeProjection,
+    PersistenceSensitivity::Ordinary,
+    decode_json, "set the default thinking level for model requests"
 );
 define_field!(
     fallback_models,
@@ -127,7 +139,7 @@ define_field!(
     Vec<String>,
     Vec::new(),
     FieldNull::Reject,
-    ApplyTiming::NextTurn,
+    ApplyTiming::NewSession,
     DisclosurePolicy::OwnerSafeProjection,
     PersistenceSensitivity::Ordinary,
     decode_json, "set ordered fallback targets for model requests"
@@ -388,6 +400,7 @@ fn owner_declaration() -> OwnerDeclaration {
         vec![
             declare_field!(default_provider),
             declare_field!(default_model),
+            declare_field!(default_thinking_level),
             declare_field!(fallback_models),
             declare_field!(subagent_roles),
             declare_field!(system_prompt),
@@ -491,6 +504,10 @@ impl AgentRuntimeBindings {
         Ok(AgentRuntimeConfig {
             default_provider: evaluation.get(&default_provider::FINAL)?.as_ref().clone(),
             default_model: evaluation.get(&default_model::FINAL)?.as_ref().clone(),
+            default_thinking_level: evaluation
+                .get(&default_thinking_level::FINAL)?
+                .as_ref()
+                .clone(),
             fallback_models: evaluation.get(&fallback_models::FINAL)?.as_ref().clone(),
             subagent_roles: evaluation.get(&subagent_roles::FINAL)?.as_ref().clone(),
             system_prompt: evaluation.get(&system_prompt::FINAL)?.as_ref().clone(),
@@ -518,6 +535,7 @@ pub(crate) fn register(scope: &Scope) -> CoreResult<Arc<AgentRuntimeBindings>> {
 
     register_field!(owner, default_provider)?;
     register_field!(owner, default_model)?;
+    register_field!(owner, default_thinking_level)?;
     register_field!(owner, fallback_models)?;
     register_field!(owner, subagent_roles)?;
     register_field!(owner, system_prompt)?;
@@ -537,6 +555,7 @@ pub(crate) fn register(scope: &Scope) -> CoreResult<Arc<AgentRuntimeBindings>> {
 
     register_presentation!(owner, default_provider, InputSyntax::String);
     register_presentation!(owner, default_model, InputSyntax::String);
+    register_presentation!(owner, default_thinking_level, InputSyntax::String);
     register_presentation!(owner, fallback_models, InputSyntax::StringArray);
     register_presentation!(owner, subagent_roles, member_schema: SUBAGENT_ROLES_MEMBER_SCHEMA);
     register_presentation!(owner, system_prompt, InputSyntax::String);
@@ -612,6 +631,7 @@ fn project_owner_payload(
     if payload.is_default_only() {
         project_default_if_requested!(payload, owner, key, default_provider);
         project_default_if_requested!(payload, owner, key, default_model);
+        project_default_if_requested!(payload, owner, key, default_thinking_level);
         project_default_if_requested!(payload, owner, key, fallback_models);
         project_default_if_requested!(payload, owner, key, subagent_roles);
         project_default_if_requested!(payload, owner, key, system_prompt);
@@ -632,6 +652,7 @@ fn project_owner_payload(
     }
     project_if_requested!(payload, owner, key, default_provider);
     project_if_requested!(payload, owner, key, default_model);
+    project_if_requested!(payload, owner, key, default_thinking_level);
     project_if_requested!(payload, owner, key, fallback_models);
     project_if_requested!(payload, owner, key, subagent_roles);
     project_if_requested!(payload, owner, key, system_prompt);
@@ -883,9 +904,9 @@ fn push_row<T: PresentationProjection + Send + Sync + 'static>(
 mod tests {
     use super::{defaults, register, AgentRuntimeBindings, SECTION};
     use rcode_config_contract::{
-        Disclosure, EvidenceSet, FieldSourceEvidence, PendingObservation, PresentationBatch,
-        PresentationEvidence, PresentationInput, PresentationRequest, PresentationView,
-        SafeDisplayValue, SourceFlags,
+        ApplyTiming, Disclosure, EvidenceSet, FieldSourceEvidence, PendingObservation,
+        PresentationBatch, PresentationEvidence, PresentationInput, PresentationRequest,
+        PresentationView, SafeDisplayValue, SourceFlags,
     };
     use rcode_core::{ConfigDocument, ConfigPath, Scope};
     use serde_json::json;
@@ -906,6 +927,7 @@ mod tests {
             "agent_runtime".to_string(),
             json!({
                 "default_model": "pinned-model",
+                "default_thinking_level": "high",
                 "request_timeout_ms": "2m",
                 "streaming_timeout_ms": "1h",
                 "subagent_roles": {
@@ -957,6 +979,7 @@ mod tests {
             .expect("effective candidate");
 
         assert_eq!(pinned_config.default_model, "pinned-model");
+        assert_eq!(pinned_config.default_thinking_level, "high");
         assert_eq!(pinned_config.request_timeout_ms, 120_000);
         assert_eq!(pinned_config.streaming_timeout_ms, 3_600_000);
         assert_eq!(
@@ -966,6 +989,10 @@ mod tests {
             Some("private role prompt")
         );
         assert_eq!(effective_config.default_model, "effective-model");
+        assert_eq!(
+            effective_config.default_thinking_level,
+            defaults::DEFAULT_THINKING_LEVEL
+        );
         assert_eq!(
             effective_config.request_timeout_ms,
             defaults::REQUEST_TIMEOUT_MS
@@ -1045,6 +1072,10 @@ mod tests {
         ));
         assert!(matches!(
             syntax("agent_runtime.default_model"),
+            Some(rcode_config_contract::InputSyntax::String)
+        ));
+        assert!(matches!(
+            syntax("agent_runtime.default_thinking_level"),
             Some(rcode_config_contract::InputSyntax::String)
         ));
         assert!(matches!(
@@ -1309,6 +1340,7 @@ mod tests {
             .expect("verified presentation metadata");
         let names = [
             "agent_runtime.default_provider",
+            "agent_runtime.default_thinking_level",
             "agent_runtime.fallback_models",
             "agent_runtime.system_prompt",
             "agent_runtime.subagent_roles",
@@ -1357,6 +1389,12 @@ mod tests {
             )))
         );
         assert_eq!(
+            row("agent_runtime.default_thinking_level").default,
+            Disclosure::Known(Some(SafeDisplayValue::string(
+                defaults::DEFAULT_THINKING_LEVEL,
+            )))
+        );
+        assert_eq!(
             row("agent_runtime.fallback_models").default,
             Disclosure::Known(Some(SafeDisplayValue::array(Vec::new())))
         );
@@ -1397,6 +1435,115 @@ mod tests {
             assert_eq!(row.origin, Disclosure::Withheld);
             assert_eq!(row.source, Disclosure::Withheld);
         }
+    }
+
+    #[tokio::test]
+    async fn model_defaults_are_new_session_and_thinking_level_is_presented() {
+        let mut document = ConfigDocument::new();
+        document.insert(
+            SECTION.to_string(),
+            json!({
+                "default_provider": "vendor",
+                "default_model": "model-a",
+                "default_thinking_level": "high",
+                "fallback_models": ["vendor/model-b:auto"]
+            }),
+        );
+        let scope = Scope::new_root(document);
+        let bindings = register(&scope).expect("register agent runtime CQC owner");
+        let snapshot = scope.config();
+        let evaluated = bindings
+            .evaluate(Arc::clone(&snapshot))
+            .expect("evaluate model defaults");
+        assert_eq!(evaluated.default_thinking_level, "high");
+        assert_eq!(
+            evaluated
+                .default_primary()
+                .expect("default primary target")
+                .to_string(),
+            "vendor/model-a:high"
+        );
+        let metadata = bindings
+            .registry
+            .presentation_metadata()
+            .expect("verified presentation metadata");
+        let names = [
+            "agent_runtime.default_provider",
+            "agent_runtime.default_model",
+            "agent_runtime.default_thinking_level",
+            "agent_runtime.fallback_models",
+        ];
+        let entries = names
+            .iter()
+            .copied()
+            .map(|name| {
+                let metadata = metadata
+                    .iter()
+                    .find(|metadata| metadata.key().name() == name)
+                    .expect("selected metadata")
+                    .clone();
+                let fields: Vec<FieldSourceEvidence> = metadata
+                    .field_closure()
+                    .iter()
+                    .map(|field| FieldSourceEvidence {
+                        path: *field.path(),
+                        source: SourceFlags {
+                            file: true,
+                            ..SourceFlags::default()
+                        },
+                    })
+                    .collect();
+                let evidence = PresentationEvidence::from_exact_view(
+                    snapshot.clone(),
+                    EvidenceSet::new(
+                        fields,
+                        Some(PendingObservation::from_exact_pin(
+                            snapshot.clone(),
+                            Vec::new(),
+                        )),
+                    ),
+                );
+                (
+                    PresentationRequest {
+                        view: PresentationView::Pinned,
+                        metadata,
+                    },
+                    PresentationInput::from_selected_view(
+                        PresentationView::Pinned,
+                        snapshot.clone(),
+                        evidence,
+                    ),
+                )
+            })
+            .collect();
+        let rows = PresentationBatch::new(entries, bindings.registry.verify().unwrap())
+            .expect("pinned batch")
+            .dispatch(&scope)
+            .await
+            .expect("pinned dispatch");
+        assert_eq!(rows.len(), names.len());
+        let row = |name: &str| {
+            rows.iter()
+                .find(|row| row.key.name() == name)
+                .expect("pinned row")
+        };
+        for name in names {
+            assert_eq!(
+                row(name).apply,
+                Disclosure::Known(ApplyTiming::NewSession),
+                "unexpected apply timing for {name}"
+            );
+        }
+        assert_eq!(
+            row("agent_runtime.default_thinking_level").default,
+            Disclosure::Known(Some(SafeDisplayValue::string(
+                defaults::DEFAULT_THINKING_LEVEL,
+            )))
+        );
+        assert_eq!(
+            row("agent_runtime.default_thinking_level").effective,
+            Disclosure::Known(SafeDisplayValue::string("high"))
+        );
     }
 
     #[tokio::test]

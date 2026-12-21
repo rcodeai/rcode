@@ -819,7 +819,21 @@ async fn pre_seal_controller_calls_settle_and_post_seal_calls_are_cancelled() {
             .expect("store an attachable session");
         let attached = harness
             .controller.attach_session(common::operation_context(), &stored.session_id).await.expect("attach after StopIngress is admitted").outcome;
-        assert_eq!(attached, stored);
+        let mut expected_attached = stored.clone();
+        expected_attached
+            .metadata
+            .insert("model".to_string(), "fake/m:default".to_string());
+        expected_attached
+            .metadata
+            .insert("model_fallbacks".to_string(), String::new());
+        assert_eq!(attached, expected_attached);
+        assert_eq!(
+            store
+                .load_session(&stored.session_id)
+                .await
+                .expect("attached legacy metadata persisted"),
+            expected_attached
+        );
         let created = harness
             .controller.create_session(common::operation_context(), Some("created-late".to_string()), Vec::new(), BTreeMap::new(), None).await.expect("create after StopIngress is admitted").outcome;
 
@@ -2202,6 +2216,149 @@ async fn legacy_v2_checkpoint_restores_history_and_metrics_without_child_registr
 }
 
 #[tokio::test]
+async fn checkpoint_rejects_incomplete_legacy_live_model_metadata() {
+    within(async {
+        let config = AgentRuntimeConfig {
+            default_provider: "fake".to_string(),
+            default_model: "new-model".to_string(),
+            default_thinking_level: "high".to_string(),
+            fallback_models: vec!["fallback/fallback-model:low".to_string()],
+            ..AgentRuntimeConfig::default()
+        };
+
+        // External mode: complete metadata prepares, incomplete metadata rejects with no store
+        // calls and no partial live or stored state.
+        let store = MemoryStore::new();
+        let root = Scope::new_root(config_document(&config));
+        root.register_service::<dyn SessionStore>(as_store(Arc::clone(&store)))
+            .expect("session store service");
+        let extension = create_extension().expect("factory");
+        extension.init(&root).await.expect("init");
+        root.config_store()
+            .freeze_startup()
+            .expect("freeze startup configuration");
+        extension
+            .post_init(&root)
+            .await
+            .expect("post init activation");
+        let participant = participant_of(&extension);
+        let controller = root
+            .require_service::<dyn SessionController>()
+            .expect("controller");
+        let mut external = valid_fallback_payload("s1");
+        external["store_mode"] = serde_json::json!("external");
+        let external_meta = external["fallback"]["sessions"][0]["meta"].clone();
+        external["sessions"][0]["meta"] = external_meta;
+        external["fallback"] = serde_json::Value::Null;
+        participant
+            .prepare_restore(
+                &root,
+                3,
+                &serde_json::to_vec(&external).expect("valid external payload"),
+            )
+            .await
+            .expect("complete external metadata prepares");
+        let mut missing_model = external.clone();
+        missing_model["sessions"][0]["meta"]["metadata"]
+            .as_object_mut()
+            .expect("metadata object")
+            .remove("model");
+        let mut missing_fallbacks = external.clone();
+        missing_fallbacks["sessions"][0]["meta"]["metadata"]
+            .as_object_mut()
+            .expect("metadata object")
+            .remove("model_fallbacks");
+
+        let creates_before = store.create_session_calls();
+        let loads_before = store.load_session_calls();
+        let leases_before = store.lease_session_calls();
+        for (case, payload) in [
+            ("missing model", missing_model),
+            ("missing model_fallbacks", missing_fallbacks),
+        ] {
+            let error = participant
+                .prepare_restore(
+                    &root,
+                    3,
+                    &serde_json::to_vec(&payload).expect("incomplete payload"),
+                )
+                .await
+                .expect_err(case);
+            assert!(matches!(error, CoreError::Checkpoint(_)), "{case}: {error:?}");
+        }
+        assert_eq!(store.create_session_calls(), creates_before);
+        assert_eq!(store.load_session_calls(), loads_before);
+        assert_eq!(store.lease_session_calls(), leases_before);
+        assert!(controller
+            .list_active_sessions()
+            .await
+            .expect("no live sessions")
+            .is_empty());
+        assert!(controller
+            .list_stored_sessions()
+            .await
+            .expect("no stored sessions")
+            .is_empty());
+        root.cancel();
+        extension.shutdown(&root).await.expect("shutdown");
+
+        // Fallback mode rejects the same incomplete records before any partial apply.
+        let root = Scope::new_root(config_document(&config));
+        let extension = create_extension().expect("factory");
+        extension.init(&root).await.expect("init");
+        root.config_store()
+            .freeze_startup()
+            .expect("freeze startup configuration");
+        extension
+            .post_init(&root)
+            .await
+            .expect("post init activation");
+        let participant = participant_of(&extension);
+        let controller = root
+            .require_service::<dyn SessionController>()
+            .expect("controller");
+        let valid = valid_fallback_payload("s1");
+        let mut missing_model = valid.clone();
+        missing_model["fallback"]["sessions"][0]["meta"]["metadata"]
+            .as_object_mut()
+            .expect("metadata object")
+            .remove("model");
+        let mut missing_fallbacks = valid;
+        missing_fallbacks["fallback"]["sessions"][0]["meta"]["metadata"]
+            .as_object_mut()
+            .expect("metadata object")
+            .remove("model_fallbacks");
+        for (case, payload) in [
+            ("missing model", missing_model),
+            ("missing model_fallbacks", missing_fallbacks),
+        ] {
+            let error = participant
+                .prepare_restore(
+                    &root,
+                    3,
+                    &serde_json::to_vec(&payload).expect("incomplete payload"),
+                )
+                .await
+                .expect_err(case);
+            assert!(matches!(error, CoreError::Checkpoint(_)), "{case}: {error:?}");
+            assert!(controller
+                .list_active_sessions()
+                .await
+                .expect("no partial live state")
+                .is_empty());
+            assert!(controller
+                .list_stored_sessions()
+                .await
+                .expect("no partial fallback state")
+                .is_empty());
+        }
+        root.cancel();
+        extension.shutdown(&root).await.expect("shutdown");
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn prepare_restore_rejects_incompatible_payloads_without_mutating_state() {
     within(async {
         let root = Scope::new_root(ConfigDocument::new());
@@ -2762,7 +2919,10 @@ fn fallback_session_json(session_id: &str) -> serde_json::Value {
             "title": null,
             "created_at_ms": 1,
             "tags": [],
-            "metadata": {},
+            "metadata": {
+                "model": "fake/m:default",
+                "model_fallbacks": "",
+            },
             "extra": {},
         },
         "agents": [],

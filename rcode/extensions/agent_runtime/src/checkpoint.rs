@@ -19,13 +19,13 @@ use rcode_core::{
 };
 use rcode_protocol::keys;
 use rcode_protocol::{
-    AgentArtifactSnapshot, AgentContextState, AgentHistoryBinding, AgentId, AgentMailbox,
-    AgentMailboxMessage, AgentMailboxSnapshot, AgentRecovery, ArtifactEntry, ArtifactStore,
-    ChildConversation, ContextMode, DialogMessage, SessionId, SessionLease, SessionMeta,
-    SessionModelConfig, SessionStore, TurnMetricsRecord,
+    session_metadata_keys, AgentArtifactSnapshot, AgentContextState, AgentHistoryBinding, AgentId,
+    AgentMailbox, AgentMailboxMessage, AgentMailboxSnapshot, AgentRecovery, ArtifactEntry,
+    ArtifactStore, ChildConversation, ContextMode, DialogMessage, SessionId, SessionLease,
+    SessionMeta, SessionModelConfig, SessionStore, TurnMetricsRecord,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 
@@ -433,13 +433,18 @@ impl RuntimeCore {
             ));
         }
         for handle in &sessions {
-            if handle.meta().session_id != handle.session_id
+            let meta = handle.meta();
+            if meta.session_id != handle.session_id
                 || handle.agent_id != root_agent_id(&handle.session_id)
             {
                 return Err(checkpoint_error(
                     "agent_runtime live session identity is inconsistent",
                 ));
             }
+            require_live_session_model_metadata(
+                &meta.metadata,
+                "captured live session model metadata is incomplete or invalid",
+            )?;
             if !handle.root_mailbox.is_empty() {
                 return Err(checkpoint_error(
                     "agent_runtime root mailbox received messages after the drain",
@@ -1131,6 +1136,21 @@ fn checkpoint_error(message: &str) -> CoreError {
     CoreError::Checkpoint(message.to_string())
 }
 
+/// Live handles require both reserved model keys with valid values; a present empty fallback
+/// list is valid (`AGT-API-08`).
+fn require_live_session_model_metadata(
+    metadata: &BTreeMap<String, String>,
+    message: &'static str,
+) -> CoreResult<()> {
+    if !metadata.contains_key(session_metadata_keys::MODEL)
+        || !metadata.contains_key(session_metadata_keys::MODEL_FALLBACKS)
+    {
+        return Err(checkpoint_error(message));
+    }
+    SessionModelConfig::from_metadata(metadata).map_err(|_| checkpoint_error(message))?;
+    Ok(())
+}
+
 // Spec: AGT-API-08, PROTO-API-01
 fn validate_snapshot(
     snapshot: &AgentRuntimeCheckpointV3,
@@ -1163,15 +1183,19 @@ fn validate_snapshot(
             })?;
             validate_fallback(fallback)?;
             for live in &snapshot.sessions {
-                if !fallback
+                let Some(session) = fallback
                     .sessions
                     .iter()
-                    .any(|session| session.meta.session_id == live.session_id)
-                {
+                    .find(|session| session.meta.session_id == live.session_id)
+                else {
                     return Err(checkpoint_error(
                         "a restored live session is missing from the fallback store",
                     ));
-                }
+                };
+                require_live_session_model_metadata(
+                    &session.meta.metadata,
+                    "restored live session model metadata is incomplete or invalid",
+                )?;
             }
         }
     }
@@ -1189,9 +1213,10 @@ fn validate_snapshot(
                         "restored session metadata does not match its identifier",
                     ));
                 }
-                SessionModelConfig::from_metadata(&meta.metadata).map_err(|_| {
-                    checkpoint_error("restored session model metadata is invalid")
-                })?;
+                require_live_session_model_metadata(
+                    &meta.metadata,
+                    "restored live session model metadata is incomplete or invalid",
+                )?;
             }
             (CapturedStoreMode::External, None) => {
                 return Err(checkpoint_error(

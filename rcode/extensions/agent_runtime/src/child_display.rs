@@ -1298,7 +1298,12 @@ impl CaptureState {
         if event.result.truncated {
             self.truncated = true;
         }
-        let result_content = if reference || delegated || streamed {
+        let failed_reference_diagnostic =
+            reference && event.result.is_error && !delegated;
+        let result_content = if (reference && !failed_reference_diagnostic)
+            || delegated
+            || streamed
+        {
             ""
         } else {
             event.result.output.as_str()
@@ -2831,6 +2836,139 @@ mod tests {
             assert!(!rendered.contains(sentinel), "debug leaked {sentinel}");
             assert!(!encoded.contains(sentinel), "json leaked {sentinel}");
         }
+    }
+
+    #[test]
+    fn failed_reference_capture_preserves_diagnostic_and_typed_links() {
+        let root = Scope::new_root(ConfigDocument::new());
+        let turn_scope = root.fork();
+        let child = AgentId::new("child-failed-reference".to_string());
+        let nested = AgentId::new("nested-failed-child".to_string());
+        let session_id = SessionId::new("session-failed-reference".to_string());
+        let turn_id = TurnId::new("turn-failed-reference".to_string());
+        let call = ToolCallRequest {
+            id: "launch-failed".to_string(),
+            name: "spawn_subagent".to_string(),
+            arguments: Default::default(),
+        };
+        let displays = ChildDisplays::default();
+        let _guard = displays.begin(
+            &session_id,
+            child.clone(),
+            Some("failed reference task".to_string()),
+            turn_id.clone(),
+            None,
+            &[],
+            true,
+            None,
+        );
+        _guard.attach(&turn_scope);
+        let owner = ToolPresentationOwner::new(ToolPresentation::running(
+            session_id.clone(),
+            child.clone(),
+            turn_id.clone(),
+            "exec-failed-reference".to_string(),
+            None,
+            false,
+            &call,
+        ));
+        let handle = owner.handle();
+        handle.configure(ToolPresentationHints {
+            mode: ToolPresentationMode::Reference,
+            title: Some("Launch child".to_string()),
+            summary: Some("child subagent execution".to_string()),
+        });
+        handle.add_child(nested.clone());
+        let completed_snapshot = handle.snapshot();
+        let error_output = "child agent id: nested-failed-child\nsubagent status: failed\nerror sentinel detail";
+        let completed = tool_completed(
+            session_id.clone(),
+            child.clone(),
+            turn_id,
+            &call.id,
+            &call.name,
+            error_output,
+            true,
+            false,
+            ToolFeedback::Standard,
+        );
+        record(
+            &turn_scope,
+            ChildDisplayEvent::ToolStarted {
+                event: &ToolCallStartedEvent {
+                    session_id: SessionId::new("session-failed-reference".to_string()),
+                    agent_id: child.clone(),
+                    turn_id: TurnId::new("turn-failed-reference".to_string()),
+                    call: call.clone(),
+                },
+                presentation: Some(&completed_snapshot),
+            },
+        );
+        record(
+            &turn_scope,
+            ChildDisplayEvent::ToolCompleted {
+                event: &completed,
+                presentation: Some(&completed_snapshot),
+            },
+        );
+        let sealed = owner
+            .finish(ToolPresentationStatus::Failed, Some(&completed.result))
+            .expect("failed reference presentation seals");
+        assert!(sealed.content.is_none());
+        assert_ne!(sealed.summary, "failed");
+        assert!(sealed.summary.contains("error sentinel"));
+        apply_settled_presentation(&turn_scope, &sealed);
+
+        let display = displays.snapshot(&child);
+        assert_eq!(display.live.len(), 2);
+        for activity in &display.live {
+            let presentation = match activity {
+                SubagentActivity::ToolStarted {
+                    presentation: Some(presentation),
+                    ..
+                }
+                | SubagentActivity::ToolCompleted {
+                    presentation: Some(presentation),
+                    ..
+                } => presentation,
+                other => panic!("expected reference activity, got {other:?}"),
+            };
+            assert_eq!(presentation.mode, ToolPresentationMode::Reference);
+            assert_eq!(presentation.status, ToolPresentationStatus::Failed);
+            assert_eq!(presentation.summary, sealed.summary);
+            assert!(presentation.content.is_none());
+            assert_eq!(
+                presentation.references,
+                vec![ToolReference::Subagent {
+                    child_agent_id: nested.clone()
+                }]
+            );
+        }
+        assert!(matches!(
+            &display.live[1],
+            SubagentActivity::ToolCompleted { content, .. } if content == error_output
+        ));
+
+        let mut message = DialogMessage::tool_result(&completed.result, 1);
+        sealed.write_metadata(&mut message);
+        let (projected, truncated) =
+            ChildDisplays::project_history(&session_id, &[message], None);
+        assert!(!truncated);
+        assert_eq!(projected.len(), 1);
+        assert_eq!(projected[0].content, error_output);
+        let presentation = projected[0]
+            .presentation
+            .as_ref()
+            .expect("failed reference keeps presentation");
+        assert_eq!(presentation.status, ToolPresentationStatus::Failed);
+        assert_eq!(presentation.summary, sealed.summary);
+        assert_eq!(presentation.content.as_deref(), Some(error_output));
+        assert_eq!(
+            presentation.references,
+            vec![ToolReference::Subagent {
+                child_agent_id: nested
+            }]
+        );
     }
 
     #[test]

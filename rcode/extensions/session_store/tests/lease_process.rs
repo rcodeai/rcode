@@ -121,7 +121,7 @@ impl SessionController for SingleSessionController {
         &self,
         _operation: OperationContext,
         _session_id: &SessionId,
-        _metadata: BTreeMap<String, String>,
+        _metadata: BTreeMap<String, Option<String>>,
     ) -> CoreResult<OperationResult<SessionMeta>> {
         Err(controller_error())
     }

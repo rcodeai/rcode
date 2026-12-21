@@ -252,18 +252,28 @@ impl MemorySessionStore {
         released(result, lease.release().await)
     }
 
-    /// Replaces only the stored metadata map under the internally acquired session lease
-    /// (`STR-API-03`, `STR-API-05`).
+    /// Atomically merges a metadata patch into the latest stored metadata under the internally
+    /// acquired session lease: omitted keys survive, `Some` sets, and `None` deletes
+    /// (`STR-API-03`, `STR-API-05`, `STR-ACC-17`).
     // Spec: STR-API-03, STR-API-05, STR-ACC-17
     pub(crate) async fn update_session_metadata(
         self: &Arc<Self>,
         session_id: &SessionId,
-        metadata: BTreeMap<String, String>,
+        metadata: BTreeMap<String, Option<String>>,
     ) -> CoreResult<SessionMeta> {
         let lease = self.existing_lease(session_id).await?;
         let result = self.session(session_id).map(|session| {
             let mut meta = crate::locks::lock_or_recover(&session.meta);
-            meta.metadata = metadata;
+            for (key, value) in metadata {
+                match value {
+                    Some(value) => {
+                        meta.metadata.insert(key, value);
+                    }
+                    None => {
+                        meta.metadata.remove(&key);
+                    }
+                }
+            }
             meta.clone()
         });
         released(result, lease.release().await)
@@ -277,10 +287,10 @@ impl MemorySessionStore {
         patch: SessionModelPatch,
     ) -> CoreResult<StoreModelPatchOutcome> {
         let lease = self.existing_lease(session_id).await?;
-        let result = self.session(session_id).map(|session| {
+        let result = self.session(session_id).and_then(|session| {
             let mut meta = crate::locks::lock_or_recover(&session.meta);
-            let changed = patch_session_model_meta(&mut meta, &patch);
-            StoreModelPatchOutcome { meta: meta.clone(), changed }
+            let changed = patch_session_model_meta(&mut meta, &patch)?;
+            Ok(StoreModelPatchOutcome { meta: meta.clone(), changed })
         });
         released(result, lease.release().await)
     }

@@ -225,6 +225,32 @@ pub(crate) fn plain_tool_list(rows: &[ToolPresentation]) -> String {
         .join("\n")
 }
 
+/// Whether an explicit detail read may expose the invocation's stored content.
+///
+/// Reference invocations keep their bridge body private, but confirmed failures expose the
+/// stored error alongside any typed references (`PROTO-API-13`, `CLI-API-10`).
+pub(crate) fn tool_detail_reveals_content(presentation: &ToolPresentation) -> bool {
+    presentation.mode != ToolPresentationMode::Reference
+        || presentation.status == ToolPresentationStatus::Failed
+}
+
+fn push_tool_detail_content(
+    lines: &mut Vec<String>,
+    content: Option<&str>,
+    next_offset: Option<usize>,
+) {
+    match content {
+        Some(content) if !content.is_empty() => {
+            lines.push("content:".to_string());
+            lines.push(content.to_string());
+        }
+        _ if next_offset.is_some() => {
+            lines.push("(content continues; reopen to load more)".to_string());
+        }
+        _ => lines.push("(no content)".to_string()),
+    }
+}
+
 pub(crate) fn tool_detail_lines(detail: &ToolPresentationDetail) -> Vec<String> {
     let presentation = &detail.presentation;
     let mut lines = vec![
@@ -276,6 +302,13 @@ pub(crate) fn tool_detail_lines(detail: &ToolPresentationDetail) -> Vec<String> 
                 lines.push(format!("  child {child} · inspect with /subagent {child}"));
             }
         }
+        if tool_detail_reveals_content(presentation) {
+            push_tool_detail_content(
+                &mut lines,
+                presentation.content.as_deref(),
+                detail.next_offset,
+            );
+        }
         return lines;
     }
     if !references.is_empty() {
@@ -284,16 +317,11 @@ pub(crate) fn tool_detail_lines(detail: &ToolPresentationDetail) -> Vec<String> 
             lines.push(format!("  child {child} · inspect with /subagent {child}"));
         }
     }
-    match presentation.content.as_deref() {
-        Some(content) if !content.is_empty() => {
-            lines.push("content:".to_string());
-            lines.push(content.to_string());
-        }
-        _ if detail.next_offset.is_some() => {
-            lines.push("(content continues; reopen to load more)".to_string());
-        }
-        _ => lines.push("(no content)".to_string()),
-    }
+    push_tool_detail_content(
+        &mut lines,
+        presentation.content.as_deref(),
+        detail.next_offset,
+    );
     lines
 }
 
@@ -831,6 +859,86 @@ mod tests {
             false,
         );
         assert!(plain_tool_presentation(&child_scoped, true).is_none());
+    }
+
+    #[test]
+    fn plain_failed_reference_detail_shows_stored_error_alongside_references() {
+        let reason = "configuration error: subagent is not registered";
+        let mut without_links = test_presentation(
+            "exec-fail-reference-nolinks",
+            ToolPresentationMode::Reference,
+            ToolPresentationStatus::Failed,
+            1,
+            reason,
+            true,
+        );
+        without_links.name = "resume_subagent".to_string();
+        without_links.title = "Resume subagent".to_string();
+        without_links.summary = reason.to_string();
+        without_links.duration_ms = Some(34);
+        let (kind, line) = plain_tool_presentation(&without_links, false)
+            .expect("failed reference presentation renders a terminal summary");
+        assert_eq!(kind, OutputKind::Error);
+        assert_eq!(line, format!("[tool] Resume subagent error · {reason}"));
+        assert_eq!(line.matches(reason).count(), 1, "{line}");
+        let detail = plain_tool_detail(&ToolPresentationDetail {
+            presentation: without_links,
+            next_offset: None,
+        });
+        let summary_line = format!("summary: {reason}");
+        for expected in [
+            "Resume subagent",
+            "status: failed · mode: reference",
+            summary_line.as_str(),
+            "duration: 34 ms",
+            "references:",
+            "(no child references)",
+            "content:",
+            reason,
+        ] {
+            assert!(detail.contains(expected), "missing {expected:?} in {detail}");
+        }
+
+        let mut with_link = test_presentation(
+            "exec-fail-reference-link",
+            ToolPresentationMode::Reference,
+            ToolPresentationStatus::Failed,
+            1,
+            "stored failure detail",
+            true,
+        );
+        with_link.name = "resume_subagent".to_string();
+        with_link.title = "Resume subagent".to_string();
+        with_link.summary = reason.to_string();
+        with_link.references = vec![ToolReference::Subagent {
+            child_agent_id: AgentId::new("child-7"),
+        }];
+        let detail = plain_tool_detail(&ToolPresentationDetail {
+            presentation: with_link,
+            next_offset: None,
+        });
+        assert!(detail.contains("child child-7"), "{detail}");
+        assert!(detail.contains("content:"), "{detail}");
+        assert!(detail.contains("stored failure detail"), "{detail}");
+
+        let mut succeeded_reference = test_presentation(
+            "exec-succeeded-reference",
+            ToolPresentationMode::Reference,
+            ToolPresentationStatus::Succeeded,
+            1,
+            "PRIVATE-BRIDGE-BODY",
+            true,
+        );
+        succeeded_reference.name = "resume_subagent".to_string();
+        succeeded_reference.title = "Resume subagent".to_string();
+        succeeded_reference.summary = "opened child".to_string();
+        let detail = plain_tool_detail(&ToolPresentationDetail {
+            presentation: succeeded_reference,
+            next_offset: None,
+        });
+        assert!(detail.contains("references:"), "{detail}");
+        assert!(!detail.contains("content:"), "{detail}");
+        assert!(!detail.contains("PRIVATE-BRIDGE-BODY"), "{detail}");
     }
 
     #[test]

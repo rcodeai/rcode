@@ -415,8 +415,29 @@ fn session_model_config_roundtrips_and_maps_metadata() {
     clearable.insert("origin".to_string(), "test".to_string());
     SessionModelConfig { primary: None, fallbacks: Vec::new() }.apply_to_metadata(&mut clearable);
     assert!(!clearable.contains_key(session_metadata_keys::MODEL));
-    assert!(!clearable.contains_key(session_metadata_keys::MODEL_FALLBACKS));
+    assert_eq!(
+        clearable.get(session_metadata_keys::MODEL_FALLBACKS).map(String::as_str),
+        Some(""),
+        "an empty fallback list is stored as a present empty string"
+    );
     assert_eq!(clearable.get("origin").map(String::as_str), Some("test"));
+    assert_eq!(
+        SessionModelConfig::from_metadata(&clearable).expect("read present empty fallbacks"),
+        SessionModelConfig { primary: None, fallbacks: Vec::new() }
+    );
+
+    let patch = SessionModelPatch {
+        primary: ModelFieldPatch::SetIfAbsent(
+            ModelSpec::parse("openai/o3:high").expect("parse primary"),
+        ),
+        fallbacks: ModelFieldPatch::SetIfAbsent(
+            ModelSpec::parse_list("anthropic/claude-sonnet-4:auto").expect("parse fallbacks"),
+        ),
+    };
+    let encoded = serde_json::to_value(&patch).expect("serialize session model patch");
+    assert!(encoded["primary"].get("set_if_absent").is_some());
+    assert!(encoded["fallbacks"].get("set_if_absent").is_some());
+    assert_roundtrip(patch);
 }
 
 #[test]

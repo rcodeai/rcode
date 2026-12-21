@@ -944,6 +944,89 @@ fn store_error(message: impl Into<String>) -> CoreError {
     CoreError::External { extension: "protocol-test".to_string(), message: message.into() }
 }
 
+fn apply_model_patch_to_metadata(
+    metadata: &mut BTreeMap<String, String>,
+    patch: SessionModelPatch,
+) -> CoreResult<bool> {
+    let requires_validation = matches!(&patch.primary, ModelFieldPatch::SetIfAbsent(_))
+        || matches!(&patch.fallbacks, ModelFieldPatch::SetIfAbsent(_));
+    if requires_validation && SessionModelConfig::from_metadata(metadata).is_err() {
+        return Err(store_error("stored session contains invalid model metadata"));
+    }
+    let mut changed = false;
+    match patch.primary {
+        ModelFieldPatch::Preserve => {}
+        ModelFieldPatch::Clear => {
+            changed |= metadata.remove(session_metadata_keys::MODEL).is_some();
+        }
+        ModelFieldPatch::Set(model) => {
+            let matches = metadata
+                .get(session_metadata_keys::MODEL)
+                .map_or(false, |raw| {
+                    ModelSpec::parse(raw).map_or(false, |current| current == model)
+                });
+            if !matches {
+                metadata.insert(session_metadata_keys::MODEL.to_string(), model.to_string());
+                changed = true;
+            }
+        }
+        ModelFieldPatch::SetIfAbsent(model) => {
+            if !metadata.contains_key(session_metadata_keys::MODEL) {
+                metadata.insert(session_metadata_keys::MODEL.to_string(), model.to_string());
+                changed = true;
+            }
+        }
+    }
+    match patch.fallbacks {
+        ModelFieldPatch::Preserve => {}
+        ModelFieldPatch::Clear => {
+            changed |= metadata
+                .remove(session_metadata_keys::MODEL_FALLBACKS)
+                .is_some();
+        }
+        ModelFieldPatch::Set(fallbacks) => {
+            let matches = metadata
+                .get(session_metadata_keys::MODEL_FALLBACKS)
+                .map_or(false, |raw| {
+                    ModelSpec::parse_list(raw).map_or(false, |current| current == fallbacks)
+                });
+            if !matches {
+                metadata.insert(
+                    session_metadata_keys::MODEL_FALLBACKS.to_string(),
+                    ModelSpec::format_list(&fallbacks),
+                );
+                changed = true;
+            }
+        }
+        ModelFieldPatch::SetIfAbsent(fallbacks) => {
+            if !metadata.contains_key(session_metadata_keys::MODEL_FALLBACKS) {
+                metadata.insert(
+                    session_metadata_keys::MODEL_FALLBACKS.to_string(),
+                    ModelSpec::format_list(&fallbacks),
+                );
+                changed = true;
+            }
+        }
+    }
+    Ok(changed)
+}
+
+fn apply_metadata_patch(
+    metadata: &mut BTreeMap<String, String>,
+    patch: BTreeMap<String, Option<String>>,
+) {
+    for (key, value) in patch {
+        match value {
+            Some(value) => {
+                metadata.insert(key, value);
+            }
+            None => {
+                metadata.remove(&key);
+            }
+        }
+    }
+}
+
 type MessageMap = BTreeMap<(String, String), Vec<DialogMessage>>;
 
 #[derive(Default)]
@@ -1015,22 +1098,7 @@ impl SessionStore for MemoryStore {
         let stored = sessions
             .get_mut(&session_id.0)
             .ok_or_else(|| store_error(format!("unknown session {}", session_id.0)))?;
-        let current = SessionModelConfig::from_metadata(&stored.metadata)?;
-        let mut updated = current.clone();
-        match patch.primary {
-            ModelFieldPatch::Preserve => {}
-            ModelFieldPatch::Clear => updated.primary = None,
-            ModelFieldPatch::Set(model) => updated.primary = Some(model),
-        }
-        match patch.fallbacks {
-            ModelFieldPatch::Preserve => {}
-            ModelFieldPatch::Clear => updated.fallbacks.clear(),
-            ModelFieldPatch::Set(models) => updated.fallbacks = models,
-        }
-        let changed = updated != current;
-        if changed {
-            updated.apply_to_metadata(&mut stored.metadata);
-        }
+        let changed = apply_model_patch_to_metadata(&mut stored.metadata, patch)?;
         Ok(StoreModelPatchOutcome { meta: stored.clone(), changed })
     }
 
@@ -1186,8 +1254,8 @@ fn session_store_leases_and_forks_point_in_time_snapshots() {
     assert!(patched.changed);
     let config = SessionModelConfig::from_metadata(&patched.meta.metadata)
         .expect("patched model metadata must parse");
-    assert_eq!(config.primary, Some(primary));
-    assert_eq!(config.fallbacks, vec![fallback]);
+    assert_eq!(config.primary, Some(primary.clone()));
+    assert_eq!(config.fallbacks, vec![fallback.clone()]);
 
     let preserved = poll_ready(store.patch_session_model(
         &session_id,
@@ -1213,6 +1281,60 @@ fn session_store_leases_and_forks_point_in_time_snapshots() {
         .expect("cleared model metadata must parse");
     assert_eq!(config.primary, None);
     assert!(config.fallbacks.is_empty());
+    assert!(!cleared.meta.metadata.contains_key(session_metadata_keys::MODEL));
+    assert!(!cleared
+        .meta
+        .metadata
+        .contains_key(session_metadata_keys::MODEL_FALLBACKS));
+
+    let initialized = poll_ready(store.patch_session_model(
+        &session_id,
+        SessionModelPatch {
+            primary: ModelFieldPatch::SetIfAbsent(primary.clone()),
+            fallbacks: ModelFieldPatch::SetIfAbsent(Vec::new()),
+        },
+    ))
+    .expect("fill absent model fields");
+    assert!(initialized.changed);
+    assert_eq!(
+        initialized.meta.metadata.get(session_metadata_keys::MODEL),
+        Some(&primary.to_string())
+    );
+    assert_eq!(
+        initialized
+            .meta
+            .metadata
+            .get(session_metadata_keys::MODEL_FALLBACKS)
+            .map(String::as_str),
+        Some(""),
+        "an empty fallback list is stored as a present empty string"
+    );
+
+    let reinitialized = poll_ready(store.patch_session_model(
+        &session_id,
+        SessionModelPatch {
+            primary: ModelFieldPatch::SetIfAbsent(fallback.clone()),
+            fallbacks: ModelFieldPatch::SetIfAbsent(vec![fallback.clone()]),
+        },
+    ))
+    .expect("set-if-absent keeps present values");
+    assert!(!reinitialized.changed);
+    assert_eq!(reinitialized.meta, initialized.meta);
+
+    let cleared_fallbacks = poll_ready(store.patch_session_model(
+        &session_id,
+        SessionModelPatch {
+            primary: ModelFieldPatch::Preserve,
+            fallbacks: ModelFieldPatch::Clear,
+        },
+    ))
+    .expect("clear fallback key");
+    assert!(cleared_fallbacks.changed);
+    assert!(!cleared_fallbacks
+        .meta
+        .metadata
+        .contains_key(session_metadata_keys::MODEL_FALLBACKS));
+
     assert_eq!(
         poll_ready(store.delete_session(&session_id)).expect("delete session"),
         StoreDeleteOutcome::Deleted
@@ -1411,10 +1533,10 @@ impl SessionController for RecordingController {
         &self,
         operation: OperationContext,
         session_id: &SessionId,
-        metadata: BTreeMap<String, String>,
+        metadata: BTreeMap<String, Option<String>>,
     ) -> CoreResult<OperationResult<SessionMeta>> {
         let mut updated = meta(session_id);
-        updated.metadata = metadata;
+        apply_metadata_patch(&mut updated.metadata, metadata);
         Ok(operation_result(operation, updated))
     }
 
@@ -1425,22 +1547,8 @@ impl SessionController for RecordingController {
         patch: SessionModelPatch,
     ) -> CoreResult<OperationResult<StoreModelPatchOutcome>> {
         let mut updated_meta = meta(session_id);
-        let current = SessionModelConfig::from_metadata(&updated_meta.metadata)?;
-        let mut updated = current.clone();
-        match patch.primary {
-            ModelFieldPatch::Preserve => {}
-            ModelFieldPatch::Clear => updated.primary = None,
-            ModelFieldPatch::Set(model) => updated.primary = Some(model),
-        }
-        match patch.fallbacks {
-            ModelFieldPatch::Preserve => {}
-            ModelFieldPatch::Clear => updated.fallbacks.clear(),
-            ModelFieldPatch::Set(models) => updated.fallbacks = models,
-        }
-        let changed = updated != current;
-        if changed {
-            updated.apply_to_metadata(&mut updated_meta.metadata);
-        }
+        let changed =
+            apply_model_patch_to_metadata(&mut updated_meta.metadata, patch)?;
         Ok(operation_result(
             operation,
             StoreModelPatchOutcome { meta: updated_meta, changed },
@@ -1597,8 +1705,10 @@ fn session_controller_direct_results_keep_typed_outcomes_and_operation_ids() {
     let issuer = OperationIdIssuer::new();
     let session_id = SessionId::new("session-1");
 
-    let mut metadata = BTreeMap::new();
-    metadata.insert("origin".to_string(), "unit-test".to_string());
+    let metadata = BTreeMap::from([(
+        "origin".to_string(),
+        Some("unit-test".to_string()),
+    )]);
     let (operation, operation_id) = root_operation(&issuer);
     let updated = poll_ready(controller.update_session_metadata(
         operation,
@@ -1607,7 +1717,10 @@ fn session_controller_direct_results_keep_typed_outcomes_and_operation_ids() {
     ))
     .expect("update metadata");
     assert_eq!(updated.operation_id, operation_id);
-    assert_eq!(updated.outcome.metadata, metadata);
+    assert_eq!(
+        updated.outcome.metadata,
+        BTreeMap::from([("origin".to_string(), "unit-test".to_string())])
+    );
 
     let primary = ModelSpec {
         provider: "openai".to_string(),
@@ -1704,15 +1817,20 @@ fn session_controller_stored_listing_and_live_status_are_unsupported_by_default(
 fn session_controller_metadata_update_returns_the_correlated_result() {
     let controller: Arc<dyn SessionController> = Arc::new(RecordingController::default());
     let session_id = SessionId::new("session-1");
-    let mut metadata = BTreeMap::new();
-    metadata.insert("origin".to_string(), "unit-test".to_string());
+    let metadata = BTreeMap::from([(
+        "origin".to_string(),
+        Some("unit-test".to_string()),
+    )]);
     let (operation, operation_id) = root_operation(&OperationIdIssuer::new());
 
     let updated = poll_ready(controller.update_session_metadata(operation, &session_id, metadata.clone()))
         .expect("metadata update");
 
     assert_eq!(updated.operation_id, operation_id);
-    assert_eq!(updated.outcome.metadata, metadata);
+    assert_eq!(
+        updated.outcome.metadata,
+        BTreeMap::from([("origin".to_string(), "unit-test".to_string())])
+    );
 }
 
 // --- PROTO-API-06: SubagentSpawner ---

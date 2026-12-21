@@ -154,11 +154,11 @@ Read methods return their listed result shape directly. Business actions return 
 | `session.subagents.list` | Required `session_id` (string); strict parameter object. | `SubagentSummary[]` for the current live session, including nested children. Each summary has `child_agent_id`, `parent_agent_id`, `context_mode`, `running`, and optional `role`, `title`, `task_summary`, `created_at`, `resumed_at`, `failed`, `retryable`; absent optional fields are omitted. |
 | `session.subagents.view` | Required `session_id` and `child_agent_id` (strings); strict parameter object. | Display-only `SubagentView` `{ summary, messages, live, metrics, truncated }` for that child in the current live session, including inherited context and in-flight output. Tool messages and live tool activities may carry optional typed `presentation` snapshots with `preview` and `result_markdown`; absent fields are omitted. |
 | `session.tools.list` | Strict parameters: required `session_id` (string), optional `cursor` (string), and optional `limit` (integer, default `50`, range `1..=100`). | Private `ToolPresentationPage` `{ items, next_cursor }` of ordered root tool-invocation summaries for the current live session, including in-flight work and settled history; summaries omit `content`, `preview`, and `result_markdown`, and `next_cursor` is `null` when no more rows exist. |
-| `session.tools.view` | Strict parameters: required `session_id` and `execution_id` (strings), optional `offset` (UTF-8 byte offset, default `0`), and optional `limit` (UTF-8 bytes, default `16384`, range `1..=16384`). | Private `ToolPresentationDetail` `{ presentation, next_offset }`: the snapshot with the requested `content` slice and current or final display fields (`preview`, `result_markdown`); `content` is omitted when absent or for `reference` mode, `result_markdown` is omitted for `reference`, and `next_offset` is `null` when complete. |
+| `session.tools.view` | Strict parameters: required `session_id` and `execution_id` (strings), optional `offset` (UTF-8 byte offset, default `0`), and optional `limit` (UTF-8 bytes, default `16384`, range `1..=16384`). | Private `ToolPresentationDetail` `{ presentation, next_offset }`: the snapshot with the requested `content` slice and current or final display fields (`preview`, `result_markdown`); `content` is omitted when absent or for a `reference` unless it is a confirmed failure, which exposes its full stored error through `content` paging; `result_markdown` is omitted for `reference`, and `next_offset` is `null` when complete. |
 | `session.attach` | Required `session_id` (string). | `OperationResult<{ session_id: string, title: string | null }>` for the attached session. |
 | `session.close` | Required `session_id` (string); optional `reason` (string). | `OperationResult<{ closed: boolean }>`; closes live session state only and does not delete stored data. |
 | `session.delete` | Required `session_id` (string) and `confirm: true` (JSON boolean). | `OperationResult<{ session_id, status: "deleted" \| "not_found" \| "closed_but_not_deleted", was_live: boolean }>`; deletion is a separate confirmed action from close. |
-| `session.update_model` | Required `session_id`; optional `model` (`provider/model:level` string or `null`) and `fallbacks` (array of strings in the same format or `null`). | `OperationResult<SessionMeta>`. Omitted fields preserve overrides; explicit `null` clears that override. Every non-null target requires its final `:level`. |
+| `session.update_model` | Required `session_id`; optional `model` (`provider/model:level` string or `null`) and `fallbacks` (array of strings in the same format, `[]`, or `null`). | `OperationResult<SessionMeta>`. Omitted fields preserve their selections; explicit `null` resets that field to the corresponding current global `agent_runtime` value; `[]` stores a present empty fallback list. Every non-null target requires its final `:level` and complete `provider/model:level` syntax. |
 | `provider.list` | None; use `{}` or omit `params`. | `{ providers: [{ provider_id, state, model_count }] }`; one safe row for each enabled provider instance. |
 | `model.list` | Optional `provider` (configured provider ID); omission selects all enabled providers. | `{ providers: [{ provider_id, state, models: [{ id, display_name?, context_window?, max_output_tokens?, thinking_levels?, vision?, tool_calling? }] }] }`; unknown model metadata is absent. |
 | `model.refresh` | Optional `provider` (configured provider ID); omission requests refresh for all enabled providers. | `OperationResult<{ providers: [{ provider_id, state, model_count }] }>` with safe aggregate state and counts. |
@@ -364,11 +364,11 @@ List summaries omit `content`, `preview`, and `result_markdown`; `next_cursor` i
 
 Detail reads return only the requested UTF-8 byte range in `presentation.content`, with `next_offset` when more content remains (`null` when complete). They also expose the same live or final display fields as events: a running invocation may carry `preview`, and a confirmed finalized invocation may carry `result_markdown` (at most 64 KiB including its explicit `[truncated]` omission marker).
 
-A `reference` presentation never returns canonical bridge content or `result_markdown`; its typed `child_agent_id` is resolved only through `session.subagents.view`. A live reference may still supply its current `preview`.
+A `reference` presentation omits canonical bridge body content and `result_markdown`; its typed `child_agent_id` is resolved only through `session.subagents.view`. A live reference may still supply its current `preview`. A confirmed failed reference exposes its full stored error through the existing `content` paging contract, even if it failed before establishing a child link.
 
 Historical tool messages without valid presentation metadata use the generic `collapsible` projection with a stable session-local `legacy-…` execution ID; result text is never parsed to infer a name, status, or reference.
 
-A failed `collapsible` call keeps its failed status visible in list summaries. Its canonical content and any result frame are absent from the list and require an explicit `session.tools.view` read.
+Confirmed failures with a matching error result show a bounded, terminal-safe single-line reason in `summary` in list and terminal snapshots in every mode, including `reference` and failures before a child link was established. Cancellation, unknown outcomes, and missing results do not invent reasons. Full stored errors and any result frames are absent from lists and require an explicit `session.tools.view` read.
 
 Tool presentation updates are published on three session-scoped topics: `tool.presentation.started`, `tool.presentation.updated`, and `tool.presentation.completed`. A notification's `params` is the `ToolPresentation` object itself (no wrapper).
 
@@ -405,7 +405,7 @@ The list returns summary snapshots without `content`, `preview`, or `result_mark
 {"jsonrpc":"2.0","id":42,"result":{"items":[{"session_id":"sess-1","agent_id":"agent-1","turn_id":"turn-123e4567-e89b-42d3-a456-426614174000","execution_id":"tool:5:rec-1:0:0","call_id":"call-1","name":"execute_command","title":"Execute command","summary":"Command output stream","is_root":true,"truncated":false,"revision":2,"mode":"stream","status":"running","references":[]},{"session_id":"sess-1","agent_id":"agent-1","turn_id":"turn-123e4567-e89b-42d3-a456-426614174000","execution_id":"tool:5:rec-1:0:1","call_id":"call-2","name":"spawn_subagent","title":"Spawn subagent","summary":"Child subagent execution","is_root":true,"truncated":false,"revision":3,"mode":"reference","status":"succeeded","references":[{"kind":"subagent","child_agent_id":"agent-2"}],"duration_ms":42}],"next_cursor":"tool:5:rec-1:0:1"}}
 ```
 
-The view returns the requested `content` slice, `next_offset` when more content remains, and the applicable live `preview` or final `result_markdown`. For a `reference` presentation, `content` and `result_markdown` are absent, any current `preview` may still appear, and the child ID is read through `session.subagents.view`.
+The view returns the requested `content` slice, `next_offset` when more content remains, and the applicable live `preview` or final `result_markdown`. A `reference` omits canonical bridge body content and `result_markdown`, though a live `preview` may still appear and the child ID is read through `session.subagents.view`. A confirmed failed `reference` returns its full stored error through `content` paging, including when no child link was established.
 ```json
 {"jsonrpc":"2.0","id":43,"method":"session.tools.view","params":{"session_id":"sess-1","execution_id":"tool:5:rec-1:0:0"}}
 {"jsonrpc":"2.0","id":43,"result":{"presentation":{"session_id":"sess-1","agent_id":"agent-1","turn_id":"turn-123e4567-e89b-42d3-a456-426614174000","execution_id":"tool:5:rec-1:0:0","call_id":"call-1","name":"execute_command","title":"Execute command","summary":"Command output stream","is_root":true,"truncated":false,"revision":3,"mode":"stream","status":"succeeded","references":[],"content":"example output\n","duration_ms":85,"result_markdown":"**example output**"},"next_offset":null}}
@@ -871,9 +871,24 @@ A successful provider snapshot is committed before `models.updated` is attempted
 
 **Update a session's model**
 
+New sessions materialize `model` from `default_provider/default_model:default_thinking_level` and `model_fallbacks` from `fallback_models` using one current configuration snapshot. Existing sessions retain their stored selections across configuration reloads; attaching an older stored non-live session missing a reserved key fills only the missing keys, while present suffixless or invalid values are rejected without migration or rewriting. An empty fallback list is stored as the present empty string `""`. Checkpoint capture and restore preparation require both model keys on every live handle; incomplete live model metadata is rejected before apply, with no startup migration or deferred initialization.
+
+Targets require complete `provider/model:level` syntax. Built-in levels are `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, and `max`; other valid tokens pass through verbatim as custom levels, and `auto` and `default` canonicalize to `:default` (unspecified upstream thinking, not `none`). Omitted fields preserve selections. Explicit `null` copies the corresponding current global value into the session; `[]` stores a present empty fallback list. `null` copies the value current at that moment rather than creating a live link to later reloads.
+
+The reset result below is illustrative and assumes the configured global defaults are `openai/gpt-4o-mini:default` with fallback `openai/gpt-4o:default`.
+
 ```json
-{"jsonrpc":"2.0","id":5,"method":"session.update_model","params":{"session_id":"sess-1","model":"openai/gpt-4o:high","fallbacks":["openai/gpt-4o-mini:default"]}}
-{"jsonrpc":"2.0","id":5,"result":{"operation_id":"op-model-1","outcome":{"session_id":"sess-1","title":"Notes","created_at_ms":1764806400000,"metadata":{"client":"example","model":"openai/gpt-4o:high","model_fallbacks":"openai/gpt-4o-mini:default"}}}}
+{"jsonrpc":"2.0","id":5,"method":"session.update_model","params":{"session_id":"sess-1","model":"openai/gpt-4o:xhigh","fallbacks":["openai/gpt-4o-mini:minimal"]}}
+{"jsonrpc":"2.0","id":5,"result":{"operation_id":"op-model-1","outcome":{"session_id":"sess-1","title":"Notes","created_at_ms":1764806400000,"metadata":{"client":"example","model":"openai/gpt-4o:xhigh","model_fallbacks":"openai/gpt-4o-mini:minimal"}}}}
+```
+
+Reset both selections to the current global defaults, or clear only the fallback list:
+
+```json
+{"jsonrpc":"2.0","id":6,"method":"session.update_model","params":{"session_id":"sess-1","model":null,"fallbacks":null}}
+{"jsonrpc":"2.0","id":6,"result":{"operation_id":"op-model-2","outcome":{"session_id":"sess-1","title":"Notes","created_at_ms":1764806400000,"metadata":{"client":"example","model":"openai/gpt-4o-mini:default","model_fallbacks":"openai/gpt-4o:default"}}}}
+{"jsonrpc":"2.0","id":7,"method":"session.update_model","params":{"session_id":"sess-1","fallbacks":[]}}
+{"jsonrpc":"2.0","id":7,"result":{"operation_id":"op-model-3","outcome":{"session_id":"sess-1","title":"Notes","created_at_ms":1764806400000,"metadata":{"client":"example","model":"openai/gpt-4o-mini:default","model_fallbacks":""}}}}
 ```
 
 **Delete a session**

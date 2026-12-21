@@ -9,15 +9,16 @@ description: Configure model requests, tool loops, sessions, and subagents.
 
 The default provider is an ID, not a protocol kind. It must match a configured provider such as `[llm_providers.providers.openai]`; see [LLM providers](/configuration/llm-providers).
 
-`default_provider` and `default_model` remain separate configuration fields: they are not parsed as a complete model target. Other complete model-target strings, including fallback and role values, use the strict `provider/model:level` syntax described below.
+`default_provider`, `default_model`, and `default_thinking_level` remain separate configuration fields: they are not parsed as a complete model target. Together they form the validated default primary target `default_provider/default_model:default_thinking_level`. Other complete model-target strings, including session selections, fallback values, and role values, use the strict `provider/model:level` syntax described below.
 
 ## Fields and defaults
 
 | Field | Default | What it changes and constraints |
 | --- | --- | --- |
-| `default_provider` | `"openai"` | Provider **ID** used for turns unless a session/runtime override chooses another one. Configure that ID in the provider registry; the name of the provider `kind` is not a substitute for the ID. |
-| `default_model` | `"gpt-4o-mini"` | Model name sent to the selected provider ID. This remains separate from `default_provider` and is not a complete `provider/model:level` target. |
-| `fallback_models` | `[]` | Ordered fallback targets used when a session has no session-specific fallback list. Each target must be a complete `provider/model:level` string naming a configured provider ID and supported model. The runtime tries the next candidate only if the current candidate fails before emitting a text delta; a failure after streaming begins ends the turn without switching. Hot-reloadable (`AGT-API-02`, `AGT-ACC-15`). |
+| `default_provider` | `"openai"` | Provider **ID** used with `default_model` and `default_thinking_level` to build the default primary target for new sessions and explicit resets. Configure that ID in the provider registry; the name of the provider `kind` is not a substitute for the ID. |
+| `default_model` | `"gpt-4o-mini"` | Model name used with `default_provider` and `default_thinking_level`. This remains separate and is not a complete `provider/model:level` target. |
+| `default_thinking_level` | `"default"` | Thinking level appended to the default primary as `provider/model:level`. Uses the [level syntax](#model-target-syntax-and-thinking-levels): a built-in level, a custom token, `auto` or `default` for unspecified upstream thinking (canonicalized as `:default`), or explicit `none`. The default preserves previous behavior by leaving upstream thinking unspecified; invalid level tokens reject configuration. Changes affect new sessions and explicit resets, not existing selections. |
+| `fallback_models` | `[]` | Ordered default fallback targets copied into new sessions and used by explicit fallback resets. Each target must be a complete `provider/model:level` string naming a configured provider ID and supported model; an empty list means no default fallbacks. Existing sessions retain their stored fallback selection. The runtime tries the next candidate only if the current candidate fails before emitting nonempty text or thinking; a failure after streaming begins ends the turn without switching. Hot-reloadable for new sessions and resets only (`AGT-API-02`, `AGT-ACC-15`). |
 | `system_prompt` | `None` | Optional system instruction sent with model requests. Omit it to add no agent-level system prompt. |
 | `temperature` | `None` | Optional sampling temperature sent to the provider. Omit it to leave the parameter unset and let provider behavior apply; accepted numeric range is provider-specific. |
 | `max_tokens` | `None` | Optional output-token limit sent to the provider. Omit it to leave the parameter unset; any provider-specific fallback or maximum still applies. |
@@ -34,16 +35,17 @@ The default provider is an ID, not a protocol kind. It must match a configured p
 | `mailbox_capacity` | `32` | Maximum unread messages buffered for each agent before the oldest unread messages are dropped. Must be at least `1`. A reload changes the capacity only for agent contexts created afterward; existing mailboxes keep the capacity they were created with. |
 | `subagent_roles` | `{}` | Map of named subagent roles (`[agent_runtime.subagent_roles.<name>]`) with `description`, `model`, `fallback_models`, `system_prompt`, `allowed_tools`, `max_iterations`, `temperature`, and `max_tokens`. When empty, `spawn_subagent` exposes a default `task` role matching the main agent's active model and settings; when non-empty, `task` is omitted (`AGT-API-02`, `AGT-API-05`). |
 
-Only `max_tool_iterations`, `max_concurrent_sessions`, `max_concurrent_subagents`, `request_timeout_ms`, `streaming_timeout_ms`, `tool_batch_timeout_ms`, and `mailbox_capacity` have additional numeric validation bounds listed above. `temperature` and `max_tokens` are optional; provider APIs may impose their own limits.
+Only `max_tool_iterations`, `max_concurrent_sessions`, `max_concurrent_subagents`, `request_timeout_ms`, `streaming_timeout_ms`, `tool_batch_timeout_ms`, and `mailbox_capacity` have additional numeric validation bounds listed above. `temperature` and `max_tokens` are optional; provider APIs may impose their own limits. With the built-in defaults, the combined default primary target is `openai/gpt-4o-mini:default` (unspecified upstream thinking, not `none`).
 
 ## Complete TOML example
 
-This complete example includes every field. Replace `default_provider` and `default_model` with values supported by your configured provider, and ensure each fallback target names a configured provider and supported model.
+This complete example includes every field. Replace `default_provider`, `default_model`, and `default_thinking_level` with values supported by your configured provider, and ensure each fallback target names a configured provider and supported model.
 
 ```toml
 [agent_runtime]
 default_provider = "openai"
 default_model = "gpt-4o-mini"
+default_thinking_level = "high"
 fallback_models = ["openai/gpt-4o:default"]
 system_prompt = "You are a helpful assistant. Ask for clarification when a request is ambiguous."
 temperature = 0.2
@@ -70,7 +72,7 @@ max_iterations = 6
 
 ## Private configuration inspection
 
-For private `/config show` inspection, the `agent_runtime` owner's declared typed fields are public by default: `default_provider`, `default_model`, `fallback_models`, `system_prompt`, `temperature`, `max_tokens`, `request_timeout_ms`, `streaming_timeout_ms`, `max_retries`, and `stream_responses`.
+For private `/config show` inspection, the `agent_runtime` owner's declared typed fields are public by default: `default_provider`, `default_model`, `default_thinking_level`, `fallback_models`, `system_prompt`, `temperature`, `max_tokens`, `request_timeout_ms`, `streaming_timeout_ms`, `max_retries`, and `stream_responses`.
 
 The declared typed fields also include `max_tool_iterations`, `max_concurrent_sessions`, `max_subagent_depth`, `max_concurrent_subagents`, `tool_batch_timeout_ms`, `auto_create_session`, `mailbox_capacity`, and the `subagent_roles` map.
 
@@ -88,23 +90,45 @@ Every complete model target uses `provider/model:level`. The parser splits at th
 
 This applies to global and role fallback entries, role overrides, session model metadata, command and RPC inputs, and custom-subagent inputs.
 
-The built-in levels are `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, and `max`.
+The built-in levels are `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, and `max`. For example, `provider/model:minimal`, `provider/model:xhigh`, and `provider/model:max` select built-in levels; `provider/model:none` explicitly disables thinking.
 
 A custom level is any other exact, case-sensitive token that is nonempty and contains no whitespace, control characters, `:`, or `,`; it is preserved verbatim, without normalization or name-based guessing. For example, `provider/model:reasoning_v2` is a custom level.
 
-`auto` and `default` are reserved aliases for an unspecified upstream thinking level and are canonicalized as `:default`; they are not custom levels or aliases for `none`. An explicit `:default` on a subagent target clears inherited thinking instead of inheriting the parent's level.
+`auto` and `default` are reserved aliases for an unspecified upstream thinking level and are canonicalized as `:default`; for example, `provider/model:auto` and `provider/model:default` both display and persist as `provider/model:default`. They are not custom levels or aliases for `none`. An explicit `:default` on a subagent target clears inherited thinking instead of inheriting the parent's level.
 
 The typed request field remains `Option<ThinkingLevel>`: unspecified/default and explicit `none` stay distinct.
 
 Custom tokens pass through provider-native request fields unchanged where the selected adapter supports thinking levels; see [LLM providers](/configuration/llm-providers#readable-thinking-output).
 
-The split `default_provider` and `default_model` fields retain their existing defaults and semantics; the runtime combines them without an explicit thinking level. They are not changed into a single target string.
+The split `default_provider`, `default_model`, and `default_thinking_level` fields form one validated default primary target; `default_thinking_level` uses this same level syntax and defaults to `"default"`. They remain separate configuration fields, not a single target string.
 
 Model catalog rows can help discover names but do not authorize or reject targets. Suffixless legacy values in stored session metadata or restored checkpoints are rejected; rcode does not migrate them or infer a model whitelist (`PROTO-API-01`, `AGT-API-02`).
+
+## Session model selections and defaults
+
+Each session stores its current selections in the reserved `model` and `model_fallbacks` metadata keys as canonical complete targets. An empty fallback list is stored as the present empty string `""`; absence is not used to mean no fallbacks. Sessions carry current values, not a live defaults layer, so normal turns do not re-merge global defaults.
+
+When a session is created, including auto-creation, rcode materializes both keys from one effective configuration snapshot before persistence: `model` is `default_provider/default_model:default_thinking_level` and `model_fallbacks` is the current `fallback_models` list. Valid present selections supplied on creation are kept exactly. Configuration reloads do not rewrite existing selections; they affect only future sessions and explicit resets.
+
+For stored non-live sessions missing either reserved key, attaching initializes only the missing keys from one current effective configuration snapshot before admitting work. Present valid values are preserved exactly, including a present empty `model_fallbacks = ""`. Present suffixless or otherwise invalid model metadata is rejected on attach without changing stored data or the live set; rcode does not treat it as absent, replace it with defaults, migrate it, or infer a model whitelist (`PROTO-API-01`, `AGT-API-02`). Checkpoint capture and restore preparation require both reserved keys on every live handle; incomplete or invalid live model metadata is rejected before apply, and startup performs no migration or deferred initialization for live sessions.
+
+`/model reset` copies both current global values — the default primary and `fallback_models` — into session metadata atomically from one configuration snapshot. `/model fallbacks reset` copies only the current global fallback list and preserves the primary. `/model fallbacks clear` stores a present empty fallback list and preserves the primary. `/model <provider/model:level>` without fallback arguments sets the primary and stores a present empty fallback list; supplying fallbacks sets both. Reset copies the values current at that moment: a later configuration reload changes only new sessions and later resets. For example:
+
+```text
+/model openai/gpt-4o:max openai/gpt-4o-mini:minimal
+/model fallbacks openai/gpt-4o-mini:none
+/model fallbacks clear
+/model fallbacks reset
+/model reset
+```
+
+On the daemon, `session.update_model` follows the same rules: omitted fields preserve their selections, `null` resets a named field to the corresponding current global value, and `[]` stores a present empty fallback list (`AGT-API-03`, `PROTO-API-06`).
 
 ## Reload behavior
 
 All `agent_runtime` fields are hot-reloadable; none require a process restart. A turn uses one pinned configuration snapshot, so a reload affects subsequent turns rather than changing a request or tool loop already in progress.
+
+`default_provider`, `default_model`, `default_thinking_level`, and `fallback_models` are also hot-reloadable, but are consulted only for future session creation and explicit resets; existing and reattached sessions retain their stored `model` and `model_fallbacks` selections.
 
 New session creation and subagent work use the newly effective limits. Existing live sessions are not terminated just because a limit is lowered.
 

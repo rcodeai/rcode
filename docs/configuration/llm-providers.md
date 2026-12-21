@@ -9,7 +9,7 @@ An LLM provider is the connector that sends a model request to an API. Each conf
 
 Having `OPENAI_API_KEY` in the process environment does **not** automatically register an OpenAI provider.
 
-Add an entry under `llm_providers.providers`, then set `default_provider` in `[agent_runtime]` to that entry's ID (for example, `default_provider = "openai"`). See [Agent runtime](/configuration/agent-runtime) for the available fields and built-in defaults.
+Add an entry under `llm_providers.providers`, then set `default_provider` in `[agent_runtime]` to that entry's ID (for example, `default_provider = "openai"`). The default primary target combines `default_provider`, `default_model`, and `default_thinking_level`; see [Agent runtime](/configuration/agent-runtime) for the available fields and built-in defaults.
 
 For `rcode-chatbot` and `rcode-daemon`, add provider entries to the default `~/.rcode/shared/config.toml` (`$HOME/.rcode/shared/config.toml` on Unix; `%USERPROFILE%\.rcode\shared\config.toml` on Windows). If this file is missing and no higher-priority selector is set, startup creates parent directories and a comment-only starter.
 
@@ -84,7 +84,7 @@ Built-in discovery adapters read an explicit `thinking_levels` array and preserv
 
 When no usable levels remain—including when the array is empty—model-target completion offers `auto` and `default` plus all seven built-in levels, and describes the built-in levels as having unknown support.
 
-For a matching ID, any manually supplied value, including `thinking_levels = []`, overrides remote metadata; an explicit empty list therefore also uses the unknown-support completion fallback. See [Agent runtime](/configuration/agent-runtime#model-target-syntax-and-levels) for the exact custom-token rules.
+For a matching ID, any manually supplied value, including `thinking_levels = []`, overrides remote metadata; an explicit empty list therefore also uses the unknown-support completion fallback. See [Agent runtime](/configuration/agent-runtime#model-target-syntax-and-thinking-levels) for the exact custom-token rules.
 
 For example, a custom gateway can publish known metadata without enabling background network discovery:
 
@@ -114,7 +114,7 @@ Catalog snapshots and notifications contain only safe known model metadata; they
 
 ## How provider routing and credentials work
 
-The runtime looks up `agent_runtime.default_provider` as a provider **ID** in the registered provider set. The `kind` value chooses how that entry speaks to the service; it does not set the runtime's provider ID. If you name an entry `local-ollama`, set `default_provider = "local-ollama"` in `[agent_runtime]`.
+The runtime looks up `agent_runtime.default_provider` as a provider **ID** in the registered provider set. The `kind` value chooses how that entry speaks to the service; it does not set the runtime's provider ID. If you name an entry `local-ollama`, set `default_provider = "local-ollama"` in `[agent_runtime]`. For new sessions and explicit resets, `default_model` and `default_thinking_level` complete that provider ID into the default `provider/model:level` target.
 
 HTTP failures show the provider ID, API operation, and HTTP status with its standard reason when available. For `401` or `403`, a recognized, status-compatible JSON `error.code` or `error.type` can add a fixed local hint; unrecognized or incompatible values are not copied.
 
@@ -192,7 +192,7 @@ Unfinished streamed fragments and failed or incomplete attempts are not stored.
 
 This display pass-through does not change request encoding. Readable text stored under `thinking_display` is display-only: it is not sent back to the provider or treated as provider-native continuation. Native provider continuation is separate opaque state described below.
 
-Whether reasoning is requested and how much effort it uses are governed separately by the model specification's optional `thinking_level` and the provider request settings, not by whether a frontend displays the thinking.
+Whether reasoning is requested and how much effort it uses are governed separately by the model specification's optional `thinking_level` (including the default primary formed from `agent_runtime.default_thinking_level`) and the provider request settings, not by whether a frontend displays the thinking.
 
 For OpenAI, a non-none `thinking_level` controls effort and requests a readable summary; `thinking_source` only selects among readable sources the response provides and does not request reasoning or alter effort or summary controls.
 

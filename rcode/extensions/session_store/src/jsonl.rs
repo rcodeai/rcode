@@ -480,13 +480,14 @@ impl JsonlSessionStore {
         released(result, lease.release().await)
     }
 
-    /// Atomically replaces only the stored metadata map under the internally acquired session
-    /// lease (`STR-API-03`, `STR-API-05`).
+    /// Atomically merges a metadata patch into the latest stored metadata under the internally
+    /// acquired session lease: omitted keys survive, `Some` sets, and `None` deletes
+    /// (`STR-API-03`, `STR-API-05`, `STR-ACC-17`).
     // Spec: STR-API-03, STR-API-05, STR-ACC-17
     pub(crate) async fn update_session_metadata(
         self: &Arc<Self>,
         session_id: &SessionId,
-        metadata: BTreeMap<String, String>,
+        metadata: BTreeMap<String, Option<String>>,
     ) -> CoreResult<SessionMeta> {
         let lease = self.existing_lease(session_id).await?;
         let mut meta = lease
@@ -499,7 +500,16 @@ impl JsonlSessionStore {
         #[cfg(test)]
         let pause = self.test_pause();
         let result = run_blocking(operation, move || -> CoreResult<SessionMeta> {
-            meta.metadata = metadata;
+            for (key, value) in metadata {
+                match value {
+                    Some(value) => {
+                        meta.metadata.insert(key, value);
+                    }
+                    None => {
+                        meta.metadata.remove(&key);
+                    }
+                }
+            }
             let encoded = serde_json::to_vec_pretty(&meta).map_err(|error| {
                 data_error(format!("failed to encode session metadata: {error}"))
             })?;
@@ -526,7 +536,10 @@ impl JsonlSessionStore {
             .validated_meta
             .clone()
             .expect("existing lease carries validated session metadata");
-        let changed = patch_session_model_meta(&mut meta, &patch);
+        let changed = match patch_session_model_meta(&mut meta, &patch) {
+            Ok(changed) => changed,
+            Err(error) => return released(Err(error), lease.release().await),
+        };
         if !changed {
             return released(
                 Ok(StoreModelPatchOutcome { meta, changed: false }),

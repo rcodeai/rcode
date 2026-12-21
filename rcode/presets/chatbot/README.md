@@ -150,7 +150,9 @@ For example, an illustrative sectioned show result with annotations is:
 
 ```text
 [agent_runtime]
-default_provider = "openai"  (default: "openai"; apply: next turn; source: file)
+default_provider = "openai"  (default: "openai"; apply: new session; source: file)
+default_model = "gpt-4o-mini"  (default: "gpt-4o-mini"; apply: new session; source: file)
+default_thinking_level = "default"  (default: "default"; apply: new session; source: file)
 max_retries = 3              (default: 2; apply: next turn; source: environment; origin: 2)
 system_prompt = "Review the diff and summarize it."  (default: none; apply: next turn; source: file)
 

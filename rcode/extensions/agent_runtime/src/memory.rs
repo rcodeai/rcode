@@ -11,8 +11,9 @@ use rcode_protocol::child_history_prefix;
 use rcode_protocol::prompt_cache::SessionPromptCacheState;
 use rcode_protocol::{
     session_metadata_keys, AgentId, AgentRecovery, ChildConversation, DialogMessage,
-    ModelFieldPatch, ModelSpec, SessionId, SessionLease, SessionMeta, SessionModelPatch,
-    SessionPromptCache, SessionStore, StoreDeleteOutcome, StoreModelPatchOutcome,
+    ModelFieldPatch, ModelSpec, SessionId, SessionLease, SessionMeta, SessionModelConfig,
+    SessionModelPatch, SessionPromptCache, SessionStore, StoreDeleteOutcome,
+    StoreModelPatchOutcome,
     TurnMetricsPage, TurnMetricsRecord, TurnMetricsSummary, TurnMetricsTotals, TurnMetricsView,
     TURN_METRICS_PAGE_MAX_LIMIT,
 };
@@ -259,18 +260,28 @@ impl SessionStore for InMemorySessionStore {
         meta.ok_or_else(|| external(format!("session not found: {}", session_id.0)))
     }
 
-    /// Atomically replaces session metadata while holding the session's internal lease.
+    /// Atomically merges a metadata patch into the latest stored metadata under the session's
+    /// internal lease: omitted keys survive, `Some` sets, and `None` deletes.
     ///
     /// Spec: STR-API-03, STR-API-05, STR-ACC-17, PROTO-API-06
     async fn update_session_metadata(
         &self,
         session_id: &SessionId,
-        metadata: std::collections::BTreeMap<String, String>,
+        metadata: std::collections::BTreeMap<String, Option<String>>,
     ) -> CoreResult<SessionMeta> {
         let _lease = self.acquire_internal(session_id).await?;
         let slot = self.slot(session_id)?;
         let mut meta = lock_or_recover(&slot.meta);
-        meta.metadata = metadata;
+        for (key, value) in metadata {
+            match value {
+                Some(value) => {
+                    meta.metadata.insert(key, value);
+                }
+                None => {
+                    meta.metadata.remove(&key);
+                }
+            }
+        }
         Ok(meta.clone())
     }
 
@@ -284,6 +295,11 @@ impl SessionStore for InMemorySessionStore {
         let _lease = self.acquire_internal(session_id).await?;
         let slot = self.slot(session_id)?;
         let mut meta = lock_or_recover(&slot.meta);
+        let requires_validation = matches!(&patch.primary, ModelFieldPatch::SetIfAbsent(_))
+            || matches!(&patch.fallbacks, ModelFieldPatch::SetIfAbsent(_));
+        if requires_validation {
+            SessionModelConfig::from_metadata(&meta.metadata)?;
+        }
         let mut changed = false;
 
         match patch.primary {
@@ -304,6 +320,13 @@ impl SessionStore for InMemorySessionStore {
                     changed = true;
                 }
             }
+            ModelFieldPatch::SetIfAbsent(model) => {
+                if !meta.metadata.contains_key(session_metadata_keys::MODEL) {
+                    meta.metadata
+                        .insert(session_metadata_keys::MODEL.to_string(), model.to_string());
+                    changed = true;
+                }
+            }
         }
 
         match patch.fallbacks {
@@ -318,18 +341,23 @@ impl SessionStore for InMemorySessionStore {
                 let matches = meta
                     .metadata
                     .get(session_metadata_keys::MODEL_FALLBACKS)
-                    .map_or(fallbacks.is_empty(), |raw| {
+                    .map_or(false, |raw| {
                         ModelSpec::parse_list(raw).map_or(false, |current| current == fallbacks)
                     });
                 if !matches {
-                    if fallbacks.is_empty() {
-                        meta.metadata.remove(session_metadata_keys::MODEL_FALLBACKS);
-                    } else {
-                        meta.metadata.insert(
-                            session_metadata_keys::MODEL_FALLBACKS.to_string(),
-                            ModelSpec::format_list(&fallbacks),
-                        );
-                    }
+                    meta.metadata.insert(
+                        session_metadata_keys::MODEL_FALLBACKS.to_string(),
+                        ModelSpec::format_list(&fallbacks),
+                    );
+                    changed = true;
+                }
+            }
+            ModelFieldPatch::SetIfAbsent(fallbacks) => {
+                if !meta.metadata.contains_key(session_metadata_keys::MODEL_FALLBACKS) {
+                    meta.metadata.insert(
+                        session_metadata_keys::MODEL_FALLBACKS.to_string(),
+                        ModelSpec::format_list(&fallbacks),
+                    );
                     changed = true;
                 }
             }
@@ -1219,8 +1247,145 @@ mod tests {
                 },
             )
             .await
-            .expect("empty fallbacks equal the absent setting");
-        assert!(!empty_fallbacks.changed);
+            .expect("empty fallbacks are stored as a present empty string");
+        assert!(empty_fallbacks.changed);
+        assert_eq!(
+            empty_fallbacks
+                .meta
+                .metadata
+                .get(session_metadata_keys::MODEL_FALLBACKS)
+                .map(String::as_str),
+            Some("")
+        );
+        assert!(!empty_fallbacks
+            .meta
+            .metadata
+            .contains_key(session_metadata_keys::MODEL));
+
+        let repeated_empty = store
+            .patch_session_model(
+                &session_id,
+                SessionModelPatch {
+                    primary: ModelFieldPatch::Preserve,
+                    fallbacks: ModelFieldPatch::Set(Vec::new()),
+                },
+            )
+            .await
+            .expect("repeating present empty fallbacks is a no-op");
+        assert!(!repeated_empty.changed);
+        assert_eq!(repeated_empty.meta, empty_fallbacks.meta);
+
+        let conditional = store
+            .patch_session_model(
+                &session_id,
+                SessionModelPatch {
+                    primary: ModelFieldPatch::SetIfAbsent(primary.clone()),
+                    fallbacks: ModelFieldPatch::SetIfAbsent(fallbacks.clone()),
+                },
+            )
+            .await
+            .expect("conditional init fills only absent keys");
+        assert!(conditional.changed);
+        assert_eq!(
+            conditional.meta.metadata.get(session_metadata_keys::MODEL),
+            Some(&primary.to_string())
+        );
+        assert_eq!(
+            conditional
+                .meta
+                .metadata
+                .get(session_metadata_keys::MODEL_FALLBACKS)
+                .map(String::as_str),
+            Some(""),
+            "a present empty fallback list stays empty"
+        );
+
+        let repeated_conditional = store
+            .patch_session_model(
+                &session_id,
+                SessionModelPatch {
+                    primary: ModelFieldPatch::SetIfAbsent(ModelSpec::parse("ignored/primary:default")
+                        .expect("parse ignored primary")),
+                    fallbacks: ModelFieldPatch::SetIfAbsent(vec![ModelSpec::parse(
+                        "ignored/fallback:default",
+                    )
+                    .expect("parse ignored fallback")]),
+                },
+            )
+            .await
+            .expect("set-if-absent preserves present values");
+        assert!(!repeated_conditional.changed);
+        assert_eq!(repeated_conditional.meta, conditional.meta);
+
+        let cleared_fallbacks = store
+            .patch_session_model(
+                &session_id,
+                SessionModelPatch {
+                    primary: ModelFieldPatch::Preserve,
+                    fallbacks: ModelFieldPatch::Clear,
+                },
+            )
+            .await
+            .expect("low-level clear removes the fallback key");
+        assert!(cleared_fallbacks.changed);
+        assert!(!cleared_fallbacks
+            .meta
+            .metadata
+            .contains_key(session_metadata_keys::MODEL_FALLBACKS));
+
+        let refilled_fallbacks = store
+            .patch_session_model(
+                &session_id,
+                SessionModelPatch {
+                    primary: ModelFieldPatch::Preserve,
+                    fallbacks: ModelFieldPatch::SetIfAbsent(fallbacks.clone()),
+                },
+            )
+            .await
+            .expect("set-if-absent fills the cleared fallback key");
+        assert!(refilled_fallbacks.changed);
+        assert_eq!(
+            refilled_fallbacks
+                .meta
+                .metadata
+                .get(session_metadata_keys::MODEL_FALLBACKS),
+            Some(&ModelSpec::format_list(&fallbacks))
+        );
+
+        let invalid_session_id = SessionId::new("invalid-legacy-model-patch");
+        let mut invalid_meta = session_meta(&invalid_session_id.0);
+        invalid_meta
+            .metadata
+            .insert(session_metadata_keys::MODEL.to_string(), "legacy/suffixless".to_string());
+        store
+            .create_session(invalid_meta.clone())
+            .await
+            .expect("create invalid legacy session");
+        let invalid = store
+            .patch_session_model(
+                &invalid_session_id,
+                SessionModelPatch {
+                    primary: ModelFieldPatch::SetIfAbsent(primary.clone()),
+                    fallbacks: ModelFieldPatch::SetIfAbsent(vec![ModelSpec::parse(
+                        "ignored/fallback:default",
+                    )
+                    .expect("parse ignored fallback")]),
+                },
+            )
+            .await
+            .expect_err("conditional init validates existing model metadata");
+        assert!(matches!(invalid, CoreError::Config(_)));
+        let stored_invalid = store
+            .list_sessions()
+            .await
+            .expect("list invalid legacy session")
+            .into_iter()
+            .find(|meta| meta.session_id == invalid_session_id)
+            .expect("invalid session remains");
+        assert_eq!(
+            stored_invalid, invalid_meta,
+            "rejected conditional patch leaves metadata unchanged"
+        );
 
         let missing = SessionId::new("missing-model-patch");
         assert!(store
@@ -1233,9 +1398,14 @@ mod tests {
             )
             .await
             .is_err());
+        let listed = store.list_sessions().await.expect("list sessions");
         assert_eq!(
-            store.list_sessions().await.expect("list sessions").len(),
-            1,
+            listed.len(),
+            2,
+            "patching a missing session must not create it"
+        );
+        assert!(
+            !listed.iter().any(|meta| meta.session_id == missing),
             "patching a missing session must not create it"
         );
     }
@@ -2031,6 +2201,12 @@ mod tests {
         original
             .extra
             .insert("custom".to_string(), serde_json::json!("kept"));
+        original
+            .metadata
+            .insert("keep".to_string(), "kept".to_string());
+        original
+            .metadata
+            .insert("drop".to_string(), "old".to_string());
         let session_id = original.session_id.clone();
         let agent_id = AgentId::new("agent-a");
         store
@@ -2046,8 +2222,14 @@ mod tests {
             .await
             .expect("append history");
 
-        let mut metadata = std::collections::BTreeMap::new();
-        metadata.insert("model".to_string(), "provider/model:default".to_string());
+        let mut metadata: std::collections::BTreeMap<String, Option<String>> =
+            std::collections::BTreeMap::new();
+        metadata.insert(
+            "model".to_string(),
+            Some("provider/model:default".to_string()),
+        );
+        metadata.insert("drop".to_string(), None);
+        metadata.insert("empty".to_string(), Some(String::new()));
         let update_store = Arc::clone(&store);
         let update_session_id = session_id.clone();
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
@@ -2069,13 +2251,24 @@ mod tests {
             .await
             .expect("metadata update task")
             .expect("metadata update");
-        assert_eq!(
-            updated.metadata.get("model").map(String::as_str),
-            Some("provider/model:default")
-        );
         let mut expected = original;
-        expected.metadata = updated.metadata.clone();
+        expected.metadata.remove("drop");
+        expected
+            .metadata
+            .insert("model".to_string(), "provider/model:default".to_string());
+        expected.metadata.insert("empty".to_string(), String::new());
         assert_eq!(updated, expected);
+        assert_eq!(
+            updated.metadata.get("keep").map(String::as_str),
+            Some("kept"),
+            "omitted keys are retained"
+        );
+        assert_eq!(
+            updated.metadata.get("empty").map(String::as_str),
+            Some(""),
+            "empty strings remain present"
+        );
+        assert!(!updated.metadata.contains_key("drop"));
         assert_eq!(
             store
                 .load_session(&session_id)

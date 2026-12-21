@@ -201,20 +201,28 @@ async fn model_command_inspects_and_updates_session_metadata() {
             ..CommandContext::default()
         };
 
-        let mut custom_metadata = BTreeMap::new();
-        custom_metadata.insert("custom".to_string(), "preserved".to_string());
+        let custom_metadata = BTreeMap::from([(
+            "custom".to_string(),
+            Some("preserved".to_string()),
+        )]);
         harness.controller.update_session_metadata(common::operation_context(), &session.session_id, custom_metadata).await.expect("seed unrelated metadata").outcome;
 
         let inspected = common::execute_command(&registry, &harness.root, &context, "/model")
             .await
-            .expect("/model inspects current overrides");
+            .expect("/model inspects current selections");
         assert!(!inspected.is_error);
-        assert!(inspected
-            .content
-            .contains("inherits global agent_runtime defaults"));
-        assert!(inspected
-            .content
-            .contains(&rcode_command_contract::model_command_spec().usage()));
+        assert!(inspected.content.contains(&format!(
+            "session {} model: openai/gpt-4o-mini:default",
+            session.session_id.0
+        )));
+        assert!(inspected.content.contains(&format!(
+            "session {} model_fallbacks: (empty)",
+            session.session_id.0
+        )));
+        assert!(inspected.content.contains(&format!(
+            "usage: {}",
+            rcode_command_contract::model_command_spec().usage()
+        )));
         let malformed_model = common::execute_command(&registry, &harness.root, &context, "/model reset extra")
             .await;
         assert!(malformed_model.is_err());
@@ -252,11 +260,15 @@ async fn model_command_inspects_and_updates_session_metadata() {
 
         let inspected = common::execute_command(&registry, &harness.root, &context, "/model")
             .await
-            .expect("/model reads updated overrides");
-        assert!(inspected.content.contains("model override: openai/gpt-4.1:high"));
-        assert!(inspected
-            .content
-            .contains("model_fallbacks override: anthropic/claude-sonnet-4:default,openai/o3:default"));
+            .expect("/model reads updated selections");
+        assert!(inspected.content.contains(&format!(
+            "session {} model: openai/gpt-4.1:high",
+            session.session_id.0
+        )));
+        assert!(inspected.content.contains(&format!(
+            "session {} model_fallbacks: anthropic/claude-sonnet-4:default,openai/o3:default",
+            session.session_id.0
+        )));
 
         let fallbacks = common::execute_command(&registry, &harness.root, &context, "/model fallbacks openai/o3:low,anthropic/claude-3:default")
             .await
@@ -303,22 +315,55 @@ async fn model_command_inspects_and_updates_session_metadata() {
 
         let cleared = common::execute_command(&registry, &harness.root, &context, "/model fallbacks clear")
             .await
-            .expect("/model fallbacks clear removes only fallback overrides");
+            .expect("/model fallbacks clear stores an empty fallback list");
         assert_eq!(
             cleared.content,
             format!("cleared model fallbacks for session {}", session.session_id.0)
         );
+        let current = harness
+            .controller
+            .list_active_sessions()
+            .await
+            .expect("read cleared metadata")
+            .into_iter()
+            .next()
+            .expect("model test session remains active");
+        assert_eq!(
+            current
+                .metadata
+                .get(session_metadata_keys::MODEL)
+                .map(String::as_str),
+            Some("openai/gpt-4.1:high")
+        );
+        assert_eq!(
+            current
+                .metadata
+                .get(session_metadata_keys::MODEL_FALLBACKS)
+                .map(String::as_str),
+            Some("")
+        );
+        let inspected = common::execute_command(&registry, &harness.root, &context, "/model")
+            .await
+            .expect("/model reads the present empty fallback list");
+        assert!(inspected.content.contains(&format!(
+            "session {} model: openai/gpt-4.1:high",
+            session.session_id.0
+        )));
+        assert!(inspected.content.contains(&format!(
+            "session {} model_fallbacks: (empty)",
+            session.session_id.0
+        )));
         let configured = common::execute_command(&registry, &harness.root, &context, "/model anthropic/claude-3:default openai/o3:default")
             .await
             .expect("/model can set model overrides before reset");
         assert!(!configured.is_error);
         let reset = common::execute_command(&registry, &harness.root, &context, "/model reset")
             .await
-            .expect("/model reset removes both model overrides");
+            .expect("/model reset copies both current defaults");
         assert_eq!(
             reset.content,
             format!(
-                "reset model overrides for session {}; inheriting global agent_runtime defaults",
+                "reset model overrides for session {}; copied current defaults",
                 session.session_id.0
             )
         );
@@ -330,10 +375,20 @@ async fn model_command_inspects_and_updates_session_metadata() {
             .into_iter()
             .next()
             .expect("model test session remains active");
-        assert!(!current.metadata.contains_key(session_metadata_keys::MODEL));
-        assert!(!current
-            .metadata
-            .contains_key(session_metadata_keys::MODEL_FALLBACKS));
+        assert_eq!(
+            current
+                .metadata
+                .get(session_metadata_keys::MODEL)
+                .map(String::as_str),
+            Some("openai/gpt-4o-mini:default")
+        );
+        assert_eq!(
+            current
+                .metadata
+                .get(session_metadata_keys::MODEL_FALLBACKS)
+                .map(String::as_str),
+            Some("")
+        );
         assert_eq!(current.metadata.get("custom").map(String::as_str), Some("preserved"));
 
         let no_session = common::execute_command(&registry, &harness.root, &CommandContext::default(), "/model")
@@ -341,6 +396,193 @@ async fn model_command_inspects_and_updates_session_metadata() {
             .expect("/model without a session returns an error output");
         assert!(no_session.is_error);
         assert_eq!(no_session.content, "no session is focused");
+
+        harness.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn model_fallbacks_clear_and_reset_distinguish_empty_list_from_global_defaults() {
+    within(async {
+        let config = AgentRuntimeConfig {
+            fallback_models: vec!["global/fallback:default".to_string()],
+            ..AgentRuntimeConfig::default()
+        };
+        let harness = Harness::start(&config, |_root, _providers, _tools| {}).await;
+        let registry = harness
+            .root
+            .require_service::<CommandRegistry>()
+            .expect("agent runtime registers the shared command registry");
+        let session = harness.create_session().await;
+        let context = CommandContext {
+            session_id: Some(session.session_id.clone()),
+            ..CommandContext::default()
+        };
+        let model_key = session_metadata_keys::MODEL;
+        let fallbacks_key = session_metadata_keys::MODEL_FALLBACKS;
+        let current_fallbacks = |harness: &Harness| {
+            let controller = Arc::clone(&harness.controller);
+            async move {
+                controller
+                    .list_active_sessions()
+                    .await
+                    .expect("read model overrides")
+                    .into_iter()
+                    .next()
+                    .expect("model test session remains active")
+            }
+        };
+
+        let initial = current_fallbacks(&harness).await;
+        assert_eq!(
+            initial.metadata.get(model_key).map(String::as_str),
+            Some("openai/gpt-4o-mini:default")
+        );
+        assert_eq!(
+            initial.metadata.get(fallbacks_key).map(String::as_str),
+            Some("global/fallback:default")
+        );
+        let inspected = common::execute_command(&registry, &harness.root, &context, "/model")
+            .await
+            .expect("/model query reports initialized selections");
+        assert!(inspected.content.contains(&format!(
+            "session {} model: openai/gpt-4o-mini:default",
+            session.session_id.0
+        )));
+        assert!(inspected.content.contains(&format!(
+            "session {} model_fallbacks: global/fallback:default",
+            session.session_id.0
+        )));
+
+        let primary_only = common::execute_command(
+            &registry,
+            &harness.root,
+            &context,
+            "/model openai/gpt-4.1:high",
+        )
+        .await
+        .expect("/model without fallback tokens stores an empty fallback list");
+        assert_eq!(
+            primary_only.content,
+            format!(
+                "updated model configuration for session {}",
+                session.session_id.0
+            )
+        );
+        let current = current_fallbacks(&harness).await;
+        assert_eq!(
+            current.metadata.get(model_key).map(String::as_str),
+            Some("openai/gpt-4.1:high")
+        );
+        assert_eq!(
+            current.metadata.get(fallbacks_key).map(String::as_str),
+            Some("")
+        );
+
+        let reset_fallbacks = common::execute_command(
+            &registry,
+            &harness.root,
+            &context,
+            "/model fallbacks reset",
+        )
+        .await
+        .expect("/model fallbacks reset copies only the global fallback list");
+        assert_eq!(
+            reset_fallbacks.content,
+            format!(
+                "reset model fallbacks for session {}; copied current defaults",
+                session.session_id.0
+            )
+        );
+        let current = current_fallbacks(&harness).await;
+        assert_eq!(
+            current.metadata.get(model_key).map(String::as_str),
+            Some("openai/gpt-4.1:high")
+        );
+        assert_eq!(
+            current.metadata.get(fallbacks_key).map(String::as_str),
+            Some("global/fallback:default")
+        );
+        let inspected = common::execute_command(&registry, &harness.root, &context, "/model")
+            .await
+            .expect("/model query reports reset fallbacks");
+        assert!(inspected.content.contains(&format!(
+            "session {} model: openai/gpt-4.1:high",
+            session.session_id.0
+        )));
+        assert!(inspected.content.contains(&format!(
+            "session {} model_fallbacks: global/fallback:default",
+            session.session_id.0
+        )));
+
+        let clear_fallbacks = common::execute_command(
+            &registry,
+            &harness.root,
+            &context,
+            "/model fallbacks clear",
+        )
+        .await
+        .expect("/model fallbacks clear stores an empty fallback list");
+        assert_eq!(
+            clear_fallbacks.content,
+            format!("cleared model fallbacks for session {}", session.session_id.0)
+        );
+        let current = current_fallbacks(&harness).await;
+        assert_eq!(
+            current.metadata.get(model_key).map(String::as_str),
+            Some("openai/gpt-4.1:high")
+        );
+        assert_eq!(
+            current.metadata.get(fallbacks_key).map(String::as_str),
+            Some("")
+        );
+        let inspected = common::execute_command(&registry, &harness.root, &context, "/model")
+            .await
+            .expect("/model query reports cleared fallbacks");
+        assert!(inspected.content.contains(&format!(
+            "session {} model_fallbacks: (empty)",
+            session.session_id.0
+        )));
+
+        let reset = common::execute_command(&registry, &harness.root, &context, "/model reset")
+            .await
+            .expect("/model reset copies both current defaults");
+        assert_eq!(
+            reset.content,
+            format!(
+                "reset model overrides for session {}; copied current defaults",
+                session.session_id.0
+            )
+        );
+        let current = current_fallbacks(&harness).await;
+        assert_eq!(
+            current.metadata.get(model_key).map(String::as_str),
+            Some("openai/gpt-4o-mini:default")
+        );
+        assert_eq!(
+            current.metadata.get(fallbacks_key).map(String::as_str),
+            Some("global/fallback:default")
+        );
+        let inspected = common::execute_command(&registry, &harness.root, &context, "/model")
+            .await
+            .expect("/model query reports copied current defaults");
+        assert!(inspected.content.contains(&format!(
+            "session {} model: openai/gpt-4o-mini:default",
+            session.session_id.0
+        )));
+        assert!(inspected.content.contains(&format!(
+            "session {} model_fallbacks: global/fallback:default",
+            session.session_id.0
+        )));
+        let invalid = common::execute_command(
+            &registry,
+            &harness.root,
+            &context,
+            "/model fallbacks reset extra",
+        )
+        .await;
+        assert!(invalid.is_err());
 
         harness.stop().await;
     })
@@ -596,7 +838,7 @@ impl SessionStore for ObservedStore {
     async fn update_session_metadata(
         &self,
         session_id: &SessionId,
-        metadata: BTreeMap<String, String>,
+        metadata: BTreeMap<String, Option<String>>,
     ) -> CoreResult<SessionMeta> {
         self.inner.update_session_metadata(session_id, metadata).await
     }

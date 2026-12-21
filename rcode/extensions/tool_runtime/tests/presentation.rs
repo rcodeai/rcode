@@ -814,7 +814,9 @@ async fn rejected_known_tool_keeps_generic_hints_without_raw_start() {
     assert_eq!(started[0].summary, "running");
     assert_eq!(completed[0].status, ToolPresentationStatus::Failed);
     assert_eq!(completed[0].title, "execute_command");
-    assert_eq!(completed[0].summary, "failed");
+    assert_ne!(completed[0].summary, "failed");
+    assert!(!completed[0].summary.contains('\n'));
+    assert!(completed[0].summary.contains("invalid arguments"));
     assert!(drain(&mut raw_started).is_empty());
 }
 
@@ -886,7 +888,9 @@ async fn rejected_child_launch_keeps_canonical_title_and_status_summary() {
             .expect("completed presentation");
         assert_eq!(done.name, tool_name);
         assert_eq!(done.title, tool_name);
-        assert_eq!(done.summary, "failed");
+        assert_ne!(done.summary, "failed");
+        assert!(!done.summary.contains('\n'));
+        assert!(done.summary.contains("invalid arguments"));
         assert_eq!(done.status, ToolPresentationStatus::Failed);
     }
     assert!(drain(&mut raw_started).is_empty());
@@ -1144,6 +1148,90 @@ async fn resume_subagent_child_capture_suppresses_reference_body() {
                 ToolReference::Subagent { child_agent_id }
                     if child_agent_id == &AgentId::new("actual-child")
             )));
+        }
+        other => panic!("expected completed event, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn failed_reference_resume_capture_preserves_diagnostic_and_body_free_events() {
+    let temp = TempDir::new().expect("temp dir");
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir(&workspace).expect("workspace dir");
+    let root = Scope::new_root(config_document(section(&workspace)));
+    let spawner = Arc::new(common::SpawnerMock::default());
+    let diagnostic = "subagent 'missing-child' is not registered in this session";
+    *spawner.failure.lock().expect("spawner failure lock") = Some(diagnostic.to_string());
+    let service: Arc<dyn SubagentSpawner> = spawner.clone();
+    root.register_service::<dyn SubagentSpawner>(service)
+        .expect("spawner service");
+    let extension = init(&root).await;
+    common::post_init(&extension, &root).await;
+    let caller = caller(&root);
+    let sink = Arc::new(ReferenceCaptureSink::default());
+    caller.set_local(
+        &keys::CHILD_DISPLAY_SINK,
+        sink.clone() as Arc<dyn ChildDisplaySink>,
+    );
+    let mut completed = caller
+        .event_bus()
+        .subscribe_observer(&topics::TOOL_PRESENTATION_COMPLETED, ScopeFilter::All)
+        .expect("presentation completed subscription");
+
+    let results = execute(
+        &caller,
+        vec![call(
+            "failed-resume",
+            "resume_subagent",
+            json!({ "agent_id": "missing-child", "task": "continue" }),
+        )],
+    )
+    .await;
+    assert!(results[0].is_error, "{}", results[0].output);
+    assert!(
+        results[0].output.contains("missing-child"),
+        "{}",
+        results[0].output
+    );
+    assert!(
+        results[0].output.contains(diagnostic),
+        "{}",
+        results[0].output
+    );
+    let error_output = results[0].output.clone();
+
+    let completed = drain(&mut completed);
+    let failed = completed
+        .iter()
+        .find(|presentation| presentation.call_id == "failed-resume")
+        .expect("failed reference completion event");
+    assert_eq!(failed.mode, ToolPresentationMode::Reference);
+    assert_eq!(failed.status, ToolPresentationStatus::Failed);
+    assert_ne!(failed.summary, "failed");
+    assert!(!failed.summary.trim().is_empty());
+    assert!(!failed.summary.chars().any(|character| character.is_control()));
+    assert!(
+        failed.summary.contains("missing-child"),
+        "summary must preserve the diagnostic: {:?}",
+        failed.summary
+    );
+    assert!(failed.content.is_none(), "reference events stay body-free");
+
+    let events = sink.0.lock().expect("reference sink lock").clone();
+    assert_eq!(events.len(), 2, "expected start and completion only: {events:?}");
+    match &events[1] {
+        CapturedReferenceEvent::Completed {
+            call_id,
+            output,
+            is_error,
+            presentation,
+        } => {
+            assert_eq!(call_id, "failed-resume");
+            assert!(is_error);
+            assert_eq!(output, &error_output);
+            let presentation = presentation.as_ref().expect("completed presentation");
+            assert_eq!(presentation.mode, ToolPresentationMode::Reference);
+            assert!(presentation.content.is_none());
         }
         other => panic!("expected completed event, got {other:?}"),
     }

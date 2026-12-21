@@ -1,8 +1,8 @@
 //! Scoped event subscriptions consumed by the interactive frontend (`CLI-API-03`).
 
 use rcode_core::{
-    ConfigReloadedEvent, CoreError, CoreResult, DeliveryMode,
-    EventEnvelope, EventReceiver, EventTopic, Scope, ScopeFilter, ScopeId,
+    ConfigReloadedEvent, CoreError, CoreResult, DeliveryMode, EventEnvelope, EventOwner,
+    EventReceiver, EventTopic, Scope, ScopeFilter, ScopeId,
 };
 use rcode_protocol::topics;
 use rcode_protocol::{
@@ -96,6 +96,7 @@ pub(crate) struct SequencedBusEvent {
     pub(crate) id: u64,
     pub(crate) scope_id: ScopeId,
     pub(crate) scope_lineage: Arc<[ScopeId]>,
+    pub(crate) owner: Option<EventOwner>,
     pub(crate) event: BusEvent,
     pub(crate) transcript_snapshot_lagged: bool,
     #[cfg(feature = "tui")]
@@ -117,11 +118,13 @@ fn sequence_event<T: Send + Sync + 'static>(
     let id = envelope.id;
     let scope_id = envelope.scope_id;
     let scope_lineage = envelope.scope_lineage;
+    let owner = envelope.owner;
     let event = make_event(envelope.payload, scope_id, envelope.source);
     SequencedBusEvent {
         id,
         scope_id,
         scope_lineage,
+        owner,
         event,
         transcript_snapshot_lagged: false,
         #[cfg(feature = "tui")]
@@ -1507,12 +1510,12 @@ mod tests {
     use rcode_protocol::topics;
     use rcode_protocol::operation_message_kinds;
     use rcode_protocol::{
-        ActivityStatus, AgentId, DialogMessage, FinishReason, InjectionTarget,
-        LlmResponseChunkEvent, LlmResponseCompletedEvent, OperationMessage, OperationSource,
-        SessionId, SessionMetadataUpdatedEvent, SubagentCompletedEvent, TokenUsage,
-        ToolPresentation, ToolPresentationMode, ToolPresentationStatus, ToolPreview,
-        ToolPreviewKind, TurnCompletionStatus, TurnId, TurnStartedEvent,
-        UserInjectionCommittedEvent,
+        keys, ActivityStatus, AgentContextState, AgentEventOwner, AgentId, ContextMode,
+        DialogMessage, FinishReason, InjectionTarget, LlmResponseChunkEvent,
+        LlmResponseCompletedEvent, OperationMessage, OperationSource, SessionId,
+        SessionMetadataUpdatedEvent, SubagentCompletedEvent, TokenUsage, ToolPresentation,
+        ToolPresentationMode, ToolPresentationStatus, ToolPreview, ToolPreviewKind,
+        TurnCompletionStatus, TurnId, TurnStartedEvent, UserInjectionCommittedEvent,
     };
 
     fn session() -> SessionId {
@@ -2324,5 +2327,143 @@ mod tests {
                 "chunk:after".to_string(),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn envelope_owner_survives_sequencing_and_child_answer_staging() {
+        let scope = Scope::new_root(ConfigDocument::new());
+        let session_id = session();
+        let root_agent = AgentId::new(format!("{}.agent-0", session_id.0));
+        let session_scope = scope.fork();
+        let root_agent_scope = session_scope.fork();
+        root_agent_scope.set_local(
+            &keys::AGENT_CONTEXT,
+            AgentContextState {
+                session_id: session_id.clone(),
+                agent_id: root_agent.clone(),
+                parent_agent_id: None,
+                depth: 0,
+                context_mode: ContextMode::Isolated,
+                allowed_tools: None,
+                role: None,
+            },
+        );
+        let root_iteration_scope = root_agent_scope.fork().fork().fork();
+        let child_scope = root_agent_scope.fork();
+        let child_agent = AgentId::new("child-1");
+        child_scope.set_local(
+            &keys::AGENT_CONTEXT,
+            AgentContextState {
+                session_id: session_id.clone(),
+                agent_id: child_agent.clone(),
+                parent_agent_id: Some(root_agent.clone()),
+                depth: 1,
+                context_mode: ContextMode::Isolated,
+                allowed_tools: None,
+                role: None,
+            },
+        );
+        let child_turn_scope = child_scope.fork();
+        let mut events = EventStreams::subscribe(&scope).expect("streams subscribe");
+
+        let mut root_tool = tool_output();
+        root_tool.agent_id = root_agent.clone();
+        publish(
+            &root_iteration_scope,
+            &topics::TOOL_PRESENTATION_STARTED,
+            root_tool,
+        )
+        .await;
+        let delivered = events
+            .next()
+            .await
+            .expect("stream is open")
+            .expect("tool event delivered");
+        let owner = delivered
+            .owner
+            .as_ref()
+            .and_then(|owner| owner.downcast_ref::<AgentEventOwner>())
+            .expect("root tool owner captured");
+        assert_eq!(
+            owner,
+            &AgentEventOwner {
+                session_id: session_id.clone(),
+                agent_id: root_agent.clone(),
+                is_root: true,
+            }
+        );
+        assert!(matches!(delivered.event, BusEvent::ToolPresentation(_)));
+
+        publish(
+            &child_turn_scope,
+            &topics::LLM_RESPONSE_CHUNK,
+            LlmResponseChunkEvent {
+                session_id: session_id.clone(),
+                agent_id: child_agent.clone(),
+                llm_call_id: None,
+                turn_id: turn(),
+                delta: "child-answer".to_string(),
+            },
+        )
+        .await;
+        publish(
+            &child_scope,
+            &topics::AGENT_SUBAGENT_COMPLETED,
+            SubagentCompletedEvent {
+                session_id: session_id.clone(),
+                parent_agent_id: root_agent,
+                child_agent_id: child_agent.clone(),
+                status: TurnCompletionStatus::Completed,
+                output: "done".to_string(),
+                total_usage: TokenUsage::default(),
+                turn_metrics: None,
+                operation_id: None,
+            },
+        )
+        .await;
+        let envelope = events
+            .domain
+            .subagent_completed
+            .recv()
+            .await
+            .expect("terminal is queued");
+        let terminal = sequence_event(envelope, |payload, _, _| {
+            BusEvent::SubagentCompleted(payload)
+        });
+        events.stage_child_terminal(terminal);
+
+        let staged_chunk = events
+            .next()
+            .await
+            .expect("stream is open")
+            .expect("staged child chunk");
+        let owner = staged_chunk
+            .owner
+            .as_ref()
+            .and_then(|owner| owner.downcast_ref::<AgentEventOwner>())
+            .expect("marked child LLM owner survives staging");
+        assert_eq!(
+            owner,
+            &AgentEventOwner {
+                session_id: session_id.clone(),
+                agent_id: child_agent.clone(),
+                is_root: false,
+            }
+        );
+        assert!(matches!(staged_chunk.event, BusEvent::LlmChunk(_)));
+
+        let staged_terminal = events
+            .next()
+            .await
+            .expect("stream is open")
+            .expect("staged child terminal");
+        assert!(
+            staged_terminal.owner.is_none(),
+            "unmarked subagent terminal remains unowned while preserving marked LLM ownership and order"
+        );
+        assert!(matches!(
+            staged_terminal.event,
+            BusEvent::SubagentCompleted(_)
+        ));
     }
 }

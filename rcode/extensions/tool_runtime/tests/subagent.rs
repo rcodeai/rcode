@@ -1097,7 +1097,7 @@ async fn failed_child_results_preserve_actual_id_with_minimum_budget_for_both_br
     }
 }
 
-/// Spec: TOOL-API-04, TOOL-ACC-04
+/// Spec: TOOL-API-04, TOOL-ACC-04, AGT-API-05
 #[tokio::test]
 async fn resume_subagent_schema_is_strict_and_validates_nonblank_arguments() {
     let (_temp, root, spawner, _extension) = setup(4_096).await;
@@ -1106,6 +1106,15 @@ async fn resume_subagent_schema_is_strict_and_validates_nonblank_arguments() {
         .expect("visible resume_subagent")
         .definition();
     assert_eq!(definition.name, "resume_subagent");
+    assert!(definition
+        .description
+        .contains("Resume an existing child subagent and return its output"));
+    assert!(definition.description.contains("agent_id"));
+    assert!(definition.description.contains("spawn_subagent output"));
+    assert!(definition.description.contains("continue the conversation"));
+    assert!(definition.description.contains("interrupted request"));
+    assert!(definition.description.contains("without adding input"));
+    assert!(definition.description.contains("completed requests require a new task"));
     let parameter_names: Vec<&str> = definition
         .parameters
         .iter()
@@ -1119,6 +1128,7 @@ async fn resume_subagent_schema_is_strict_and_validates_nonblank_arguments() {
         .expect("agent_id parameter");
     assert!(agent_id.required);
     assert_eq!(agent_id.param_type, ParamType::String);
+    assert!(agent_id.description.contains("spawn_subagent"));
     let task = definition
         .parameters
         .iter()
@@ -1127,6 +1137,9 @@ async fn resume_subagent_schema_is_strict_and_validates_nonblank_arguments() {
     assert!(!task.required);
     assert_eq!(task.param_type, ParamType::String);
     assert!(task.default.is_none());
+    assert!(task.description.contains("continue the conversation"));
+    assert!(task.description.contains("interrupted request"));
+    assert!(task.description.contains("without adding input"));
 
     let schema = definition.raw_json_schema.expect("resume JSON Schema");
     assert_eq!(schema["required"], json!(["agent_id"]));
@@ -1156,6 +1169,14 @@ async fn resume_subagent_schema_is_strict_and_validates_nonblank_arguments() {
         assert!(
             results[0].output.contains("invalid tool arguments"),
             "{call_id}: {}",
+            results[0].output
+        );
+        assert!(
+            !results[0].output.contains("child-1")
+                && !results[0].output.contains("child-2")
+                && !results[0].output.contains("resume/agent:verbatim")
+                && !results[0].output.contains("rename"),
+            "{call_id}: schema rejection must be value-free: {}",
             results[0].output
         );
     }

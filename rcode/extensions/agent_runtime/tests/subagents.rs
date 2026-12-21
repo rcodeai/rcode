@@ -13,7 +13,8 @@ use rcode_core::{
 };
 use rcode_protocol::{
     hooks, keys, topics, ActivityStatus, AgentId, ArtifactEntry, ContextMode, DialogMessage,
-    LlmRequest, LlmRequestHookPayload, LlmResponse, Role, SessionStore, SubagentResult,
+    LlmRequest, LlmRequestHookPayload, LlmResponse, ModelFieldPatch, ModelSpec, Role,
+    SessionModelPatch, SessionStore, SubagentResult,
     SubagentResultHookPayload, SubagentResume, SubagentSpawnHookPayload, SubagentSpawner,
     ThinkingLevel,
     TokenMeasurements, ToolCallRequest, ToolCallResult, TurnCompletionStatus,
@@ -3007,6 +3008,280 @@ async fn configured_role_applies_routing_limits_prompt_and_tool_narrowing() {
     .await;
 }
 
+/// Spec: AGT-ACC-16, AGT-API-05
+#[tokio::test]
+async fn configured_roles_and_child_overrides_follow_session_selection_precedence() {
+    within(async {
+        let mut roles = BTreeMap::new();
+        roles.insert(
+            "worker".to_string(),
+            SubagentRoleConfig {
+                description: "Inherits the session model selection".to_string(),
+                ..SubagentRoleConfig::default()
+            },
+        );
+        roles.insert(
+            "reviewer".to_string(),
+            SubagentRoleConfig {
+                description: "Uses its role model and fallback".to_string(),
+                model: Some("role/role-model:high".to_string()),
+                fallback_models: vec!["role-fallback/role-backup:low".to_string()],
+                ..SubagentRoleConfig::default()
+            },
+        );
+        let config = AgentRuntimeConfig {
+            default_provider: "config-primary".to_string(),
+            default_model: "config-model".to_string(),
+            default_thinking_level: "low".to_string(),
+            fallback_models: vec!["config-fallback/config-backup:default".to_string()],
+            subagent_roles: roles,
+            max_retries: 0,
+            ..AgentRuntimeConfig::default()
+        };
+        let session_provider = FakeProvider::new(
+            "session",
+            Arc::new(
+                |_scope: Scope, request: LlmRequest, _index: usize| -> BoxFuture<
+                    'static,
+                    CoreResult<LlmResponse>,
+                > {
+                    if last_user_content(&request) == "role default task" {
+                        Box::pin(async move {
+                            Err(CoreError::External {
+                                extension: "subagent-role-tests".to_string(),
+                                message: "session primary failed before streaming".to_string(),
+                            })
+                        })
+                    } else if last_is_tool_result(&request) {
+                        Box::pin(async move { Ok(common::text_response("parent done")) })
+                    } else {
+                        Box::pin(async move {
+                            Ok(common::tool_response(
+                                "delegating",
+                                vec![common::tool_call("delegate-1", "delegate", &[])],
+                            ))
+                        })
+                    }
+                },
+            ),
+        );
+        let session_fallback = FakeProvider::new(
+            "session-fallback",
+            Arc::new(
+                |_scope: Scope, _request: LlmRequest, _index: usize| -> BoxFuture<
+                    'static,
+                    CoreResult<LlmResponse>,
+                > {
+                    Box::pin(async move { Ok(common::text_response("session fallback done")) })
+                },
+            ),
+        );
+        let explicit = FakeProvider::new(
+            "explicit",
+            Arc::new(
+                |_scope: Scope, _request: LlmRequest, _index: usize| -> BoxFuture<
+                    'static,
+                    CoreResult<LlmResponse>,
+                > {
+                    Box::pin(async move {
+                        Err(CoreError::External {
+                            extension: "subagent-role-tests".to_string(),
+                            message: "explicit primary failed before streaming".to_string(),
+                        })
+                    })
+                },
+            ),
+        );
+        let role_provider = FakeProvider::new(
+            "role",
+            Arc::new(
+                |_scope: Scope, _request: LlmRequest, _index: usize| -> BoxFuture<
+                    'static,
+                    CoreResult<LlmResponse>,
+                > {
+                    Box::pin(async move { Ok(common::text_response("role primary done")) })
+                },
+            ),
+        );
+        let role_fallback = FakeProvider::new(
+            "role-fallback",
+            Arc::new(
+                |_scope: Scope, _request: LlmRequest, _index: usize| -> BoxFuture<
+                    'static,
+                    CoreResult<LlmResponse>,
+                > {
+                    Box::pin(async move { Ok(common::text_response("role fallback done")) })
+                },
+            ),
+        );
+        let config_fallback = FakeProvider::new(
+            "config-fallback",
+            Arc::new(
+                |_scope: Scope, _request: LlmRequest, _index: usize| -> BoxFuture<
+                    'static,
+                    CoreResult<LlmResponse>,
+                > {
+                    Box::pin(async move { Ok(common::text_response("config fallback done")) })
+                },
+            ),
+        );
+        let outcomes: SpawnOutcomes = Arc::new(Mutex::new(Vec::new()));
+        let step = Arc::new(AtomicUsize::new(0));
+        let executor = FakeExecutor::new(Arc::new({
+            let outcomes = Arc::clone(&outcomes);
+            let step = Arc::clone(&step);
+            move |scope: Scope,
+                  _batch_id: String,
+                  calls: Vec<ToolCallRequest>|
+                  -> BoxFuture<'static, CoreResult<Vec<ToolCallResult>>> {
+                let outcomes = Arc::clone(&outcomes);
+                let step = Arc::clone(&step);
+                Box::pin(async move {
+                    let spawner = scope.require_service::<dyn SubagentSpawner>()?;
+                    match step.fetch_add(1, Ordering::SeqCst) {
+                        0 => {
+                            let mut spec =
+                                subagent_spec("role default task", ContextMode::Isolated);
+                            spec.role = Some("worker".to_string());
+                            let outcome = spawner.run_subagent(&scope, None, spec).await;
+                            outcomes.lock().unwrap().push(outcome);
+                        }
+                        _ => {
+                            let mut spec =
+                                subagent_spec("override task", ContextMode::Isolated);
+                            spec.role = Some("reviewer".to_string());
+                            spec.provider_override = Some("explicit".to_string());
+                            spec.model_override = Some("explicit-model".to_string());
+                            spec.thinking_level = Some(ThinkingLevel::Medium);
+                            let outcome = spawner.run_subagent(&scope, None, spec).await;
+                            outcomes.lock().unwrap().push(outcome);
+                        }
+                    }
+                    Ok(common::ok_results(&calls))
+                })
+            }
+        }));
+        let session_for_setup = Arc::clone(&session_provider);
+        let session_fallback_for_setup = Arc::clone(&session_fallback);
+        let explicit_for_setup = Arc::clone(&explicit);
+        let role_for_setup = Arc::clone(&role_provider);
+        let role_fallback_for_setup = Arc::clone(&role_fallback);
+        let config_fallback_for_setup = Arc::clone(&config_fallback);
+        let executor_for_setup = Arc::clone(&executor);
+        let harness = Harness::start(&config, move |root, providers, _tools| {
+            providers.declare_provider(as_provider(session_for_setup));
+            providers.declare_provider(as_provider(session_fallback_for_setup));
+            providers.declare_provider(as_provider(explicit_for_setup));
+            providers.declare_provider(as_provider(role_for_setup));
+            providers.declare_provider(as_provider(role_fallback_for_setup));
+            providers.declare_provider(as_provider(config_fallback_for_setup));
+            root.register_service::<dyn rcode_protocol::ToolExecutor>(as_executor(
+                executor_for_setup,
+            ))
+            .expect("tool executor service");
+        })
+        .await;
+
+        let mut metadata = BTreeMap::new();
+        metadata.insert(
+            "model".to_string(),
+            "session/session-model:max".to_string(),
+        );
+        metadata.insert(
+            "model_fallbacks".to_string(),
+            "session-fallback/session-backup:minimal".to_string(),
+        );
+        let session = harness
+            .controller
+            .create_session(
+                common::operation_context(),
+                None,
+                Vec::new(),
+                metadata,
+                None,
+            )
+            .await
+            .expect("create session with selection")
+            .outcome;
+        let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+        harness
+            .submit(&session.session_id, "precedence-one", "parent task one")
+            .await;
+        let first =
+            Harness::next_completion(&mut completed, &TurnId::new("precedence-one")).await;
+        assert_eq!(first.status, TurnCompletionStatus::Completed);
+        harness
+            .submit(&session.session_id, "precedence-two", "parent task two")
+            .await;
+        let second =
+            Harness::next_completion(&mut completed, &TurnId::new("precedence-two")).await;
+        assert_eq!(second.status, TurnCompletionStatus::Completed);
+
+        let outcomes = outcomes.lock().unwrap();
+        assert_eq!(outcomes.len(), 2);
+        let session_child = outcomes[0]
+            .as_ref()
+            .expect("worker role child")
+            .clone();
+        assert_eq!(session_child.status, TurnCompletionStatus::Completed);
+        assert_eq!(session_child.output, "session fallback done");
+        let override_child = outcomes[1]
+            .as_ref()
+            .expect("explicit override child")
+            .clone();
+        assert_eq!(override_child.status, TurnCompletionStatus::Completed);
+        assert_eq!(override_child.output, "role fallback done");
+        drop(outcomes);
+
+        let worker_primary = session_provider
+            .requests()
+            .into_iter()
+            .find(|request| last_user_content(request) == "role default task")
+            .expect("worker child request uses the session primary");
+        assert_eq!(worker_primary.provider, "session");
+        assert_eq!(worker_primary.model, "session-model");
+        assert_eq!(worker_primary.thinking_level, Some(ThinkingLevel::Max));
+        let session_fallback_requests = session_fallback.requests();
+        assert_eq!(session_fallback_requests.len(), 1);
+        assert_eq!(session_fallback_requests[0].provider, "session-fallback");
+        assert_eq!(session_fallback_requests[0].model, "session-backup");
+        assert_eq!(
+            session_fallback_requests[0].thinking_level,
+            Some(ThinkingLevel::Minimal)
+        );
+        assert_eq!(
+            last_user_content(&session_fallback_requests[0]),
+            "role default task"
+        );
+
+        let explicit_requests = explicit.requests();
+        assert_eq!(explicit_requests.len(), 1);
+        assert_eq!(explicit_requests[0].provider, "explicit");
+        assert_eq!(explicit_requests[0].model, "explicit-model");
+        assert_eq!(
+            explicit_requests[0].thinking_level,
+            Some(ThinkingLevel::Medium)
+        );
+        assert_eq!(last_user_content(&explicit_requests[0]), "override task");
+        let role_fallback_requests = role_fallback.requests();
+        assert_eq!(role_fallback_requests.len(), 1);
+        assert_eq!(role_fallback_requests[0].provider, "role-fallback");
+        assert_eq!(role_fallback_requests[0].model, "role-backup");
+        assert_eq!(
+            role_fallback_requests[0].thinking_level,
+            Some(ThinkingLevel::Low)
+        );
+        assert_eq!(
+            last_user_content(&role_fallback_requests[0]),
+            "override task"
+        );
+        assert_eq!(role_provider.call_count(), 0);
+        assert_eq!(config_fallback.call_count(), 0);
+        harness.stop().await;
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn timed_out_subagent_keeps_completed_provider_observations() {
     within(async {
@@ -3753,6 +4028,16 @@ async fn resume_uses_existing_child_history_and_parent_lease() {
         assert_eq!(done.status, TurnCompletionStatus::Completed);
         assert_eq!(done.final_content.as_deref(), Some("parent done"));
 
+        // Every operation of the completed turn, including child spawn and resume, must use the
+        // one propagated parent turn lease. Post-turn child inspection below may legitimately
+        // acquire its own standalone lease after the turn lease is released, so snapshot the
+        // turn's operations before invoking it.
+        let turn_lease_ops = store.lease_ops();
+        let lease_ids: Vec<_> = turn_lease_ops.iter().map(|op| op.lease_id).collect();
+        assert!(!lease_ids.is_empty());
+        assert!(lease_ids.iter().all(|id| *id == lease_ids[0]));
+        assert!(turn_lease_ops.iter().any(|op| op.agent_id == root_agent));
+
         let child_runs: Vec<_> = provider
             .scopes()
             .into_iter()
@@ -3957,17 +4242,226 @@ async fn resume_uses_existing_child_history_and_parent_lease() {
         let fork_record = store.forks()[0].clone();
         assert_eq!(fork_record.1, root_agent);
         assert_eq!(fork_record.2, child_id.clone());
-        let lease_ids: Vec<_> = store.lease_ops().iter().map(|op| op.lease_id).collect();
-        assert!(!lease_ids.is_empty());
-        assert!(lease_ids.iter().all(|id| *id == lease_ids[0]));
-        assert!(store
-            .lease_ops()
-            .iter()
-            .any(|op| op.agent_id == root_agent));
+        let all_lease_ops = store.lease_ops();
+        assert!(
+            all_lease_ops.starts_with(&turn_lease_ops),
+            "turn lease operations must remain the observed prefix"
+        );
+        let inspection_ops = &all_lease_ops[turn_lease_ops.len()..];
+        if !inspection_ops.is_empty() {
+            let inspection_ids: Vec<_> = inspection_ops.iter().map(|op| op.lease_id).collect();
+            assert!(inspection_ids.iter().all(|id| *id == inspection_ids[0]));
+            assert!(
+                inspection_ops.iter().all(|op| op.operation == "load_recovery"),
+                "post-turn lease operations must be child-inspection recovery reads"
+            );
+        }
         harness.stop().await;
     })
     .await;
 }
+/// Spec: AGT-API-05, TOOL-API-04: exact-ID lookup misses, completed no-task rejection, and
+/// successful completed continuation stay actionable within the minimum output cap.
+#[tokio::test]
+async fn resume_lookup_miss_completed_task_and_continuation_are_actionable() {
+    within(async {
+        let config = AgentRuntimeConfig {
+            default_provider: "fake".to_string(),
+            stream_responses: false,
+            ..AgentRuntimeConfig::default()
+        };
+        let provider = FakeProvider::new(
+            "fake",
+            Arc::new(
+                |scope: Scope,
+                 request: LlmRequest,
+                 _index: usize|
+                 -> BoxFuture<'static, CoreResult<LlmResponse>> {
+                    Box::pin(async move {
+                        let context = scope
+                            .get_inherited(&keys::AGENT_CONTEXT)?
+                            .expect("agent context");
+                        let task = last_user_content(&request);
+                        let response = if context.depth == 0 && last_is_tool_result(&request) {
+                            common::text_response("parent done")
+                        } else if context.depth == 0 {
+                            common::tool_response(
+                                "delegate",
+                                vec![common::tool_call(
+                                    "delegate",
+                                    "delegate",
+                                    &[],
+                                )],
+                            )
+                        } else if task == "initial child task" {
+                            common::text_response("initial answer")
+                        } else if task == "continued child task" {
+                            common::text_response("continued answer")
+                        } else {
+                            return Err(CoreError::Config(format!(
+                                "unexpected request for {} with task {task}",
+                                context.agent_id.0
+                            )));
+                        };
+                        Ok(response)
+                    })
+                },
+            ),
+        );
+        let provider_for_executor = Arc::clone(&provider);
+        let executor = FakeExecutor::new(Arc::new(
+            move |scope: Scope,
+                  _batch_id: String,
+                  calls: Vec<ToolCallRequest>|
+                  -> BoxFuture<'static, CoreResult<Vec<ToolCallResult>>> {
+                let provider = Arc::clone(&provider_for_executor);
+                Box::pin(async move {
+                    let spawner = scope.require_service::<dyn SubagentSpawner>()?;
+                    let parent_context = scope
+                        .get_inherited(&keys::AGENT_CONTEXT)?
+                        .expect("agent context");
+                    let session_id = parent_context.session_id.clone();
+                    let first = spawner
+                        .run_subagent(
+                            &scope,
+                            None,
+                            subagent_spec("initial child task", ContextMode::Isolated),
+                        )
+                        .await?;
+                    assert_eq!(first.status, TurnCompletionStatus::Completed);
+                    assert_eq!(first.output, "initial answer");
+                    let child_id = first.child_agent_id.clone();
+                    assert!(child_id.0.starts_with("agent-"));
+
+                    let mut wrong = child_id.0.clone();
+                    let last = wrong.pop().expect("UUID last character");
+                    wrong.push(if last == 'a' { 'b' } else { 'a' });
+                    let wrong_id = AgentId::new(wrong);
+                    assert_eq!(wrong_id.0.len(), child_id.0.len());
+                    assert_eq!(
+                        wrong_id
+                            .0
+                            .chars()
+                            .zip(child_id.0.chars())
+                            .filter(|(left, right)| left != right)
+                            .count(),
+                        1
+                    );
+
+                    let calls_before_rejections = provider.call_count();
+                    let lookup = spawner
+                        .resume_subagent(
+                            &scope,
+                            None,
+                            common::direct_resume(
+                                wrong_id.clone(),
+                                Some("continued child task"),
+                            ),
+                        )
+                        .await
+                        .expect_err("one-character wrong UUID must miss lookup");
+                    let lookup_message = lookup.to_string();
+                    assert!(
+                        lookup_message.contains(&format!("'{}'", wrong_id.0)),
+                        "{lookup_message}"
+                    );
+                    assert!(
+                        lookup_message.contains(&format!("'{}'", session_id.0)),
+                        "{lookup_message}"
+                    );
+                    assert!(
+                        lookup_message.contains("current session"),
+                        "{lookup_message}"
+                    );
+                    assert!(
+                        lookup_message.contains(
+                            "Copy the exact full ID from spawn_subagent output and retry with task"
+                        ),
+                        "{lookup_message}"
+                    );
+                    assert!(lookup_message.contains("do not guess"), "{lookup_message}");
+                    assert!(
+                        !lookup_message.contains(&child_id.0),
+                        "lookup miss must not suggest another ID: {lookup_message}"
+                    );
+                    assert!(
+                        lookup_message.len() <= 256,
+                        "lookup diagnostic must fit the minimum output cap: {lookup_message}"
+                    );
+
+                    let no_task = spawner
+                        .resume_subagent(
+                            &scope,
+                            None,
+                            common::direct_resume(child_id.clone(), None),
+                        )
+                        .await
+                        .expect_err("completed child must reject an input-free retry");
+                    let no_task_message = no_task.to_string();
+                    assert!(
+                        no_task_message.contains(&format!("'{}'", child_id.0)),
+                        "{no_task_message}"
+                    );
+                    assert!(no_task_message.contains("completed"), "{no_task_message}");
+                    assert!(
+                        no_task_message.contains("new nonempty 'task'"),
+                        "{no_task_message}"
+                    );
+                    assert!(no_task_message.contains("continue"), "{no_task_message}");
+                    assert!(
+                        no_task_message.len() <= 256,
+                        "completed diagnostic must fit the minimum output cap: {no_task_message}"
+                    );
+                    assert_eq!(
+                        provider.call_count(),
+                        calls_before_rejections,
+                        "rejected resumes must not dispatch a model request"
+                    );
+
+                    let continued = spawner
+                        .resume_subagent(
+                            &scope,
+                            None,
+                            common::direct_resume(
+                                child_id.clone(),
+                                Some("continued child task"),
+                            ),
+                        )
+                        .await?;
+                    assert_eq!(continued.child_agent_id, child_id);
+                    assert_eq!(continued.status, TurnCompletionStatus::Completed);
+                    assert_eq!(continued.output, "continued answer");
+                    assert_eq!(provider.call_count(), calls_before_rejections + 1);
+                    Ok(common::ok_results(&calls))
+                })
+            },
+        ));
+        let harness = Harness::start(&config, {
+            let provider = Arc::clone(&provider);
+            let executor = Arc::clone(&executor);
+            move |root, providers, _tools| {
+                providers.declare_provider(as_provider(provider));
+                root.register_service::<dyn rcode_protocol::ToolExecutor>(as_executor(executor))
+                    .unwrap();
+            }
+        })
+        .await;
+        let session = harness.create_session().await;
+        let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+        harness
+            .submit(&session.session_id, "resume-diagnostics", "parent task")
+            .await;
+        assert_eq!(
+            Harness::next_completion(&mut completed, &TurnId::new("resume-diagnostics"))
+                .await
+                .status,
+            TurnCompletionStatus::Completed
+        );
+        harness.stop().await;
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn completion_hook_reenters_at_quota_one_without_releasing_child_claim() {
     within(async {
@@ -4150,7 +4644,16 @@ async fn completion_hook_reenters_at_quota_one_without_releasing_child_claim() {
             .expect("same-id resume rejection");
         match error {
             CoreError::Config(message) => {
-                assert_eq!(message, "subagent is already executing");
+                assert!(
+                    message.contains(&format!("'{}'", actual_id.0)),
+                    "{message}"
+                );
+                assert!(message.contains("already executing"), "{message}");
+                assert!(message.contains("wait"), "{message}");
+                assert!(
+                    format!("configuration error: {message}").len() <= 256,
+                    "busy diagnostic must fit the minimum output cap: {message}"
+                );
             }
             other => panic!("unexpected same-id error: {other:?}"),
         }
@@ -4270,10 +4773,21 @@ async fn concurrent_resume_claim_rejects_overlap_and_releases_after_cancellation
                     let scope_b = scope.fork();
                     let spawner_b = scope.require_service::<dyn SubagentSpawner>()?;
                     let provider_calls_before_rejection = provider.call_count();
-                    assert!(spawner_b
+                    let busy = spawner_b
                         .resume_subagent(&scope_b, None, resume.clone())
                         .await
-                        .is_err());
+                        .expect_err("overlapping resume must be rejected as busy");
+                    let busy_message = busy.to_string();
+                    assert!(
+                        busy_message.contains(&format!("'{}'", first.child_agent_id.0)),
+                        "{busy_message}"
+                    );
+                    assert!(busy_message.contains("already executing"), "{busy_message}");
+                    assert!(busy_message.contains("wait"), "{busy_message}");
+                    assert!(
+                        busy_message.len() <= 256,
+                        "busy diagnostic must fit the minimum output cap: {busy_message}"
+                    );
                     assert_eq!(provider.call_count(), provider_calls_before_rejection);
 
                     scope_a.cancel();
@@ -4970,6 +5484,7 @@ async fn resume_restores_recorded_settings_and_ignores_hook_mutation() {
 
         let mut reloaded = config.clone();
         reloaded.default_model = "reloaded-model".to_string();
+        reloaded.default_thinking_level = "low".to_string();
         reloaded.system_prompt = Some("reloaded prompt".to_string());
         reloaded.temperature = Some(0.25);
         reloaded.max_tokens = Some(999);
@@ -4980,6 +5495,25 @@ async fn resume_restores_recorded_settings_and_ignores_hook_mutation() {
             .await
             .expect("valid settings reload must commit");
         assert_eq!(reload.status, ConfigReloadStatus::Applied);
+        let changed_session = harness
+            .controller
+            .patch_session_model(
+                common::operation_context(),
+                &session.session_id,
+                SessionModelPatch {
+                    primary: ModelFieldPatch::Set(
+                        ModelSpec::parse("fake/changed-model:max").expect("changed primary"),
+                    ),
+                    fallbacks: ModelFieldPatch::Set(vec![
+                        ModelSpec::parse("fake/changed-fallback:low")
+                            .expect("changed fallback"),
+                    ]),
+                },
+            )
+            .await
+            .expect("change session selection before resume")
+            .outcome;
+        assert!(changed_session.changed);
 
         harness
             .submit(&session.session_id, "settings-second", "parent second")

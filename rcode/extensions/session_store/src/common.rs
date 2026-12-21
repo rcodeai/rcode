@@ -140,7 +140,16 @@ pub(crate) fn released<T>(result: CoreResult<T>, cleanup: CoreResult<()>) -> Cor
 
 /// Applies only the requested model-selection fields to authoritative session metadata.
 // Spec: PROTO-API-06, STR-API-05
-pub(crate) fn patch_session_model_meta(meta: &mut SessionMeta, patch: &SessionModelPatch) -> bool {
+pub(crate) fn patch_session_model_meta(
+    meta: &mut SessionMeta,
+    patch: &SessionModelPatch,
+) -> CoreResult<bool> {
+    let requires_validation = matches!(&patch.primary, ModelFieldPatch::SetIfAbsent(_))
+        || matches!(&patch.fallbacks, ModelFieldPatch::SetIfAbsent(_));
+    if requires_validation && !model_metadata_is_valid(meta) {
+        return Err(data_error("stored session contains invalid model metadata"));
+    }
+
     let mut changed = false;
 
     match &patch.primary {
@@ -149,8 +158,21 @@ pub(crate) fn patch_session_model_meta(meta: &mut SessionMeta, patch: &SessionMo
             changed |= meta.metadata.remove(session_metadata_keys::MODEL).is_some();
         }
         ModelFieldPatch::Set(model) => {
-            let value = model.to_string();
-            if meta.metadata.get(session_metadata_keys::MODEL) != Some(&value) {
+            let matches = meta
+                .metadata
+                .get(session_metadata_keys::MODEL)
+                .map_or(false, |raw| {
+                    ModelSpec::parse(raw).map_or(false, |current| &current == model)
+                });
+            if !matches {
+                let value = model.to_string();
+                meta.metadata.insert(session_metadata_keys::MODEL.to_string(), value);
+                changed = true;
+            }
+        }
+        ModelFieldPatch::SetIfAbsent(model) => {
+            if !meta.metadata.contains_key(session_metadata_keys::MODEL) {
+                let value = model.to_string();
                 meta.metadata.insert(session_metadata_keys::MODEL.to_string(), value);
                 changed = true;
             }
@@ -162,12 +184,23 @@ pub(crate) fn patch_session_model_meta(meta: &mut SessionMeta, patch: &SessionMo
         ModelFieldPatch::Clear => {
             changed |= meta.metadata.remove(session_metadata_keys::MODEL_FALLBACKS).is_some();
         }
-        ModelFieldPatch::Set(models) if models.is_empty() => {
-            changed |= meta.metadata.remove(session_metadata_keys::MODEL_FALLBACKS).is_some();
-        }
         ModelFieldPatch::Set(models) => {
-            let value = ModelSpec::format_list(models);
-            if meta.metadata.get(session_metadata_keys::MODEL_FALLBACKS) != Some(&value) {
+            let matches = meta
+                .metadata
+                .get(session_metadata_keys::MODEL_FALLBACKS)
+                .map_or(false, |raw| {
+                    ModelSpec::parse_list(raw).map_or(false, |current| &current == models)
+                });
+            if !matches {
+                let value = ModelSpec::format_list(models);
+                meta.metadata
+                    .insert(session_metadata_keys::MODEL_FALLBACKS.to_string(), value);
+                changed = true;
+            }
+        }
+        ModelFieldPatch::SetIfAbsent(models) => {
+            if !meta.metadata.contains_key(session_metadata_keys::MODEL_FALLBACKS) {
+                let value = ModelSpec::format_list(models);
                 meta.metadata
                     .insert(session_metadata_keys::MODEL_FALLBACKS.to_string(), value);
                 changed = true;
@@ -175,7 +208,7 @@ pub(crate) fn patch_session_model_meta(meta: &mut SessionMeta, patch: &SessionMo
         }
     }
 
-    changed
+    Ok(changed)
 }
 
 /// Prunes the oldest non-system messages until at most `max` messages remain.

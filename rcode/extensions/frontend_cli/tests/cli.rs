@@ -18,8 +18,8 @@ use rcode_frontend_cli::TuiKeybindings;
 use rcode_protocol::hooks;
 use rcode_protocol::topics;
 use rcode_protocol::{
-    operation_message_kinds,
-    session_metadata_keys, ActivityStatus, AgentId, CallerCommand, CallerCommandResult,
+    keys, operation_message_kinds, session_metadata_keys, ActivityStatus, AgentContextState,
+    AgentId, CallerCommand, CallerCommandResult,
     CommandArgCardinality, CommandArgKind, CommandArgSpec, CommandAlternative,
     CommandCandidateSource, CommandCaller, CommandContext, CommandFeedback, CommandGrammar,
     CommandHistory, CommandInputPolicy, CommandInputSource, CommandInvocation, CommandOutput,
@@ -278,10 +278,16 @@ fn apply_model_patch(
         ModelFieldPatch::Set(model) => {
             let matches = metadata
                 .get(session_metadata_keys::MODEL)
-                .map_or(false, |raw| {
+                .is_some_and(|raw| {
                     ModelSpec::parse(raw).map_or(false, |current| current == model)
                 });
             if !matches {
+                metadata.insert(session_metadata_keys::MODEL.to_string(), model.to_string());
+                changed = true;
+            }
+        }
+        ModelFieldPatch::SetIfAbsent(model) => {
+            if !metadata.contains_key(session_metadata_keys::MODEL) {
                 metadata.insert(session_metadata_keys::MODEL.to_string(), model.to_string());
                 changed = true;
             }
@@ -297,23 +303,61 @@ fn apply_model_patch(
         ModelFieldPatch::Set(fallbacks) => {
             let matches = metadata
                 .get(session_metadata_keys::MODEL_FALLBACKS)
-                .map_or(fallbacks.is_empty(), |raw| {
+                .is_some_and(|raw| {
                     ModelSpec::parse_list(raw).map_or(false, |current| current == fallbacks)
                 });
             if !matches {
-                if fallbacks.is_empty() {
-                    metadata.remove(session_metadata_keys::MODEL_FALLBACKS);
-                } else {
-                    metadata.insert(
-                        session_metadata_keys::MODEL_FALLBACKS.to_string(),
-                        ModelSpec::format_list(&fallbacks),
-                    );
-                }
+                metadata.insert(
+                    session_metadata_keys::MODEL_FALLBACKS.to_string(),
+                    ModelSpec::format_list(&fallbacks),
+                );
+                changed = true;
+            }
+        }
+        ModelFieldPatch::SetIfAbsent(fallbacks) => {
+            if !metadata.contains_key(session_metadata_keys::MODEL_FALLBACKS) {
+                metadata.insert(
+                    session_metadata_keys::MODEL_FALLBACKS.to_string(),
+                    ModelSpec::format_list(&fallbacks),
+                );
                 changed = true;
             }
         }
     }
     Ok(changed)
+}
+
+fn apply_metadata_patch(
+    metadata: &mut BTreeMap<String, String>,
+    patch: BTreeMap<String, Option<String>>,
+) {
+    for (key, value) in patch {
+        match value {
+            Some(value) => {
+                metadata.insert(key, value);
+            }
+            None => {
+                metadata.remove(&key);
+            }
+        }
+    }
+}
+
+const DEFAULT_PRIMARY_MODEL: &str = "openai/gpt-4o-mini:default";
+
+fn resolve_controller_model_patch(patch: SessionModelPatch) -> SessionModelPatch {
+    SessionModelPatch {
+        primary: match patch.primary {
+            ModelFieldPatch::Clear => ModelFieldPatch::Set(
+                ModelSpec::parse(DEFAULT_PRIMARY_MODEL).expect("default primary model spec parses"),
+            ),
+            other => other,
+        },
+        fallbacks: match patch.fallbacks {
+            ModelFieldPatch::Clear => ModelFieldPatch::Set(Vec::new()),
+            other => other,
+        },
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -768,7 +812,7 @@ impl SessionController for MockController {
         &self,
         operation: OperationContext,
         session_id: &SessionId,
-        metadata: BTreeMap<String, String>,
+        metadata: BTreeMap<String, Option<String>>,
     ) -> CoreResult<OperationResult<SessionMeta>> {
         let operation_id = operation.operation_id().clone();
         let store = self.scope.require_service::<dyn SessionStore>()?;
@@ -828,6 +872,7 @@ impl SessionController for MockController {
         patch: SessionModelPatch,
     ) -> CoreResult<OperationResult<StoreModelPatchOutcome>> {
         let operation_id = operation.operation_id().clone();
+        let patch = resolve_controller_model_patch(patch);
         let patch_result = if let Some(store) = self.scope.service::<dyn SessionStore>() {
             let result = store.patch_session_model(session_id, patch).await;
             if let Ok(outcome) = &result {
@@ -1438,7 +1483,7 @@ impl SessionStore for MockSessionStore {
     async fn update_session_metadata(
         &self,
         session_id: &SessionId,
-        metadata: BTreeMap<String, String>,
+        metadata: BTreeMap<String, Option<String>>,
     ) -> CoreResult<SessionMeta> {
         let mut state = self.state.lock().expect("store lock");
         let meta = state
@@ -1449,7 +1494,7 @@ impl SessionStore for MockSessionStore {
                 extension: "frontend_cli_test".to_string(),
                 message: format!("session not found: {}", session_id.0),
             })?;
-        meta.metadata = metadata;
+        apply_metadata_patch(&mut meta.metadata, metadata);
         Ok(meta.clone())
     }
 
@@ -2025,6 +2070,75 @@ async fn publish<T: Send + Sync + 'static>(
         .publish(topic, scope, "test", None, payload)
         .await
         .expect("event publishes");
+}
+
+fn root_agent_id(session_id: &SessionId) -> AgentId {
+    AgentId::new(format!("{}.agent-0", session_id.0))
+}
+
+fn install_agent_context(
+    scope: &Scope,
+    session_id: &SessionId,
+    agent_id: &AgentId,
+    parent_agent_id: Option<AgentId>,
+    depth: u32,
+) {
+    scope.set_local(
+        &keys::AGENT_CONTEXT,
+        AgentContextState {
+            session_id: session_id.clone(),
+            agent_id: agent_id.clone(),
+            parent_agent_id,
+            depth,
+            context_mode: ContextMode::Isolated,
+            allowed_tools: None,
+            role: None,
+        },
+    );
+}
+
+fn root_tool_publisher_scope(scope: &Scope, session_id: &SessionId) -> Scope {
+    let session_scope = scope.fork();
+    let agent_scope = session_scope.fork();
+    install_agent_context(&agent_scope, session_id, &root_agent_id(session_id), None, 0);
+    let turn_scope = agent_scope.fork();
+    turn_scope.fork()
+}
+
+fn child_tool_publisher_scope(
+    scope: &Scope,
+    session_id: &SessionId,
+    child_agent_id: &AgentId,
+) -> Scope {
+    let session_scope = scope.fork();
+    let agent_scope = session_scope.fork();
+    let root_agent = root_agent_id(session_id);
+    install_agent_context(&agent_scope, session_id, &root_agent, None, 0);
+    let child_scope = agent_scope.fork();
+    install_agent_context(
+        &child_scope,
+        session_id,
+        child_agent_id,
+        Some(root_agent),
+        1,
+    );
+    child_scope.fork()
+}
+
+fn forged_child_root_publisher_scope(
+    scope: &Scope,
+    session_id: &SessionId,
+    child_agent_id: &AgentId,
+) -> Scope {
+    let child_scope = scope.fork();
+    install_agent_context(
+        &child_scope,
+        session_id,
+        child_agent_id,
+        Some(root_agent_id(session_id)),
+        1,
+    );
+    child_scope
 }
 
 fn tool_presentation_fixture(
@@ -3420,6 +3534,8 @@ async fn model_command_displays_and_updates_session_overrides() {
         "/model",
         "/model fallbacks clear",
         "/model",
+        "/model fallbacks reset",
+        "/model",
         "/model openai/gpt-4.1:default",
         "/model",
         "/model reset",
@@ -3433,22 +3549,25 @@ async fn model_command_displays_and_updates_session_overrides() {
     let output = terminal.drain().await;
     extension.shutdown(&scope).await.expect("shutdown");
 
-    assert!(output.contains("inherits global agent_runtime defaults"), "{output}");
-    assert!(output.contains("model override: openai/gpt-4.1:high"), "{output}");
+    assert!(output.contains("model: (unset)"), "{output}");
+    assert!(output.contains("model_fallbacks: (unset)"), "{output}");
+    assert!(output.contains("model: openai/gpt-4.1:high"), "{output}");
     assert!(
-        output.contains("model_fallbacks override: openai/o3:default,anthropic/claude-sonnet-4:default"),
+        output.contains("model_fallbacks: openai/o3:default,anthropic/claude-sonnet-4:default"),
         "{output}"
     );
     assert!(
-        output.contains("model_fallbacks override: anthropic/claude-sonnet-4:default,openai/o3:default"),
+        output.contains("model_fallbacks: anthropic/claude-sonnet-4:default,openai/o3:default"),
         "{output}"
     );
-    assert_eq!(output.matches("[you · cli] model settings updated").count(), 5, "{output}");
+    assert!(output.contains("model_fallbacks: (empty)"), "{output}");
+    assert!(output.contains("model: openai/gpt-4o-mini:default"), "{output}");
+    assert_eq!(output.matches("[you · cli] model settings updated").count(), 6, "{output}");
     let model_feedback_lines = output
         .lines()
         .filter(|line| line.contains("[you · cli] model settings updated"))
         .collect::<Vec<_>>();
-    assert_eq!(model_feedback_lines.len(), 5, "{output}");
+    assert_eq!(model_feedback_lines.len(), 6, "{output}");
     assert!(
         model_feedback_lines
             .iter()
@@ -3469,7 +3588,20 @@ async fn model_command_displays_and_updates_session_overrides() {
         .await
         .expect("controller lists sessions");
     assert_eq!(sessions.len(), 1);
-    assert!(sessions[0].metadata.is_empty());
+    assert_eq!(
+        sessions[0]
+            .metadata
+            .get(session_metadata_keys::MODEL)
+            .map(String::as_str),
+        Some("openai/gpt-4o-mini:default")
+    );
+    assert_eq!(
+        sessions[0]
+            .metadata
+            .get(session_metadata_keys::MODEL_FALLBACKS)
+            .map(String::as_str),
+        Some("")
+    );
 }
 
 #[tokio::test]
@@ -3484,6 +3616,7 @@ async fn model_command_rejects_invalid_specs_without_updating_metadata() {
     for line in [
         "/new model",
         "/model not-a-model",
+        "/model openai/gpt-4.1",
         "/model openai/gpt-4.1:default not-a-model",
         "/model fallbacks openai/o3:default,not-a-model",
         "/exit",
@@ -3546,7 +3679,7 @@ async fn model_command_reports_missing_focus_and_controller() {
     terminal.wait_for("focused session s-unmanaged").await;
     terminal.send_line("/model").await;
     terminal
-        .wait_for("session s-unmanaged model override: openai/gpt-4.1:default")
+        .wait_for("session s-unmanaged model: openai/gpt-4.1:default")
         .await;
     terminal.send_line("/model anthropic/claude-sonnet-4:default").await;
     terminal.wait_for("session controller unavailable").await;
@@ -3593,9 +3726,9 @@ async fn metadata_update_events_refresh_the_focused_session_model() {
     assert!(updated.outcome.changed);
     terminal.send_line("/model").await;
     terminal
-        .wait_for("model override: anthropic/claude-sonnet-4:low")
+        .wait_for("model: anthropic/claude-sonnet-4:low")
         .await;
-    terminal.wait_for("model_fallbacks override: openai/o3:default").await;
+    terminal.wait_for("model_fallbacks: openai/o3:default").await;
     terminal.send_line("/exit").await;
 
     finish_run(handle).await;
@@ -3678,6 +3811,10 @@ async fn submits_focused_turn_and_isolates_background_events() {
 
     let session_one = SessionId::new("s-1");
     let session_two = SessionId::new("s-2");
+    let session_one_root = root_agent_id(&session_one);
+    let session_two_root = root_agent_id(&session_two);
+    let root_tool_scope = root_tool_publisher_scope(&scope, &session_one);
+    let background_tool_scope = root_tool_publisher_scope(&scope, &session_two);
 
     publish(
         &scope,
@@ -3710,7 +3847,7 @@ async fn submits_focused_turn_and_isolates_background_events() {
         "no prompt is rendered while the turn is running"
     );
 
-    let root_agent = AgentId::new("agent-1");
+    let root_agent = session_one_root.clone();
     let mut first_started = tool_presentation_fixture(
         &session_one,
         &root_agent,
@@ -3728,7 +3865,7 @@ async fn submits_focused_turn_and_isolates_background_events() {
         kind: ToolPreviewKind::Tool,
     });
     publish(
-        &scope,
+        &root_tool_scope,
         &topics::TOOL_PRESENTATION_STARTED,
         first_started.clone(),
     )
@@ -3751,7 +3888,7 @@ async fn submits_focused_turn_and_isolates_background_events() {
         kind: ToolPreviewKind::Tool,
     });
     publish(
-        &scope,
+        &root_tool_scope,
         &topics::TOOL_PRESENTATION_STARTED,
         second_started.clone(),
     )
@@ -3766,7 +3903,7 @@ async fn submits_focused_turn_and_isolates_background_events() {
     second_completed.result_markdown = Some("**second-result-markdown**".to_string());
     second_completed.duration_ms = Some(7);
     publish(
-        &scope,
+        &root_tool_scope,
         &topics::TOOL_PRESENTATION_COMPLETED,
         second_completed,
     )
@@ -3781,7 +3918,7 @@ async fn submits_focused_turn_and_isolates_background_events() {
     first_completed.result_markdown = Some("**first-result-markdown**".to_string());
     first_completed.duration_ms = Some(3);
     publish(
-        &scope,
+        &root_tool_scope,
         &topics::TOOL_PRESENTATION_COMPLETED,
         first_completed,
     )
@@ -3806,7 +3943,7 @@ async fn submits_focused_turn_and_isolates_background_events() {
     publish_output_barrier(&scope, &mut terminal, "child-registration-barrier").await;
     let mut child_tool = tool_presentation_fixture(
         &session_one,
-        &AgentId::new("child-1"),
+        &child_agent,
         &turn_id,
         "execution-child-tool",
         "child-call",
@@ -3818,15 +3955,38 @@ async fn submits_focused_turn_and_isolates_background_events() {
     child_tool.revision = 1;
     child_tool.status = ToolPresentationStatus::Succeeded;
     child_tool.content = Some("child-private-tool-data".to_string());
+    let child_tool_scope = child_tool_publisher_scope(&scope, &session_one, &child_agent);
     publish(
-        &scope,
+        &child_tool_scope,
         &topics::TOOL_PRESENTATION_COMPLETED,
         child_tool,
     )
     .await;
+    let forged_root_scope =
+        forged_child_root_publisher_scope(&scope, &session_one, &child_agent);
+    let mut forged_root_tool = tool_presentation_fixture(
+        &session_one,
+        &root_agent,
+        &turn_id,
+        "execution-child-forged-root",
+        "child-forged-call",
+        "forged_root_tool",
+    );
+    forged_root_tool.is_root = true;
+    forged_root_tool.mode = ToolPresentationMode::Inline;
+    forged_root_tool.revision = 1;
+    forged_root_tool.status = ToolPresentationStatus::Succeeded;
+    forged_root_tool.summary = "forged root summary".to_string();
+    forged_root_tool.content = Some("child-forged-root-data".to_string());
+    publish(
+        &forged_root_scope,
+        &topics::TOOL_PRESENTATION_COMPLETED,
+        forged_root_tool,
+    )
+    .await;
 
     publish(
-        &scope,
+        &child_tool_scope,
         &topics::LLM_RESPONSE_CHUNK,
         rcode_protocol::LlmResponseChunkEvent {
             session_id: session_one.clone(),
@@ -3839,7 +3999,7 @@ async fn submits_focused_turn_and_isolates_background_events() {
     .await;
     let mut background_tool = tool_presentation_fixture(
         &session_two,
-        &AgentId::new("agent-2"),
+        &session_two_root,
         &TurnId::new("background-turn"),
         "execution-background",
         "background-call",
@@ -3850,7 +4010,7 @@ async fn submits_focused_turn_and_isolates_background_events() {
     background_tool.status = ToolPresentationStatus::Succeeded;
     background_tool.content = Some("background-tool-data".to_string());
     publish(
-        &scope,
+        &background_tool_scope,
         &topics::TOOL_PRESENTATION_COMPLETED,
         background_tool,
     )
@@ -3871,7 +4031,7 @@ async fn submits_focused_turn_and_isolates_background_events() {
     failed_tool.content = Some("permission denied".to_string());
     failed_tool.duration_ms = Some(4);
     publish(
-        &scope,
+        &root_tool_scope,
         &topics::TOOL_PRESENTATION_COMPLETED,
         failed_tool,
     )
@@ -3947,6 +4107,9 @@ async fn submits_focused_turn_and_isolates_background_events() {
         "child-private-tool-data",
         "child-private-answer",
         "child secret tool",
+        "child-forged-root-data",
+        "forged root summary",
+        "forged root tool",
         "background-tool-data",
         "background tool",
         "permission denied",
@@ -3982,7 +4145,7 @@ async fn plain_tools_command_lists_body_free_presentations_and_inspects_details(
     let session_id = SessionId::new("s-1");
     let mut presentation = tool_presentation_fixture(
         &session_id,
-        &AgentId::new("agent-1"),
+        &root_agent_id(&session_id),
         &TurnId::new("tool-turn"),
         "execution-inspect",
         "call-inspect",
@@ -4053,8 +4216,9 @@ async fn plain_tool_presentations_suppress_repeated_starts_and_hide_failed_colla
     terminal.drain_available();
 
     let session_id = SessionId::new("s-1");
-    let agent_id = AgentId::new("agent-1");
+    let agent_id = root_agent_id(&session_id);
     let turn_id = TurnId::new("tool-turn");
+    let tool_scope = root_tool_publisher_scope(&scope, &session_id);
     let mut stream_tool = tool_presentation_fixture(
         &session_id,
         &agent_id,
@@ -4066,7 +4230,7 @@ async fn plain_tool_presentations_suppress_repeated_starts_and_hide_failed_colla
     stream_tool.mode = ToolPresentationMode::Stream;
     stream_tool.status = ToolPresentationStatus::Running;
     stream_tool.revision = 0;
-    publish(&scope, &topics::TOOL_PRESENTATION_STARTED, stream_tool.clone()).await;
+    publish(&tool_scope, &topics::TOOL_PRESENTATION_STARTED, stream_tool.clone()).await;
     for revision in 1..3 {
         let mut update = stream_tool.clone();
         update.revision = revision;
@@ -4076,7 +4240,7 @@ async fn plain_tool_presentations_suppress_repeated_starts_and_hide_failed_colla
             max_lines: 2,
             kind: ToolPreviewKind::Tool,
         });
-        publish(&scope, &topics::TOOL_PRESENTATION_UPDATED, update).await;
+        publish(&tool_scope, &topics::TOOL_PRESENTATION_UPDATED, update).await;
     }
     let mut completed = stream_tool;
     completed.revision = 3;
@@ -4086,7 +4250,7 @@ async fn plain_tool_presentations_suppress_repeated_starts_and_hide_failed_colla
     completed.preview = None;
     completed.result_markdown = Some("**stream result markdown**".to_string());
     completed.duration_ms = Some(12);
-    publish(&scope, &topics::TOOL_PRESENTATION_COMPLETED, completed).await;
+    publish(&tool_scope, &topics::TOOL_PRESENTATION_COMPLETED, completed).await;
 
     let mut failed_collapsible = tool_presentation_fixture(
         &session_id,
@@ -4105,9 +4269,34 @@ async fn plain_tool_presentations_suppress_repeated_starts_and_hide_failed_colla
     failed_collapsible.duration_ms = Some(4);
     controller.set_tool_presentations(vec![failed_collapsible.clone()]);
     publish(
-        &scope,
+        &tool_scope,
         &topics::TOOL_PRESENTATION_COMPLETED,
         failed_collapsible,
+    )
+    .await;
+
+    let forged_child_agent = AgentId::new("child-forged-root");
+    let forged_root_scope =
+        forged_child_root_publisher_scope(&scope, &session_id, &forged_child_agent);
+    let mut forged_root = tool_presentation_fixture(
+        &session_id,
+        &agent_id,
+        &turn_id,
+        "execution-forged-root",
+        "call-forged-root",
+        "forged_root_tool",
+    );
+    forged_root.is_root = true;
+    forged_root.mode = ToolPresentationMode::Inline;
+    forged_root.revision = 1;
+    forged_root.status = ToolPresentationStatus::Succeeded;
+    forged_root.summary = "forged root summary".to_string();
+    forged_root.content = Some("child-forged-root-body".to_string());
+    forged_root.duration_ms = Some(1);
+    publish(
+        &forged_root_scope,
+        &topics::TOOL_PRESENTATION_COMPLETED,
+        forged_root,
     )
     .await;
 
@@ -4132,6 +4321,9 @@ async fn plain_tool_presentations_suppress_repeated_starts_and_hide_failed_colla
         "preview body should stay out of Plain output",
         "stream result markdown",
         "collapsible secret body",
+        "child-forged-root-body",
+        "forged root summary",
+        "forged root tool",
     ] {
         assert!(
             !terminal.output.contains(leaked),
@@ -5997,9 +6189,11 @@ async fn hot_reload_updates_config_live_and_persists_history_on_shutdown() {
 
     // The root summary remains visible while its preview is hidden; child presentations stay isolated.
     let pre_reload_session = SessionId::new("s-1");
+    let pre_reload_root = root_agent_id(&pre_reload_session);
+    let pre_reload_tool_scope = root_tool_publisher_scope(&scope, &pre_reload_session);
     let mut hidden_tool = tool_presentation_fixture(
         &pre_reload_session,
-        &AgentId::new("agent-1"),
+        &pre_reload_root,
         &TurnId::new("pre-turn"),
         "execution-hidden",
         "call-hidden",
@@ -6012,15 +6206,18 @@ async fn hot_reload_updates_config_live_and_persists_history_on_shutdown() {
     hidden_tool.content = Some("pre-reload-hidden-body".to_string());
     hidden_tool.duration_ms = Some(2);
     publish(
-        &scope,
+        &pre_reload_tool_scope,
         &topics::TOOL_PRESENTATION_COMPLETED,
         hidden_tool,
     )
     .await;
 
+    let hidden_child_agent = AgentId::new("hidden-child");
+    let hidden_child_scope =
+        child_tool_publisher_scope(&scope, &pre_reload_session, &hidden_child_agent);
     let mut hidden_child_tool = tool_presentation_fixture(
         &pre_reload_session,
-        &AgentId::new("hidden-child"),
+        &hidden_child_agent,
         &TurnId::new("pre-turn"),
         "execution-hidden-child",
         "call-hidden-child",
@@ -6033,7 +6230,7 @@ async fn hot_reload_updates_config_live_and_persists_history_on_shutdown() {
     hidden_child_tool.status = ToolPresentationStatus::Succeeded;
     hidden_child_tool.content = Some("pre-reload-child-body".to_string());
     publish(
-        &scope,
+        &hidden_child_scope,
         &topics::TOOL_PRESENTATION_COMPLETED,
         hidden_child_tool,
     )
@@ -6082,9 +6279,11 @@ async fn hot_reload_updates_config_live_and_persists_history_on_shutdown() {
 
     let session_id = SessionId::new("s-1");
     let turn_id = TurnId::new("t-1");
+    let post_root = root_agent_id(&session_id);
+    let post_tool_scope = root_tool_publisher_scope(&scope, &session_id);
     let mut post_tool = tool_presentation_fixture(
         &session_id,
-        &AgentId::new("agent-1"),
+        &post_root,
         &turn_id,
         "execution-post",
         "call-post",
@@ -6104,15 +6303,18 @@ async fn hot_reload_updates_config_live_and_persists_history_on_shutdown() {
     post_tool.result_markdown = Some("**post-reload-markdown**".to_string());
     post_tool.duration_ms = Some(5);
     publish(
-        &scope,
+        &post_tool_scope,
         &topics::TOOL_PRESENTATION_COMPLETED,
         post_tool,
     )
     .await;
 
+    let post_child_agent = AgentId::new("child-1");
+    let post_child_scope =
+        child_tool_publisher_scope(&scope, &session_id, &post_child_agent);
     let mut post_child_tool = tool_presentation_fixture(
         &session_id,
-        &AgentId::new("child-1"),
+        &post_child_agent,
         &turn_id,
         "execution-post-child",
         "call-post-child",
@@ -6125,7 +6327,7 @@ async fn hot_reload_updates_config_live_and_persists_history_on_shutdown() {
     post_child_tool.status = ToolPresentationStatus::Succeeded;
     post_child_tool.content = Some("post-reload-child-body".to_string());
     publish(
-        &scope,
+        &post_child_scope,
         &topics::TOOL_PRESENTATION_COMPLETED,
         post_child_tool,
     )

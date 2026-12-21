@@ -129,6 +129,12 @@ Catalog access does not add any `[frontend.daemon]` settings. `provider.list` an
 
 It can reach a configured custom endpoint, so expose the daemon only to trusted clients. Background discovery is controlled by each provider's `auto_discover` policy. See the [daemon JSON-RPC reference](/presets/daemon#model-catalog-methods) and [LLM provider discovery configuration](/configuration/llm-providers#model-catalog-and-discovery).
 
+## Session model updates
+
+Session model updates also add no `[frontend.daemon]` settings. New sessions materialize `model` and `model_fallbacks` from one current `agent_runtime` snapshot; existing sessions retain stored selections across reloads. Attaching an older stored non-live session missing a reserved key fills only missing keys, present values including an empty `model_fallbacks = ""` are preserved exactly, and present suffixless or invalid metadata is rejected without migration or rewriting. Checkpoint capture and restore preparation require both model keys on every live handle; incomplete live model metadata is rejected before apply, with no startup migration or deferred initialization.
+
+`session.update_model` preserves omitted fields, copies the corresponding current global value for `null`, and stores `[]` as a present empty fallback list. The shared `/model` command uses the same rules. See the [daemon JSON-RPC reference](/presets/daemon#methods) and [agent runtime](/configuration/agent-runtime#session-model-selections-and-defaults).
+
 ## Turn injection
 
 Turn injection adds no `[frontend.daemon]` settings. Clients use the `turn.injection.*` methods and shared `/inject` command documented in the [daemon guide](/presets/daemon#turn-injection), with explicit live-session subscriptions for `turn.injection.updated` and `turn.injection.user_committed`.

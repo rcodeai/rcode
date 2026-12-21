@@ -12,7 +12,7 @@ use rcode_protocol::{
     SessionCloseOutcome,
     SessionClosedEvent, SessionCreatedEvent, SessionDeleteOutcome, SessionDeleteStatus,
     SessionDeletedEvent, SessionLease, SessionMeta, SessionMetadataUpdatedEvent,
-    SessionModelConfig, SessionModelPatch, SessionReplay, SessionReplayChildReply, SessionStore,
+    SessionModelPatch, SessionReplay, SessionReplayChildReply, SessionStore,
     SharedCommand, StatusBarItemProvider, StatusBarUpdatedEvent, StoreDeleteOutcome,
     StoreModelPatchOutcome,
     TurnCancelOutcome,
@@ -169,20 +169,95 @@ fn apply_test_model_patch(
     metadata: &mut BTreeMap<String, String>,
     patch: SessionModelPatch,
 ) -> CoreResult<bool> {
-    let mut config = SessionModelConfig::from_metadata(metadata)?;
+    let mut changed = false;
     match patch.primary {
         ModelFieldPatch::Preserve => {}
-        ModelFieldPatch::Clear => config.primary = None,
-        ModelFieldPatch::Set(primary) => config.primary = Some(primary),
+        ModelFieldPatch::Clear => {
+            changed |= metadata.remove(session_metadata_keys::MODEL).is_some();
+        }
+        ModelFieldPatch::Set(primary) => {
+            let matches = metadata
+                .get(session_metadata_keys::MODEL)
+                .is_some_and(|raw| {
+                    ModelSpec::parse(raw).map_or(false, |current| current == primary)
+                });
+            if !matches {
+                metadata.insert(session_metadata_keys::MODEL.to_string(), primary.to_string());
+                changed = true;
+            }
+        }
+        ModelFieldPatch::SetIfAbsent(primary) => {
+            if !metadata.contains_key(session_metadata_keys::MODEL) {
+                metadata.insert(session_metadata_keys::MODEL.to_string(), primary.to_string());
+                changed = true;
+            }
+        }
     }
     match patch.fallbacks {
         ModelFieldPatch::Preserve => {}
-        ModelFieldPatch::Clear => config.fallbacks.clear(),
-        ModelFieldPatch::Set(fallbacks) => config.fallbacks = fallbacks,
+        ModelFieldPatch::Clear => {
+            changed |= metadata
+                .remove(session_metadata_keys::MODEL_FALLBACKS)
+                .is_some();
+        }
+        ModelFieldPatch::Set(fallbacks) => {
+            let matches = metadata
+                .get(session_metadata_keys::MODEL_FALLBACKS)
+                .is_some_and(|raw| {
+                    ModelSpec::parse_list(raw).map_or(false, |current| current == fallbacks)
+                });
+            if !matches {
+                metadata.insert(
+                    session_metadata_keys::MODEL_FALLBACKS.to_string(),
+                    ModelSpec::format_list(&fallbacks),
+                );
+                changed = true;
+            }
+        }
+        ModelFieldPatch::SetIfAbsent(fallbacks) => {
+            if !metadata.contains_key(session_metadata_keys::MODEL_FALLBACKS) {
+                metadata.insert(
+                    session_metadata_keys::MODEL_FALLBACKS.to_string(),
+                    ModelSpec::format_list(&fallbacks),
+                );
+                changed = true;
+            }
+        }
     }
-    let original = metadata.clone();
-    config.apply_to_metadata(metadata);
-    Ok(*metadata != original)
+    Ok(changed)
+}
+
+fn apply_metadata_patch(
+    metadata: &mut BTreeMap<String, String>,
+    patch: BTreeMap<String, Option<String>>,
+) {
+    for (key, value) in patch {
+        match value {
+            Some(value) => {
+                metadata.insert(key, value);
+            }
+            None => {
+                metadata.remove(&key);
+            }
+        }
+    }
+}
+
+const DEFAULT_PRIMARY_MODEL: &str = "openai/gpt-4o-mini:default";
+
+fn resolve_controller_model_patch(patch: SessionModelPatch) -> SessionModelPatch {
+    SessionModelPatch {
+        primary: match patch.primary {
+            ModelFieldPatch::Clear => ModelFieldPatch::Set(
+                ModelSpec::parse(DEFAULT_PRIMARY_MODEL).expect("default primary model spec parses"),
+            ),
+            other => other,
+        },
+        fallbacks: match patch.fallbacks {
+            ModelFieldPatch::Clear => ModelFieldPatch::Set(Vec::new()),
+            other => other,
+        },
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -228,6 +303,7 @@ struct TestController {
     exact_metric_error: bool,
     exact_metrics_supported: bool,
     tool_presentations: Mutex<Option<Vec<ToolPresentation>>>,
+    tool_detail_rows: Mutex<HashMap<String, ToolPresentation>>,
     tool_presentation_reads: Mutex<Vec<(SessionId, Option<String>, usize)>>,
     injection_targets: Mutex<Vec<InjectionTarget>>,
     pending_injections: Mutex<Vec<PendingInjection>>,
@@ -512,7 +588,7 @@ impl SessionController for TestController {
         &self,
         operation: OperationContext,
         session_id: &SessionId,
-        metadata: BTreeMap<String, String>,
+        metadata: BTreeMap<String, Option<String>>,
     ) -> CoreResult<OperationResult<SessionMeta>> {
         let operation_id = operation.operation_id().clone();
         let store = self.scope.require_service::<dyn SessionStore>()?;
@@ -569,7 +645,9 @@ impl SessionController for TestController {
     ) -> CoreResult<OperationResult<StoreModelPatchOutcome>> {
         let operation_id = operation.operation_id().clone();
         let store = self.scope.require_service::<dyn SessionStore>()?;
-        let outcome = store.patch_session_model(session_id, patch).await?;
+        let outcome = store
+            .patch_session_model(session_id, resolve_controller_model_patch(patch))
+            .await?;
         if let Some(live) = self
             .live
             .lock()
@@ -756,6 +834,22 @@ impl SessionController for TestController {
             }))
     }
 
+    async fn view_tool_presentation(
+        &self,
+        _session_id: &SessionId,
+        execution_id: &str,
+        offset: usize,
+        limit: usize,
+    ) -> CoreResult<Option<rcode_protocol::ToolPresentationDetail>> {
+        self.tool_detail_rows
+            .lock()
+            .expect("tool detail rows lock")
+            .get(execution_id)
+            .cloned()
+            .map(|row| rcode_protocol::tool_presentation_detail(&row, offset, limit))
+            .transpose()
+    }
+
     async fn load_turn_metrics_by_record_ids(
         &self,
         session_id: &SessionId,
@@ -934,14 +1028,14 @@ impl SessionStore for TestStore {
     async fn update_session_metadata(
         &self,
         session_id: &SessionId,
-        metadata: BTreeMap<String, String>,
+        metadata: BTreeMap<String, Option<String>>,
     ) -> CoreResult<SessionMeta> {
         let mut sessions = self.sessions.lock().expect("store lock");
         let meta = sessions
             .iter_mut()
             .find(|meta| &meta.session_id == session_id)
             .ok_or_else(fixture_error)?;
-        meta.metadata = metadata;
+        apply_metadata_patch(&mut meta.metadata, metadata);
         Ok(meta.clone())
     }
     async fn patch_session_model(
@@ -1386,6 +1480,7 @@ fn replay_controller(
         exact_metric_error: false,
         exact_metrics_supported: true,
         tool_presentations: Mutex::new(None),
+        tool_detail_rows: Mutex::new(HashMap::new()),
         tool_presentation_reads: Mutex::new(Vec::new()),
         injection_targets: Mutex::new(Vec::new()),
         pending_injections: Mutex::new(Vec::new()),
@@ -1625,6 +1720,7 @@ impl Harness {
             exact_metric_error: false,
             exact_metrics_supported: true,
             tool_presentations: Mutex::new(None),
+            tool_detail_rows: Mutex::new(HashMap::new()),
             tool_presentation_reads: Mutex::new(Vec::new()),
             injection_targets: Mutex::new(Vec::new()),
             pending_injections: Mutex::new(Vec::new()),
@@ -2254,6 +2350,106 @@ async fn active_replay_hydrates_only_projected_live_tool_intervals() {
         log.hydrated_tool_intervals,
         vec![(session, vec![active_row])]
     );
+}
+
+#[tokio::test]
+async fn tools_detail_keeps_failed_reference_error_and_links_but_hides_succeeded_bridge() {
+    let scope = Scope::new_root(ConfigDocument::new());
+    let session = SessionId::new("tool-detail-reference-session");
+    let controller = replay_controller(&scope, None, Vec::new());
+    let reason = "configuration error: subagent is not registered";
+    let full_error = format!("{reason}\n{}\nEND-STORED-ERROR", "d".repeat(17_000));
+    let build = |execution_id: &str,
+                 mode: rcode_protocol::ToolPresentationMode,
+                 status: rcode_protocol::ToolPresentationStatus,
+                 summary: &str,
+                 content: Option<&str>,
+                 references: Vec<rcode_protocol::ToolReference>| -> ToolPresentation {
+        ToolPresentation {
+        session_id: session.clone(),
+        agent_id: AgentId::new(format!("{}.agent-0", session.0)),
+        turn_id: TurnId::new("tool-detail-turn"),
+        execution_id: execution_id.to_string(),
+        call_id: format!("call-{execution_id}"),
+        name: "resume_subagent".to_string(),
+        title: "Resume subagent".to_string(),
+        summary: summary.to_string(),
+        is_root: true,
+        truncated: false,
+        revision: 1,
+        mode,
+        status,
+        references,
+        parent_execution_id: None,
+        content: content.map(str::to_string),
+        duration_ms: Some(34),
+        turn_interval: None,
+        preview: None,
+        result_markdown: None,
+        }
+    };
+    let failed_reference = build(
+        "exec-failed-reference-detail",
+        rcode_protocol::ToolPresentationMode::Reference,
+        rcode_protocol::ToolPresentationStatus::Failed,
+        reason,
+        Some(full_error.as_str()),
+        vec![rcode_protocol::ToolReference::Subagent {
+            child_agent_id: AgentId::new("child-one"),
+        }],
+    );
+    let succeeded_reference = build(
+        "exec-succeeded-reference-detail",
+        rcode_protocol::ToolPresentationMode::Reference,
+        rcode_protocol::ToolPresentationStatus::Succeeded,
+        "opened child",
+        Some("PRIVATE-REFERENCE-BRIDGE"),
+        Vec::new(),
+    );
+    {
+        let mut rows = controller
+            .tool_detail_rows
+            .lock()
+            .expect("tool detail rows lock");
+        rows.insert(failed_reference.execution_id.clone(), failed_reference);
+        rows.insert(
+            succeeded_reference.execution_id.clone(),
+            succeeded_reference,
+        );
+    }
+    let log = Arc::new(Mutex::new(SurfaceLog::default()));
+    let mut ui = replay_ui(
+        &scope,
+        Arc::clone(&controller),
+        &session,
+        Arc::clone(&log),
+        true,
+        None,
+    );
+
+    let detail = ui
+        .load_tool_detail(&session, "exec-failed-reference-detail")
+        .await
+        .expect("failed reference detail loads")
+        .expect("failed reference detail exists");
+    assert_eq!(detail.presentation.summary, reason);
+    assert_eq!(detail.presentation.duration_ms, Some(34));
+    assert_eq!(detail.presentation.content.as_deref(), Some(full_error.as_str()));
+    assert_eq!(detail.next_offset, None);
+    assert_eq!(
+        detail.presentation.references,
+        vec![rcode_protocol::ToolReference::Subagent {
+            child_agent_id: AgentId::new("child-one"),
+        }]
+    );
+
+    let detail = ui
+        .load_tool_detail(&session, "exec-succeeded-reference-detail")
+        .await
+        .expect("succeeded reference detail loads")
+        .expect("succeeded reference detail exists");
+    assert!(detail.presentation.content.is_none());
+    assert_eq!(detail.next_offset, None);
 }
 
 #[tokio::test]

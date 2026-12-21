@@ -3,9 +3,9 @@
 use super::*;
 use rcode_core::{ConfigDocument, EventTopic};
 use rcode_protocol::{
-    LlmResponseChunkEvent, LlmThinkingChunkEvent, SessionClosedEvent, SubagentSpawnedEvent,
-    ToolPresentation, ToolPresentationMode, ToolPresentationStatus, ToolPreview, ToolPreviewKind,
-    ToolReference, TurnId,
+    keys, AgentContextState, ContextMode, LlmResponseChunkEvent, LlmThinkingChunkEvent,
+    SessionClosedEvent, SubagentSpawnedEvent, ToolPresentation, ToolPresentationMode,
+    ToolPresentationStatus, ToolPreview, ToolPreviewKind, ToolReference, TurnId,
 };
 
 #[derive(Clone)]
@@ -16,6 +16,10 @@ struct PresentationWrite {
     revision: u64,
     preview: Option<ToolPreview>,
     result_markdown: Option<String>,
+    summary: String,
+    mode: ToolPresentationMode,
+    duration_ms: Option<u64>,
+    references_len: usize,
 }
 
 #[derive(Default)]
@@ -84,6 +88,10 @@ impl Surface for PreviewSurface {
                 revision: presentation.revision,
                 preview: presentation.preview.clone(),
                 result_markdown: presentation.result_markdown.clone(),
+                summary: presentation.summary.clone(),
+                mode: presentation.mode,
+                duration_ms: presentation.duration_ms,
+                references_len: presentation.references.len(),
             });
         Ok(())
     }
@@ -111,6 +119,45 @@ async fn publish<T: Send + Sync + 'static>(
         .publish(topic, scope, "tool-preview-test", None, payload)
         .await
         .expect("event publishes");
+}
+
+async fn deliver<T: Send + Sync + 'static>(
+    ui: &mut Ui,
+    scope: &Scope,
+    topic: &EventTopic<T>,
+    payload: T,
+) -> bool {
+    publish(scope, topic, payload).await;
+    let event = ui
+        .events
+        .next()
+        .await
+        .expect("stream is open")
+        .expect("published event is delivered");
+    ui.handle_enveloped_event(event)
+        .await
+        .expect("event is handled")
+}
+
+fn install_agent_context(
+    scope: &Scope,
+    session_id: &SessionId,
+    agent_id: &AgentId,
+    parent_agent_id: Option<AgentId>,
+    depth: u32,
+) {
+    scope.set_local(
+        &keys::AGENT_CONTEXT,
+        AgentContextState {
+            session_id: session_id.clone(),
+            agent_id: agent_id.clone(),
+            parent_agent_id,
+            depth,
+            context_mode: ContextMode::Isolated,
+            allowed_tools: None,
+            role: None,
+        },
+    );
 }
 
 fn tool_presentation(
@@ -182,29 +229,37 @@ fn new_ui(
     (ui, state)
 }
 
-async fn send_tool(ui: &mut Ui, event_id: u64, scope: &Scope, presentation: ToolPresentation) {
-    ui.handle_event_in_scope(
-        event_id,
-        BusEvent::ToolPresentation(Arc::new(presentation)),
-        scope.id(),
-        scope.lineage(),
+async fn send_tool(ui: &mut Ui, scope: &Scope, presentation: ToolPresentation) -> bool {
+    deliver(
+        ui,
+        scope,
+        &topics::TOOL_PRESENTATION_UPDATED,
+        presentation,
     )
     .await
-    .expect("presentation handled");
 }
 
 #[tokio::test]
 async fn real_bus_delivers_root_preview_revisions_and_ignores_child_previews() {
     let scope = Scope::new_root(ConfigDocument::new());
     let session_scope = scope.fork();
-    let agent_scope = session_scope.fork();
-    let turn_scope = agent_scope.fork();
-    let child_scope = turn_scope.fork();
-    let child_turn_scope = child_scope.fork();
+    let root_agent_scope = session_scope.fork();
     let session_id = SessionId::new("preview-bus");
-    let turn_id = TurnId::new("root-turn");
-    let root_agent = AgentId::new("root-agent");
+    let root_agent = root_agent_id(&session_id);
+    install_agent_context(&root_agent_scope, &session_id, &root_agent, None, 0);
+    let turn_scope = root_agent_scope.fork();
+    let root_iteration_scope = turn_scope.fork().fork();
+    let child_scope = turn_scope.fork();
     let child_agent = AgentId::new("child-agent");
+    install_agent_context(
+        &child_scope,
+        &session_id,
+        &child_agent,
+        Some(root_agent.clone()),
+        1,
+    );
+    let child_iteration_scope = child_scope.fork().fork();
+    let turn_id = TurnId::new("root-turn");
     let log = Arc::new(Mutex::new(PreviewLog::default()));
     let (mut ui, _state) = new_ui(
         &scope,
@@ -250,6 +305,7 @@ async fn real_bus_delivers_root_preview_revisions_and_ignores_child_previews() {
         2,
         ToolPresentationStatus::Succeeded,
     );
+    completed.summary = "root summary".to_string();
     completed.result_markdown = Some("**framed result**".to_string());
     let child_tool = with_preview(
         tool_presentation(
@@ -263,6 +319,18 @@ async fn real_bus_delivers_root_preview_revisions_and_ignores_child_previews() {
         ),
         "child preview",
     );
+    let child_forged_root = with_preview(
+        tool_presentation(
+            &session_id,
+            &root_agent,
+            &turn_id,
+            "exec-child-forged-root",
+            true,
+            0,
+            ToolPresentationStatus::Running,
+        ),
+        "child forged root preview",
+    );
     let child_chunk = LlmResponseChunkEvent {
         session_id: session_id.clone(),
         agent_id: child_agent,
@@ -271,28 +339,44 @@ async fn real_bus_delivers_root_preview_revisions_and_ignores_child_previews() {
         delta: "child-answer-secret".to_string(),
     };
 
-    publish(&turn_scope, &topics::TOOL_PRESENTATION_STARTED, started).await;
-    publish(&turn_scope, &topics::TOOL_PRESENTATION_UPDATED, updated).await;
     publish(
-        &turn_scope,
+        &root_iteration_scope,
+        &topics::TOOL_PRESENTATION_STARTED,
+        started,
+    )
+    .await;
+    publish(
+        &root_iteration_scope,
+        &topics::TOOL_PRESENTATION_UPDATED,
+        updated,
+    )
+    .await;
+    publish(
+        &root_iteration_scope,
         &topics::TOOL_PRESENTATION_COMPLETED,
         completed,
     )
     .await;
     publish(
-        &child_turn_scope,
+        &child_iteration_scope,
         &topics::TOOL_PRESENTATION_STARTED,
         child_tool,
     )
     .await;
     publish(
-        &child_turn_scope,
+        &child_iteration_scope,
+        &topics::TOOL_PRESENTATION_STARTED,
+        child_forged_root,
+    )
+    .await;
+    publish(
+        &child_iteration_scope,
         &topics::LLM_RESPONSE_CHUNK,
         child_chunk,
     )
     .await;
 
-    for _ in 0..5 {
+    for _ in 0..6 {
         let event = ui
             .events
             .next()
@@ -349,11 +433,16 @@ async fn real_bus_delivers_root_preview_revisions_and_ignores_child_previews() {
     assert!(!ui
         .tool_presentations
         .contains_key(&(session_id.clone(), "exec-child".to_string())));
+    assert!(!ui.tool_presentations.contains_key(&(
+        session_id.clone(),
+        "exec-child-forged-root".to_string()
+    )));
     let summary = ui
         .tool_summaries
         .iter()
         .find(|row| row.execution_id == "exec-root")
         .expect("root summary retained");
+    assert_eq!(summary.summary, "root summary");
     assert!(summary.content.is_none());
     assert!(summary.preview.is_none());
     assert!(summary.result_markdown.is_none());
@@ -367,7 +456,9 @@ async fn stale_and_sealed_preview_revisions_are_ignored() {
     let turn_scope = agent_scope.fork();
     let session_id = SessionId::new("stale-preview");
     let turn_id = TurnId::new("turn-1");
-    let agent_id = AgentId::new("agent-1");
+    let agent_id = root_agent_id(&session_id);
+    install_agent_context(&agent_scope, &session_id, &agent_id, None, 0);
+    let iteration_scope = turn_scope.fork().fork();
     let log = Arc::new(Mutex::new(PreviewLog::default()));
     let (mut ui, _state) = new_ui(
         &scope,
@@ -392,14 +483,7 @@ async fn stale_and_sealed_preview_revisions_are_ignored() {
         ),
         "v1",
     );
-    ui.handle_event_in_scope(
-        1,
-        BusEvent::ToolPresentation(Arc::new(started.clone())),
-        turn_scope.id(),
-        turn_scope.lineage(),
-    )
-    .await
-    .expect("start handled");
+    send_tool(&mut ui, &iteration_scope, started.clone()).await;
 
     let duplicate = with_preview(
         tool_presentation(
@@ -413,14 +497,7 @@ async fn stale_and_sealed_preview_revisions_are_ignored() {
         ),
         "duplicate",
     );
-    ui.handle_event_in_scope(
-        2,
-        BusEvent::ToolPresentation(Arc::new(duplicate)),
-        turn_scope.id(),
-        turn_scope.lineage(),
-    )
-    .await
-    .expect("duplicate revision handled");
+    send_tool(&mut ui, &iteration_scope, duplicate).await;
 
     let v2 = with_preview(
         tool_presentation(
@@ -434,14 +511,7 @@ async fn stale_and_sealed_preview_revisions_are_ignored() {
         ),
         "v2",
     );
-    ui.handle_event_in_scope(
-        3,
-        BusEvent::ToolPresentation(Arc::new(v2)),
-        turn_scope.id(),
-        turn_scope.lineage(),
-    )
-    .await
-    .expect("v2 handled");
+    send_tool(&mut ui, &iteration_scope, v2).await;
 
     let stale = with_preview(
         tool_presentation(
@@ -455,14 +525,7 @@ async fn stale_and_sealed_preview_revisions_are_ignored() {
         ),
         "old",
     );
-    ui.handle_event_in_scope(
-        4,
-        BusEvent::ToolPresentation(Arc::new(stale)),
-        turn_scope.id(),
-        turn_scope.lineage(),
-    )
-    .await
-    .expect("stale revision handled");
+    send_tool(&mut ui, &iteration_scope, stale).await;
 
     let mut terminal = tool_presentation(
         &session_id,
@@ -474,14 +537,13 @@ async fn stale_and_sealed_preview_revisions_are_ignored() {
         ToolPresentationStatus::Succeeded,
     );
     terminal.result_markdown = Some("**done**".to_string());
-    ui.handle_event_in_scope(
-        5,
-        BusEvent::ToolPresentation(Arc::new(terminal)),
-        turn_scope.id(),
-        turn_scope.lineage(),
+    deliver(
+        &mut ui,
+        &iteration_scope,
+        &topics::TOOL_PRESENTATION_COMPLETED,
+        terminal,
     )
-    .await
-    .expect("terminal handled");
+    .await;
 
     let late = with_preview(
         tool_presentation(
@@ -495,14 +557,7 @@ async fn stale_and_sealed_preview_revisions_are_ignored() {
         ),
         "late",
     );
-    ui.handle_event_in_scope(
-        6,
-        BusEvent::ToolPresentation(Arc::new(late)),
-        turn_scope.id(),
-        turn_scope.lineage(),
-    )
-    .await
-    .expect("late revision handled");
+    send_tool(&mut ui, &iteration_scope, late).await;
 
     let log = log.lock().expect("preview log");
     assert_eq!(
@@ -563,7 +618,9 @@ async fn plain_surface_skips_running_revision_updates() {
     let turn_scope = agent_scope.fork();
     let session_id = SessionId::new("plain-preview");
     let turn_id = TurnId::new("turn-plain");
-    let agent_id = AgentId::new("agent-1");
+    let agent_id = root_agent_id(&session_id);
+    install_agent_context(&agent_scope, &session_id, &agent_id, None, 0);
+    let iteration_scope = turn_scope.fork().fork();
     let log = Arc::new(Mutex::new(PreviewLog::default()));
     let (mut ui, _state) = new_ui(
         &scope,
@@ -610,30 +667,27 @@ async fn plain_surface_skips_running_revision_updates() {
         ToolPresentationStatus::Succeeded,
     );
     completed.summary = "finished".to_string();
-    ui.handle_event_in_scope(
-        1,
-        BusEvent::ToolPresentation(Arc::new(started)),
-        turn_scope.id(),
-        turn_scope.lineage(),
+    deliver(
+        &mut ui,
+        &iteration_scope,
+        &topics::TOOL_PRESENTATION_STARTED,
+        started,
     )
-    .await
-    .expect("start handled");
-    ui.handle_event_in_scope(
-        2,
-        BusEvent::ToolPresentation(Arc::new(update)),
-        turn_scope.id(),
-        turn_scope.lineage(),
+    .await;
+    deliver(
+        &mut ui,
+        &iteration_scope,
+        &topics::TOOL_PRESENTATION_UPDATED,
+        update,
     )
-    .await
-    .expect("running update handled");
-    ui.handle_event_in_scope(
-        3,
-        BusEvent::ToolPresentation(Arc::new(completed)),
-        turn_scope.id(),
-        turn_scope.lineage(),
+    .await;
+    deliver(
+        &mut ui,
+        &iteration_scope,
+        &topics::TOOL_PRESENTATION_COMPLETED,
+        completed,
     )
-    .await
-    .expect("terminal handled");
+    .await;
 
     let log = log.lock().expect("preview log");
     assert_eq!(
@@ -655,6 +709,91 @@ async fn plain_surface_skips_running_revision_updates() {
 }
 
 #[tokio::test]
+async fn failed_reference_captured_owner_terminal_without_start_writes_tui_once() {
+    let scope = Scope::new_root(ConfigDocument::new());
+    let session_scope = scope.fork();
+    let agent_scope = session_scope.fork();
+    let turn_scope = agent_scope.fork();
+    let iteration_scope = turn_scope.fork();
+    let session_id = SessionId::new("failed-reference-tui");
+    let turn_id = TurnId::new("turn-failed-ref");
+    let agent_id = root_agent_id(&session_id);
+    install_agent_context(&agent_scope, &session_id, &agent_id, None, 0);
+    let log = Arc::new(Mutex::new(PreviewLog::default()));
+    let (mut ui, _state) = new_ui(
+        &scope,
+        &session_id,
+        true,
+        PreviewSurface::new(Arc::clone(&log), true),
+    );
+    ui.live_session_scopes.insert(
+        session_id.clone(),
+        LiveSessionScope::new(session_scope.id(), 0),
+    );
+    let reason = "configuration error: subagent is not registered";
+    let mut failed = tool_presentation(
+        &session_id,
+        &agent_id,
+        &turn_id,
+        "exec-failed-ref",
+        true,
+        1,
+        ToolPresentationStatus::Failed,
+    );
+    failed.mode = ToolPresentationMode::Reference;
+    failed.title = "Resume subagent".to_string();
+    failed.name = "resume_subagent".to_string();
+    failed.summary = reason.to_string();
+    failed.duration_ms = Some(34);
+    failed.content = None;
+    failed.references.clear();
+
+    deliver(
+        &mut ui,
+        &iteration_scope,
+        &topics::TOOL_PRESENTATION_COMPLETED,
+        failed.clone(),
+    )
+    .await;
+    {
+        let log = log.lock().expect("preview log");
+        assert_eq!(log.presentations.len(), 1, "terminal without start writes once");
+        let write = &log.presentations[0];
+        assert_eq!(write.status, ToolPresentationStatus::Failed);
+        assert_eq!(write.revision, 1);
+        assert_eq!(write.mode, ToolPresentationMode::Reference);
+        assert_eq!(write.summary, reason);
+        assert_eq!(write.duration_ms, Some(34));
+        assert_eq!(write.references_len, 0);
+    }
+
+    let mut duplicate = failed.clone();
+    duplicate.revision = 2;
+    deliver(
+        &mut ui,
+        &iteration_scope,
+        &topics::TOOL_PRESENTATION_COMPLETED,
+        duplicate,
+    )
+    .await;
+    let mut late_start = failed;
+    late_start.status = ToolPresentationStatus::Running;
+    late_start.revision = 0;
+    deliver(
+        &mut ui,
+        &iteration_scope,
+        &topics::TOOL_PRESENTATION_STARTED,
+        late_start,
+    )
+    .await;
+    assert_eq!(
+        log.lock().expect("preview log").presentations.len(),
+        1,
+        "duplicate terminal and late start never render another row"
+    );
+}
+
+#[tokio::test]
 async fn parallel_executions_keep_independent_preview_state() {
     let scope = Scope::new_root(ConfigDocument::new());
     let session_scope = scope.fork();
@@ -662,7 +801,9 @@ async fn parallel_executions_keep_independent_preview_state() {
     let turn_scope = agent_scope.fork();
     let session_id = SessionId::new("parallel-preview");
     let turn_id = TurnId::new("turn-parallel");
-    let agent_id = AgentId::new("agent-1");
+    let agent_id = root_agent_id(&session_id);
+    install_agent_context(&agent_scope, &session_id, &agent_id, None, 0);
+    let iteration_scope = turn_scope.fork().fork();
     let log = Arc::new(Mutex::new(PreviewLog::default()));
     let (mut ui, _state) = new_ui(
         &scope,
@@ -695,14 +836,14 @@ async fn parallel_executions_keep_independent_preview_state() {
         ToolPresentationStatus::Running,
     );
     b.call_id = "shared-call".to_string();
-    send_tool(&mut ui, 1, &turn_scope, with_preview(a.clone(), "a0")).await;
-    send_tool(&mut ui, 2, &turn_scope, with_preview(b.clone(), "b0")).await;
+    send_tool(&mut ui, &iteration_scope, with_preview(a.clone(), "a0")).await;
+    send_tool(&mut ui, &iteration_scope, with_preview(b.clone(), "b0")).await;
     let mut a1 = with_preview(a, "a1");
     a1.revision = 1;
-    send_tool(&mut ui, 3, &turn_scope, a1).await;
+    send_tool(&mut ui, &iteration_scope, a1).await;
     let mut b1 = with_preview(b, "b1");
     b1.revision = 1;
-    send_tool(&mut ui, 4, &turn_scope, b1).await;
+    send_tool(&mut ui, &iteration_scope, b1).await;
     let mut a_done = tool_presentation(
         &session_id,
         &agent_id,
@@ -713,7 +854,7 @@ async fn parallel_executions_keep_independent_preview_state() {
         ToolPresentationStatus::Succeeded,
     );
     a_done.call_id = "shared-call".to_string();
-    send_tool(&mut ui, 5, &turn_scope, a_done).await;
+    send_tool(&mut ui, &iteration_scope, a_done).await;
     let mut b2 = with_preview(
         tool_presentation(
             &session_id,
@@ -727,7 +868,7 @@ async fn parallel_executions_keep_independent_preview_state() {
         "b2",
     );
     b2.call_id = "shared-call".to_string();
-    send_tool(&mut ui, 6, &turn_scope, b2).await;
+    send_tool(&mut ui, &iteration_scope, b2).await;
 
     let log = log.lock().expect("preview log");
     assert_eq!(
@@ -773,11 +914,20 @@ async fn child_previews_and_text_never_touch_root_tool_state_or_transcript() {
     let root_agent_scope = session_scope.fork();
     let root_turn_scope = root_agent_scope.fork();
     let child_scope = root_turn_scope.fork();
-    let child_turn_scope = child_scope.fork();
     let session_id = SessionId::new("child-isolation");
     let turn_id = TurnId::new("root-turn");
-    let parent = AgentId::new("root-agent");
+    let parent = root_agent_id(&session_id);
+    install_agent_context(&root_agent_scope, &session_id, &parent, None, 0);
+    let root_iteration_scope = root_turn_scope.fork().fork();
     let child = AgentId::new("child-agent");
+    install_agent_context(
+        &child_scope,
+        &session_id,
+        &child,
+        Some(parent.clone()),
+        1,
+    );
+    let child_turn_scope = child_scope.fork().fork();
     let log = Arc::new(Mutex::new(PreviewLog::default()));
     let (mut ui, _state) = new_ui(
         &scope,
@@ -806,14 +956,13 @@ async fn child_previews_and_text_never_touch_root_tool_state_or_transcript() {
     launch.references = vec![ToolReference::Subagent {
         child_agent_id: child.clone(),
     }];
-    ui.handle_event_in_scope(
-        1,
-        BusEvent::ToolPresentation(Arc::new(launch)),
-        root_turn_scope.id(),
-        root_turn_scope.lineage(),
+    deliver(
+        &mut ui,
+        &root_iteration_scope,
+        &topics::TOOL_PRESENTATION_STARTED,
+        launch,
     )
-    .await
-    .expect("launch handled");
+    .await;
     ui.handle_event_in_scope(
         2,
         BusEvent::SubagentSpawned(Arc::new(SubagentSpawnedEvent {
@@ -844,41 +993,36 @@ async fn child_previews_and_text_never_touch_root_tool_state_or_transcript() {
         "child tool preview",
     );
     child_tool.parent_execution_id = Some("exec-launch".to_string());
-    ui.handle_event_in_scope(
-        3,
-        BusEvent::ToolPresentation(Arc::new(child_tool)),
-        child_turn_scope.id(),
-        child_turn_scope.lineage(),
-    )
-    .await
-    .expect("child tool handled");
-    ui.handle_event_in_scope(
-        4,
-        BusEvent::LlmThinking(Arc::new(LlmThinkingChunkEvent {
-            session_id: session_id.clone(),
-            agent_id: child.clone(),
-            turn_id: turn_id.clone(),
-            delta: "child-thinking-secret".to_string(),
-        })),
-        child_turn_scope.id(),
-        child_turn_scope.lineage(),
-    )
-    .await
-    .expect("child thinking handled");
-    ui.handle_event_in_scope(
-        5,
-        BusEvent::LlmChunk(Arc::new(LlmResponseChunkEvent {
-            session_id: session_id.clone(),
-            agent_id: child.clone(),
-            llm_call_id: None,
-            turn_id: turn_id.clone(),
-            delta: "child-answer-secret".to_string(),
-        })),
-        child_turn_scope.id(),
-        child_turn_scope.lineage(),
-    )
-    .await
-    .expect("child answer handled");
+    assert!(!send_tool(&mut ui, &child_turn_scope, child_tool).await);
+    assert!(
+        !deliver(
+            &mut ui,
+            &child_turn_scope,
+            &topics::LLM_THINKING_CHUNK,
+            LlmThinkingChunkEvent {
+                session_id: session_id.clone(),
+                agent_id: child.clone(),
+                turn_id: turn_id.clone(),
+                delta: "child-thinking-secret".to_string(),
+            },
+        )
+        .await
+    );
+    assert!(
+        !deliver(
+            &mut ui,
+            &child_turn_scope,
+            &topics::LLM_RESPONSE_CHUNK,
+            LlmResponseChunkEvent {
+                session_id: session_id.clone(),
+                agent_id: child.clone(),
+                llm_call_id: None,
+                turn_id: turn_id.clone(),
+                delta: "child-answer-secret".to_string(),
+            },
+        )
+        .await
+    );
 
     let log = log.lock().expect("preview log");
     assert_eq!(log.presentations.len(), 1);
@@ -909,20 +1053,53 @@ async fn selected_inspector_refreshes_on_owner_tool_updates_without_deducing_nes
     let session_scope = scope.fork();
     let agent_scope = session_scope.fork();
     let turn_scope = agent_scope.fork();
-    let child_scope = turn_scope.fork();
-    let child_turn_scope = child_scope.fork();
     let background_session_scope = scope.fork();
     let background_agent_scope = background_session_scope.fork();
     let background_turn_scope = background_agent_scope.fork();
-    let background_child_scope = background_turn_scope.fork();
-    let background_child_turn_scope = background_child_scope.fork();
     let session_id = SessionId::new("inspector-preview");
     let background_session_id = SessionId::new("background-preview");
     let turn_id = TurnId::new("root-turn");
     let background_turn_id = TurnId::new("background-turn");
-    let root_agent = AgentId::new("root-agent");
+    let root_agent = root_agent_id(&session_id);
+    let background_root_agent = root_agent_id(&background_session_id);
+    install_agent_context(&agent_scope, &session_id, &root_agent, None, 0);
+    install_agent_context(
+        &background_agent_scope,
+        &background_session_id,
+        &background_root_agent,
+        None,
+        0,
+    );
+    let root_iteration_scope = turn_scope.fork().fork();
     let selected_child = AgentId::new("selected-child");
     let other_child = AgentId::new("other-child");
+    let other_child_scope = turn_scope.fork();
+    install_agent_context(
+        &other_child_scope,
+        &session_id,
+        &other_child,
+        Some(root_agent.clone()),
+        1,
+    );
+    let other_child_iteration_scope = other_child_scope.fork().fork();
+    let selected_child_scope = turn_scope.fork();
+    install_agent_context(
+        &selected_child_scope,
+        &session_id,
+        &selected_child,
+        Some(root_agent.clone()),
+        1,
+    );
+    let selected_child_iteration_scope = selected_child_scope.fork().fork();
+    let background_child_scope = background_turn_scope.fork();
+    install_agent_context(
+        &background_child_scope,
+        &background_session_id,
+        &selected_child,
+        Some(background_root_agent),
+        1,
+    );
+    let background_child_iteration_scope = background_child_scope.fork().fork();
     let log = Arc::new(Mutex::new(PreviewLog::default()));
     let (mut ui, _state) = new_ui(
         &scope,
@@ -960,14 +1137,13 @@ async fn selected_inspector_refreshes_on_owner_tool_updates_without_deducing_nes
         ),
         "root preview",
     );
-    ui.handle_event_in_scope(
-        1,
-        BusEvent::ToolPresentation(Arc::new(root_tool)),
-        turn_scope.id(),
-        turn_scope.lineage(),
+    deliver(
+        &mut ui,
+        &root_iteration_scope,
+        &topics::TOOL_PRESENTATION_STARTED,
+        root_tool,
     )
-    .await
-    .expect("root tool handled");
+    .await;
     assert_eq!(ui.subagent_revision, 5);
 
     let other_tool = with_preview(
@@ -982,14 +1158,7 @@ async fn selected_inspector_refreshes_on_owner_tool_updates_without_deducing_nes
         ),
         "other child preview",
     );
-    ui.handle_event_in_scope(
-        2,
-        BusEvent::ToolPresentation(Arc::new(other_tool)),
-        child_turn_scope.id(),
-        child_turn_scope.lineage(),
-    )
-    .await
-    .expect("other child tool handled");
+    assert!(!send_tool(&mut ui, &other_child_iteration_scope, other_tool).await);
     assert_eq!(ui.subagent_revision, 5);
 
     let selected_tool = with_preview(
@@ -1004,14 +1173,7 @@ async fn selected_inspector_refreshes_on_owner_tool_updates_without_deducing_nes
         ),
         "selected child preview",
     );
-    ui.handle_event_in_scope(
-        3,
-        BusEvent::ToolPresentation(Arc::new(selected_tool)),
-        child_turn_scope.id(),
-        child_turn_scope.lineage(),
-    )
-    .await
-    .expect("selected child tool handled");
+    assert!(!send_tool(&mut ui, &selected_child_iteration_scope, selected_tool).await);
     assert_eq!(ui.subagent_revision, 6);
     let request = match &*ui.subagent_request.borrow() {
         SubagentHydrationCommand::Refresh(request) => request.clone(),
@@ -1038,14 +1200,9 @@ async fn selected_inspector_refreshes_on_owner_tool_updates_without_deducing_nes
         ),
         "background selected preview",
     );
-    ui.handle_event_in_scope(
-        4,
-        BusEvent::ToolPresentation(Arc::new(background_tool)),
-        background_child_turn_scope.id(),
-        background_child_turn_scope.lineage(),
-    )
-    .await
-    .expect("background child tool handled");
+    assert!(
+        !send_tool(&mut ui, &background_child_iteration_scope, background_tool).await
+    );
     assert_eq!(ui.subagent_revision, 6);
     assert_eq!(ui.subagent_selected, Some(selected_child));
 
@@ -1061,11 +1218,19 @@ async fn background_preview_writes_isolate_by_session_and_plain_drops_background
     let focused_scope = scope.fork();
     let background_scope = scope.fork();
     let background_agent_scope = background_scope.fork();
-    let background_turn_scope = background_agent_scope.fork();
     let focused_session = SessionId::new("focused-session");
     let background_session = SessionId::new("background-session");
     let turn_id = TurnId::new("background-turn");
-    let agent_id = AgentId::new("background-agent");
+    let agent_id = root_agent_id(&background_session);
+    install_agent_context(
+        &background_agent_scope,
+        &background_session,
+        &agent_id,
+        None,
+        0,
+    );
+    let background_turn_scope = background_agent_scope.fork();
+    let background_iteration_scope = background_turn_scope.fork().fork();
     let log = Arc::new(Mutex::new(PreviewLog::default()));
     let (mut ui, _state) = new_ui(
         &scope,
@@ -1093,14 +1258,13 @@ async fn background_preview_writes_isolate_by_session_and_plain_drops_background
         ),
         "background preview",
     );
-    ui.handle_event_in_scope(
-        1,
-        BusEvent::ToolPresentation(Arc::new(background_tool.clone())),
-        background_turn_scope.id(),
-        background_turn_scope.lineage(),
+    deliver(
+        &mut ui,
+        &background_iteration_scope,
+        &topics::TOOL_PRESENTATION_STARTED,
+        background_tool.clone(),
     )
-    .await
-    .expect("background root tool handled");
+    .await;
     {
         let log = log.lock().expect("preview log");
         assert_eq!(log.presentations.len(), 1);
@@ -1134,15 +1298,13 @@ async fn background_preview_writes_isolate_by_session_and_plain_drops_background
         background_session,
         LiveSessionScope::new(background_scope.id(), 0),
     );
-    plain_ui
-        .handle_event_in_scope(
-            1,
-            BusEvent::ToolPresentation(Arc::new(background_tool)),
-            background_turn_scope.id(),
-            background_turn_scope.lineage(),
-        )
-        .await
-        .expect("background presentation handled on plain");
+    deliver(
+        &mut plain_ui,
+        &background_iteration_scope,
+        &topics::TOOL_PRESENTATION_STARTED,
+        background_tool,
+    )
+    .await;
     let plain_log = plain_log.lock().expect("plain preview log");
     assert!(plain_log.presentations.is_empty());
     assert!(plain_log.generic_writes.is_empty());
@@ -1156,7 +1318,9 @@ async fn late_preview_after_session_close_is_fenced() {
     let turn_scope = agent_scope.fork();
     let session_id = SessionId::new("closed-preview");
     let turn_id = TurnId::new("turn-close");
-    let agent_id = AgentId::new("agent-1");
+    let agent_id = root_agent_id(&session_id);
+    install_agent_context(&agent_scope, &session_id, &agent_id, None, 0);
+    let iteration_scope = turn_scope.fork().fork();
     let log = Arc::new(Mutex::new(PreviewLog::default()));
     let (mut ui, state) = new_ui(
         &scope,
@@ -1180,31 +1344,29 @@ async fn late_preview_after_session_close_is_fenced() {
         ),
         "before close",
     );
-    ui.handle_event_in_scope(
-        10,
-        BusEvent::ToolPresentation(Arc::new(started)),
-        turn_scope.id(),
-        turn_scope.lineage(),
+    deliver(
+        &mut ui,
+        &iteration_scope,
+        &topics::TOOL_PRESENTATION_STARTED,
+        started,
     )
-    .await
-    .expect("start handled");
+    .await;
     {
         let mut state = lock(&state);
         state.busy.insert(session_id.clone());
         state.active_turns.insert(session_id.clone(), turn_id.clone());
     }
-    ui.handle_event_in_scope(
-        20,
-        BusEvent::SessionClosed(Arc::new(SessionClosedEvent {
+    deliver(
+        &mut ui,
+        &session_scope,
+        &topics::SESSION_CLOSED,
+        SessionClosedEvent {
             session_id: session_id.clone(),
             reason: "test close".to_string(),
             operation_id: None,
-        })),
-        session_scope.id(),
-        session_scope.lineage(),
+        },
     )
-    .await
-    .expect("close handled");
+    .await;
     assert!(ui.tool_presentations.is_empty());
     let late = with_preview(
         tool_presentation(
@@ -1218,14 +1380,13 @@ async fn late_preview_after_session_close_is_fenced() {
         ),
         "after close",
     );
-    ui.handle_event_in_scope(
-        30,
-        BusEvent::ToolPresentation(Arc::new(late)),
-        turn_scope.id(),
-        turn_scope.lineage(),
+    deliver(
+        &mut ui,
+        &iteration_scope,
+        &topics::TOOL_PRESENTATION_UPDATED,
+        late,
     )
-    .await
-    .expect("late preview handled");
+    .await;
     assert!(ui.tool_presentations.is_empty());
     let log = log.lock().expect("preview log");
     assert_eq!(log.presentations.len(), 1);
@@ -1233,4 +1394,79 @@ async fn late_preview_after_session_close_is_fenced() {
         preview_message(&log.presentations[0].preview),
         Some("before close")
     );
+}
+
+#[tokio::test]
+async fn child_forged_root_presentation_is_rejected_by_captured_owner() {
+    let scope = Scope::new_root(ConfigDocument::new());
+    let session_scope = scope.fork();
+    let session_id = SessionId::new("forged-root-preview");
+    let turn_id = TurnId::new("root-turn");
+    let root_agent = root_agent_id(&session_id);
+    let spoof_scope = session_scope.fork();
+    let child_agent = AgentId::new("child-agent");
+    install_agent_context(
+        &spoof_scope,
+        &session_id,
+        &child_agent,
+        Some(root_agent.clone()),
+        1,
+    );
+    let log = Arc::new(Mutex::new(PreviewLog::default()));
+    let (mut ui, _state) = new_ui(
+        &scope,
+        &session_id,
+        true,
+        PreviewSurface::new(Arc::clone(&log), true),
+    );
+    ui.live_session_scopes.insert(
+        session_id.clone(),
+        LiveSessionScope::new(session_scope.id(), 0),
+    );
+
+    let mut started = with_preview(
+        tool_presentation(
+            &session_id,
+            &root_agent,
+            &turn_id,
+            "exec-child-forged-root",
+            true,
+            0,
+            ToolPresentationStatus::Running,
+        ),
+        "forged preview",
+    );
+    started.summary = "forged summary".to_string();
+    assert!(
+        !deliver(
+            &mut ui,
+            &spoof_scope,
+            &topics::TOOL_PRESENTATION_STARTED,
+            started,
+        )
+        .await
+    );
+    let mut completed = tool_presentation(
+        &session_id,
+        &root_agent,
+        &turn_id,
+        "exec-child-forged-root",
+        true,
+        1,
+        ToolPresentationStatus::Succeeded,
+    );
+    completed.summary = "forged completion".to_string();
+    assert!(
+        !deliver(
+            &mut ui,
+            &spoof_scope,
+            &topics::TOOL_PRESENTATION_COMPLETED,
+            completed,
+        )
+        .await
+    );
+
+    assert!(log.lock().expect("preview log").presentations.is_empty());
+    assert!(ui.tool_presentations.is_empty());
+    assert!(ui.tool_summaries.is_empty());
 }

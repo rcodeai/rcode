@@ -67,7 +67,7 @@ fn task_parameter() -> ParameterSpec {
 fn resume_task_parameter() -> ParameterSpec {
     parameter(
         TASK_ARGUMENT,
-        "Optional nonblank continuation task prompt; omit to retry the interrupted request",
+        "Optional nonblank new task prompt to continue the conversation; omit only to retry the child's interrupted request without adding input",
         ParamType::String,
         false,
         None,
@@ -77,7 +77,7 @@ fn resume_task_parameter() -> ParameterSpec {
 fn agent_id_parameter() -> ParameterSpec {
     parameter(
         AGENT_ID_ARGUMENT,
-        "Required nonblank agent ID of the child to resume",
+        "Required exact nonblank agent ID returned by spawn_subagent for the child to resume",
         ParamType::String,
         true,
         None,
@@ -538,7 +538,7 @@ impl Tool for ResumeSubagentTool {
             Value::String(NONBLANK_PATTERN.to_string());
         ToolDefinition {
             name: RESUME_SUBAGENT_TOOL_NAME.to_string(),
-            description: "Resume an existing child subagent and return its output".to_string(),
+            description: "Resume an existing child subagent and return its output. Provide the exact full child ID (agent_id) copied from spawn_subagent output; supply a new nonempty task to continue the conversation, or omit task only to retry that child's interrupted request without adding input; completed requests require a new task.".to_string(),
             parameters,
             raw_json_schema: Some(raw_json_schema),
         }

@@ -750,6 +750,15 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["action", "fallback_specs"]
         );
+        let reset_fallbacks = invocation(parse("/model fallbacks reset", &specs).unwrap());
+        assert_eq!(
+            reset_fallbacks
+                .arguments
+                .iter()
+                .map(|argument| (argument.name.as_str(), argument.value.as_str()))
+                .collect::<Vec<_>>(),
+            vec![("action", "fallbacks"), ("fallback_specs", "reset")]
+        );
 
 
         let primary = invocation(
@@ -787,7 +796,7 @@ mod tests {
                     )
                 })
                 .collect::<Vec<_>>(),
-            vec![("fallbacks {clear|<provider/model:level,...>}", "fallbacks")]
+            vec![("fallbacks {clear|reset|<provider/model:level,...>}", "fallbacks")]
         );
 
         let session_input = "/session sw session-";

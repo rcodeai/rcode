@@ -31,10 +31,56 @@ fn partial_agent_runtime_section_uses_default_values_for_missing_fields() {
         default_model: "gpt-4o".to_string(),
         ..AgentRuntimeConfig::default()
     };
+    assert_eq!(actual.default_thinking_level, "default");
     assert_eq!(
         serde_json::to_value(actual).expect("actual config must serialize"),
         serde_json::to_value(expected).expect("expected config must serialize"),
     );
+}
+
+#[tokio::test]
+async fn default_thinking_level_validation_accepts_levels_and_rejects_malformed() {
+    within(async {
+        let config = AgentRuntimeConfig::default();
+        let harness = Harness::start(&config, |_root, _providers, _tools| {}).await;
+        for level in ["default", "auto", "none", "high", "vendor-custom-v2"] {
+            let mut candidate = config.clone();
+            candidate.default_model = "level-test-model".to_string();
+            candidate.default_thinking_level = level.to_string();
+            let applied = harness
+                .config_source
+                .propose_reload(&harness.root, config_document(&candidate))
+                .await
+                .expect("valid default thinking level must be accepted");
+            assert_eq!(applied.status, ConfigReloadStatus::Applied);
+            let active = harness
+                .root
+                .config()
+                .section_or_default::<AgentRuntimeConfig>("agent_runtime")
+                .expect("active agent runtime config");
+            assert_eq!(active.default_thinking_level, level);
+        }
+        let active_version = harness.root.config().version();
+        for level in ["", "high ", "bad level", "bad:level", "bad,level"] {
+            let mut candidate = config.clone();
+            candidate.default_thinking_level = level.to_string();
+            let error = harness
+                .config_source
+                .propose_reload(&harness.root, config_document(&candidate))
+                .await
+                .expect_err("malformed default thinking level must be rejected");
+            match error {
+                CoreError::ConfigReloadRejected { reason } => assert_eq!(
+                    reason, "agent_runtime configuration is invalid",
+                    "unexpected rejection reason: {reason}"
+                ),
+                other => panic!("unexpected error: {other:?}"),
+            }
+            assert_eq!(harness.root.config().version(), active_version);
+        }
+        harness.stop().await;
+    })
+    .await;
 }
 
 #[test]
@@ -85,6 +131,14 @@ async fn reload_applies_to_new_turns_without_mutating_the_pinned_turn() {
         .await;
         let mut started = harness.observe(&topics::SESSION_TURN_STARTED);
         let meta = harness.create_session().await;
+        assert_eq!(
+            meta.metadata.get("model").map(String::as_str),
+            Some("fake/model-a:default")
+        );
+        assert_eq!(
+            meta.metadata.get("model_fallbacks").map(String::as_str),
+            Some("")
+        );
         let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
 
         harness.submit(&meta.session_id, "pinned", "block").await;
@@ -93,6 +147,8 @@ async fn reload_applies_to_new_turns_without_mutating_the_pinned_turn() {
 
         let mut reloaded = config.clone();
         reloaded.default_model = "model-b".to_string();
+        reloaded.default_thinking_level = "high".to_string();
+        reloaded.fallback_models = vec!["fallback/fallback-model:low".to_string()];
         let outcome = harness
             .config_source
             .propose_reload(&harness.root, config_document(&reloaded))
@@ -110,17 +166,48 @@ async fn reload_applies_to_new_turns_without_mutating_the_pinned_turn() {
         assert_eq!(pinned.final_content.as_deref(), Some("pinned reply"));
         assert_eq!(provider.request(0).model, "model-a");
 
-        // Subsequent turns observe the new snapshot.
+        // Existing sessions keep their materialized selection across the reload.
         harness.submit(&meta.session_id, "next", "next").await;
         let next_completion = Harness::next_completion(&mut completed, &TurnId::new("next")).await;
         assert_eq!(next_completion.status, TurnCompletionStatus::Completed);
         assert_eq!(next_completion.final_content.as_deref(), Some("next reply"));
-        assert_eq!(provider.request(1).model, "model-b");
+        assert_eq!(provider.request(1).model, "model-a");
+        assert_eq!(provider.request(1).thinking_level, None);
+
+        // A new session materializes the reloaded primary, thinking level, and fallbacks.
+        let created_after_reload = harness.create_session().await;
+        assert_eq!(
+            created_after_reload
+                .metadata
+                .get("model")
+                .map(String::as_str),
+            Some("fake/model-b:high")
+        );
+        assert_eq!(
+            created_after_reload
+                .metadata
+                .get("model_fallbacks")
+                .map(String::as_str),
+            Some("fallback/fallback-model:low")
+        );
+        harness
+            .submit(&created_after_reload.session_id, "after-reload", "next session")
+            .await;
+        let after_reload =
+            Harness::next_completion(&mut completed, &TurnId::new("after-reload")).await;
+        assert_eq!(after_reload.status, TurnCompletionStatus::Completed);
+        assert_eq!(provider.request(2).model, "model-b");
+        assert_eq!(
+            provider.request(2).thinking_level,
+            Some(rcode_protocol::ThinkingLevel::High)
+        );
 
         let first_started = started.recv().await.expect("first turn started");
         let second_started = started.recv().await.expect("second turn started");
+        let third_started = started.recv().await.expect("third turn started");
         assert_eq!(first_started.payload.config_version, 1);
         assert_eq!(second_started.payload.config_version, 2);
+        assert_eq!(third_started.payload.config_version, 2);
         harness.stop().await;
     })
     .await;

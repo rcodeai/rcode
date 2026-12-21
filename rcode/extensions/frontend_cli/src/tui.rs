@@ -4636,6 +4636,22 @@ fn tool_overlay_header(overlay: &ToolOverlay) -> Option<StyledText> {
     }
 }
 
+fn push_tool_overlay_content(
+    lines: &mut Vec<(String, Style)>,
+    content: Option<&str>,
+    label_style: Style,
+) {
+    match content {
+        Some(text) if !text.is_empty() => {
+            lines.push(("content:".to_string(), label_style));
+            for line in text.split('\n') {
+                lines.push((line.to_string(), Style::default()));
+            }
+        }
+        _ => lines.push(("(no content)".to_string(), Style::default())),
+    }
+}
+
 fn render_tool_overlay(overlay: &ToolOverlay) -> StyledText {
     match overlay {
         ToolOverlay::List { rows, selected } => {
@@ -4719,6 +4735,9 @@ fn render_tool_overlay(overlay: &ToolOverlay) -> StyledText {
                         ));
                     }
                 }
+                if crate::display::tool_detail_reveals_content(presentation) {
+                    push_tool_overlay_content(&mut lines, content.as_deref(), label_style);
+                }
                 return styled_overlay_lines(lines);
             }
             if !references.is_empty() {
@@ -4744,15 +4763,7 @@ fn render_tool_overlay(overlay: &ToolOverlay) -> StyledText {
                     ));
                 }
             }
-            match content.as_deref() {
-                Some(text) if !text.is_empty() => {
-                    lines.push(("content:".to_string(), label_style));
-                    for line in text.split('\n') {
-                        lines.push((line.to_string(), Style::default()));
-                    }
-                }
-                _ => lines.push(("(no content)".to_string(), Style::default())),
-            }
+            push_tool_overlay_content(&mut lines, content.as_deref(), label_style);
             styled_overlay_lines(lines)
         }
     }
@@ -7346,11 +7357,9 @@ impl TuiModel {
     }
 
     fn show_tool_detail(&mut self, detail: &ToolPresentationDetail) -> bool {
-        let content = if detail.presentation.mode == ToolPresentationMode::Reference {
-            None
-        } else {
-            detail.presentation.content.clone()
-        };
+        let content = crate::display::tool_detail_reveals_content(&detail.presentation)
+            .then(|| detail.presentation.content.clone())
+            .flatten();
         let mut presentation = detail.presentation.clone();
         presentation.content = None;
         self.set_tool_overlay_feedback(ToolOverlay::Detail {

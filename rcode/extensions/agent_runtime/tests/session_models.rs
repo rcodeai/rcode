@@ -13,7 +13,7 @@ use rcode_core::{BoxFuture, ConfigReloadStatus, CoreError, CoreResult, Scope};
 use rcode_protocol::{
     keys, topics, LlmEventStream, LlmProvider, LlmRequest, LlmResponse, LlmStreamEvent,
     ModelFieldPatch, ModelSpec, PromptCacheBinding, PromptCacheCandidate, PromptCacheStrategy,
-    SessionMeta, SessionModelPatch, SessionStore, ThinkingLevel, TokenMeasurements,
+    SessionId, SessionMeta, SessionModelPatch, SessionStore, ThinkingLevel, TokenMeasurements,
     TurnCompletionStatus, TurnId, TurnState,
 };
 use std::collections::BTreeMap;
@@ -47,11 +47,12 @@ fn error_responder(message: &'static str) -> Respond {
 }
 
 #[tokio::test]
-async fn sessions_without_model_overrides_follow_hot_reloaded_defaults_and_fallbacks() {
+async fn sessions_materialize_defaults_and_reload_only_changes_future_creates() {
     within(async {
         let config = AgentRuntimeConfig {
             default_provider: "initial".to_string(),
             default_model: "model-a".to_string(),
+            default_thinking_level: "high".to_string(),
             max_retries: 0,
             ..AgentRuntimeConfig::default()
         };
@@ -72,8 +73,14 @@ async fn sessions_without_model_overrides_follow_hot_reloaded_defaults_and_fallb
         .await;
 
         let meta = harness.create_session().await;
-        assert!(!meta.metadata.contains_key("model"));
-        assert!(!meta.metadata.contains_key("model_fallbacks"));
+        assert_eq!(
+            meta.metadata.get("model").map(String::as_str),
+            Some("initial/model-a:high")
+        );
+        assert_eq!(
+            meta.metadata.get("model_fallbacks").map(String::as_str),
+            Some("")
+        );
         let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
 
         harness.submit(&meta.session_id, "initial-turn", "hello").await;
@@ -81,10 +88,15 @@ async fn sessions_without_model_overrides_follow_hot_reloaded_defaults_and_fallb
         assert_eq!(first.status, TurnCompletionStatus::Completed);
         assert_eq!(initial.request(0).provider, "initial");
         assert_eq!(initial.request(0).model, "model-a");
+        assert_eq!(
+            initial.request(0).thinking_level,
+            Some(ThinkingLevel::High)
+        );
 
         let mut reloaded = config.clone();
         reloaded.default_provider = "reloaded-primary".to_string();
         reloaded.default_model = "model-b".to_string();
+        reloaded.default_thinking_level = "low".to_string();
         reloaded.fallback_models = vec!["fallback/fallback-model:vendor-fast-v2".to_string()];
         let outcome = harness
             .config_source
@@ -93,12 +105,49 @@ async fn sessions_without_model_overrides_follow_hot_reloaded_defaults_and_fallb
             .expect("valid model-routing reload must commit");
         assert_eq!(outcome.status, ConfigReloadStatus::Applied);
 
-        harness.submit(&meta.session_id, "reloaded-turn", "hello again").await;
-        let second =
-            Harness::next_completion(&mut completed, &TurnId::new("reloaded-turn")).await;
+        // Existing sessions keep their materialized selection; reload only affects future creates.
+        harness.submit(&meta.session_id, "existing-after-reload", "hello again").await;
+        let second = Harness::next_completion(
+            &mut completed,
+            &TurnId::new("existing-after-reload"),
+        )
+        .await;
         assert_eq!(second.status, TurnCompletionStatus::Completed);
+        assert_eq!(reloaded_primary.call_count(), 0);
+        assert_eq!(fallback.call_count(), 0);
+        assert_eq!(initial.call_count(), 2);
+        assert_eq!(initial.request(1).provider, "initial");
+        assert_eq!(initial.request(1).model, "model-a");
+        assert_eq!(
+            initial.request(1).thinking_level,
+            Some(ThinkingLevel::High)
+        );
+
+        let reloaded_meta = harness.create_session().await;
+        assert_eq!(
+            reloaded_meta.metadata.get("model").map(String::as_str),
+            Some("reloaded-primary/model-b:low")
+        );
+        assert_eq!(
+            reloaded_meta
+                .metadata
+                .get("model_fallbacks")
+                .map(String::as_str),
+            Some("fallback/fallback-model:vendor-fast-v2")
+        );
+        harness
+            .submit(&reloaded_meta.session_id, "reloaded-turn", "hello again")
+            .await;
+        let third =
+            Harness::next_completion(&mut completed, &TurnId::new("reloaded-turn")).await;
+        assert_eq!(third.status, TurnCompletionStatus::Completed);
+        assert_eq!(reloaded_primary.call_count(), 1);
         assert_eq!(reloaded_primary.request(0).provider, "reloaded-primary");
         assert_eq!(reloaded_primary.request(0).model, "model-b");
+        assert_eq!(
+            reloaded_primary.request(0).thinking_level,
+            Some(ThinkingLevel::Low)
+        );
         assert_eq!(fallback.call_count(), 1);
         let fallback_request = fallback.request(0);
         assert_eq!(fallback_request.provider, "fallback");
@@ -119,9 +168,7 @@ async fn sessions_without_model_overrides_follow_hot_reloaded_defaults_and_fallb
             .get_inherited(&keys::SESSION_META)
             .expect("session metadata lookup")
             .expect("session metadata remains inherited by the turn");
-        assert_eq!(scoped_meta.session_id, meta.session_id);
-        assert!(!scoped_meta.metadata.contains_key("model"));
-        assert!(!scoped_meta.metadata.contains_key("model_fallbacks"));
+        assert_eq!(scoped_meta, reloaded_meta);
         harness.stop().await;
     })
     .await;
@@ -178,10 +225,21 @@ async fn metadata_updates_validate_sync_publish_and_apply_to_subsequent_turns() 
         );
         let initial = harness
             .controller.create_session(common::operation_context(), Some("session title".to_string()), vec!["tag".to_string()], initial_metadata, None).await.expect("create session").outcome;
+        assert_eq!(
+            initial.metadata.get("model").map(String::as_str),
+            Some("defaults/default-model:default")
+        );
+        assert_eq!(
+            initial.metadata.get("model_fallbacks").map(String::as_str),
+            Some("backup/backup-model:low")
+        );
         let mut updated_events = harness.subscribe(&topics::SESSION_METADATA_UPDATED);
 
         let mut invalid_model = BTreeMap::new();
-        invalid_model.insert("model".to_string(), "selected/selected-model".to_string());
+        invalid_model.insert(
+            "model".to_string(),
+            Some("selected/selected-model".to_string()),
+        );
         let error = harness
             .controller.update_session_metadata(common::operation_context(), &initial.session_id, invalid_model)
             .await
@@ -189,7 +247,10 @@ async fn metadata_updates_validate_sync_publish_and_apply_to_subsequent_turns() 
         assert!(matches!(error, CoreError::Config(_)));
 
         let mut invalid_fallbacks = BTreeMap::new();
-        invalid_fallbacks.insert("model_fallbacks".to_string(), "backup/backup-model".to_string());
+        invalid_fallbacks.insert(
+            "model_fallbacks".to_string(),
+            Some("backup/backup-model".to_string()),
+        );
         let error = harness
             .controller.update_session_metadata(common::operation_context(), &initial.session_id, invalid_fallbacks)
             .await
@@ -343,7 +404,10 @@ async fn metadata_updates_validate_sync_publish_and_apply_to_subsequent_turns() 
             cleared.metadata.get("custom").map(String::as_str),
             Some("original")
         );
-        assert!(!cleared.metadata.contains_key("model"));
+        assert_eq!(
+            cleared.metadata.get("model").map(String::as_str),
+            Some("defaults/default-model:default")
+        );
         assert_eq!(
             cleared.metadata.get("model_fallbacks").map(String::as_str),
             Some("backup/backup-model:low")
@@ -381,6 +445,332 @@ async fn metadata_updates_validate_sync_publish_and_apply_to_subsequent_turns() 
         let stored_clear = harness
             .controller.attach_session(common::operation_context(), &initial.session_id).await.expect("attach reads cleared metadata from the store").outcome;
         assert_eq!(stored_clear, cleared);
+        harness.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn reset_and_explicit_empty_fallbacks_use_current_session_selection() {
+    within(async {
+        let config = AgentRuntimeConfig {
+            default_provider: "primary".to_string(),
+            default_model: "model-a".to_string(),
+            default_thinking_level: "high".to_string(),
+            fallback_models: vec!["config-fallback/config-backup:low".to_string()],
+            max_retries: 0,
+            ..AgentRuntimeConfig::default()
+        };
+        let primary = FakeProvider::new(
+            "primary",
+            error_responder("primary failed before streaming"),
+        );
+        let config_fallback = FakeProvider::new("config-fallback", successful_responder());
+        let primary_for_setup = Arc::clone(&primary);
+        let fallback_for_setup = Arc::clone(&config_fallback);
+        let harness = Harness::start(&config, move |_root, providers, _tools| {
+            providers.declare_provider(as_provider(primary_for_setup));
+            providers.declare_provider(as_provider(fallback_for_setup));
+        })
+        .await;
+
+        let session = harness.create_session().await;
+        assert_eq!(
+            session.metadata.get("model").map(String::as_str),
+            Some("primary/model-a:high")
+        );
+        assert_eq!(
+            session.metadata.get("model_fallbacks").map(String::as_str),
+            Some("config-fallback/config-backup:low")
+        );
+
+        let explicit_empty = harness
+            .controller
+            .patch_session_model(
+                common::operation_context(),
+                &session.session_id,
+                SessionModelPatch {
+                    primary: ModelFieldPatch::Preserve,
+                    fallbacks: ModelFieldPatch::Set(Vec::new()),
+                },
+            )
+            .await
+            .expect("explicit empty fallback list")
+            .outcome;
+        assert!(explicit_empty.changed);
+        assert_eq!(
+            explicit_empty
+                .meta
+                .metadata
+                .get("model_fallbacks")
+                .map(String::as_str),
+            Some(""),
+            "an explicit empty list stays present as the empty string"
+        );
+        assert_eq!(
+            explicit_empty.meta.metadata.get("model").map(String::as_str),
+            Some("primary/model-a:high")
+        );
+
+        let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+        harness
+            .submit(&session.session_id, "explicit-empty-turn", "no fallback")
+            .await;
+        let completion = Harness::next_completion(
+            &mut completed,
+            &TurnId::new("explicit-empty-turn"),
+        )
+        .await;
+        assert_eq!(completion.status, TurnCompletionStatus::Failed);
+        assert_eq!(primary.call_count(), 1);
+        assert_eq!(primary.request(0).provider, "primary");
+        assert_eq!(primary.request(0).model, "model-a");
+        assert_eq!(primary.request(0).thinking_level, Some(ThinkingLevel::High));
+        assert_eq!(
+            config_fallback.call_count(),
+            0,
+            "an explicit empty fallback selection must not fall back to configuration defaults"
+        );
+
+        let mut reloaded = config.clone();
+        reloaded.default_provider = "reloaded".to_string();
+        reloaded.default_model = "model-b".to_string();
+        reloaded.default_thinking_level = "minimal".to_string();
+        reloaded.fallback_models = vec!["reloaded-fallback/reloaded-backup:max".to_string()];
+        let outcome = harness
+            .config_source
+            .propose_reload(&harness.root, config_document(&reloaded))
+            .await
+            .expect("valid defaults reload");
+        assert_eq!(outcome.status, ConfigReloadStatus::Applied);
+        assert_eq!(
+            harness
+                .controller
+                .list_active_sessions()
+                .await
+                .expect("active session keeps its current selection"),
+            vec![explicit_empty.meta.clone()]
+        );
+
+        let reset_fallbacks = harness
+            .controller
+            .patch_session_model(
+                common::operation_context(),
+                &session.session_id,
+                SessionModelPatch {
+                    primary: ModelFieldPatch::Preserve,
+                    fallbacks: ModelFieldPatch::Clear,
+                },
+            )
+            .await
+            .expect("reset fallbacks to current defaults")
+            .outcome;
+        assert!(reset_fallbacks.changed);
+        assert_eq!(
+            reset_fallbacks
+                .meta
+                .metadata
+                .get("model_fallbacks")
+                .map(String::as_str),
+            Some("reloaded-fallback/reloaded-backup:max")
+        );
+        assert_eq!(
+            reset_fallbacks
+                .meta
+                .metadata
+                .get("model")
+                .map(String::as_str),
+            Some("primary/model-a:high")
+        );
+
+        let other_primary = harness
+            .controller
+            .patch_session_model(
+                common::operation_context(),
+                &session.session_id,
+                SessionModelPatch {
+                    primary: ModelFieldPatch::Set(
+                        ModelSpec::parse("other/other-model:max").expect("valid model"),
+                    ),
+                    fallbacks: ModelFieldPatch::Preserve,
+                },
+            )
+            .await
+            .expect("set explicit primary")
+            .outcome;
+        assert!(other_primary.changed);
+        let reset_primary = harness
+            .controller
+            .patch_session_model(
+                common::operation_context(),
+                &session.session_id,
+                SessionModelPatch {
+                    primary: ModelFieldPatch::Clear,
+                    fallbacks: ModelFieldPatch::Preserve,
+                },
+            )
+            .await
+            .expect("reset primary to current defaults")
+            .outcome;
+        assert!(reset_primary.changed);
+        assert_eq!(
+            reset_primary.meta.metadata.get("model").map(String::as_str),
+            Some("reloaded/model-b:minimal")
+        );
+        assert_eq!(
+            reset_primary
+                .meta
+                .metadata
+                .get("model_fallbacks")
+                .map(String::as_str),
+            Some("reloaded-fallback/reloaded-backup:max")
+        );
+        harness.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn attach_materializes_missing_legacy_model_metadata_and_reports_status() {
+    within(async {
+        let config = AgentRuntimeConfig {
+            default_provider: "defaults".to_string(),
+            default_model: "default-model".to_string(),
+            default_thinking_level: "low".to_string(),
+            fallback_models: vec!["config-fallback/config-backup:high".to_string()],
+            ..AgentRuntimeConfig::default()
+        };
+        let store = MemoryStore::new();
+        let present = SessionMeta {
+            session_id: SessionId::new("legacy-present"),
+            title: Some("present title".to_string()),
+            directory: None,
+            created_at_ms: 1,
+            tags: Vec::new(),
+            metadata: BTreeMap::from([
+                (
+                    "model".to_string(),
+                    "legacy/old-model:custom-effort".to_string(),
+                ),
+                ("model_fallbacks".to_string(), String::new()),
+                ("custom".to_string(), "keep".to_string()),
+            ]),
+            extra: serde_json::Map::new(),
+        };
+        let partial = SessionMeta {
+            session_id: SessionId::new("legacy-partial"),
+            title: Some("partial title".to_string()),
+            directory: None,
+            created_at_ms: 2,
+            tags: Vec::new(),
+            metadata: BTreeMap::from([("custom".to_string(), "keep".to_string())]),
+            extra: serde_json::Map::new(),
+        };
+        store.create_session(present.clone()).await.expect("seed present legacy session");
+        store.create_session(partial.clone()).await.expect("seed partial legacy session");
+        let store_setup = Arc::clone(&store);
+        let harness = Harness::start(&config, move |root, _providers, _tools| {
+            root.register_service::<dyn SessionStore>(as_store(store_setup))
+                .expect("register seeded session store");
+        })
+        .await;
+
+        let attached_present = harness
+            .controller
+            .attach_session(common::operation_context(), &present.session_id)
+            .await
+            .expect("attach present legacy session")
+            .outcome;
+        assert_eq!(
+            attached_present, present,
+            "present selections and the explicit empty fallback list stay exact"
+        );
+
+        let attached_partial = harness
+            .controller
+            .attach_session(common::operation_context(), &partial.session_id)
+            .await
+            .expect("attach partial legacy session")
+            .outcome;
+        let mut expected_partial = partial.clone();
+        expected_partial
+            .metadata
+            .insert("model".to_string(), "defaults/default-model:low".to_string());
+        expected_partial.metadata.insert(
+            "model_fallbacks".to_string(),
+            "config-fallback/config-backup:high".to_string(),
+        );
+        assert_eq!(attached_partial, expected_partial);
+        assert_eq!(
+            store
+                .load_session(&partial.session_id)
+                .await
+                .expect("authoritative store metadata"),
+            expected_partial,
+            "filled legacy fields are persisted authoritatively"
+        );
+
+        let present_status = harness
+            .controller
+            .read_live_session_status(&present.session_id, false)
+            .await
+            .expect("present status")
+            .expect("present session is live");
+        assert_eq!(
+            present_status.primary_model,
+            Some(ModelSpec::parse("legacy/old-model:custom-effort").expect("legacy model"))
+        );
+        let partial_status = harness
+            .controller
+            .read_live_session_status(&partial.session_id, false)
+            .await
+            .expect("partial status")
+            .expect("partial session is live");
+        assert_eq!(
+            partial_status.primary_model,
+            Some(ModelSpec::parse("defaults/default-model:low").expect("default model"))
+        );
+
+        let mut reloaded = config.clone();
+        reloaded.default_provider = "reloaded".to_string();
+        reloaded.default_model = "other-model".to_string();
+        reloaded.default_thinking_level = "max".to_string();
+        reloaded.fallback_models = vec!["other/fb:default".to_string()];
+        let outcome = harness
+            .config_source
+            .propose_reload(&harness.root, config_document(&reloaded))
+            .await
+            .expect("valid defaults reload");
+        assert_eq!(outcome.status, ConfigReloadStatus::Applied);
+        assert_eq!(
+            harness
+                .controller
+                .read_live_session_status(&present.session_id, false)
+                .await
+                .expect("present status after reload")
+                .expect("present session is live")
+                .primary_model,
+            Some(ModelSpec::parse("legacy/old-model:custom-effort").expect("legacy model"))
+        );
+        assert_eq!(
+            harness
+                .controller
+                .read_live_session_status(&partial.session_id, false)
+                .await
+                .expect("partial status after reload")
+                .expect("partial session is live")
+                .primary_model,
+            Some(ModelSpec::parse("defaults/default-model:low").expect("default model"))
+        );
+        let fresh = harness.create_session().await;
+        assert_eq!(
+            fresh.metadata.get("model").map(String::as_str),
+            Some("reloaded/other-model:max")
+        );
+        assert_eq!(
+            fresh.metadata.get("model_fallbacks").map(String::as_str),
+            Some("other/fb:default")
+        );
         harness.stop().await;
     })
     .await;

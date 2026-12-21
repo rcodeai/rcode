@@ -296,10 +296,10 @@ fn fallback_command_descriptions_render_in_completion_popup() {
         ("ls {--all|[<provider>]}", "List providers or browse their models"),
         ("refresh [<provider>]", "Refresh the model catalog"),
         (
-            "fallbacks {clear|<provider/model:level,...>}",
-            "Set or clear fallback models",
+            "fallbacks {clear|reset|<provider/model:level,...>}",
+            "Set, clear, or reset fallback models",
         ),
-        ("reset", "Restore the default model and fallbacks"),
+        ("reset", "Copy the current default model and fallbacks"),
     ] {
         assert!(
             model_actions.contains(&format!("{action} — {description}")),
@@ -315,7 +315,7 @@ fn fallback_command_descriptions_render_in_completion_popup() {
     surface.model.input = "/model fallbacks cl".to_string();
     surface.model.cursor = surface.model.input.chars().count();
     let clear_fallbacks = rendered(&draw_rows(&mut surface));
-    assert!(clear_fallbacks.contains("clear — Clear fallback model overrides"));
+    assert!(clear_fallbacks.contains("clear — Clear fallback models to an empty list"));
 
     surface.model.input = "/thinking ".to_string();
     surface.model.cursor = surface.model.input.chars().count();
@@ -3110,6 +3110,218 @@ async fn cli_api_10_reference_detail_hides_body_and_follows_selected_child() {
         Some(InputEvent::ToolFollowChild {
             child_agent_id: rcode_protocol::AgentId::new("child-two"),
         })
+    );
+}
+
+#[tokio::test]
+async fn cli_api_10_failed_reference_live_terminal_without_start_renders_once_collapsed() {
+    let mut config = CliConfig::default();
+    config.show_tool_output = false;
+    let (mut surface, _) = test_surface(&config, 120, 24);
+    let session_id = rcode_protocol::SessionId::new("failed-reference-live-session");
+    let mut presentation = tool_presentation(
+        "exec-failed-reference-live",
+        "Resume subagent",
+        ToolPresentationMode::Reference,
+        ToolPresentationStatus::Failed,
+        "configuration error: subagent is not registered",
+        Vec::new(),
+        None,
+    );
+    presentation.session_id = session_id.clone();
+    presentation.agent_id = rcode_protocol::AgentId::new(format!(
+        "{}.agent-0",
+        session_id.0
+    ));
+    presentation.name = "resume_subagent".to_string();
+    presentation.duration_ms = Some(34);
+    surface.model.focus_session(Some(&session_id));
+
+    surface
+        .write_tool_presentation(Some(&session_id), &presentation, false)
+        .await
+        .expect("failed reference terminal writes");
+    let frame = rendered(&draw_rows(&mut surface));
+    let reason = "configuration error: subagent is not registered";
+    assert!(frame.contains("Resume subagent"), "{frame}");
+    assert!(frame.contains("failed"), "{frame}");
+    assert!(frame.contains(reason), "{frame}");
+    assert_eq!(frame.matches(reason).count(), 1, "{frame}");
+    assert!(frame.contains("0.034 s"), "{frame}");
+}
+
+#[tokio::test]
+async fn cli_api_10_failed_reference_replay_renders_header_reason_once() {
+    let config = CliConfig::default();
+    let (mut surface, _) = test_surface(&config, 120, 60);
+    let session_id = rcode_protocol::SessionId::new("failed-reference-replay-session");
+    let agent_id = rcode_protocol::AgentId::new(format!("{}.agent-0", session_id.0));
+    let turn_id = rcode_protocol::TurnId::new("failed-reference-replay-turn");
+    let call_id = "call-failed-reference-replay";
+    let reason = "configuration error: subagent is not registered";
+    let stored_error = format!("{reason} {}RAW-BODY-TAIL", "x".repeat(6000));
+
+    let mut presentation = tool_presentation(
+        "exec-failed-reference-replay",
+        "Resume subagent",
+        ToolPresentationMode::Reference,
+        ToolPresentationStatus::Failed,
+        "failed",
+        Vec::new(),
+        None,
+    );
+    presentation.session_id = session_id.clone();
+    presentation.agent_id = agent_id.clone();
+    presentation.turn_id = turn_id.clone();
+    presentation.call_id = call_id.to_string();
+    presentation.name = "resume_subagent".to_string();
+    presentation.duration_ms = Some(34);
+    presentation.revision = 1;
+
+    let mut tool_message = rcode_protocol::DialogMessage {
+        role: rcode_protocol::Role::Tool,
+        content: stored_error.clone(),
+        tool_calls: Vec::new(),
+        tool_call_id: Some(call_id.to_string()),
+        timestamp_ms: 3,
+        extra: serde_json::Map::new(),
+    };
+    tool_message.extra.insert(
+        rcode_protocol::TOOL_RESULT_IS_ERROR_KEY.to_string(),
+        serde_json::Value::Bool(true),
+    );
+    presentation.write_metadata(&mut tool_message);
+    let assistant = rcode_protocol::DialogMessage::assistant(
+        "",
+        vec![rcode_protocol::ToolCallRequest {
+            id: call_id.to_string(),
+            name: "resume_subagent".to_string(),
+            arguments: serde_json::Map::new(),
+        }],
+        2,
+    );
+    let replay = rcode_protocol::SessionReplay {
+        root_messages: vec![
+            rcode_protocol::DialogMessage::user("resume the child", 1),
+            assistant,
+            tool_message,
+        ],
+        child_replies: Vec::new(),
+        root_retries: Vec::new(),
+        tool_results: std::collections::BTreeMap::new(),
+    };
+    surface.model.focus_session(Some(&session_id));
+    surface.model.seed_session_replay(&session_id, replay);
+
+    let frame = rendered(&draw_rows(&mut surface));
+    assert!(frame.contains("✗ Resume subagent"), "{frame}");
+    assert!(frame.contains("failed"), "{frame}");
+    assert!(frame.contains(reason), "{frame}");
+    assert_eq!(frame.matches(reason).count(), 1, "{frame}");
+    assert!(frame.contains("0.034 s"), "{frame}");
+    assert!(
+        !frame.contains("RAW-BODY-TAIL"),
+        "full stored error must not enter the transcript frame: {frame}"
+    );
+
+    let mut collapsed_config = config.clone();
+    collapsed_config.show_tool_output = false;
+    let _ = surface.model.set_config(
+        &collapsed_config,
+        &crate::config::SharedFrontendTemplates::default(),
+        false,
+    );
+    let collapsed_frame = rendered(&draw_rows(&mut surface));
+    assert!(collapsed_frame.contains(reason), "{collapsed_frame}");
+    assert_eq!(collapsed_frame.matches(reason).count(), 1, "{collapsed_frame}");
+    assert!(!collapsed_frame.contains("RAW-BODY-TAIL"), "{collapsed_frame}");
+}
+
+#[tokio::test]
+async fn cli_api_10_failed_reference_detail_shows_error_and_links_even_when_collapsed() {
+    let config = CliConfig::default();
+    let (mut surface, _) = test_surface(&config, 120, 24);
+    let reason = "configuration error: subagent is not registered";
+    let stored_error = format!("{reason}\nstored failure detail line");
+
+    let mut with_link = tool_presentation(
+        "exec-failed-reference-detail",
+        "Resume subagent",
+        ToolPresentationMode::Reference,
+        ToolPresentationStatus::Failed,
+        reason,
+        vec![rcode_protocol::ToolReference::Subagent {
+            child_agent_id: rcode_protocol::AgentId::new("child-one"),
+        }],
+        Some(stored_error.as_str()),
+    );
+    with_link.name = "resume_subagent".to_string();
+    with_link.duration_ms = Some(34);
+    surface
+        .show_tool_detail(&rcode_protocol::ToolPresentationDetail {
+            presentation: with_link,
+            next_offset: None,
+        })
+        .await
+        .expect("opens failed reference detail");
+    let expanded = rendered(&draw_rows(&mut surface));
+    assert!(expanded.contains("✗ Resume subagent"), "{expanded}");
+    assert!(expanded.contains(reason), "{expanded}");
+    assert!(expanded.contains("references:"), "{expanded}");
+    assert!(expanded.contains("child child-one"), "{expanded}");
+    assert!(expanded.contains("content:"), "{expanded}");
+    assert!(expanded.contains("stored failure detail line"), "{expanded}");
+
+    assert_eq!(
+        process_inputs_again(&mut surface, vec![key(KeyCode::Char(' '), KeyModifiers::NONE)]).await,
+        None
+    );
+    let collapsed = rendered(&draw_rows(&mut surface));
+    assert!(collapsed.contains("collapsed"), "{collapsed}");
+    assert!(collapsed.contains("✗ Resume subagent"), "{collapsed}");
+    assert!(collapsed.contains(reason), "{collapsed}");
+    assert!(
+        !collapsed.contains("stored failure detail line"),
+        "{collapsed}"
+    );
+
+    let mut without_links = tool_presentation(
+        "exec-failed-reference-nolinks",
+        "Resume subagent",
+        ToolPresentationMode::Reference,
+        ToolPresentationStatus::Failed,
+        reason,
+        Vec::new(),
+        Some(stored_error.as_str()),
+    );
+    without_links.name = "resume_subagent".to_string();
+    without_links.duration_ms = Some(34);
+    surface
+        .show_tool_detail(&rcode_protocol::ToolPresentationDetail {
+            presentation: without_links,
+            next_offset: None,
+        })
+        .await
+        .expect("opens failed reference detail without links");
+    let frame = rendered(&draw_rows(&mut surface));
+    assert!(frame.contains("✗ Resume subagent"), "{frame}");
+    assert!(frame.contains(reason), "{frame}");
+    assert!(frame.contains("references:"), "{frame}");
+    assert!(frame.contains("(no child references)"), "{frame}");
+    assert!(frame.contains("content:"), "{frame}");
+    assert!(frame.contains("stored failure detail line"), "{frame}");
+
+    assert_eq!(
+        process_inputs_again(&mut surface, vec![key(KeyCode::Char(' '), KeyModifiers::NONE)]).await,
+        None
+    );
+    let no_links_collapsed = rendered(&draw_rows(&mut surface));
+    assert!(no_links_collapsed.contains("collapsed"), "{no_links_collapsed}");
+    assert!(no_links_collapsed.contains("✗ Resume subagent"), "{no_links_collapsed}");
+    assert!(no_links_collapsed.contains(reason), "{no_links_collapsed}");
+    assert!(
+        !no_links_collapsed.contains("stored failure detail line"),
+        "{no_links_collapsed}"
     );
 }
 

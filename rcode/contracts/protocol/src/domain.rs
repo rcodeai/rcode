@@ -35,6 +35,18 @@ impl AgentId {
     }
 }
 
+/// Deterministic root agent identity derived from a session ID (`PROTO-API-01`).
+pub(crate) fn root_agent_id(session_id: &SessionId) -> AgentId {
+    AgentId::new(format!("{}.agent-0", session_id.0))
+}
+
+/// Returns whether the context is the session's root agent identity (`depth` 0, no parent).
+pub(crate) fn is_root_agent_context(context: &AgentContextState) -> bool {
+    context.parent_agent_id.is_none()
+        && context.depth == 0
+        && context.agent_id == root_agent_id(&context.session_id)
+}
+
 /// Strongly typed turn identifier.
 ///
 /// Spec: PROTO-API-01
@@ -747,7 +759,8 @@ impl SessionModelConfig {
         Ok(Self { primary, fallbacks })
     }
 
-    /// Writes this model configuration into session metadata, removing absent selections.
+    /// Writes this model configuration into session metadata, removing an absent primary and
+    /// storing the fallback list (including a present empty string) under its reserved key.
     pub fn apply_to_metadata(&self, metadata: &mut BTreeMap<String, String>) {
         if let Some(primary) = &self.primary {
             metadata.insert(session_metadata_keys::MODEL.to_string(), primary.to_string());
@@ -755,14 +768,10 @@ impl SessionModelConfig {
             metadata.remove(session_metadata_keys::MODEL);
         }
 
-        if self.fallbacks.is_empty() {
-            metadata.remove(session_metadata_keys::MODEL_FALLBACKS);
-        } else {
-            metadata.insert(
-                session_metadata_keys::MODEL_FALLBACKS.to_string(),
-                ModelSpec::format_list(&self.fallbacks),
-            );
-        }
+        metadata.insert(
+            session_metadata_keys::MODEL_FALLBACKS.to_string(),
+            ModelSpec::format_list(&self.fallbacks),
+        );
     }
 }
 

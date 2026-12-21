@@ -37,8 +37,8 @@ pub use error::{CoreError, CoreResult};
 pub use events::{EventBus, EventReceiver, ScopeFilter};
 pub use hooks::HookRegistry;
 pub use keys::{
-    BoxFuture, DeliveryMode, EventEnvelope, EventTopic, HookErrorPolicy, HookKey, HookOutcome,
-    StateKey,
+    BoxFuture, DeliveryMode, EventEnvelope, EventOwner, EventTopic, HookErrorPolicy, HookKey,
+    HookOutcome, StateKey,
 };
 pub use scope::{Scope, ScopeId};
 pub use sources::{PreparedSources, SourceContext, SourceInputs, SourcePass};

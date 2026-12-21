@@ -68,6 +68,8 @@ The optional `allowed_tools` value is a list of tool names such as `["read_file"
 
 A resume call is valid only when the caller directly owns the child in the current session and the child is registered with a matching role and context mode. Unknown, unowned, or unavailable children are rejected without reading their history or changing recency.
 
+A lookup miss reports the supplied ID and current-session lookup scope, advising the model to copy the exact full ID returned by `spawn_subagent` and retry with the task, never guessing another target. Busy children advise waiting; completed requests advise a new nonempty `task` to continue; other retry barriers state the reason and a safe next step without promising automatic replay.
+
 - A supplied nonblank `task` continues the existing conversation and appends that task once, even when the child's previous turn completed.
 - Omitting `task` requests the same input-free safe retry contract as root retry. Only the latest proven interrupted request at a committed model boundary with remaining budget is eligible; a settled model-request timeout or failure may qualify, but a timeout is not proof by itself when model or tool effects remain in flight or unproven.
 - The following cases are rejected before dispatch, hook execution, or recency changes:

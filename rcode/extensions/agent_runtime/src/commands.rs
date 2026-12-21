@@ -198,7 +198,7 @@ fn model_patch(
                     fallbacks: ModelFieldPatch::Clear,
                 },
                 format!(
-                    "reset model overrides for session {}; inheriting global agent_runtime defaults",
+                    "reset model overrides for session {}; copied current defaults",
                     session_id.0
                 ),
             )),
@@ -206,31 +206,42 @@ fn model_patch(
                 let Some(raw_fallbacks) = argument_value(invocation, "fallback_specs") else {
                     return Err(command_output(spec.usage(), true));
                 };
-                if raw_fallbacks == "clear" {
-                    Ok((
+                match raw_fallbacks {
+                    "clear" => Ok((
+                        SessionModelPatch {
+                            primary: ModelFieldPatch::Preserve,
+                            fallbacks: ModelFieldPatch::Set(Vec::new()),
+                        },
+                        format!("cleared model fallbacks for session {}", session_id.0),
+                    )),
+                    "reset" => Ok((
                         SessionModelPatch {
                             primary: ModelFieldPatch::Preserve,
                             fallbacks: ModelFieldPatch::Clear,
                         },
-                        format!("cleared model fallbacks for session {}", session_id.0),
-                    ))
-                } else {
-                    let fallback_specs = match ModelSpec::parse_list(raw_fallbacks) {
-                        Ok(specs) => specs,
-                        Err(error) => {
-                            return Err(command_output(
-                                format!("invalid model specification: {error}"),
-                                true,
-                            ));
-                        }
-                    };
-                    Ok((
-                        SessionModelPatch {
-                            primary: ModelFieldPatch::Preserve,
-                            fallbacks: ModelFieldPatch::Set(fallback_specs),
-                        },
-                        format!("updated model fallbacks for session {}", session_id.0),
-                    ))
+                        format!(
+                            "reset model fallbacks for session {}; copied current defaults",
+                            session_id.0
+                        ),
+                    )),
+                    _ => {
+                        let fallback_specs = match ModelSpec::parse_list(raw_fallbacks) {
+                            Ok(specs) => specs,
+                            Err(error) => {
+                                return Err(command_output(
+                                    format!("invalid model specification: {error}"),
+                                    true,
+                                ));
+                            }
+                        };
+                        Ok((
+                            SessionModelPatch {
+                                primary: ModelFieldPatch::Preserve,
+                                fallbacks: ModelFieldPatch::Set(fallback_specs),
+                            },
+                            format!("updated model fallbacks for session {}", session_id.0),
+                        ))
+                    }
                 }
             }
             _ => Err(command_output(spec.usage(), true)),
@@ -272,11 +283,7 @@ fn model_patch(
                     }
                 }
             }
-            let fallbacks = if fallback_specs.is_empty() {
-                ModelFieldPatch::Clear
-            } else {
-                ModelFieldPatch::Set(fallback_specs)
-            };
+            let fallbacks = ModelFieldPatch::Set(fallback_specs);
             Ok((
                 SessionModelPatch {
                     primary: ModelFieldPatch::Set(primary),
@@ -579,20 +586,20 @@ impl SharedCommand for ModelCommand {
 fn model_info(spec: &CommandSpec, session: &SessionMeta) -> String {
     let model = session.metadata.get(session_metadata_keys::MODEL);
     let fallbacks = session.metadata.get(session_metadata_keys::MODEL_FALLBACKS);
-    let usage = spec.usage();
-    match (model, fallbacks) {
-        (None, None) => format!(
-            "session {} inherits global agent_runtime defaults\n{usage}",
-            session.session_id.0
-        ),
-        (model, fallbacks) => format!(
-            "session {} model override: {}\nsession {} model_fallbacks override: {}\n{usage}",
-            session.session_id.0,
-            model.map_or("inherited from global agent_runtime defaults", String::as_str),
-            session.session_id.0,
-            fallbacks.map_or("inherited from global agent_runtime defaults", String::as_str),
-        ),
-    }
+    let model_label = model.map_or("(unset)", String::as_str);
+    let fallbacks_label = match fallbacks.map(String::as_str) {
+        Some("") => "(empty)",
+        Some(value) => value,
+        None => "(unset)",
+    };
+    format!(
+        "session {} model: {}\nsession {} model_fallbacks: {}\nusage: {}",
+        session.session_id.0,
+        model_label,
+        session.session_id.0,
+        fallbacks_label,
+        spec.usage()
+    )
 }
 
 /// Parsed `/inject` action shape after strict Protocol grammar parsing.
