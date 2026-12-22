@@ -24,7 +24,7 @@ Extensions are linked at compile time; discovery uses neither `dlopen` nor a scr
 | `rcode-config-command` | [`rcode/extensions/config_command/`](https://github.com/rcodeai/rcode/tree/main/rcode/extensions/config_command/) | Optional shared caller-bound `/config` command, independent of Loader and frontend implementations | `/config` |
 | `rcode-session-store` | [`rcode/extensions/session_store/`](https://github.com/rcodeai/rcode/tree/main/rcode/extensions/session_store/) | Session and history persistence: `memory` and append-only `jsonl` with a multi-process lease | — |
 | `rcode-llm-providers` | [`rcode/extensions/llm_providers/`](https://github.com/rcodeai/rcode/tree/main/rcode/extensions/llm_providers/) | Provider streaming and tool-calling adapters for OpenAI Responses, Anthropic Messages, OpenAI-compatible Chat Completions (including opt-in DeepSeek/Kimi Chat dialects), and DeepSeek Responses | `openai`, `anthropic`, `openai_compat`, `deepseek_responses` |
-| `rcode-tool-runtime` | [`rcode/extensions/tool_runtime/`](https://github.com/rcodeai/rcode/tree/main/rcode/extensions/tool_runtime/) | Tool registry, schema validation, workspace policy, and parallel batches | `read_file`, `write_file`, `execute_command`, `spawn_subagent` |
+| `rcode-tool-runtime` | [`rcode/extensions/tool_runtime/`](https://github.com/rcodeai/rcode/tree/main/rcode/extensions/tool_runtime/) | Tool registry, schema validation, workspace policy, parallel batches, and background task controls | `read_file`, `write_file`, `execute_command`, `spawn_subagent`, `bgtask_list`, `bgtask_get`, `bgtask_stop`, `bgtask_wait` |
 | `rcode-config-loader` | [`rcode/extensions/config_loader/`](https://github.com/rcodeai/rcode/tree/main/rcode/extensions/config_loader/) | Layered defaults, TOML, `RCODE__*`, and owner-scoped extension overrides; file watch, `SIGHUP`, and programmatic atomic reload | — |
 | `rcode-frontend-cli` | [`rcode/extensions/frontend_cli/`](https://github.com/rcodeai/rcode/tree/main/rcode/extensions/frontend_cli/) | Multi-session interactive CLI with streaming output, slash commands, turn cancellation, and opt-in `tui` | — |
 | `rcode-frontend-daemon` | [`rcode/extensions/frontend_daemon/`](https://github.com/rcodeai/rcode/tree/main/rcode/extensions/frontend_daemon/) | Headless JSON-RPC 2.0 / NDJSON server over loopback TCP, stdio, or Unix socket, plus scheduled triggers | — |
@@ -295,6 +295,12 @@ Publish `topics::STATUS_BAR_UPDATED` when a value changes: set `session_id` and 
 
 See [shared frontend templates and daemon projections](/configuration/frontend#tui-providers-daemon-status-apis-and-prompt-distinction) and [daemon status RPC](/presets/daemon#methods).
 
+## Tool definitions and schema projection
+
+Every exposed tool receives the reserved optional `bgtask` object in its provider schema, including built-ins, management tools, subagent bridges, and user-extension tools. Generated schemas and raw JSON Schema overrides are projected consistently, preserving non-framework constraints; every tool-capable provider dialect receives the same projection. Framework values are stripped before original validation, hooks, and execution, and only the executor interprets them.
+
+A definition must not declare or require `bgtask` as a parameter or schema property. An executable raw schema is accepted only when adding optional `bgtask` leaves every otherwise valid argument map valid; registration and dynamic resampling reject unsafe schemas with a diagnostic naming the offending keyword and location. Compatible local references and per-property constraints remain supported.
+
 ## Tool presentation providers
 
 Tools control only display hints and display projections for their invocations; they never change canonical results, hooks, model input, or feedback. `Tool::presentation(&self, call)` returns `ToolPresentationHints { mode, title?, summary? }`, defaulting to the generic `collapsible` mode with no live body.
@@ -321,17 +327,19 @@ Optionally return a stable nonempty `Tool::display_id(&self)` to verify replay o
 
 Missing or ambiguous provenance, unknown outcomes, unavailable providers, or empty callbacks produce no frame; a valid `outcome_unknown` suppresses only its own frame. Malformed private fields must not disable reference redaction. Legacy tool messages without valid presentation metadata project as generic `collapsible` rows without inferring presentation from result text.
 
+Background task reports use the same verified result callback and display metadata rules with the original invocation's true result. A transferred call's acknowledgement row is `backgrounded` and never receives the final body or callback.
+
 Built-in `execute_command` declares `stream`, pushes a bounded `tool` preview, and renders canonical output as literal Markdown through a backtick fence longer than any run in the output. Subagent spawn and resume tools declare `reference` links to their child IDs; a running reference may show one latest visible child preview without exposing bridge bodies.
 
 See [CLI frontend configuration](/configuration/frontend-cli#tool-presentation) for renderer rules and [daemon tool presentation RPC](/presets/daemon#tool-presentation) for wire fields, reads, and client clipping behavior.
 
 ## Turn injection and append receipts
 
-`SessionLease::append_message_with_receipt(&self, agent_id, message) -> CoreResult<MessageAppendReceipt>` performs the same serialized commit and retention as `append_message`. `MessageAppendReceipt.removed_positions` is a sorted, unique list of zero-based removals from the pre-append history plus the appended entry. The default delegates once to `append_message` and reports no removals; pruning stores must override it. Never infer success after an ambiguous write.
+`SessionLease::append_message_with_receipt(&self, agent_id, message) -> CoreResult<MessageAppendReceipt>` performs the same serialized commit as `append_message`. `MessageAppendReceipt.removed_positions` is a sorted, unique list of zero-based removals from the pre-append history plus the appended entry. The default delegates once to `append_message` and reports no removals; stores that remove history messages must override it and report exact removals. The official memory and JSONL stores preserve complete history and report no removals. Never infer success after an ambiguous write.
 
 A committed live-injected message keeps its requested role and carries `extra.turn_injection = {"id": <string>, "source_id": <string>}`. This reserved marker is canonical provenance, not model content, and must not be serialized to a provider wire. Provider-facing copies may add the internal projection key, which is never persisted or sent on any wire.
 
-Runtime injection writes retain the append receipt with the lease-owned write even when the waiter drops. Reconciliation applies each received removal position, in order, to the exact pre-append history plus the injected message. Reject invalid, duplicate, unsorted, or out-of-range positions, ambiguous outcomes, and unexplained drift; do not infer retention from another extension's configuration or bypass tool-history validation.
+Runtime injection writes retain the append receipt with the lease-owned write even when the waiter drops. Reconciliation applies each received removal position, in order, to the exact pre-append history plus the injected message. Reject invalid, duplicate, unsorted, or out-of-range positions, ambiguous outcomes, and unexplained drift; do not infer removals from another extension's configuration or bypass tool-history validation.
 
 ## Shared slash commands
 

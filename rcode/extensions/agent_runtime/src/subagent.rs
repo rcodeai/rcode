@@ -9,8 +9,8 @@
 use crate::execution_metrics::{ExecutionMetrics, EXECUTION_METRICS};
 use crate::lease::SESSION_LEASE;
 use crate::prompt_cache::PromptCacheExecution;
-use crate::recovery::{self, ChildLaunchParams, LoadedChildRecovery};
-use crate::runtime::{RuntimeCore, RuntimeServiceBinding};
+use crate::recovery::{self, ChildLaunchParams, LoadedChildRecovery, RecoveryExecution};
+use crate::runtime::{QuotaPermit, RuntimeCore, RuntimeServiceBinding, SessionHandle};
 use crate::settlement::{
     current_batch_call_ids, install_execution_state, SettlementRegistry,
 };
@@ -23,14 +23,15 @@ use rcode_protocol::keys;
 use rcode_protocol::topics;
 use rcode_protocol::{
     validate_tool_history, ActivityStatus, AgentContextState, AgentId, AgentLaunchKind,
-    AgentMailbox, AgentRetryBlockReason, ChildConversation, ChildDisplayEvent, ContextMode,
-    DialogMessage, ModelSpec,
-    OperationId, OperationMessage, OperationSource, SessionId, SessionModelConfig,
-    SubagentCompletedEvent, SubagentResult, SubagentResultHookPayload, SubagentRoleInfo,
-    SubagentResume, SubagentSpawnHookPayload, SubagentSpawner, SubagentSpec, ToolFeedback,
-    ToolPresentationHandle, ToolPresentationHints, ToolPresentationStatus, ToolRegistry,
-    TurnCompletionStatus, TurnId, TurnMetricsRecord, TurnMetricsView, TurnState, WorkspacePolicy,
+    AgentMailbox, AgentMailboxSnapshot, AgentRecovery, AgentRetryBlockReason, ChildConversation,
+    ChildDisplayEvent, ContextMode, DialogMessage, ModelSpec, OperationId, OperationMessage,
+    OperationSource, SessionId, SessionModelConfig, SubagentCompletedEvent, SubagentResult,
+    SubagentResultHookPayload, SubagentRoleInfo, SubagentResume, SubagentSpawnHookPayload,
+    SubagentSpawner, SubagentSpec, ToolFeedback, ToolPresentationHandle, ToolPresentationHints,
+    ToolPresentationStatus, ToolRegistry, TurnCompletionStatus, TurnId, TurnMetricsRecord,
+    TurnMetricsView, TurnState, WorkspacePolicy,
 };
+use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -329,9 +330,11 @@ impl RuntimeCore {
 impl RuntimeCore {
     /// Binds a tool-supplied launch handle to the currently active registered invocation.
     ///
-    /// The handle must share identity with a live registered handle, belong to the active tool
-    /// batch, and exactly match the calling scope's session, agent, turn, rootness, and inherited
-    /// launcher linkage. This rejects forged or foreign handles before any child side effects.
+    /// A foreground handle must share identity with a live registered handle, belong to the
+    /// active tool batch, and exactly match the calling scope's session, agent, turn, rootness,
+    /// and inherited launcher linkage. A transferred handle is accepted only through the owning
+    /// background task's exact trusted handoff, including sealed or retired originals. This
+    /// rejects forged or foreign handles before any child side effects.
     fn validate_presented_launch(
         &self,
         parent_scope: &Scope,
@@ -346,18 +349,9 @@ impl RuntimeCore {
                     "presented subagent launch requires the active turn state".to_string(),
                 )
             })?;
-        let active = session
-            .tool_presentations
-            .active_handle(&candidate)
-            .ok_or_else(|| {
-                CoreError::Config(
-                    "presented subagent launch handle is not an active invocation".to_string(),
-                )
-            })?;
-        let snapshot = active.snapshot();
+        let snapshot = candidate.snapshot();
         let expected_parent = crate::tool_presentation::parent_tool_execution_id(parent_scope)?;
-        if snapshot.status != ToolPresentationStatus::Running
-            || snapshot.execution_id.is_empty()
+        if snapshot.execution_id.is_empty()
             || snapshot.session_id != session.session_id
             || snapshot.session_id != parent.session_id
             || snapshot.session_id != turn_state.session_id
@@ -372,18 +366,47 @@ impl RuntimeCore {
                     .to_string(),
             ));
         }
-        let call_ids = current_batch_call_ids(parent_scope, &parent.agent_id).ok_or_else(|| {
-            CoreError::Config(
-                "presented subagent launch requires an active tool batch".to_string(),
-            )
-        })?;
-        if !call_ids.iter().any(|call_id| call_id == &snapshot.call_id) {
+        let active = if snapshot.status == ToolPresentationStatus::Running {
+            session.tool_presentations.active_handle(&candidate)
+        } else {
+            None
+        };
+        let active_batch = if active.is_some() {
+            current_batch_call_ids(parent_scope, &parent.agent_id)
+        } else {
+            None
+        };
+        if let (Some(active), Some(call_ids)) = (active.as_ref(), active_batch.as_ref()) {
+            if call_ids.iter().any(|call_id| call_id == &snapshot.call_id) {
+                return Ok(active.clone());
+            }
+        }
+        // Transferred work may start before the original acknowledgement row is sealed, after it
+        // is sealed, or after its handle was retired from the live registry. Accept it only
+        // through the exact trusted handoff registered by the owning background task (owner
+        // handle, admission scope, task binding, origin and session/execution identity); never
+        // write through a sealed original.
+        if session
+            .background
+            .authorize_transferred_presentation(parent_scope, &parent.agent_id, &candidate)
+            .is_some()
+        {
+            return Ok(candidate);
+        }
+        if active.is_some() {
+            if active_batch.is_none() {
+                return Err(CoreError::Config(
+                    "presented subagent launch requires an active tool batch".to_string(),
+                ));
+            }
             return Err(CoreError::Config(
                 "presented subagent launch handle does not belong to the active tool batch"
                     .to_string(),
             ));
         }
-        Ok(active)
+        Err(CoreError::Config(
+            "presented subagent launch handle is not an active invocation".to_string(),
+        ))
     }
 
     async fn spawn_subagent(
@@ -491,8 +514,8 @@ impl RuntimeCore {
             });
         }
 
-        let child_agent_id = AgentId::new(format!("agent-{}", Uuid::new_v4()));
-        let claim = ChildExecutionClaim::acquire(&session, child_agent_id.clone())?;
+        let (child_agent_id, claim) =
+            claim_fresh_child_agent_id(&session, &lease, &parent.agent_id).await?;
         // Persist the trusted launch kind before any hook can observe or mutate the request.
         recovery::reserve_child_launch(
             &lease,
@@ -655,7 +678,7 @@ impl RuntimeCore {
             child_context,
             child_policy,
             child_mailbox,
-            task: Some(spec.task),
+            input: ChildRunInput::Task(spec.task),
             candidates,
             max_iterations,
             temperature,
@@ -673,6 +696,10 @@ impl RuntimeCore {
             fresh_params: Some(params),
             limits: recovery::EffectiveExecutionLimits::from_config(&config),
             config,
+            prepared_recovery: None,
+            restored_execution_metrics: None,
+            turn_id: None,
+            preacquired_permit: None,
         };
         self.run_child(parent_scope, &parent, &session, &lease, claim, request)
             .await
@@ -969,7 +996,10 @@ impl RuntimeCore {
             child_policy,
             child_mailbox,
             limits: recovery::EffectiveExecutionLimits::from_settings(&record.settings),
-            task: resume.task,
+            input: match resume.task {
+                Some(task) => ChildRunInput::Task(task),
+                None => ChildRunInput::Retry,
+            },
             candidates: params.candidates,
             max_iterations: params.max_iterations,
             temperature: params.temperature,
@@ -989,6 +1019,10 @@ impl RuntimeCore {
             retained_history: Some(retained_history),
             fresh_params: None,
             config,
+            prepared_recovery: None,
+            restored_execution_metrics: None,
+            turn_id: None,
+            preacquired_permit: None,
         };
         self.run_child(parent_scope, &parent, &session, &lease, claim, request)
             .await
@@ -1003,13 +1037,36 @@ impl RuntimeCore {
         claim: ChildExecutionClaim<'_>,
         request: ChildRunRequest,
     ) -> CoreResult<SubagentResult> {
+        let settled_agent_id = request.child_agent_id.clone();
+        let result = self
+            .run_child_inner(parent_scope, parent, session, lease, claim, request)
+            .await;
+        // The execution claim is dropped before notifying the wake scheduler so pending reports
+        // can be reconsidered once the child is idle.
+        let runtime = self.this();
+        // Any permit held by this execution has been released by now (including preacquired
+        // continuation permits); re-evaluate child wakes that were deferred on quota.
+        crate::injection_wake::reconsider_pending_children(&runtime, session).await;
+        crate::injection_wake::owner_settled(&runtime, session, &settled_agent_id).await;
+        result
+    }
+
+    async fn run_child_inner(
+        &self,
+        parent_scope: &Scope,
+        parent: &AgentContextState,
+        session: &Arc<crate::runtime::SessionHandle>,
+        lease: &Arc<dyn rcode_protocol::SessionLease>,
+        claim: ChildExecutionClaim<'_>,
+        request: ChildRunRequest,
+    ) -> CoreResult<SubagentResult> {
         let ChildRunRequest {
             child_agent_id,
             child_depth,
             child_context,
             child_policy,
             child_mailbox,
-            task,
+            input,
             candidates,
             max_iterations,
             temperature,
@@ -1027,7 +1084,13 @@ impl RuntimeCore {
             fresh_params,
             limits,
             config,
+            prepared_recovery,
+            restored_execution_metrics,
+            turn_id,
+            preacquired_permit,
         } = request;
+        let report_continuation = input.is_report_continuation();
+        let task_text = input.task();
         self.hydrate_restored_session_with_lease(session, lease)
             .await?;
         let Some(initial_candidate) = candidates.first() else {
@@ -1038,12 +1101,13 @@ impl RuntimeCore {
         let initial_provider = initial_candidate.provider.clone();
         let initial_model = initial_candidate.model.clone();
 
-        let turn_id = TurnId::new(format!("turn-{}", Uuid::new_v4()));
+        let turn_id =
+            turn_id.unwrap_or_else(|| TurnId::new(format!("turn-{}", Uuid::new_v4())));
         let registry = parent_scope.service::<ToolRegistry>();
         let display_guard = session.child_displays.begin(
             &session.session_id,
             child_agent_id.clone(),
-            task.as_deref().map(task_summary),
+            task_text.map(task_summary),
             turn_id.clone(),
             None,
             retained_history.as_deref().unwrap_or(&[]),
@@ -1052,31 +1116,34 @@ impl RuntimeCore {
         );
         if let Some(candidate) = presentation.as_ref() {
             // Bind only the exact active validated launch handle matching the child launch
-            // identity; the handle retains all preview authority.
-            if let Some(active) = session.tool_presentations.active_handle(candidate) {
-                let snapshot = active.snapshot();
-                let expected_parent =
-                    crate::tool_presentation::parent_tool_execution_id(parent_scope)
+            // identity; the handle retains all preview authority. A transferred launch may carry
+            // a sealed/backgrounded original whose preview is already closed, so never write to it.
+            if candidate.snapshot().status == ToolPresentationStatus::Running {
+                if let Some(active) = session.tool_presentations.active_handle(candidate) {
+                    let snapshot = active.snapshot();
+                    let expected_parent =
+                        crate::tool_presentation::parent_tool_execution_id(parent_scope)
+                            .ok()
+                            .flatten();
+                    let turn_state = parent_scope
+                        .get_inherited(&keys::TURN_STATE)
                         .ok()
                         .flatten();
-                let turn_state = parent_scope
-                    .get_inherited(&keys::TURN_STATE)
-                    .ok()
-                    .flatten();
-                let valid = snapshot.status == ToolPresentationStatus::Running
-                    && !snapshot.execution_id.is_empty()
-                    && snapshot.session_id == session.session_id
-                    && snapshot.session_id == parent.session_id
-                    && snapshot.agent_id == parent.agent_id
-                    && snapshot.is_root == (parent.depth == 0)
-                    && snapshot.parent_execution_id == expected_parent
-                    && turn_state.as_ref().is_some_and(|state| {
-                        snapshot.session_id == state.session_id
-                            && snapshot.agent_id == state.agent_id
-                            && snapshot.turn_id == state.turn_id
-                    });
-                if valid {
-                    display_guard.bind_preview(active);
+                    let valid = snapshot.status == ToolPresentationStatus::Running
+                        && !snapshot.execution_id.is_empty()
+                        && snapshot.session_id == session.session_id
+                        && snapshot.session_id == parent.session_id
+                        && snapshot.agent_id == parent.agent_id
+                        && snapshot.is_root == (parent.depth == 0)
+                        && snapshot.parent_execution_id == expected_parent
+                        && turn_state.as_ref().is_some_and(|state| {
+                            snapshot.session_id == state.session_id
+                                && snapshot.agent_id == state.agent_id
+                                && snapshot.turn_id == state.turn_id
+                        });
+                    if valid {
+                        display_guard.bind_preview(active);
+                    }
                 }
             }
         }
@@ -1091,41 +1158,12 @@ impl RuntimeCore {
             })?;
         settlement.settle_agent(&child_agent_id, &self.root).await?;
 
-        // One shared per-session permit pool (`AGT-API-05`, `AGT-ACC-03`, `AGT-DEC-03`).
-        // A main-agent spawn waits without holding a permit; a nested spawn must never wait while
-        // its parent holds one, so it fails fast when the session quota is saturated.
         if parent_scope.cancellation().is_cancelled() {
             return Err(CoreError::Cancelled);
         }
-        let permit = if parent.depth == 0 {
-            let mut wakeup = session.quota.subscribe();
-            loop {
-                if let Some(permit) = session.quota.try_acquire() {
-                    if parent_scope.cancellation().is_cancelled() {
-                        drop(permit);
-                        return Err(CoreError::Cancelled);
-                    }
-                    break permit;
-                }
-                tokio::select! {
-                    biased;
-                    _ = parent_scope.cancellation().cancelled() => {
-                        return Err(CoreError::Cancelled)
-                    }
-                    changed = wakeup.changed() => {
-                        match changed {
-                            Ok(()) => {}
-                            Err(_) => return Err(CoreError::Cancelled),
-                        }
-                    }
-                }
-            }
-        } else {
-            let limit = session.quota.limit();
-            session.quota.try_acquire().ok_or_else(|| CoreError::LimitExceeded {
-                resource: "concurrent_subagents".to_string(),
-                limit,
-            })?
+        let permit = match preacquired_permit {
+            Some(permit) => permit,
+            None => acquire_child_quota_permit(parent_scope, session, parent.depth).await?,
         };
 
         if record_resume_recency {
@@ -1160,10 +1198,13 @@ impl RuntimeCore {
                         child_context.context_mode,
                         ContextMode::ForkedSnapshot
                     ) {
-                        Some((
+                        let call_ids = crate::settlement::validated_fork_call_ids(
+                            parent_scope,
                             &parent.agent_id,
-                            current_batch_call_ids(parent_scope, &parent.agent_id),
-                        ))
+                            lease,
+                        )
+                        .await?;
+                        Some((&parent.agent_id, call_ids))
                     } else {
                         None
                     };
@@ -1194,7 +1235,12 @@ impl RuntimeCore {
             if !named_admission
                 && matches!(child_context.context_mode, ContextMode::ForkedSnapshot)
             {
-                let call_ids = current_batch_call_ids(parent_scope, &parent.agent_id);
+                let call_ids = crate::settlement::validated_fork_call_ids(
+                    parent_scope,
+                    &parent.agent_id,
+                    lease,
+                )
+                .await?;
                 lease
                     .fork_child_messages(&parent.agent_id, &child_agent_id, call_ids)
                     .await?;
@@ -1229,13 +1275,16 @@ impl RuntimeCore {
         let turn_scope = child_scope.fork_pinned();
         install_execution_state(&turn_scope)?;
         let child_recovery = settlement.enroll_child_recovery(&turn_scope, &child_agent_id);
-        let execution_metrics = ExecutionMetrics::child(
-            child_agent_id.clone(),
-            turn_id.clone(),
-            parent_scope.get_inherited(&EXECUTION_METRICS)?.as_ref(),
-            session.session_id.clone(),
-            Arc::clone(&self.active_turn_intervals),
-        );
+        let execution_metrics = match restored_execution_metrics {
+            Some(metrics) => metrics,
+            None => ExecutionMetrics::child(
+                child_agent_id.clone(),
+                turn_id.clone(),
+                parent_scope.get_inherited(&EXECUTION_METRICS)?.as_ref(),
+                session.session_id.clone(),
+                Arc::clone(&self.active_turn_intervals),
+            ),
+        };
         turn_scope.set_local(&EXECUTION_METRICS, execution_metrics.clone());
         turn_scope.set_local(
             &keys::TURN_STATE,
@@ -1250,28 +1299,37 @@ impl RuntimeCore {
             },
         );
         let input_anchor = execution_metrics.execution_input_anchor(&session.session_id);
-        if task.is_some() {
+        if task_text.is_some() {
             display_guard.set_input_anchor(input_anchor.as_ref().ok().cloned());
         }
         let mut prompt_cache = PromptCacheExecution::new(child_agent_id.clone());
         // Install the recovery owner (and its mailbox snapshot ownership) before the live mailbox
-        // becomes routable, so a hard drop cannot lose accepted inbox deliveries.
-        let prepared_recovery = recovery::prepare_child_execution(
-            lease,
-            &turn_scope,
-            &child_context,
-            candidates.clone(),
-            system_prompt.clone(),
-            temperature,
-            max_tokens,
-            limits.request_timeout_ms,
-            limits.streaming_timeout_ms,
-            limits.max_retries,
-            limits.tool_batch_timeout_ms,
-            max_iterations,
-            Arc::clone(&child_mailbox),
-        )
-        .await;
+        // becomes routable, so a hard drop cannot lose accepted inbox deliveries. An autonomous
+        // report continuation already prepared and generation-fenced its recovery execution.
+        let prepared_recovery = match prepared_recovery {
+            Some(execution) => {
+                execution.install(&turn_scope);
+                Ok(execution)
+            }
+            None => {
+                recovery::prepare_child_execution(
+                    lease,
+                    &turn_scope,
+                    &child_context,
+                    candidates.clone(),
+                    system_prompt.clone(),
+                    temperature,
+                    max_tokens,
+                    limits.request_timeout_ms,
+                    limits.streaming_timeout_ms,
+                    limits.max_retries,
+                    limits.tool_batch_timeout_ms,
+                    max_iterations,
+                    Arc::clone(&child_mailbox),
+                )
+                .await
+            }
+        };
 
         let mailbox_registered = prepared_recovery.is_ok();
         if mailbox_registered {
@@ -1292,19 +1350,21 @@ impl RuntimeCore {
 
         if let Some(presentation) = presentation.as_ref() {
             let launch_snapshot = presentation.snapshot();
-            presentation.add_child(child_agent_id.clone());
-            if let Some(title) = title.as_deref() {
-                if launch_snapshot.title != title {
-                    presentation.configure(ToolPresentationHints {
-                        mode: launch_snapshot.mode,
-                        title: Some(title.to_string()),
-                        summary: None,
-                    });
+            if launch_snapshot.status == ToolPresentationStatus::Running {
+                presentation.add_child(child_agent_id.clone());
+                if let Some(title) = title.as_deref() {
+                    if launch_snapshot.title != title {
+                        presentation.configure(ToolPresentationHints {
+                            mode: launch_snapshot.mode,
+                            title: Some(title.to_string()),
+                            summary: None,
+                        });
+                    }
                 }
-            }
-            let updated = presentation.snapshot();
-            if updated.revision > launch_snapshot.revision {
-                crate::tool_presentation::publish_updated(parent_scope, updated).await;
+                let updated = presentation.snapshot();
+                if updated.revision > launch_snapshot.revision {
+                    crate::tool_presentation::publish_updated(parent_scope, updated).await;
+                }
             }
         }
 
@@ -1317,30 +1377,53 @@ impl RuntimeCore {
                 child_agent_id: child_agent_id.clone(),
                 depth: child_depth,
                 context_mode: child_context.context_mode,
-                task_summary: task.as_deref().map(task_summary).unwrap_or_default(),
+                task_summary: task_text.map(task_summary).unwrap_or_default(),
                 operation_id: operation_id.clone(),
             },
         )
         .await;
 
-        let run = self.execute_subagent_turn(
-            &turn_scope,
-            session,
-            &child_context,
-            &config,
-            &turn_id,
-            task.as_deref(),
-            input_anchor,
-            candidates,
-            temperature,
-            max_tokens,
-            limits,
-            system_prompt,
-            lease,
-            &mut prompt_cache,
-            &execution_metrics,
-            prepared_recovery,
-        );
+        let run = async {
+            if report_continuation {
+                self.execute_subagent_report_turn(
+                    &turn_scope,
+                    session,
+                    &child_context,
+                    &config,
+                    &turn_id,
+                    candidates,
+                    temperature,
+                    max_tokens,
+                    limits,
+                    system_prompt,
+                    lease,
+                    &mut prompt_cache,
+                    &execution_metrics,
+                    prepared_recovery,
+                )
+                .await
+            } else {
+                self.execute_subagent_turn(
+                    &turn_scope,
+                    session,
+                    &child_context,
+                    &config,
+                    &turn_id,
+                    task_text,
+                    input_anchor,
+                    candidates,
+                    temperature,
+                    max_tokens,
+                    limits,
+                    system_prompt,
+                    lease,
+                    &mut prompt_cache,
+                    &execution_metrics,
+                    prepared_recovery,
+                )
+                .await
+            }
+        };
         let mut outcome = match timeout_ms {
             Some(timeout_ms) => {
                 match tokio::time::timeout(Duration::from_millis(timeout_ms), run).await {
@@ -1381,6 +1464,10 @@ impl RuntimeCore {
                 None => message,
             });
         }
+        // Terminal recovery and descendant settlement are complete; retire this execution's
+        // recovery generation even while a descendant/background scope still retains clones of
+        // the child turn scope.
+        recovery::release_recovery_generation(&turn_scope);
         match outcome.status {
             TurnCompletionStatus::Failed => crate::child_display::record(
                 &turn_scope,
@@ -1460,13 +1547,601 @@ impl RuntimeCore {
     }
 }
 
+/// Lifecycle outcome of one autonomous child report continuation dispatch attempt.
+///
+/// Spec: AGT-API-04, AGT-API-05
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReportContinuationOutcome {
+    /// The child/owner is busy (active claim or active management wait); re-evaluate on actual
+    /// settlement rather than retrying on a timer.
+    Busy,
+    /// No continuation ran and the report remains durable; Wake may drop this dispatch attempt
+    /// without spinning.
+    Skipped,
+    /// `run_child` was invoked; the request boundary owns history ingestion or the run failed
+    /// before a provider request and must not be retried on a timer.
+    Attempted,
+}
+
+struct ChildReportContinuationPlan {
+    registration: ChildConversation,
+    record: AgentRecovery,
+    params: ChildLaunchParams,
+    mailbox: AgentMailboxSnapshot,
+    parent: AgentContextState,
+    child_context: AgentContextState,
+    child_policy: Option<WorkspacePolicy>,
+    parent_policy: Option<WorkspacePolicy>,
+    config: crate::config::AgentRuntimeConfig,
+}
+
+fn continuation_denied(
+    agent_id: &AgentId,
+    reason: &str,
+) -> CoreResult<Option<ChildReportContinuationPlan>> {
+    tracing::warn!(
+        agent = %agent_id.0,
+        reason,
+        "child report continuation unauthorized"
+    );
+    Ok(None)
+}
+
+fn current_role_config<'a>(
+    config: &'a crate::config::AgentRuntimeConfig,
+    role: Option<&str>,
+) -> Option<Option<&'a crate::config::SubagentRoleConfig>> {
+    match role {
+        None => Some(None),
+        Some("task") if config.subagent_roles.is_empty() => Some(None),
+        Some(name) => config.subagent_roles.get(name).map(Some),
+    }
+}
+
+/// Reserves one quota permit for a fresh spawn/resume using its existing depth policy.
+async fn acquire_child_quota_permit(
+    parent_scope: &Scope,
+    session: &Arc<SessionHandle>,
+    parent_depth: u32,
+) -> CoreResult<QuotaPermit> {
+    // One shared per-session permit pool (`AGT-API-05`, `AGT-ACC-03`, `AGT-DEC-03`).
+    // A main-agent spawn waits without holding a permit; a nested spawn must never wait while
+    // its parent holds one, so it fails fast when the session quota is saturated.
+    if parent_depth == 0 {
+        let mut wakeup = session.quota.subscribe();
+        loop {
+            if let Some(permit) = session.quota.try_acquire() {
+                if parent_scope.cancellation().is_cancelled() {
+                    drop(permit);
+                    return Err(CoreError::Cancelled);
+                }
+                return Ok(permit);
+            }
+            tokio::select! {
+                biased;
+                _ = parent_scope.cancellation().cancelled() => {
+                    return Err(CoreError::Cancelled)
+                }
+                changed = wakeup.changed() => {
+                    match changed {
+                        Ok(()) => {}
+                        Err(_) => return Err(CoreError::Cancelled),
+                    }
+                }
+            }
+        }
+    }
+    let limit = session.quota.limit();
+    session
+        .quota
+        .try_acquire()
+        .ok_or_else(|| CoreError::LimitExceeded {
+            resource: "concurrent_subagents".to_string(),
+            limit,
+        })
+}
+
+/// Immediate quota reservation for an autonomous report continuation before any recovery
+/// mutation; unavailable quota is deferred (`Busy`) until a permit release re-evaluates wakes.
+enum ContinuationPermitReservation {
+    Acquired(QuotaPermit),
+    Unavailable,
+    Cancelled,
+}
+
+fn try_reserve_continuation_permit(
+    session: &Arc<SessionHandle>,
+    scope: &Scope,
+) -> ContinuationPermitReservation {
+    if scope.cancellation().is_cancelled() || session.scope.cancellation().is_cancelled() {
+        return ContinuationPermitReservation::Cancelled;
+    }
+    let Some(permit) = session.quota.try_acquire() else {
+        return ContinuationPermitReservation::Unavailable;
+    };
+    if scope.cancellation().is_cancelled() || session.scope.cancellation().is_cancelled() {
+        drop(permit);
+        return ContinuationPermitReservation::Cancelled;
+    }
+    ContinuationPermitReservation::Acquired(permit)
+}
+
+/// Authorizes one idle child's autonomous report continuation from stored lineage and current
+/// permissions while preserving the original narrowed model candidates and ceilings.
+///
+/// Spec: AGT-API-05, PROTO-API-06, PROTO-INV-02
+async fn plan_child_report_continuation(
+    runtime: &RuntimeCore,
+    handle: &Arc<SessionHandle>,
+    lease: &Arc<dyn rcode_protocol::SessionLease>,
+    scope: &Scope,
+    registration: ChildConversation,
+) -> CoreResult<Option<ChildReportContinuationPlan>> {
+    let agent_id = registration.child_agent_id.clone();
+    if agent_id == handle.agent_id || registration.parent_agent_id == agent_id {
+        return continuation_denied(&agent_id, "invalid child identity or parent");
+    }
+    let Some(loaded) =
+        recovery::load_child_recovery(lease, &handle.session_id, &agent_id).await?
+    else {
+        return continuation_denied(&agent_id, "missing child recovery record");
+    };
+    let LoadedChildRecovery {
+        record,
+        params,
+        mailbox,
+        shared_artifacts: _,
+    } = loaded;
+    if record.launch_kind == AgentLaunchKind::Root
+        || record.parent_agent_id.as_ref() != Some(&registration.parent_agent_id)
+        || record.role != registration.role
+        || record.context_mode != registration.context_mode
+        || record.depth == 0
+        || params.kind != record.launch_kind
+        || params.parent_agent_id != registration.parent_agent_id
+        || params.depth != record.depth
+        || params.role != registration.role
+        || params.context_mode != registration.context_mode
+        || params.candidates.is_empty()
+    {
+        return continuation_denied(&agent_id, "stored child lineage or settings mismatch");
+    }
+    let config = runtime.read_config_snapshot(&scope.config())?;
+    if record.depth > config.max_subagent_depth {
+        return continuation_denied(&agent_id, "current subagent depth limit");
+    }
+    let root = handle
+        .agent_scope
+        .get_local(&keys::AGENT_CONTEXT)?
+        .ok_or_else(|| {
+            CoreError::Config("session root agent context is missing".to_string())
+        })?;
+    if root.session_id != handle.session_id
+        || root.agent_id != handle.agent_id
+        || root.parent_agent_id.is_some()
+        || root.depth != 0
+    {
+        return Err(CoreError::Config(
+            "session root agent context is invalid".to_string(),
+        ));
+    }
+
+    // Walk every registered ancestor up to the exact session root and validate each stored
+    // parent/child link before trusting any stored ceiling.
+    let mut ancestors: Vec<(ChildConversation, LoadedChildRecovery)> = Vec::new();
+    let mut visited = HashSet::new();
+    visited.insert(agent_id.clone());
+    let mut current = registration.parent_agent_id.clone();
+    while current != handle.agent_id {
+        if !visited.insert(current.clone()) {
+            return continuation_denied(&agent_id, "child lineage cycle");
+        }
+        let Some(anc_reg) = lease.load_child_conversation(&current).await? else {
+            return continuation_denied(&agent_id, "missing parent registration");
+        };
+        if anc_reg.child_agent_id != current || anc_reg.parent_agent_id == current {
+            return continuation_denied(&agent_id, "invalid parent registration");
+        }
+        let Some(anc_loaded) =
+            recovery::load_child_recovery(lease, &handle.session_id, &current).await?
+        else {
+            return continuation_denied(&agent_id, "missing parent recovery record");
+        };
+        let anc_record = &anc_loaded.record;
+        if anc_record.launch_kind == AgentLaunchKind::Root
+            || anc_record.parent_agent_id.as_ref() != Some(&anc_reg.parent_agent_id)
+            || anc_record.role != anc_reg.role
+            || anc_record.context_mode != anc_reg.context_mode
+            || anc_record.depth == 0
+            || anc_loaded.params.kind != anc_record.launch_kind
+            || anc_loaded.params.parent_agent_id != anc_reg.parent_agent_id
+            || anc_loaded.params.depth != anc_record.depth
+            || anc_loaded.params.role != anc_record.role
+            || anc_loaded.params.context_mode != anc_record.context_mode
+        {
+            return continuation_denied(&agent_id, "parent lineage mismatch");
+        }
+        let next = anc_reg.parent_agent_id.clone();
+        ancestors.push((anc_reg, anc_loaded));
+        current = next;
+    }
+    ancestors.reverse();
+    let expected_depth = u32::try_from(ancestors.len())
+        .ok()
+        .and_then(|len| len.checked_add(1));
+    if expected_depth != Some(record.depth) {
+        return continuation_denied(&agent_id, "lineage depth mismatch");
+    }
+    for (index, (_, loaded)) in ancestors.iter().enumerate() {
+        let expected = u32::try_from(index + 1).ok();
+        if expected != Some(loaded.record.depth) {
+            return continuation_denied(&agent_id, "parent depth mismatch");
+        }
+    }
+
+    // Current permissions narrow, and never widen, the recorded original ceilings through the
+    // exact ancestor chain and the currently configured roles.
+    let mut effective_allowed = root.allowed_tools.clone();
+    let mut effective_policy = handle.agent_scope.get_inherited(&keys::WORKSPACE_POLICY)?;
+    let mut parent = root;
+    for (anc_reg, anc_loaded) in &ancestors {
+        let Some(role_config) =
+            current_role_config(&config, anc_loaded.record.role.as_deref())
+        else {
+            return continuation_denied(&agent_id, "parent role unavailable");
+        };
+        effective_allowed = intersect_tool_allowlists(
+            effective_allowed.as_deref(),
+            anc_loaded.params.allowed_tools.as_deref(),
+        );
+        if let Some(role) = role_config {
+            effective_allowed = intersect_tool_allowlists(
+                effective_allowed.as_deref(),
+                role.allowed_tools.as_deref(),
+            );
+        }
+        effective_policy = match effective_policy.as_ref() {
+            Some(parent_policy) => match resume_child_workspace_policy(
+                parent_policy,
+                anc_loaded.params.workspace_policy.as_ref(),
+            ) {
+                Ok(policy) => policy,
+                Err(_) => {
+                    return continuation_denied(
+                        &agent_id,
+                        "parent workspace policy unavailable",
+                    )
+                }
+            },
+            None => anc_loaded.params.workspace_policy.clone(),
+        };
+        parent = AgentContextState {
+            session_id: handle.session_id.clone(),
+            agent_id: anc_reg.child_agent_id.clone(),
+            parent_agent_id: Some(anc_reg.parent_agent_id.clone()),
+            depth: anc_loaded.record.depth,
+            context_mode: anc_reg.context_mode,
+            role: anc_reg.role.clone(),
+            allowed_tools: effective_allowed.clone(),
+        };
+    }
+    let Some(role_config) = current_role_config(&config, record.role.as_deref()) else {
+        return continuation_denied(&agent_id, "child role unavailable");
+    };
+    let mut allowed_tools = intersect_tool_allowlists(
+        parent.allowed_tools.as_deref(),
+        params.allowed_tools.as_deref(),
+    );
+    if let Some(role) = role_config {
+        allowed_tools = intersect_tool_allowlists(
+            allowed_tools.as_deref(),
+            role.allowed_tools.as_deref(),
+        );
+    }
+    let child_policy = match effective_policy.as_ref() {
+        Some(policy) => match resume_child_workspace_policy(
+            policy,
+            params.workspace_policy.as_ref(),
+        ) {
+            Ok(policy) => policy,
+            Err(_) => {
+                return continuation_denied(&agent_id, "child workspace policy unavailable")
+            }
+        },
+        None => params.workspace_policy.clone(),
+    };
+    let child_context = AgentContextState {
+        session_id: handle.session_id.clone(),
+        agent_id: agent_id.clone(),
+        parent_agent_id: Some(registration.parent_agent_id.clone()),
+        depth: record.depth,
+        context_mode: registration.context_mode,
+        role: registration.role.clone(),
+        allowed_tools,
+    };
+    Ok(Some(ChildReportContinuationPlan {
+        registration,
+        record,
+        params,
+        mailbox,
+        parent,
+        child_context,
+        child_policy,
+        parent_policy: effective_policy,
+        config,
+    }))
+}
+
+/// Runs one autonomous continuation for an idle completed child over durable report rows.
+///
+/// Called by the wake scheduler after its trailing-edge timer; never creates synthetic user or
+/// tool input, never consumes retry budget, and never redirects a child report to its parent.
+/// Spec: AGT-API-04, AGT-API-05, PROTO-API-06
+pub(crate) async fn continue_report(
+    runtime: Arc<RuntimeCore>,
+    handle: Arc<SessionHandle>,
+    agent_id: AgentId,
+) -> CoreResult<ReportContinuationOutcome> {
+    if agent_id == handle.agent_id
+        || runtime.is_shutting_down()
+        || runtime.admission.sealed()
+        || runtime.ensure_activated().is_err()
+        || handle.scope.cancellation().is_cancelled()
+    {
+        return Ok(ReportContinuationOutcome::Skipped);
+    }
+    // Busy children are left to their active execution's own settlement; never mark history on
+    // Busy because that execution may still receive the report at its next request boundary.
+    let Some(claim) = ChildExecutionClaim::try_acquire(&handle, agent_id.clone()) else {
+        return Ok(ReportContinuationOutcome::Busy);
+    };
+    let scope = handle.agent_scope.fork_pinned();
+    run_continuation_with_lease(
+        &runtime,
+        &handle,
+        &agent_id,
+        &scope,
+        claim,
+    )
+    .await
+}
+
+async fn run_continuation_with_lease(
+    runtime: &Arc<RuntimeCore>,
+    handle: &Arc<SessionHandle>,
+    agent_id: &AgentId,
+    scope: &Scope,
+    claim: ChildExecutionClaim<'_>,
+) -> CoreResult<ReportContinuationOutcome> {
+    let participant = match runtime
+        .acquire_autonomous_lease_participant(handle, scope)
+        .await
+    {
+        Ok(participant) => participant,
+        Err(CoreError::Cancelled) => return Ok(ReportContinuationOutcome::Skipped),
+        Err(error) => return Err(error),
+    };
+    let lease = Arc::clone(participant.lease());
+    let result = continue_report_with_lease(runtime, handle, agent_id, scope, &lease, claim).await;
+    let release = participant.release().await;
+    match (result, release) {
+        (Ok(outcome), Ok(())) => Ok(outcome),
+        (Ok(_), Err(error)) => Err(error),
+        (Err(error), _) => Err(error),
+    }
+}
+
+fn permanent_continuation_denial(
+    error: CoreError,
+) -> CoreResult<ReportContinuationOutcome> {
+    match error {
+        CoreError::Config(_) => Ok(ReportContinuationOutcome::Skipped),
+        other => Err(other),
+    }
+}
+
+async fn continue_report_with_lease(
+    runtime: &Arc<RuntimeCore>,
+    handle: &Arc<SessionHandle>,
+    agent_id: &AgentId,
+    scope: &Scope,
+    lease: &Arc<dyn rcode_protocol::SessionLease>,
+    claim: ChildExecutionClaim<'_>,
+) -> CoreResult<ReportContinuationOutcome> {
+    if !crate::injection_wake::should_run_continuation(handle, agent_id) {
+        let pending = crate::injection_wake::pending_reports(handle, agent_id);
+        return Ok(if pending.is_empty() {
+            ReportContinuationOutcome::Skipped
+        } else {
+            ReportContinuationOutcome::Busy
+        });
+    }
+    let history = lease.load_messages(agent_id).await?;
+    let confirmed_reports = crate::injection_wake::pending_reports(handle, agent_id);
+    // History is marked ingested only by the request boundary in `execute_loop_inner`, after
+    // recovery/history validation and immediately before provider dispatch. Marking it here
+    // would erase Wake's pending group on any early denial or retryable failure.
+    if validate_tool_history(&history).is_err() {
+        return Ok(ReportContinuationOutcome::Skipped);
+    }
+    if confirmed_reports.is_empty() {
+        return Ok(ReportContinuationOutcome::Skipped);
+    }
+    if confirmed_reports.iter().any(|report| {
+        report.origin.session_id != handle.session_id
+            || report.origin.agent_id != *agent_id
+            || report.origin.is_root
+            || report.status == rcode_protocol::BgTaskStatus::OutcomeUnknown
+    }) {
+        return Ok(ReportContinuationOutcome::Skipped);
+    }
+    let Some(registration) = lease.load_child_conversation(agent_id).await? else {
+        return Ok(ReportContinuationOutcome::Skipped);
+    };
+    if registration.child_agent_id != *agent_id {
+        return Ok(ReportContinuationOutcome::Skipped);
+    }
+    let plan = match plan_child_report_continuation(runtime, handle, lease, scope, registration)
+        .await
+    {
+        Ok(Some(plan)) => plan,
+        Ok(None) => return Ok(ReportContinuationOutcome::Skipped),
+        Err(error) => return permanent_continuation_denial(error),
+    };
+    let ChildReportContinuationPlan {
+        registration,
+        record,
+        params,
+        mailbox,
+        parent,
+        child_context,
+        child_policy,
+        parent_policy,
+        config,
+    } = plan;
+
+    let lineage = match recovery::report_continuation_lineage(lease, &handle.session_id, agent_id)
+        .await
+    {
+        Ok(lineage) => lineage,
+        Err(error) => return permanent_continuation_denial(error),
+    };
+    let turn_id = TurnId::new(format!("turn-{}", Uuid::new_v4()));
+    let execution_metrics = ExecutionMetrics::restored_child(
+        agent_id.clone(),
+        turn_id.clone(),
+        handle.session_id.clone(),
+        lineage.root_record_id,
+        lineage.parent_record_id,
+        lineage.parent_agent_id,
+        lineage.root_reply_ordinal_seed,
+        Arc::clone(&runtime.active_turn_intervals),
+    );
+    let record_id = execution_metrics.execution_record_id().to_string();
+    let child_mailbox = Arc::new(AgentMailbox::from_snapshot(&mailbox)?);
+
+    // The continuation executes under a fresh pinned scope carrying the reconstructed exact
+    // direct-parent context and current effective policy.
+    let parent_scope = scope.clone();
+    parent_scope.set_local(&keys::AGENT_CONTEXT, parent.clone());
+    if let Some(policy) = parent_policy.as_ref() {
+        parent_scope.set_local(&keys::WORKSPACE_POLICY, policy.clone());
+    }
+    parent_scope.register_service(Arc::new(TurnOperationContext {
+        operation_id: None,
+        source: OperationSource::Internal,
+    }))?;
+    let settlement = crate::settlement::install_root_state(
+        &parent_scope,
+        Some(Arc::clone(&handle.tool_presentations)),
+        Some(Arc::clone(&handle.background)),
+    )?;
+    // Reserve quota before changing recovery state; unavailable quota leaves the child in its
+    // terminal recovered state and wakes re-evaluate on permit release.
+    let permit = match try_reserve_continuation_permit(handle, scope) {
+        ContinuationPermitReservation::Acquired(permit) => permit,
+        ContinuationPermitReservation::Cancelled => return Ok(ReportContinuationOutcome::Skipped),
+        ContinuationPermitReservation::Unavailable => {
+            return Ok(ReportContinuationOutcome::Busy)
+        }
+    };
+    // Prepare on a sibling scratch scope so its installed recovery execution is not inherited as
+    // this child's ancestor; run_child installs the returned execution locally on its turn scope.
+    let recovery_scope = handle.agent_scope.fork();
+    let prepared_recovery = match recovery::prepare_report_continuation(
+        lease,
+        &recovery_scope,
+        &handle.session_id,
+        agent_id,
+        Arc::clone(&child_mailbox),
+        &confirmed_reports,
+        &turn_id,
+        &record_id,
+    )
+    .await
+    {
+        Ok(execution) => execution,
+        Err(error) => {
+            drop(permit);
+            crate::injection_wake::reconsider_pending_children(runtime, handle).await;
+            return permanent_continuation_denial(error);
+        }
+    };
+    let limits = recovery::EffectiveExecutionLimits::from_settings(&record.settings);
+    let request = ChildRunRequest {
+        child_agent_id: agent_id.clone(),
+        child_depth: record.depth,
+        child_context,
+        child_policy,
+        child_mailbox,
+        input: ChildRunInput::ReportContinuation,
+        candidates: params.candidates,
+        max_iterations: params.max_iterations,
+        temperature: params.temperature,
+        max_tokens: params.max_tokens,
+        system_prompt: params.system_prompt,
+        timeout_ms: params.timeout_ms,
+        title: registration
+            .title
+            .clone()
+            .filter(|title| !title.trim().is_empty()),
+        presentation: None,
+        parent_tool_execution_id: None,
+        operation_id: None,
+        source: OperationSource::Internal,
+        record_resume_recency: false,
+        restored_artifacts: None,
+        retained_history: Some(history),
+        fresh_params: None,
+        limits,
+        config,
+        prepared_recovery: Some(prepared_recovery),
+        restored_execution_metrics: Some(execution_metrics),
+        turn_id: Some(turn_id.clone()),
+        preacquired_permit: Some(permit),
+    };
+    let outcome = runtime
+        .run_child(&parent_scope, &parent, handle, lease, claim, request)
+        .await;
+    let settled = settlement.settle_all(&runtime.root).await;
+    match (outcome, settled) {
+        (Ok(_), Ok(())) => Ok(ReportContinuationOutcome::Attempted),
+        (Err(error), _) => Err(error),
+        (Ok(_), Err(error)) => Err(error),
+    }
+}
+
+/// What starts one child execution over its committed history.
+#[derive(Clone, Debug)]
+enum ChildRunInput {
+    /// A spawn or explicit resume task message (already authorized before dismissal).
+    Task(String),
+    /// An input-free retry of the latest interrupted request.
+    Retry,
+    /// An autonomous report-only continuation over durable report rows.
+    ReportContinuation,
+}
+
+impl ChildRunInput {
+    fn task(&self) -> Option<&str> {
+        match self {
+            Self::Task(task) => Some(task),
+            Self::Retry | Self::ReportContinuation => None,
+        }
+    }
+
+    fn is_report_continuation(&self) -> bool {
+        matches!(self, Self::ReportContinuation)
+    }
+}
+
 struct ChildRunRequest {
     child_agent_id: AgentId,
     child_depth: u32,
     child_context: AgentContextState,
     child_policy: Option<WorkspacePolicy>,
     child_mailbox: Arc<AgentMailbox>,
-    task: Option<String>,
+    input: ChildRunInput,
     candidates: Vec<ModelSpec>,
     max_iterations: u32,
     temperature: Option<f32>,
@@ -1484,6 +2159,100 @@ struct ChildRunRequest {
     fresh_params: Option<ChildLaunchParams>,
     limits: recovery::EffectiveExecutionLimits,
     config: crate::config::AgentRuntimeConfig,
+    /// Pre-bound recovery execution for an autonomous report continuation.
+    prepared_recovery: Option<RecoveryExecution>,
+    /// Restored-lineage execution metrics for an autonomous report continuation.
+    restored_execution_metrics: Option<ExecutionMetrics>,
+    /// Continuation turn identity shared by recovery, journal and live execution.
+    turn_id: Option<TurnId>,
+    /// Quota permit reserved before continuation recovery mutation.
+    preacquired_permit: Option<QuotaPermit>,
+}
+
+/// Curated lowercase vocabulary for readable child IDs (`PROTO-API-01`).
+///
+/// The length is a power of two so one uniformly random UUID byte selects one word without
+/// modulo bias.
+const CHILD_ID_WORDS: [&str; 256] = [
+    "acorn", "actor", "agate", "amber", "anvil", "apple", "apron", "arbor", "arena", "arrow",
+    "aspen", "atlas", "attic", "badge", "bagel", "baker", "barge", "basil", "basin", "beach",
+    "beech", "bell", "bench", "berry", "birch", "blade", "blaze", "bloom", "board", "boat", "book",
+    "booth", "bough", "boxer", "brick", "brook", "broom", "brush", "bud", "bugle", "cabin", "cable",
+    "camel", "canoe", "cargo", "carol", "cedar", "cello", "chalk", "charm", "chess", "chest",
+    "chime", "cider", "clove", "cocoa", "comet", "coral", "crane", "creek", "crown", "cup", "daisy",
+    "dawn", "delta", "denim", "depot", "dew", "dock", "dome", "dove", "drift", "drum", "dune",
+    "eagle", "earth", "easel", "ebony", "echo", "edge", "elm", "ember", "falcon", "fable", "fence",
+    "fern", "ferry", "field", "fig", "finch", "flame", "flint", "flute", "foam", "forge", "fossil",
+    "fox", "frost", "fruit", "fudge", "galaxy", "garden", "gate", "gecko", "gem", "ginger", "glade",
+    "glass", "glen", "globe", "glow", "gold", "goose", "grain", "grape", "grass", "grove", "gull",
+    "harp", "haze", "hazel", "heath", "hedge", "heron", "hill", "holly", "honey", "horn", "horse",
+    "house", "ice", "icon", "iris", "ivory", "ivy", "jade", "jasper", "jelly", "jewel", "kayak",
+    "kelp", "key", "kite", "koala", "lake", "lark", "laser", "latch", "lava", "lawn", "leaf",
+    "lemon", "lily", "lime", "linen", "lion", "lotus", "lunar", "lynx", "mango", "maple", "marsh",
+    "melon", "mint", "mist", "moss", "moth", "mural", "nest", "night", "north", "oak", "oasis",
+    "ocean", "olive", "onyx", "opal", "orbit", "otter", "owl", "paper", "pansy", "peach", "pearl",
+    "petal", "piano", "pine", "plum", "pond", "poppy", "prism", "pulse", "quail", "raft", "rain",
+    "raven", "reed", "reef", "ridge", "river", "robin", "rock", "rose", "ruby", "sage", "sail",
+    "sand", "seed", "shade", "shell", "shore", "silk", "silver", "sky", "slate", "smoke", "solar",
+    "spark", "spring", "star", "steam", "steel", "stem", "stone", "storm", "stream", "sugar",
+    "sun", "swan", "table", "tea", "thorn", "tiger", "timber", "toad", "torch", "tower", "trail",
+    "tree", "tulip", "vale", "vase", "vine", "violet", "wagon", "walnut", "water", "wave", "wheat",
+    "willow", "wind", "winter", "wolf", "wood", "wool", "zinc",
+];
+
+const MAX_CHILD_ID_ATTEMPTS: usize = 64;
+
+fn random_child_agent_id() -> AgentId {
+    let bytes = *Uuid::new_v4().as_bytes();
+    let first = CHILD_ID_WORDS[bytes[0] as usize];
+    let second = CHILD_ID_WORDS[bytes[1] as usize];
+    let third = CHILD_ID_WORDS[bytes[2] as usize];
+    AgentId::new(format!("agent-{first}-{second}-{third}"))
+}
+
+fn child_id_exhaustion_error() -> CoreError {
+    CoreError::External {
+        extension: crate::SOURCE.to_string(),
+        message: format!(
+            "failed to allocate a unique child agent ID after {MAX_CHILD_ID_ATTEMPTS} attempts"
+        ),
+    }
+}
+
+/// Claims one random child identity before any recovery or history mutation.
+///
+/// The per-session execution claim serializes candidate probing across sibling work. Existing
+/// registrations, recovery records (including same-kind reservations), and non-empty history are
+/// collisions; storage errors propagate instead of retrying as collisions. Retries are bounded
+/// and use fresh words only.
+async fn claim_fresh_child_agent_id<'a>(
+    session: &'a crate::runtime::SessionHandle,
+    lease: &Arc<dyn rcode_protocol::SessionLease>,
+    parent_agent_id: &AgentId,
+) -> CoreResult<(AgentId, ChildExecutionClaim<'a>)> {
+    for _ in 0..MAX_CHILD_ID_ATTEMPTS {
+        let candidate = random_child_agent_id();
+        if candidate == session.agent_id || candidate == *parent_agent_id {
+            continue;
+        }
+        let Some(claim) = ChildExecutionClaim::try_acquire(session, candidate.clone()) else {
+            continue;
+        };
+        if lease.load_child_conversation(&candidate).await?.is_some() {
+            continue;
+        }
+        if recovery::load_record(lease, &session.session_id, &candidate)
+            .await?
+            .is_some()
+        {
+            continue;
+        }
+        if !lease.load_messages(&candidate).await?.is_empty() {
+            continue;
+        }
+        return Ok((candidate, claim));
+    }
+    Err(child_id_exhaustion_error())
 }
 
 struct ChildExecutionClaim<'a> {
@@ -1496,14 +2265,23 @@ impl<'a> ChildExecutionClaim<'a> {
         session: &'a crate::runtime::SessionHandle,
         child_agent_id: AgentId,
     ) -> CoreResult<Self> {
-        let mut active = lock_or_recover(&session.active_children);
-        if !active.insert(child_agent_id.clone()) {
-            return Err(ResumeRejection::Busy {
+        Self::try_acquire(session, child_agent_id.clone()).ok_or_else(|| {
+            ResumeRejection::Busy {
                 requested: child_agent_id,
             }
-            .into_error());
+            .into_error()
+        })
+    }
+
+    fn try_acquire(
+        session: &'a crate::runtime::SessionHandle,
+        child_agent_id: AgentId,
+    ) -> Option<Self> {
+        let mut active = lock_or_recover(&session.active_children);
+        if !active.insert(child_agent_id.clone()) {
+            return None;
         }
-        Ok(Self {
+        Some(Self {
             session,
             child_agent_id,
         })
@@ -1853,5 +2631,288 @@ mod startup_readiness_tests {
                 .expect_err("spawning remains sealed until post_init"),
             CoreError::InvalidLifecycleState { .. }
         ));
+    }
+}
+
+#[cfg(test)]
+mod report_continuation_quota_tests {
+    use super::*;
+    use crate::background::TaskBook;
+    use crate::child_display::ChildDisplays;
+    use crate::config_bindings;
+    use crate::runtime::{SessionHydration, SessionInjections, SessionQuota, WorkerActivity};
+    use crate::tool_presentation::ToolPresentationLive;
+    use rcode_core::ConfigDocument;
+    use rcode_protocol::{
+        AgentArtifactSnapshot, AgentModelSettings, AgentRecoveryCeiling, AgentRecoveryPhase,
+        AgentRecoverySettings, AgentRetryProvenance, AgentRetryState, AgentTerminalOutcome,
+        BgTaskId, BgTaskOrigin, BgTaskPolicy, BgTaskReport, BgTaskStatus, SessionMeta, SessionStore,
+        ToolCallRequest, ToolCallResult, TurnDisplayAnchor, TurnDisplayAnchorKind,
+        AGENT_RECOVERY_VERSION, BGTASK_RECORD_VERSION, TURN_DISPLAY_ANCHOR_KEY,
+    };
+    use std::collections::BTreeMap;
+    use std::sync::Mutex as StdMutex;
+
+    #[tokio::test]
+    async fn quota_unavailable_defers_before_recovery_mutation() {
+        let root = Scope::new_root(ConfigDocument::new());
+        let bindings =
+            config_bindings::register(&root).expect("register agent runtime bindings");
+        let runtime = RuntimeCore::new_with_bindings(root.clone(), bindings);
+        runtime.register(&root).expect("register weak runtime services");
+        runtime
+            .activate_config(&root.config())
+            .expect("activate runtime config");
+
+        let session_id = SessionId::new("quota-contention-session");
+        let root_agent_id = AgentId::new(format!("{}.agent-0", session_id.0));
+        let child_agent_id = AgentId::new("agent-quota-child");
+        let meta = SessionMeta {
+            session_id: session_id.clone(),
+            directory: None,
+            title: None,
+            created_at_ms: 0,
+            tags: Vec::new(),
+            metadata: BTreeMap::new(),
+            extra: serde_json::Map::new(),
+        };
+        let store: Arc<dyn SessionStore> = runtime.fallback_store.clone();
+        store
+            .create_session(meta.clone())
+            .await
+            .expect("create fallback session");
+
+        let anchor = TurnDisplayAnchor {
+            session_id: session_id.clone(),
+            agent_id: child_agent_id.clone(),
+            turn_id: TurnId::new("child-turn"),
+            record_id: "child-record".to_string(),
+            root_record_id: "root-record".to_string(),
+            parent_record_id: Some("root-record".to_string()),
+            parent_agent_id: Some(root_agent_id.clone()),
+            kind: TurnDisplayAnchorKind::ExecutionInput,
+            root_reply_ordinal: None,
+        };
+        let mut task_message = DialogMessage::user("child task", 1);
+        task_message.extra.insert(
+            TURN_DISPLAY_ANCHOR_KEY.to_string(),
+            serde_json::to_value(&anchor).expect("anchor json"),
+        );
+        let history = vec![task_message];
+        let binding = recovery::history_binding(&history).expect("history binding");
+        let record = AgentRecovery {
+            version: AGENT_RECOVERY_VERSION,
+            session_id: session_id.clone(),
+            agent_id: child_agent_id.clone(),
+            launch_kind: AgentLaunchKind::Direct,
+            parent_agent_id: Some(root_agent_id.clone()),
+            depth: 1,
+            context_mode: ContextMode::Isolated,
+            role: None,
+            settings: AgentRecoverySettings {
+                system_prompt: None,
+                models: AgentModelSettings {
+                    candidates: vec![ModelSpec {
+                        provider: "fake".to_string(),
+                        model: "gpt-4o-mini".to_string(),
+                        thinking_level: None,
+                    }],
+                },
+                temperature: None,
+                max_tokens: None,
+                request_timeout_ms: 120_000,
+                streaming_timeout_ms: Some(120_000),
+                max_retries: 2,
+                tool_batch_timeout_ms: 120_000,
+            },
+            ceiling: AgentRecoveryCeiling {
+                allowed_tools: None,
+                max_iterations: 8,
+                timeout_ms: None,
+                workspace_policy: None,
+            },
+            mailbox: AgentMailboxSnapshot {
+                capacity: 4,
+                unread: Vec::new(),
+            },
+            shared_artifacts: AgentArtifactSnapshot::default(),
+            latest_request_anchor: Some(anchor.clone()),
+            history_binding: binding,
+            phase: AgentRecoveryPhase::Terminal,
+            retry: AgentRetryState {
+                remaining_budget: 0,
+                remaining_iterations: 8,
+                eligible: false,
+                block_reason: Some(AgentRetryBlockReason::Completed),
+                provenance: Some(AgentRetryProvenance {
+                    original_input_anchor: anchor.clone(),
+                    attempt_turn_id: anchor.turn_id.clone(),
+                    attempt_record_id: anchor.record_id.clone(),
+                    parent_record_id: anchor.parent_record_id.clone(),
+                    parent_agent_id: anchor.parent_agent_id.clone(),
+                }),
+            },
+            retry_links: Vec::new(),
+            terminal_outcome: Some(AgentTerminalOutcome {
+                status: TurnCompletionStatus::Completed,
+                retryable_interruption: false,
+            }),
+        };
+        record.validate().expect("valid terminal child recovery");
+        let registration = ChildConversation {
+            child_agent_id: child_agent_id.clone(),
+            parent_agent_id: root_agent_id.clone(),
+            role: None,
+            title: None,
+            context_mode: ContextMode::Isolated,
+            created_at: Some(1),
+            resumed_at: None,
+        };
+        let lease = store
+            .lease_session(&session_id)
+            .await
+            .expect("seed lease");
+        assert!(lease
+            .register_child_conversation(&registration)
+            .await
+            .expect("register child"));
+        assert!(lease
+            .store_agent_recovery(&child_agent_id, &record)
+            .await
+            .expect("store recovery"));
+        for message in &history {
+            lease
+                .append_message(&child_agent_id, message.clone())
+                .await
+                .expect("append history");
+        }
+        lease.release().await.expect("release seed lease");
+
+        let scope = runtime.root.fork();
+        let agent_scope = scope.fork();
+        let mailbox = Arc::new(AgentMailbox::new(4));
+        agent_scope.set_local(
+            &keys::AGENT_CONTEXT,
+            AgentContextState {
+                session_id: session_id.clone(),
+                agent_id: root_agent_id.clone(),
+                parent_agent_id: None,
+                depth: 0,
+                context_mode: ContextMode::Isolated,
+                role: None,
+                allowed_tools: None,
+            },
+        );
+        agent_scope.set_local(&keys::AGENT_MAILBOX, Arc::clone(&mailbox));
+        let (queue, _queue_rx) = tokio::sync::mpsc::unbounded_channel::<crate::runtime::TurnJob>();
+        let handle = Arc::new(SessionHandle {
+            meta: StdMutex::new(meta),
+            session_id: session_id.clone(),
+            agent_id: root_agent_id,
+            scope,
+            agent_scope,
+            root_mailbox: mailbox,
+            mailbox_capacity: 4,
+            store: Arc::clone(&store),
+            quota: SessionQuota::new(1),
+            queue,
+            child_displays: ChildDisplays::default(),
+            tool_presentations: Arc::new(ToolPresentationLive::default()),
+            background: Arc::new(TaskBook::default()),
+            active_children: StdMutex::new(HashSet::new()),
+            worker: StdMutex::new(None),
+            activity: StdMutex::new(WorkerActivity::new_accepting()),
+            active_turn: StdMutex::new(None),
+            hydration: StdMutex::new(SessionHydration::default()),
+            injections: SessionInjections::new(),
+        });
+        lock_or_recover(&runtime.sessions).insert(session_id.clone(), Arc::clone(&handle));
+
+        let call = ToolCallRequest {
+            id: "call-1".to_string(),
+            name: "lookup".to_string(),
+            arguments: serde_json::Map::new(),
+        };
+        let report = BgTaskReport {
+            version: BGTASK_RECORD_VERSION,
+            task_id: BgTaskId::new("bg-1"),
+            description: "background job".to_string(),
+            policy: BgTaskPolicy::Always,
+            status: BgTaskStatus::Succeeded,
+            origin: BgTaskOrigin {
+                session_id: session_id.clone(),
+                agent_id: child_agent_id.clone(),
+                turn_id: TurnId::new("child-turn"),
+                execution_id: "exec-1".to_string(),
+                call_id: call.id.clone(),
+                tool_name: call.name.clone(),
+                is_root: false,
+                parent_execution_id: None,
+            },
+            request: call.clone(),
+            result: Some(ToolCallResult {
+                call_id: call.id.clone(),
+                name: call.name.clone(),
+                output: "background output".to_string(),
+                is_error: false,
+                truncated: false,
+            }),
+            provider_extra: None,
+            display_eligible: false,
+            display_id: None,
+            duration_ms: Some(1),
+        };
+        report.validate().expect("valid report");
+        let presentation = crate::tool_presentation::report_presentation(&report, None);
+        let published = crate::background_store::ReportPublished {
+            runtime: Arc::clone(&runtime),
+            handle: Arc::clone(&handle),
+            scope: handle.scope.clone(),
+            report: &report,
+            wake_delay_ms: 60_000,
+            wake_suppressed: false,
+            presentation: &presentation,
+        };
+        crate::injection_wake::report_committed(&published);
+
+        let held_permit = handle.quota.try_acquire().expect("hold sole quota permit");
+        let outcome = continue_report(runtime.clone(), Arc::clone(&handle), child_agent_id.clone())
+            .await
+            .expect("quota contention outcome");
+        assert_eq!(outcome, ReportContinuationOutcome::Busy);
+        assert_eq!(
+            crate::injection_wake::pending_reports(&handle, &child_agent_id).len(),
+            1,
+            "deferred report stays pending for permit-release re-evaluation"
+        );
+
+        let lease = store
+            .lease_session(&session_id)
+            .await
+            .expect("verify lease");
+        let stored = lease
+            .load_agent_recovery(&child_agent_id)
+            .await
+            .expect("load recovery")
+            .expect("recovery record");
+        assert_eq!(
+            stored, record,
+            "quota denial must not mutate recovery to a non-terminal continuation state"
+        );
+        lease.release().await.expect("release verify lease");
+
+        let cancelled_scope = handle.agent_scope.fork();
+        cancelled_scope.cancel();
+        assert!(matches!(
+            try_reserve_continuation_permit(&handle, &cancelled_scope),
+            ContinuationPermitReservation::Cancelled
+        ));
+
+        drop(held_permit);
+        match try_reserve_continuation_permit(&handle, &handle.scope) {
+            ContinuationPermitReservation::Acquired(permit) => drop(permit),
+            _ => panic!("released quota permit must be reservable"),
+        }
+        handle.scope.cancel();
     }
 }

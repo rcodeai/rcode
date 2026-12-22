@@ -1,3 +1,6 @@
+mod attach_recovery;
+mod background;
+mod background_store;
 mod checkpoint;
 mod child_display;
 mod commands;
@@ -6,6 +9,7 @@ mod config_bindings;
 mod execution_metrics;
 mod injection;
 mod injection_projection;
+mod injection_wake;
 mod lease;
 mod memory;
 mod prompt_cache;

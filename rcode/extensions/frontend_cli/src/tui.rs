@@ -3469,6 +3469,7 @@ fn tool_state_style(status: ToolPresentationStatus) -> Style {
         ToolPresentationStatus::Failed => Color::Red,
         ToolPresentationStatus::Cancelled => Color::Gray,
         ToolPresentationStatus::OutcomeUnknown => Color::Yellow,
+        ToolPresentationStatus::Backgrounded => Color::Blue,
     };
     Style::default().fg(color)
 }
@@ -3482,6 +3483,7 @@ fn tool_status_marker(status: ToolPresentationStatus, frame: usize) -> &'static 
         ToolPresentationStatus::Failed => "✗",
         ToolPresentationStatus::Cancelled => "⊘",
         ToolPresentationStatus::OutcomeUnknown => "?",
+        ToolPresentationStatus::Backgrounded => "↪",
     }
 }
 
@@ -4158,20 +4160,36 @@ fn append_dialog_message(
                 }
             }
         }
-        rcode_protocol::Role::System if !message.content.is_empty() => {
-            let notice = format!("[system] {}", message.content);
-            push_transcript(
-                lines,
-                stream_open,
-                streams,
-                OutputKind::Notice,
-                &notice,
-                false,
-                highlight,
-            );
-            finish_transcript_block(lines, streams, highlight);
+        rcode_protocol::Role::System => {
+            if let Some(presentation) = tool_presentation {
+                if merge_tool_presentation_in(
+                    lines,
+                    streams,
+                    &presentation,
+                    root_only_tools,
+                    false,
+                    highlight,
+                    templates,
+                ) {
+                    finish_transcript_block(lines, streams, highlight);
+                }
+            } else if !message.extra.contains_key(rcode_protocol::BGTASK_REPORT_KEY)
+                && !message.extra.contains_key(rcode_protocol::TOOL_PRESENTATION_KEY)
+                && !message.content.is_empty()
+            {
+                let notice = format!("[system] {}", message.content);
+                push_transcript(
+                    lines,
+                    stream_open,
+                    streams,
+                    OutputKind::Notice,
+                    &notice,
+                    false,
+                    highlight,
+                );
+                finish_transcript_block(lines, streams, highlight);
+            }
         }
-        rcode_protocol::Role::System => {}
     }
 }
 
@@ -4447,7 +4465,7 @@ fn seed_transcript_history_with_child_agent(
     if lines.is_empty() {
         let roots = root_input_anchors(session_id, messages);
         let root_finals = unique_root_final_anchors(session_id, messages, &roots, root_retries);
-        let mut tool_presentations = ToolPresentation::history(session_id, messages).into_iter();
+        let mut tool_presentations = ToolPresentation::history_indexed(session_id, messages);
         for (message_index, message) in messages.iter().enumerate() {
             let final_anchor = root_finals.get(&message_index).cloned().or_else(|| {
                 child_agent_id.and_then(|child_agent_id| {
@@ -4462,15 +4480,14 @@ fn seed_transcript_history_with_child_agent(
                     })
                 })
             });
-            let tool_presentation = (message.role == rcode_protocol::Role::Tool)
-                .then(|| tool_presentations.next())
-                .flatten()
-                .map(|mut presentation| {
+            let tool_presentation = tool_presentations.remove(&message_index).map(
+                |mut presentation| {
                     if let Some(markdown) = tool_results.get(&message_index) {
                         presentation.result_markdown = Some(markdown.clone());
                     }
                     presentation
-                });
+                },
+            );
             append_dialog_message(
                 lines,
                 stream_open,

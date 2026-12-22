@@ -12,16 +12,21 @@ use rcode_core::{
     BoxFuture, ConfigReloadStatus, CoreError, CoreResult, HookOutcome, Scope,
 };
 use rcode_protocol::{
-    hooks, keys, topics, ActivityStatus, AgentId, ArtifactEntry, ContextMode, DialogMessage,
-    LlmRequest, LlmRequestHookPayload, LlmResponse, ModelFieldPatch, ModelSpec, Role,
-    SessionModelPatch, SessionStore, SubagentResult,
-    SubagentResultHookPayload, SubagentResume, SubagentSpawnHookPayload, SubagentSpawner,
-    ThinkingLevel,
-    TokenMeasurements, ToolCallRequest, ToolCallResult, TurnCompletionStatus,
-    OperationSource, TurnSubmittedEvent,
+    hooks, keys, topics, ActivityStatus, AgentId, ArtifactEntry, BgTaskDelays, BgTaskInvocation,
+    BgTaskMode, BgTaskOptions, BgTaskOwner, BgTaskPolicy, ChildConversation, ContextMode,
+    DialogMessage, LlmRequest, LlmRequestHookPayload, LlmResponse, MessageAppendReceipt,
+    ModelFieldPatch, ModelSpec, Role, SessionId, SessionLease, SessionMeta,
+    SessionModelPatch, SessionPromptCache, SessionStore, StoreDeleteOutcome,
+    StoreModelPatchOutcome, SubagentResult, SubagentResultHookPayload, SubagentResume,
+    SubagentSpawnHookPayload, SubagentSpawner, ThinkingLevel, TokenMeasurements,
+    Tool, ToolCallRequest, ToolCallResult, ToolDefinition, ToolPresentation,
+    ToolPresentationHandle, ToolPresentationStatus, TurnCompletionStatus, TurnMetricsRecord,
+    TurnMetricsSummary, OperationSource, TurnSubmittedEvent,
     TurnDisplayAnchorKind, TurnId, WorkspacePolicy, TURN_DISPLAY_ANCHOR_KEY,
+    run_bgtask_factory,
 };
-use std::collections::BTreeMap;
+use async_trait::async_trait;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -4334,7 +4339,7 @@ async fn resume_lookup_miss_completed_task_and_continuation_are_actionable() {
                     assert!(child_id.0.starts_with("agent-"));
 
                     let mut wrong = child_id.0.clone();
-                    let last = wrong.pop().expect("UUID last character");
+                    let last = wrong.pop().expect("child ID last character");
                     wrong.push(if last == 'a' { 'b' } else { 'a' });
                     let wrong_id = AgentId::new(wrong);
                     assert_eq!(wrong_id.0.len(), child_id.0.len());
@@ -4359,7 +4364,7 @@ async fn resume_lookup_miss_completed_task_and_continuation_are_actionable() {
                             ),
                         )
                         .await
-                        .expect_err("one-character wrong UUID must miss lookup");
+                        .expect_err("one-character wrong child ID must miss lookup");
                     let lookup_message = lookup.to_string();
                     assert!(
                         lookup_message.contains(&format!("'{}'", wrong_id.0)),
@@ -5559,6 +5564,1253 @@ async fn resume_restores_recorded_settings_and_ignores_hook_mutation() {
             }
         }
         assert!(found_resumed, "resumed child request must be observed");
+        harness.stop().await;
+    })
+    .await;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CollisionKind {
+    Registration,
+    Recovery,
+    History,
+}
+
+struct CollisionPlan {
+    probes: Mutex<Vec<AgentId>>,
+    scheduled: Mutex<VecDeque<CollisionKind>>,
+    active: Mutex<Option<(AgentId, CollisionKind)>>,
+    always_registration: AtomicBool,
+    fail_storage: AtomicBool,
+}
+
+impl CollisionPlan {
+    fn new(kinds: impl IntoIterator<Item = CollisionKind>) -> Arc<Self> {
+        Arc::new(Self {
+            probes: Mutex::new(Vec::new()),
+            scheduled: Mutex::new(kinds.into_iter().collect()),
+            active: Mutex::new(None),
+            always_registration: AtomicBool::new(false),
+            fail_storage: AtomicBool::new(false),
+        })
+    }
+
+    fn probes(&self) -> Vec<AgentId> {
+        self.probes.lock().unwrap().clone()
+    }
+
+    fn schedule_on_probe(&self, candidate: &AgentId) -> CoreResult<Option<CollisionKind>> {
+        self.probes.lock().unwrap().push(candidate.clone());
+        if self.fail_storage.load(Ordering::SeqCst) {
+            *self.active.lock().unwrap() = None;
+            return Err(CoreError::External {
+                extension: "collision_store".to_string(),
+                message: "storage read failed".to_string(),
+            });
+        }
+        let kind = if self.always_registration.load(Ordering::SeqCst) {
+            Some(CollisionKind::Registration)
+        } else {
+            self.scheduled.lock().unwrap().pop_front()
+        };
+        *self.active.lock().unwrap() = kind.map(|kind| (candidate.clone(), kind));
+        Ok(kind)
+    }
+
+    fn matches(&self, agent_id: &AgentId, kind: CollisionKind) -> bool {
+        self.active
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|(active_id, active_kind)| {
+                active_id == agent_id && *active_kind == kind
+            })
+    }
+}
+
+struct CollisionStore {
+    inner: Arc<MemoryStore>,
+    plan: Arc<CollisionPlan>,
+}
+
+#[async_trait]
+impl SessionStore for CollisionStore {
+    async fn create_session(&self, meta: SessionMeta) -> CoreResult<()> {
+        self.inner.create_session(meta).await
+    }
+
+    async fn list_sessions(&self) -> CoreResult<Vec<SessionMeta>> {
+        self.inner.list_sessions().await
+    }
+
+    async fn load_session(&self, session_id: &SessionId) -> CoreResult<SessionMeta> {
+        self.inner.load_session(session_id).await
+    }
+
+    async fn update_session_metadata(
+        &self,
+        session_id: &SessionId,
+        metadata: BTreeMap<String, Option<String>>,
+    ) -> CoreResult<SessionMeta> {
+        self.inner
+            .update_session_metadata(session_id, metadata)
+            .await
+    }
+
+    async fn patch_session_model(
+        &self,
+        session_id: &SessionId,
+        patch: SessionModelPatch,
+    ) -> CoreResult<StoreModelPatchOutcome> {
+        self.inner.patch_session_model(session_id, patch).await
+    }
+
+    async fn delete_session(
+        &self,
+        session_id: &SessionId,
+    ) -> CoreResult<StoreDeleteOutcome> {
+        self.inner.delete_session(session_id).await
+    }
+
+    async fn lease_session(&self, session_id: &SessionId) -> CoreResult<Arc<dyn SessionLease>> {
+        let inner = self.inner.lease_session(session_id).await?;
+        Ok(Arc::new(CollisionLease {
+            inner,
+            plan: Arc::clone(&self.plan),
+        }))
+    }
+}
+
+struct CollisionLease {
+    inner: Arc<dyn SessionLease>,
+    plan: Arc<CollisionPlan>,
+}
+
+#[async_trait]
+impl SessionLease for CollisionLease {
+    fn session_id(&self) -> &SessionId {
+        self.inner.session_id()
+    }
+
+    async fn append_message(
+        &self,
+        agent_id: &AgentId,
+        message: DialogMessage,
+    ) -> CoreResult<()> {
+        self.inner.append_message(agent_id, message).await
+    }
+
+    async fn append_message_with_receipt(
+        &self,
+        agent_id: &AgentId,
+        message: DialogMessage,
+    ) -> CoreResult<MessageAppendReceipt> {
+        self.inner
+            .append_message_with_receipt(agent_id, message)
+            .await
+    }
+
+    async fn load_messages(&self, agent_id: &AgentId) -> CoreResult<Vec<DialogMessage>> {
+        if self.plan.matches(agent_id, CollisionKind::History) {
+            return Ok(vec![DialogMessage::user("collision history", 1)]);
+        }
+        self.inner.load_messages(agent_id).await
+    }
+
+    async fn fork_messages(&self, source: &AgentId, target: &AgentId) -> CoreResult<()> {
+        self.inner.fork_messages(source, target).await
+    }
+
+    async fn fork_child_messages(
+        &self,
+        source: &AgentId,
+        target: &AgentId,
+        active_call_ids: Option<Arc<[String]>>,
+    ) -> CoreResult<()> {
+        self.inner
+            .fork_child_messages(source, target, active_call_ids)
+            .await
+    }
+
+    async fn record_turn_metrics(&self, record: &TurnMetricsRecord) -> CoreResult<bool> {
+        self.inner.record_turn_metrics(record).await
+    }
+
+    async fn summarize_turn_metrics(&self) -> CoreResult<Option<TurnMetricsSummary>> {
+        self.inner.summarize_turn_metrics().await
+    }
+
+    async fn load_turn_metrics_page(
+        &self,
+        after_record_id: Option<&str>,
+        limit: usize,
+    ) -> CoreResult<Option<rcode_protocol::TurnMetricsPage>> {
+        self.inner
+            .load_turn_metrics_page(after_record_id, limit)
+            .await
+    }
+
+    async fn list_child_conversations(&self) -> CoreResult<Option<Vec<ChildConversation>>> {
+        self.inner.list_child_conversations().await
+    }
+
+    async fn load_turn_metrics_by_record_ids(
+        &self,
+        record_ids: &[String],
+    ) -> CoreResult<Option<Vec<rcode_protocol::TurnMetricsView>>> {
+        self.inner
+            .load_turn_metrics_by_record_ids(record_ids)
+            .await
+    }
+
+    async fn register_child_conversation(&self, child: &ChildConversation) -> CoreResult<bool> {
+        self.inner.register_child_conversation(child).await
+    }
+
+    async fn register_named_child_conversation(
+        &self,
+        child: &ChildConversation,
+        fork: Option<(&AgentId, Option<Arc<[String]>>)>,
+    ) -> CoreResult<bool> {
+        self.inner
+            .register_named_child_conversation(child, fork)
+            .await
+    }
+
+    async fn record_child_resume(
+        &self,
+        child_agent_id: &AgentId,
+        resumed_at: u64,
+    ) -> CoreResult<bool> {
+        self.inner
+            .record_child_resume(child_agent_id, resumed_at)
+            .await
+    }
+
+    async fn load_child_conversation(
+        &self,
+        child_agent_id: &AgentId,
+    ) -> CoreResult<Option<ChildConversation>> {
+        if !child_agent_id.0.starts_with("agent-") {
+            return self.inner.load_child_conversation(child_agent_id).await;
+        }
+        match self.plan.schedule_on_probe(child_agent_id)? {
+            Some(CollisionKind::Registration) => Ok(Some(ChildConversation {
+                child_agent_id: child_agent_id.clone(),
+                parent_agent_id: AgentId::new("collision-parent"),
+                role: None,
+                title: None,
+                context_mode: ContextMode::Isolated,
+                created_at: None,
+                resumed_at: None,
+            })),
+            Some(CollisionKind::Recovery)
+            | Some(CollisionKind::History)
+            | None => self.inner.load_child_conversation(child_agent_id).await,
+        }
+    }
+
+    async fn load_prompt_cache(
+        &self,
+        agent_id: &AgentId,
+    ) -> CoreResult<Vec<SessionPromptCache>> {
+        self.inner.load_prompt_cache(agent_id).await
+    }
+
+    async fn store_prompt_cache(
+        &self,
+        agent_id: &AgentId,
+        records: &[SessionPromptCache],
+    ) -> CoreResult<bool> {
+        self.inner.store_prompt_cache(agent_id, records).await
+    }
+
+    async fn load_agent_recovery(
+        &self,
+        agent_id: &AgentId,
+    ) -> CoreResult<Option<rcode_protocol::AgentRecovery>> {
+        if self.plan.matches(agent_id, CollisionKind::Recovery) {
+            let record = common::direct_child_recovery(
+                self.inner.session_id(),
+                agent_id,
+                &AgentId::new("collision-parent"),
+                None,
+                ContextMode::Isolated,
+                &[],
+            );
+            return Ok(Some(record));
+        }
+        self.inner.load_agent_recovery(agent_id).await
+    }
+
+    async fn store_agent_recovery(
+        &self,
+        agent_id: &AgentId,
+        recovery: &rcode_protocol::AgentRecovery,
+    ) -> CoreResult<bool> {
+        self.inner.store_agent_recovery(agent_id, recovery).await
+    }
+
+    async fn release(&self) -> CoreResult<()> {
+        self.inner.release().await
+    }
+}
+
+fn collision_provider() -> Arc<FakeProvider> {
+    let responder: Respond = Arc::new(
+        |scope: Scope, request: LlmRequest, _index: usize| -> BoxFuture<
+            'static,
+            CoreResult<LlmResponse>,
+        > {
+            let context = scope.get_inherited(&keys::AGENT_CONTEXT).ok().flatten();
+            Box::pin(async move {
+                let context = context.expect("agent context");
+                if context.depth == 0 {
+                    if has_tool_result(&request) {
+                        Ok(common::text_response("parent done"))
+                    } else {
+                        Ok(common::tool_response(
+                            "delegate",
+                            vec![common::tool_call("delegate-1", "delegate", &[])],
+                        ))
+                    }
+                } else {
+                    Ok(common::text_response("child done"))
+                }
+            })
+        },
+    );
+    FakeProvider::new("fake", responder)
+}
+
+#[tokio::test]
+async fn spawned_child_retries_registration_recovery_and_history_collisions_under_one_lease() {
+    within(async {
+        let config = AgentRuntimeConfig {
+            default_provider: "fake".to_string(),
+            ..AgentRuntimeConfig::default()
+        };
+        let provider = collision_provider();
+        let store = MemoryStore::new();
+        let plan = CollisionPlan::new([
+            CollisionKind::Registration,
+            CollisionKind::Recovery,
+            CollisionKind::History,
+        ]);
+        let outcomes: SpawnOutcomes = Arc::new(Mutex::new(Vec::new()));
+        let executor = delegate_executor(
+            Arc::clone(&outcomes),
+            "collision child",
+            ContextMode::Isolated,
+            None,
+        );
+        let harness = Harness::start(&config, |root, providers, _tools| {
+            providers.declare_provider(as_provider(Arc::clone(&provider)));
+            root.register_service::<dyn rcode_protocol::ToolExecutor>(as_executor(
+                Arc::clone(&executor),
+            ))
+            .unwrap();
+            let store_service: Arc<dyn SessionStore> = Arc::new(CollisionStore {
+                inner: Arc::clone(&store),
+                plan: Arc::clone(&plan),
+            });
+            root.register_service::<dyn SessionStore>(store_service).unwrap();
+        })
+        .await;
+        let meta = harness.create_session().await;
+        let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+        harness
+            .submit(&meta.session_id, "collision-retry", "parent ask")
+            .await;
+        assert_eq!(
+            Harness::next_completion(&mut completed, &TurnId::new("collision-retry"))
+                .await
+                .status,
+            TurnCompletionStatus::Completed
+        );
+
+        let result = {
+            let outcomes = outcomes.lock().unwrap();
+            assert_eq!(outcomes.len(), 1);
+            outcomes[0]
+                .as_ref()
+                .expect("colliding candidates must be retried")
+                .clone()
+        };
+        let probes = plan.probes();
+        assert_eq!(
+            probes.len(),
+            4,
+            "three collisions must consume three candidates before success"
+        );
+        assert_eq!(result.child_agent_id, probes[3]);
+        for probe in &probes[..3] {
+            if probe == &result.child_agent_id {
+                continue;
+            }
+            assert!(
+                store.child_conversation(&meta.session_id, probe).is_none(),
+                "colliding candidate '{probe:?}' must not be registered"
+            );
+            assert!(
+                store.agent_recovery(&meta.session_id, probe).is_none(),
+                "colliding candidate '{probe:?}' must not write recovery"
+            );
+            assert!(
+                store.messages(&meta.session_id, probe).is_empty(),
+                "colliding candidate '{probe:?}' must not write history"
+            );
+        }
+        assert!(store
+            .child_conversation(&meta.session_id, &result.child_agent_id)
+            .is_some());
+        assert!(store
+            .agent_recovery(&meta.session_id, &result.child_agent_id)
+            .is_some());
+        assert_eq!(
+            store.lease_session_calls(),
+            1,
+            "candidate retries must reuse the spawning turn's lease"
+        );
+        harness.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn spawned_child_collision_retries_are_bounded_and_leave_no_state() {
+    within(async {
+        let config = AgentRuntimeConfig {
+            default_provider: "fake".to_string(),
+            ..AgentRuntimeConfig::default()
+        };
+        let provider = collision_provider();
+        let store = MemoryStore::new();
+        let plan = CollisionPlan::new(Vec::<CollisionKind>::new());
+        plan.always_registration.store(true, Ordering::SeqCst);
+        let outcomes: SpawnOutcomes = Arc::new(Mutex::new(Vec::new()));
+        let executor = delegate_executor(
+            Arc::clone(&outcomes),
+            "exhausted child",
+            ContextMode::Isolated,
+            None,
+        );
+        let harness = Harness::start(&config, |root, providers, _tools| {
+            providers.declare_provider(as_provider(Arc::clone(&provider)));
+            root.register_service::<dyn rcode_protocol::ToolExecutor>(as_executor(
+                Arc::clone(&executor),
+            ))
+            .unwrap();
+            let store_service: Arc<dyn SessionStore> = Arc::new(CollisionStore {
+                inner: Arc::clone(&store),
+                plan: Arc::clone(&plan),
+            });
+            root.register_service::<dyn SessionStore>(store_service).unwrap();
+        })
+        .await;
+        let meta = harness.create_session().await;
+        let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+        harness
+            .submit(&meta.session_id, "collision-exhaustion", "parent ask")
+            .await;
+        assert_eq!(
+            Harness::next_completion(&mut completed, &TurnId::new("collision-exhaustion"))
+                .await
+                .status,
+            TurnCompletionStatus::Completed
+        );
+
+        {
+            let outcomes = outcomes.lock().unwrap();
+            match outcomes[0].as_ref().expect_err("exhausted collisions must fail") {
+                CoreError::External { extension, message } => {
+                    assert_eq!(extension, "agent_runtime");
+                    assert!(
+                        message.contains("after 64 attempts"),
+                        "unexpected exhaustion diagnostic: {message}"
+                    );
+                }
+                other => panic!("unexpected error: {other:?}"),
+            }
+        }
+        let probes = plan.probes();
+        assert_eq!(probes.len(), 64);
+        assert!(store.child_conversations(&meta.session_id).is_empty());
+        for probe in probes {
+            assert!(store.agent_recovery(&meta.session_id, &probe).is_none());
+            assert!(store.messages(&meta.session_id, &probe).is_empty());
+        }
+        harness.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn spawned_child_storage_error_is_propagated_without_collision_retry() {
+    within(async {
+        let config = AgentRuntimeConfig {
+            default_provider: "fake".to_string(),
+            ..AgentRuntimeConfig::default()
+        };
+        let provider = collision_provider();
+        let store = MemoryStore::new();
+        let plan = CollisionPlan::new(Vec::<CollisionKind>::new());
+        plan.fail_storage.store(true, Ordering::SeqCst);
+        let outcomes: SpawnOutcomes = Arc::new(Mutex::new(Vec::new()));
+        let executor = delegate_executor(
+            Arc::clone(&outcomes),
+            "failed child",
+            ContextMode::Isolated,
+            None,
+        );
+        let harness = Harness::start(&config, |root, providers, _tools| {
+            providers.declare_provider(as_provider(Arc::clone(&provider)));
+            root.register_service::<dyn rcode_protocol::ToolExecutor>(as_executor(
+                Arc::clone(&executor),
+            ))
+            .unwrap();
+            let store_service: Arc<dyn SessionStore> = Arc::new(CollisionStore {
+                inner: Arc::clone(&store),
+                plan: Arc::clone(&plan),
+            });
+            root.register_service::<dyn SessionStore>(store_service).unwrap();
+        })
+        .await;
+        let meta = harness.create_session().await;
+        let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+        harness
+            .submit(&meta.session_id, "collision-storage-error", "parent ask")
+            .await;
+        assert_eq!(
+            Harness::next_completion(&mut completed, &TurnId::new("collision-storage-error"))
+                .await
+                .status,
+            TurnCompletionStatus::Completed
+        );
+
+        {
+            let outcomes = outcomes.lock().unwrap();
+            match outcomes[0].as_ref().expect_err("storage errors must propagate") {
+                CoreError::External { extension, message } => {
+                    assert_eq!(extension, "collision_store");
+                    assert_eq!(message, "storage read failed");
+                }
+                other => panic!("unexpected error: {other:?}"),
+            }
+        }
+        let probes = plan.probes();
+        assert_eq!(
+            probes.len(),
+            1,
+            "a storage failure must not be retried as a candidate collision"
+        );
+        assert!(store
+            .child_conversation(&meta.session_id, &probes[0])
+            .is_none());
+        assert!(store
+            .agent_recovery(&meta.session_id, &probes[0])
+            .is_none());
+        harness.stop().await;
+    })
+    .await;
+}
+
+struct StubBackgroundTool {
+    name: String,
+}
+
+#[async_trait]
+impl Tool for StubBackgroundTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: self.name.clone(),
+            description: "transferred delegate".to_string(),
+            parameters: Vec::new(),
+            raw_json_schema: None,
+        }
+    }
+
+    async fn execute(
+        &self,
+        _scope: &Scope,
+        _workspace_policy: &WorkspacePolicy,
+        _args: serde_json::Map<String, serde_json::Value>,
+    ) -> CoreResult<String> {
+        Ok("unused".to_string())
+    }
+}
+
+struct TransferredSpawnExecutor {
+    outcome: Arc<
+        Mutex<
+            Option<(
+                CoreResult<SubagentResult>,
+                ToolPresentation,
+                ToolPresentation,
+            )>,
+        >,
+    >,
+}
+
+#[async_trait]
+impl rcode_protocol::ToolExecutor for TransferredSpawnExecutor {
+    async fn execute_batch(
+        &self,
+        _scope: &Scope,
+        _batch_id: String,
+        _calls: Vec<ToolCallRequest>,
+    ) -> CoreResult<Vec<ToolCallResult>> {
+        Err(CoreError::Config(
+            "transferred spawn executor requires presented dispatch".to_string(),
+        ))
+    }
+
+    async fn execute_batch_presented(
+        &self,
+        scope: &Scope,
+        _batch_id: String,
+        calls: Vec<ToolCallRequest>,
+        presentations: Vec<ToolPresentationHandle>,
+    ) -> CoreResult<Vec<ToolCallResult>> {
+        let owner = scope.require_service::<dyn BgTaskOwner>()?;
+        let call = calls
+            .into_iter()
+            .next()
+            .ok_or_else(|| CoreError::Config("expected a delegate call".to_string()))?;
+        let presentation = presentations
+            .into_iter()
+            .next()
+            .ok_or_else(|| CoreError::Config("expected a presentation handle".to_string()))?;
+        let provider: Arc<dyn Tool> = Arc::new(StubBackgroundTool {
+            name: call.name.clone(),
+        });
+        let invocation = BgTaskInvocation::new(
+            call.clone(),
+            BgTaskOptions {
+                mode: BgTaskMode::Background,
+                policy: BgTaskPolicy::Always,
+                id: Some("transferred-subagent".to_string()),
+                description: "transferred subagent".to_string(),
+            },
+            BgTaskDelays::default(),
+            presentation.clone(),
+            provider,
+        );
+        let outcome = Arc::clone(&self.outcome);
+        let call_id = call.id.clone();
+        let tool_name = call.name.clone();
+        let ack = run_bgtask_factory(&owner, scope, invocation, move |work_scope| {
+            let outcome = Arc::clone(&outcome);
+            let presentation = presentation.clone();
+            let call_id = call_id.clone();
+            let tool_name = tool_name.clone();
+            async move {
+                for _ in 0..100_000 {
+                    if presentation.snapshot().status == ToolPresentationStatus::Backgrounded {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+                let sealed_before = presentation.snapshot();
+                let result = match work_scope.require_service::<dyn SubagentSpawner>() {
+                    Ok(spawner) => {
+                        spawner
+                            .run_subagent_presented(
+                                &work_scope,
+                                None,
+                                subagent_spec("transferred child", ContextMode::Isolated),
+                                presentation.clone(),
+                            )
+                            .await
+                    }
+                    Err(error) => Err(error),
+                };
+                let sealed_after = presentation.snapshot();
+                *outcome.lock().unwrap() = Some((result, sealed_before, sealed_after));
+                ToolCallResult {
+                    call_id,
+                    name: tool_name,
+                    output: "transferred child done".to_string(),
+                    is_error: false,
+                    truncated: false,
+                }
+            }
+        })
+        .await?;
+        Ok(vec![ack])
+    }
+}
+
+#[tokio::test]
+async fn transferred_presented_launch_succeeds_from_sealed_handoff_without_writes() {
+    within(async {
+        let config = AgentRuntimeConfig {
+            default_provider: "fake".to_string(),
+            ..AgentRuntimeConfig::default()
+        };
+        let provider = collision_provider();
+        let store = MemoryStore::new();
+        let outcome_slot: Arc<
+            Mutex<Option<(CoreResult<SubagentResult>, ToolPresentation, ToolPresentation)>>,
+        > = Arc::new(Mutex::new(None));
+        let executor: Arc<dyn rcode_protocol::ToolExecutor> = Arc::new(
+            TransferredSpawnExecutor {
+                outcome: Arc::clone(&outcome_slot),
+            },
+        );
+        let harness = Harness::start(&config, |root, providers, _tools| {
+            providers.declare_provider(as_provider(Arc::clone(&provider)));
+            root.register_service::<dyn rcode_protocol::ToolExecutor>(Arc::clone(&executor))
+                .unwrap();
+            root.register_service::<dyn SessionStore>(as_store(Arc::clone(&store)))
+                .unwrap();
+        })
+        .await;
+        let meta = harness.create_session().await;
+        let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+        harness
+            .submit(&meta.session_id, "transferred-launch", "parent ask")
+            .await;
+        assert_eq!(
+            Harness::next_completion(&mut completed, &TurnId::new("transferred-launch"))
+                .await
+                .status,
+            TurnCompletionStatus::Completed
+        );
+        for _ in 0..100_000 {
+            let ready = {
+                let slot = outcome_slot.lock().unwrap();
+                slot.is_some()
+            };
+            if ready {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        let (outcome, sealed_before, sealed_after) = outcome_slot
+            .lock()
+            .unwrap()
+            .take()
+            .expect("transferred spawn completed");
+        assert_eq!(sealed_before.status, ToolPresentationStatus::Backgrounded);
+        assert_eq!(
+            sealed_after, sealed_before,
+            "transferred launch must not write references or previews to the sealed original"
+        );
+        let result = outcome.expect("transferred presented launch must succeed");
+        assert_eq!(result.status, TurnCompletionStatus::Completed);
+        assert_eq!(result.output, "child done");
+        let words: Vec<&str> = result
+            .child_agent_id
+            .0
+            .strip_prefix("agent-")
+            .expect("word child ID prefix")
+            .split('-')
+            .collect();
+        assert_eq!(words.len(), 3);
+        assert!(store
+            .child_conversation(&meta.session_id, &result.child_agent_id)
+            .is_some());
+        assert!(store
+            .agent_recovery(&meta.session_id, &result.child_agent_id)
+            .is_some());
+        harness.stop().await;
+    })
+    .await;
+}
+
+fn auto_presented_provider() -> Arc<FakeProvider> {
+    let responder: Respond = Arc::new(
+        |scope: Scope, request: LlmRequest, _index: usize| -> BoxFuture<
+            'static,
+            CoreResult<LlmResponse>,
+        > {
+            let context = scope.get_inherited(&keys::AGENT_CONTEXT).ok().flatten();
+            Box::pin(async move {
+                let context = context.expect("agent context");
+                if context.depth > 0 {
+                    return Ok(common::text_response("child done"));
+                }
+                let tool_results = request
+                    .messages
+                    .iter()
+                    .filter(|message| message.role == Role::Tool)
+                    .count();
+                Ok(match tool_results {
+                    0 => common::tool_response(
+                        "auto spawn",
+                        vec![common::tool_call("auto-spawn", "delegate", &[])],
+                    ),
+                    1 => common::tool_response(
+                        "auto resume",
+                        vec![common::tool_call("auto-resume", "resume", &[])],
+                    ),
+                    _ => common::text_response("parent done"),
+                })
+            })
+        },
+    );
+    FakeProvider::new("fake", responder)
+}
+
+struct AutoPresentedExecutor {
+    child_id: Arc<Mutex<Option<AgentId>>>,
+    outcomes: Arc<Mutex<Vec<CoreResult<SubagentResult>>>>,
+}
+
+#[async_trait]
+impl rcode_protocol::ToolExecutor for AutoPresentedExecutor {
+    async fn execute_batch(
+        &self,
+        _scope: &Scope,
+        _batch_id: String,
+        _calls: Vec<ToolCallRequest>,
+    ) -> CoreResult<Vec<ToolCallResult>> {
+        Err(CoreError::Config(
+            "auto presented executor requires presented dispatch".to_string(),
+        ))
+    }
+
+    async fn execute_batch_presented(
+        &self,
+        scope: &Scope,
+        _batch_id: String,
+        calls: Vec<ToolCallRequest>,
+        presentations: Vec<ToolPresentationHandle>,
+    ) -> CoreResult<Vec<ToolCallResult>> {
+        let owner = scope.require_service::<dyn BgTaskOwner>()?;
+        let call = calls
+            .into_iter()
+            .next()
+            .ok_or_else(|| CoreError::Config("expected one presented call".to_string()))?;
+        let presentation = presentations
+            .into_iter()
+            .next()
+            .ok_or_else(|| CoreError::Config("expected a presentation handle".to_string()))?;
+        let provider: Arc<dyn Tool> = Arc::new(StubBackgroundTool {
+            name: call.name.clone(),
+        });
+        let invocation = BgTaskInvocation::new(
+            call.clone(),
+            BgTaskOptions {
+                mode: BgTaskMode::Auto,
+                policy: BgTaskPolicy::Always,
+                id: None,
+                description: format!("auto {}", call.name),
+            },
+            BgTaskDelays {
+                auto_after_ms: 60_000,
+                wake_delay_ms: 60_000,
+            },
+            presentation.clone(),
+            provider,
+        );
+        let child_id = Arc::clone(&self.child_id);
+        let outcomes = Arc::clone(&self.outcomes);
+        let call_id = call.id.clone();
+        let tool_name = call.name.clone();
+        let is_spawn = tool_name == "delegate";
+        let result = run_bgtask_factory(&owner, scope, invocation, move |work_scope| {
+            let child_id = Arc::clone(&child_id);
+            let outcomes = Arc::clone(&outcomes);
+            let presentation = presentation.clone();
+            let call_id = call_id.clone();
+            let tool_name = tool_name.clone();
+            async move {
+                let outcome = match work_scope.require_service::<dyn SubagentSpawner>() {
+                    Ok(spawner) => {
+                        if is_spawn {
+                            spawner
+                                .run_subagent_presented(
+                                    &work_scope,
+                                    None,
+                                    subagent_spec("auto child task", ContextMode::Isolated),
+                                    presentation.clone(),
+                                )
+                                .await
+                        } else {
+                            let target = child_id.lock().unwrap().clone();
+                            match target {
+                                Some(agent_id) => {
+                                    spawner
+                                        .resume_subagent_presented(
+                                            &work_scope,
+                                            None,
+                                            common::direct_resume(
+                                                agent_id,
+                                                Some("auto resumed task"),
+                                            ),
+                                            presentation.clone(),
+                                        )
+                                        .await
+                                }
+                                None => Err(CoreError::Config(
+                                    "auto resume is missing the spawned child".to_string(),
+                                )),
+                            }
+                        }
+                    }
+                    Err(error) => Err(error),
+                };
+                let (output, is_error) = match &outcome {
+                    Ok(result) => {
+                        if is_spawn {
+                            *child_id.lock().unwrap() = Some(result.child_agent_id.clone());
+                        }
+                        (format!("auto child:{}", result.child_agent_id.0), false)
+                    }
+                    Err(error) => (error.to_string(), true),
+                };
+                outcomes.lock().unwrap().push(outcome);
+                ToolCallResult {
+                    call_id,
+                    name: tool_name,
+                    output,
+                    is_error,
+                    truncated: false,
+                }
+            }
+        })
+        .await?;
+        Ok(vec![result])
+    }
+}
+
+#[tokio::test]
+async fn default_auto_presented_spawn_and_resume_succeed_before_transfer() {
+    within(async {
+        let config = AgentRuntimeConfig {
+            default_provider: "fake".to_string(),
+            ..AgentRuntimeConfig::default()
+        };
+        let provider = auto_presented_provider();
+        let store = MemoryStore::new();
+        let child_id: Arc<Mutex<Option<AgentId>>> = Arc::new(Mutex::new(None));
+        let outcomes: Arc<Mutex<Vec<CoreResult<SubagentResult>>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let executor: Arc<dyn rcode_protocol::ToolExecutor> =
+            Arc::new(AutoPresentedExecutor {
+                child_id: Arc::clone(&child_id),
+                outcomes: Arc::clone(&outcomes),
+            });
+        let harness = Harness::start(&config, |root, providers, _tools| {
+            providers.declare_provider(as_provider(Arc::clone(&provider)));
+            root.register_service::<dyn rcode_protocol::ToolExecutor>(Arc::clone(&executor))
+                .unwrap();
+            root.register_service::<dyn SessionStore>(as_store(Arc::clone(&store)))
+                .unwrap();
+        })
+        .await;
+        let meta = harness.create_session().await;
+        let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+        harness
+            .submit(&meta.session_id, "auto-presented", "parent ask")
+            .await;
+        let done =
+            Harness::next_completion(&mut completed, &TurnId::new("auto-presented")).await;
+        assert_eq!(done.status, TurnCompletionStatus::Completed);
+        assert_eq!(done.final_content.as_deref(), Some("parent done"));
+
+        let (spawned, resumed) = {
+            let outcomes = outcomes.lock().unwrap();
+            assert_eq!(outcomes.len(), 2, "spawn and resume must both execute");
+            (
+                outcomes[0]
+                    .as_ref()
+                    .expect("auto presented spawn must complete before transfer")
+                    .clone(),
+                outcomes[1]
+                    .as_ref()
+                    .expect("auto presented resume must complete before transfer")
+                    .clone(),
+            )
+        };
+        assert_eq!(spawned.status, TurnCompletionStatus::Completed);
+        assert_eq!(resumed.status, TurnCompletionStatus::Completed);
+        assert_eq!(spawned.child_agent_id, resumed.child_agent_id);
+        assert_eq!(spawned.child_agent_id, *child_id.lock().unwrap().as_ref().unwrap());
+        let registration = store
+            .child_conversation(&meta.session_id, &spawned.child_agent_id)
+            .expect("auto spawned child registration");
+        assert!(
+            registration.resumed_at.is_some(),
+            "auto presented resume must record recency"
+        );
+        let root_agent = AgentId::new(format!("{}.agent-0", meta.session_id.0));
+        let tool_outputs: Vec<String> = store
+            .messages(&meta.session_id, &root_agent)
+            .into_iter()
+            .filter(|message| message.role == Role::Tool)
+            .map(|message| message.content)
+            .collect();
+        assert_eq!(tool_outputs.len(), 2);
+        assert!(
+            tool_outputs
+                .iter()
+                .all(|output| output.starts_with("auto child:")),
+            "auto presented launches must return real results, not acknowledgements: {tool_outputs:?}"
+        );
+        harness.stop().await;
+    })
+    .await;
+}
+
+fn pending_sibling_provider() -> Arc<FakeProvider> {
+    let responder: Respond = Arc::new(
+        |scope: Scope, request: LlmRequest, _index: usize| -> BoxFuture<
+            'static,
+            CoreResult<LlmResponse>,
+        > {
+            let context = scope.get_inherited(&keys::AGENT_CONTEXT).ok().flatten();
+            Box::pin(async move {
+                let context = context.expect("agent context");
+                if context.depth > 0 {
+                    return Ok(common::text_response("fork child done"));
+                }
+                if has_tool_result(&request) {
+                    Ok(common::text_response("parent done"))
+                } else {
+                    Ok(common::tool_response(
+                        "delegate and sibling",
+                        vec![
+                            common::tool_call("delegate-pending", "delegate", &[]),
+                            common::tool_call("sibling-pending", "sibling", &[]),
+                        ],
+                    ))
+                }
+            })
+        },
+    );
+    FakeProvider::new("fake", responder)
+}
+
+struct PendingSiblingForkExecutor {
+    outcome: Arc<Mutex<Option<CoreResult<SubagentResult>>>>,
+    sibling_entered: Gate,
+    sibling_release: Gate,
+    sibling_pending_at_fork: Arc<AtomicBool>,
+}
+
+#[async_trait]
+impl rcode_protocol::ToolExecutor for PendingSiblingForkExecutor {
+    async fn execute_batch(
+        &self,
+        _scope: &Scope,
+        _batch_id: String,
+        _calls: Vec<ToolCallRequest>,
+    ) -> CoreResult<Vec<ToolCallResult>> {
+        Err(CoreError::Config(
+            "pending sibling executor requires presented dispatch".to_string(),
+        ))
+    }
+
+    async fn execute_batch_presented(
+        &self,
+        scope: &Scope,
+        _batch_id: String,
+        calls: Vec<ToolCallRequest>,
+        presentations: Vec<ToolPresentationHandle>,
+    ) -> CoreResult<Vec<ToolCallResult>> {
+        let owner = scope.require_service::<dyn BgTaskOwner>()?;
+        let delegate_index = calls
+            .iter()
+            .position(|call| call.name == "delegate")
+            .ok_or_else(|| CoreError::Config("missing delegate call".to_string()))?;
+        let sibling_index = calls
+            .iter()
+            .position(|call| call.name == "sibling")
+            .ok_or_else(|| CoreError::Config("missing sibling call".to_string()))?;
+        let call = calls[delegate_index].clone();
+        let presentation = presentations
+            .get(delegate_index)
+            .cloned()
+            .ok_or_else(|| CoreError::Config("missing delegate presentation".to_string()))?;
+        let provider: Arc<dyn Tool> = Arc::new(StubBackgroundTool {
+            name: call.name.clone(),
+        });
+        let invocation = BgTaskInvocation::new(
+            call.clone(),
+            BgTaskOptions {
+                mode: BgTaskMode::Background,
+                policy: BgTaskPolicy::Always,
+                id: Some("delayed-fork".to_string()),
+                description: "delayed forked snapshot".to_string(),
+            },
+            BgTaskDelays::default(),
+            presentation.clone(),
+            provider,
+        );
+        let outcome = Arc::clone(&self.outcome);
+        let sibling_entered = self.sibling_entered.clone();
+        let sibling_release = self.sibling_release.clone();
+        let sibling_pending = Arc::clone(&self.sibling_pending_at_fork);
+        let call_id = call.id.clone();
+        let tool_name = call.name.clone();
+        let ack = run_bgtask_factory(&owner, scope, invocation, move |work_scope| {
+            let outcome = Arc::clone(&outcome);
+            let presentation = presentation.clone();
+            let sibling_entered = sibling_entered.clone();
+            let sibling_release = sibling_release.clone();
+            let sibling_pending = Arc::clone(&sibling_pending);
+            let call_id = call_id.clone();
+            let tool_name = tool_name.clone();
+            async move {
+                sibling_entered.wait().await;
+                let result = match work_scope.require_service::<dyn SubagentSpawner>() {
+                    Ok(spawner) => {
+                        spawner
+                            .run_subagent_presented(
+                                &work_scope,
+                                None,
+                                subagent_spec("fork child task", ContextMode::ForkedSnapshot),
+                                presentation.clone(),
+                            )
+                            .await
+                    }
+                    Err(error) => Err(error),
+                };
+                if !sibling_release.is_open() {
+                    sibling_pending.store(true, Ordering::SeqCst);
+                }
+                *outcome.lock().unwrap() = Some(result);
+                sibling_release.open();
+                ToolCallResult {
+                    call_id,
+                    name: tool_name,
+                    output: "delayed fork child".to_string(),
+                    is_error: false,
+                    truncated: false,
+                }
+            }
+        })
+        .await?;
+        let mut results = vec![None; calls.len()];
+        results[delegate_index] = Some(ack);
+        let sibling_call = calls[sibling_index].clone();
+        self.sibling_entered.open();
+        self.sibling_release.wait().await;
+        results[sibling_index] = Some(ToolCallResult {
+            call_id: sibling_call.id,
+            name: sibling_call.name,
+            output: "sibling done".to_string(),
+            is_error: false,
+            truncated: false,
+        });
+        Ok(results
+            .into_iter()
+            .map(|result| result.expect("one result per call"))
+            .collect())
+    }
+}
+
+#[tokio::test]
+async fn explicit_background_forked_snapshot_uses_parent_batch_while_sibling_pending() {
+    within(async {
+        let config = AgentRuntimeConfig {
+            default_provider: "fake".to_string(),
+            ..AgentRuntimeConfig::default()
+        };
+        let provider = pending_sibling_provider();
+        let store = MemoryStore::new();
+        let outcome: Arc<Mutex<Option<CoreResult<SubagentResult>>>> =
+            Arc::new(Mutex::new(None));
+        let sibling_pending_at_fork = Arc::new(AtomicBool::new(false));
+        let executor: Arc<dyn rcode_protocol::ToolExecutor> =
+            Arc::new(PendingSiblingForkExecutor {
+                outcome: Arc::clone(&outcome),
+                sibling_entered: Gate::new(),
+                sibling_release: Gate::new(),
+                sibling_pending_at_fork: Arc::clone(&sibling_pending_at_fork),
+            });
+        let harness = Harness::start(&config, |root, providers, _tools| {
+            providers.declare_provider(as_provider(Arc::clone(&provider)));
+            root.register_service::<dyn rcode_protocol::ToolExecutor>(Arc::clone(&executor))
+                .unwrap();
+            root.register_service::<dyn SessionStore>(as_store(Arc::clone(&store)))
+                .unwrap();
+        })
+        .await;
+        let meta = harness.create_session().await;
+        let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+        harness
+            .submit(&meta.session_id, "delayed-fork", "parent ask")
+            .await;
+        let done = Harness::next_completion(&mut completed, &TurnId::new("delayed-fork")).await;
+        assert_eq!(done.status, TurnCompletionStatus::Completed);
+        assert_eq!(done.final_content.as_deref(), Some("parent done"));
+
+        for _ in 0..100_000 {
+            let ready = {
+                let slot = outcome.lock().unwrap();
+                slot.is_some()
+            };
+            if ready {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        let result = outcome
+            .lock()
+            .unwrap()
+            .take()
+            .expect("background forked snapshot completed")
+            .expect("forked_snapshot must receive the parent batch boundary");
+        assert!(
+            sibling_pending_at_fork.load(Ordering::SeqCst),
+            "the sibling must remain pending while the child forks"
+        );
+        assert_eq!(result.status, TurnCompletionStatus::Completed);
+        assert_eq!(result.output, "fork child done");
+        let root_agent = AgentId::new(format!("{}.agent-0", meta.session_id.0));
+        let forks = store.forks();
+        assert_eq!(forks.len(), 1);
+        assert_eq!(
+            forks[0],
+            (
+                meta.session_id.clone(),
+                root_agent.clone(),
+                result.child_agent_id.clone()
+            )
+        );
+        let child_history = store.messages(&meta.session_id, &result.child_agent_id);
+        assert!(
+            !child_history.iter().any(|message| message
+                .tool_calls
+                .iter()
+                .any(|call| call.id == "delegate-pending" || call.id == "sibling-pending")),
+            "the pending parent batch must be excluded from the forked child"
+        );
+        assert!(child_history
+            .iter()
+            .any(|message| message.role == Role::User && message.content == "fork child task"));
+        assert!(child_history
+            .iter()
+            .any(|message| message.role == Role::Assistant && message.content == "fork child done"));
+
+        let parent_history = store.messages(&meta.session_id, &root_agent);
+        let active_batch = parent_history
+            .iter()
+            .find(|message| {
+                message
+                    .tool_calls
+                    .iter()
+                    .any(|call| call.id == "delegate-pending")
+            })
+            .expect("parent keeps the complete pending batch");
+        assert_eq!(
+            active_batch
+                .tool_calls
+                .iter()
+                .map(|call| call.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["delegate-pending", "sibling-pending"]
+        );
+        let result_ids: Vec<&str> = parent_history
+            .iter()
+            .filter(|message| message.role == Role::Tool)
+            .filter_map(|message| message.tool_call_id.as_deref())
+            .collect();
+        assert_eq!(result_ids, vec!["delegate-pending", "sibling-pending"]);
         harness.stop().await;
     })
     .await;

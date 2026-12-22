@@ -1,26 +1,29 @@
 //! Root-owned continuation and cancellation settlement for tool-call batches.
 
 use crate::execution_metrics::{ExecutionMetrics, EXECUTION_METRICS};
-use crate::injection::AppendCommitGuard;
+use crate::injection::{
+    AppendCommitGuard, DeliveryEnvelope, HistoryWriteFence, MandatoryReportCommit,
+};
+pub(crate) use crate::injection::PendingInjectionDelivery;
 use crate::lease::SESSION_LEASE;
 use crate::recovery::RecoveryExecution;
 use crate::tool_presentation::ToolPresentationLive;
 use crate::util::{lock_or_recover, now_ms};
 use futures_util::FutureExt;
 use rcode_core::{CoreError, CoreResult, Scope, ScopeId};
-use rcode_protocol::topics;
 use rcode_protocol::{
-    AgentId, AgentRecoveryPhase, AgentRetryBlockReason, DialogMessage, OperationMessage, Role,
-    SessionLease, ToolCallRequest, ToolCallResult, ToolPresentation, ToolPresentationOwner,
-    ToolPresentationStatus, TurnCompletionStatus, UserInjectionCommittedEvent,
+    keys, AgentId, AgentRecoveryPhase, AgentRetryBlockReason, BgTaskAck, DialogMessage,
+    OperationMessage, Role, SessionLease, ToolCallRequest, ToolCallResult, ToolPresentation,
+    ToolPresentationOwner, ToolPresentationStatus, TurnCompletionStatus, TOOL_RESULT_IS_ERROR_KEY,
+    TOOL_RESULT_OUTCOME_KEY,
 };
 use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::task::Poll;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, OwnedMutexGuard};
 
 type AppendFuture = Pin<Box<dyn Future<Output = CoreResult<()>> + Send + 'static>>;
 
@@ -49,7 +52,13 @@ struct BatchState {
     failure: Option<String>,
     metrics_observed: bool,
     pending_presentations: VecDeque<ToolPresentation>,
+    pending_acks: Vec<BgTaskAck>,
     turn_interval_frozen: bool,
+    /// Whether validated executor results were recorded for this batch (`record_results`),
+    /// making a durable Complete eligible for committing accepted management-wait receipts.
+    results_recorded: bool,
+    /// Whether deferred wait receipts were already committed or released for this batch.
+    wait_receipts_finalized: bool,
 }
 
 struct AppendState {
@@ -73,7 +82,9 @@ struct ToolBatchEntry {
     presentations: Vec<ToolPresentationOwner>,
     call_ids: Arc<[String]>,
     lease: Arc<dyn SessionLease>,
+    background: Option<Arc<crate::background::TaskBook>>,
     live_presentations: Option<Arc<ToolPresentationLive>>,
+    history_guard: Mutex<Option<OwnedMutexGuard<()>>>,
     state: Mutex<BatchState>,
     polling: AtomicBool,
     wakeup: Notify,
@@ -187,7 +198,92 @@ pub(crate) struct SettlementRegistry {
     appends: Mutex<Vec<Arc<StandaloneAppendEntry>>>,
     child_diagnostics: Mutex<Vec<Arc<ChildDiagnosticEntry>>>,
     child_recoveries: Mutex<Vec<Arc<ChildRecoveryEntry>>>,
+    supervised: Mutex<Vec<Arc<SupervisedSettlementEntry>>>,
+    background: Option<Arc<crate::background::TaskBook>>,
     live_presentations: Option<Arc<ToolPresentationLive>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SupervisedSettlementState {
+    Pending,
+    Abandoned,
+    Transferred,
+    Draining,
+    Drained,
+}
+
+enum SupervisedDrain {
+    All,
+    Scope(ScopeId),
+    Abandoned,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SupervisedDrainAction {
+    Drain,
+    Remove,
+    Skip,
+}
+
+struct SupervisedSettlementEntry {
+    registry: Arc<SettlementRegistry>,
+    scope: Scope,
+    scope_lineage: Arc<[ScopeId]>,
+    state: Mutex<SupervisedSettlementState>,
+    caller: Weak<SettlementRegistry>,
+}
+
+/// Opaque ownership token for one pending background admission's private settlement registry.
+///
+/// The caller registry tracks the entry before the first poll. Successful transfer claims it
+/// atomically; abandonment marks it for caller settlement so nested descendant writes and their
+/// acknowledgement signals are never stranded.
+#[derive(Clone)]
+pub(crate) struct PendingAdmissionSettlement {
+    entry: Arc<SupervisedSettlementEntry>,
+}
+
+impl PendingAdmissionSettlement {
+    /// Atomically claims the task registry for a successful background transfer.
+    pub(crate) fn claim_transfer(&self) -> Option<Arc<SettlementRegistry>> {
+        {
+            let mut state = lock_or_recover(&self.entry.state);
+            if *state != SupervisedSettlementState::Pending {
+                return None;
+            }
+            *state = SupervisedSettlementState::Transferred;
+        }
+        if let Some(caller) = self.entry.caller.upgrade() {
+            lock_or_recover(&caller.supervised)
+                .retain(|candidate| !Arc::ptr_eq(candidate, &self.entry));
+        }
+        Some(Arc::clone(&self.entry.registry))
+    }
+
+    /// Atomically marks the pending admission abandoned so caller settlement drains it and
+    /// later transfer claims fail.
+    pub(crate) fn abandon(&self) {
+        let mut state = lock_or_recover(&self.entry.state);
+        if *state == SupervisedSettlementState::Pending {
+            *state = SupervisedSettlementState::Abandoned;
+        }
+    }
+}
+
+/// Enrolls a pending admission's private registry with the caller registry visible on
+/// `caller_scope`; returns `None` when no caller registry is installed.
+pub(crate) fn enroll_pending_admission_for_scope(
+    caller_scope: &Scope,
+    task_scope: &Scope,
+    agent_id: &AgentId,
+    registry: Arc<SettlementRegistry>,
+) -> CoreResult<Option<PendingAdmissionSettlement>> {
+    let Some(caller) = caller_scope.service::<SettlementRegistry>() else {
+        return Ok(None);
+    };
+    caller
+        .enroll_pending_admission(caller_scope, task_scope, agent_id, registry)
+        .map(Some)
 }
 
 /// Handle for the current turn-loop tool batch.
@@ -197,14 +293,146 @@ pub(crate) struct ToolBatch {
 }
 
 impl SettlementRegistry {
+    #[cfg(test)]
     pub(crate) fn new(live_presentations: Option<Arc<ToolPresentationLive>>) -> Arc<Self> {
+        Self::with_background(live_presentations, None)
+    }
+
+    pub(crate) fn with_background(
+        live_presentations: Option<Arc<ToolPresentationLive>>,
+        background: Option<Arc<crate::background::TaskBook>>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             entries: Mutex::new(Vec::new()),
             appends: Mutex::new(Vec::new()),
             child_diagnostics: Mutex::new(Vec::new()),
             child_recoveries: Mutex::new(Vec::new()),
+            supervised: Mutex::new(Vec::new()),
+            background,
             live_presentations,
         })
+    }
+
+    /// Enrolls one pending admission's private settlement registry with this caller registry.
+    ///
+    /// `task_scope` must be supervised from `caller_scope`; the token claims or abandons the
+    /// enrollment atomically before transfer visibility or pending abandonment.
+    pub(crate) fn enroll_pending_admission(
+        self: &Arc<Self>,
+        caller_scope: &Scope,
+        task_scope: &Scope,
+        agent_id: &AgentId,
+        registry: Arc<SettlementRegistry>,
+    ) -> CoreResult<PendingAdmissionSettlement> {
+        let task_lineage = task_scope.lineage();
+        let caller_lineage = caller_scope.lineage();
+        if task_lineage.len() <= caller_lineage.len()
+            || !task_lineage.starts_with(caller_lineage.as_ref())
+        {
+            return Err(CoreError::Config(
+                "pending admission settlement scope must be supervised from its caller scope"
+                    .to_string(),
+            ));
+        }
+        if let Some(visible) = caller_scope.service::<SettlementRegistry>() {
+            if !Arc::ptr_eq(&visible, self) {
+                return Err(CoreError::Config(
+                    "pending admission caller scope does not resolve this settlement registry"
+                        .to_string(),
+                ));
+            }
+        } else {
+            return Err(CoreError::Config(
+                "pending admission caller scope has no settlement registry".to_string(),
+            ));
+        }
+        if let Some(context) = task_scope.get_inherited(&keys::AGENT_CONTEXT)? {
+            if &context.agent_id != agent_id {
+                return Err(CoreError::Config(
+                    "pending admission agent context does not match its enrollment".to_string(),
+                ));
+            }
+        }
+        let entry = Arc::new(SupervisedSettlementEntry {
+            registry,
+            scope: task_scope.clone(),
+            scope_lineage: task_lineage,
+            state: Mutex::new(SupervisedSettlementState::Pending),
+            caller: Arc::downgrade(self),
+        });
+        lock_or_recover(&self.supervised).push(Arc::clone(&entry));
+        Ok(PendingAdmissionSettlement { entry })
+    }
+
+    async fn settle_supervised(
+        &self,
+        root_scope: &Scope,
+        mode: SupervisedDrain,
+    ) -> CoreResult<()> {
+        let entries = lock_or_recover(&self.supervised).clone();
+        let mut first_error = None;
+        for entry in entries {
+            let scope_matches = match &mode {
+                SupervisedDrain::All | SupervisedDrain::Abandoned => true,
+                SupervisedDrain::Scope(scope_id) => entry.scope_lineage.contains(scope_id),
+            };
+            if !scope_matches {
+                continue;
+            }
+            let action = {
+                let mut state = lock_or_recover(&entry.state);
+                let current = *state;
+                let action = match current {
+                    SupervisedSettlementState::Pending
+                        if matches!(&mode, SupervisedDrain::Abandoned) =>
+                    {
+                        SupervisedDrainAction::Skip
+                    }
+                    SupervisedSettlementState::Pending
+                    | SupervisedSettlementState::Abandoned => SupervisedDrainAction::Drain,
+                    SupervisedSettlementState::Transferred
+                    | SupervisedSettlementState::Drained => SupervisedDrainAction::Remove,
+                    SupervisedSettlementState::Draining => SupervisedDrainAction::Skip,
+                };
+                if matches!(action, SupervisedDrainAction::Drain) {
+                    *state = SupervisedSettlementState::Draining;
+                }
+                action
+            };
+            match action {
+                SupervisedDrainAction::Skip => continue,
+                SupervisedDrainAction::Remove => {
+                    self.remove_supervised(&entry);
+                    continue;
+                }
+                SupervisedDrainAction::Drain => {}
+            }
+            let result = entry
+                .registry
+                .settle_registry_scope_tree_boxed(&entry.scope, root_scope)
+                .await;
+            *lock_or_recover(&entry.state) = SupervisedSettlementState::Drained;
+            self.remove_supervised(&entry);
+            if let Err(error) = result {
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+            }
+        }
+        first_error.map_or(Ok(()), Err)
+    }
+
+    fn remove_supervised(&self, entry: &Arc<SupervisedSettlementEntry>) {
+        lock_or_recover(&self.supervised)
+            .retain(|candidate| !Arc::ptr_eq(candidate, entry));
+    }
+
+    fn settle_registry_scope_tree_boxed<'a>(
+        &'a self,
+        scope: &'a Scope,
+        root_scope: &'a Scope,
+    ) -> Pin<Box<dyn Future<Output = CoreResult<()>> + Send + 'a>> {
+        Box::pin(self.settle_scope_tree(scope, root_scope))
     }
 
     pub(crate) async fn append_message(
@@ -214,15 +442,26 @@ impl SettlementRegistry {
         lease: &Arc<dyn SessionLease>,
         message: DialogMessage,
     ) -> CoreResult<()> {
+        let fence = self
+            .background
+            .as_ref()
+            .map(|background| background.persistence.history_fence());
+        let write = match fence {
+            Some(fence) => {
+                let lease = Arc::clone(lease);
+                let agent_id = agent_id.clone();
+                Box::pin(async move {
+                    let _fence = fence.lock(&agent_id).await;
+                    lease.append_message(&agent_id, message).await
+                })
+            }
+            None => append_owned(Arc::clone(lease), agent_id.clone(), message),
+        };
         let entry = Arc::new(StandaloneAppendEntry {
             agent_id: agent_id.clone(),
             scope_lineage: scope.lineage(),
             state: Mutex::new(AppendState {
-                write: Some(append_owned(
-                    Arc::clone(lease),
-                    agent_id.clone(),
-                    message,
-                )),
+                write: Some(write),
                 failure: None,
             }),
             polling: AtomicBool::new(false),
@@ -255,18 +494,54 @@ impl SettlementRegistry {
                 .ok()
                 .flatten()
         });
+        let fence = self
+            .background
+            .as_ref()
+            .map(|background| background.persistence.history_fence());
+        let delivery = DeliveryEnvelope::ordinary(agent_id.clone(), message, commit_guard);
+        self.append_delivery(scope, lease, agent_id, fence, delivery, recovery)
+            .await
+    }
+
+    /// Retains one mandatory durable report append through the same ordered write path as
+    /// ordinary live injections.
+    ///
+    /// Spec: PROTO-API-01, PROTO-API-06, AGT-API-04
+    pub(crate) async fn append_mandatory_report(
+        &self,
+        scope: &Scope,
+        lease: &Arc<dyn SessionLease>,
+        fence: Arc<HistoryWriteFence>,
+        agent_id: &AgentId,
+        message: DialogMessage,
+        commit: Arc<dyn MandatoryReportCommit>,
+    ) -> CoreResult<()> {
+        let delivery = DeliveryEnvelope::mandatory_report(agent_id.clone(), message, commit);
+        self.append_delivery(scope, lease, agent_id, Some(fence), delivery, None)
+            .await
+    }
+
+    async fn append_delivery(
+        &self,
+        scope: &Scope,
+        lease: &Arc<dyn SessionLease>,
+        agent_id: &AgentId,
+        fence: Option<Arc<HistoryWriteFence>>,
+        delivery: DeliveryEnvelope,
+        recovery: Option<crate::recovery::RecoveryExecution>,
+    ) -> CoreResult<()> {
+        let write = crate::injection::retained_delivery_future(
+            scope.clone(),
+            Arc::clone(lease),
+            fence,
+            delivery,
+            recovery,
+        );
         let entry = Arc::new(StandaloneAppendEntry {
             agent_id: agent_id.clone(),
             scope_lineage: scope.lineage(),
             state: Mutex::new(AppendState {
-                write: Some(append_owned_injection(
-                    scope.clone(),
-                    recovery,
-                    Arc::clone(lease),
-                    agent_id.clone(),
-                    message,
-                    commit_guard,
-                )),
+                write: Some(write),
                 failure: None,
             }),
             polling: AtomicBool::new(false),
@@ -289,6 +564,7 @@ impl SettlementRegistry {
         presentations: Vec<ToolPresentationOwner>,
         lease: Arc<dyn SessionLease>,
         assistant: DialogMessage,
+        history_guard: Option<OwnedMutexGuard<()>>,
     ) -> CoreResult<ToolBatch> {
         if presentations.len() != calls.len() {
             return Err(CoreError::Config(
@@ -323,14 +599,19 @@ impl SettlementRegistry {
             presentations,
             call_ids,
             lease,
+            background: self.background.clone(),
             live_presentations: self.live_presentations.clone(),
+            history_guard: Mutex::new(history_guard),
             state: Mutex::new(BatchState {
                 outcome: BatchOutcome::PreDispatch,
                 writes: VecDeque::from([assistant_write]),
                 failure: None,
                 metrics_observed: false,
                 pending_presentations: VecDeque::new(),
+                pending_acks: Vec::new(),
                 turn_interval_frozen: false,
+                results_recorded: false,
+                wait_receipts_finalized: false,
             }),
             polling: AtomicBool::new(false),
             wakeup: Notify::new(),
@@ -396,11 +677,15 @@ impl SettlementRegistry {
 
     pub(crate) async fn settle_all(&self, root_scope: &Scope) -> CoreResult<()> {
         let result = self.settle_matching(|_| true, |_| true).await;
+        let supervised_result = self
+            .settle_supervised(root_scope, SupervisedDrain::All)
+            .await;
+        let settlement_failed = result.is_err() || supervised_result.is_err();
         let recovery_result = self
-            .settle_child_recoveries(|_| true, result.is_err())
+            .settle_child_recoveries(|_| true, settlement_failed)
             .await;
         self.settle_child_diagnostics(|_| true, root_scope).await;
-        result.and(recovery_result)
+        result.and(supervised_result).and(recovery_result)
     }
 
     pub(crate) async fn settle_agent(
@@ -408,6 +693,9 @@ impl SettlementRegistry {
         agent_id: &AgentId,
         root_scope: &Scope,
     ) -> CoreResult<()> {
+        let supervised_result = self
+            .settle_supervised(root_scope, SupervisedDrain::Abandoned)
+            .await;
         let subtree_lineages: Vec<Arc<[ScopeId]>> = lock_or_recover(&self.child_recoveries)
             .iter()
             .filter(|entry| &entry.agent_id == agent_id)
@@ -425,13 +713,14 @@ impl SettlementRegistry {
                 },
             )
             .await;
+        let settlement_failed = result.is_err() || supervised_result.is_err();
         let recovery_result = self
             .settle_child_recoveries(
                 |entry| {
                     &entry.agent_id == agent_id
                         || lineage_in_prefixes(&entry.scope_lineage, &subtree_lineages)
                 },
-                result.is_err(),
+                settlement_failed,
             )
             .await;
         self.settle_child_diagnostics(
@@ -445,7 +734,7 @@ impl SettlementRegistry {
             root_scope,
         )
         .await;
-        result.and(recovery_result)
+        result.and(supervised_result).and(recovery_result)
     }
 
     /// Publishes cancellation diagnostics for child executions whose owning future was dropped.
@@ -478,10 +767,14 @@ impl SettlementRegistry {
                 |entry| entry.scope_lineage.contains(&scope_id),
             )
             .await;
+        let supervised_result = self
+            .settle_supervised(root_scope, SupervisedDrain::Scope(scope_id))
+            .await;
+        let settlement_failed = result.is_err() || supervised_result.is_err();
         let recovery_result = self
             .settle_child_recoveries(
                 |entry| entry.scope_lineage.contains(&scope_id),
-                result.is_err(),
+                settlement_failed,
             )
             .await;
         self.settle_child_diagnostics(
@@ -489,7 +782,7 @@ impl SettlementRegistry {
             root_scope,
         )
         .await;
-        result.and(recovery_result)
+        result.and(supervised_result).and(recovery_result)
     }
 
     async fn settle_matching(
@@ -833,6 +1126,9 @@ fn start_child_finalization(
                 }
                 execution_metrics.retire_active();
             }
+            // Retire only this child scope's exact local generation after final settlement and
+            // metrics; retained descendants or parent executions must stay untouched.
+            crate::recovery::release_recovery_generation(&scope);
             outcome
         });
     future.shared()
@@ -864,7 +1160,110 @@ fn lineage_in_prefixes(lineage: &[ScopeId], prefixes: &[Arc<[ScopeId]>]) -> bool
         .any(|prefix| lineage.starts_with(prefix.as_ref()))
 }
 
+fn background_ack(entry: &ToolBatchEntry, owner: &ToolPresentationOwner) -> Option<BgTaskAck> {
+    let background = entry.background.as_ref()?;
+    background.ack(&owner.handle().snapshot().execution_id)
+}
 
+/// Seals one transferred invocation as its paired background acknowledgement row.
+///
+/// The original row never carries final content, a provider callback frame, or provider extra;
+/// its sealed display record stays display-ineligible while the accepted extra remains readable
+/// for the terminal report.
+fn settle_background_ack(
+    owner: &ToolPresentationOwner,
+    ack: &BgTaskAck,
+    timestamp_ms: u64,
+) -> CoreResult<(DialogMessage, Option<ToolPresentation>)> {
+    let result = ack.tool_result();
+    let mut message = DialogMessage::tool_result(&result, timestamp_ms);
+    ack.write_to_message(&mut message)?;
+    let _ = owner.mark_backgrounded();
+    let sealed = crate::tool_presentation::seal_invocation(
+        owner,
+        ToolPresentationStatus::Backgrounded,
+        Some(&result),
+    );
+    owner.write_metadata(&mut message);
+    Ok((message, sealed))
+}
+
+fn abandon_acks(entry: &ToolBatchEntry, acks: &[BgTaskAck]) {
+    if acks.is_empty() {
+        return;
+    }
+    if let Some(background) = entry.background.as_ref() {
+        for ack in acks {
+            background.persistence.ack_abandoned(ack);
+        }
+    }
+}
+
+fn abandon_pending_acks(entry: &ToolBatchEntry) {
+    let acks: Vec<BgTaskAck> = lock_or_recover(&entry.state)
+        .pending_acks
+        .drain(..)
+        .collect();
+    abandon_acks(entry, &acks);
+}
+
+fn signal_settled_acks(entry: &ToolBatchEntry) {
+    let acks: Vec<BgTaskAck> = lock_or_recover(&entry.state)
+        .pending_acks
+        .drain(..)
+        .collect();
+    if let Some(background) = entry.background.as_ref() {
+        for ack in &acks {
+            background.persistence.settled(ack);
+        }
+    }
+}
+
+fn release_history_guard(entry: &ToolBatchEntry) {
+    lock_or_recover(&entry.history_guard).take();
+}
+
+/// Finalizes the deferred management-wait consumption receipts for one batch exactly once.
+///
+/// Validated recorded results may commit only the non-transferred invocations' accepted receipts;
+/// transferred invocations are settled by the background executor after their own report is
+/// durable. Every failure/unresolved/malformed path releases without durable consumption.
+fn settle_wait_receipts(entry: &ToolBatchEntry, commit: bool) {
+    {
+        let mut state = lock_or_recover(&entry.state);
+        if state.wait_receipts_finalized {
+            return;
+        }
+        state.wait_receipts_finalized = true;
+    }
+    if commit {
+        let owners: Vec<ToolPresentationOwner> = entry
+            .presentations
+            .iter()
+            .filter(|owner| background_ack(entry, owner).is_none())
+            .cloned()
+            .collect();
+        if !owners.is_empty() {
+            crate::background::commit_wait_receipts(&entry.scope, &owners);
+        }
+    } else {
+        crate::background::release_wait_receipts(&entry.scope, &entry.presentations);
+    }
+}
+
+impl Drop for ToolBatchEntry {
+    fn drop(&mut self) {
+        if !lock_or_recover(&self.state).wait_receipts_finalized {
+            crate::background::release_wait_receipts(&self.scope, &self.presentations);
+        }
+    }
+}
+
+fn abandon_entry(entry: &ToolBatchEntry) {
+    abandon_pending_acks(entry);
+    release_history_guard(entry);
+    settle_wait_receipts(entry, false);
+}
 
 impl ToolBatch {
     /// Polls the registered assistant append to completion without resolving the tool outcomes.
@@ -934,17 +1333,42 @@ impl ToolBatch {
         }
         let mut pending = Vec::with_capacity(results.len());
         let mut writes = Vec::with_capacity(results.len());
+        let mut acks = Vec::new();
         for (result, owner) in results.iter().zip(&self.entry.presentations) {
-            if !record_metrics {
-                owner.handle().discard_extra();
+            let built = match background_ack(&self.entry, owner) {
+                Some(ack) => {
+                    let (message, sealed) = match settle_background_ack(owner, &ack, now_ms()) {
+                        Ok(built) => built,
+                        Err(error) => {
+                            acks.push(ack);
+                            abandon_acks(&self.entry, &acks);
+                            let mut state = lock_or_recover(&self.entry.state);
+                            state.failure = Some(error.to_string());
+                            state.outcome = BatchOutcome::Invalid;
+                            state.pending_presentations.extend(pending);
+                            return Err(error);
+                        }
+                    };
+                    (message, sealed, Some(ack))
+                }
+                None => {
+                    if !record_metrics {
+                        owner.handle().discard_extra();
+                    }
+                    let sealed = crate::tool_presentation::seal_invocation(
+                        owner,
+                        crate::tool_presentation::status_for_result(result),
+                        Some(result),
+                    );
+                    let mut message = DialogMessage::tool_result(result, now_ms());
+                    owner.write_metadata(&mut message);
+                    (message, sealed, None)
+                }
+            };
+            let (message, sealed, ack) = built;
+            if let Some(ack) = ack {
+                acks.push(ack);
             }
-            let sealed = crate::tool_presentation::seal_invocation(
-                owner,
-                crate::tool_presentation::status_for_result(result),
-                Some(result),
-            );
-            let mut message = DialogMessage::tool_result(result, now_ms());
-            owner.write_metadata(&mut message);
             if let Some(snapshot) = sealed {
                 crate::child_display::apply_settled_presentation(
                     &self.entry.scope,
@@ -962,8 +1386,10 @@ impl ToolBatch {
         {
             let mut state = lock_or_recover(&self.entry.state);
             state.outcome = BatchOutcome::Known;
+            state.results_recorded = true;
             state.writes.extend(writes);
             state.pending_presentations.extend(pending);
+            state.pending_acks.extend(acks);
             observe = record_metrics && !state.metrics_observed;
             state.metrics_observed |= record_metrics;
         }
@@ -977,7 +1403,7 @@ impl ToolBatch {
     /// Preserves the existing malformed-result failure behavior without inventing outcomes.
     pub(crate) async fn discard_malformed_results(&self) {
         let mut snapshots = Vec::new();
-        {
+        let mut abandoned = {
             let mut state = lock_or_recover(&self.entry.state);
             if matches!(
                 state.outcome,
@@ -986,8 +1412,15 @@ impl ToolBatch {
                 state.outcome = BatchOutcome::Invalid;
             }
             snapshots.extend(state.pending_presentations.drain(..));
-        }
+            state.pending_acks.drain(..).collect::<Vec<_>>()
+        };
         for owner in &self.entry.presentations {
+            if let Some(ack) = background_ack(&self.entry, owner) {
+                let _ = owner.mark_backgrounded();
+                if !abandoned.iter().any(|existing| existing.task_id == ack.task_id) {
+                    abandoned.push(ack);
+                }
+            }
             if let Some(snapshot) = crate::tool_presentation::seal_invocation(
                 owner,
                 ToolPresentationStatus::OutcomeUnknown,
@@ -996,6 +1429,9 @@ impl ToolBatch {
                 snapshots.push(snapshot);
             }
         }
+        abandon_acks(&self.entry, &abandoned);
+        release_history_guard(&self.entry);
+        settle_wait_receipts(&self.entry, false);
         self.registry.remove(&self.entry);
         for snapshot in snapshots {
             crate::child_display::apply_settled_presentation(
@@ -1027,164 +1463,6 @@ fn append_owned(
     message: DialogMessage,
 ) -> AppendFuture {
     Box::pin(async move { lease.append_message(&agent_id, message).await })
-}
-
-fn append_owned_injection(
-    scope: Scope,
-    recovery: Option<crate::recovery::RecoveryExecution>,
-    lease: Arc<dyn SessionLease>,
-    agent_id: AgentId,
-    message: DialogMessage,
-    commit_guard: AppendCommitGuard,
-) -> AppendFuture {
-    Box::pin(async move {
-        let injection_id = commit_guard.id().to_string();
-        let committed_event = user_injection_committed_event(&commit_guard, &message);
-        let fallback_message = recovery.is_none().then(|| message.clone());
-        let receipt = match lease.append_message_with_receipt(&agent_id, message).await {
-            Ok(receipt) => receipt,
-            Err(error) => {
-                commit_guard.finish(false);
-                return Err(error);
-            }
-        };
-        if let Some(recovery) = recovery {
-            let outcome = match recovery
-                .record_injection_append_receipt_outcome(&injection_id, receipt)
-                .await
-            {
-                Ok(outcome) => outcome,
-                Err(error) => {
-                    commit_guard.finish(false);
-                    return Err(error);
-                }
-            };
-            if outcome == crate::recovery::InjectionAppendOutcome::Pruned {
-                commit_guard.finish(false);
-                return Err(injection_pruned_error());
-            }
-            let delivery =
-                PendingInjectionDelivery::new(scope, commit_guard, committed_event);
-            let deliveries = recovery
-                .stage_injection_delivery(&injection_id, delivery)
-                .await?;
-            for delivery in deliveries {
-                delivery.commit().await;
-            }
-            return Ok(());
-        }
-        if !receipt.removed_positions.is_empty() {
-            let history = match lease.load_messages(&agent_id).await {
-                Ok(history) => history,
-                Err(error) => {
-                    commit_guard.finish(false);
-                    return Err(error);
-                }
-            };
-            let retained = fallback_message
-                .as_ref()
-                .map(|message| {
-                    let marker = crate::recovery::message_injection_id(message);
-                    history.iter().any(|candidate| match marker {
-                        Some(id) => crate::recovery::message_injection_id(candidate) == Some(id),
-                        None => candidate == message,
-                    })
-                })
-                .unwrap_or(false);
-            if !retained {
-                commit_guard.finish(false);
-                return Err(injection_pruned_error());
-            }
-        }
-        if let Some(event) = committed_event {
-            publish_user_injection_committed(&scope, event).await;
-        }
-        commit_guard.finish(true);
-        Ok(())
-    })
-}
-
-fn injection_pruned_error() -> CoreError {
-    CoreError::Config(
-        "agent runtime: injection append retention removed an injected message".to_string(),
-    )
-}
-
-/// One committed injection notification retained until the complete claim commits.
-///
-/// Dropping before `commit` fails the queue guard without publishing user content.
-pub(crate) struct PendingInjectionDelivery {
-    scope: Scope,
-    guard: Option<AppendCommitGuard>,
-    committed_event: Option<UserInjectionCommittedEvent>,
-}
-
-impl PendingInjectionDelivery {
-    pub(crate) fn new(
-        scope: Scope,
-        guard: AppendCommitGuard,
-        committed_event: Option<UserInjectionCommittedEvent>,
-    ) -> Self {
-        Self {
-            scope,
-            guard: Some(guard),
-            committed_event,
-        }
-    }
-
-    pub(crate) async fn commit(mut self) {
-        if let Some(event) = self.committed_event.take() {
-            publish_user_injection_committed(&self.scope, event).await;
-        }
-        if let Some(guard) = self.guard.take() {
-            guard.finish(true);
-        }
-    }
-
-    pub(crate) fn fail(mut self) {
-        if let Some(guard) = self.guard.take() {
-            guard.finish(false);
-        }
-    }
-}
-
-impl Drop for PendingInjectionDelivery {
-    fn drop(&mut self) {
-        if let Some(guard) = self.guard.take() {
-            guard.finish(false);
-        }
-    }
-}
-
-fn user_injection_committed_event(
-    commit_guard: &AppendCommitGuard,
-    message: &DialogMessage,
-) -> Option<UserInjectionCommittedEvent> {
-    if message.role != Role::User {
-        return None;
-    }
-    Some(UserInjectionCommittedEvent {
-        target: commit_guard.target().clone(),
-        id: commit_guard.id().to_string(),
-        source_id: commit_guard.source_id().to_string(),
-        content: message.content.clone(),
-    })
-}
-
-async fn publish_user_injection_committed(scope: &Scope, event: UserInjectionCommittedEvent) {
-    if let Err(error) = scope
-        .event_bus()
-        .publish(
-            &topics::TURN_INJECTION_USER_COMMITTED,
-            scope,
-            crate::SOURCE,
-            None,
-            event,
-        )
-        .await
-    {
-        tracing::warn!(%error, "failed to publish committed user injection");
-    }
 }
 
 async fn publish_pending_presentations(entry: &Arc<ToolBatchEntry>) {
@@ -1280,6 +1558,7 @@ async fn drive_entry(
             Err(error) => {
                 // An interrupted append path still seals outstanding displays without
                 // inventing result messages, so no managed invocation remains running.
+                abandon_entry(entry);
                 publish_interrupted_presentations(entry).await;
                 return Err(error);
             }
@@ -1288,13 +1567,11 @@ async fn drive_entry(
             let mut state = lock_or_recover(&entry.state);
             if state.outcome == BatchOutcome::Recording {
                 DriveNext::WaitRecording
+            } else if let Some(message) = &state.failure {
+                DriveNext::Fail(previous_write_error(message))
+            } else if !state.writes.is_empty() {
+                DriveNext::Continue
             } else {
-                if let Some(message) = &state.failure {
-                    return Err(previous_write_error(message));
-                }
-                if !state.writes.is_empty() {
-                    continue;
-                }
                 match state.outcome {
                     BatchOutcome::PreDispatch if settle_unresolved => {
                         state.outcome = BatchOutcome::Recording;
@@ -1302,7 +1579,36 @@ async fn drive_entry(
                     }
                     BatchOutcome::Dispatched if settle_unresolved => {
                         state.outcome = BatchOutcome::Unknown;
+                        let mut failure = None;
                         for (call, owner) in entry.calls.iter().zip(&entry.presentations) {
+                            let ack = background_ack(entry, owner);
+                            if let Some(ack) = ack {
+                                let (message, sealed) =
+                                    match settle_background_ack(owner, &ack, now_ms()) {
+                                        Ok(built) => built,
+                                        Err(error) => {
+                                            state.failure = Some(error.to_string());
+                                            state.outcome = BatchOutcome::Invalid;
+                                            state.pending_acks.push(ack);
+                                            failure = Some(error);
+                                            break;
+                                        }
+                                    };
+                                state.pending_acks.push(ack);
+                                if let Some(snapshot) = sealed {
+                                    crate::child_display::apply_settled_presentation(
+                                        &entry.scope,
+                                        &snapshot,
+                                    );
+                                    state.pending_presentations.push_back(snapshot);
+                                }
+                                state.writes.push_back(append_owned(
+                                    Arc::clone(&entry.lease),
+                                    entry.identity.agent_id.clone(),
+                                    message,
+                                ));
+                                continue;
+                            }
                             let sealed = crate::tool_presentation::seal_invocation(
                                 owner,
                                 ToolPresentationStatus::OutcomeUnknown,
@@ -1324,7 +1630,10 @@ async fn drive_entry(
                                 marker,
                             ));
                         }
-                        DriveNext::Continue
+                        match failure {
+                            Some(error) => DriveNext::Fail(error),
+                            None => DriveNext::Continue,
+                        }
                     }
                     BatchOutcome::Known if finish_known || settle_unresolved => {
                         state.outcome = BatchOutcome::Complete;
@@ -1336,7 +1645,7 @@ async fn drive_entry(
                     }
                     BatchOutcome::Invalid => {
                         state.outcome = BatchOutcome::Complete;
-                        DriveNext::Return
+                        DriveNext::ReleaseAndReturn
                     }
                     BatchOutcome::Complete => {
                         state.outcome = BatchOutcome::Complete;
@@ -1351,6 +1660,11 @@ async fn drive_entry(
             DriveNext::WaitRecording => {
                 wait_while_recording(entry).await;
                 continue;
+            }
+            DriveNext::Fail(error) => {
+                abandon_entry(entry);
+                publish_interrupted_presentations(entry).await;
+                return Err(error);
             }
             DriveNext::SealUndispatched => {
                 let mut pending = Vec::with_capacity(entry.calls.len());
@@ -1384,16 +1698,25 @@ async fn drive_entry(
                         message,
                     ));
                 }
-                let mut state = lock_or_recover(&entry.state);
-                state.outcome = BatchOutcome::Known;
-                state.pending_presentations.extend(pending);
-                state.writes.extend(writes);
-                drop(state);
+                {
+                    let mut state = lock_or_recover(&entry.state);
+                    state.outcome = BatchOutcome::Known;
+                    state.pending_presentations.extend(pending);
+                    state.writes.extend(writes);
+                }
                 entry.wakeup.notify_waiters();
                 continue;
             }
             DriveNext::Complete => {
+                let commit_waits = lock_or_recover(&entry.state).results_recorded;
+                release_history_guard(entry);
+                signal_settled_acks(entry);
+                settle_wait_receipts(entry, commit_waits);
                 publish_completed_batch(entry).await;
+                return Ok(());
+            }
+            DriveNext::ReleaseAndReturn => {
+                settle_wait_receipts(entry, false);
                 return Ok(());
             }
             DriveNext::Return => return Ok(()),
@@ -1416,8 +1739,10 @@ async fn wait_while_recording(entry: &ToolBatchEntry) {
 enum DriveNext {
     Continue,
     WaitRecording,
+    Fail(CoreError),
     SealUndispatched,
     Complete,
+    ReleaseAndReturn,
     Return,
 }
 
@@ -1522,62 +1847,128 @@ async fn acquire_poller<'a>(polling: &'a AtomicBool, wakeup: &'a Notify) -> Poll
 
 #[derive(Clone)]
 struct ActiveBatch {
-    scope_id: ScopeId,
+    owner_scope_id: ScopeId,
+    owner_scope_lineage: Arc<[ScopeId]>,
     agent_id: AgentId,
     call_ids: Arc<[String]>,
 }
 
-#[derive(Default)]
+impl ActiveBatch {
+    fn matches(&self, scope_lineage: &[ScopeId], agent_id: &AgentId) -> bool {
+        &self.agent_id == agent_id
+            && scope_lineage.starts_with(self.owner_scope_lineage.as_ref())
+    }
+}
+
+struct ActiveBatchState {
+    active: Option<ActiveBatch>,
+    carried: Option<ActiveBatch>,
+}
+
 pub(crate) struct ActiveToolBatchState {
-    active: Mutex<Option<ActiveBatch>>,
+    state: Mutex<ActiveBatchState>,
+}
+
+impl Default for ActiveToolBatchState {
+    fn default() -> Self {
+        Self {
+            state: Mutex::new(ActiveBatchState {
+                active: None,
+                carried: None,
+            }),
+        }
+    }
 }
 
 impl ActiveToolBatchState {
+    fn with_carried(carried: Option<ActiveBatch>) -> Self {
+        Self {
+            state: Mutex::new(ActiveBatchState {
+                active: None,
+                carried,
+            }),
+        }
+    }
+
     pub(crate) fn activate(
         self: &Arc<Self>,
-        scope_id: ScopeId,
+        owner_scope_id: ScopeId,
+        owner_scope_lineage: Arc<[ScopeId]>,
         agent_id: AgentId,
         call_ids: Arc<[String]>,
     ) -> CoreResult<ActiveToolBatchGuard> {
-        let mut active = lock_or_recover(&self.active);
-        if active.is_some() {
+        let mut state = lock_or_recover(&self.state);
+        if state.active.is_some() {
             return Err(CoreError::Config(
                 "a tool executor batch is already active in this execution scope".to_string(),
             ));
         }
-        *active = Some(ActiveBatch {
-            scope_id,
+        state.active = Some(ActiveBatch {
+            owner_scope_id,
+            owner_scope_lineage,
             agent_id: agent_id.clone(),
             call_ids,
         });
         Ok(ActiveToolBatchGuard {
             state: Arc::clone(self),
-            scope_id,
+            owner_scope_id,
             agent_id,
         })
     }
 
-    fn current_for(&self, scope_id: ScopeId, agent_id: &AgentId) -> Option<Arc<[String]>> {
-        lock_or_recover(&self.active)
-            .as_ref()
-            .filter(|active| active.scope_id == scope_id && &active.agent_id == agent_id)
-            .map(|active| Arc::clone(&active.call_ids))
+    fn provenance_for_lineage(&self, scope_lineage: &[ScopeId]) -> Option<ActiveBatch> {
+        let state = lock_or_recover(&self.state);
+        for batch in [state.active.as_ref(), state.carried.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            if scope_lineage.starts_with(batch.owner_scope_lineage.as_ref()) {
+                return Some(batch.clone());
+            }
+        }
+        None
+    }
+
+    fn current_provenance(
+        &self,
+        scope_lineage: &[ScopeId],
+        agent_id: &AgentId,
+    ) -> Option<ActiveBatch> {
+        let state = lock_or_recover(&self.state);
+        for batch in [state.active.as_ref(), state.carried.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            if batch.matches(scope_lineage, agent_id) {
+                return Some(batch.clone());
+            }
+        }
+        None
+    }
+
+    fn current_for(
+        &self,
+        scope_lineage: &[ScopeId],
+        agent_id: &AgentId,
+    ) -> Option<Arc<[String]>> {
+        self.current_provenance(scope_lineage, agent_id)
+            .map(|batch| batch.call_ids)
     }
 }
 
 pub(crate) struct ActiveToolBatchGuard {
     state: Arc<ActiveToolBatchState>,
-    scope_id: ScopeId,
+    owner_scope_id: ScopeId,
     agent_id: AgentId,
 }
 
 impl Drop for ActiveToolBatchGuard {
     fn drop(&mut self) {
-        let mut active = lock_or_recover(&self.state.active);
-        if active.as_ref().is_some_and(|batch| {
-            batch.scope_id == self.scope_id && batch.agent_id == self.agent_id
+        let mut state = lock_or_recover(&self.state.state);
+        if state.active.as_ref().is_some_and(|batch| {
+            batch.owner_scope_id == self.owner_scope_id && batch.agent_id == self.agent_id
         }) {
-            *active = None;
+            state.active = None;
         }
     }
 }
@@ -1585,10 +1976,31 @@ impl Drop for ActiveToolBatchGuard {
 pub(crate) fn install_root_state(
     scope: &Scope,
     live_presentations: Option<Arc<ToolPresentationLive>>,
+    background: Option<Arc<crate::background::TaskBook>>,
 ) -> CoreResult<Arc<SettlementRegistry>> {
-    let registry = SettlementRegistry::new(live_presentations);
+    let registry = SettlementRegistry::with_background(live_presentations, background);
     scope.register_service(Arc::clone(&registry))?;
     install_execution_state(scope)?;
+    Ok(registry)
+}
+
+/// Installs a fresh settlement registry and carried active-batch provenance for one supervised
+/// background task.
+///
+/// The task admission scope shadows any inherited caller/turn registry so nested child writes
+/// remain supervised independently of the root batch lifecycle, while the exact owner-issued
+/// batch provenance stays available to default-auto presented launches and snapshot forks.
+pub(crate) fn install_task_supervision(
+    scope: &Scope,
+    live_presentations: Option<Arc<ToolPresentationLive>>,
+    background: Option<Arc<crate::background::TaskBook>>,
+) -> CoreResult<Arc<SettlementRegistry>> {
+    let carried = scope
+        .service::<ActiveToolBatchState>()
+        .and_then(|state| state.provenance_for_lineage(&scope.lineage()));
+    let registry = SettlementRegistry::with_background(live_presentations, background);
+    scope.register_service(Arc::clone(&registry))?;
+    scope.register_service(Arc::new(ActiveToolBatchState::with_carried(carried)))?;
     Ok(registry)
 }
 
@@ -1600,9 +2012,51 @@ pub(crate) fn current_batch_call_ids(
     scope: &Scope,
     agent_id: &AgentId,
 ) -> Option<Arc<[String]>> {
+    let lineage = scope.lineage();
     scope
         .service::<ActiveToolBatchState>()
-        .and_then(|state| state.current_for(scope.id(), agent_id))
+        .and_then(|state| state.current_for(&lineage, agent_id))
+}
+
+/// Resolves a validated active-batch boundary for a `ForkedSnapshot` child fork.
+///
+/// Returns the exact carried/active batch call IDs only while they still match the trailing
+/// unpaired assistant batch in the parent history; an already-settled batch yields `None` so the
+/// fork validates the complete history instead of reusing expired call IDs.
+pub(crate) async fn validated_fork_call_ids(
+    scope: &Scope,
+    agent_id: &AgentId,
+    lease: &Arc<dyn SessionLease>,
+) -> CoreResult<Option<Arc<[String]>>> {
+    let lineage = scope.lineage();
+    let Some(provenance) = scope
+        .service::<ActiveToolBatchState>()
+        .and_then(|state| state.current_provenance(&lineage, agent_id))
+    else {
+        return Ok(None);
+    };
+    let history = lease.load_messages(agent_id).await?;
+    if trailing_batch_matches(&history, &provenance.call_ids) {
+        Ok(Some(provenance.call_ids))
+    } else {
+        Ok(None)
+    }
+}
+
+fn trailing_batch_matches(history: &[DialogMessage], call_ids: &[String]) -> bool {
+    let Some(last) = history.last() else {
+        return false;
+    };
+    last.role == Role::Assistant
+        && !last.tool_calls.is_empty()
+        && !last.extra.contains_key(TOOL_RESULT_IS_ERROR_KEY)
+        && !last.extra.contains_key(TOOL_RESULT_OUTCOME_KEY)
+        && last.tool_calls.len() == call_ids.len()
+        && last
+            .tool_calls
+            .iter()
+            .zip(call_ids)
+            .all(|(call, id)| call.id.as_str() == id.as_str())
 }
 
 #[cfg(test)]
@@ -1748,14 +2202,19 @@ mod tests {
             presentations,
             call_ids,
             lease,
+            background: None,
             live_presentations: None,
+            history_guard: Mutex::new(None),
             state: Mutex::new(BatchState {
                 outcome,
                 writes: VecDeque::new(),
                 failure: None,
                 metrics_observed: false,
                 pending_presentations: pending,
+                pending_acks: Vec::new(),
                 turn_interval_frozen: false,
+                results_recorded: false,
+                wait_receipts_finalized: false,
             }),
             polling: AtomicBool::new(false),
             wakeup: Notify::new(),
@@ -1924,7 +2383,7 @@ mod tests {
     #[tokio::test]
     async fn abandoned_child_intervals_are_journaled_once_by_shared_finalization() {
         let root_scope = Scope::new_root(ConfigDocument::new());
-        let registry = install_root_state(&root_scope, None).expect("root state");
+        let registry = install_root_state(&root_scope, None, None).expect("root state");
         let session_id = SessionId::new("child-session");
         let active_intervals =
             Arc::new(crate::execution_metrics::ActiveTurnIntervals::default());
@@ -1977,7 +2436,7 @@ mod tests {
     #[tokio::test]
     async fn abandoned_child_diagnostics_settle_once_without_content_dedup() {
         let root_scope = Scope::new_root(ConfigDocument::new());
-        let registry = install_root_state(&root_scope, None).expect("root state");
+        let registry = install_root_state(&root_scope, None, None).expect("root state");
         let mut receiver = root_scope
             .event_bus()
             .subscribe(&topics::OPERATION_MESSAGE, ScopeFilter::All)
@@ -2270,6 +2729,39 @@ mod tests {
             .await
             .unwrap();
         execution
+    }
+
+    #[tokio::test]
+    async fn standalone_append_message_uses_shared_history_fence() {
+        let session_id = SessionId::new("standalone-fence");
+        let agent_id = AgentId::new("standalone-fence.agent-0");
+        let scope = Scope::new_root(ConfigDocument::new());
+        let background = Arc::new(crate::background::TaskBook::default());
+        let fence = background.persistence.history_fence();
+        let registry = SettlementRegistry::with_background(None, Some(Arc::clone(&background)));
+        let lease = Arc::new(GatedAppendLease {
+            session_id,
+            release: tokio::sync::Semaphore::new(1),
+            messages: StdMutex::new(Vec::new()),
+            removed_positions: Vec::new(),
+            receipt_plan: None,
+        });
+        let lease_dyn: Arc<dyn SessionLease> = lease.clone();
+        let held = fence.lock(&agent_id).await;
+        let mut append = Box::pin(registry.append_message(
+            &scope,
+            &agent_id,
+            &lease_dyn,
+            DialogMessage::system("standalone assistant", 2),
+        ));
+        assert!(
+            append.as_mut().now_or_never().is_none(),
+            "standalone assistant append must wait for the shared history fence"
+        );
+        assert!(lease.messages.lock().unwrap().is_empty());
+        drop(held);
+        append.await.expect("standalone append commits");
+        assert_eq!(lease.messages.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]
@@ -2778,7 +3270,7 @@ mod tests {
     #[tokio::test]
     async fn interrupted_scope_settlement_finds_iteration_batch_after_child_drop_for_injection_continuation() {
         let root_scope = Scope::new_root(ConfigDocument::new());
-        let registry = install_root_state(&root_scope, None).expect("root state");
+        let registry = install_root_state(&root_scope, None, None).expect("root state");
         let turn_scope = root_scope.fork();
         let parent_iteration = turn_scope.fork();
         let child_base = parent_iteration.fork();
@@ -2797,6 +3289,7 @@ mod tests {
                 Vec::new(),
                 lease,
                 DialogMessage::assistant("done", Vec::new(), 1),
+                None,
             )
             .expect("enroll iteration batch");
         drop(batch);

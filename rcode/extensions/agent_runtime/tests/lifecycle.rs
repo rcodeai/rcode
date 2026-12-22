@@ -793,11 +793,15 @@ async fn attach_session_admits_a_stored_session_via_a_standalone_leased_read() {
             released_before + 1,
             "load_session must release its internal lease before returning"
         );
-        assert_eq!(store.lease_session_calls(), lease_calls_before);
+        assert_eq!(
+            store.lease_session_calls(),
+            lease_calls_before + 1,
+            "attach acquires one standalone lease for unresolved report recovery"
+        );
         assert_eq!(
             store.messages(&stored.session_id, &seeded_agent),
             seeded,
-            "attach must leave stored history untouched"
+            "attach must leave stored history untouched when there are no unresolved outcomes"
         );
         assert!(
             harness
@@ -1094,7 +1098,11 @@ async fn concurrent_attaches_yield_one_live_handle_and_one_store_read() {
         );
         assert_eq!(store.internal_lease_acquisitions(), acquired_before + 1);
         assert_eq!(store.internal_lease_releases(), released_before + 1);
-        assert_eq!(store.lease_session_calls(), lease_calls_before);
+        assert_eq!(
+            store.lease_session_calls(),
+            lease_calls_before + 1,
+            "only the winning attach acquires the standalone report recovery lease"
+        );
         let active = harness.controller.list_active_sessions().await.unwrap();
         assert_eq!(active.len(), 1);
         assert_eq!(active[0].session_id, stored.session_id);

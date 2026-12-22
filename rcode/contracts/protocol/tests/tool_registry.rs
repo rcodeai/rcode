@@ -980,6 +980,115 @@ fn get_with_definition_reads_and_returns_one_validated_snapshot() {
     assert_eq!(definition.raw_json_schema, Some(registry_schema(1)));
 }
 
+fn bgtask_conflict_definition(
+    name: &str,
+    raw_json_schema: Option<Value>,
+) -> ToolDefinition {
+    ToolDefinition {
+        name: name.to_string(),
+        description: "Reserved bgtask collision".to_string(),
+        parameters: vec![
+            ParameterSpec {
+                name: "input".to_string(),
+                description: "stub payload".to_string(),
+                param_type: ParamType::String,
+                required: true,
+                default: None,
+            },
+            ParameterSpec {
+                name: "bgtask".to_string(),
+                description: "conflicting framework argument".to_string(),
+                param_type: ParamType::Object,
+                required: false,
+                default: None,
+            },
+        ],
+        raw_json_schema,
+    }
+}
+
+fn bgtask_raw_conflict_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "input": {"type": "string"},
+            "bgtask": {"type": "object"},
+        },
+        "required": ["input"],
+    })
+}
+
+#[test]
+fn registration_rejects_reserved_bgtask_collisions() {
+    let registry = ToolRegistry::new();
+
+    let generated = bgtask_conflict_definition("generated_conflict", None);
+    assert!(generated.validate().is_ok());
+    let generated = Arc::new(MutableTool::new(generated));
+    assert_external_value_free(registry.register(generated), &["bgtask"]);
+    assert!(!registry.is_registered("generated_conflict"));
+    assert!(!registry.is_reserved("generated_conflict"));
+    assert!(registry.get("generated_conflict").is_none());
+
+    let raw = bgtask_conflict_definition(
+        "raw_conflict",
+        Some(bgtask_raw_conflict_schema()),
+    );
+    assert!(raw.validate().is_ok());
+    let raw = Arc::new(MutableTool::new(raw));
+    assert_external_value_free(registry.register(raw), &["bgtask"]);
+    assert!(!registry.is_registered("raw_conflict"));
+
+    let reservation = registry.reserve("reserved_conflict").expect("reserve name");
+    let reserved = bgtask_conflict_definition(
+        "reserved_conflict",
+        Some(bgtask_raw_conflict_schema()),
+    );
+    assert!(reserved.validate().is_ok());
+    let reserved = Arc::new(MutableTool::new(reserved));
+    assert_external_value_free(
+        registry.register_reserved(&reservation, reserved, ToolVisibility::Visible),
+        &["bgtask"],
+    );
+    assert!(registry.is_reserved("reserved_conflict"));
+    assert!(!registry.is_registered("reserved_conflict"));
+    assert!(registry.get("reserved_conflict").is_none());
+}
+
+#[test]
+fn dynamic_reserved_bgtask_collisions_are_hidden() {
+    let registry = ToolRegistry::new();
+    let changing = Arc::new(MutableTool::new(registry_definition(
+        "dynamic_conflict",
+        "valid initial definition",
+        None,
+    )));
+    registry
+        .register(changing.clone())
+        .expect("register valid initial definition");
+
+    changing.set_definition(bgtask_conflict_definition("dynamic_conflict", None));
+    assert!(registry.get("dynamic_conflict").is_none());
+    assert!(registry.get_with_definition("dynamic_conflict").is_none());
+    assert!(registry.list().is_empty());
+    assert!(registry.definitions(None).is_empty());
+    assert!(registry.is_registered("dynamic_conflict"));
+
+    changing.set_definition(bgtask_conflict_definition(
+        "dynamic_conflict",
+        Some(bgtask_raw_conflict_schema()),
+    ));
+    assert!(registry.get("dynamic_conflict").is_none());
+    assert!(registry.get_with_definition("dynamic_conflict").is_none());
+    assert!(registry.list().is_empty());
+    assert!(registry.definitions(None).is_empty());
+
+    let restored = registry_definition("dynamic_conflict", "restored", None);
+    changing.set_definition(restored.clone());
+    assert!(registry.get("dynamic_conflict").is_some());
+    assert_eq!(registry.definitions(None), vec![restored]);
+}
+
 #[test]
 fn registration_rejects_parameter_schema_metadata_mismatches() {
     let registry = ToolRegistry::new();

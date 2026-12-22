@@ -406,6 +406,59 @@ fn provider_extra_metadata_is_excluded_from_continuation_prefix() {
 }
 
 #[test]
+fn bgtask_private_extras_are_excluded_from_continuation_prefix() {
+    const PRIVATE: &str = "private-extra-value";
+    let mut request = prefix_request(false);
+    request.messages[2] = DialogMessage::system("report body visible", 104);
+    request.messages[2]
+        .extra
+        .insert("report_sibling".to_string(), json!("kept"));
+    request.extra.insert(
+        BGTASK_REPORT_KEY.to_string(),
+        json!({"description": PRIVATE, "status": "succeeded"}),
+    );
+    request.messages[1].extra.insert(
+        BGTASK_KEY.to_string(),
+        json!({"description": PRIVATE, "task_id": "job-1"}),
+    );
+    request.messages[2].extra.insert(
+        BGTASK_REPORT_KEY.to_string(),
+        json!({"description": PRIVATE, "result": "private"}),
+    );
+
+    let with_private_bytes =
+        native_continuation_prefix_bytes(&request, 3).expect("prefix with private extras");
+    let mut stripped_request = request.clone();
+    assert!(strip_bgtask_extra(&mut stripped_request.extra));
+    assert!(strip_bgtask_extra(&mut stripped_request.messages[1].extra));
+    assert!(strip_bgtask_extra(&mut stripped_request.messages[2].extra));
+    let stripped =
+        native_continuation_prefix_bytes(&stripped_request, 3).expect("stripped prefix");
+    assert_eq!(
+        stripped, with_private_bytes,
+        "private background-task extras never change the continuation fingerprint"
+    );
+    let projection = String::from_utf8_lossy(&with_private_bytes);
+    assert!(!projection.contains(&format!("\"{BGTASK_KEY}\"")));
+    assert!(!projection.contains(&format!("\"{BGTASK_REPORT_KEY}\"")));
+    assert!(!projection.contains(PRIVATE));
+    assert!(projection.contains("report_sibling"));
+    assert!(projection.contains("report body visible"));
+
+    let mut changed_private = request.clone();
+    changed_private.messages[1].extra.insert(
+        BGTASK_KEY.to_string(),
+        json!({"description": "changed", "task_id": "job-2"}),
+    );
+    assert_eq!(
+        with_private_bytes,
+        native_continuation_prefix_bytes(&changed_private, 3)
+            .expect("prefix with changed private extras"),
+        "changing private background-task extras never changes the continuation fingerprint"
+    );
+}
+
+#[test]
 fn prefix_bytes_are_domain_separated_canonical_and_exclude_unbound_fields() {
     const DOMAIN: &[u8] = b"rcode.provider-continuation.prefix.v2\0";
     let request = prefix_request(false);

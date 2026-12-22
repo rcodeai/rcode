@@ -154,6 +154,28 @@ struct ExecutionMetricsState {
     final_interval: Option<TurnInterval>,
 }
 
+/// Returns the process-local ordinal allocator shared by restored child continuations for one
+/// exact (session, root execution) pair, seeded above already-assigned ordinals.
+fn restored_reply_ordinals(
+    session_id: &SessionId,
+    root_record_id: &str,
+    seed: u64,
+) -> Arc<AtomicU64> {
+    static ALLOCATORS: std::sync::LazyLock<
+        Mutex<HashMap<(SessionId, String), std::sync::Weak<AtomicU64>>>,
+    > = std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+    let mut allocators = lock_or_recover(&ALLOCATORS);
+    allocators.retain(|_, allocator| allocator.strong_count() > 0);
+    let key = (session_id.clone(), root_record_id.to_string());
+    if let Some(existing) = allocators.get(&key).and_then(|allocator| allocator.upgrade()) {
+        existing.fetch_max(seed, Ordering::Relaxed);
+        return existing;
+    }
+    let allocator = Arc::new(AtomicU64::new(seed));
+    allocators.insert(key, Arc::downgrade(&allocator));
+    allocator
+}
+
 #[derive(Clone)]
 pub(crate) struct ExecutionMetrics {
     record_id: String,
@@ -194,9 +216,10 @@ impl ExecutionMetrics {
         active_intervals: Arc<ActiveTurnIntervals>,
     ) -> Self {
         let record_id = Uuid::new_v4().to_string();
+        let root_reply_ordinals = restored_reply_ordinals(&session_id, &record_id, 0);
         Self {
             root_record_id: Some(record_id.clone()),
-            root_reply_ordinals: Some(Arc::new(AtomicU64::new(0))),
+            root_reply_ordinals: Some(root_reply_ordinals),
             record_id,
             parent_record_id: None,
             parent_agent_id: None,
@@ -233,6 +256,46 @@ impl ExecutionMetrics {
             started_at_ms: now_ms(),
             state: Arc::new(Mutex::new(ExecutionMetricsState::default())),
             recordable: parent.is_some(),
+        }
+    }
+
+    /// Builds one fresh child execution that retains stored root/direct-parent lineage for an
+    /// autonomous report continuation (`AGT-API-05`).
+    ///
+    /// `root_reply_ordinal_seed` is the highest already-assigned ordinal under
+    /// `root_record_id`; the allocator is shared per (session, root execution) so concurrent
+    /// restored child continuations never reuse an ordinal.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn restored_child(
+        agent_id: AgentId,
+        turn_id: TurnId,
+        session_id: SessionId,
+        root_record_id: String,
+        parent_record_id: String,
+        parent_agent_id: AgentId,
+        root_reply_ordinal_seed: u64,
+        active_intervals: Arc<ActiveTurnIntervals>,
+    ) -> Self {
+        let record_id = Uuid::new_v4().to_string();
+        let root_reply_ordinals = restored_reply_ordinals(
+            &session_id,
+            &root_record_id,
+            root_reply_ordinal_seed,
+        );
+        Self {
+            record_id,
+            parent_record_id: Some(parent_record_id),
+            root_record_id: Some(root_record_id),
+            parent_agent_id: Some(parent_agent_id),
+            root_reply_ordinals: Some(root_reply_ordinals),
+            agent_id,
+            turn_id,
+            session_id,
+            active_intervals,
+            started_at: Instant::now(),
+            started_at_ms: now_ms(),
+            state: Arc::new(Mutex::new(ExecutionMetricsState::default())),
+            recordable: true,
         }
     }
 
@@ -963,5 +1026,98 @@ mod tests {
             active.lookup(&session_id, child.execution_record_id(), None),
             ActiveIntervalLookup::Absent
         ));
+    }
+
+    #[test]
+    fn restored_child_continuations_share_root_ordinal_allocator() {
+        let session_id = SessionId::new("restored-session");
+        let active = Arc::new(ActiveTurnIntervals::default());
+        let first = ExecutionMetrics::restored_child(
+            AgentId::new("child"),
+            TurnId::new("turn-1"),
+            session_id.clone(),
+            "root-exec".to_string(),
+            "parent-exec".to_string(),
+            AgentId::new("root"),
+            1,
+            Arc::clone(&active),
+        );
+        let second = ExecutionMetrics::restored_child(
+            AgentId::new("child"),
+            TurnId::new("turn-2"),
+            session_id.clone(),
+            "root-exec".to_string(),
+            "parent-exec".to_string(),
+            AgentId::new("root"),
+            1,
+            Arc::clone(&active),
+        );
+        let first_anchor = first
+            .final_reply_anchor(&session_id)
+            .expect("first restored child anchor");
+        let second_anchor = second
+            .final_reply_anchor(&session_id)
+            .expect("second restored child anchor");
+        assert_eq!(first_anchor.root_record_id, "root-exec");
+        assert_eq!(first_anchor.parent_record_id.as_deref(), Some("parent-exec"));
+        assert_eq!(first_anchor.parent_agent_id, Some(AgentId::new("root")));
+        assert_ne!(first_anchor.record_id, second_anchor.record_id);
+        let mut ordinals = vec![
+            first_anchor.root_reply_ordinal.expect("first ordinal"),
+            second_anchor.root_reply_ordinal.expect("second ordinal"),
+        ];
+        ordinals.sort_unstable();
+        assert_eq!(ordinals, vec![2, 3]);
+
+        let raised = ExecutionMetrics::restored_child(
+            AgentId::new("child"),
+            TurnId::new("turn-3"),
+            session_id.clone(),
+            "root-exec".to_string(),
+            "parent-exec".to_string(),
+            AgentId::new("root"),
+            5,
+            Arc::clone(&active),
+        );
+        let raised_anchor = raised
+            .final_reply_anchor(&session_id)
+            .expect("raised seed anchor");
+        assert_eq!(raised_anchor.root_reply_ordinal, Some(6));
+
+        // A live root execution and its restored child continuations share one allocator, so a
+        // concurrent reply cannot reuse the ordinal already assigned to a live child.
+        let live_session = SessionId::new("live-restored-session");
+        let root = ExecutionMetrics::root(
+            AgentId::new("root"),
+            TurnId::new("root-turn"),
+            live_session.clone(),
+            Arc::clone(&active),
+        );
+        let live_child = ExecutionMetrics::child(
+            AgentId::new("child"),
+            TurnId::new("live-turn"),
+            Some(&root),
+            live_session.clone(),
+            Arc::clone(&active),
+        );
+        let live_anchor = live_child
+            .final_reply_anchor(&live_session)
+            .expect("live child anchor");
+        assert_eq!(live_anchor.root_reply_ordinal, Some(1));
+        let root_record_id = root.execution_record_id().to_string();
+        let restored = ExecutionMetrics::restored_child(
+            AgentId::new("child"),
+            TurnId::new("restored-turn"),
+            live_session.clone(),
+            root_record_id.clone(),
+            root_record_id,
+            AgentId::new("root"),
+            live_anchor.root_reply_ordinal.expect("live ordinal"),
+            Arc::clone(&active),
+        );
+        let restored_anchor = restored
+            .final_reply_anchor(&live_session)
+            .expect("restored child anchor after live allocation");
+        assert_eq!(restored_anchor.root_reply_ordinal, Some(2));
     }
 }

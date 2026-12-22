@@ -6,59 +6,13 @@ use crate::external;
 use rcode_core::CoreResult;
 #[cfg(any(feature = "anthropic", feature = "openai-compat"))]
 use rcode_protocol::FinishReason;
-use rcode_protocol::{ParamType, ParameterSpec, ToolCallRequest, ToolDefinition};
+use rcode_protocol::{ToolCallRequest, ToolDefinition};
 use serde_json::{Map, Value};
 
-/// Builds a provider JSON Schema object for one tool definition.
-///
-/// A `raw_json_schema` override is used verbatim so complex nested parameter shapes survive
-/// without lossy string flattening (`LLM-API-03`).
+/// Builds a provider JSON Schema object for one tool definition, including the Protocol-projected
+/// optional `bgtask` argument (`LLM-API-03`, `PROTO-API-04`).
 pub(crate) fn tool_json_schema(tool: &ToolDefinition) -> Value {
-    if let Some(raw) = &tool.raw_json_schema {
-        return raw.clone();
-    }
-    let mut properties = Map::with_capacity(tool.parameters.len());
-    let mut required = Vec::new();
-    for parameter in &tool.parameters {
-        properties.insert(parameter.name.clone(), parameter_schema(parameter));
-        if parameter.required {
-            required.push(Value::String(parameter.name.clone()));
-        }
-    }
-    let mut schema = Map::with_capacity(3);
-    schema.insert("type".to_string(), Value::String("object".to_string()));
-    schema.insert("properties".to_string(), Value::Object(properties));
-    if !required.is_empty() {
-        schema.insert("required".to_string(), Value::Array(required));
-    }
-    Value::Object(schema)
-}
-
-fn parameter_schema(parameter: &ParameterSpec) -> Value {
-    let mut schema = Map::with_capacity(4);
-    schema.insert(
-        "type".to_string(),
-        Value::String(param_type_name(&parameter.param_type).to_string()),
-    );
-    schema.insert(
-        "description".to_string(),
-        Value::String(parameter.description.clone()),
-    );
-    if let Some(default) = &parameter.default {
-        schema.insert("default".to_string(), default.clone());
-    }
-    Value::Object(schema)
-}
-
-fn param_type_name(param_type: &ParamType) -> &'static str {
-    match param_type {
-        ParamType::String => "string",
-        ParamType::Integer => "integer",
-        ParamType::Number => "number",
-        ParamType::Boolean => "boolean",
-        ParamType::Array => "array",
-        ParamType::Object => "object",
-    }
+    rcode_protocol::tool_json_schema(tool)
 }
 
 /// Validates completed tool-call IDs for one response (`LLM-API-03`).

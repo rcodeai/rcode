@@ -1,15 +1,19 @@
-//! Provider-facing projection of canonical turn-injection messages.
+//! Provider-facing projection of canonical turn-injection and report notice messages.
 //!
 //! The canonical conversation history keeps runtime-authored user/system injection messages in
-//! their original role with `extra["turn_injection"] = {"id", "source_id"}` provenance. Providers
-//! that advertise `positional_system_injection() == true` consume those messages in place.
-//! Unsupported adapters receive a provider-facing copy whose canonical system injections are
-//! labelled user notices at the same positions; the canonical history and native continuation
-//! prefix remain unchanged.
+//! their original role with `extra["turn_injection"] = {"id", "source_id"}` provenance. Mandatory
+//! background reports are canonical marked system injections as well, and older report rows are
+//! identified positionally by their validated report provenance before private extras are
+//! stripped. Providers that advertise `positional_system_injection() == true` consume those
+//! messages in place. Unsupported adapters receive a provider-facing copy whose canonical system
+//! injections become labelled user notices at the same positions; the canonical history and
+//! native continuation prefix remain unchanged.
 //!
 //! Spec: PROTO-API-05, AGT-API-04
 
-use rcode_protocol::{DialogMessage, LlmProvider, LlmRequest, Role};
+use rcode_protocol::{
+    strip_bgtask_extra, DialogMessage, LlmProvider, LlmRequest, Role, BGTASK_REPORT_KEY,
+};
 use serde_json::Value;
 
 /// Reserved `DialogMessage.extra` key carrying canonical injection provenance.
@@ -17,6 +21,8 @@ use serde_json::Value;
 /// Shape: `{"id": <string>, "source_id": <string>}`. The marker is never serialized to any
 /// provider wire format.
 pub(crate) const TURN_INJECTION_KEY: &str = "turn_injection";
+/// Canonical injection source label for mandatory background report notices.
+pub(crate) const BACKGROUND_REPORT_SOURCE_ID: &str = "background_task";
 /// Internal provider-facing key set only by `project`; never persisted or sent on any wire.
 pub(crate) const TURN_INJECTION_PROJECTED_KEY: &str = "turn_injection_projected";
 /// The only value of `TURN_INJECTION_PROJECTED_KEY`.
@@ -49,6 +55,9 @@ pub(crate) fn labelled_system_notice(id: &str, source_id: &str, content: &str) -
 
 /// Returns the canonical system-injection content for a message, if it is an authored injection
 /// with intact role shape (no synthetic tool fields).
+///
+/// Unmarked background report rows are still recognized positionally by their validated report
+/// provenance; callers classify them before private background extras are stripped.
 pub(crate) fn canonical_system_injection(message: &DialogMessage) -> Option<TurnInjectionMarker<'_>> {
     if message.role != Role::System
         || !message.tool_calls.is_empty()
@@ -56,29 +65,61 @@ pub(crate) fn canonical_system_injection(message: &DialogMessage) -> Option<Turn
     {
         return None;
     }
-    marker(message)
+    if let Some(marker) = marker(message) {
+        return Some(marker);
+    }
+    if !message.extra.contains_key(BGTASK_REPORT_KEY) {
+        return None;
+    }
+    let _ = message.bg_task_report()?;
+    let task_id = message
+        .extra
+        .get(BGTASK_REPORT_KEY)?
+        .get("task_id")?
+        .as_str()?;
+    Some(TurnInjectionMarker {
+        id: task_id,
+        source_id: BACKGROUND_REPORT_SOURCE_ID,
+    })
 }
 
 /// Projects canonical system injections for one resolved provider candidate.
 ///
-/// This mutates only the provider-facing copy. Message count, order, tool fields, canonical user
-/// injections, unmarked system/mailbox messages, assistant messages, and tool results are
-/// preserved. Positional providers keep canonical system messages unchanged.
+/// This mutates only the provider-facing copy. Canonical system injections (ordinary live
+/// injections and marked background report rows) are identified and converted to labelled user
+/// notices at the same positions before private background-task extras are stripped from the
+/// copy. Message count, order, tool fields, canonical user injections, unmarked system/mailbox
+/// messages, assistant messages, and tool results are preserved. Positional providers keep
+/// canonical system messages unchanged while still losing private extras.
 pub(crate) fn project(provider: &dyn LlmProvider, request: &mut LlmRequest) {
-    if provider.positional_system_injection() {
-        return;
+    if !provider.positional_system_injection() {
+        for message in &mut request.messages {
+            let Some(marker) = canonical_system_injection(message) else {
+                continue;
+            };
+            let id = marker.id.to_string();
+            let source_id = marker.source_id.to_string();
+            let notice = labelled_system_notice(&id, &source_id, &message.content);
+            if !message.extra.contains_key(TURN_INJECTION_KEY) {
+                let mut canonical_marker = serde_json::Map::new();
+                canonical_marker.insert("id".to_string(), Value::String(id));
+                canonical_marker.insert("source_id".to_string(), Value::String(source_id));
+                message.extra.insert(
+                    TURN_INJECTION_KEY.to_string(),
+                    Value::Object(canonical_marker),
+                );
+            }
+            message.role = Role::User;
+            message.content = notice;
+            message.extra.insert(
+                TURN_INJECTION_PROJECTED_KEY.to_string(),
+                Value::String(TURN_INJECTION_PROJECTED_SYSTEM.to_string()),
+            );
+        }
     }
+    strip_bgtask_extra(&mut request.extra);
     for message in &mut request.messages {
-        let Some(marker) = canonical_system_injection(message) else {
-            continue;
-        };
-        let notice = labelled_system_notice(marker.id, marker.source_id, &message.content);
-        message.role = Role::User;
-        message.content = notice;
-        message.extra.insert(
-            TURN_INJECTION_PROJECTED_KEY.to_string(),
-            Value::String(TURN_INJECTION_PROJECTED_SYSTEM.to_string()),
-        );
+        strip_bgtask_extra(&mut message.extra);
     }
 }
 
@@ -86,7 +127,11 @@ pub(crate) fn project(provider: &dyn LlmProvider, request: &mut LlmRequest) {
 mod tests {
     use super::*;
     use rcode_core::{CoreError, CoreResult, Scope};
-    use rcode_protocol::{LlmEventStream, LlmResponse};
+    use rcode_protocol::{
+        AgentId, BgTaskId, BgTaskOrigin, BgTaskPolicy, BgTaskReport, BgTaskStatus, LlmEventStream,
+        LlmResponse, SessionId, ToolCallRequest, ToolCallResult, TurnId, BGTASK_RECORD_VERSION,
+        BGTASK_REPORT_KEY,
+    };
     use serde_json::json;
 
     struct CapabilityProvider {
@@ -241,5 +286,164 @@ mod tests {
         let mut integrity_request = request(original.clone());
         project(&unsupported, &mut integrity_request);
         assert_eq!(integrity_request.messages, original);
+    }
+
+    #[test]
+    fn injection_projection_strips_bgtask_private_extras_and_preserves_visible_text() {
+        use rcode_protocol::{BGTASK_KEY, BGTASK_REPORT_KEY};
+        let mut report = DialogMessage::system("visible report body", 1);
+        report
+            .extra
+            .insert(BGTASK_REPORT_KEY.to_string(), json!({"status": "succeeded"}));
+        report
+            .extra
+            .insert("report_sibling".to_string(), json!("kept"));
+        let mut ack = DialogMessage::tool_result(
+            &rcode_protocol::ToolCallResult {
+                call_id: "call".to_string(),
+                name: "tool".to_string(),
+                output: "visible ack body".to_string(),
+                is_error: false,
+                truncated: false,
+            },
+            2,
+        );
+        ack.extra
+            .insert(BGTASK_KEY.to_string(), json!({"task_id": "job-1"}));
+        let mut request = request(vec![report, ack]);
+        request
+            .extra
+            .insert(BGTASK_REPORT_KEY.to_string(), json!({"private": true}));
+
+        for positional in [false, true] {
+            let provider = CapabilityProvider { positional };
+            let mut request = request.clone();
+            project(&provider, &mut request);
+            assert!(!request.extra.contains_key(BGTASK_REPORT_KEY));
+            assert!(!request.messages[0].extra.contains_key(BGTASK_REPORT_KEY));
+            assert!(!request.messages[1].extra.contains_key(BGTASK_KEY));
+            assert_eq!(request.messages[0].content, "visible report body");
+            assert_eq!(request.messages[1].content, "visible ack body");
+            assert_eq!(
+                request.messages[0].extra.get("report_sibling"),
+                Some(&json!("kept"))
+            );
+        }
+    }
+
+    fn report_message() -> DialogMessage {
+        let session = SessionId::new("session-report");
+        let agent = AgentId::new("session-report.agent-0");
+        let report = BgTaskReport {
+            version: BGTASK_RECORD_VERSION,
+            task_id: BgTaskId::new("job-projection"),
+            description: "run lookup".to_string(),
+            policy: BgTaskPolicy::Always,
+            status: BgTaskStatus::Succeeded,
+            origin: BgTaskOrigin {
+                session_id: session,
+                agent_id: agent,
+                turn_id: TurnId::new("turn-1"),
+                execution_id: "exec-1".to_string(),
+                call_id: "call-1".to_string(),
+                tool_name: "lookup".to_string(),
+                is_root: true,
+                parent_execution_id: None,
+            },
+            request: ToolCallRequest {
+                id: "call-1".to_string(),
+                name: "lookup".to_string(),
+                arguments: serde_json::Map::new(),
+            },
+            result: Some(ToolCallResult {
+                call_id: "call-1".to_string(),
+                name: "lookup".to_string(),
+                output: "done".to_string(),
+                is_error: false,
+                truncated: false,
+            }),
+            provider_extra: None,
+            display_eligible: false,
+            display_id: None,
+            duration_ms: Some(4),
+        };
+        crate::background_store::report_message(&report).expect("report message")
+    }
+
+    #[test]
+    fn injection_projection_positions_report_notice_before_private_extra_strip() {
+        let report = report_message();
+        assert!(report.extra.contains_key(BGTASK_REPORT_KEY));
+        let mut canonical = request(vec![
+            DialogMessage::user("hello", 1),
+            report.clone(),
+        ]);
+        canonical
+            .extra
+            .insert(BGTASK_REPORT_KEY.to_string(), json!({"private": true}));
+
+        let positional = CapabilityProvider { positional: true };
+        let mut positional_request = canonical.clone();
+        project(&positional, &mut positional_request);
+        assert_eq!(positional_request.messages[1].role, Role::System);
+        assert_eq!(positional_request.messages[1].content, report.content);
+        assert!(!positional_request.messages[1].extra.contains_key(BGTASK_REPORT_KEY));
+        assert!(!positional_request.extra.contains_key(BGTASK_REPORT_KEY));
+        assert_eq!(
+            positional_request.messages[1].extra.get(TURN_INJECTION_KEY),
+            report.extra.get(TURN_INJECTION_KEY)
+        );
+
+        let unsupported = CapabilityProvider { positional: false };
+        let mut projected = canonical.clone();
+        project(&unsupported, &mut projected);
+        assert_eq!(projected.messages.len(), canonical.messages.len());
+        assert_eq!(projected.messages[1].role, Role::User);
+        assert_eq!(
+            projected.messages[1].content,
+            format!(
+                "[Turn injection job-projection from background_task]\n{}",
+                report.content
+            )
+        );
+        assert!(!projected.messages[1].extra.contains_key(BGTASK_REPORT_KEY));
+        assert!(!projected.extra.contains_key(BGTASK_REPORT_KEY));
+        assert_eq!(
+            projected.messages[1].extra.get(TURN_INJECTION_PROJECTED_KEY),
+            Some(&json!("system"))
+        );
+
+        let mut unmarked = report.clone();
+        unmarked.extra.remove(TURN_INJECTION_KEY);
+        let mut unmarked_request = request(vec![DialogMessage::user("hello", 1), unmarked]);
+        project(&unsupported, &mut unmarked_request);
+        assert_eq!(unmarked_request.messages[1].role, Role::User);
+        assert_eq!(
+            unmarked_request.messages[1].content,
+            format!(
+                "[Turn injection job-projection from background_task]\n{}",
+                report.content
+            )
+        );
+        assert!(!unmarked_request.messages[1].extra.contains_key(BGTASK_REPORT_KEY));
+        assert_eq!(
+            unmarked_request.messages[1].extra.get(TURN_INJECTION_KEY),
+            Some(&json!({"id": "job-projection", "source_id": "background_task"}))
+        );
+
+        let canonical_prefix = rcode_protocol::native_continuation_prefix_bytes(
+            &canonical,
+            canonical.messages.len(),
+        )
+        .expect("canonical prefix");
+        let projected_prefix = rcode_protocol::native_continuation_prefix_bytes(
+            &projected,
+            projected.messages.len(),
+        )
+        .expect("projected prefix");
+        assert_eq!(
+            canonical_prefix, projected_prefix,
+            "projected report notice must canonicalize to the marked system report"
+        );
     }
 }

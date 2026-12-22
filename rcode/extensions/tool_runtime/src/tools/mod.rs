@@ -2,10 +2,15 @@
 //!
 //! Spec: TOOL-API-04, TOOL-EXC-02, TOOL-EXC-03, TOOL-EXC-04
 
+mod bgtask;
 mod command;
 mod fs;
 mod subagent;
 
+pub(crate) use bgtask::{
+    BgtaskGetTool, BgtaskListTool, BgtaskStopTool, BgtaskWaitTool, BGTASK_GET_TOOL_NAME,
+    BGTASK_LIST_TOOL_NAME, BGTASK_STOP_TOOL_NAME, BGTASK_WAIT_TOOL_NAME,
+};
 pub(crate) use command::{
     ExecuteCommandTool, CALL_ID_ARGUMENT, EXECUTE_COMMAND_TOOL_NAME,
 };

@@ -84,6 +84,12 @@ Restoring a checkpoint never automatically retries interrupted turns or resumes 
 
 Child conversations continue only through the model's `resume_subagent` tool under its original launch-kind switch. See the [lifecycle guide](../../../docs/guide/lifecycle.md), [daemon preset guide](../../../docs/presets/daemon.md), and [agent runtime documentation](../../../docs/configuration/agent-runtime.md#recovery-and-explicit-retry).
 
+## Background tool tasks
+
+The agent runtime provides session-owned background tool tasks over the daemon's live sessions. `[tool_runtime]` accepts partial tables; omitted fields use defaults, unknown keys are rejected, and `bgtask_auto_after_ms` (default `120000`) and `bgtask_wake_delay_ms` (default `5000`) accept integer milliseconds or strict duration strings. See [Tool runtime](../../../docs/configuration/tool-runtime.md#background-tool-calls) and [Agent runtime](../../../docs/configuration/agent-runtime.md#background-tool-tasks).
+
+Transferred tasks survive ordinary turn completion and cancellation; explicit stop or session close cancels and drains them. Unresolved work after restart becomes `outcome_unknown` and is never re-run. Daemon clients receive independent `tool.presentation.completed` snapshots for terminal reports and `backgrounded` acknowledgements without private provenance.
+
 ## Local encrypted vault
 
 The preset replaces the discovered zero-argument `rcode-vault` factory with `VaultExtension::new(home)` before engine initialization, using the process home (`HOME` on Unix, `USERPROFILE` on Windows).

@@ -146,7 +146,25 @@ The runtime drops incomplete output, settles retained writes, tool batches, and 
 
 Pending entries are process-local and never checkpointed; only committed messages enter history. `pop` withdraws the newest pending entry of a role and `remove` withdraws one matching pending ID; claimed entries cannot be withdrawn. On iteration exhaustion the runtime does not claim remaining work. On any closure, undelivered entries fail explicitly and are never redirected to a later execution. Manage entries with the shared `/inject` command or daemon `turn.injection.*` methods.
 
+Background task reports use the same owner-context delivery path but are distinct from these process-local pending entries. They are durable, are never listed, popped, or removed by `/inject` or `turn.injection.*`, and delivery does not require a live execution.
+
 Canonical committed messages retain the requested role and carry `extra.turn_injection = {"id", "source_id"}` provenance. Chat Completions and Responses preserve injected system messages in place. Anthropic Messages and adapters that do not preserve positional system messages receive a provider-facing copy that projects each marked system injection as a labelled user notice at the same position. The canonical history, native continuation prefix, and system prompt are unchanged, and the marker is not sent to the model. See [LLM providers](/configuration/llm-providers#turn-injection-projection).
+
+## Background tool tasks
+
+Background task execution is session-owned and scoped to the calling agent's context. Each task keeps a control ID unique within that context, independent of tool call IDs. An omitted ID becomes `toolname-count`; explicit collisions fail before side effects. Child tasks retain their own context and never route reports to a parent agent. Background-capable calls use the reserved `bgtask` control described under [Tool runtime](/configuration/tool-runtime#background-tool-calls).
+
+After handoff, transferred work survives ordinary turn completion and cancellation. Explicit stop or session closure cancels and drains it, and a crash or restart never re-runs it. Unresolved acknowledgements become `outcome_unknown` on admission, persist once as a report without a result, and do not re-execute tools.
+
+Every terminal outcome saves one distinct `Role::System` report in the owning agent context under every policy. The original paired tool row settles as a `backgrounded` acknowledgement with no final result or callback. Private task provenance and display metadata never enter model input, hooks, cache identity, or public wire fields. Rendered Markdown is never persisted.
+
+Reports deliver through the shared owner-context injection path and are not pending user injections: `/inject` list, pop, and remove never touch them, and delivery does not require a live execution. Frontends show a report independently from the acknowledgement using the original call, true result, accepted display extra, and result callback rules; replay shows it once without a duplicate system row.
+
+`always` wakes on any terminal outcome, `on_failure` only on unsuccessful outcomes, and `never` never wakes. Policy gates wake only; reports persist under all policies. `bgtask_wait` observes completion, not persistence or delivery, and never acquires a competing session lease.
+
+Eligible completions for one agent context share a trailing-edge quiet window set by `tool_runtime.bgtask_wake_delay_ms` (default 5 seconds). Each new eligible completion restarts the window; after quiet, one continuation processes the group. Busy agents consume reports at their next settled boundary without a duplicate wake, while idle root agents and completed children continue in their original context.
+
+The quiet window does not hold the session lease or block later turns or closure. A terminal result observed through `bgtask_get`, `bgtask_stop`, or `bgtask_wait` suppresses that result's extra automatic wake, but never its report. An in-flight wait does not cause duplicate continuations for the same eligible completion.
 
 ## Recovery and explicit retry
 
@@ -187,7 +205,7 @@ Root retry is explicit through `/retry` in the CLI or `turn.retry` on the daemon
 
 Child retry or continuation is explicit through `resume_subagent`: omitting `task` requests the input-free retry contract, while supplying a nonblank `task` appends that task once and continues the same registered child conversation even after a completed turn.
 
-Resume keeps the child's identity, original role and context mode, effective settings, ceilings, inbox, title, and shared artifact access, and never forks or recopies parent history. Current authorization, an available role, and current parent/workspace constraints still apply and can only narrow the original ceilings.
+Each newly spawned child receives a fresh canonical random-word ID (`agent-<word>-<word>-<word>`) unique within its session; legacy stored and explicit caller-supplied child IDs remain valid unchanged. Resume keeps the child's identity, original role and context mode, effective settings, ceilings, inbox, title, and shared artifact access, and never forks or recopies parent history. Current authorization, an available role, and current parent/workspace constraints still apply and can only narrow the original ceilings.
 
 The `resume_subagent` tool is visible while either `tool_runtime.enable_builtin_subagent_tool` or `tool_runtime.enable_custom_subagent` is enabled.
 

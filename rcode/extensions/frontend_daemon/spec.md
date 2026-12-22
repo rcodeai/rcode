@@ -332,6 +332,9 @@ Every current `DaemonConfig` and `ScheduledTrigger` field is declared under `CQC
 
 ### `DMN-API-06` — Tool presentation
 
+Forward `backgrounded` acknowledgements and independent report projections under existing session subscription, owner and incarnation fences. Include reports in tool list/detail and authorized child inspection. Match `PROTO-API-13` live and persisted presentation; never attach report Markdown to the acknowledgement or expose private provenance.
+
+
 Child inspection returns the optional typed tool presentation from `PROTO-API-06`, never nested bridge bodies. Presentation event delivery requires actual root invocation ancestry as well as root payload identity.
 Use `PROTO-API-13` publication ownership for all three presentation events, independently of scope depth. Preserve explicit subscription and session-incarnation fences. Do not forward process-local ownership metadata.
 

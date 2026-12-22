@@ -70,6 +70,7 @@ pub(crate) fn tool_status_label(status: ToolPresentationStatus) -> &'static str 
         ToolPresentationStatus::Failed => "failed",
         ToolPresentationStatus::Cancelled => "cancelled",
         ToolPresentationStatus::OutcomeUnknown => "outcome unknown",
+        ToolPresentationStatus::Backgrounded => "backgrounded",
     }
 }
 
@@ -170,6 +171,7 @@ fn plain_tool_presentation_for(
         ToolPresentationStatus::OutcomeUnknown => {
             format!("[tool] {title} outcome unknown")
         }
+        ToolPresentationStatus::Backgrounded => format!("[tool] {title} backgrounded"),
     };
     if let Some(summary) = tool_display_summary(presentation) {
         line.push_str(" · ");
@@ -455,39 +457,45 @@ pub(crate) fn plain_subagent_view(
         show_tool_output: bool,
         tool_states: &mut HashMap<String, PlainChildToolState>,
     ) {
-        if message.role == Role::Tool {
-            match message.presentation.as_ref() {
-                Some(presentation) => append_plain_child_tool_presentation(
+        if matches!(message.role, Role::Tool | Role::System) {
+            if let Some(presentation) = message.presentation.as_ref() {
+                append_plain_child_tool_presentation(
                     lines,
                     presentation,
                     show_tool_output,
                     tool_states,
-                ),
-                None => {
-                    let dialog = message.to_dialog();
-                    if let Some(presentation) = ToolPresentation::history(
-                        &SessionId(String::new()),
-                        std::slice::from_ref(&dialog),
-                    )
-                    .into_iter()
-                    .next()
+                );
+                if show_thinking {
+                    if let Some(thinking) = message.thinking.as_ref() {
+                        lines.push(format!("thinking: {}", thinking.text));
+                    }
+                }
+                return;
+            }
+            if message.role == Role::Tool {
+                let dialog = message.to_dialog();
+                if let Some(presentation) = ToolPresentation::history(
+                    &SessionId(String::new()),
+                    std::slice::from_ref(&dialog),
+                )
+                .into_iter()
+                .next()
+                {
+                    if let Some((_, text)) =
+                        plain_tool_presentation_for(&presentation, show_tool_output, false)
                     {
-                        if let Some((_, text)) =
-                            plain_tool_presentation_for(&presentation, show_tool_output, false)
-                        {
-                            if !text.is_empty() {
-                                lines.push(text);
-                            }
+                        if !text.is_empty() {
+                            lines.push(text);
                         }
                     }
                 }
-            }
-            if show_thinking {
-                if let Some(thinking) = message.thinking.as_ref() {
-                    lines.push(format!("thinking: {}", thinking.text));
+                if show_thinking {
+                    if let Some(thinking) = message.thinking.as_ref() {
+                        lines.push(format!("thinking: {}", thinking.text));
+                    }
                 }
+                return;
             }
-            return;
         }
         let role = match message.role {
             Role::Assistant => "assistant",
@@ -1093,5 +1101,48 @@ mod tests {
         );
         assert!(!hidden.contains("final body"), "{hidden}");
         assert!(!hidden.contains("child-2"), "{hidden}");
+    }
+
+    #[test]
+    fn plain_subagent_view_renders_report_system_message_once_without_raw_system_row() {
+        let mut report = test_presentation(
+            "bgtask-report:task-1@exec-origin",
+            ToolPresentationMode::Collapsible,
+            ToolPresentationStatus::Succeeded,
+            1,
+            "REPORT PRIVATE BODY",
+            false,
+        );
+        report.name = "spawn_subagent".to_string();
+        report.title = "Background task".to_string();
+        report.summary = "succeeded".to_string();
+        report.duration_ms = Some(12);
+        let message = SubagentMessage {
+            role: Role::System,
+            content: "REPORT SYSTEM BODY".to_string(),
+            tool_call_names: Vec::new(),
+            thinking: None,
+            anchor: None,
+            presentation: Some(report),
+        };
+        let view = SubagentView {
+            summary: test_summary(),
+            messages: vec![message],
+            live: Vec::new(),
+            metrics: Vec::new(),
+            truncated: false,
+        };
+        let output = plain_subagent_view(&view, false, true);
+        assert_eq!(
+            output
+                .matches("[tool] Background task ok (12 ms)")
+                .count(),
+            1,
+            "{output}"
+        );
+        assert!(!output.contains("[system]"), "{output}");
+        assert!(!output.contains("system:"), "{output}");
+        assert!(!output.contains("REPORT SYSTEM BODY"), "{output}");
+        assert!(!output.contains("REPORT PRIVATE BODY"), "{output}");
     }
 }

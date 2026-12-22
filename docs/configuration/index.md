@@ -77,7 +77,6 @@ export RCODE__AGENT_RUNTIME__MAX_RETRIES=0
 export RCODE__FRONTEND__TOP_STATUS_BAR='["{session}"]'
 export RCODE__FRONTEND__CLI__SHOW_TOOL_OUTPUT=false
 export RCODE__TOOL_RUNTIME__ALLOWED_COMMANDS='["git","rg"]'
-export RCODE__SESSION_STORE__MAX_MESSAGES_PER_CONTEXT=200
 ```
 
 The `RCODE__FRONTEND__TOP_STATUS_BAR` variable targets `frontend.top_status_bar`; its JSON array sets the template to `["{session}"]`. `false` becomes a boolean, `0` an integer, and the quoted allowlist a string array. Structured rcode overrides are read only by presets that include `rcode-config-loader`.
@@ -102,6 +101,7 @@ These sections support partial TOML tables: include only the values you want to 
 
 - `[llm_providers]`
 - `[agent_runtime]`
+- `[tool_runtime]`
 - `[checkpoint]`
 - `[config_loader]`
 - `[frontend]` for shared status-bar and turn-footer templates
@@ -109,9 +109,9 @@ These sections support partial TOML tables: include only the values you want to 
 - `[vault]`
 - `[observability]`
 
-`[tool_runtime]` uses built-in defaults when omitted and requires all 8 fields when present. `[frontend.daemon]` uses built-in defaults when omitted; if present, it requires `transport` and all four limit fields, while `schedules` is optional. See the individual pages for copyable complete examples.
+`[tool_runtime]` uses built-in defaults when omitted and supports partial tables; omitted fields use defaults and unknown keys are rejected. `[frontend.daemon]` uses built-in defaults when omitted; if present, it requires `transport` and all four limit fields, while `schedules` is optional. See the individual pages for copyable examples.
 
-`[session_store]` has a different rule: the effective configuration must contain both `backend` and `fsync_on_append`. The chatbot and daemon `PresetDefaults` provide `backend = "jsonl"` and `fsync_on_append = true`, so a table in either preset can change only optional settings.
+`[session_store]` has a different rule: the effective configuration must contain both `backend` and `fsync_on_append`. The chatbot and daemon `PresetDefaults` provide `backend = "jsonl"` and `fsync_on_append = true`, so a table in either preset can change only `data_dir`.
 
 A custom preset without those preset values must provide both fields itself; this section does not have a whole-section built-in default.
 
@@ -156,8 +156,8 @@ The pages below document the shared frontend templates and each configuration co
 | --- | --- | --- |
 | `llm_providers` | [LLM providers](/configuration/llm-providers) | Provider IDs, API endpoints, credentials, and provider-level request fallbacks. |
 | `agent_runtime` | [Agent runtime](/configuration/agent-runtime) | Default model behavior, turn/tool-loop limits, sessions, and subagents. |
-| `session_store` | [Session store](/configuration/session-store) | In-memory or JSONL conversation persistence and retention. |
-| `tool_runtime` | [Tool runtime](/configuration/tool-runtime) | Workspace boundaries, built-in tools, and executable allowlists. |
+| `session_store` | [Session store](/configuration/session-store) | In-memory or JSONL conversation persistence. |
+| `tool_runtime` | [Tool runtime](/configuration/tool-runtime) | Workspace boundaries, built-in tools, background task controls, and executable allowlists. |
 | `checkpoint` | [Checkpoint](/configuration/checkpoint) | Graceful checkpoint storage and restore behavior. |
 | `vault` | [Chatbot vault](/presets/chatbot#local-encrypted-vault-and-macos-keychain) and [Daemon vault](/presets/daemon#vault-and-macos-keychain) | Encrypted local storage paths, tri-state custody selection, and migration behavior. |
 | `config_loader` | [Config loader](/configuration/config-loader) | Config file watching, reload timing, and environment prefix. |

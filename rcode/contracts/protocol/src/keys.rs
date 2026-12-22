@@ -3,8 +3,8 @@
 //! Spec: PROTO-API-02
 
 use crate::{
-    AgentContextState, AgentMailbox, ArtifactStore, ChildDisplaySink, SessionMeta, TurnState,
-    WorkspacePolicy,
+    AgentContextState, AgentMailbox, ArtifactStore, BgTaskId, ChildDisplaySink, SessionMeta,
+    TurnState, WorkspacePolicy,
 };
 use rcode_core::StateKey;
 use std::sync::Arc;
@@ -29,3 +29,7 @@ pub const SHARED_ARTIFACTS: StateKey<Arc<ArtifactStore>> = StateKey::new("shared
 
 /// Bounded per-agent inbox fed by `agent.mailbox.message` events.
 pub const AGENT_MAILBOX: StateKey<Arc<AgentMailbox>> = StateKey::new("agent.mailbox");
+
+/// Current background task control identity bound into a supervised invocation scope so
+/// management tools can reject self-waits and snapshot callers' other tasks (`PROTO-API-06`).
+pub const BGTASK_CURRENT_TASK: StateKey<BgTaskId> = StateKey::new("bgtask.current_task");

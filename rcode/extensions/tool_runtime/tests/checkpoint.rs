@@ -193,6 +193,10 @@ async fn committed_generation_is_empty_and_restart_uses_the_current_configuratio
     assert_eq!(
         first_registry.list(),
         vec![
+            "bgtask_get".to_string(),
+            "bgtask_list".to_string(),
+            "bgtask_stop".to_string(),
+            "bgtask_wait".to_string(),
             "checkpoint_probe".to_string(),
             "execute_command".to_string(),
             "read_file".to_string(),
@@ -255,7 +259,14 @@ async fn committed_generation_is_empty_and_restart_uses_the_current_configuratio
         .expect("tool registry");
     assert_eq!(
         registry.list(),
-        vec!["checkpoint_probe".to_string(), "execute_command".to_string()],
+        vec![
+            "bgtask_get".to_string(),
+            "bgtask_list".to_string(),
+            "bgtask_stop".to_string(),
+            "bgtask_wait".to_string(),
+            "checkpoint_probe".to_string(),
+            "execute_command".to_string()
+        ],
         "visibility must follow the current enable flags, not the previous generation"
     );
     assert!(registry.get("read_file").is_none());

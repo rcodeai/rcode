@@ -53,4 +53,6 @@ Child conversations with intact history can still be continued by an explicit ta
 
 A checkpoint restores data, not execution. It does not recreate active turns, live handles, worker queues, leases, or subagent quota permits, and it does not automatically resume or retry anything.
 
+Transferred background tool tasks are not restored as running work. Their durable acknowledgements and reports remain in session history; unresolved acknowledgements become `outcome_unknown` reports on admission and are never re-executed.
+
 After startup, no turn or child runs until new input or an explicit retry or resume request is admitted. A crash never creates a checkpoint generation; the next startup restores only the newest previously committed generation.

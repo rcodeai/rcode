@@ -18,8 +18,8 @@ use rcode_llm_providers::{
 };
 use rcode_protocol::{
     DialogMessage, FinishReason, LlmProvider, LlmRequest, LlmStreamEvent,
-    NativeContinuationDialect, ProviderContinuation, ThinkingLevel, ToolCallResult, ToolDefinition,
-    PROVIDER_CONTINUATION_KEY,
+    NativeContinuationDialect, ParamType, ParameterSpec, ProviderContinuation, ThinkingLevel,
+    ToolCallResult, ToolDefinition, PROVIDER_CONTINUATION_KEY,
 };
 #[cfg(feature = "openai-compat")]
 use rcode_protocol::{PromptCacheContext, PromptCacheStrategy, ProviderRegistry};
@@ -193,6 +193,28 @@ fn tools() -> Vec<ToolDefinition> {
             "required": ["path"],
         })),
     }]
+}
+
+fn expected_bgtask_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "description": {"type": "string", "minLength": 1, "pattern": "\\S"},
+            "id": {"type": "string", "minLength": 1, "pattern": "\\S"},
+            "mode": {
+                "type": "string",
+                "enum": ["auto", "foreground", "background"],
+                "default": "auto",
+            },
+            "policy": {
+                "type": "string",
+                "enum": ["always", "on_failure", "never"],
+                "default": "always",
+            },
+        },
+        "required": ["description"],
+        "additionalProperties": false,
+    })
 }
 
 fn request(provider: &str, messages: Vec<DialogMessage>, tools: Vec<ToolDefinition>) -> LlmRequest {
@@ -832,17 +854,45 @@ async fn custom_thinking_effort_is_preserved_for_complete_and_stream_in_each_res
 async fn responses_function_tools_send_strict_false_with_unmodified_optional_schema_in_each_dialect() {
     let schema = json!({
         "type": "object",
+        "$defs": {"filePath": {"type": "string", "minLength": 1}},
         "properties": {
-            "path": {"type": "string"},
+            "path": {"type": "string", "$ref": "#/$defs/filePath"},
             "encoding": {"type": "string", "enum": ["utf8", "hex"]},
         },
         "required": ["path"],
+        "additionalProperties": false,
+        "propertyNames": {"type": "string", "minLength": 1},
+    });
+    let bgtask = expected_bgtask_schema();
+    let expected_raw_schema = json!({
+        "type": "object",
+        "$defs": {"filePath": {"type": "string", "minLength": 1}},
+        "properties": {
+            "path": {"type": "string", "$ref": "#/$defs/filePath"},
+            "encoding": {"type": "string", "enum": ["utf8", "hex"]},
+            "bgtask": bgtask.clone(),
+        },
+        "required": ["path"],
+        "additionalProperties": false,
+        "propertyNames": {"type": "string", "minLength": 1},
     });
     let tool = ToolDefinition {
         name: "read_file".to_string(),
         description: "Read a file".to_string(),
         parameters: Vec::new(),
-        raw_json_schema: Some(schema.clone()),
+        raw_json_schema: Some(schema),
+    };
+    let generated_tool = ToolDefinition {
+        name: "search".to_string(),
+        description: "Search notes".to_string(),
+        parameters: vec![ParameterSpec {
+            name: "query".to_string(),
+            description: "Search query".to_string(),
+            param_type: ParamType::String,
+            required: true,
+            default: None,
+        }],
+        raw_json_schema: None,
     };
 
     for (dialect, provider_id, model, expected_path) in [
@@ -888,7 +938,7 @@ async fn responses_function_tools_send_strict_false_with_unmodified_optional_sch
         let mut llm_request = request(
             provider_id,
             vec![DialogMessage::user("Read a file", 1)],
-            vec![tool.clone()],
+            vec![tool.clone(), generated_tool.clone()],
         );
         llm_request.model = model.to_string();
 
@@ -916,13 +966,32 @@ async fn responses_function_tools_send_strict_false_with_unmodified_optional_sch
             assert_eq!(body["stream"], json!(streaming));
             assert_eq!(
                 body["tools"],
-                json!([{
-                    "type": "function",
-                    "name": "read_file",
-                    "description": "Read a file",
-                    "parameters": schema.clone(),
-                    "strict": false,
-                }])
+                json!([
+                    {
+                        "type": "function",
+                        "name": "read_file",
+                        "description": "Read a file",
+                        "parameters": expected_raw_schema.clone(),
+                        "strict": false,
+                    },
+                    {
+                        "type": "function",
+                        "name": "search",
+                        "description": "Search notes",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {
+                                "query": {
+                                    "type": "string",
+                                    "description": "Search query",
+                                },
+                                "bgtask": bgtask.clone(),
+                            },
+                            "required": ["query"],
+                        },
+                        "strict": false,
+                    },
+                ])
             );
         }
     }

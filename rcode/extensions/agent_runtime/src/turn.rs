@@ -37,7 +37,8 @@ use rcode_protocol::{
     TurnCompleteHookPayload, TurnCompletionStatus, TurnId, TurnInputHookPayload, TurnMetricsView,
     TurnStartedEvent, TurnState, TurnSubmittedEvent, PROVIDER_CONTINUATION_KEY,
     THINKING_DISPLAY_KEY, TURN_DISPLAY_ANCHOR_KEY, TOOL_PRESENTATION_KEY, TOOL_RESULT_IS_ERROR_KEY,
-    TOOL_RESULT_OUTCOME_KEY, active_tool_history_start, validate_tool_history,
+    TOOL_RESULT_OUTCOME_KEY, BGTASK_PRIVATE_EXTRA_KEYS, active_tool_history_start,
+    strip_bgtask_extra, validate_tool_history,
 };
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
@@ -221,7 +222,7 @@ struct CommittedNativeState {
 }
 
 /// Outcome of acquiring the turn-scoped lease before the first store access.
-enum LeaseAcquisition {
+pub(crate) enum LeaseAcquisition {
     Acquired(Arc<dyn SessionLease>),
     Cancelled,
     Failed(String),
@@ -266,6 +267,7 @@ pub(crate) fn continuation_error(message: impl Into<String>) -> CoreError {
 
 async fn append_history_message(
     turn_scope: &Scope,
+    session: &SessionHandle,
     agent_id: &AgentId,
     lease: &Arc<dyn SessionLease>,
     mut message: DialogMessage,
@@ -281,6 +283,8 @@ async fn append_history_message(
             .append_message(turn_scope, agent_id, lease, message)
             .await
     } else {
+        let gate = session.background.persistence.history_gate(agent_id);
+        let _guard = gate.lock_owned().await;
         lease.append_message(agent_id, message).await
     }
 }
@@ -450,11 +454,13 @@ fn mask_request_message_keys(request: &mut LlmRequest) {
     request.extra.remove(PROVIDER_CONTINUATION_KEY);
     request.extra.remove(TURN_DISPLAY_ANCHOR_KEY);
     request.extra.remove(TOOL_PRESENTATION_KEY);
+    strip_bgtask_extra(&mut request.extra);
     for message in &mut request.messages {
         message.extra.remove(THINKING_DISPLAY_KEY);
         message.extra.remove(PROVIDER_CONTINUATION_KEY);
         message.extra.remove(TURN_DISPLAY_ANCHOR_KEY);
         message.extra.remove(TOOL_PRESENTATION_KEY);
+        strip_bgtask_extra(&mut message.extra);
     }
 }
 
@@ -463,10 +469,12 @@ fn mask_response_keys(response: &mut LlmResponse) {
     response.extra.remove(PROVIDER_CONTINUATION_KEY);
     response.extra.remove(TURN_DISPLAY_ANCHOR_KEY);
     response.extra.remove(TOOL_PRESENTATION_KEY);
+    strip_bgtask_extra(&mut response.extra);
     response.message.extra.remove(THINKING_DISPLAY_KEY);
     response.message.extra.remove(PROVIDER_CONTINUATION_KEY);
     response.message.extra.remove(TURN_DISPLAY_ANCHOR_KEY);
     response.message.extra.remove(TOOL_PRESENTATION_KEY);
+    strip_bgtask_extra(&mut response.message.extra);
 }
 
 /// Builds a provider-facing copy only when the resolved provider needs positional projection and
@@ -512,7 +520,7 @@ fn native_history_message_matches(authoritative: &DialogMessage, request: &Dialo
                 | PROVIDER_CONTINUATION_KEY
                 | TURN_DISPLAY_ANCHOR_KEY
                 | TOOL_PRESENTATION_KEY
-        )
+        ) || BGTASK_PRIVATE_EXTRA_KEYS.contains(&key)
     };
     authoritative.role == request.role
         && authoritative.content == request.content
@@ -792,7 +800,10 @@ fn pin_active_native_provider(
 
 impl RuntimeCore {
 
-    /// Releases the active worker lease while fencing borrowed inspection reads.
+    /// Leaves the active worker turn participant while fencing borrowed inspection reads.
+    ///
+    /// The shared lease is released exactly once, by the last remaining participant; a
+    /// transferred background participant keeps it admitted (`AGT-API-07`, `STR-API-05`).
     pub(crate) async fn release_worker_turn_lease(
         &self,
         session: &SessionHandle,
@@ -800,16 +811,43 @@ impl RuntimeCore {
         lease: Option<Arc<dyn SessionLease>>,
     ) {
         let _lease_access = self.lock_worker_turn_lease_access(session).await;
-        let tracked = {
-            let activity = lock_or_recover(&session.activity);
-            if activity.current_turn_id.as_ref() == Some(turn_id) {
-                activity.turn_lease.clone()
+        let (lease_to_release, changed) = {
+            let mut activity = lock_or_recover(&session.activity);
+            let mut changed = false;
+            let mut provided = lease;
+            let mut lease_to_release = None;
+            if activity.turn_lease_participant.as_ref() == Some(turn_id) {
+                activity.turn_lease_participant = None;
+                activity.lease_participants = activity.lease_participants.saturating_sub(1);
+                changed = true;
+                if activity.lease_participants == 0 {
+                    let tracked = activity.turn_lease.take();
+                    lease_to_release = provided.take().or(tracked);
+                } else {
+                    // Another tracked participant still owns the shared lease; this turn's
+                    // clone is not a release.
+                    let _ = provided.take();
+                }
+            } else if activity.turn_lease_participant.is_none()
+                && activity.lease_participants == 0
+                && activity.turn_lease.is_none()
+            {
+                // Idempotent repeat release, or an untracked early lease never admitted here.
+                lease_to_release = provided.take();
+                changed = lease_to_release.is_some();
             } else {
-                None
+                let _ = provided.take();
             }
+            if lease_to_release.is_none()
+                && activity.lease_participants == 0
+                && activity.turn_lease.is_some()
+            {
+                lease_to_release = activity.turn_lease.take();
+                changed = true;
+            }
+            (lease_to_release, changed)
         };
-        let lease = lease.or(tracked);
-        if let Some(lease) = lease {
+        if let Some(lease) = lease_to_release {
             match AssertUnwindSafe(lease.release()).catch_unwind().await {
                 Ok(Ok(())) => {}
                 Ok(Err(error)) => {
@@ -823,7 +861,9 @@ impl RuntimeCore {
                 }
             }
         }
-        self.set_worker_turn_lease(session, turn_id, None);
+        if changed {
+            self.wake_producers();
+        }
     }
 
     /// Executes one explicit root retry of the latest proven interrupted logical request.
@@ -907,6 +947,7 @@ impl RuntimeCore {
         let settlement = match install_root_state(
             &turn_scope,
             Some(Arc::clone(&session.tool_presentations)),
+            Some(Arc::clone(&session.background)),
         ) {
             Ok(settlement) => settlement,
             Err(error) => {
@@ -927,6 +968,7 @@ impl RuntimeCore {
                 .await;
             return Err(error);
         }
+        let recovery_generation_guard = recovery::recovery_generation_guard(&turn_scope);
 
         turn_scope.set_local(&SESSION_LEASE, Arc::clone(&lease));
         let execution_metrics = ExecutionMetrics::root(
@@ -1071,6 +1113,8 @@ impl RuntimeCore {
         .await;
         self.release_worker_turn_lease(session, &job.turn_id, Some(lease))
             .await;
+        recovery::release_recovery_generation(&turn_scope);
+        drop(recovery_generation_guard);
         Ok(event)
     }
 
@@ -1167,7 +1211,46 @@ impl RuntimeCore {
         session: &Arc<SessionHandle>,
         job: &TurnSubmittedEvent,
         operation_id: Option<&OperationId>,
+        report_wake: bool,
+        wake_outcome: &mut Option<crate::injection_wake::RootWakeJobOutcome>,
     ) -> rcode_protocol::TurnCompletedEvent {
+        if report_wake {
+            match crate::injection_wake::check_root_wake_run(session, &session.agent_id) {
+                crate::injection_wake::RootWakeRunCheck::Deferred => {
+                    *wake_outcome = Some(crate::injection_wake::RootWakeJobOutcome::Deferred);
+                    // A management wait is active; preserve the pending claim and skip without
+                    // emitting synthetic turn events. Re-evaluation follows actual settlement.
+                    return rcode_protocol::TurnCompletedEvent {
+                        session_id: session.session_id.clone(),
+                        agent_id: session.agent_id.clone(),
+                        turn_id: job.turn_id.clone(),
+                        status: TurnCompletionStatus::Completed,
+                        final_content: None,
+                        error: None,
+                        total_usage: TokenUsage::default(),
+                        turn_metrics: None,
+                        operation_id: operation_id.cloned(),
+                    };
+                }
+                crate::injection_wake::RootWakeRunCheck::Nothing => {
+                    *wake_outcome = Some(crate::injection_wake::RootWakeJobOutcome::Consumed);
+                    return rcode_protocol::TurnCompletedEvent {
+                        session_id: session.session_id.clone(),
+                        agent_id: session.agent_id.clone(),
+                        turn_id: job.turn_id.clone(),
+                        status: TurnCompletionStatus::Completed,
+                        final_content: None,
+                        error: None,
+                        total_usage: TokenUsage::default(),
+                        turn_metrics: None,
+                        operation_id: operation_id.cloned(),
+                    };
+                }
+                crate::injection_wake::RootWakeRunCheck::Run => {
+                    *wake_outcome = Some(crate::injection_wake::RootWakeJobOutcome::Attempted);
+                }
+            }
+        }
         let turn_scope = session.agent_scope.fork_pinned();
         if let Err(error) = turn_scope.register_service(Arc::new(TurnOperationContext {
             operation_id: operation_id.cloned(),
@@ -1238,6 +1321,7 @@ impl RuntimeCore {
 
         // Acquire exactly one lease before any store access and carry it through the whole turn
         // (`AGT-API-07`, `PROTO-INV-04`). Acquisition is cancellation-safe.
+        let mut recovery_generation_guard = None;
         let (outcome, lease, settlement, metrics_record) =
             match self
                 .acquire_turn_lease(&turn_scope, session, &job.turn_id)
@@ -1259,6 +1343,7 @@ impl RuntimeCore {
                     let (outcome, settlement) = match install_root_state(
                         &turn_scope,
                         Some(Arc::clone(&session.tool_presentations)),
+                        Some(Arc::clone(&session.background)),
                     ) {
                         Ok(settlement) => {
                             let execution = AssertUnwindSafe(self.execute_session_turn(
@@ -1270,9 +1355,15 @@ impl RuntimeCore {
                                 &lease,
                                 &mut prompt_cache,
                                 &execution_metrics,
+                                report_wake,
                             ))
                             .catch_unwind()
                             .await;
+                            // Hold the generation release guard through final settlement and
+                            // recovery finalization so a panic cannot leave the context busy
+                            // while an ancestor admission scope retains the turn scope.
+                            recovery_generation_guard =
+                                recovery::recovery_generation_guard(&turn_scope);
                             let mut outcome = match execution {
                                 Ok(outcome) => outcome,
                                 Err(_) => {
@@ -1404,12 +1495,15 @@ impl RuntimeCore {
             self.release_worker_turn_lease(session, &job.turn_id, lease)
                 .await;
         }
+        recovery::release_recovery_generation(&turn_scope);
+        drop(recovery_generation_guard);
         event
     }
 
-    /// Acquires the session's exclusive lease, dropping the waiter on turn cancellation without
-    /// disturbing a lease held by another turn or process (`AGT-API-07`).
-    async fn acquire_turn_lease(
+    /// Acquires the session's exclusive lease or joins the already-admitted shared lease,
+    /// dropping the waiter on turn cancellation without disturbing a lease held by another turn,
+    /// transferred task or process (`AGT-API-07`, `STR-API-05`).
+    pub(crate) async fn acquire_turn_lease(
         &self,
         turn_scope: &Scope,
         session: &SessionHandle,
@@ -1420,6 +1514,36 @@ impl RuntimeCore {
             _ = turn_scope.cancellation().cancelled() => return LeaseAcquisition::Cancelled,
             guard = self.lock_worker_turn_lease_access(session) => guard,
         };
+        let joined = {
+            let mut activity = lock_or_recover(&session.activity);
+            if let Some(existing) = activity.turn_lease.as_ref() {
+                if existing.session_id() != &session.session_id {
+                    return LeaseAcquisition::Failed(
+                        "active worker lease belongs to a different session".to_string(),
+                    );
+                }
+                if activity.turn_lease_participant.is_some() {
+                    return LeaseAcquisition::Failed(
+                        "another turn already participates in the worker session lease"
+                            .to_string(),
+                    );
+                }
+                let lease = Arc::clone(existing);
+                activity.lease_participants = activity.lease_participants.saturating_add(1);
+                activity.turn_lease_participant = Some(turn_id.clone());
+                Some(lease)
+            } else if activity.lease_participants > 0 {
+                return LeaseAcquisition::Failed(
+                    "active session worker lease participant has no lease handle".to_string(),
+                );
+            } else {
+                None
+            }
+        };
+        if let Some(lease) = joined {
+            self.wake_producers();
+            return LeaseAcquisition::Acquired(lease);
+        }
         let acquisition = tokio::select! {
             biased;
             _ = turn_scope.cancellation().cancelled() => return LeaseAcquisition::Cancelled,
@@ -1427,7 +1551,21 @@ impl RuntimeCore {
         };
         match acquisition {
             Ok(lease) => {
-                self.set_worker_turn_lease(session, turn_id, Some(Arc::clone(&lease)));
+                if lease.session_id() != &session.session_id {
+                    if let Err(error) = lease.release().await {
+                        tracing::warn!(%error, "failed to release a mismatched turn session lease");
+                    }
+                    return LeaseAcquisition::Failed(
+                        "acquired turn lease belongs to a different session".to_string(),
+                    );
+                }
+                {
+                    let mut activity = lock_or_recover(&session.activity);
+                    activity.turn_lease = Some(Arc::clone(&lease));
+                    activity.lease_participants = 1;
+                    activity.turn_lease_participant = Some(turn_id.clone());
+                }
+                self.wake_producers();
                 LeaseAcquisition::Acquired(lease)
             }
             Err(error) => LeaseAcquisition::Failed(error.to_string()),
@@ -1473,12 +1611,84 @@ impl RuntimeCore {
         lease: &Arc<dyn SessionLease>,
         prompt_cache: &mut PromptCacheExecution,
         execution_metrics: &ExecutionMetrics,
+        report_wake: bool,
     ) -> TurnOutcome {
         if let Err(error) = self
             .hydrate_restored_session_with_lease(session, lease)
             .await
         {
             return TurnOutcome::failed(error);
+        }
+        let root_mailbox = match turn_scope.get_inherited(&keys::AGENT_MAILBOX) {
+            Ok(Some(mailbox)) => mailbox,
+            Ok(None) => {
+                return TurnOutcome::failed(
+                    "agent mailbox state is missing from the agent context scope",
+                )
+            }
+            Err(error) => return TurnOutcome::failed(error),
+        };
+        if report_wake {
+            // Autonomous continuation over durable reports: no user message, no input anchor,
+            // and no session.before_turn user-input hook. Settings and remaining iterations come
+            // from the preserved recovery record; Recovery validates the report boundary.
+            let confirmed_reports =
+                crate::injection_wake::pending_reports(session, &agent.agent_id);
+            if confirmed_reports.is_empty() {
+                return TurnOutcome::completed(String::new(), TokenUsage::default());
+            }
+            let recovery_execution = match recovery::prepare_report_continuation(
+                lease,
+                turn_scope,
+                &session.session_id,
+                &agent.agent_id,
+                root_mailbox,
+                &confirmed_reports,
+                &job.turn_id,
+                execution_metrics.execution_record_id(),
+            )
+            .await
+            {
+                Ok(execution) => execution,
+                Err(error) => return TurnOutcome::failed(error),
+            };
+            tokio::select! {
+                biased;
+                _ = turn_scope.cancellation().cancelled() => {
+                    return TurnOutcome::cancelled(TokenUsage::default());
+                }
+                _ = prompt_cache.load(lease.as_ref()) => {}
+            }
+            let record = recovery_execution.snapshot().await;
+            let max_iterations = record.retry.remaining_iterations;
+            if max_iterations == 0 {
+                return TurnOutcome::failed(
+                    "root report continuation has no remaining logical iterations",
+                );
+            }
+            let candidates = record.settings.models.candidates.clone();
+            let system_prompt = record.settings.system_prompt.clone();
+            let temperature = record.settings.temperature.map(|value| value.as_f32());
+            let max_tokens = record.settings.max_tokens;
+            let limits = recovery::EffectiveExecutionLimits::from_settings(&record.settings);
+            return self
+                .execute_loop(
+                    turn_scope,
+                    session,
+                    agent,
+                    config,
+                    &job.turn_id,
+                    candidates,
+                    system_prompt,
+                    max_iterations,
+                    temperature,
+                    max_tokens,
+                    limits,
+                    lease,
+                    prompt_cache,
+                    execution_metrics,
+                )
+                .await;
         }
         // Spec: AGT-ACC-15
         let session_meta = session.meta();
@@ -1501,16 +1711,6 @@ impl RuntimeCore {
         let mut candidates = Vec::with_capacity(1 + fallbacks.len());
         candidates.push(primary);
         candidates.extend(fallbacks);
-
-        let root_mailbox = match turn_scope.get_inherited(&keys::AGENT_MAILBOX) {
-            Ok(Some(mailbox)) => mailbox,
-            Ok(None) => {
-                return TurnOutcome::failed(
-                    "agent mailbox state is missing from the agent context scope",
-                )
-            }
-            Err(error) => return TurnOutcome::failed(error),
-        };
         let recovery_execution = match recovery::prepare_root_turn(
             lease,
             turn_scope,
@@ -1572,6 +1772,7 @@ impl RuntimeCore {
         };
         if let Err(error) = append_history_message(
             turn_scope,
+            session,
             &agent.agent_id,
             lease,
             user_message,
@@ -1669,6 +1870,7 @@ impl RuntimeCore {
                 };
                 if let Err(error) = append_history_message(
                     turn_scope,
+                    session,
                     &agent.agent_id,
                     lease,
                     task_message,
@@ -1762,6 +1964,71 @@ impl RuntimeCore {
         .await
     }
 
+    /// Runs an autonomous child report continuation over existing committed history.
+    ///
+    /// No input message is appended, no retry attempt is consumed, and no synthetic tool or user
+    /// message is created. The prepared recovery record must already be rebound by Recovery to
+    /// the exact child and confirmed durable report boundary.
+    ///
+    /// Spec: AGT-API-04, AGT-API-05
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn execute_subagent_report_turn(
+        &self,
+        turn_scope: &Scope,
+        session: &Arc<SessionHandle>,
+        agent: &AgentContextState,
+        config: &AgentRuntimeConfig,
+        turn_id: &TurnId,
+        candidates: Vec<ModelSpec>,
+        temperature: Option<f32>,
+        max_tokens: Option<u32>,
+        limits: recovery::EffectiveExecutionLimits,
+        system_prompt: Option<String>,
+        lease: &Arc<dyn SessionLease>,
+        prompt_cache: &mut PromptCacheExecution,
+        execution_metrics: &ExecutionMetrics,
+        prepared_recovery: CoreResult<recovery::RecoveryExecution>,
+    ) -> TurnOutcome {
+        let recovery_execution = match prepared_recovery {
+            Ok(execution) => execution,
+            Err(error) => return TurnOutcome::failed(error),
+        };
+        tokio::select! {
+            biased;
+            _ = turn_scope.cancellation().cancelled() => {
+                return TurnOutcome::cancelled(TokenUsage::default());
+            }
+            _ = prompt_cache.load(lease.as_ref()) => {}
+        }
+        let loop_iterations = recovery_execution
+            .snapshot()
+            .await
+            .retry
+            .remaining_iterations;
+        if loop_iterations == 0 {
+            return TurnOutcome::failed(
+                "subagent report continuation has no remaining logical iterations",
+            );
+        }
+        self.execute_loop(
+            turn_scope,
+            session,
+            agent,
+            config,
+            turn_id,
+            candidates,
+            system_prompt,
+            loop_iterations,
+            temperature,
+            max_tokens,
+            limits,
+            lease,
+            prompt_cache,
+            execution_metrics,
+        )
+        .await
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn execute_loop(
         &self,
@@ -1829,6 +2096,19 @@ impl RuntimeCore {
         };
         if max_iterations == 0 {
             return TurnOutcome::failed("agent execution has no remaining logical iterations");
+        }
+        if let Err(error) = session
+            .background
+            .persistence
+            .recover_unresolved_on_admission(
+                turn_scope,
+                lease,
+                &session.session_id,
+                &agent.agent_id,
+            )
+            .await
+        {
+            return TurnOutcome::failed(error);
         }
         let mailbox = match turn_scope.get_inherited(&keys::AGENT_MAILBOX) {
             Ok(Some(mailbox)) => mailbox,
@@ -1900,6 +2180,7 @@ impl RuntimeCore {
                 );
                 if let Err(error) = append_history_message(
                     turn_scope,
+                    session,
                     &agent.agent_id,
                     lease,
                     notice,
@@ -1911,12 +2192,23 @@ impl RuntimeCore {
                 }
             }
 
+            // Keep the report-ordered history boundary from the request history read through
+            // assistant and ordered batch settlement (or abandonment).
+            let history_boundary = session
+                .background
+                .persistence
+                .history_fence()
+                .begin_boundary(&agent.agent_id)
+                .await;
             // Keep the leased source immutable across hooks and every candidate fallback.
             let authoritative_messages = match lease.load_messages(&agent.agent_id).await {
                 Ok(messages) => messages,
                 Err(error) => return TurnOutcome::failed(error),
             };
             crate::child_display::seed_history(turn_scope, &authoritative_messages);
+            session
+                .background
+                .seed(&agent.agent_id, &authoritative_messages);
             let native_history = match snapshot_native_history(&authoritative_messages) {
                 Ok(continuations) => continuations,
                 Err(error) => return TurnOutcome::failed(error),
@@ -2193,6 +2485,7 @@ impl RuntimeCore {
                         {
                             return TurnOutcome::failed(error);
                         }
+                        drop(history_boundary);
                         match self
                             .claim_after_interruption(
                                 turn_scope,
@@ -2623,14 +2916,30 @@ impl RuntimeCore {
                 ) {
                     return TurnOutcome::failed(error);
                 }
+                let history_gate = session
+                    .background
+                    .persistence
+                    .history_gate(&agent.agent_id);
+                let history_guard = history_gate.lock_owned().await;
+                let batch_scope = iteration_scope.fork();
+                let owner = crate::background::owner(
+                    self.this(),
+                    Arc::clone(session),
+                    agent.agent_id.clone(),
+                    presentations.clone(),
+                );
+                if let Err(error) = batch_scope.register_service(owner) {
+                    return TurnOutcome::failed(error);
+                }
                 let batch = match registry.enroll(
-                    &iteration_scope,
+                    &batch_scope,
                     &agent.agent_id,
                     batch_id.clone(),
                     tool_calls.clone(),
                     presentations,
                     Arc::clone(lease),
                     assistant.clone(),
+                    Some(history_guard),
                 ) {
                     Ok(batch) => batch,
                     Err(error) => return TurnOutcome::failed(error),
@@ -2638,7 +2947,7 @@ impl RuntimeCore {
                 for handle in &presentation_handles {
                     session.tool_presentations.register(handle.clone());
                 }
-                Some((batch_id, batch, presentation_handles))
+                Some((batch_id, batch, presentation_handles, batch_scope))
             } else {
                 None
             };
@@ -2685,12 +2994,13 @@ impl RuntimeCore {
             } else {
                 None
             };
-            if let Some((_, batch, _)) = batch.as_ref() {
+            if let Some((_, batch, _, _)) = batch.as_ref() {
                 if let Err(error) = batch.flush_assistant().await {
                     return TurnOutcome::failed(error);
                 }
             } else if let Err(error) = append_history_message(
                 turn_scope,
+                session,
                 &agent.agent_id,
                 lease,
                 assistant.clone(),
@@ -2785,6 +3095,7 @@ impl RuntimeCore {
                         .await
                     {
                         Ok(()) => {
+                            drop(history_boundary);
                             last_content = Some(content.clone());
                             continue 'iterations;
                         }
@@ -2818,11 +3129,12 @@ impl RuntimeCore {
                         return TurnOutcome::failed(error);
                     }
                 }
+                drop(history_boundary);
                 return TurnOutcome::completed(content, total_usage);
             }
             last_content = Some(content);
 
-            let (batch_id, batch, presentations) = match batch {
+            let (batch_id, batch, presentations, batch_scope) = match batch {
                 Some(batch) => batch,
                 None => return TurnOutcome::failed("tool batch settlement state is missing"),
             };
@@ -2830,7 +3142,7 @@ impl RuntimeCore {
                 .race_iteration(
                     &iteration_scope,
                     self.invoke_tools(
-                        &iteration_scope,
+                        &batch_scope,
                         batch_id,
                         &agent.agent_id,
                         &batch,
@@ -2854,6 +3166,7 @@ impl RuntimeCore {
                     {
                         return TurnOutcome::failed(error);
                     }
+                    drop(history_boundary);
                     match self
                         .claim_after_interruption(
                             turn_scope,
@@ -2973,6 +3286,7 @@ impl RuntimeCore {
                 }
                 return TurnOutcome::cancelled(total_usage);
             }
+            drop(history_boundary);
             if iteration < max_iterations {
                 match queue.claim_or_close(false) {
                     Ok(ClaimOutcome::Claimed(entries)) => {
@@ -3385,6 +3699,7 @@ impl RuntimeCore {
                     turn_id,
                     provider,
                     attempt_request,
+                    authoritative_messages,
                     capability,
                     cache_context,
                     timeout_ms,
@@ -3429,11 +3744,17 @@ impl RuntimeCore {
                     projected_provider_request(provider.as_ref(), &attempt_request);
                 let provider_request =
                     projected.as_ref().unwrap_or(&attempt_request);
-                let provider_call = provider.complete_with_cache(
-                    dispatch_scope,
-                    provider_request,
-                    cache_context,
-                );
+                let provider_call = async {
+                    crate::injection_wake::acknowledge_request_reports(
+                        session,
+                        &agent.agent_id,
+                        authoritative_messages,
+                        &attempt_request.messages,
+                    );
+                    provider
+                        .complete_with_cache(dispatch_scope, provider_request, cache_context)
+                        .await
+                };
                 let result = tokio::select! {
                     biased;
                     _ = dispatch_scope.cancellation().cancelled() => {
@@ -3511,6 +3832,7 @@ impl RuntimeCore {
         turn_id: &TurnId,
         provider: Arc<dyn LlmProvider>,
         request: LlmRequest,
+        authoritative_messages: &[DialogMessage],
         capability: Option<NativeContinuationCapability>,
         cache_context: &PromptCacheContext,
         timeout_ms: u64,
@@ -3541,8 +3863,17 @@ impl RuntimeCore {
         };
         let projected = projected_provider_request(provider.as_ref(), &request);
         let provider_request = projected.as_ref().unwrap_or(&request);
-        let provider_call =
-            provider.stream_with_cache(dispatch_scope, provider_request, cache_context);
+        let provider_call = async {
+            crate::injection_wake::acknowledge_request_reports(
+                session,
+                &agent.agent_id,
+                authoritative_messages,
+                &request.messages,
+            );
+            provider
+                .stream_with_cache(dispatch_scope, provider_request, cache_context)
+                .await
+        };
         let stream = tokio::select! {
             biased;
             _ = dispatch_scope.cancellation().cancelled() => {
@@ -3699,7 +4030,8 @@ impl RuntimeCore {
                 )))
             }
         };
-        let scope_id = turn_scope.id();
+        let owner_scope_id = turn_scope.id();
+        let owner_scope_lineage = turn_scope.lineage();
         let agent_id = agent_id.clone();
         let mut execution = Box::pin(executor.execute_batch_presented(
             turn_scope,
@@ -3712,7 +4044,12 @@ impl RuntimeCore {
         let mut dispatched = false;
         let execution = std::future::poll_fn(move |cx| {
             if active_guard.is_none() {
-                match active_state.activate(scope_id, agent_id.clone(), Arc::clone(&call_ids)) {
+                match active_state.activate(
+                    owner_scope_id,
+                    Arc::clone(&owner_scope_lineage),
+                    agent_id.clone(),
+                    Arc::clone(&call_ids),
+                ) {
                     Ok(guard) => active_guard = Some(guard),
                     Err(error) => return Poll::Ready(Err(error)),
                 }

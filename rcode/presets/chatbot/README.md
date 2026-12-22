@@ -79,6 +79,12 @@ Restoring a checkpoint never automatically retries interrupted turns or resumes 
 
 Child conversations continue only through the model's `resume_subagent` tool under its original launch-kind switch. See the [lifecycle guide](../../../docs/guide/lifecycle.md), [chatbot preset guide](../../../docs/presets/chatbot.md), and [tool runtime documentation](../../../docs/configuration/tool-runtime.md#resuming-a-child).
 
+## Background tool tasks
+
+The agent runtime provides session-owned background tool tasks. `[tool_runtime]` accepts partial tables; omitted fields use defaults, unknown keys are rejected, and `bgtask_auto_after_ms` (default `120000`) and `bgtask_wake_delay_ms` (default `5000`) accept integer milliseconds or strict duration strings. See [Tool runtime](../../../docs/configuration/tool-runtime.md#background-tool-calls) and [Agent runtime](../../../docs/configuration/agent-runtime.md#background-tool-tasks).
+
+Transferred tasks survive ordinary turn completion and cancellation; explicit stop or session close cancels and drains them. Unresolved work after restart becomes `outcome_unknown` and is never re-run. Terminal reports render separately from `backgrounded` acknowledgements, including on replay.
+
 ## Interactive Configuration
 
 The chatbot's interactive CLI accepts these commands in both Plain and optional TUI mode:

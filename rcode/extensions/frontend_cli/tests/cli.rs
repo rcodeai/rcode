@@ -4164,7 +4164,21 @@ async fn plain_tools_command_lists_body_free_presentations_and_inspects_details(
     });
     presentation.result_markdown = Some("**private result markdown**".to_string());
     presentation.duration_ms = Some(9);
-    controller.set_tool_presentations(vec![presentation]);
+    let mut report = tool_presentation_fixture(
+        &session_id,
+        &root_agent_id(&session_id),
+        &TurnId::new("tool-turn"),
+        "bgtask-report:task-1@execution-report",
+        "call-report",
+        "spawn_subagent",
+    );
+    report.title = "Background task".to_string();
+    report.summary = "succeeded".to_string();
+    report.status = ToolPresentationStatus::Succeeded;
+    report.revision = 1;
+    report.content = Some("REPORT TRUE RESULT".to_string());
+    report.duration_ms = Some(12);
+    controller.set_tool_presentations(vec![presentation, report]);
 
     let (io, mut terminal) = TerminalHarness::new();
     let (extension, handle) = start(&scope, io).await;
@@ -4173,10 +4187,19 @@ async fn plain_tools_command_lists_body_free_presentations_and_inspects_details(
     terminal.wait_for("execution-inspect").await;
     terminal.drain_available();
     assert!(terminal.output.contains("Read file · succeeded · collapsible"));
+    assert!(
+        terminal.output.contains(
+            "bgtask-report:task-1@execution-report · Background task · succeeded · collapsible · 12 ms"
+        ),
+        "the /tools list includes report presentations: {}",
+        terminal.output
+    );
     for body_leak in [
         "private tool result body",
         "private preview body",
         "private result markdown",
+        "REPORT TRUE RESULT",
+        "bgtask_report",
     ] {
         assert!(
             !terminal.output.contains(body_leak),
@@ -4187,6 +4210,10 @@ async fn plain_tools_command_lists_body_free_presentations_and_inspects_details(
 
     terminal.send_line("/tools execution-inspect").await;
     terminal.wait_for("private tool result body").await;
+    terminal
+        .send_line("/tools bgtask-report:task-1@execution-report")
+        .await;
+    terminal.wait_for("REPORT TRUE RESULT").await;
     terminal.send_line("/exit").await;
     finish_run(handle).await;
     let output = terminal.drain().await;
@@ -4200,6 +4227,65 @@ async fn plain_tools_command_lists_body_free_presentations_and_inspects_details(
         output.contains("result markdown:\n**private result markdown**"),
         "explicit /tools inspection exposes result Markdown: {output}"
     );
+    assert!(
+        output.contains("Background task") && output.contains("content:\nREPORT TRUE RESULT"),
+        "explicit /tools inspection exposes the report presentation: {output}"
+    );
+    assert!(!output.contains("bgtask_report"), "{output}");
+    assert!(!output.contains("{\"bgtask\""), "{output}");
+}
+
+#[tokio::test]
+async fn plain_live_report_presentation_renders_once_without_private_body() {
+    let config = CliConfig::default();
+    let scope = scope_with(&config);
+    install_controller(&scope);
+    let (io, mut terminal) = TerminalHarness::new();
+    let (extension, handle) = start(&scope, io).await;
+    terminal.wait_for(PROMPT).await;
+    terminal.send_line("/new alpha").await;
+    terminal.wait_for("[you · cli] created session s-1").await;
+    terminal.drain_available();
+
+    let session_id = SessionId::new("s-1");
+    let root_scope = root_tool_publisher_scope(&scope, &session_id);
+    let mut report = tool_presentation_fixture(
+        &session_id,
+        &root_agent_id(&session_id),
+        &TurnId::new("tool-turn"),
+        "bgtask-report:task-1@exec-origin",
+        "call-origin",
+        "spawn_subagent",
+    );
+    report.title = "Background task".to_string();
+    report.status = ToolPresentationStatus::Succeeded;
+    report.revision = 1;
+    report.summary = "succeeded".to_string();
+    report.content = Some("REPORT TRUE RESULT".to_string());
+    report.duration_ms = Some(12);
+    publish(&root_scope, &topics::TOOL_PRESENTATION_COMPLETED, report).await;
+
+    publish_output_barrier(&scope, &mut terminal, "live-report-barrier").await;
+    terminal
+        .wait_for("[tool] Background task ok (12 ms)")
+        .await;
+    terminal.send_line("/exit").await;
+    finish_run(handle).await;
+    let output = terminal.drain().await;
+    extension.shutdown(&scope).await.expect("shutdown");
+    assert_eq!(
+        output.matches("[tool] Background task ok (12 ms)").count(),
+        1,
+        "live report renders one terminal summary: {output}"
+    );
+    assert_eq!(
+        output.matches("[tool] Background task started").count(),
+        0,
+        "the terminal report does not replay a start row: {output}"
+    );
+    for leaked in ["REPORT TRUE RESULT", "bgtask_report"] {
+        assert!(!output.contains(leaked), "{leaked} leaked into: {output}");
+    }
 }
 
 #[tokio::test]

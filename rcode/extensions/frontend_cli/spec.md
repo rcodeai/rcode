@@ -337,6 +337,9 @@ Reload classification (`CLI-API-04`, `CLI-API-08`): `frontend_cli` declares no r
 All `/config` query, preview, and pre-admission feedback uses only the initiating instance's private presentation route; it never invokes the generic `frontend.on_output_display` hook or publishes `frontend.output.display`. An admitted editor mutation's sole user-facing notice is its safe owner `operation.message`; the direct result/receipt and Core/config/activity events do not create another notice. Safe query rows remain owner-attested through `CQC-API-02`; pre-admission editor feedback uses `CQC-API-03`. Editor/history I/O errors, including invalid-path and terminal errors, use fixed safe classifications only and never expose configured/resolved paths, raw input, observer details, or underlying error/debug text in the operation summary or any generic surface. The CLI does not depend on `rcode-config-loader`; the optional service is discovered through the existing typed root `Services` boundary. Absence of either capability never enables raw-snapshot fallback.
 ### `CLI-API-10` — Tool presentation
 
+Render `backgrounded` on the original row without a result frame. Display each `PROTO-API-13` completion report separately in its owning transcript with provider Markdown when available, including restored history and child inspection. Deduplicate by report identity, not tool name or call ID.
+
+
 Apply `PROTO-API-13` before merging live snapshots. Preserve publication ownership through event ordering and dispatch. Distinguish child transcript events by captured ownership and known agent identity, never by a fixed scope depth.
 
 Child inspectors retain typed nested references without bridge text. Follow links only on explicit user action via authorized inspection. Never render inline child IDs on transcript tool rows, including replay. Plain prints at most one start and one terminal summary per execution. Failed collapsible bodies require inspection.

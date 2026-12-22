@@ -18,6 +18,8 @@ use std::sync::Arc;
 
 const WORKSPACE_ROOT_FIELD: FieldKey = FieldKey::new("workspace_root");
 const DEFAULT_TIMEOUT_MS_FIELD: FieldKey = FieldKey::new("default_timeout_ms");
+const BGTASK_AUTO_AFTER_MS_FIELD: FieldKey = FieldKey::new("bgtask_auto_after_ms");
+const BGTASK_WAKE_DELAY_MS_FIELD: FieldKey = FieldKey::new("bgtask_wake_delay_ms");
 const MAX_OUTPUT_BYTES_FIELD: FieldKey = FieldKey::new("max_output_bytes");
 const ALLOWED_COMMANDS_FIELD: FieldKey = FieldKey::new("allowed_commands");
 const MAX_PARALLEL_CALLS_FIELD: FieldKey = FieldKey::new("max_parallel_calls");
@@ -27,10 +29,28 @@ const ENABLE_BUILTIN_SUBAGENT_TOOL_FIELD: FieldKey =
     FieldKey::new("enable_builtin_subagent_tool");
 const ENABLE_CUSTOM_SUBAGENT_FIELD: FieldKey = FieldKey::new("enable_custom_subagent");
 
+const DECLARED_FIELDS: [FieldKey; 11] = [
+    WORKSPACE_ROOT_FIELD,
+    DEFAULT_TIMEOUT_MS_FIELD,
+    BGTASK_AUTO_AFTER_MS_FIELD,
+    BGTASK_WAKE_DELAY_MS_FIELD,
+    MAX_OUTPUT_BYTES_FIELD,
+    ALLOWED_COMMANDS_FIELD,
+    MAX_PARALLEL_CALLS_FIELD,
+    ENABLE_BUILTIN_FS_FIELD,
+    ENABLE_BUILTIN_COMMAND_FIELD,
+    ENABLE_BUILTIN_SUBAGENT_TOOL_FIELD,
+    ENABLE_CUSTOM_SUBAGENT_FIELD,
+];
+
 const WORKSPACE_ROOT_PATH: FieldPath =
     FieldPath::new(&["tool_runtime", "workspace_root"]);
 const DEFAULT_TIMEOUT_MS_PATH: FieldPath =
     FieldPath::new(&["tool_runtime", "default_timeout_ms"]);
+const BGTASK_AUTO_AFTER_MS_PATH: FieldPath =
+    FieldPath::new(&["tool_runtime", "bgtask_auto_after_ms"]);
+const BGTASK_WAKE_DELAY_MS_PATH: FieldPath =
+    FieldPath::new(&["tool_runtime", "bgtask_wake_delay_ms"]);
 const MAX_OUTPUT_BYTES_PATH: FieldPath =
     FieldPath::new(&["tool_runtime", "max_output_bytes"]);
 const ALLOWED_COMMANDS_PATH: FieldPath =
@@ -50,6 +70,10 @@ const WORKSPACE_ROOT_DEFAULT: FactKey<PathBuf> =
     FactKey::new("tool_runtime.owner_default.workspace_root");
 const DEFAULT_TIMEOUT_MS_DEFAULT: FactKey<u64> =
     FactKey::new("tool_runtime.owner_default.default_timeout_ms");
+const BGTASK_AUTO_AFTER_MS_DEFAULT: FactKey<u64> =
+    FactKey::new("tool_runtime.owner_default.bgtask_auto_after_ms");
+const BGTASK_WAKE_DELAY_MS_DEFAULT: FactKey<u64> =
+    FactKey::new("tool_runtime.owner_default.bgtask_wake_delay_ms");
 const MAX_OUTPUT_BYTES_DEFAULT: FactKey<usize> =
     FactKey::new("tool_runtime.owner_default.max_output_bytes");
 const ALLOWED_COMMANDS_DEFAULT: FactKey<Vec<String>> =
@@ -69,6 +93,10 @@ const WORKSPACE_ROOT_FINAL: FactKey<PathBuf> =
     FactKey::new("tool_runtime.owner_value.workspace_root");
 const DEFAULT_TIMEOUT_MS_FINAL: FactKey<u64> =
     FactKey::new("tool_runtime.owner_value.default_timeout_ms");
+const BGTASK_AUTO_AFTER_MS_FINAL: FactKey<u64> =
+    FactKey::new("tool_runtime.owner_value.bgtask_auto_after_ms");
+const BGTASK_WAKE_DELAY_MS_FINAL: FactKey<u64> =
+    FactKey::new("tool_runtime.owner_value.bgtask_wake_delay_ms");
 const MAX_OUTPUT_BYTES_FINAL: FactKey<usize> =
     FactKey::new("tool_runtime.owner_value.max_output_bytes");
 const ALLOWED_COMMANDS_FINAL: FactKey<Vec<String>> =
@@ -88,6 +116,14 @@ const WORKSPACE_ROOT_PRESENTATION: PresentationKey =
     PresentationKey::new("tool_runtime.workspace_root", WORKSPACE_ROOT_PATH);
 const DEFAULT_TIMEOUT_MS_PRESENTATION: PresentationKey =
     PresentationKey::new("tool_runtime.default_timeout_ms", DEFAULT_TIMEOUT_MS_PATH);
+const BGTASK_AUTO_AFTER_MS_PRESENTATION: PresentationKey = PresentationKey::new(
+    "tool_runtime.bgtask_auto_after_ms",
+    BGTASK_AUTO_AFTER_MS_PATH,
+);
+const BGTASK_WAKE_DELAY_MS_PRESENTATION: PresentationKey = PresentationKey::new(
+    "tool_runtime.bgtask_wake_delay_ms",
+    BGTASK_WAKE_DELAY_MS_PATH,
+);
 const MAX_OUTPUT_BYTES_PRESENTATION: PresentationKey =
     PresentationKey::new("tool_runtime.max_output_bytes", MAX_OUTPUT_BYTES_PATH);
 const ALLOWED_COMMANDS_PRESENTATION: PresentationKey =
@@ -121,10 +157,13 @@ impl OwnerBindings {
         graph: &BindingGraph,
         snapshot: Arc<ConfigSnapshot>,
     ) -> CoreResult<ToolRuntimeConfig> {
+        check_section_shape(&snapshot)?;
         let evaluation = self.registration.evaluation(graph, snapshot)?;
         Ok(ToolRuntimeConfig {
             workspace_root: (*evaluation.get(&WORKSPACE_ROOT_FINAL)?).clone(),
             default_timeout_ms: *evaluation.get(&DEFAULT_TIMEOUT_MS_FINAL)?,
+            bgtask_auto_after_ms: *evaluation.get(&BGTASK_AUTO_AFTER_MS_FINAL)?,
+            bgtask_wake_delay_ms: *evaluation.get(&BGTASK_WAKE_DELAY_MS_FINAL)?,
             max_output_bytes: *evaluation.get(&MAX_OUTPUT_BYTES_FINAL)?,
             allowed_commands: (*evaluation.get(&ALLOWED_COMMANDS_FINAL)?).clone(),
             max_parallel_calls: *evaluation.get(&MAX_PARALLEL_CALLS_FINAL)?,
@@ -175,6 +214,24 @@ pub(crate) fn register(
         DEFAULT_TIMEOUT_MS_FINAL,
         compute_default_timeout_ms,
         default_timeout_ms,
+    )?;
+    register_field(
+        &registration,
+        context,
+        BGTASK_AUTO_AFTER_MS_FIELD,
+        BGTASK_AUTO_AFTER_MS_DEFAULT,
+        BGTASK_AUTO_AFTER_MS_FINAL,
+        compute_default_bgtask_auto_after_ms,
+        bgtask_auto_after_ms,
+    )?;
+    register_field(
+        &registration,
+        context,
+        BGTASK_WAKE_DELAY_MS_FIELD,
+        BGTASK_WAKE_DELAY_MS_DEFAULT,
+        BGTASK_WAKE_DELAY_MS_FINAL,
+        compute_default_bgtask_wake_delay_ms,
+        bgtask_wake_delay_ms,
     )?;
     register_field(
         &registration,
@@ -257,64 +314,78 @@ fn declaration() -> OwnerDeclaration {
         "tool_runtime.config.validate",
         SectionAbsent::Defaults,
         SectionNull::Reject,
-        PartialSection::OwnerSpecific("serde_required_except_enable_custom_subagent"),
-        UnknownFields::Ignore,
+        PartialSection::FillFieldDefaults,
+        UnknownFields::Reject,
         vec![
             field_declaration(
                 WORKSPACE_ROOT_FIELD,
                 WORKSPACE_ROOT_PATH,
                 WORKSPACE_ROOT_FINAL,
                 WORKSPACE_ROOT_DEFAULT,
-                FieldAbsent::OwnerSpecific("required_when_section_present"),
+                FieldAbsent::DefaultFact,
             ),
             field_declaration(
                 DEFAULT_TIMEOUT_MS_FIELD,
                 DEFAULT_TIMEOUT_MS_PATH,
                 DEFAULT_TIMEOUT_MS_FINAL,
                 DEFAULT_TIMEOUT_MS_DEFAULT,
-                FieldAbsent::OwnerSpecific("required_when_section_present"),
+                FieldAbsent::DefaultFact,
+            ),
+            field_declaration(
+                BGTASK_AUTO_AFTER_MS_FIELD,
+                BGTASK_AUTO_AFTER_MS_PATH,
+                BGTASK_AUTO_AFTER_MS_FINAL,
+                BGTASK_AUTO_AFTER_MS_DEFAULT,
+                FieldAbsent::DefaultFact,
+            ),
+            field_declaration(
+                BGTASK_WAKE_DELAY_MS_FIELD,
+                BGTASK_WAKE_DELAY_MS_PATH,
+                BGTASK_WAKE_DELAY_MS_FINAL,
+                BGTASK_WAKE_DELAY_MS_DEFAULT,
+                FieldAbsent::DefaultFact,
             ),
             field_declaration(
                 MAX_OUTPUT_BYTES_FIELD,
                 MAX_OUTPUT_BYTES_PATH,
                 MAX_OUTPUT_BYTES_FINAL,
                 MAX_OUTPUT_BYTES_DEFAULT,
-                FieldAbsent::OwnerSpecific("required_when_section_present"),
+                FieldAbsent::DefaultFact,
             ),
             field_declaration(
                 ALLOWED_COMMANDS_FIELD,
                 ALLOWED_COMMANDS_PATH,
                 ALLOWED_COMMANDS_FINAL,
                 ALLOWED_COMMANDS_DEFAULT,
-                FieldAbsent::OwnerSpecific("required_when_section_present"),
+                FieldAbsent::DefaultFact,
             ),
             field_declaration(
                 MAX_PARALLEL_CALLS_FIELD,
                 MAX_PARALLEL_CALLS_PATH,
                 MAX_PARALLEL_CALLS_FINAL,
                 MAX_PARALLEL_CALLS_DEFAULT,
-                FieldAbsent::OwnerSpecific("required_when_section_present"),
+                FieldAbsent::DefaultFact,
             ),
             field_declaration(
                 ENABLE_BUILTIN_FS_FIELD,
                 ENABLE_BUILTIN_FS_PATH,
                 ENABLE_BUILTIN_FS_FINAL,
                 ENABLE_BUILTIN_FS_DEFAULT,
-                FieldAbsent::OwnerSpecific("required_when_section_present"),
+                FieldAbsent::DefaultFact,
             ),
             field_declaration(
                 ENABLE_BUILTIN_COMMAND_FIELD,
                 ENABLE_BUILTIN_COMMAND_PATH,
                 ENABLE_BUILTIN_COMMAND_FINAL,
                 ENABLE_BUILTIN_COMMAND_DEFAULT,
-                FieldAbsent::OwnerSpecific("required_when_section_present"),
+                FieldAbsent::DefaultFact,
             ),
             field_declaration(
                 ENABLE_BUILTIN_SUBAGENT_TOOL_FIELD,
                 ENABLE_BUILTIN_SUBAGENT_TOOL_PATH,
                 ENABLE_BUILTIN_SUBAGENT_TOOL_FINAL,
                 ENABLE_BUILTIN_SUBAGENT_TOOL_DEFAULT,
-                FieldAbsent::OwnerSpecific("required_when_section_present"),
+                FieldAbsent::DefaultFact,
             ),
             field_declaration(
                 ENABLE_CUSTOM_SUBAGENT_FIELD,
@@ -395,6 +466,24 @@ fn register_presentations(registration: &OwnerRegistration) -> CoreResult<()> {
         DEFAULT_TIMEOUT_MS_FIELD,
         DEFAULT_TIMEOUT_MS_DEFAULT,
         DEFAULT_TIMEOUT_MS_FINAL,
+    )?;
+    register_presentation(
+        registration,
+        BGTASK_AUTO_AFTER_MS_PRESENTATION,
+        "move long-running tool calls to background execution after this delay",
+        None,
+        BGTASK_AUTO_AFTER_MS_FIELD,
+        BGTASK_AUTO_AFTER_MS_DEFAULT,
+        BGTASK_AUTO_AFTER_MS_FINAL,
+    )?;
+    register_presentation(
+        registration,
+        BGTASK_WAKE_DELAY_MS_PRESENTATION,
+        "wait for quiet before waking an owner for background task completion",
+        None,
+        BGTASK_WAKE_DELAY_MS_FIELD,
+        BGTASK_WAKE_DELAY_MS_DEFAULT,
+        BGTASK_WAKE_DELAY_MS_FINAL,
     )?;
     register_presentation(
         registration,
@@ -531,6 +620,28 @@ fn present(
             DEFAULT_TIMEOUT_MS_FIELD,
             DEFAULT_TIMEOUT_MS_DEFAULT,
             DEFAULT_TIMEOUT_MS_FINAL,
+            project_u64,
+        );
+    }
+    if selected == BGTASK_AUTO_AFTER_MS_PRESENTATION {
+        return project_field(
+            payload,
+            owner,
+            BGTASK_AUTO_AFTER_MS_PRESENTATION,
+            BGTASK_AUTO_AFTER_MS_FIELD,
+            BGTASK_AUTO_AFTER_MS_DEFAULT,
+            BGTASK_AUTO_AFTER_MS_FINAL,
+            project_u64,
+        );
+    }
+    if selected == BGTASK_WAKE_DELAY_MS_PRESENTATION {
+        return project_field(
+            payload,
+            owner,
+            BGTASK_WAKE_DELAY_MS_PRESENTATION,
+            BGTASK_WAKE_DELAY_MS_FIELD,
+            BGTASK_WAKE_DELAY_MS_DEFAULT,
+            BGTASK_WAKE_DELAY_MS_FINAL,
             project_u64,
         );
     }
@@ -692,6 +803,19 @@ fn compute_default_timeout_ms(_: &Candidate<'_>, _: &DeclaredInputs<'_>) -> Core
     Ok(ToolRuntimeConfig::default().default_timeout_ms)
 }
 
+fn compute_default_bgtask_auto_after_ms(
+    _: &Candidate<'_>,
+    _: &DeclaredInputs<'_>,
+) -> CoreResult<u64> {
+    Ok(ToolRuntimeConfig::default().bgtask_auto_after_ms)
+}
+
+fn compute_default_bgtask_wake_delay_ms(
+    _: &Candidate<'_>,
+    _: &DeclaredInputs<'_>,
+) -> CoreResult<u64> {
+    Ok(ToolRuntimeConfig::default().bgtask_wake_delay_ms)
+}
 
 fn default_max_output_bytes(_: &Candidate<'_>, _: &DeclaredInputs<'_>) -> CoreResult<usize> {
     Ok(ToolRuntimeConfig::default().max_output_bytes)
@@ -733,7 +857,6 @@ fn workspace_root(
         inputs,
         &WORKSPACE_ROOT_FIELD,
         &WORKSPACE_ROOT_DEFAULT,
-        false,
         resolve_workspace_root,
     )
 }
@@ -747,8 +870,33 @@ fn default_timeout_ms(
         inputs,
         &DEFAULT_TIMEOUT_MS_FIELD,
         &DEFAULT_TIMEOUT_MS_DEFAULT,
-        false,
         resolve_default_timeout_ms,
+    )
+}
+
+fn bgtask_auto_after_ms(
+    candidate: &Candidate<'_>,
+    inputs: &DeclaredInputs<'_>,
+) -> CoreResult<u64> {
+    resolve_field(
+        candidate,
+        inputs,
+        &BGTASK_AUTO_AFTER_MS_FIELD,
+        &BGTASK_AUTO_AFTER_MS_DEFAULT,
+        resolve_bgtask_auto_after_ms,
+    )
+}
+
+fn bgtask_wake_delay_ms(
+    candidate: &Candidate<'_>,
+    inputs: &DeclaredInputs<'_>,
+) -> CoreResult<u64> {
+    resolve_field(
+        candidate,
+        inputs,
+        &BGTASK_WAKE_DELAY_MS_FIELD,
+        &BGTASK_WAKE_DELAY_MS_DEFAULT,
+        resolve_bgtask_wake_delay_ms,
     )
 }
 
@@ -761,7 +909,6 @@ fn max_output_bytes(
         inputs,
         &MAX_OUTPUT_BYTES_FIELD,
         &MAX_OUTPUT_BYTES_DEFAULT,
-        false,
         resolve_max_output_bytes,
     )
 }
@@ -775,7 +922,6 @@ fn allowed_commands(
         inputs,
         &ALLOWED_COMMANDS_FIELD,
         &ALLOWED_COMMANDS_DEFAULT,
-        false,
         parse_allowed_commands,
     )
 }
@@ -789,7 +935,6 @@ fn max_parallel_calls(
         inputs,
         &MAX_PARALLEL_CALLS_FIELD,
         &MAX_PARALLEL_CALLS_DEFAULT,
-        false,
         parse_usize,
     )
 }
@@ -803,7 +948,6 @@ fn enable_builtin_fs(
         inputs,
         &ENABLE_BUILTIN_FS_FIELD,
         &ENABLE_BUILTIN_FS_DEFAULT,
-        false,
         parse_bool,
     )
 }
@@ -817,7 +961,6 @@ fn enable_builtin_command(
         inputs,
         &ENABLE_BUILTIN_COMMAND_FIELD,
         &ENABLE_BUILTIN_COMMAND_DEFAULT,
-        false,
         parse_bool,
     )
 }
@@ -831,7 +974,6 @@ fn enable_builtin_subagent_tool(
         inputs,
         &ENABLE_BUILTIN_SUBAGENT_TOOL_FIELD,
         &ENABLE_BUILTIN_SUBAGENT_TOOL_DEFAULT,
-        false,
         parse_bool,
     )
 }
@@ -845,7 +987,6 @@ fn enable_custom_subagent(
         inputs,
         &ENABLE_CUSTOM_SUBAGENT_FIELD,
         &ENABLE_CUSTOM_SUBAGENT_DEFAULT,
-        true,
         parse_bool,
     )
 }
@@ -867,7 +1008,6 @@ fn resolve_field<T: Clone + Send + Sync + 'static>(
     inputs: &DeclaredInputs<'_>,
     field: &FieldKey,
     default_fact: &FactKey<T>,
-    missing_uses_default: bool,
     parse: fn(&Value, &ConfigResolutionContext) -> CoreResult<T>,
 ) -> CoreResult<T> {
     let context = candidate.context();
@@ -879,13 +1019,25 @@ fn resolve_field<T: Clone + Send + Sync + 'static>(
         }
     })?;
     match value {
-        ResolvedField::SectionAbsent => inputs.get(default_fact).map(|value| value.as_ref().clone()),
-        ResolvedField::Missing if missing_uses_default => {
+        ResolvedField::SectionAbsent | ResolvedField::Missing => {
             inputs.get(default_fact).map(|value| value.as_ref().clone())
         }
-        ResolvedField::Missing => Err(invalid_section()),
         ResolvedField::Value(value) => Ok(value),
     }
+}
+
+fn check_section_shape(snapshot: &ConfigSnapshot) -> CoreResult<()> {
+    let Some(section) = snapshot.raw_section(NAMESPACE) else {
+        return Ok(());
+    };
+    let object = section.as_object().ok_or_else(invalid_section)?;
+    if object
+        .keys()
+        .any(|key| !DECLARED_FIELDS.iter().any(|field| (*field).name() == key.as_str()))
+    {
+        return Err(invalid_section());
+    }
+    Ok(())
 }
 
 fn raw_field<'a>(document: &'a ConfigDocument, path: &FieldPath) -> CoreResult<RawField<'a>> {
@@ -922,6 +1074,24 @@ fn resolve_default_timeout_ms(
 ) -> CoreResult<u64> {
     let _ = context;
     config::resolve_default_timeout_ms(value)
+        .map_err(|error| CoreError::Config(error.to_string()))
+}
+
+fn resolve_bgtask_auto_after_ms(
+    value: &Value,
+    context: &ConfigResolutionContext,
+) -> CoreResult<u64> {
+    let _ = context;
+    config::resolve_bgtask_auto_after_ms(value)
+        .map_err(|error| CoreError::Config(error.to_string()))
+}
+
+fn resolve_bgtask_wake_delay_ms(
+    value: &Value,
+    context: &ConfigResolutionContext,
+) -> CoreResult<u64> {
+    let _ = context;
+    config::resolve_bgtask_wake_delay_ms(value)
         .map_err(|error| CoreError::Config(error.to_string()))
 }
 
@@ -994,6 +1164,8 @@ mod tests {
         json!({
             "workspace_root": ".",
             "default_timeout_ms": 5_000,
+            "bgtask_auto_after_ms": 120_000,
+            "bgtask_wake_delay_ms": 5_000,
             "max_output_bytes": 4_096,
             "allowed_commands": [],
             "max_parallel_calls": 4,
@@ -1012,6 +1184,8 @@ mod tests {
             .expect("absent section resolves owner defaults");
         assert_eq!(defaults.workspace_root, PathBuf::from("."));
         assert_eq!(defaults.default_timeout_ms, 1_800_000);
+        assert_eq!(defaults.bgtask_auto_after_ms, 120_000);
+        assert_eq!(defaults.bgtask_wake_delay_ms, 5_000);
         assert_eq!(defaults.max_output_bytes, 64 * 1024);
         assert!(defaults.enable_builtin_fs);
         assert!(!defaults.enable_custom_subagent);
@@ -1019,11 +1193,35 @@ mod tests {
         let partial_scope = scope(Some(complete_section()));
         let partial = owner
             .evaluate_snapshot(partial_scope.config())
-            .expect("only the serde-defaulted field may be absent");
+            .expect("omitted fields fill defaults");
         assert!(!partial.enable_custom_subagent);
 
-        let invalid_scope = scope(Some(json!({ "enable_builtin_fs": false })));
-        assert!(owner.evaluate_snapshot(invalid_scope.config()).is_err());
+        let minimal_scope = scope(Some(json!({
+            "bgtask_auto_after_ms": "2s",
+            "enable_builtin_fs": false,
+        })));
+        let minimal = owner
+            .evaluate_snapshot(minimal_scope.config())
+            .expect("partial section fills every omitted default");
+        assert_eq!(minimal.workspace_root, PathBuf::from("."));
+        assert_eq!(minimal.default_timeout_ms, 1_800_000);
+        assert_eq!(minimal.bgtask_auto_after_ms, 2_000);
+        assert_eq!(minimal.bgtask_wake_delay_ms, 5_000);
+        assert_eq!(minimal.max_output_bytes, 64 * 1024);
+        assert!(minimal.allowed_commands.is_empty());
+        assert_eq!(minimal.max_parallel_calls, 8);
+        assert!(!minimal.enable_builtin_fs);
+        assert!(minimal.enable_builtin_command);
+        assert!(minimal.enable_builtin_subagent_tool);
+        assert!(!minimal.enable_custom_subagent);
+
+        for unknown in [
+            json!({ "enable_builtin_fs": false, "unexpected": 1 }),
+            json!({ "unexpected": 1 }),
+        ] {
+            let unknown_scope = scope(Some(unknown));
+            assert!(owner.evaluate_snapshot(unknown_scope.config()).is_err());
+        }
 
         let null_scope = scope(Some(Value::Null));
         assert!(owner.evaluate_snapshot(null_scope.config()).is_err());
@@ -1036,6 +1234,8 @@ mod tests {
         for (field, invalid) in [
             ("workspace_root", json!(false)),
             ("default_timeout_ms", json!(-1)),
+            ("bgtask_auto_after_ms", json!("1.5s")),
+            ("bgtask_wake_delay_ms", json!(false)),
             ("max_output_bytes", json!("not-a-size")),
             ("allowed_commands", json!([1])),
             ("max_parallel_calls", json!(1.5)),
@@ -1079,11 +1279,39 @@ mod tests {
     }
 
     #[test]
+    fn owner_facts_convert_bgtask_durations_from_strings() {
+        let root_scope = scope(None);
+        let owner = owner(&root_scope);
+        let mut section = complete_section();
+        let object = section.as_object_mut().expect("section object");
+        object.insert("bgtask_auto_after_ms".to_string(), json!("2s"));
+        object.insert("bgtask_wake_delay_ms".to_string(), json!("250ms"));
+        let candidate = scope(Some(section));
+        let configuration = owner
+            .evaluate_snapshot(candidate.config())
+            .expect("duration strings resolve");
+        assert_eq!(configuration.bgtask_auto_after_ms, 2_000);
+        assert_eq!(configuration.bgtask_wake_delay_ms, 250);
+        assert!(configuration.validate().is_ok());
+
+        let mut invalid = complete_section();
+        invalid
+            .as_object_mut()
+            .expect("section object")
+            .insert("bgtask_wake_delay_ms".to_string(), json!("1ms2s"));
+        let candidate = scope(Some(invalid));
+        assert!(owner.evaluate_snapshot(candidate.config()).is_err());
+    }
+
+    #[test]
     fn all_static_process_fields_are_next_use_and_have_safe_metadata() {
         let declaration = declaration();
-        assert_eq!(declaration.fields.len(), 9);
+        assert_eq!(declaration.fields.len(), 11);
+        assert_eq!(declaration.partial_section, PartialSection::FillFieldDefaults);
+        assert_eq!(declaration.unknown_fields, UnknownFields::Reject);
         assert!(declaration.fields.iter().all(|field| {
             field.apply == ApplyTiming::NextUse
+                && field.absent == FieldAbsent::DefaultFact
                 && field.restart.is_none()
                 && field.disclosure == DisclosurePolicy::OwnerSafeProjection
                 && field.persistence_sensitivity == PersistenceSensitivity::Ordinary
@@ -1121,6 +1349,8 @@ mod tests {
             assert!(matches!(syntax(name), Some(InputSyntax::Bool)));
         }
         assert!(syntax("tool_runtime.default_timeout_ms").is_none());
+        assert!(syntax("tool_runtime.bgtask_auto_after_ms").is_none());
+        assert!(syntax("tool_runtime.bgtask_wake_delay_ms").is_none());
         assert!(syntax("tool_runtime.max_output_bytes").is_none());
         assert!(syntax("tool_runtime.max_parallel_calls").is_none());
     }
@@ -1141,6 +1371,8 @@ mod tests {
         let entries = [
             "tool_runtime.workspace_root",
             "tool_runtime.default_timeout_ms",
+            "tool_runtime.bgtask_auto_after_ms",
+            "tool_runtime.bgtask_wake_delay_ms",
             "tool_runtime.allowed_commands",
             "tool_runtime.enable_builtin_fs",
         ]
@@ -1169,7 +1401,7 @@ mod tests {
             .dispatch(&root_scope)
             .await
             .expect("default-only dispatch");
-        assert_eq!(rows.len(), 4);
+        assert_eq!(rows.len(), 6);
         let row = |name: &str| {
             rows.iter()
                 .find(|row| row.key.name() == name)
@@ -1182,6 +1414,14 @@ mod tests {
         assert_eq!(
             row("tool_runtime.default_timeout_ms").default,
             Disclosure::Known(Some(SafeDisplayValue::integer(1_800_000)))
+        );
+        assert_eq!(
+            row("tool_runtime.bgtask_auto_after_ms").default,
+            Disclosure::Known(Some(SafeDisplayValue::integer(120_000)))
+        );
+        assert_eq!(
+            row("tool_runtime.bgtask_wake_delay_ms").default,
+            Disclosure::Known(Some(SafeDisplayValue::integer(5_000)))
         );
         assert_eq!(
             row("tool_runtime.allowed_commands").default,

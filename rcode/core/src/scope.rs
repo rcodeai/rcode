@@ -82,6 +82,31 @@ impl Scope {
     pub fn fork(&self) -> Scope { self.fork_inner(None) }
     /// Forks a child that pins the current configuration snapshot (`CTR-INV-04`).
     pub fn fork_pinned(&self) -> Scope { self.fork_inner(Some(self.config())) }
+    /// Forks a supervised child that keeps the caller as lookup/identity parent and pins the
+    /// caller's effective configuration snapshot, but derives work cancellation from the supplied
+    /// live ancestor in the same scope tree (`CORE-API-03`).
+    pub fn fork_supervised(&self, lifetime: &Scope) -> CoreResult<Scope> {
+        if !self.ancestors().any(|node| std::ptr::eq(node, &*lifetime.node)) {
+            return Err(CoreError::Config(
+                "supervised fork lifetime scope must be an ancestor in the same scope tree"
+                    .to_string(),
+            ));
+        }
+        let parent = Arc::clone(&self.node);
+        let id = next_scope_id();
+        let mut lineage = Vec::with_capacity(parent.lineage.len() + 1);
+        lineage.extend_from_slice(&parent.lineage);
+        lineage.push(id);
+        let node = ScopeNode {
+            id, parent: Some(Arc::clone(&self.node)), lineage: Arc::from(lineage),
+            services: Mutex::new(HashMap::new()), state: Mutex::new(HashMap::new()),
+            event_bus: parent.event_bus.clone(), hooks: parent.hooks.clone(),
+            config_store: parent.config_store.clone(),
+            pinned_config: Some(self.config()),
+            token: lifetime.node.token.child_token(), shutdown: parent.shutdown.clone(),
+        };
+        Ok(Self { node: Arc::new(node) })
+    }
     pub fn id(&self) -> ScopeId { self.node.id }
     pub fn parent_id(&self) -> Option<ScopeId> { self.node.parent.as_ref().map(|parent| parent.id) }
     /// Root-to-self identifier chain, used by `ScopeFilter::Subtree` routing.

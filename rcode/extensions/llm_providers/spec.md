@@ -205,6 +205,9 @@ Provider request capture is independent of a caller's turn-pinned `ConfigSnapsho
 
 ### `LLM-API-03`: Wire Protocol & Structured Tool-Call Mapping
 
+Serialize the Protocol-projected schema including optional `bgtask` in every tool-capable dialect. Preserve framework arguments during complete and streamed decoding. Only the executor interprets them.
+
+
 The following provider references are documentation pointers for the normative wire targets below; they do not assert that the request-body or SSE behavior is already implemented: [OpenAI Responses](https://platform.openai.com/docs/api-reference/responses), [OpenAI Chat Completions](https://platform.openai.com/docs/api-reference/chat), [DeepSeek Responses](https://api-docs.deepseek.com/guides/responses_api), [DeepSeek Chat Completions](https://api-docs.deepseek.com/api/create-chat-completion), [Kimi Chat Completions](https://platform.kimi.com/docs/api/chat), and [Anthropic Messages](https://docs.anthropic.com/en/api/messages).
 
 Prompt-cache wire controls use only the exact documented first-party endpoints below. References: [OpenAI prompt caching](https://developers.openai.com/api/docs/guides/prompt-caching) and [Anthropic prompt caching](https://platform.claude.com/docs/en/build-with-claude/prompt-caching).

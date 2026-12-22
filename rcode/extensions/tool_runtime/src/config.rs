@@ -24,6 +24,8 @@ pub(crate) const NAMESPACE: &str = "tool_runtime";
 /// Static raw-field labels used by value-free resolution failures.
 const WORKSPACE_ROOT_FIELD: &str = "workspace_root";
 const DEFAULT_TIMEOUT_MS_FIELD: &str = "default_timeout_ms";
+const BGTASK_AUTO_AFTER_MS_FIELD: &str = "bgtask_auto_after_ms";
+const BGTASK_WAKE_DELAY_MS_FIELD: &str = "bgtask_wake_delay_ms";
 const MAX_OUTPUT_BYTES_FIELD: &str = "max_output_bytes";
 
 /// Declared `ExpandHome` policy for `workspace_root`.
@@ -31,6 +33,12 @@ const WORKSPACE_ROOT_RESOLVER: PathResolver =
     PathResolver::new(PathExpansion::ExpandHome);
 /// Declared native millisecond unit for `default_timeout_ms`.
 const DEFAULT_TIMEOUT_MS_RESOLVER: DurationResolver =
+    DurationResolver::new(DurationUnit::Milliseconds);
+/// Declared native millisecond unit for `bgtask_auto_after_ms`.
+const BGTASK_AUTO_AFTER_MS_RESOLVER: DurationResolver =
+    DurationResolver::new(DurationUnit::Milliseconds);
+/// Declared native millisecond unit for `bgtask_wake_delay_ms`.
+const BGTASK_WAKE_DELAY_MS_RESOLVER: DurationResolver =
     DurationResolver::new(DurationUnit::Milliseconds);
 /// Declared native byte unit for `max_output_bytes`.
 const MAX_OUTPUT_BYTES_RESOLVER: ByteSizeResolver = ByteSizeResolver::new();
@@ -44,6 +52,14 @@ pub(crate) fn resolve_workspace_root(
 
 pub(crate) fn resolve_default_timeout_ms(value: &Value) -> Result<u64, ConfigValueError> {
     DEFAULT_TIMEOUT_MS_RESOLVER.resolve(value, DEFAULT_TIMEOUT_MS_FIELD)
+}
+
+pub(crate) fn resolve_bgtask_auto_after_ms(value: &Value) -> Result<u64, ConfigValueError> {
+    BGTASK_AUTO_AFTER_MS_RESOLVER.resolve(value, BGTASK_AUTO_AFTER_MS_FIELD)
+}
+
+pub(crate) fn resolve_bgtask_wake_delay_ms(value: &Value) -> Result<u64, ConfigValueError> {
+    BGTASK_WAKE_DELAY_MS_RESOLVER.resolve(value, BGTASK_WAKE_DELAY_MS_FIELD)
 }
 
 pub(crate) fn resolve_max_output_bytes(value: &Value) -> Result<usize, ConfigValueError> {
@@ -65,46 +81,116 @@ pub(crate) fn system_home() -> Option<PathBuf> {
 }
 
 #[cfg(test)]
+fn present_value<'de, D>(deserializer: D) -> Result<Option<Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Value::deserialize(deserializer).map(Some)
+}
+
+#[cfg(test)]
 /// Raw owner shape: numeric and path fields keep their JSON spelling until resolution.
 ///
 /// Ordinary serde cannot parse unit strings into `u64`/`usize`, so those fields are retained as
-/// raw [`Value`]s and converted by the declared resolvers. Requiredness, defaults, and all other
-/// field types stay exactly as the owner's typed configuration defines them.
+/// raw [`Value`]s and converted by the declared resolvers. Missing fields use the owner defaults,
+/// explicit nulls reject, and unknown keys reject.
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawToolRuntimeConfig {
-    workspace_root: Value,
-    default_timeout_ms: Value,
-    max_output_bytes: Value,
-    allowed_commands: Vec<String>,
-    max_parallel_calls: usize,
-    enable_builtin_fs: bool,
-    enable_builtin_command: bool,
-    enable_builtin_subagent_tool: bool,
-    #[serde(default)]
-    enable_custom_subagent: bool,
+    #[serde(default, deserialize_with = "present_value")]
+    workspace_root: Option<Value>,
+    #[serde(default, deserialize_with = "present_value")]
+    default_timeout_ms: Option<Value>,
+    #[serde(default, deserialize_with = "present_value")]
+    bgtask_auto_after_ms: Option<Value>,
+    #[serde(default, deserialize_with = "present_value")]
+    bgtask_wake_delay_ms: Option<Value>,
+    #[serde(default, deserialize_with = "present_value")]
+    max_output_bytes: Option<Value>,
+    #[serde(default, deserialize_with = "present_value")]
+    allowed_commands: Option<Value>,
+    #[serde(default, deserialize_with = "present_value")]
+    max_parallel_calls: Option<Value>,
+    #[serde(default, deserialize_with = "present_value")]
+    enable_builtin_fs: Option<Value>,
+    #[serde(default, deserialize_with = "present_value")]
+    enable_builtin_command: Option<Value>,
+    #[serde(default, deserialize_with = "present_value")]
+    enable_builtin_subagent_tool: Option<Value>,
+    #[serde(default, deserialize_with = "present_value")]
+    enable_custom_subagent: Option<Value>,
 }
 
 #[cfg(test)]
 impl RawToolRuntimeConfig {
-    /// Applies the owner's static resolvers to every raw field.
+    /// Applies the owner's static resolvers and owner defaults to every raw field.
     fn resolve(
         self,
         context: &ConfigResolutionContext,
-    ) -> Result<ToolRuntimeConfig, ConfigValueError> {
-        let workspace_root =
-            resolve_workspace_root(&self.workspace_root, context)?;
-        let default_timeout_ms = resolve_default_timeout_ms(&self.default_timeout_ms)?;
-        let max_output_bytes = resolve_max_output_bytes(&self.max_output_bytes)?;
+    ) -> Result<ToolRuntimeConfig, ConfigReadError> {
+        let defaults = ToolRuntimeConfig::default();
+        let workspace_root = match self.workspace_root {
+            Some(value) => resolve_workspace_root(&value, context).map_err(ConfigReadError::Value)?,
+            None => defaults.workspace_root,
+        };
+        let default_timeout_ms = match self.default_timeout_ms {
+            Some(value) => resolve_default_timeout_ms(&value).map_err(ConfigReadError::Value)?,
+            None => defaults.default_timeout_ms,
+        };
+        let bgtask_auto_after_ms = match self.bgtask_auto_after_ms {
+            Some(value) => resolve_bgtask_auto_after_ms(&value).map_err(ConfigReadError::Value)?,
+            None => defaults.bgtask_auto_after_ms,
+        };
+        let bgtask_wake_delay_ms = match self.bgtask_wake_delay_ms {
+            Some(value) => resolve_bgtask_wake_delay_ms(&value).map_err(ConfigReadError::Value)?,
+            None => defaults.bgtask_wake_delay_ms,
+        };
+        let max_output_bytes = match self.max_output_bytes {
+            Some(value) => resolve_max_output_bytes(&value).map_err(ConfigReadError::Value)?,
+            None => defaults.max_output_bytes,
+        };
+        let allowed_commands = match self.allowed_commands {
+            Some(value) => serde_json::from_value::<Vec<String>>(value)
+                .map_err(|_| ConfigReadError::Section)?,
+            None => defaults.allowed_commands,
+        };
+        let max_parallel_calls = match self.max_parallel_calls {
+            Some(value) => serde_json::from_value::<usize>(value)
+                .map_err(|_| ConfigReadError::Section)?,
+            None => defaults.max_parallel_calls,
+        };
+        let enable_builtin_fs = match self.enable_builtin_fs {
+            Some(value) => serde_json::from_value::<bool>(value)
+                .map_err(|_| ConfigReadError::Section)?,
+            None => defaults.enable_builtin_fs,
+        };
+        let enable_builtin_command = match self.enable_builtin_command {
+            Some(value) => serde_json::from_value::<bool>(value)
+                .map_err(|_| ConfigReadError::Section)?,
+            None => defaults.enable_builtin_command,
+        };
+        let enable_builtin_subagent_tool = match self.enable_builtin_subagent_tool {
+            Some(value) => serde_json::from_value::<bool>(value)
+                .map_err(|_| ConfigReadError::Section)?,
+            None => defaults.enable_builtin_subagent_tool,
+        };
+        let enable_custom_subagent = match self.enable_custom_subagent {
+            Some(value) => serde_json::from_value::<bool>(value)
+                .map_err(|_| ConfigReadError::Section)?,
+            None => defaults.enable_custom_subagent,
+        };
         Ok(ToolRuntimeConfig {
             workspace_root,
             default_timeout_ms,
+            bgtask_auto_after_ms,
+            bgtask_wake_delay_ms,
             max_output_bytes,
-            allowed_commands: self.allowed_commands,
-            max_parallel_calls: self.max_parallel_calls,
-            enable_builtin_fs: self.enable_builtin_fs,
-            enable_builtin_command: self.enable_builtin_command,
-            enable_builtin_subagent_tool: self.enable_builtin_subagent_tool,
-            enable_custom_subagent: self.enable_custom_subagent,
+            allowed_commands,
+            max_parallel_calls,
+            enable_builtin_fs,
+            enable_builtin_command,
+            enable_builtin_subagent_tool,
+            enable_custom_subagent,
         })
     }
 }
@@ -149,7 +235,7 @@ pub(crate) fn read_section(
 ) -> Result<ToolRuntimeConfig, ConfigReadError> {
     let raw = RawToolRuntimeConfig::deserialize(section.clone())
         .map_err(|_| ConfigReadError::Section)?;
-    raw.resolve(context).map_err(ConfigReadError::Value)
+    raw.resolve(context)
 }
 
 /// Reads and resolves one snapshot's raw `"tool_runtime"` section, or defaults when absent.
@@ -168,9 +254,16 @@ pub(crate) fn read_snapshot(
 ///
 /// Spec: TOOL-API-02
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct ToolRuntimeConfig {
     pub workspace_root: PathBuf,
     pub default_timeout_ms: u64,
+    /// Raw integer-millisecond or strict `ms|s|m|h|d` input for moving long-running calls to
+    /// background execution; this is a transfer threshold, not a hard execution deadline.
+    pub bgtask_auto_after_ms: u64,
+    /// Raw integer-millisecond or strict `ms|s|m|h|d` input for the owner wake debounce delay;
+    /// this is not a hard execution deadline.
+    pub bgtask_wake_delay_ms: u64,
     pub max_output_bytes: usize,
     /// Empty vector = deny-by-default (no external commands permitted).
     pub allowed_commands: Vec<String>,
@@ -178,7 +271,6 @@ pub struct ToolRuntimeConfig {
     pub enable_builtin_fs: bool,
     pub enable_builtin_command: bool,
     pub enable_builtin_subagent_tool: bool,
-    #[serde(default)]
     pub enable_custom_subagent: bool,
 }
 
@@ -193,6 +285,8 @@ impl Default for ToolRuntimeConfig {
         Self {
             workspace_root: PathBuf::from("."),
             default_timeout_ms: 1_800_000,
+            bgtask_auto_after_ms: 120_000,
+            bgtask_wake_delay_ms: 5_000,
             max_output_bytes: 64 * 1024,
             allowed_commands: Vec::new(),
             max_parallel_calls: 8,
@@ -307,6 +401,8 @@ mod tests {
         let mut base = json!({
             "workspace_root": ".",
             "default_timeout_ms": 5_000,
+            "bgtask_auto_after_ms": 120_000,
+            "bgtask_wake_delay_ms": 5_000,
             "max_output_bytes": 4_096,
             "allowed_commands": [],
             "max_parallel_calls": 4,
@@ -333,9 +429,66 @@ mod tests {
             read_snapshot(&scope.config(), &context(None)).expect("defaults resolve");
         assert_eq!(configuration.workspace_root, PathBuf::from("."));
         assert_eq!(configuration.default_timeout_ms, 1_800_000);
+        assert_eq!(configuration.bgtask_auto_after_ms, 120_000);
+        assert_eq!(configuration.bgtask_wake_delay_ms, 5_000);
         assert_eq!(configuration.max_output_bytes, 64 * 1024);
         assert_eq!(configuration.max_parallel_calls, 8);
         assert!(!configuration.enable_custom_subagent);
+        assert!(configuration.validate().is_ok());
+    }
+
+    #[test]
+    fn bgtask_durations_convert_exactly_and_reject_invalid_inputs() {
+        for field in ["bgtask_auto_after_ms", "bgtask_wake_delay_ms"] {
+            for (raw, expected) in [
+                (json!("1500ms"), 1_500u64),
+                (json!("2s"), 2_000),
+                (json!("1m"), 60_000),
+                (json!("1h"), 3_600_000),
+                (json!("1d"), 86_400_000),
+                (json!(1_100), 1_100),
+            ] {
+                let mut overrides = serde_json::Map::new();
+                overrides.insert(field.to_string(), raw.clone());
+                let configuration =
+                    resolve(Value::Object(overrides), None).expect("bgtask duration resolves");
+                let actual = if field == "bgtask_auto_after_ms" {
+                    configuration.bgtask_auto_after_ms
+                } else {
+                    configuration.bgtask_wake_delay_ms
+                };
+                assert_eq!(actual, expected, "{field} = {raw}");
+            }
+            for invalid in [
+                json!(-1),
+                json!(1.5),
+                json!("1.5s"),
+                json!("1 s"),
+                json!("+1s"),
+                json!("1e3ms"),
+                json!("1ms2s"),
+                json!("30"),
+                json!("18446744073709551616ms"),
+            ] {
+                let mut overrides = serde_json::Map::new();
+                overrides.insert(field.to_string(), invalid.clone());
+                let error = resolve(Value::Object(overrides), None)
+                    .expect_err("invalid bgtask duration rejects");
+                assert!(
+                    matches!(error, ConfigReadError::Value(_)),
+                    "{field} = {invalid}"
+                );
+            }
+            let mut overrides = serde_json::Map::new();
+            overrides.insert(field.to_string(), json!("1w"));
+            let error = resolve(Value::Object(overrides), None)
+                .expect_err("unknown bgtask unit rejects");
+            assert!(matches!(
+                error,
+                ConfigReadError::Value(error)
+                    if error.kind() == ConfigValueErrorKind::UnsupportedUnit
+            ));
+        }
     }
 
     #[test]
@@ -484,20 +637,58 @@ mod tests {
     }
 
     #[test]
-    fn section_requiredness_and_unknown_keys_are_unchanged() {
-        let mut missing = section(json!({}));
-        missing
-            .as_object_mut()
-            .expect("object")
-            .remove("workspace_root");
+    fn partial_sections_fill_defaults_and_unknown_keys_reject() {
+        let defaults = read_section(&json!({}), &context(Some("/home/user")))
+            .expect("empty section fills defaults");
+        assert_eq!(defaults.workspace_root, PathBuf::from("."));
+        assert_eq!(defaults.default_timeout_ms, 1_800_000);
+        assert_eq!(defaults.bgtask_auto_after_ms, 120_000);
+        assert_eq!(defaults.bgtask_wake_delay_ms, 5_000);
+        assert_eq!(defaults.max_output_bytes, 64 * 1024);
+        assert!(defaults.allowed_commands.is_empty());
+        assert_eq!(defaults.max_parallel_calls, 8);
+        assert!(defaults.enable_builtin_fs);
+        assert!(defaults.enable_builtin_command);
+        assert!(defaults.enable_builtin_subagent_tool);
+        assert!(!defaults.enable_custom_subagent);
+
+        let partial = read_section(
+            &json!({
+                "bgtask_auto_after_ms": "2s",
+                "enable_builtin_fs": false,
+            }),
+            &context(None),
+        )
+        .expect("partial section fills omitted fields");
+        assert_eq!(partial.bgtask_auto_after_ms, 2_000);
+        assert_eq!(partial.bgtask_wake_delay_ms, 5_000);
+        assert_eq!(partial.default_timeout_ms, 1_800_000);
+        assert_eq!(partial.workspace_root, PathBuf::from("."));
+        assert!(!partial.enable_builtin_fs);
+        assert!(partial.enable_builtin_command);
+
+        for unknown in [
+            json!({ "unexpected": 1 }),
+            json!({ "enable_builtin_fs": false, "unexpected": 1 }),
+        ] {
+            assert!(matches!(
+                read_section(&unknown, &context(None)),
+                Err(ConfigReadError::Section)
+            ));
+        }
         assert!(matches!(
-            read_section(&missing, &context(None)),
+            read_section(&Value::Null, &context(None)),
             Err(ConfigReadError::Section)
         ));
 
-        let configuration = resolve(json!({ "unexpected": 1 }), None)
-            .expect("unknown keys are ignored");
-        assert_eq!(configuration.max_parallel_calls, 4);
-        assert!(!configuration.enable_custom_subagent);
+        let parsed: ToolRuntimeConfig = serde_json::from_value(
+            json!({ "bgtask_wake_delay_ms": 750 }),
+        )
+        .expect("typed partial deserialization fills defaults");
+        assert_eq!(parsed.workspace_root, PathBuf::from("."));
+        assert_eq!(parsed.default_timeout_ms, 1_800_000);
+        assert_eq!(parsed.bgtask_auto_after_ms, 120_000);
+        assert_eq!(parsed.bgtask_wake_delay_ms, 750);
+        assert!(serde_json::from_value::<ToolRuntimeConfig>(json!({ "unexpected": 1 })).is_err());
     }
 }

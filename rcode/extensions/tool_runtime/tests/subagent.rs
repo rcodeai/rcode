@@ -13,13 +13,17 @@ use rcode_core::{
     ScopeFilter, StateKey,
 };
 use rcode_protocol::{
-    hooks, topics, AgentId, ContextMode, ParamType, SubagentResult, SubagentResume,
-    SubagentRoleInfo, SubagentSpawner, SubagentSpec, ThinkingLevel, TokenUsage,
-    ToolErrorHookPayload, ToolFeedback, TurnCompletionStatus, WorkspacePolicy,
+    hooks, keys, topics, AgentId, BgTaskAck, BgTaskAdmission, BgTaskDelay, BgTaskId,
+    BgTaskInvocation, BgTaskOwner, BgTaskSnapshot, BgTaskStatus, BgTaskStopOutcome, BgTaskSummary,
+    BgTaskWaitOutcome, BgTaskWaitRequest, BgTaskWork, ContextMode, ParamType, SubagentResult,
+    SubagentResume, SubagentRoleInfo, SubagentSpawner, SubagentSpec, ThinkingLevel, TokenUsage,
+    ToolCallResult, ToolErrorHookPayload, ToolFeedback, TurnCompletionStatus, WorkspacePolicy,
+    BGTASK_RECORD_VERSION,
 };
 use serde_json::json;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tempfile::TempDir;
 
 const SUBAGENT_ERRORS: StateKey<usize> = StateKey::new("test.subagent.errors");
@@ -45,6 +49,129 @@ fn preset(spawner: &SpawnerMock, status: TurnCompletionStatus, output: impl Into
         output: output.into(),
         total_usage: TokenUsage::default(),
     });
+}
+
+fn full_child_id_from_output(output: &str) -> &str {
+    output
+        .strip_prefix("child agent id: ")
+        .and_then(|rest| rest.split_once('\n').map(|(id, _)| id))
+        .unwrap_or_else(|| panic!("missing full child agent id header: {output}"))
+}
+
+/// Minimal scoped `BgTaskOwner` that spawns transferred work and exposes the job handles.
+struct BackgroundTaskOwner {
+    session_scope: Scope,
+    jobs: Mutex<Vec<(String, tokio::task::JoinHandle<ToolCallResult>)>>,
+}
+
+impl BackgroundTaskOwner {
+    fn new(session_scope: Scope) -> Self {
+        Self {
+            session_scope,
+            jobs: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn take_job(&self, task_id: &str) -> Option<tokio::task::JoinHandle<ToolCallResult>> {
+        let mut jobs = self.jobs.lock().unwrap();
+        let index = jobs.iter().position(|(id, _)| id == task_id)?;
+        Some(jobs.remove(index).1)
+    }
+}
+
+#[async_trait::async_trait]
+impl BgTaskOwner for BackgroundTaskOwner {
+    fn delay(&self, duration: Duration) -> BgTaskDelay {
+        Box::pin(tokio::time::sleep(duration))
+    }
+
+    fn admit(
+        &self,
+        caller_scope: &Scope,
+        invocation: &BgTaskInvocation,
+    ) -> CoreResult<BgTaskAdmission> {
+        let origin = invocation.origin()?;
+        let task_id = BgTaskId::new(
+            invocation
+                .options
+                .id
+                .clone()
+                .expect("test requests an explicit background task id"),
+        );
+        task_id.validate()?;
+        let scope = caller_scope.fork_supervised(&self.session_scope)?;
+        scope.set_local(&keys::BGTASK_CURRENT_TASK, task_id.clone());
+        Ok(BgTaskAdmission::new(task_id, origin, scope))
+    }
+
+    fn abandon_pending(&self, _admission: &BgTaskAdmission) {}
+
+    fn transfer(
+        &self,
+        admission: BgTaskAdmission,
+        invocation: BgTaskInvocation,
+        work: BgTaskWork,
+    ) -> CoreResult<BgTaskAck> {
+        let origin = invocation.origin()?;
+        let ack = BgTaskAck {
+            version: BGTASK_RECORD_VERSION,
+            task_id: admission.task_id.clone(),
+            description: invocation.options.description.clone(),
+            policy: invocation.options.policy,
+            origin,
+        };
+        ack.validate()?;
+        let future = match work {
+            BgTaskWork::Future(future) => future,
+            BgTaskWork::Factory(factory) => factory(admission.scope.clone()),
+        };
+        let handle = tokio::spawn(async move { future.await });
+        self.jobs
+            .lock()
+            .unwrap()
+            .push((admission.task_id.as_str().to_string(), handle));
+        Ok(ack)
+    }
+
+    async fn state(
+        &self,
+        _caller_scope: &Scope,
+        _task_id: &BgTaskId,
+    ) -> CoreResult<Option<BgTaskStatus>> {
+        Ok(None)
+    }
+
+    async fn list(&self, _caller_scope: &Scope) -> CoreResult<Vec<BgTaskSummary>> {
+        Ok(Vec::new())
+    }
+
+    async fn get(
+        &self,
+        _caller_scope: &Scope,
+        _task_id: &BgTaskId,
+    ) -> CoreResult<Option<BgTaskSnapshot>> {
+        Ok(None)
+    }
+
+    async fn stop(
+        &self,
+        _caller_scope: &Scope,
+        _task_id: &BgTaskId,
+    ) -> CoreResult<Option<BgTaskStopOutcome>> {
+        Ok(None)
+    }
+
+    async fn wait(
+        &self,
+        _caller_scope: &Scope,
+        _request: BgTaskWaitRequest,
+    ) -> CoreResult<BgTaskWaitOutcome> {
+        Ok(BgTaskWaitOutcome {
+            matched: false,
+            timed_out: false,
+            tasks: Vec::new(),
+        })
+    }
 }
 
 async fn setup(
@@ -1095,6 +1222,222 @@ async fn failed_child_results_preserve_actual_id_with_minimum_budget_for_both_br
         assert!(event.payload.result.is_error);
         assert_eq!(event.payload.result.call_id, call_id);
     }
+}
+
+/// Spec: TOOL-API-04, AGT-API-05, PROTO-API-01
+#[tokio::test]
+async fn spawn_output_full_child_id_roundtrips_into_resume_at_minimum_budget() {
+    // 256 is the minimum permitted cap. The canonical readable child ID must survive intact and
+    // be accepted verbatim by resume, rather than any shortened display form.
+    let (_temp, root, spawner, _extension) = setup_with_custom(256, true).await;
+    let caller = caller(&root);
+    caller.set_local(&SUBAGENT_ERRORS, 0usize);
+    let expected_id = "agent-amber-river-otter";
+
+    for (index, (spawn_call_id, spawn_tool, spawn_arguments)) in [
+        (
+            "spawn-builtin",
+            "spawn_subagent",
+            json!({ "role": "general", "task": "delegate" }),
+        ),
+        (
+            "spawn-custom",
+            "spawn_custom_subagent",
+            json!({ "task": "custom delegate" }),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        *spawner.result.lock().expect("spawner result lock") = Some(SubagentResult {
+            child_agent_id: AgentId::new(expected_id),
+            status: TurnCompletionStatus::Completed,
+            output: "y".repeat(1_000),
+            total_usage: TokenUsage::default(),
+        });
+        let spawned = execute(
+            &caller,
+            vec![call(spawn_call_id, spawn_tool, spawn_arguments)],
+        )
+        .await;
+        let result = &spawned[0];
+        assert!(!result.is_error, "{}", result.output);
+        assert!(result.truncated, "{}", result.output);
+        assert_eq!(result.output.len(), 256);
+        assert!(
+            result.output.starts_with(&format!(
+                "child agent id: {expected_id}\nsubagent status: completed\n"
+            )),
+            "{}",
+            result.output
+        );
+        let spawned_id = full_child_id_from_output(&result.output).to_string();
+        assert_eq!(spawned_id, expected_id);
+
+        *spawner.result.lock().expect("spawner result lock") = Some(SubagentResult {
+            child_agent_id: AgentId::new(spawned_id.as_str()),
+            status: TurnCompletionStatus::Completed,
+            output: "z".repeat(1_000),
+            total_usage: TokenUsage::default(),
+        });
+        let resume_call_id = format!("resume-{index}");
+        let resumed = execute(
+            &caller,
+            vec![call(
+                &resume_call_id,
+                "resume_subagent",
+                json!({ "agent_id": spawned_id.clone(), "task": "continue the work" }),
+            )],
+        )
+        .await;
+        let result = &resumed[0];
+        assert!(!result.is_error, "{}", result.output);
+        assert!(result.truncated, "{}", result.output);
+        assert_eq!(result.output.len(), 256);
+        assert!(
+            result.output.starts_with(&format!(
+                "child agent id: {spawned_id}\nsubagent status: completed\n"
+            )),
+            "{}",
+            result.output
+        );
+        let resume = spawner
+            .last_resume
+            .lock()
+            .expect("last resume lock")
+            .clone()
+            .expect("resume invocation");
+        assert_eq!(resume.agent_id, AgentId::new(spawned_id));
+        assert_eq!(resume.task.as_deref(), Some("continue the work"));
+    }
+
+    assert_eq!(
+        caller
+            .get_local(&SUBAGENT_ERRORS)
+            .expect("error state type")
+            .expect("error state recorded"),
+        0
+    );
+}
+
+/// Spec: TOOL-API-04, PROTO-API-01, PROTO-API-04
+#[tokio::test]
+async fn background_spawn_and_resume_results_keep_full_child_id_at_minimum_budget() {
+    // The background acknowledgement carries only the task ID; the transferred real result still
+    // carries the full pre-status child ID prefix under the minimum 256-byte output bound.
+    let (_temp, root, spawner, _extension) = setup(256).await;
+    let caller = caller(&root);
+    caller.set_local(&SUBAGENT_ERRORS, 0usize);
+    let owner = Arc::new(BackgroundTaskOwner::new(root.clone()));
+    let service: Arc<dyn BgTaskOwner> = owner.clone();
+    caller
+        .register_service::<dyn BgTaskOwner>(service)
+        .expect("background owner service");
+    let expected_id = "agent-amber-river-otter";
+
+    *spawner.result.lock().expect("spawner result lock") = Some(SubagentResult {
+        child_agent_id: AgentId::new(expected_id),
+        status: TurnCompletionStatus::Completed,
+        output: "y".repeat(1_000),
+        total_usage: TokenUsage::default(),
+    });
+    let spawned_ack = execute(
+        &caller,
+        vec![call(
+            "background-spawn",
+            "spawn_subagent",
+            json!({
+                "role": "general",
+                "task": "background delegate",
+                "bgtask": {
+                    "description": "background child",
+                    "id": "spawn-child-task",
+                    "mode": "background"
+                }
+            }),
+        )],
+    )
+    .await;
+    let ack = &spawned_ack[0];
+    assert!(!ack.is_error, "{}", ack.output);
+    assert!(ack.output.contains("spawn-child-task"), "{}", ack.output);
+    assert!(
+        !ack.output.contains(expected_id),
+        "acknowledgement must not substitute the child result: {}",
+        ack.output
+    );
+    let spawned = owner
+        .take_job("spawn-child-task")
+        .expect("background spawn job")
+        .await
+        .expect("background spawn task");
+    assert!(!spawned.is_error, "{}", spawned.output);
+    assert!(spawned.truncated, "{}", spawned.output);
+    assert_eq!(spawned.output.len(), 256);
+    assert!(
+        spawned.output.starts_with(&format!(
+            "child agent id: {expected_id}\nsubagent status: completed\n"
+        )),
+        "{}",
+        spawned.output
+    );
+    let spawned_id = full_child_id_from_output(&spawned.output).to_string();
+    assert_eq!(spawned_id, expected_id);
+
+    *spawner.result.lock().expect("spawner result lock") = Some(SubagentResult {
+        child_agent_id: AgentId::new(spawned_id.as_str()),
+        status: TurnCompletionStatus::Failed,
+        output: "z".repeat(1_000),
+        total_usage: TokenUsage::default(),
+    });
+    let resumed_ack = execute(
+        &caller,
+        vec![call(
+            "background-resume",
+            "resume_subagent",
+            json!({
+                "agent_id": spawned_id.clone(),
+                "task": "background continue",
+                "bgtask": {
+                    "description": "background resume",
+                    "id": "resume-child-task",
+                    "mode": "background"
+                }
+            }),
+        )],
+    )
+    .await;
+    let ack = &resumed_ack[0];
+    assert!(!ack.is_error, "{}", ack.output);
+    assert!(ack.output.contains("resume-child-task"), "{}", ack.output);
+    assert!(
+        !ack.output.contains(&spawned_id),
+        "acknowledgement must not substitute the child result: {}",
+        ack.output
+    );
+    let resumed = owner
+        .take_job("resume-child-task")
+        .expect("background resume job")
+        .await
+        .expect("background resume task");
+    assert!(resumed.is_error, "{}", resumed.output);
+    assert!(resumed.truncated, "{}", resumed.output);
+    assert_eq!(resumed.output.len(), 256);
+    assert!(
+        resumed.output.starts_with(&format!(
+            "child agent id: {spawned_id}\nsubagent status: failed\n"
+        )),
+        "{}",
+        resumed.output
+    );
+    let resume = spawner
+        .last_resume
+        .lock()
+        .expect("last resume lock")
+        .clone()
+        .expect("resume invocation");
+    assert_eq!(resume.agent_id, AgentId::new(spawned_id));
+    assert_eq!(resume.task.as_deref(), Some("background continue"));
 }
 
 /// Spec: TOOL-API-04, TOOL-ACC-04, AGT-API-05

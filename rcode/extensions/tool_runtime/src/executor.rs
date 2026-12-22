@@ -5,26 +5,30 @@
 //! CTR-DEC-07
 
 use crate::events::{self, Identity};
+use crate::executor_bgtask;
 use crate::output;
 use crate::policy;
 use crate::tools::{
-    ResumeSubagentTool, SpawnCustomSubagentTool, SpawnSubagentTool, CALL_ID_ARGUMENT,
+    ResumeSubagentTool, SpawnCustomSubagentTool, SpawnSubagentTool, SubagentLimits,
+    CALL_ID_ARGUMENT,
 };
+use crate::BgtaskTimingSampler;
 use futures_util::pin_mut;
 use futures_util::stream::{self, StreamExt};
 use rcode_core::{CoreError, CoreResult, EventTopic, HookOutcome, Scope};
 use rcode_protocol::{
-    hooks, keys, topics, AgentId, ChildDisplayEvent, SessionId, Tool, ToolBatchCompletedEvent,
-    ToolBatchRequestedEvent, ToolCallCompletedEvent, ToolCallRequest, ToolCallResult,
-    ToolCallStartedEvent, ToolErrorHookPayload, ToolExecuteHookPayload, ToolExecutor,
-    ToolFeedback, ToolPresentation, ToolPresentationHandle, ToolPresentationMode,
-    ToolPresentationOwner, ToolPresentationStatus, ToolPreview, ToolRegistry,
-    ToolResultHookPayload, TurnId,
+    hooks, keys, run_bgtask_factory, topics, accept_bgtask_wait_receipt, install_bgtask_wait_receipts,
+    release_bgtask_wait_receipt, AgentId, BgTaskDelays, BgTaskInvocation, ChildDisplayEvent,
+    SessionId, Tool, ToolBatchCompletedEvent, ToolBatchRequestedEvent, ToolCallCompletedEvent,
+    ToolCallRequest, ToolCallResult, ToolCallStartedEvent, ToolErrorHookPayload,
+    ToolExecuteHookPayload, ToolExecutor, ToolFeedback, ToolPresentation, ToolPresentationHandle,
+    ToolPresentationMode, ToolPresentationOwner, ToolPresentationStatus, ToolPreview,
+    ToolRegistry, ToolResultHookPayload, TurnId, WorkspacePolicy,
 };
-use serde_json::Value;
+use serde_json::{Map, Value};
 use std::future::{poll_fn, Future};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::task::Poll;
 use std::time::{Duration, Instant};
 use tokio::sync::Notify;
@@ -43,6 +47,56 @@ async fn publish_presentation_start(scope: &Scope, presentation: &ToolPresentati
         presentation.snapshot(),
     )
     .await;
+}
+
+/// Records whether the post-hook result is the exact authoritative wait output.
+///
+/// The decision is made before the post-hook output cap so a hook that rewrites or expands
+/// output cannot disguise the rewrite by being truncated back to the original bytes. Returns
+/// whether the receipt was accepted unmodified.
+fn settle_wait_receipt_after_hooks(
+    scope: &Scope,
+    execution_id: &str,
+    authoritative: &ToolCallResult,
+    after: &ToolCallResult,
+) -> bool {
+    if after == authoritative {
+        accept_bgtask_wait_receipt(scope, execution_id);
+        true
+    } else {
+        release_bgtask_wait_receipt(scope, execution_id);
+        false
+    }
+}
+
+/// Releases a still-pending wait receipt if the invocation is cancelled or abandoned before
+/// hooks decide its acceptance.
+struct WaitReceiptGuard {
+    scope: Scope,
+    execution_id: String,
+    armed: bool,
+}
+
+impl WaitReceiptGuard {
+    fn new(scope: &Scope, execution_id: String) -> Self {
+        Self {
+            scope: scope.clone(),
+            execution_id,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for WaitReceiptGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            release_bgtask_wait_receipt(&self.scope, &self.execution_id);
+        }
+    }
 }
 
 /// Per-invocation provider extra submission window guard.
@@ -219,6 +273,7 @@ impl Drop for PreviewSubscription {
 }
 
 /// Immutable identity and effective tool allowlist captured once per batch.
+#[derive(Clone)]
 struct CallerContext {
     session_id: SessionId,
     agent_id: AgentId,
@@ -364,6 +419,8 @@ pub(crate) struct ToolRuntimeExecutor {
     command_tool: Arc<dyn Tool>,
     subagent_tools: Arc<SubagentToolBindings>,
     max_parallel_calls: Arc<AtomicUsize>,
+    bgtask_timing: Arc<BgtaskTimingSampler>,
+    subagent_limits: Arc<RwLock<SubagentLimits>>,
 }
 
 impl ToolRuntimeExecutor {
@@ -372,9 +429,24 @@ impl ToolRuntimeExecutor {
         command_tool: Arc<dyn Tool>,
         subagent_tools: Arc<SubagentToolBindings>,
         max_parallel_calls: Arc<AtomicUsize>,
+        bgtask_timing: Arc<BgtaskTimingSampler>,
+        subagent_limits: Arc<RwLock<SubagentLimits>>,
     ) -> Self {
-        Self { registry, command_tool, subagent_tools, max_parallel_calls }
+        Self {
+            registry,
+            command_tool,
+            subagent_tools,
+            max_parallel_calls,
+            bgtask_timing,
+            subagent_limits,
+        }
     }
+}
+
+/// Result-processing metadata produced inside one managed invocation future.
+struct ManagedMeta {
+    status: ToolPresentationStatus,
+    feedback: ToolFeedback,
 }
 
 #[async_trait::async_trait]
@@ -506,6 +578,7 @@ impl ToolRuntimeExecutor {
         presentations: Vec<ToolPresentationHandle>,
         owners: Option<Vec<ToolPresentationOwner>>,
     ) -> CoreResult<Vec<ToolCallResult>> {
+        install_bgtask_wait_receipts(scope);
         self.publish(
             scope,
             &topics::TOOL_BATCH_REQUESTED,
@@ -609,6 +682,11 @@ impl ToolRuntimeExecutor {
         presentation: ToolPresentationHandle,
     ) -> (ToolCallResult, ToolPresentationStatus) {
         let started = Instant::now();
+        let timing = self.bgtask_timing.sample();
+        let bgtask_delays = BgTaskDelays {
+            auto_after_ms: timing.auto_after_ms,
+            wake_delay_ms: timing.wake_delay_ms,
+        };
         let mut extra = ExtraWindow::new(&presentation);
 
         let registry = scope
@@ -630,13 +708,11 @@ impl ToolRuntimeExecutor {
                 )
                 .await;
         };
-        // Capture the resolved provider live with the original pre-normalization assistant call
-        // so the sealed owner can invoke the result callback deterministically.
-        presentation.bind_provider(Arc::clone(&tool), call.clone());
-        let ToolCallRequest { id, name, arguments } = call;
+        let ToolCallRequest { id, name, mut arguments } = call;
         // A child scope may shadow the registry service with a foreign tool under the reserved
         // name; name equality alone must never grant it the built-in's internal context.
         let is_bound_command = Arc::ptr_eq(&tool, &self.command_tool);
+        let resolved_owner = executor_bgtask::ResolvedOwner::from_scope(scope);
 
         if let Some(allowed) = caller.allowed_tools.as_ref() {
             if !allowed.iter().any(|allowed_name| allowed_name == &name) {
@@ -655,6 +731,41 @@ impl ToolRuntimeExecutor {
                     .await;
             }
         }
+
+        let mut explicit_background = match executor_bgtask::extract_background_options(&mut arguments)
+        {
+            Ok(options) => options,
+            Err(reason) => {
+                publish_presentation_start(scope, &presentation).await;
+                return self
+                    .reject_pre_capture(
+                        scope,
+                        caller,
+                        &presentation,
+                        &id,
+                        &name,
+                        format!("invalid arguments for tool '{name}': {reason}"),
+                        started,
+                        ToolPresentationStatus::Failed,
+                    )
+                    .await;
+            }
+        };
+
+        // Capture the resolved provider with the original assistant call after framework
+        // extraction (and before normalization or hooks) so display rendering and reports use
+        // the original request rather than post-hook arguments.
+        let mut original_request = Some(ToolCallRequest {
+            id: id.clone(),
+            name: name.clone(),
+            arguments: arguments.clone(),
+        });
+        let bind_request = if resolved_owner.is_some() {
+            original_request.clone().expect("original request retained")
+        } else {
+            original_request.take().expect("original request present")
+        };
+        presentation.bind_provider(Arc::clone(&tool), bind_request);
 
         let arguments = match definition.normalize_arguments(arguments) {
             Ok(arguments) => arguments,
@@ -678,7 +789,13 @@ impl ToolRuntimeExecutor {
         let call = ToolCallRequest { id, name, arguments };
         // Custom display hints are consulted only after authorization and argument normalization;
         // rejected calls keep the generic collapsible start snapshot.
-        presentation.configure(tool.presentation(&call));
+        let hints = tool.presentation(&call);
+        let summary_hint = hints
+            .summary
+            .as_deref()
+            .filter(|summary| !summary.trim().is_empty())
+            .map(str::to_string);
+        presentation.configure(hints);
         publish_presentation_start(scope, &presentation).await;
 
         let mut before = ToolExecuteHookPayload {
@@ -740,8 +857,26 @@ impl ToolRuntimeExecutor {
                     .await;
             }
         }
-        let ToolCallRequest { id, name, arguments } = before.call;
+        let ToolCallRequest { id, name, mut arguments } = before.call;
         let arguments = if scope.hooks().has_handlers(&hooks::TOOL_BEFORE_EXECUTE) {
+            match executor_bgtask::extract_background_options(&mut arguments) {
+                Ok(Some(options)) => explicit_background = Some(options),
+                Ok(None) => {}
+                Err(reason) => {
+                    return self
+                        .reject_pre_capture(
+                            scope,
+                            caller,
+                            &presentation,
+                            &id,
+                            &name,
+                            format!("invalid arguments for tool '{name}': {reason}"),
+                            started,
+                            ToolPresentationStatus::Failed,
+                        )
+                        .await;
+                }
+            }
             match definition.normalize_arguments(arguments) {
                 Ok(arguments) => arguments,
                 Err(reason) => {
@@ -763,6 +898,28 @@ impl ToolRuntimeExecutor {
             arguments
         };
         let call = ToolCallRequest { id, name, arguments };
+
+        if resolved_owner.is_none() {
+            if let Some(options) = explicit_background.as_ref() {
+                if executor_bgtask::requests_background(options) {
+                    return self
+                        .reject_pre_capture(
+                            scope,
+                            caller,
+                            &presentation,
+                            &call.id,
+                            &call.name,
+                            format!(
+                                "background task execution is unavailable for tool '{}': no background task owner is registered",
+                                call.name
+                            ),
+                            started,
+                            ToolPresentationStatus::Failed,
+                        )
+                        .await;
+                }
+            }
+        }
 
         let started_event = ToolCallStartedEvent {
             session_id: caller.session_id.clone(),
@@ -855,7 +1012,155 @@ impl ToolRuntimeExecutor {
         }
 
         let subagent_dispatch = self.subagent_tools.dispatch_for(&tool);
+        // Pin the resume launch-kind switches at invocation admission, before any transfer can
+        // move the work future away from this scope; later reloads cannot widen or revoke it.
+        let resume_limits = match &subagent_dispatch {
+            Some(SubagentToolDispatch::ResumeSubagent(_)) => *self
+                .subagent_limits
+                .read()
+                .unwrap_or_else(PoisonError::into_inner),
+            _ => SubagentLimits::default(),
+        };
+
+        if let Some(resolved_owner) = resolved_owner {
+            let original_request = original_request
+                .take()
+                .expect("managed invocation retains the original request");
+            let mut arguments = call.arguments;
+            // Internal context for the resolved bound streaming built-in: keying on the resolved
+            // tool identity (not the mutable post-hook name) keeps the per-call call id available
+            // when a compliant before-execute hook renames the call. The key is still inserted only
+            // after observable events/hooks and before dispatch; the command strips it before
+            // argument parsing.
+            if is_bound_command {
+                arguments.insert(
+                    CALL_ID_ARGUMENT.to_string(),
+                    Value::String(call.id.clone()),
+                );
+            }
+            let options = match explicit_background {
+                Some(options) => options,
+                None => match executor_bgtask::default_background_options(
+                    summary_hint.as_deref(),
+                    &call.name,
+                ) {
+                    Ok(options) => options,
+                    Err(error) => {
+                        return self
+                            .reject_post_capture(
+                                scope,
+                                caller,
+                                &presentation,
+                                &call.id,
+                                &call.name,
+                                error.to_string(),
+                                started,
+                                workspace_policy.max_output_bytes,
+                                ToolPresentationStatus::Failed,
+                            )
+                            .await;
+                    }
+                },
+            };
+            let invocation = BgTaskInvocation::new(
+                original_request,
+                options,
+                bgtask_delays,
+                presentation.clone(),
+                Arc::clone(&tool),
+            );
+            let tracker = resolved_owner.tracker();
+            let handoff_flag = resolved_owner.handoff_flag();
+            let work_meta = Arc::new(Mutex::new(None::<ManagedMeta>));
+            let work_meta_inner = Arc::clone(&work_meta);
+            let work_presentation = presentation.clone();
+            let work_caller = caller.clone();
+            let work_call_id = call.id.clone();
+            let work_tool_name = call.name.clone();
+            let work_tool = Arc::clone(&tool);
+            let max_output_bytes = workspace_policy.max_output_bytes;
+            let factory = move |work_scope: Scope| async move {
+                ToolRuntimeExecutor::run_managed_work(
+                    work_scope,
+                    work_caller,
+                    work_call_id,
+                    work_tool_name,
+                    work_tool,
+                    subagent_dispatch,
+                    arguments,
+                    workspace_policy,
+                    work_presentation,
+                    extra,
+                    work_meta_inner,
+                    handoff_flag,
+                    resume_limits,
+                )
+                .await
+            };
+            return match run_bgtask_factory(&tracker, scope, invocation, factory).await {
+                Ok(result) => {
+                    if resolved_owner.transferred() {
+                        self.publish_completed(
+                            scope,
+                            caller,
+                            &presentation,
+                            result.clone(),
+                            ToolPresentationStatus::Backgrounded,
+                            started,
+                            ToolFeedback::Standard,
+                        )
+                        .await;
+                        (result, ToolPresentationStatus::Backgrounded)
+                    } else {
+                        let meta = work_meta
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .take()
+                            .unwrap_or_else(|| ManagedMeta {
+                                status: if result.is_error {
+                                    ToolPresentationStatus::Failed
+                                } else {
+                                    ToolPresentationStatus::Succeeded
+                                },
+                                feedback: ToolFeedback::Standard,
+                            });
+                        self.publish_completed(
+                            scope,
+                            caller,
+                            &presentation,
+                            result.clone(),
+                            meta.status,
+                            started,
+                            meta.feedback,
+                        )
+                        .await;
+                        (result, meta.status)
+                    }
+                }
+                Err(error) => {
+                    let status = match &error {
+                        CoreError::Cancelled => ToolPresentationStatus::Cancelled,
+                        _ => ToolPresentationStatus::Failed,
+                    };
+                    self.reject_post_capture(
+                        scope,
+                        caller,
+                        &presentation,
+                        &call.id,
+                        &call.name,
+                        error.to_string(),
+                        started,
+                        max_output_bytes,
+                        status,
+                    )
+                    .await
+                }
+            };
+        }
+
         let mut arguments = call.arguments;
+        let mut wait_receipt_guard =
+            WaitReceiptGuard::new(scope, presentation.snapshot().execution_id);
         // Internal context for the resolved bound streaming built-in: keying on the resolved
         // tool identity (not the mutable post-hook name) keeps the per-call call id available
         // when a compliant before-execute hook renames the call. The key is still inserted only
@@ -867,7 +1172,6 @@ impl ToolRuntimeExecutor {
                 Value::String(call.id.clone()),
             );
         }
-
         let policy = &workspace_policy;
         let execution_presentation = presentation.clone();
         let mut preview = PreviewSubscription::new(&presentation);
@@ -894,11 +1198,12 @@ impl ToolRuntimeExecutor {
                         .await
                         .map(ExecutionOutcome::Subagent),
                     Some(SubagentToolDispatch::ResumeSubagent(bridge)) => bridge
-                        .execute_for_runtime_presented(
+                        .execute_for_runtime_presented_with_limits(
                             scope,
                             policy,
                             arguments,
                             execution_presentation,
+                            resume_limits,
                         )
                         .await
                         .map(ExecutionOutcome::Subagent),
@@ -1031,6 +1336,7 @@ impl ToolRuntimeExecutor {
             },
             workspace_policy.max_output_bytes,
         );
+        let authoritative_result = result.clone();
 
         let mut after = ToolResultHookPayload {
             session_id: caller.session_id.clone(),
@@ -1059,6 +1365,14 @@ impl ToolRuntimeExecutor {
                 .await;
         }
 
+        if settle_wait_receipt_after_hooks(
+            scope,
+            &presentation.snapshot().execution_id,
+            &authoritative_result,
+            &after.result,
+        ) {
+            wait_receipt_guard.disarm();
+        }
         // Re-apply the cap so a post-processing hook can never expand output past policy.
         let result = output::cap_result(after.result, workspace_policy.max_output_bytes);
         let status = if result.is_error {
@@ -1078,6 +1392,247 @@ impl ToolRuntimeExecutor {
             .await;
         extra.finalize();
         (result, status)
+    }
+
+    /// Executes one admitted managed invocation inside the moved work future.
+    ///
+    /// Hard call timeout, output caps, result mapping, after/error hooks, preview updates, and
+    /// provider-extra lifecycle all live here so they survive a background transfer. No
+    /// completion event is published here: the caller publishes exactly one completion result on
+    /// the original row (acknowledgement on transfer, real result otherwise).
+    #[allow(clippy::too_many_arguments)]
+    async fn run_managed_work(
+        scope: Scope,
+        caller: CallerContext,
+        call_id: String,
+        tool_name: String,
+        tool: Arc<dyn Tool>,
+        subagent_dispatch: Option<SubagentToolDispatch>,
+        arguments: Map<String, Value>,
+        policy: WorkspacePolicy,
+        presentation: ToolPresentationHandle,
+        mut extra: ExtraWindow,
+        meta: Arc<Mutex<Option<ManagedMeta>>>,
+        handed_off: Arc<AtomicBool>,
+        resume_limits: SubagentLimits,
+    ) -> ToolCallResult {
+        let max_output_bytes = policy.max_output_bytes;
+        let default_timeout_ms = policy.default_timeout_ms;
+        let wait_execution_id = presentation.snapshot().execution_id;
+        let mut wait_receipt_guard =
+            WaitReceiptGuard::new(&scope, wait_execution_id.clone());
+        let mut preview = PreviewSubscription::new(&presentation);
+        let preview_signal = Arc::clone(&preview.signal);
+        let execution_presentation = presentation.clone();
+        let invocation_scope = scope.clone();
+        let executed = {
+            let invocation = async move {
+                match subagent_dispatch {
+                    Some(SubagentToolDispatch::SpawnSubagent(bridge)) => bridge
+                        .execute_for_runtime_presented(
+                            &invocation_scope,
+                            &policy,
+                            arguments,
+                            execution_presentation,
+                        )
+                        .await
+                        .map(ExecutionOutcome::Subagent),
+                    Some(SubagentToolDispatch::SpawnCustomSubagent(bridge)) => bridge
+                        .execute_for_runtime_presented(
+                            &invocation_scope,
+                            &policy,
+                            arguments,
+                            execution_presentation,
+                        )
+                        .await
+                        .map(ExecutionOutcome::Subagent),
+                    Some(SubagentToolDispatch::ResumeSubagent(bridge)) => bridge
+                        .execute_for_runtime_presented_with_limits(
+                            &invocation_scope,
+                            &policy,
+                            arguments,
+                            execution_presentation,
+                            resume_limits,
+                        )
+                        .await
+                        .map(ExecutionOutcome::Subagent),
+                    None => tool
+                        .execute_presented(
+                            &invocation_scope,
+                            &policy,
+                            arguments,
+                            execution_presentation,
+                        )
+                        .await
+                        .map(ExecutionOutcome::Output),
+                }
+            };
+            let timed =
+                tokio::time::timeout(Duration::from_millis(default_timeout_ms), invocation);
+            pin_mut!(timed);
+            let cancelled = scope.cancellation().cancelled();
+            pin_mut!(cancelled);
+            loop {
+                let race = {
+                    let notified = preview_signal.notified();
+                    pin_mut!(notified);
+                    poll_fn(|cx| {
+                        if cancelled.as_mut().poll(cx).is_ready() {
+                            return Poll::Ready(ExecutionRace::Cancelled);
+                        }
+                        if let Poll::Ready(outcome) = timed.as_mut().poll(cx) {
+                            return Poll::Ready(ExecutionRace::Timed(outcome));
+                        }
+                        if notified.as_mut().poll(cx).is_ready() {
+                            return Poll::Ready(ExecutionRace::Preview);
+                        }
+                        Poll::Pending
+                    })
+                    .await
+                };
+                match race {
+                    ExecutionRace::Preview => {
+                        if !handed_off.load(Ordering::SeqCst) {
+                            preview.publish_if_changed(&scope).await;
+                        }
+                    }
+                    ExecutionRace::Cancelled => {
+                        extra.discard();
+                        preview.close();
+                        break Err(CoreError::Cancelled);
+                    }
+                    ExecutionRace::Timed(Ok(result)) => {
+                        extra.close();
+                        preview.close();
+                        break result;
+                    }
+                    ExecutionRace::Timed(Err(_elapsed)) => {
+                        extra.discard();
+                        preview.close();
+                        break Err(CoreError::Timeout {
+                            operation: format!("tool '{}'", tool_name),
+                            timeout_ms: default_timeout_ms,
+                        })
+                    }
+                }
+            }
+        };
+        let abandoned = matches!(
+            &executed,
+            Err(CoreError::Cancelled | CoreError::Timeout { .. })
+        );
+        if !handed_off.load(Ordering::SeqCst) {
+            if !abandoned {
+                preview.publish_pending(&scope).await;
+            }
+            preview.publish_if_changed(&scope).await;
+        }
+        preview.finish();
+
+        let (result, status, feedback) = match executed {
+            Ok(ExecutionOutcome::Output(output))
+            | Ok(ExecutionOutcome::Subagent(SubagentToolOutcome::Output(output))) => {
+                let result = output::cap_result(
+                    ToolCallResult {
+                        call_id: call_id.clone(),
+                        name: tool_name.clone(),
+                        output,
+                        is_error: false,
+                        truncated: false,
+                    },
+                    max_output_bytes,
+                );
+                let authoritative_result = result.clone();
+                let mut after = ToolResultHookPayload {
+                    session_id: caller.session_id.clone(),
+                    agent_id: caller.agent_id.clone(),
+                    turn_id: caller.turn_id.clone(),
+                    result,
+                };
+                if let Err(error) = scope
+                    .hooks()
+                    .trigger(&hooks::TOOL_AFTER_EXECUTE, &scope, &mut after)
+                    .await
+                {
+                    release_bgtask_wait_receipt(&scope, &wait_execution_id);
+                    extra.discard();
+                    let message = format!("tool.after_execute hook failed: {error}");
+                    let (message, truncated) = output::truncate(message, max_output_bytes);
+                    trigger_tool_error(&scope, &caller, &call_id, &tool_name, &message).await;
+                    let result = ToolCallResult {
+                        call_id,
+                        name: tool_name,
+                        output: message,
+                        is_error: true,
+                        truncated,
+                    };
+                    (
+                        result,
+                        ToolPresentationStatus::Failed,
+                        ToolFeedback::Standard,
+                    )
+                } else {
+                    if settle_wait_receipt_after_hooks(
+                        &scope,
+                        &wait_execution_id,
+                        &authoritative_result,
+                        &after.result,
+                    ) {
+                        wait_receipt_guard.disarm();
+                    }
+                    // Re-apply the cap so a post-processing hook can never expand output.
+                    let result = output::cap_result(after.result, max_output_bytes);
+                    let status = if result.is_error {
+                        ToolPresentationStatus::Failed
+                    } else {
+                        ToolPresentationStatus::Succeeded
+                    };
+                    extra.finalize();
+                    (result, status, ToolFeedback::Standard)
+                }
+            }
+            Ok(ExecutionOutcome::Subagent(SubagentToolOutcome::ChildFailure {
+                body,
+                feedback,
+                ..
+            })) => {
+                release_bgtask_wait_receipt(&scope, &wait_execution_id);
+                extra.discard();
+                let (message, truncated) = output::truncate(body, max_output_bytes);
+                trigger_tool_error(&scope, &caller, &call_id, &tool_name, &message).await;
+                let result = ToolCallResult {
+                    call_id,
+                    name: tool_name,
+                    output: message,
+                    is_error: true,
+                    truncated,
+                };
+                (result, ToolPresentationStatus::Failed, feedback)
+            }
+            Err(error) => {
+                release_bgtask_wait_receipt(&scope, &wait_execution_id);
+                if matches!(&error, CoreError::Cancelled | CoreError::Timeout { .. }) {
+                    extra.discard();
+                }
+                let status = match &error {
+                    CoreError::Cancelled => ToolPresentationStatus::Cancelled,
+                    _ => ToolPresentationStatus::Failed,
+                };
+                let (message, truncated) = output::truncate(error.to_string(), max_output_bytes);
+                trigger_tool_error(&scope, &caller, &call_id, &tool_name, &message).await;
+                let result = ToolCallResult {
+                    call_id,
+                    name: tool_name,
+                    output: message,
+                    is_error: true,
+                    truncated,
+                };
+                extra.finalize();
+                (result, status, ToolFeedback::Standard)
+            }
+        };
+        *meta.lock().unwrap_or_else(PoisonError::into_inner) = Some(ManagedMeta { status, feedback });
+        result
     }
 
     /// Rejects a failure before the call's `WorkspacePolicy` has been captured.
@@ -1193,13 +1748,14 @@ impl ToolRuntimeExecutor {
         feedback: ToolFeedback,
         status: ToolPresentationStatus,
     ) -> (ToolCallResult, ToolPresentationStatus) {
+        release_bgtask_wait_receipt(scope, &presentation.snapshot().execution_id);
         // TOOL-API-04 / TOOL-ACC-04: error results are tool output too. Apply the effective
         // output cap and report truncation accurately instead of letting an error bypass it.
         let (message, truncated) = match max_output_bytes {
             Some(max_output_bytes) => output::truncate(message, max_output_bytes),
             None => (message, false),
         };
-        self.trigger_error(scope, caller, call_id, tool_name, &message)
+        trigger_tool_error(scope, caller, call_id, tool_name, &message)
             .await;
         let result = ToolCallResult {
             call_id: call_id.to_string(),
@@ -1219,31 +1775,6 @@ impl ToolRuntimeExecutor {
         )
         .await;
         (result, status)
-    }
-
-    async fn trigger_error(
-        &self,
-        scope: &Scope,
-        caller: &CallerContext,
-        call_id: &str,
-        tool_name: &str,
-        message: &str,
-    ) {
-        let mut payload = ToolErrorHookPayload {
-            session_id: caller.session_id.clone(),
-            agent_id: caller.agent_id.clone(),
-            turn_id: caller.turn_id.clone(),
-            call_id: call_id.to_string(),
-            tool_name: tool_name.to_string(),
-            error: message.to_string(),
-        };
-        if let Err(error) = scope
-            .hooks()
-            .trigger(&hooks::TOOL_ON_ERROR, scope, &mut payload)
-            .await
-        {
-            tracing::warn!(call_id, %error, "tool.on_error hook chain failed");
-        }
     }
 
     async fn publish_completed(
@@ -1315,5 +1846,29 @@ impl ToolRuntimeExecutor {
         {
             tracing::warn!(topic = topic.name(), %error, "failed to publish tool runtime event");
         }
+    }
+}
+
+async fn trigger_tool_error(
+    scope: &Scope,
+    caller: &CallerContext,
+    call_id: &str,
+    tool_name: &str,
+    message: &str,
+) {
+    let mut payload = ToolErrorHookPayload {
+        session_id: caller.session_id.clone(),
+        agent_id: caller.agent_id.clone(),
+        turn_id: caller.turn_id.clone(),
+        call_id: call_id.to_string(),
+        tool_name: tool_name.to_string(),
+        error: message.to_string(),
+    };
+    if let Err(error) = scope
+        .hooks()
+        .trigger(&hooks::TOOL_ON_ERROR, scope, &mut payload)
+        .await
+    {
+        tracing::warn!(call_id, %error, "tool.on_error hook chain failed");
     }
 }

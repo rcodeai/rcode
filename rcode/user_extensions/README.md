@@ -117,6 +117,8 @@ Optionally override `Tool::render_result` to return deterministic display-only M
 
 Use `ToolPresentationHandle::submit_extra` to supply one provider display object per invocation, at most 16 KiB as compact JSON; duplicate, late, or oversized submissions are rejected. Only a confirmed result retains it, stored under `DialogMessage.extra.tool_presentation.provider_extra` and excluded from model input, hooks, raw events, DTOs, token accounting, fingerprints, and cache identity. Return a stable `Tool::display_id` so replay can verify the provider before passing saved extra; unmatched or unknown cases produce no frame. See the [provider guide](../../docs/developer/extensions.md#tool-presentation-providers) and [CLI renderer rules](../../docs/configuration/frontend-cli.md#tool-presentation).
 
+Every exposed tool, including user extensions, receives the reserved optional `bgtask` object in its provider schema. A definition must not declare or require `bgtask`, and executable raw schemas must be provably safe to extend with it; the framework argument is stripped before original validation and execution. Background task report results use the same display callback rules as ordinary results.
+
 ### Provider Ownership
 
 `ProviderRegistry` is one root-scoped service; extensions must reuse it and child scopes must not create or shadow it. Declare each plugin ID exactly once during `init`, before the root config store freezes. The declaration returns a `PluginProviderOwner` limited to that exact ID:

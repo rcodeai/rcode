@@ -168,6 +168,8 @@ This read-only output is not appended to the parent conversation or sent as mode
 
 Tool calls in the focused session's root transcript render from display-only `ToolPresentation` snapshots (`PROTO-API-13`, `CLI-API-10`), both live and when a stored session is reopened. Each execution has a stable `execution_id`; updates replace one TUI row or block in place, stale or duplicate revisions are ignored, and a terminal snapshot seals it. Presentation never changes execution, model-facing results, hooks, or feedback.
 
+Backgrounded tool calls settle their original row as a `backgrounded` acknowledgement without final content or callback. The terminal report renders separately as its own tool block using the same callback and display metadata rules, and replay shows it once without a duplicate `[system]` row. Authorized child inspection also includes a child's terminal background reports.
+
 Raw canonical tool output is never inserted into the transcript by a presentation mode. It remains available only through explicit detail (`/tools <execution_id>` or daemon `session.tools.view`). Visible content comes from a live provider preview and an optional final Markdown frame.
 
 The display modes are:
@@ -177,7 +179,7 @@ The display modes are:
 - `stream`: intended for live updates; a provider preview (bounded to 4096 UTF-8 bytes) replaces prior content while running, and the final result is optional Markdown below the tool.
 - `reference`: links to typed child detail without repeating any bridge body. A running reference may carry one latest visible child preview; child detail resolves only through `/subagent`, and a missing detail remains explicitly unavailable. A failed reference still shows its bounded failure reason even when no child link was established.
 
-Statuses are `running`, `succeeded`, `failed`, `cancelled`, and `outcome_unknown`. `outcome_unknown` is a display-only terminal state for interrupted work whose outcome was not observed; it does not create a raw completion event or metric.
+Statuses are `running`, `succeeded`, `failed`, `cancelled`, `outcome_unknown`, and `backgrounded`. `outcome_unknown` is a display-only terminal state for interrupted work whose outcome was not observed; it does not create a raw completion event or metric. `backgrounded` is the terminal acknowledgement for an invocation transferred to background execution.
 
 Confirmed failures with a matching error result show a bounded, terminal-safe single-line reason in the summary in every mode, including `reference` and failed references that never established a child link. It appears once in the terminal header or Plain summary even when previews are collapsed or the start was missed; cancellation, unknown outcomes, and missing results do not invent reasons. The full stored error remains in explicit detail and is not duplicated in notifications.
 
@@ -207,13 +209,13 @@ A running child reference's preview uses only one latest visible activity from t
 
 Previews and framed results honor `show_tool_output` and thinking visibility. `show_tool_output = false` hides live previews and framed results in live and replayed transcripts while keeping concise headers and summaries; explicit `/tools` and `/subagent` inspection remains available.
 
-Plain prints at most one start and one terminal summary per execution. Failed calls show the confirmed failure reason once in that summary, while failed `collapsible` bodies require explicit inspection.
+Plain prints at most one start and one terminal summary per execution. Failed calls show the confirmed failure reason once in that summary, while failed `collapsible` bodies require explicit inspection. A transferred call prints its acknowledgement as `backgrounded` and its terminal report as a separate execution.
 
 In the TUI `/tools` result popup, `Tab`/`Shift+Tab` selects list entries and `Enter` inspects; in detail, `Space` toggles expansion, `Left` collapses, and `Right` expands. When child references exist, `Tab`/`Shift+Tab` selects a child and `Enter` follows it; otherwise `Enter` toggles expansion.
 
 `Up`/`Down`, `PageUp`/`PageDown`, `Home`, and `End` scroll the popup, and `Esc` closes it. These actions remain local, do not submit input or change focus, and do not infer tool policy from a tool name.
 
-`/tools` lists the focused session's root tool executions in invocation order, including current live work and settled history. `/tools <execution_id>` shows one private detail, including its canonical `content` body when present and the full stored error for a confirmed failure. In Plain mode the result is one-shot text; in the TUI it is shown locally in the result popup.
+`/tools` lists the focused session's root tool executions in invocation order, including current live work, settled history, and independent terminal background reports. `/tools <execution_id>` shows one private detail, including its canonical `content` body when present and the full stored error for a confirmed failure. In Plain mode the result is one-shot text; in the TUI it is shown locally in the result popup.
 
 TUI `/tools ` completion offers the focused session's execution IDs with short-ID/title labels and status, mode, and optional-summary descriptions. `Tab` inserts the full exact ID.
 
@@ -483,6 +485,8 @@ Text is one shell-like token: quote whitespace. Use `user` or `system` explicitl
 Each live execution owns two independent FIFO queues, system before user, claimed together after the model response and all ordered tools settle, even after a final answer. Deadlines interrupt only the current iteration after retained work settles. Pending entries are process-local and never checkpointed; closure fails undelivered entries explicitly. See [agent runtime](/configuration/agent-runtime#turn-injection-queue) for ordering, timeouts, scope, and provider projection.
 
 The TUI pins the latest three pending root user entries and total count to the bottom of the message area without moving the scroll anchor. Pending entries are not echoed as committed messages; committed root user input appears once. With an empty draft, `Ctrl+P` restores the latest pending root user entry into the editor; a non-empty draft is not overwritten.
+
+Durable background task reports are not pending injections and are never listed, popped, or removed by `/inject`.
 
 ## Interrupts and shutdown
 

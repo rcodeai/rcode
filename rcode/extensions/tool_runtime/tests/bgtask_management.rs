@@ -1,0 +1,884 @@
+//! `TOOL-API-01` / `TOOL-API-04`: reserved background-task management built-ins, missing-owner
+//! behavior, human-readable definitions/output, wait request construction, allowlists, and real
+//! `Engine` lifecycle registration.
+//!
+//! CTR-INV-07: isolated scopes, mock owner, unique temp dirs, and deterministic outcomes.
+
+mod common;
+
+use async_trait::async_trait;
+use common::{
+    call, caller, caller_with_allowed, config_document, execute, init, init_only, post_init,
+    section, section_with, EchoTool,
+};
+use rcode_core::{
+    BoxFuture, CheckpointBackend, CheckpointParticipation, CoreError, CoreResult, EngineBuilder,
+    HookOutcome, InMemoryCheckpointBackend, Scope,
+};
+use rcode_protocol::{
+    hooks, AgentId, BgTaskAdmission, BgTaskAck, BgTaskDelay, BgTaskId, BgTaskInvocation,
+    BgTaskOrigin, BgTaskOwner, BgTaskPolicy, BgTaskSnapshot, BgTaskStatus, BgTaskStopOutcome,
+    BgTaskSummary, BgTaskWaitMode, BgTaskWaitOutcome, BgTaskWaitReceipt, BgTaskWaitRequest,
+    BgTaskWork, SessionId, ToolCallResult, ToolRegistry, ToolResultHookPayload, TurnId,
+    publish_bgtask_wait_receipt,
+};
+use serde_json::json;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tempfile::TempDir;
+
+const MANAGEMENT_TOOLS: [&str; 4] = [
+    "bgtask_get",
+    "bgtask_list",
+    "bgtask_stop",
+    "bgtask_wait",
+];
+
+fn workspace(temp: &TempDir) -> std::path::PathBuf {
+    let path = temp.path().join("workspace");
+    std::fs::create_dir(&path).expect("workspace dir");
+    path
+}
+
+fn origin_for(task_id: &str) -> BgTaskOrigin {
+    BgTaskOrigin {
+        session_id: SessionId::new("session-1"),
+        agent_id: AgentId::new("agent-1"),
+        turn_id: TurnId::new("turn-1"),
+        execution_id: format!("execution-{task_id}"),
+        call_id: format!("call-{task_id}"),
+        tool_name: "execute_command".to_string(),
+        is_root: true,
+        parent_execution_id: None,
+    }
+}
+
+fn summary(
+    task_id: &str,
+    description: &str,
+    policy: BgTaskPolicy,
+    status: BgTaskStatus,
+    started_at_ms: u64,
+    finished_at_ms: Option<u64>,
+) -> BgTaskSummary {
+    BgTaskSummary {
+        task_id: BgTaskId::new(task_id),
+        description: description.to_string(),
+        policy,
+        status,
+        origin: origin_for(task_id),
+        started_at_ms,
+        finished_at_ms,
+    }
+}
+
+fn snapshot(
+    task_id: &str,
+    description: &str,
+    policy: BgTaskPolicy,
+    status: BgTaskStatus,
+    started_at_ms: u64,
+    finished_at_ms: Option<u64>,
+    result: Option<(&str, bool, bool)>,
+) -> BgTaskSnapshot {
+    BgTaskSnapshot {
+        task_id: BgTaskId::new(task_id),
+        description: description.to_string(),
+        policy,
+        status,
+        origin: origin_for(task_id),
+        started_at_ms,
+        finished_at_ms,
+        result: result.map(|(output, is_error, truncated)| ToolCallResult {
+            call_id: format!("call-{task_id}"),
+            name: "execute_command".to_string(),
+            output: output.to_string(),
+            is_error,
+            truncated,
+        }),
+    }
+}
+
+#[derive(Default)]
+struct WaitReceiptObservations {
+    released: AtomicUsize,
+    committed: AtomicUsize,
+}
+
+#[derive(Default)]
+struct MockState {
+    summaries: Vec<BgTaskSummary>,
+    snapshots: HashMap<String, BgTaskSnapshot>,
+    wait_outcome: Option<BgTaskWaitOutcome>,
+    wait_receipt_observations: Option<Arc<WaitReceiptObservations>>,
+    list_calls: usize,
+    get_ids: Vec<String>,
+    stop_ids: Vec<String>,
+    wait_requests: Vec<BgTaskWaitRequest>,
+    admitted: Vec<BgTaskId>,
+    abandoned: Vec<BgTaskId>,
+    next_pending: u64,
+}
+
+struct ManagementOwner {
+    state: Mutex<MockState>,
+}
+
+impl ManagementOwner {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(MockState::default()),
+        }
+    }
+
+    fn set_summaries(&self, summaries: Vec<BgTaskSummary>) {
+        self.state.lock().unwrap().summaries = summaries;
+    }
+
+    fn insert_snapshot(&self, snapshot: BgTaskSnapshot) {
+        self.state
+            .lock()
+            .unwrap()
+            .snapshots
+            .insert(snapshot.task_id.as_str().to_string(), snapshot);
+    }
+
+    fn set_wait_outcome(&self, outcome: BgTaskWaitOutcome) {
+        self.state.lock().unwrap().wait_outcome = Some(outcome);
+    }
+
+    fn enable_wait_receipts(&self) -> Arc<WaitReceiptObservations> {
+        let observations = Arc::new(WaitReceiptObservations::default());
+        self.state.lock().unwrap().wait_receipt_observations = Some(Arc::clone(&observations));
+        observations
+    }
+
+    fn list_calls(&self) -> usize {
+        self.state.lock().unwrap().list_calls
+    }
+
+    fn get_ids(&self) -> Vec<String> {
+        self.state.lock().unwrap().get_ids.clone()
+    }
+
+    fn stop_ids(&self) -> Vec<String> {
+        self.state.lock().unwrap().stop_ids.clone()
+    }
+
+    fn wait_requests(&self) -> Vec<BgTaskWaitRequest> {
+        self.state.lock().unwrap().wait_requests.clone()
+    }
+
+    fn admitted_count(&self) -> usize {
+        self.state.lock().unwrap().admitted.len()
+    }
+
+    fn abandoned_count(&self) -> usize {
+        self.state.lock().unwrap().abandoned.len()
+    }
+}
+
+#[async_trait]
+impl BgTaskOwner for ManagementOwner {
+    fn delay(&self, _duration: Duration) -> BgTaskDelay {
+        Box::pin(std::future::pending::<()>())
+    }
+
+    fn admit(
+        &self,
+        caller_scope: &Scope,
+        invocation: &BgTaskInvocation,
+    ) -> CoreResult<BgTaskAdmission> {
+        let origin = invocation.origin()?;
+        let mut state = self.state.lock().unwrap();
+        state.next_pending += 1;
+        let task_id = BgTaskId::new(format!("pending-{}", state.next_pending));
+        state.admitted.push(task_id.clone());
+        let scope = caller_scope.fork();
+        Ok(BgTaskAdmission::new(task_id, origin, scope))
+    }
+
+    fn abandon_pending(&self, admission: &BgTaskAdmission) {
+        self.state
+            .lock()
+            .unwrap()
+            .abandoned
+            .push(admission.task_id.clone());
+    }
+
+    fn transfer(
+        &self,
+        _admission: BgTaskAdmission,
+        _invocation: BgTaskInvocation,
+        _work: BgTaskWork,
+    ) -> CoreResult<BgTaskAck> {
+        Err(CoreError::External {
+            extension: "test-bgtask-management".to_string(),
+            message: "unexpected transfer".to_string(),
+        })
+    }
+
+    async fn state(
+        &self,
+        _caller_scope: &Scope,
+        task_id: &BgTaskId,
+    ) -> CoreResult<Option<BgTaskStatus>> {
+        Ok(self
+            .state
+            .lock()
+            .unwrap()
+            .snapshots
+            .get(task_id.as_str())
+            .map(|snapshot| snapshot.status))
+    }
+
+    async fn list(&self, _caller_scope: &Scope) -> CoreResult<Vec<BgTaskSummary>> {
+        let mut state = self.state.lock().unwrap();
+        state.list_calls += 1;
+        Ok(state.summaries.clone())
+    }
+
+    async fn get(
+        &self,
+        _caller_scope: &Scope,
+        task_id: &BgTaskId,
+    ) -> CoreResult<Option<BgTaskSnapshot>> {
+        let mut state = self.state.lock().unwrap();
+        state.get_ids.push(task_id.as_str().to_string());
+        Ok(state.snapshots.get(task_id.as_str()).cloned())
+    }
+
+    async fn stop(
+        &self,
+        _caller_scope: &Scope,
+        task_id: &BgTaskId,
+    ) -> CoreResult<Option<BgTaskStopOutcome>> {
+        let mut state = self.state.lock().unwrap();
+        state.stop_ids.push(task_id.as_str().to_string());
+        let Some(snapshot) = state.snapshots.get(task_id.as_str()).cloned() else {
+            return Ok(None);
+        };
+        let cancellation_requested = !snapshot.status.is_terminal();
+        Ok(Some(BgTaskStopOutcome {
+            snapshot,
+            cancellation_requested,
+        }))
+    }
+
+    async fn wait(
+        &self,
+        caller_scope: &Scope,
+        request: BgTaskWaitRequest,
+    ) -> CoreResult<BgTaskWaitOutcome> {
+        let (outcome, observations) = {
+            let mut state = self.state.lock().unwrap();
+            state.wait_requests.push(request);
+            (
+                state.wait_outcome.clone().unwrap_or(BgTaskWaitOutcome {
+                    matched: false,
+                    timed_out: false,
+                    tasks: Vec::new(),
+                }),
+                state.wait_receipt_observations.clone(),
+            )
+        };
+        if let Some(observations) = observations {
+            let receipt = BgTaskWaitReceipt::new(move |committed| {
+                if committed {
+                    observations.committed.fetch_add(1, Ordering::SeqCst);
+                } else {
+                    observations.released.fetch_add(1, Ordering::SeqCst);
+                }
+            });
+            publish_bgtask_wait_receipt(caller_scope, receipt);
+        }
+        Ok(outcome)
+    }
+}
+
+fn install_owner(scope: &Scope, owner: &Arc<ManagementOwner>) {
+    let service: Arc<dyn BgTaskOwner> = owner.clone();
+    scope
+        .register_service::<dyn BgTaskOwner>(service)
+        .expect("background task owner service");
+}
+
+fn reject_wait_after_execute<'a>(
+    _scope: &'a Scope,
+    _payload: &'a mut ToolResultHookPayload,
+) -> BoxFuture<'a, CoreResult<HookOutcome>> {
+    Box::pin(async move { Err(CoreError::Config("reject wait output".to_string())) })
+}
+
+fn rewrite_wait_after_execute<'a>(
+    _scope: &'a Scope,
+    payload: &'a mut ToolResultHookPayload,
+) -> BoxFuture<'a, CoreResult<HookOutcome>> {
+    Box::pin(async move {
+        payload.result.output.push_str(":rewritten");
+        Ok(HookOutcome::Continue)
+    })
+}
+
+#[tokio::test]
+async fn management_tools_are_reserved_at_init_and_registered_at_post_init() {
+    let temp = TempDir::new().expect("temp dir");
+    let workspace = workspace(&temp);
+    let root = Scope::new_root(config_document(section_with(
+        &workspace,
+        json!({
+            "enable_builtin_fs": false,
+            "enable_builtin_command": false,
+            "enable_builtin_subagent_tool": false,
+            "enable_custom_subagent": false
+        }),
+    )));
+    let extension = init_only(&root).await;
+    let registry = root
+        .require_service::<ToolRegistry>()
+        .expect("tool registry service");
+
+    assert!(registry.list().is_empty());
+    for name in MANAGEMENT_TOOLS {
+        assert!(registry.is_reserved(name), "{name} must be reserved during init");
+        assert!(!registry.is_registered(name), "{name} must not be bound during init");
+        assert!(registry.get(name).is_none());
+    }
+
+    post_init(&extension, &root).await;
+    assert_eq!(
+        registry.list(),
+        MANAGEMENT_TOOLS.iter().map(|name| (*name).to_string()).collect::<Vec<_>>(),
+        "management tools are bound unconditionally even when configurable groups are disabled"
+    );
+    for name in MANAGEMENT_TOOLS {
+        assert!(registry.is_reserved(name));
+        assert!(registry.is_registered(name));
+        assert!(registry.get(name).is_some(), "{name} must be visible");
+    }
+    let list = registry.get("bgtask_list").expect("bgtask_list").definition();
+    assert!(list.parameters.is_empty());
+    assert!(list.description.contains("background tasks"));
+    assert!(list.description.contains("task ID"));
+    let get = registry.get("bgtask_get").expect("bgtask_get").definition();
+    assert!(get.description.contains("status"));
+    assert!(get.description.contains("result"));
+    let id_parameter = get
+        .parameters
+        .iter()
+        .find(|parameter| parameter.name == "id")
+        .expect("get id parameter");
+    assert!(id_parameter.required);
+    assert!(id_parameter.description.contains("Exact background task ID"));
+    let stop = registry.get("bgtask_stop").expect("bgtask_stop").definition();
+    assert!(stop.description.contains("cancellation"));
+    let wait = registry.get("bgtask_wait").expect("bgtask_wait").definition();
+    assert!(wait.description.contains("Wait for one or more background tasks"));
+    let wait_schema = wait.raw_json_schema.as_ref().expect("wait raw schema");
+    assert_eq!(wait_schema["properties"]["mode"]["enum"], json!(["any", "all"]));
+    assert_eq!(wait_schema["properties"]["mode"]["default"], json!("any"));
+    assert_eq!(wait_schema["properties"]["timeout_ms"]["minimum"], json!(0));
+    assert_eq!(wait_schema["properties"]["ids"]["type"], json!("array"));
+    assert_eq!(wait_schema["properties"]["id"]["type"], json!("string"));
+    assert!(wait_schema["properties"]["timeout_ms"]["description"]
+        .as_str()
+        .expect("timeout description")
+        .contains("milliseconds"));
+
+    // Reserved management names keep ordinary collision rejection.
+    assert!(registry.register(Arc::new(EchoTool::new("bgtask_list"))).is_err());
+    assert!(registry.reserve("bgtask_wait").is_err());
+
+    // Missing owner is an ordinary tool error from every management tool.
+    let caller = caller(&root);
+    let results = execute(
+        &caller,
+        vec![
+            call("list", "bgtask_list", json!({})),
+            call("get", "bgtask_get", json!({"id": "task-1"})),
+            call("stop", "bgtask_stop", json!({"id": "task-1"})),
+            call("wait", "bgtask_wait", json!({})),
+        ],
+    )
+    .await;
+    for result in &results {
+        assert!(result.is_error, "{}", result.output);
+        assert!(
+            result.output.contains("background task service is unavailable"),
+            "{}",
+            result.output
+        );
+    }
+}
+
+#[tokio::test]
+async fn management_list_get_and_stop_format_human_readable_results() {
+    let temp = TempDir::new().expect("temp dir");
+    let workspace = workspace(&temp);
+    let root = Scope::new_root(config_document(section(&workspace)));
+    let _extension = init(&root).await;
+    let mock = Arc::new(ManagementOwner::new());
+    install_owner(&root, &mock);
+    let caller = caller(&root);
+
+    let empty = execute(&caller, vec![call("empty", "bgtask_list", json!({}))]).await;
+    assert!(!empty[0].is_error, "{}", empty[0].output);
+    assert_eq!(empty[0].output, "No background tasks.");
+
+    mock.set_summaries(vec![
+        summary(
+            "task-running",
+            "compile crate",
+            BgTaskPolicy::OnFailure,
+            BgTaskStatus::Running,
+            1_000,
+            None,
+        ),
+        summary(
+            "task-done",
+            "run tests",
+            BgTaskPolicy::Never,
+            BgTaskStatus::Succeeded,
+            2_000,
+            Some(2_200),
+        ),
+    ]);
+    mock.insert_snapshot(snapshot(
+        "task-running",
+        "compile crate",
+        BgTaskPolicy::OnFailure,
+        BgTaskStatus::Running,
+        1_000,
+        None,
+        None,
+    ));
+    mock.insert_snapshot(snapshot(
+        "task-done",
+        "run tests",
+        BgTaskPolicy::Never,
+        BgTaskStatus::Succeeded,
+        2_000,
+        Some(2_200),
+        Some(("all tests passed", false, false)),
+    ));
+
+    let results = execute(
+        &caller,
+        vec![
+            call("list", "bgtask_list", json!({})),
+            call("get-done", "bgtask_get", json!({"id": "task-done"})),
+            call("get-running", "bgtask_get", json!({"id": "task-running"})),
+            call("get-missing", "bgtask_get", json!({"id": "missing"})),
+            call("stop-running", "bgtask_stop", json!({"id": "task-running"})),
+            call("stop-done", "bgtask_stop", json!({"id": "task-done"})),
+            call("stop-missing", "bgtask_stop", json!({"id": "missing"})),
+        ],
+    )
+    .await;
+
+    assert!(!results[0].is_error, "{}", results[0].output);
+    assert!(results[0].output.contains("Background tasks: 2"));
+    assert!(results[0].output.contains("- task-running: running - compile crate"));
+    assert!(results[0].output.contains("policy: on failure"));
+    assert!(results[0].output.contains("started_at_ms: 1000"));
+    assert!(results[0].output.contains("- task-done: succeeded - run tests"));
+    assert!(results[0].output.contains("policy: never"));
+    assert!(results[0].output.contains("finished_at_ms: 2200"));
+
+    assert!(!results[1].is_error, "{}", results[1].output);
+    assert!(results[1].output.contains("task: task-done"));
+    assert!(results[1].output.contains("status: succeeded"));
+    assert!(results[1].output.contains("description: run tests"));
+    assert!(results[1].output.contains("policy: never"));
+    assert!(results[1].output.contains("started_at_ms: 2000"));
+    assert!(results[1].output.contains("finished_at_ms: 2200"));
+    assert!(results[1].output.contains("result_is_error: false"));
+    assert!(results[1].output.contains("result_truncated: false"));
+    assert!(results[1].output.contains("all tests passed"));
+
+    assert!(!results[2].is_error, "{}", results[2].output);
+    assert!(results[2].output.contains("status: running"));
+    assert!(results[2].output.contains("result: unavailable"));
+
+    assert!(results[3].is_error);
+    assert!(results[3].output.contains("no background task with id 'missing'"));
+
+    assert!(!results[4].is_error, "{}", results[4].output);
+    assert!(results[4].output.contains("cancellation_requested: true"));
+    assert!(results[4].output.contains("task: task-running"));
+    assert!(results[4].output.contains("status: running"));
+
+    assert!(!results[5].is_error, "{}", results[5].output);
+    assert!(results[5].output.contains("cancellation_requested: false"));
+    assert!(results[5].output.contains("all tests passed"));
+
+    assert!(results[6].is_error);
+    assert!(results[6].output.contains("no background task with id 'missing'"));
+
+    assert_eq!(mock.list_calls(), 2);
+    let mut get_ids = mock.get_ids();
+    get_ids.sort();
+    assert_eq!(
+        get_ids,
+        vec!["missing".to_string(), "task-done".to_string(), "task-running".to_string()]
+    );
+    let mut stop_ids = mock.stop_ids();
+    stop_ids.sort();
+    assert_eq!(
+        stop_ids,
+        vec!["missing".to_string(), "task-done".to_string(), "task-running".to_string()]
+    );
+    // Management calls are ordinary background-capable tool invocations when an owner exists.
+    assert_eq!(mock.admitted_count(), 8);
+    assert_eq!(mock.abandoned_count(), 8);
+}
+
+#[tokio::test]
+async fn management_wait_builds_requests_and_formats_outcomes() {
+    let temp = TempDir::new().expect("temp dir");
+    let workspace = workspace(&temp);
+    let root = Scope::new_root(config_document(section(&workspace)));
+    let _extension = init(&root).await;
+    let mock = Arc::new(ManagementOwner::new());
+    install_owner(&root, &mock);
+    let caller = caller(&root);
+
+    mock.set_wait_outcome(BgTaskWaitOutcome {
+        matched: true,
+        timed_out: false,
+        tasks: vec![
+            snapshot(
+                "one",
+                "first task",
+                BgTaskPolicy::Always,
+                BgTaskStatus::Running,
+                10,
+                None,
+                None,
+            ),
+            snapshot(
+                "two",
+                "second task",
+                BgTaskPolicy::Always,
+                BgTaskStatus::Succeeded,
+                20,
+                Some(30),
+                Some(("second result", false, false)),
+            ),
+        ],
+    });
+
+    let all = execute(&caller, vec![call("all", "bgtask_wait", json!({}))]).await;
+    assert!(!all[0].is_error, "{}", all[0].output);
+    assert!(all[0].output.contains("matched: true"));
+    assert!(all[0].output.contains("timed_out: false"));
+    assert!(all[0].output.contains("tasks: 2"));
+    assert!(all[0].output.contains("task: one"));
+    assert!(all[0].output.contains("task: two"));
+    assert!(all[0].output.contains("second result"));
+    assert_eq!(
+        mock.wait_requests().last().cloned().expect("all wait request"),
+        BgTaskWaitRequest {
+            ids: None,
+            mode: BgTaskWaitMode::Any,
+            timeout_ms: None,
+        }
+    );
+
+    let single = execute(
+        &caller,
+        vec![call("single", "bgtask_wait", json!({"id": "one"}))],
+    )
+    .await;
+    assert!(!single[0].is_error, "{}", single[0].output);
+    assert_eq!(
+        mock.wait_requests().last().cloned().expect("single wait request"),
+        BgTaskWaitRequest {
+            ids: Some(vec![BgTaskId::new("one")]),
+            mode: BgTaskWaitMode::Any,
+            timeout_ms: None,
+        }
+    );
+
+    let explicit = execute(
+        &caller,
+        vec![call(
+            "explicit",
+            "bgtask_wait",
+            json!({"ids": ["one", "two"], "mode": "all", "timeout_ms": 0}),
+        )],
+    )
+    .await;
+    assert!(!explicit[0].is_error, "{}", explicit[0].output);
+    assert_eq!(
+        mock.wait_requests().last().cloned().expect("explicit wait request"),
+        BgTaskWaitRequest {
+            ids: Some(vec![BgTaskId::new("one"), BgTaskId::new("two")]),
+            mode: BgTaskWaitMode::All,
+            timeout_ms: Some(0),
+        }
+    );
+    assert_eq!(mock.wait_requests().len(), 3);
+
+    mock.set_wait_outcome(BgTaskWaitOutcome {
+        matched: false,
+        timed_out: true,
+        tasks: vec![snapshot(
+            "one",
+            "first task",
+            BgTaskPolicy::Always,
+            BgTaskStatus::Running,
+            10,
+            None,
+            None,
+        )],
+    });
+    let timed_out = execute(
+        &caller,
+        vec![call(
+            "timeout",
+            "bgtask_wait",
+            json!({"id": "one", "timeout_ms": 0}),
+        )],
+    )
+    .await;
+    assert!(!timed_out[0].is_error, "{}", timed_out[0].output);
+    assert!(timed_out[0].output.contains("matched: false"));
+    assert!(timed_out[0].output.contains("timed_out: true"));
+    assert!(timed_out[0].output.contains("tasks: 1"));
+    assert!(timed_out[0].output.contains("status: running"));
+    assert_eq!(
+        mock.wait_requests().last().cloned().expect("timeout request"),
+        BgTaskWaitRequest {
+            ids: Some(vec![BgTaskId::new("one")]),
+            mode: BgTaskWaitMode::Any,
+            timeout_ms: Some(0),
+        }
+    );
+
+    // Invalid wait arguments are rejected before reaching the owner.
+    let before = mock.wait_requests().len();
+    let rejected = execute(
+        &caller,
+        vec![
+            call("both", "bgtask_wait", json!({"id": "one", "ids": ["two"]})),
+            call("mode", "bgtask_wait", json!({"mode": "bogus"})),
+            call("negative", "bgtask_wait", json!({"timeout_ms": -1})),
+            call("empty", "bgtask_wait", json!({"ids": []})),
+            call("duplicate", "bgtask_wait", json!({"ids": ["one", "one"]})),
+            call("blank", "bgtask_wait", json!({"id": "   "})),
+        ],
+    )
+    .await;
+    for result in &rejected {
+        assert!(result.is_error, "{}", result.output);
+    }
+    assert!(rejected[0].output.contains("not both"));
+    assert_eq!(mock.wait_requests().len(), before);
+}
+
+#[derive(Clone, Copy)]
+enum WaitHookMode {
+    Accept,
+    Reject,
+    Rewrite,
+}
+
+async fn run_wait_hook_case(mode: WaitHookMode) {
+    let temp = TempDir::new().expect("temp dir");
+    let workspace = workspace(&temp);
+    let root = Scope::new_root(config_document(section(&workspace)));
+    let mock = Arc::new(ManagementOwner::new());
+    let observations = mock.enable_wait_receipts();
+    mock.set_wait_outcome(BgTaskWaitOutcome {
+        matched: true,
+        timed_out: false,
+        tasks: vec![snapshot(
+            "task-done",
+            "run tests",
+            BgTaskPolicy::Always,
+            BgTaskStatus::Succeeded,
+            2_000,
+            Some(2_200),
+            Some(("all tests passed", false, false)),
+        )],
+    });
+    match mode {
+        WaitHookMode::Accept => {}
+        WaitHookMode::Reject => root
+            .hooks()
+            .register(&hooks::TOOL_AFTER_EXECUTE, 0, reject_wait_after_execute)
+            .expect("reject after hook"),
+        WaitHookMode::Rewrite => root
+            .hooks()
+            .register(&hooks::TOOL_AFTER_EXECUTE, 0, rewrite_wait_after_execute)
+            .expect("rewrite after hook"),
+    }
+    let _extension = init(&root).await;
+    install_owner(&root, &mock);
+    let caller = caller(&root);
+    let results = execute(
+        &caller,
+        vec![call("wait", "bgtask_wait", json!({"id": "task-done"}))],
+    )
+    .await;
+    assert_eq!(results.len(), 1);
+    match mode {
+        WaitHookMode::Accept => {
+            assert!(!results[0].is_error, "{}", results[0].output);
+            assert!(results[0].output.contains("all tests passed"));
+        }
+        WaitHookMode::Reject => {
+            assert!(results[0].is_error);
+            assert!(results[0].output.contains("tool.after_execute hook failed"));
+        }
+        WaitHookMode::Rewrite => {
+            assert!(!results[0].is_error, "{}", results[0].output);
+            assert!(results[0].output.ends_with(":rewritten"));
+        }
+    }
+    let released = observations.released.load(Ordering::SeqCst);
+    let committed = observations.committed.load(Ordering::SeqCst);
+    match mode {
+        WaitHookMode::Accept => {
+            assert_eq!(
+                released, 0,
+                "accepted unmodified wait keeps its receipt pending durable settlement"
+            );
+            assert_eq!(committed, 0);
+        }
+        WaitHookMode::Reject | WaitHookMode::Rewrite => {
+            assert_eq!(
+                released, 1,
+                "non-delivered wait output releases suppression immediately"
+            );
+            assert_eq!(committed, 0);
+        }
+    }
+}
+
+#[tokio::test]
+async fn wait_receipt_is_released_on_hook_rejection_or_rewrite_and_kept_on_acceptance() {
+    run_wait_hook_case(WaitHookMode::Accept).await;
+    run_wait_hook_case(WaitHookMode::Reject).await;
+    run_wait_hook_case(WaitHookMode::Rewrite).await;
+}
+
+#[tokio::test]
+async fn management_tools_honor_ordinary_tool_allowlists_including_child_scopes() {
+    let temp = TempDir::new().expect("temp dir");
+    let workspace = workspace(&temp);
+    let root = Scope::new_root(config_document(section(&workspace)));
+    let _extension = init(&root).await;
+    let mock = Arc::new(ManagementOwner::new());
+    mock.insert_snapshot(snapshot(
+        "task-done",
+        "run tests",
+        BgTaskPolicy::Always,
+        BgTaskStatus::Succeeded,
+        2_000,
+        Some(2_200),
+        Some(("ok", false, false)),
+    ));
+    install_owner(&root, &mock);
+
+    let parent = caller_with_allowed(
+        &root,
+        Some(vec!["bgtask_list".to_string(), "bgtask_get".to_string()]),
+    );
+    let parent_results = execute(
+        &parent,
+        vec![
+            call("allowed-list", "bgtask_list", json!({})),
+            call("denied-stop", "bgtask_stop", json!({"id": "task-done"})),
+            call("denied-wait", "bgtask_wait", json!({})),
+        ],
+    )
+    .await;
+    assert!(!parent_results[0].is_error, "{}", parent_results[0].output);
+    assert!(parent_results[1].is_error);
+    assert!(parent_results[1].output.contains("not allowed"));
+    assert!(parent_results[2].is_error);
+    assert!(parent_results[2].output.contains("not allowed"));
+    assert_eq!(mock.list_calls(), 1);
+    assert!(mock.stop_ids().is_empty());
+
+    // A child/subagent scope inherits the ordinary allowlist; management tools are not special.
+    let child = parent.fork();
+    let child_results = execute(
+        &child,
+        vec![
+            call("child-get", "bgtask_get", json!({"id": "task-done"})),
+            call("child-list", "bgtask_list", json!({})),
+            call("child-stop", "bgtask_stop", json!({"id": "task-done"})),
+        ],
+    )
+    .await;
+    assert!(!child_results[0].is_error, "{}", child_results[0].output);
+    assert!(!child_results[1].is_error, "{}", child_results[1].output);
+    assert!(child_results[2].is_error);
+    assert!(child_results[2].output.contains("not allowed"));
+    assert_eq!(mock.get_ids(), vec!["task-done".to_string()]);
+    assert_eq!(mock.list_calls(), 2);
+}
+
+#[tokio::test]
+async fn management_tools_are_registered_and_callable_in_an_engine_composition() {
+    let temp = TempDir::new().expect("temp dir");
+    let workspace = workspace(&temp);
+    let backend: Arc<dyn CheckpointBackend> = Arc::new(InMemoryCheckpointBackend::new());
+    let engine = EngineBuilder::new()
+        .with_root_checkpoint_participation(CheckpointParticipation::Stateless)
+        .with_initial_config(config_document(section(&workspace)))
+        .register_arc(rcode_tool_runtime::create_extension().expect("factory"))
+        .expect("tool runtime extension")
+        .build()
+        .expect("engine");
+    engine
+        .root_scope()
+        .register_service::<dyn CheckpointBackend>(backend)
+        .expect("checkpoint backend");
+    let mock = Arc::new(ManagementOwner::new());
+    mock.set_summaries(vec![summary(
+        "task-visible",
+        "composition task",
+        BgTaskPolicy::Always,
+        BgTaskStatus::Running,
+        5,
+        None,
+    )]);
+    install_owner(&engine.root_scope(), &mock);
+
+    engine.init().await.expect("engine init");
+    let root = engine.root_scope();
+    let registry = root
+        .require_service::<ToolRegistry>()
+        .expect("tool registry service");
+    for name in MANAGEMENT_TOOLS {
+        assert!(registry.is_reserved(name));
+        assert!(registry.is_registered(name));
+        assert!(registry.get(name).is_some(), "{name} must be visible after composition init");
+        assert!(
+            registry
+                .definitions(None)
+                .iter()
+                .any(|definition| definition.name == name),
+            "{name} must be in visible definitions"
+        );
+    }
+    let composition_caller = caller(&root);
+    let results = execute(
+        &composition_caller,
+        vec![call("list", "bgtask_list", json!({}))],
+    )
+    .await;
+    assert!(!results[0].is_error, "{}", results[0].output);
+    assert!(results[0].output.contains("Background tasks: 1"));
+    assert!(results[0].output.contains("task-visible"));
+    assert_eq!(mock.list_calls(), 1);
+
+    root.request_shutdown();
+    engine.run().await.expect("engine lifecycle");
+}

@@ -303,6 +303,87 @@ fn request_forced_shutdown_cancels_the_root_work_tree_only() {
 }
 
 #[test]
+fn supervised_fork_keeps_caller_lineage_lookup_and_pinned_config() {
+    let mut document = ConfigDocument::new();
+    document.insert("value".to_string(), serde_json::json!(1));
+    let (root, authority) = Scope::new_root_with_config_source(document);
+    let caller = root.fork();
+    let effective_before = caller.config();
+    root.set_local(&NAME_KEY, "root".to_string());
+    caller.set_local(&NAME_KEY, "caller".to_string());
+    root.register_service::<u32>(Arc::new(7)).unwrap();
+    caller.register_service::<dyn Greeter>(Arc::new(English)).unwrap();
+
+    let supervised = caller
+        .fork_supervised(&root)
+        .expect("root is a live ancestor of the caller");
+    assert_eq!(supervised.parent_id(), Some(caller.id()));
+    assert_eq!(
+        supervised.lineage().as_ref(),
+        &[root.id(), caller.id(), supervised.id()]
+    );
+    assert_eq!(
+        supervised.get_inherited(&NAME_KEY).unwrap(),
+        Some("caller".to_string())
+    );
+    assert_eq!(*supervised.require_service::<u32>().unwrap(), 7);
+    assert_eq!(
+        supervised.require_service::<dyn Greeter>().unwrap().greet(),
+        "hello"
+    );
+
+    let mut merged = ConfigDocument::new();
+    merged.insert("value".to_string(), serde_json::json!(2));
+    authority.replace_initial(&root, merged).unwrap();
+    assert_eq!(caller.config().raw_section("value"), Some(&serde_json::json!(2)));
+    assert_eq!(
+        supervised.config().raw_section("value"),
+        Some(&serde_json::json!(1))
+    );
+    assert!(Arc::ptr_eq(&supervised.config(), &effective_before));
+    assert!(Arc::ptr_eq(&supervised.config(), &supervised.fork().config()));
+}
+
+#[test]
+fn supervised_fork_derives_cancellation_from_lifetime_ancestor() {
+    let root = Scope::new_root(empty_config());
+    let lifetime = root.fork();
+    let caller = lifetime.fork();
+    let sibling = lifetime.fork();
+    let supervised = caller
+        .fork_supervised(&lifetime)
+        .expect("lifetime is an ancestor of the caller");
+    let supervised_child = supervised.fork();
+
+    caller.cancel();
+    assert!(caller.cancellation().is_cancelled());
+    assert!(!supervised.cancellation().is_cancelled());
+    assert!(!supervised_child.cancellation().is_cancelled());
+
+    assert!(caller.fork_supervised(&caller).is_ok());
+    lifetime.cancel();
+    assert!(supervised.cancellation().is_cancelled());
+    assert!(supervised_child.cancellation().is_cancelled());
+    assert!(!root.cancellation().is_cancelled());
+    assert!(sibling.cancellation().is_cancelled());
+}
+
+#[test]
+fn supervised_fork_rejects_unrelated_or_non_ancestor_lifetime() {
+    let root = Scope::new_root(empty_config());
+    let caller = root.fork();
+    let sibling = root.fork();
+    let descendant = caller.fork();
+    let other_tree = Scope::new_root(empty_config());
+
+    assert!(caller.fork_supervised(&sibling).is_err());
+    assert!(caller.fork_supervised(&descendant).is_err());
+    assert!(caller.fork_supervised(&other_tree).is_err());
+    assert!(caller.fork_supervised(&root).is_ok());
+    assert!(caller.fork_supervised(&caller).is_ok());
+}
+
+#[test]
 fn pinned_fork_freezes_its_config_view() {
     let mut document = ConfigDocument::new();
     document.insert("value".to_string(), serde_json::json!(1));

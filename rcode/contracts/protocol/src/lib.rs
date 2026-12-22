@@ -12,6 +12,7 @@
 
 mod child_display;
 mod artifact;
+mod bgtask;
 mod catalog;
 mod commands;
 mod domain;
@@ -33,6 +34,7 @@ pub mod keys;
 
 pub use child_display::*;
 pub use artifact::*;
+pub use bgtask::*;
 pub use commands::*;
 pub use catalog::*;
 pub use domain::*;

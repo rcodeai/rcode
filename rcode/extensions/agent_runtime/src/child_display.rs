@@ -1,12 +1,11 @@
 use crate::util::lock_or_recover;
 use rcode_core::{Scope, StateKey};
 use rcode_protocol::{
-    keys, ChildDisplayEvent, ChildDisplaySink, DialogMessage, Role, SessionId,
+    keys, AgentId, ChildDisplayEvent, ChildDisplaySink, DialogMessage, Role, SessionId,
     SubagentActivity, SubagentMessage, ThinkingDisplay, ToolFeedback, ToolPresentation,
-    ToolPresentationHandle,
-    ToolPresentationMode, ToolPresentationStatus, ToolPreview, ToolPreviewKind, ToolReference,
-    ToolRegistry, TurnDisplayAnchor, TurnDisplayAnchorKind, TurnId, THINKING_DISPLAY_KEY,
-    TOOL_PRESENTATION_KEY,
+    ToolPresentationHandle, ToolPresentationMode, ToolPresentationStatus, ToolPreview,
+    ToolPreviewKind, ToolReference, ToolRegistry, TurnDisplayAnchor, TurnDisplayAnchorKind,
+    TurnId, BGTASK_REPORT_EXECUTION_PREFIX, THINKING_DISPLAY_KEY, TOOL_PRESENTATION_KEY,
 };
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -33,13 +32,20 @@ pub(crate) struct ChildDisplays {
 impl ChildDisplays {
     pub(crate) fn project_history(
         session_id: &SessionId,
+        agent_id: &AgentId,
         messages: &[DialogMessage],
         registry: Option<&ToolRegistry>,
     ) -> (Vec<SubagentMessage>, bool) {
         let result_markdown = registry
-            .map(|registry| ToolPresentation::history_results(session_id, messages, registry))
+            .map(|registry| {
+                ToolPresentation::history_results_for_agent(
+                    session_id, agent_id, messages, registry,
+                )
+            })
             .unwrap_or_default();
         project_history_with_limits(
+            session_id,
+            agent_id,
             messages,
             None,
             MAX_BASELINE_BYTES,
@@ -47,6 +53,33 @@ impl ChildDisplays {
             &result_markdown,
         )
     }
+
+    /// Inserts one terminal report into the current live capture of the exact child agent.
+    ///
+    /// Report publication keeps event ownership on the original execution scope, while the live
+    /// child view may belong to a resumed generation. Insertion targets only the current map
+    /// entry for `child` and deduplicates by the report's independent execution identity.
+    pub(crate) fn apply_report_presentation(
+        &self,
+        child: &AgentId,
+        presentation: &ToolPresentation,
+    ) -> bool {
+        if presentation.agent_id != *child {
+            return false;
+        }
+        let execution = {
+            let executions = lock_or_recover(&self.executions);
+            executions.get(child).cloned()
+        };
+        let Some(execution) = execution else {
+            return false;
+        };
+        let mut state = lock_or_recover(&execution.state);
+        let inserted = state.insert_report_presentation(presentation);
+        drop(state);
+        inserted
+    }
+
     pub(crate) fn begin(
         &self,
         session_id: &SessionId,
@@ -65,8 +98,10 @@ impl ChildDisplays {
         );
         let execution = Arc::new(ChildDisplayExecution {
             session_id: session_id.clone(),
+            agent_id: child.clone(),
             state: Mutex::new(CaptureState::new(
                 session_id,
+                &child,
                 generation,
                 task_summary,
                 turn_id,
@@ -204,6 +239,7 @@ struct PreviewDispatch {
 #[derive(Debug)]
 struct ChildDisplayExecution {
     session_id: SessionId,
+    agent_id: AgentId,
     state: Mutex<CaptureState>,
     preview: Mutex<PreviewDispatch>,
 }
@@ -219,7 +255,12 @@ impl ChildDisplayExecution {
         // Provider result callbacks run before any capture lock is held.
         let result_markdown = registry
             .map(|registry| {
-                ToolPresentation::history_results(&self.session_id, messages, registry)
+                ToolPresentation::history_results_for_agent(
+                    &self.session_id,
+                    &self.agent_id,
+                    messages,
+                    registry,
+                )
             })
             .unwrap_or_default();
         let mut state = lock_or_recover(&self.state);
@@ -355,6 +396,8 @@ struct ToolCallCapture {
 
 #[derive(Debug)]
 struct CaptureState {
+    session_id: SessionId,
+    agent_id: AgentId,
     generation: ChildDisplayGeneration,
     running: bool,
     preview_active: bool,
@@ -401,6 +444,7 @@ fn preview_for_tool(message: String) -> ToolPreview {
 impl CaptureState {
     fn new(
         session_id: &SessionId,
+        agent_id: &AgentId,
         generation: ChildDisplayGeneration,
         task_summary: Option<String>,
         turn_id: TurnId,
@@ -412,13 +456,20 @@ impl CaptureState {
         let result_markdown = if baseline_seeded {
             registry
                 .map(|registry| {
-                    ToolPresentation::history_results(session_id, baseline, registry)
+                    ToolPresentation::history_results_for_agent(
+                        session_id,
+                        agent_id,
+                        baseline,
+                        registry,
+                    )
                 })
                 .unwrap_or_default()
         } else {
             BTreeMap::new()
         };
         let mut state = Self {
+            session_id: session_id.clone(),
+            agent_id: agent_id.clone(),
             generation,
             running: true,
             preview_active: true,
@@ -469,6 +520,8 @@ impl CaptureState {
             let byte_limit =
                 MAX_BASELINE_BYTES.min(MAX_CAPTURE_BYTES.saturating_sub(state.retained_bytes));
             let (projected, truncated) = project_history_with_limits(
+                session_id,
+                agent_id,
                 baseline,
                 None,
                 byte_limit,
@@ -497,6 +550,8 @@ impl CaptureState {
         let byte_limit =
             MAX_BASELINE_BYTES.min(MAX_CAPTURE_BYTES.saturating_sub(self.retained_bytes));
         let (projected, truncated) = project_history_with_limits(
+            &self.session_id,
+            &self.agent_id,
             messages,
             Some(&self.turn_id),
             byte_limit,
@@ -824,7 +879,8 @@ impl CaptureState {
             return;
         }
 
-        let mut projected = SubagentMessage::from_dialog(message);
+        let mut projected =
+            SubagentMessage::from_dialog_for(&self.session_id, &self.agent_id, message);
         let merge_thinking = message.role == Role::Assistant
             && streamed_thinking.is_some()
             && projected.thinking.is_none();
@@ -1206,9 +1262,70 @@ impl CaptureState {
         updated
     }
 
+    /// Inserts one terminal background report as a new live child activity.
+    ///
+    /// Reports never replace the original backgrounded invocation row. Duplicate report
+    /// identities and mismatched session/owner attribution are suppressed.
+    fn insert_report_presentation(&mut self, presentation: &ToolPresentation) -> bool {
+        if !self.running
+            || presentation.is_root
+            || presentation.session_id != self.session_id
+            || presentation.agent_id != self.agent_id
+            || !presentation
+                .execution_id
+                .starts_with(BGTASK_REPORT_EXECUTION_PREFIX)
+            || presentation.status == ToolPresentationStatus::Running
+        {
+            return false;
+        }
+        let duplicate = self
+            .baseline
+            .iter()
+            .chain(self.live.iter().filter_map(|activity| match activity {
+                SubagentActivity::Message(message) => Some(message),
+                _ => None,
+            }))
+            .any(|message| {
+                message
+                    .presentation
+                    .as_ref()
+                    .is_some_and(|existing| existing.execution_id == presentation.execution_id)
+            });
+        if duplicate {
+            return false;
+        }
+        let Some((bounded, clipped)) = bounded_presentation(
+            presentation,
+            false,
+            MAX_ACTIVITY_PRESENTATION_BYTES,
+            Some(MAX_ACTIVITY_PRESENTATION_BYTES),
+        ) else {
+            self.truncated = true;
+            return false;
+        };
+        if clipped {
+            self.truncated = true;
+        }
+        let activity = SubagentActivity::Message(SubagentMessage {
+            role: Role::System,
+            content: String::new(),
+            tool_call_names: Vec::new(),
+            thinking: None,
+            anchor: None,
+            presentation: Some(bounded),
+        });
+        self.push_activity(activity)
+    }
+
     /// Applies an externally sealed terminal snapshot to every retained row of that exact
     /// invocation before its live handle is retired.
     fn apply_settled_tool_presentation(&mut self, sealed: &ToolPresentation) -> bool {
+        if sealed
+            .execution_id
+            .starts_with(BGTASK_REPORT_EXECUTION_PREFIX)
+        {
+            return false;
+        }
         let Some((mut bounded, mut clipped)) = bounded_presentation(
             sealed,
             false,
@@ -1816,6 +1933,8 @@ fn clip_projected_markdown(message: &mut SubagentMessage, limit: usize) -> bool 
 }
 
 fn project_history_with_limits(
+    session_id: &SessionId,
+    agent_id: &AgentId,
     messages: &[DialogMessage],
     current_turn: Option<&TurnId>,
     max_bytes: usize,
@@ -1846,12 +1965,10 @@ fn project_history_with_limits(
             truncated = true;
             continue;
         }
-        let mut display_message = SubagentMessage::from_dialog(message);
-        if display_message.role == Role::Tool {
-            if let (Some(presentation), Some(markdown)) = (
-                display_message.presentation.as_mut(),
-                result_markdown.get(&index),
-            ) {
+        let mut display_message =
+            SubagentMessage::from_dialog_for(session_id, agent_id, message);
+        if let Some(presentation) = display_message.presentation.as_mut() {
+            if let Some(markdown) = result_markdown.get(&index) {
                 if presentation.mode != ToolPresentationMode::Reference && !markdown.is_empty() {
                     presentation.result_markdown = Some(markdown.clone());
                 }
@@ -1916,6 +2033,7 @@ fn tool_presentation_status_label(status: ToolPresentationStatus) -> &'static st
         ToolPresentationStatus::Failed => "failed",
         ToolPresentationStatus::Cancelled => "cancelled",
         ToolPresentationStatus::OutcomeUnknown => "outcome_unknown",
+        ToolPresentationStatus::Backgrounded => "backgrounded",
     }
 }
 
@@ -2138,8 +2256,15 @@ pub(crate) fn record(scope: &Scope, event: ChildDisplayEvent<'_>) {
 /// Applies an authoritative sealed invocation snapshot to the inherited child display capture.
 ///
 /// Called by settlement before retiring the live presentation handle, so retained start/chunk/
-/// completion rows carry the exact terminal outcome instead of a stale Running snapshot.
+/// completion rows carry the exact terminal outcome instead of a stale Running snapshot. Report
+/// presentations are inserted as independent new activity and never replace an invocation row.
 pub(crate) fn apply_settled_presentation(scope: &Scope, presentation: &ToolPresentation) {
+    if presentation
+        .execution_id
+        .starts_with(BGTASK_REPORT_EXECUTION_PREFIX)
+    {
+        return;
+    }
     if let Ok(Some(execution)) = scope.get_inherited(&CHILD_DISPLAY_CAPTURE) {
         lock_or_recover(&execution.state).apply_settled_tool_presentation(presentation);
         execution.retire_preview_for(presentation);
@@ -2151,10 +2276,12 @@ mod tests {
     use super::*;
     use rcode_core::{ConfigDocument, Scope};
     use rcode_protocol::{
-        AgentId, SessionId, ToolCallCompletedEvent, ToolCallRequest, ToolCallResult,
+        AgentId, BgTaskAck, BgTaskId, BgTaskOrigin, BgTaskPolicy, BgTaskReport, BgTaskStatus,
+        SessionId, ToolCallCompletedEvent, ToolCallRequest, ToolCallResult,
         ToolCallStartedEvent, ToolOutputChunkEvent, ToolPresentation, ToolPresentationHints,
         ToolPresentationMode, ToolPresentationOwner, ToolPresentationStatus, ToolPreview,
-        ToolPreviewKind, ToolReference, ToolRegistry,
+        ToolPreviewKind, ToolReference, ToolRegistry, TurnId, BACKGROUND_TASK_ARGUMENT,
+        BGTASK_RECORD_VERSION, BGTASK_REPORT_KEY,
     };
     use serde_json::Value;
     use std::collections::BTreeMap;
@@ -2314,6 +2441,7 @@ mod tests {
         ];
         let mut state = CaptureState::new(
             &SessionId::new("session-seed".to_string()),
+            &AgentId::new("child-seed".to_string()),
             ChildDisplayGeneration(1),
             Some("task summary".to_string()),
             turn_id,
@@ -2343,6 +2471,7 @@ mod tests {
 
         let (messages, truncated) = ChildDisplays::project_history(
             &SessionId::new("session-projection".to_string()),
+            &AgentId::new("child-projection".to_string()),
             &history,
             None,
         );
@@ -2377,6 +2506,7 @@ mod tests {
     fn repeated_stream_reconciliation_charges_replaced_bytes_once() {
         let mut state = CaptureState::new(
             &SessionId::new("session-accounting".to_string()),
+            &AgentId::new("child-accounting".to_string()),
             ChildDisplayGeneration(1),
             None,
             TurnId::new("turn-accounting".to_string()),
@@ -2951,8 +3081,12 @@ mod tests {
 
         let mut message = DialogMessage::tool_result(&completed.result, 1);
         sealed.write_metadata(&mut message);
-        let (projected, truncated) =
-            ChildDisplays::project_history(&session_id, &[message], None);
+        let (projected, truncated) = ChildDisplays::project_history(
+            &session_id,
+            &AgentId::new("child-reference".to_string()),
+            &[message],
+            None,
+        );
         assert!(!truncated);
         assert_eq!(projected.len(), 1);
         assert_eq!(projected[0].content, error_output);
@@ -2984,7 +3118,7 @@ mod tests {
         };
         let owner = ToolPresentationOwner::new(ToolPresentation::running(
             session_id.clone(),
-            child,
+            child.clone(),
             turn_id,
             "exec-settled".to_string(),
             None,
@@ -3012,8 +3146,12 @@ mod tests {
         sealed.write_metadata(&mut message);
         assert!(message.content.contains("B answer sentinel"));
 
-        let (projected, truncated) =
-            ChildDisplays::project_history(&session_id, &[message], None);
+        let (projected, truncated) = ChildDisplays::project_history(
+            &session_id,
+            &child,
+            &[message],
+            None,
+        );
         assert!(!truncated);
         assert_eq!(projected.len(), 1);
         assert_eq!(projected[0].role, Role::Tool);
@@ -4270,7 +4408,7 @@ mod tests {
         };
         let mut presentation = ToolPresentation::running(
             session_id.clone(),
-            child,
+            child.clone(),
             turn_id,
             "exec-provider-extra".to_string(),
             None,
@@ -4299,8 +4437,12 @@ mod tests {
             .insert(TOOL_PRESENTATION_KEY.to_string(), metadata);
         assert_eq!(dialog_message_size(&message), display_size_without_extra);
 
-        let (projected, truncated) =
-            ChildDisplays::project_history(&session_id, &[message], None);
+        let (projected, truncated) = ChildDisplays::project_history(
+            &session_id,
+            &child,
+            &[message],
+            None,
+        );
         assert!(!truncated);
         assert_eq!(projected.len(), 1);
         assert_eq!(
@@ -4389,6 +4531,7 @@ mod tests {
 
         let (projected, truncated) = ChildDisplays::project_history(
             &session_id,
+            &child,
             &history,
             Some(registry.as_ref()),
         );
@@ -4407,6 +4550,7 @@ mod tests {
 
         let (other_session_projected, _) = ChildDisplays::project_history(
             &SessionId::new("session-markdown-other".to_string()),
+            &child,
             &history,
             Some(registry.as_ref()),
         );
@@ -4442,6 +4586,7 @@ mod tests {
         ];
         let (repeated_projected, repeated_truncated) = ChildDisplays::project_history(
             &session_id,
+            &child,
             &repeated_history,
             Some(registry.as_ref()),
         );
@@ -4468,6 +4613,7 @@ mod tests {
         ];
         let state = CaptureState::new(
             &session_id,
+            &child,
             ChildDisplayGeneration(1),
             None,
             turn_id,
@@ -4498,6 +4644,7 @@ mod tests {
         ];
         let (projected, _) = ChildDisplays::project_history(
             &session_id,
+            &child,
             &reference_history,
             Some(registry.as_ref()),
         );
@@ -4511,5 +4658,310 @@ mod tests {
                 .and_then(|presentation| presentation.result_markdown.as_deref()),
             None
         );
+    }
+
+    fn child_report_fixture(
+        session_id: &SessionId,
+        agent_id: &AgentId,
+        is_root: bool,
+        execution_id: &str,
+    ) -> BgTaskReport {
+        BgTaskReport {
+            version: BGTASK_RECORD_VERSION,
+            task_id: BgTaskId::new("render-1"),
+            description: "live render".to_string(),
+            policy: BgTaskPolicy::Always,
+            status: BgTaskStatus::Succeeded,
+            origin: BgTaskOrigin {
+                session_id: session_id.clone(),
+                agent_id: agent_id.clone(),
+                turn_id: TurnId::new("turn-report"),
+                execution_id: execution_id.to_string(),
+                call_id: "call-report".to_string(),
+                tool_name: "render".to_string(),
+                is_root,
+                parent_execution_id: None,
+            },
+            request: ToolCallRequest {
+                id: "call-report".to_string(),
+                name: "render".to_string(),
+                arguments: Default::default(),
+            },
+            result: Some(ToolCallResult {
+                call_id: "call-report".to_string(),
+                name: "render".to_string(),
+                output: "body".to_string(),
+                is_error: false,
+                truncated: false,
+            }),
+            provider_extra: None,
+            display_eligible: true,
+            display_id: None,
+            duration_ms: Some(4),
+        }
+    }
+
+    fn report_dialog(report: &BgTaskReport) -> DialogMessage {
+        let mut message = DialogMessage::system("report body", 5);
+        report.write_to_message(&mut message).expect("report extra");
+        message
+    }
+
+    #[test]
+    fn projected_child_reports_attach_markdown_and_exclude_private_metadata() {
+        let session_id = SessionId::new("session-child-report".to_string());
+        let child = AgentId::new("child-report".to_string());
+        let report = child_report_fixture(&session_id, &child, false, "exec-report-child");
+        let message = report_dialog(&report);
+        let mut assistant_call = report.request.clone();
+        assistant_call.arguments.insert(
+            BACKGROUND_TASK_ARGUMENT.to_string(),
+            serde_json::json!({"description": "live render"}),
+        );
+        let assistant = DialogMessage::assistant("calling", vec![assistant_call], 1);
+        let ack = BgTaskAck {
+            version: BGTASK_RECORD_VERSION,
+            task_id: report.task_id.clone(),
+            description: report.description.clone(),
+            policy: report.policy,
+            origin: report.origin.clone(),
+        };
+        let mut ack_message = DialogMessage::tool_result(&ack.tool_result(), 2);
+        let ack_owner = ToolPresentationOwner::new(ToolPresentation::running(
+            session_id.clone(),
+            child.clone(),
+            TurnId::new("turn-report"),
+            "exec-report-child".to_string(),
+            None,
+            false,
+            &report.request,
+        ));
+        assert!(ack_owner.mark_backgrounded());
+        ack_owner
+            .finish(ToolPresentationStatus::Succeeded, None)
+            .expect("backgrounded ack seals");
+        ack_owner.write_metadata(&mut ack_message);
+        ack.write_to_message(&mut ack_message).expect("ack extra");
+        let ordered = vec![assistant, ack_message, message.clone()];
+        let registry = Arc::new(ToolRegistry::new());
+        registry
+            .register(Arc::new(MarkdownTool))
+            .expect("register markdown tool");
+
+        let (projected, truncated) = ChildDisplays::project_history(
+            &session_id,
+            &child,
+            &ordered,
+            Some(registry.as_ref()),
+        );
+        assert!(!truncated);
+        assert_eq!(projected.len(), 3);
+        let report_message = projected
+            .iter()
+            .find(|message| message.role == Role::System)
+            .expect("projected report system message");
+        let presentation = report_message
+            .presentation
+            .as_ref()
+            .expect("report child presentation");
+        assert_eq!(
+            presentation.execution_id,
+            report.presentation_execution_id()
+        );
+        assert_eq!(presentation.title, "live render");
+        assert_eq!(presentation.status, ToolPresentationStatus::Succeeded);
+        assert_eq!(presentation.content.as_deref(), Some("body"));
+        assert_eq!(
+            presentation.result_markdown.as_deref(),
+            Some("**render**: body")
+        );
+        let encoded = serde_json::to_string(&projected).expect("serialize child report");
+        assert!(!encoded.contains("bgtask_report"));
+        assert!(!encoded.contains("provider_extra"));
+
+        let mut stripped = message.clone();
+        stripped.extra.remove(BGTASK_REPORT_KEY);
+        assert_eq!(
+            dialog_message_size(&message),
+            dialog_message_size(&stripped)
+        );
+
+        let (foreign, _) = ChildDisplays::project_history(
+            &session_id,
+            &AgentId::new("other-child".to_string()),
+            &ordered,
+            Some(registry.as_ref()),
+        );
+        assert_eq!(foreign.len(), 3);
+        let foreign_report = foreign
+            .iter()
+            .find(|message| message.role == Role::System)
+            .expect("projected report system message");
+        assert!(foreign_report.presentation.is_none());
+    }
+
+    #[test]
+    fn live_child_report_is_new_activity_and_never_overwrites_background_ack() {
+        let session_id = SessionId::new("session-child-live-report".to_string());
+        let child = AgentId::new("child-live-report".to_string());
+        let turn_id = TurnId::new("turn-live-report".to_string());
+        let call = ToolCallRequest {
+            id: "call-original".to_string(),
+            name: "render".to_string(),
+            arguments: Default::default(),
+        };
+        let root = Scope::new_root(ConfigDocument::new());
+        let child_scope = root.fork();
+        let displays = ChildDisplays::default();
+        let guard = displays.begin(
+            &session_id,
+            child.clone(),
+            Some("child task".to_string()),
+            turn_id.clone(),
+            None,
+            &[],
+            true,
+            None,
+        );
+        guard.attach(&child_scope);
+
+        let owner = ToolPresentationOwner::new(ToolPresentation::running(
+            session_id.clone(),
+            child.clone(),
+            turn_id.clone(),
+            "exec-original".to_string(),
+            None,
+            false,
+            &call,
+        ));
+        let started = owner.handle().snapshot();
+        let started_event = ToolCallStartedEvent {
+            session_id: session_id.clone(),
+            agent_id: child.clone(),
+            turn_id: turn_id.clone(),
+            call,
+        };
+        record(
+            &child_scope,
+            ChildDisplayEvent::ToolStarted {
+                event: &started_event,
+                presentation: Some(&started),
+            },
+        );
+        assert!(owner.mark_backgrounded());
+        let result = ToolCallResult {
+            call_id: "call-original".to_string(),
+            name: "render".to_string(),
+            output: "ack".to_string(),
+            is_error: false,
+            truncated: false,
+        };
+        let sealed = owner
+            .finish(ToolPresentationStatus::Succeeded, Some(&result))
+            .expect("backgrounded ack seals");
+        assert_eq!(sealed.status, ToolPresentationStatus::Backgrounded);
+        apply_settled_presentation(&child_scope, &sealed);
+        let before = displays.snapshot(&child);
+        assert_eq!(before.live.len(), 1);
+        assert!(matches!(
+            &before.live[0],
+            SubagentActivity::ToolStarted {
+                presentation: Some(presentation),
+                ..
+            } if presentation.status == ToolPresentationStatus::Backgrounded
+                && presentation.execution_id == "exec-original"
+        ));
+
+        let report = child_report_fixture(&session_id, &child, false, "exec-report-live");
+        let report_presentation =
+            ToolPresentation::from_bg_task_report(&report, &session_id, &child, None)
+                .expect("report presentation");
+        assert!(displays.apply_report_presentation(&child, &report_presentation));
+        assert!(!displays.apply_report_presentation(&child, &report_presentation));
+        apply_settled_presentation(&child_scope, &report_presentation);
+
+        let after = displays.snapshot(&child);
+        assert_eq!(after.live.len(), 2);
+        assert!(matches!(
+            &after.live[0],
+            SubagentActivity::ToolStarted {
+                presentation: Some(presentation),
+                ..
+            } if presentation.status == ToolPresentationStatus::Backgrounded
+                && presentation.execution_id == "exec-original"
+        ));
+        assert!(matches!(
+            &after.live[1],
+            SubagentActivity::Message(message)
+                if message.role == Role::System
+                    && message.content.is_empty()
+                    && message.presentation.as_ref().is_some_and(|presentation| {
+                        presentation.execution_id == report.presentation_execution_id()
+                            && presentation.status == ToolPresentationStatus::Succeeded
+                    })
+        ));
+    }
+
+    #[test]
+    fn resumed_child_report_inserts_into_current_capture_by_child_and_report_id() {
+        let session_id = SessionId::new("session-resumed-report".to_string());
+        let child = AgentId::new("child-resumed-report".to_string());
+        let root = Scope::new_root(ConfigDocument::new());
+        let displays = ChildDisplays::default();
+        let old_scope = root.fork();
+        let old_guard = displays.begin(
+            &session_id,
+            child.clone(),
+            Some("old".to_string()),
+            TurnId::new("turn-old"),
+            None,
+            &[],
+            true,
+            None,
+        );
+        old_guard.attach(&old_scope);
+        let new_scope = root.fork();
+        let new_guard = displays.begin(
+            &session_id,
+            child.clone(),
+            Some("new".to_string()),
+            TurnId::new("turn-new"),
+            None,
+            &[],
+            true,
+            None,
+        );
+        new_guard.attach(&new_scope);
+
+        let report = child_report_fixture(&session_id, &child, false, "exec-previous");
+        let presentation =
+            ToolPresentation::from_bg_task_report(&report, &session_id, &child, None)
+                .expect("report presentation");
+        assert_ne!(presentation.turn_id, TurnId::new("turn-new"));
+        assert!(!displays.apply_report_presentation(
+            &AgentId::new("other-child".to_string()),
+            &presentation,
+        ));
+        assert!(displays.apply_report_presentation(&child, &presentation));
+        assert!(!displays.apply_report_presentation(&child, &presentation));
+
+        let snapshot = displays.snapshot(&child);
+        assert!(snapshot.running);
+        assert_eq!(snapshot.task_summary.as_deref(), Some("new"));
+        assert_eq!(snapshot.live.len(), 1);
+        assert!(matches!(
+            &snapshot.live[0],
+            SubagentActivity::Message(message)
+                if message.role == Role::System
+                    && message.presentation.as_ref().is_some_and(|presented| {
+                        presented.execution_id == report.presentation_execution_id()
+                    })
+        ));
+
+        drop(old_guard);
+        let after = displays.snapshot(&child);
+        assert!(after.running);
+        assert_eq!(after.live.len(), 1);
+        drop(new_guard);
     }
 }

@@ -37,10 +37,9 @@
 //! remain unchanged. Concurrent contexts never interleave partial JSON lines (`STR-API-03`,
 //! `STR-EXC-04`). Session turn metrics and immutable child registrations use separate
 //! append-only journals serialized by the lease. Their writes share a fail-closed append
-//! boundary; retention pruning and forks affect message histories only. Normal appends never
-//! rewrite existing records; retention pruning is the only sanctioned history rewrite and
-//! compacts through a unique same-directory temporary file plus atomic rename. Forks atomically
-//! replace the target history with a point-in-time snapshot of the source.
+//! boundary; message appends never rewrite existing records, and official histories retain
+//! every appended message. Forks atomically replace the target history with a point-in-time
+//! snapshot of the source through a unique same-directory temporary file plus atomic rename.
 //!
 //! Every session operation runs under one exclusive kernel file lock on the stable sibling
 //! `<sessions_root>/<session_id>.lock` file (`STR-API-05`, `STR-DEC-05`). Lock files are
@@ -58,9 +57,8 @@
 
 use crate::common::{
     child_name_conflicts, child_registration_matches, data_error, duplicate_session,
-    model_metadata_is_valid, patch_session_model_meta, prune_messages,
-    prune_messages_with_positions, released, released_lease, sort_sessions, unknown_session,
-    validate_recovery_record,
+    model_metadata_is_valid, patch_session_model_meta, released, released_lease, sort_sessions,
+    unknown_session, validate_recovery_record,
 };
 use crate::id;
 use crate::locks::{shared_session_gate, KeyedLocks};
@@ -841,14 +839,12 @@ impl JsonlSessionLease {
         context_lock_key(&self.session_id, agent_id)
     }
 
-    /// Appends one message and applies retention under the same serialized lease/context locks
-    /// and history transaction. When `receipt` is set, records each removed pre-append-plus-new
-    /// position.
+    /// Appends one message under the same serialized lease/context locks and history
+    /// transaction; official histories preserve complete messages and report no removals.
     async fn append_message_impl(
         &self,
         agent_id: &AgentId,
         message: DialogMessage,
-        receipt: bool,
     ) -> CoreResult<MessageAppendReceipt> {
         id::validate_agent_id(agent_id)?;
         let store = Arc::clone(&self.store);
@@ -870,32 +866,24 @@ impl JsonlSessionLease {
             }
             #[cfg(test)]
             let pause = store.test_pause();
-            // One blocking transaction owns the fresh handle, its flush/fsync, and any retention
-            // rewrite, so no writer can survive a lease gap or a rename performed while no lease
-            // is held (`STR-API-05`, `STR-ACC-10`).
+            // One blocking transaction owns the fresh handle and its flush/fsync, so no writer
+            // can survive a lease gap or a rename performed while no lease is held
+            // (`STR-API-05`, `STR-ACC-10`).
             return run_blocking(operation, move || {
                 let _context_guard = context_guard;
-                let mut removed_positions = receipt.then(Vec::<usize>::new);
-                {
-                    let tracking = removed_positions.as_mut();
-                    #[cfg(test)]
-                    let appended = append_message_sync(
-                        &path,
-                        &agents_dir,
-                        &encoded,
-                        hot,
-                        tracking,
-                        &pause,
-                        None,
-                    );
-                    #[cfg(not(test))]
-                    let appended =
-                        append_message_sync(&path, &agents_dir, &encoded, hot, tracking);
-                    appended?;
-                }
-                Ok(MessageAppendReceipt {
-                    removed_positions: removed_positions.unwrap_or_default(),
-                })
+                #[cfg(test)]
+                let appended = append_message_sync(
+                    &path,
+                    &agents_dir,
+                    &encoded,
+                    hot,
+                    &pause,
+                    None,
+                );
+                #[cfg(not(test))]
+                let appended = append_message_sync(&path, &agents_dir, &encoded, hot);
+                appended?;
+                Ok(MessageAppendReceipt { removed_positions: Vec::new() })
             })
             .await;
         }
@@ -1080,7 +1068,7 @@ impl SessionLease for JsonlSessionLease {
     }
 
     async fn append_message(&self, agent_id: &AgentId, message: DialogMessage) -> CoreResult<()> {
-        self.append_message_impl(agent_id, message, false).await.map(|_| ())
+        self.append_message_impl(agent_id, message).await.map(|_| ())
     }
 
     async fn append_message_with_receipt(
@@ -1088,7 +1076,7 @@ impl SessionLease for JsonlSessionLease {
         agent_id: &AgentId,
         message: DialogMessage,
     ) -> CoreResult<MessageAppendReceipt> {
-        self.append_message_impl(agent_id, message, true).await
+        self.append_message_impl(agent_id, message).await
     }
 
     async fn load_messages(&self, agent_id: &AgentId) -> CoreResult<Vec<DialogMessage>> {
@@ -1988,8 +1976,8 @@ pub(crate) fn decode_agent_recovery_record(encoded: &[u8]) -> CoreResult<AgentRe
 
 /// Synchronizes the committed history bound by a recovery barrier before that barrier is
 /// staged, independently of hot `fsync_on_append`. File content is synced everywhere; the
-/// containing directory is synced on Unix so a first-created/compacted history or removed
-/// append marker cannot roll back behind the barrier (`STR-API-03`).
+/// containing directory is synced on Unix so a first-created or atomically replaced history
+/// or removed append marker cannot roll back behind the barrier (`STR-API-03`).
 fn sync_recovery_required_history_sync(
     path: &Path,
     #[cfg(test)] pause: &TestPause,
@@ -3719,19 +3707,16 @@ fn checkpoint_file(relative_path: String, bytes: &[u8]) -> CapturedJsonlFile {
 enum MessageAppendFailure {
     AfterWrite,
     Sync,
-    Compaction,
     MarkerCleanup,
 }
 
 /// Complete synchronous append transaction: boundary validation, fresh handle, separator,
-/// record, flush/fsync, and optional retention compaction. When `removed_positions` is set,
-/// records each removed pre-append-plus-new position from the appended history.
+/// record, flush/fsync, and marker cleanup; existing history is never rewritten.
 fn append_message_sync(
     path: &Path,
     agents_dir: &Path,
     encoded: &[u8],
     hot: HotSettings,
-    removed_positions: Option<&mut Vec<usize>>,
     #[cfg(test)] pause: &TestPause,
     #[cfg(test)] failure: Option<MessageAppendFailure>,
 ) -> CoreResult<()> {
@@ -3760,27 +3745,6 @@ fn append_message_sync(
         writer.sync_data()?;
     }
     drop(writer);
-
-    if let Some(max_messages) = hot.max_messages_per_context {
-        let mut messages = read_messages_contents_sync(path)?;
-        let pruned = match removed_positions {
-            Some(removed_positions) => {
-                prune_messages_with_positions(&mut messages, Some(max_messages), removed_positions)
-            }
-            None => prune_messages(&mut messages, Some(max_messages)),
-        };
-        if pruned {
-            #[cfg(test)]
-            if failure == Some(MessageAppendFailure::Compaction) {
-                return Err(data_error("injected history retention failure"));
-            }
-            let encoded = serialize_messages(&messages)?;
-            #[cfg(test)]
-            write_atomic_sync(path, &encoded, hot.fsync_on_append, pause)?;
-            #[cfg(not(test))]
-            write_atomic_sync(path, &encoded, hot.fsync_on_append)?;
-        }
-    }
     if hot.fsync_on_append {
         sync_append_transaction_parent_directory_sync(path)?;
     }
@@ -3982,7 +3946,7 @@ fn last_newline_before_sync(file: &mut std::fs::File, before: u64) -> CoreResult
     Ok(None)
 }
 
-/// Same-directory temporary path unique to one rewrite (`STR-API-02` compaction rule).
+/// Same-directory temporary path unique to one atomic rewrite.
 fn temporary_path(path: &Path) -> PathBuf {
     static TEMPORARY_COUNTER: AtomicU64 = AtomicU64::new(1);
     let unique = TEMPORARY_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -3994,7 +3958,7 @@ fn temporary_path(path: &Path) -> PathBuf {
 
 /// Replaces `path` with `encoded` through a unique same-directory temporary file plus an
 /// atomic rename, so readers never observe a half-written file and a failed rewrite leaves
-/// the original untouched (`STR-API-02` compaction rule).
+/// the original untouched.
 fn write_atomic_sync(
     path: &Path,
     encoded: &[u8],
@@ -4065,7 +4029,6 @@ mod message_history_pending_tests {
             path.parent().expect("history parent"),
             &encoded,
             hot,
-            None,
             &TestPause { gate: None },
             failure,
         )
@@ -4074,22 +4037,9 @@ mod message_history_pending_tests {
     #[test]
     fn failed_message_appends_leave_agent_barriers() {
         let cases = [
-            (
-                MessageAppendFailure::AfterWrite,
-                HotSettings { max_messages_per_context: None, fsync_on_append: false },
-            ),
-            (
-                MessageAppendFailure::Sync,
-                HotSettings { max_messages_per_context: None, fsync_on_append: true },
-            ),
-            (
-                MessageAppendFailure::Compaction,
-                HotSettings { max_messages_per_context: Some(1), fsync_on_append: false },
-            ),
-            (
-                MessageAppendFailure::MarkerCleanup,
-                HotSettings { max_messages_per_context: None, fsync_on_append: true },
-            ),
+            (MessageAppendFailure::AfterWrite, HotSettings { fsync_on_append: false }),
+            (MessageAppendFailure::Sync, HotSettings { fsync_on_append: true }),
+            (MessageAppendFailure::MarkerCleanup, HotSettings { fsync_on_append: true }),
         ];
         let temp = tempfile::tempdir().expect("history temp dir");
         for (index, (failure, hot)) in cases.into_iter().enumerate() {
@@ -4123,20 +4073,10 @@ mod message_history_pending_tests {
     }
 
     #[test]
-    fn injection_receipt_failure_returns_error_before_reporting_removals() {
+    fn failed_append_returns_error_without_success_receipt() {
         let cases = [
-            (
-                MessageAppendFailure::AfterWrite,
-                HotSettings { max_messages_per_context: None, fsync_on_append: false },
-            ),
-            (
-                MessageAppendFailure::Compaction,
-                HotSettings { max_messages_per_context: Some(1), fsync_on_append: false },
-            ),
-            (
-                MessageAppendFailure::MarkerCleanup,
-                HotSettings { max_messages_per_context: Some(1), fsync_on_append: false },
-            ),
+            (MessageAppendFailure::AfterWrite, HotSettings { fsync_on_append: false }),
+            (MessageAppendFailure::MarkerCleanup, HotSettings { fsync_on_append: false }),
         ];
         let temp = tempfile::tempdir().expect("history temp dir");
         for (index, (failure, hot)) in cases.into_iter().enumerate() {
@@ -4145,19 +4085,17 @@ mod message_history_pending_tests {
                 .expect("commit initial history");
             let encoded = serialize_messages(std::slice::from_ref(&message("unresolved", 2)))
                 .expect("encode unresolved history");
-            let mut removed_positions = Vec::new();
             assert!(
                 append_message_sync(
                     &path,
                     temp.path(),
                     &encoded,
                     hot,
-                    Some(&mut removed_positions),
                     &TestPause { gate: None },
                     Some(failure),
                 )
                 .is_err(),
-                "injected failure {failure:?} must not produce a receipt"
+                "injected failure {failure:?} must not report a successful receipt"
             );
             assert!(history_pending_path(&path).exists());
         }
@@ -4174,7 +4112,7 @@ mod message_history_pending_tests {
             append(
                 &path,
                 message("must not append", 1),
-                HotSettings { max_messages_per_context: None, fsync_on_append: false },
+                HotSettings { fsync_on_append: false },
                 None,
             )
             .is_err()
@@ -4191,7 +4129,7 @@ mod message_history_pending_tests {
         append(
             &source,
             message("source", 1),
-            HotSettings { max_messages_per_context: None, fsync_on_append: false },
+            HotSettings { fsync_on_append: false },
             None,
         )
         .expect("commit source history");

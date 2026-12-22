@@ -1,4 +1,4 @@
-//! Store runtime: frozen backend/layout identity plus hot-reloadable retention/fsync settings
+//! Store runtime: frozen backend/layout identity plus hot-reloadable fsync settings
 //! (`STR-API-02`, `STR-API-04`).
 
 use crate::home;
@@ -19,16 +19,12 @@ const DATA_DIR_FIELD: &str = "session_store.data_dir";
 /// Hot-reloadable subset of `"session_store"` configuration applied without replacing the store.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct HotSettings {
-    pub(crate) max_messages_per_context: Option<usize>,
     pub(crate) fsync_on_append: bool,
 }
 
 impl HotSettings {
     fn from_config(config: &SessionStoreConfig) -> Self {
-        Self {
-            max_messages_per_context: config.max_messages_per_context,
-            fsync_on_append: config.fsync_on_append,
-        }
+        Self { fsync_on_append: config.fsync_on_append }
     }
 }
 
@@ -86,7 +82,7 @@ impl JsonlLayout {
 /// Backend identity chosen at `post_init` plus the watch channel of hot-reloadable settings.
 ///
 /// `backend` / `data_dir` are restart-required: a committed live snapshot never replaces
-/// them, while [`StoreRuntime::apply`] updates only retention/fsync settings (`STR-API-04`).
+/// them, while [`StoreRuntime::apply`] updates only fsync settings (`STR-API-04`).
 pub(crate) struct StoreRuntime {
     backend: StoreBackend,
     jsonl_layout: Option<JsonlLayout>,

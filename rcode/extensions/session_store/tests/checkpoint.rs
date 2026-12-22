@@ -18,7 +18,7 @@ use rcode_protocol::{
     AgentRecoveryCeiling, AgentRecoveryPhase, AgentRecoverySettings, AgentRetryBlockReason,
     AgentRetryState, ArtifactEntry, ChildConversation, ContextMode, DialogMessage,
     FiniteTemperature, ModelSpec,
-    OperationContext, OperationResult, Role, SessionCloseOutcome, SessionController,
+    OperationContext, OperationResult, SessionCloseOutcome, SessionController,
     SessionDeleteOutcome, SessionId, SessionMeta, SessionModelPatch, SessionStore,
     StoreModelPatchOutcome, TokenMeasurements, ToolCallRequest, ToolCallResult,
     TurnCancelOutcome, TurnCompletionStatus, TurnCompletedEvent, TurnDisplayAnchor,
@@ -47,14 +47,13 @@ struct Harness {
     store: Arc<dyn SessionStore>,
 }
 
-fn memory_document(max_messages_per_context: Option<usize>) -> ConfigDocument {
+fn memory_document() -> ConfigDocument {
     let mut document = ConfigDocument::new();
     document.insert(
         "session_store".to_string(),
         json!({
             "backend": "memory",
             "fsync_on_append": false,
-            "max_messages_per_context": max_messages_per_context,
         }),
     );
     document
@@ -75,7 +74,7 @@ async fn setup(document: ConfigDocument) -> Harness {
     Harness { scope, extension, store }
 }
 
-fn jsonl_document(data_dir: &Path, max_messages_per_context: Option<usize>) -> ConfigDocument {
+fn jsonl_document(data_dir: &Path) -> ConfigDocument {
     let mut document = ConfigDocument::new();
     document.insert(
         "session_store".to_string(),
@@ -83,7 +82,6 @@ fn jsonl_document(data_dir: &Path, max_messages_per_context: Option<usize>) -> C
             "backend": "jsonl",
             "data_dir": data_dir.to_string_lossy(),
             "fsync_on_append": false,
-            "max_messages_per_context": max_messages_per_context,
         }),
     );
     document
@@ -102,7 +100,7 @@ impl JsonlHarness {
 
 async fn setup_jsonl() -> JsonlHarness {
     let temp = tempfile::tempdir().expect("unique jsonl temp directory");
-    let harness = setup(jsonl_document(temp.path(), None)).await;
+    let harness = setup(jsonl_document(temp.path())).await;
     JsonlHarness { harness, _temp: temp }
 }
 
@@ -679,7 +677,7 @@ async fn jsonl_baseline() -> (
 
 #[tokio::test]
 async fn memory_capture_restores_complete_state_and_histories() {
-    let harness = setup(memory_document(None)).await;
+    let harness = setup(memory_document()).await;
     let first = SessionId::new("session-one");
     let second = SessionId::new("session-two");
     let mut first_meta = rich_meta(&first, 100);
@@ -731,7 +729,7 @@ async fn memory_capture_restores_complete_state_and_histories() {
     assert_eq!(first_view.agents[1].agent_id, sub);
     assert_eq!(first_view.agents[1].messages, sub_history);
 
-    let restored = setup(memory_document(Some(1))).await;
+    let restored = setup(memory_document()).await;
     let stale = SessionId::new("pre-restore-stale");
     create_session(&restored.store, rich_meta(&stale, 999)).await;
     prepare_and_apply(&restored, &payload).await;
@@ -753,7 +751,7 @@ async fn memory_capture_restores_complete_state_and_histories() {
     assert_eq!(
         load_history(&restored.store, &first, &root).await,
         root_history,
-        "restored history must not be truncated by the current hot threshold"
+        "restored history must preserve complete messages"
     );
     assert_eq!(load_history(&restored.store, &first, &sub).await, sub_history);
 
@@ -765,14 +763,15 @@ async fn memory_capture_restores_complete_state_and_histories() {
         .await
         .expect("append after restore");
     must_complete(lease.release()).await.expect("release restored lease");
-    let pruned = load_history(&restored.store, &first, &root).await;
-    assert_eq!(pruned.len(), 1, "the current hot threshold applies to later appends");
-    assert_eq!(pruned[0].role, Role::System);
+    let mut expected = root_history.clone();
+    expected.push(user_message("post-restore append", 8));
+    let complete = load_history(&restored.store, &first, &root).await;
+    assert_eq!(complete, expected, "later appends preserve complete history");
 }
 
 #[tokio::test]
 async fn memory_checkpoint_v2_round_trips_the_ordered_turn_journal() {
-    let harness = setup(memory_document(None)).await;
+    let harness = setup(memory_document()).await;
     let session = SessionId::new("memory-metrics");
     create_session(&harness.store, rich_meta(&session, 100)).await;
     let root = AgentId::new(ROOT_AGENT);
@@ -815,7 +814,7 @@ async fn memory_checkpoint_v2_round_trips_the_ordered_turn_journal() {
     let view = payload_view(&payload);
     assert_eq!(view.sessions[0].turn_metrics, records);
 
-    let restored = setup(memory_document(None)).await;
+    let restored = setup(memory_document()).await;
     let prepared = must_complete(
         participant(&restored).prepare_restore(
             &restored.scope,
@@ -873,7 +872,7 @@ async fn memory_checkpoint_v2_round_trips_the_ordered_turn_journal() {
     let mut legacy_v2: Value = serde_json::from_slice(&payload).expect("v3 payload");
     strip_v3_recovery_fields(&mut legacy_v2);
     let legacy_v2 = serde_json::to_vec(&legacy_v2).expect("serialize legacy v2 payload");
-    let restored_v2 = setup(memory_document(None)).await;
+    let restored_v2 = setup(memory_document()).await;
     let prepared = must_complete(
         participant(&restored_v2).prepare_restore(&restored_v2.scope, 2, &legacy_v2),
     )
@@ -899,7 +898,7 @@ async fn memory_checkpoint_v2_round_trips_the_ordered_turn_journal() {
 
 #[tokio::test]
 async fn memory_checkpoint_v2_round_trips_child_conversations_and_accepts_legacy_v2() {
-    let harness = setup(memory_document(None)).await;
+    let harness = setup(memory_document()).await;
     let session = SessionId::new("memory-child-conversation");
     create_session(&harness.store, rich_meta(&session, 100)).await;
     let mut conversation = ChildConversation {
@@ -928,7 +927,7 @@ async fn memory_checkpoint_v2_round_trips_child_conversations_and_accepts_legacy
         vec![conversation.clone()]
     );
 
-    let restored = setup(memory_document(None)).await;
+    let restored = setup(memory_document()).await;
     prepare_and_apply(&restored, &payload).await;
     let lease = must_complete(restored.store.lease_session(&session))
         .await
@@ -951,7 +950,7 @@ async fn memory_checkpoint_v2_round_trips_child_conversations_and_accepts_legacy
             .remove("child_conversations");
     }
     let legacy_v2 = serde_json::to_vec(&legacy_v2).expect("serialize legacy v2 payload");
-    let restored_legacy = setup(memory_document(None)).await;
+    let restored_legacy = setup(memory_document()).await;
     let prepared = must_complete(
         participant(&restored_legacy).prepare_restore(
             &restored_legacy.scope,
@@ -984,7 +983,7 @@ async fn memory_checkpoint_v2_round_trips_child_conversations_and_accepts_legacy
         .expect("child conversation object")
         .remove("title");
     let legacy_title = serde_json::to_vec(&legacy_title).expect("serialize legacy child title");
-    let restored_legacy_title = setup(memory_document(None)).await;
+    let restored_legacy_title = setup(memory_document()).await;
     let prepared = must_complete(
         participant(&restored_legacy_title).prepare_restore(
             &restored_legacy_title.scope,
@@ -1017,7 +1016,7 @@ async fn memory_checkpoint_v2_round_trips_child_conversations_and_accepts_legacy
 
 #[tokio::test]
 async fn memory_legacy_v1_restore_has_no_recorded_turn_metrics() {
-    let harness = setup(memory_document(None)).await;
+    let harness = setup(memory_document()).await;
     let session = SessionId::new("memory-legacy-metrics");
     create_session(&harness.store, rich_meta(&session, 100)).await;
     append_turn_metrics(
@@ -1047,7 +1046,7 @@ async fn memory_legacy_v1_restore_has_no_recorded_turn_metrics() {
     }
     let legacy = serde_json::to_vec(&legacy).expect("serialize legacy v1 payload");
 
-    let restored = setup(memory_document(None)).await;
+    let restored = setup(memory_document()).await;
     let prepared = must_complete(
         participant(&restored).prepare_restore(&restored.scope, 1, &legacy),
     )
@@ -1080,13 +1079,13 @@ async fn memory_legacy_v1_restore_has_no_recorded_turn_metrics() {
 
 #[tokio::test]
 async fn memory_empty_payload_is_structural_and_restores_empty_state() {
-    let harness = setup(memory_document(None)).await;
+    let harness = setup(memory_document()).await;
     let payload = capture_payload(&harness).await;
     let view = payload_view(&payload);
     assert_eq!(view.backend, "memory");
     assert!(view.sessions.is_empty());
 
-    let restored = setup(memory_document(None)).await;
+    let restored = setup(memory_document()).await;
     prepare_and_apply(&restored, &payload).await;
     assert!(must_complete(restored.store.list_sessions())
         .await
@@ -1096,7 +1095,7 @@ async fn memory_empty_payload_is_structural_and_restores_empty_state() {
 
 #[tokio::test]
 async fn memory_capture_cross_checks_complete_metadata_and_aba() {
-    let harness = setup(memory_document(None)).await;
+    let harness = setup(memory_document()).await;
     let session = SessionId::new("memory-aba");
     let authoritative = rich_meta(&session, 200);
     create_session(&harness.store, authoritative.clone()).await;
@@ -1134,7 +1133,7 @@ async fn memory_capture_cross_checks_complete_metadata_and_aba() {
 
 #[tokio::test]
 async fn memory_restore_rejects_invalid_payload_shapes_before_apply() {
-    let harness = setup(memory_document(None)).await;
+    let harness = setup(memory_document()).await;
     let session = SessionId::new("shape-session");
     let meta = rich_meta(&session, 100);
     create_session(&harness.store, meta.clone()).await;
@@ -1239,7 +1238,7 @@ async fn participant_fails_closed_before_init_and_quiesce_is_safe() {
 
 #[tokio::test]
 async fn restore_rejects_schema_and_backend_mismatches_before_apply() {
-    let memory = setup(memory_document(None)).await;
+    let memory = setup(memory_document()).await;
     let memory_payload = capture_payload(&memory).await;
     assert_checkpoint_error(
         must_complete(participant(&memory).prepare_restore(&memory.scope, 4, &memory_payload))
@@ -2466,7 +2465,7 @@ async fn jsonl_payload_validation_rejects_invalid_or_tampered_fingerprints() {
 
 #[tokio::test]
 async fn jsonl_restore_rejects_memory_payload() {
-    let memory = setup(memory_document(None)).await;
+    let memory = setup(memory_document()).await;
     let memory_session = SessionId::new("memory-payload");
     create_session(
         &memory.store,
@@ -2485,7 +2484,7 @@ async fn jsonl_restore_rejects_memory_payload() {
 
 #[tokio::test]
 async fn memory_checkpoint_rejects_legacy_model_metadata() {
-    let capture = setup(memory_document(None)).await;
+    let capture = setup(memory_document()).await;
     let legacy_session = SessionId::new("legacy-model-capture");
     let mut legacy_meta = rich_meta(&legacy_session, 100);
     legacy_meta
@@ -2504,12 +2503,12 @@ async fn memory_checkpoint_rejects_legacy_model_metadata() {
         "failed capture does not rewrite stored metadata"
     );
 
-    let source = setup(memory_document(None)).await;
+    let source = setup(memory_document()).await;
     let session = SessionId::new("legacy-model-restore");
     create_session(&source.store, rich_meta(&session, 200)).await;
     let baseline = capture_payload(&source).await;
 
-    let restored = setup(memory_document(None)).await;
+    let restored = setup(memory_document()).await;
     let existing = rich_meta(&SessionId::new("preexisting-before-model-restore"), 300);
     create_session(&restored.store, existing.clone()).await;
     let before = must_complete(restored.store.list_sessions())
@@ -2618,7 +2617,7 @@ async fn jsonl_checkpoint_rejects_legacy_model_metadata_without_file_mutation() 
 
 #[tokio::test]
 async fn memory_checkpoint_v3_round_trips_recovery_records_and_invalidates_freshness() {
-    let harness = setup(memory_document(None)).await;
+    let harness = setup(memory_document()).await;
     let session = SessionId::new("memory-v3-recovery");
     create_session(&harness.store, rich_meta(&session, 100)).await;
     let root = AgentId::new(ROOT_AGENT);
@@ -2690,7 +2689,7 @@ async fn memory_checkpoint_v3_round_trips_recovery_records_and_invalidates_fresh
         "unsupported recovery record version",
     );
 
-    let restored = setup(memory_document(None)).await;
+    let restored = setup(memory_document()).await;
     prepare_and_apply(&restored, &payload).await;
     let loaded = load_recovery(&restored.store, &session, &root)
         .await
@@ -2707,7 +2706,7 @@ async fn memory_checkpoint_v3_round_trips_recovery_records_and_invalidates_fresh
 
 #[tokio::test]
 async fn memory_checkpoint_v3_rejects_conflicting_recovery_artifact_snapshots() {
-    let harness = setup(memory_document(None)).await;
+    let harness = setup(memory_document()).await;
     let session = SessionId::new("memory-v3-artifacts");
     create_session(&harness.store, rich_meta(&session, 100)).await;
     let root = AgentId::new(ROOT_AGENT);

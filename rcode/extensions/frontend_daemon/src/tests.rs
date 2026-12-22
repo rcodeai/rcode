@@ -18566,6 +18566,209 @@ async fn session_tools_reads_page_live_work_bounds_and_private_detail() {
     finish_run(run_task).await.expect("graceful daemon shutdown");
 }
 
+fn json_has_key(value: &Value, key: &str) -> bool {
+    match value {
+        Value::Object(object) => {
+            object.contains_key(key) || object.values().any(|value| json_has_key(value, key))
+        }
+        Value::Array(values) => values.iter().any(|value| json_has_key(value, key)),
+        _ => false,
+    }
+}
+
+fn assert_no_private_presentation_extras(value: &Value) {
+    for key in [
+        "bgtask",
+        "bgtask_report",
+        "provider_extra",
+        "display_id",
+        "display_eligible",
+    ] {
+        assert!(
+            !json_has_key(value, key),
+            "private presentation extra {key} leaked into wire: {value}"
+        );
+    }
+}
+
+// Spec: DMN-API-06 / DMN-ACC-22 / PROTO-API-13. A persisted report is one ordinary root
+// presentation on list, explicit view, child inspection and the live completion route; private
+// report provenance never reaches any wire.
+#[tokio::test]
+async fn tool_presentation_report_matches_protocol_wire_across_list_view_child_and_live() {
+    let config = api_test_config();
+    let scope = Scope::new_root(document(&config));
+    let session_id = "report-wire-session";
+    let meta = session_meta(session_id);
+    let session_scope = scope.fork();
+    let controller = Arc::new(ApiTestController::new(scope.id(), vec![meta.clone()]));
+    controller.add_live(
+        meta.clone(),
+        api_live_status(&meta, session_scope.id(), false, false, Some(0)),
+        None,
+    );
+    let mut report = api_tool_presentation(
+        session_id,
+        "bgtask-report:task-1@exec-origin",
+        "REPORT TRUE RESULT",
+    );
+    report.status = ToolPresentationStatus::Succeeded;
+    report.revision = 1;
+    report.summary = "succeeded".to_string();
+    report.duration_ms = Some(12);
+    report.result_markdown = Some("**report frame**".to_string());
+    controller.set_tool_presentations(session_id, Some(vec![report.clone()]));
+
+    let child_agent_id = AgentId::new("child-report");
+    let child_summary = SubagentSummary {
+        child_agent_id: child_agent_id.clone(),
+        parent_agent_id: AgentId::new(format!("{session_id}.agent-0")),
+        role: Some("worker".to_string()),
+        title: Some("Report child".to_string()),
+        context_mode: ContextMode::Isolated,
+        running: false,
+        task_summary: Some("background child".to_string()),
+        created_at: Some(1),
+        resumed_at: None,
+        failed: Some(false),
+        retryable: Some(false),
+    };
+    let mut child_report = report.clone();
+    child_report.agent_id = child_agent_id.clone();
+    child_report.is_root = false;
+    child_report.parent_execution_id = Some("exec-origin".to_string());
+    let child_view = SubagentView {
+        summary: child_summary,
+        messages: vec![SubagentMessage {
+            role: rcode_protocol::Role::System,
+            content: "REPORT MODEL BODY".to_string(),
+            tool_call_names: Vec::new(),
+            thinking: None,
+            anchor: None,
+            presentation: Some(child_report),
+        }],
+        live: Vec::new(),
+        metrics: Vec::new(),
+        truncated: false,
+    };
+    controller.set_subagent_view(session_id, &child_agent_id.0, Some(child_view.clone()));
+    scope
+        .register_service::<dyn SessionController>(controller)
+        .expect("register session controller");
+    let extension = Arc::new(FrontendDaemonExtension::new());
+    initialize_daemon(&extension, &scope).await;
+    let addr = tcp_endpoint(extension.as_ref());
+    let run_task = spawn_run(&extension, &scope);
+    let mut client = tcp_client(addr).await;
+
+    let list_id = client
+        .send_request(
+            "session.tools.list",
+            json!({ "session_id": session_id }),
+        )
+        .await;
+    let (list_response, notifications) = client.read_until_response(list_id).await;
+    assert!(notifications.is_empty());
+    let expected_page =
+        rcode_protocol::tool_presentation_page(std::slice::from_ref(&report), None, 50)
+            .expect("summarize report presentation");
+    assert_eq!(
+        list_response["result"],
+        serde_json::to_value(expected_page).expect("serialize expected report page")
+    );
+    assert!(list_response["result"]["items"][0]
+        .get("content")
+        .is_none());
+    assert!(list_response["result"]["items"][0]
+        .get("result_markdown")
+        .is_none());
+    assert_no_private_presentation_extras(&list_response["result"]);
+
+    let view_id = client
+        .send_request(
+            "session.tools.view",
+            json!({
+                "session_id": session_id,
+                "execution_id": "bgtask-report:task-1@exec-origin",
+            }),
+        )
+        .await;
+    let (view_response, notifications) = client.read_until_response(view_id).await;
+    assert!(notifications.is_empty());
+    let expected_detail = rcode_protocol::tool_presentation_detail(
+        &report,
+        0,
+        rcode_protocol::TOOL_PRESENTATION_DETAIL_DEFAULT_LIMIT,
+    )
+    .expect("project report detail");
+    assert_eq!(
+        view_response["result"],
+        serde_json::to_value(expected_detail).expect("serialize expected report detail")
+    );
+    assert_eq!(
+        view_response["result"]["presentation"]["result_markdown"],
+        json!("**report frame**")
+    );
+    assert_no_private_presentation_extras(&view_response["result"]);
+
+    let child_id = client
+        .send_request(
+            "session.subagents.view",
+            json!({
+                "session_id": session_id,
+                "child_agent_id": child_agent_id.0,
+            }),
+        )
+        .await;
+    let (child_response, notifications) = client.read_until_response(child_id).await;
+    assert!(notifications.is_empty());
+    assert_eq!(
+        child_response["result"],
+        serde_json::to_value(&child_view).expect("serialize expected child view")
+    );
+    assert_eq!(
+        child_response["result"]["messages"][0]["presentation"]["execution_id"],
+        json!("bgtask-report:task-1@exec-origin")
+    );
+    assert_no_private_presentation_extras(&child_response["result"]);
+
+    let (subscribe, notifications) = client
+        .subscribe_session_events(session_id, &["tool.presentation.completed"])
+        .await;
+    assert_eq!(
+        subscribe["result"]["events"],
+        json!(["tool.presentation.completed"])
+    );
+    assert!(notifications.is_empty());
+    let agent_scope = session_scope.fork();
+    bind_root_agent_context(&agent_scope, session_id);
+    agent_scope
+        .event_bus()
+        .publish(
+            &topics::TOOL_PRESENTATION_COMPLETED,
+            &agent_scope,
+            "report_wire_test",
+            None,
+            report.clone(),
+        )
+        .await
+        .expect("publish report completion");
+    extension
+        .quiesce(&scope, QuiescePhase::DrainObservers)
+        .await
+        .expect("drain report completion");
+    let notification = client.read_next_frame().await;
+    assert_eq!(notification["method"], json!("tool.presentation.completed"));
+    assert_eq!(
+        notification["params"],
+        serde_json::to_value(&report).expect("serialize expected live report")
+    );
+    assert_no_private_presentation_extras(&notification["params"]);
+
+    scope.request_shutdown();
+    finish_run(run_task).await.expect("graceful daemon shutdown");
+}
+
 // Spec: DMN-ACC-22 / DMN-API-06 / PROTO-API-13.
 #[tokio::test]
 async fn session_tools_failed_reference_list_and_view_expose_protocol_detail() {

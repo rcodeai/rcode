@@ -20,28 +20,20 @@ const OWNER_VALIDATOR_ID: &str = "session_store.validate";
 
 const BACKEND_FIELD: FieldKey = FieldKey::new("backend");
 const DATA_DIR_FIELD: FieldKey = FieldKey::new("data_dir");
-const MAX_MESSAGES_FIELD: FieldKey = FieldKey::new("max_messages_per_context");
 const FSYNC_FIELD: FieldKey = FieldKey::new("fsync_on_append");
 
 const BACKEND_PATH: FieldPath = FieldPath::new(&[CONFIG_NAMESPACE, "backend"]);
 const DATA_DIR_PATH: FieldPath = FieldPath::new(&[CONFIG_NAMESPACE, "data_dir"]);
-const MAX_MESSAGES_PATH: FieldPath = FieldPath::new(&[CONFIG_NAMESPACE, "max_messages_per_context"]);
 const FSYNC_PATH: FieldPath = FieldPath::new(&[CONFIG_NAMESPACE, "fsync_on_append"]);
 
 const BACKEND_VALUE: FactKey<StoreBackend> = FactKey::new("session_store.backend.final");
 const DATA_DIR_VALUE: FactKey<Option<PathBuf>> = FactKey::new("session_store.data_dir.final");
 const DATA_DIR_DEFAULT: FactKey<Option<PathBuf>> = FactKey::new("session_store.data_dir.default");
-const MAX_MESSAGES_VALUE: FactKey<Option<usize>> =
-    FactKey::new("session_store.max_messages_per_context.final");
-const MAX_MESSAGES_DEFAULT: FactKey<Option<usize>> =
-    FactKey::new("session_store.max_messages_per_context.default");
 const FSYNC_VALUE: FactKey<bool> = FactKey::new("session_store.fsync_on_append.final");
 
 const BACKEND_PRESENTATION: PresentationKey = PresentationKey::new("session_store.backend", BACKEND_PATH);
 const DATA_DIR_PRESENTATION: PresentationKey =
     PresentationKey::new("session_store.data_dir", DATA_DIR_PATH);
-const MAX_MESSAGES_PRESENTATION: PresentationKey =
-    PresentationKey::new("session_store.max_messages_per_context", MAX_MESSAGES_PATH);
 const FSYNC_PRESENTATION: PresentationKey = PresentationKey::new("session_store.fsync_on_append", FSYNC_PATH);
 
 #[derive(Clone)]
@@ -80,20 +72,6 @@ impl OwnerBindings {
             compute_data_dir,
         ))?;
         registration.register_fact(FactDeclaration::new(
-            MAX_MESSAGES_DEFAULT,
-            clone_context(context),
-            [],
-            [],
-            default_max_messages,
-        ))?;
-        registration.register_fact(FactDeclaration::new(
-            MAX_MESSAGES_VALUE,
-            clone_context(context),
-            [MAX_MESSAGES_FIELD],
-            [InputDeclaration::required(MAX_MESSAGES_DEFAULT)],
-            compute_max_messages,
-        ))?;
-        registration.register_fact(FactDeclaration::new(
             FSYNC_VALUE,
             clone_context(context),
             [FSYNC_FIELD],
@@ -119,12 +97,6 @@ impl OwnerBindings {
             )
             .with_syntax(InputSyntax::String),
         )?;
-        registration.register_presentation(PresentationDeclaration::new(
-            MAX_MESSAGES_PRESENTATION,
-            "limit retained messages in each agent history",
-            [MAX_MESSAGES_VALUE.id(), MAX_MESSAGES_DEFAULT.id()],
-            [MAX_MESSAGES_FIELD],
-        ))?;
         registration.register_presentation(
             PresentationDeclaration::new(
                 FSYNC_PRESENTATION,
@@ -151,7 +123,6 @@ impl OwnerBindings {
         Ok(SessionStoreConfig {
             backend: (*evaluation.get(&BACKEND_VALUE)?).clone(),
             data_dir: (*evaluation.get(&DATA_DIR_VALUE)?).clone(),
-            max_messages_per_context: *evaluation.get(&MAX_MESSAGES_VALUE)?,
             fsync_on_append: *evaluation.get(&FSYNC_VALUE)?,
         })
     }
@@ -194,21 +165,6 @@ impl OwnerBindings {
                     PresentationRow::default_only(
                         DATA_DIR_PRESENTATION,
                         Some(project_data_dir(default.as_ref())),
-                    ),
-                )?;
-            } else if key == MAX_MESSAGES_PRESENTATION {
-                let Some(default) = payload.evaluation(
-                    &self.registration,
-                    &MAX_MESSAGES_PRESENTATION,
-                    &MAX_MESSAGES_DEFAULT,
-                )? else {
-                    return Ok(());
-                };
-                payload.push(
-                    &self.registration,
-                    PresentationRow::default_only(
-                        MAX_MESSAGES_PRESENTATION,
-                        Some(project_limit(*default)),
                     ),
                 )?;
             }
@@ -255,29 +211,6 @@ impl OwnerBindings {
                 Disclosure::Known(project_data_dir(value.as_ref())),
                 Disclosure::Known(ApplyTiming::Restart),
                 source_for(payload, &DATA_DIR_FIELD)?,
-            );
-            payload.push(&self.registration, row)?;
-        } else if key == MAX_MESSAGES_PRESENTATION {
-            let Some(value) = payload.evaluation(
-                &self.registration,
-                &MAX_MESSAGES_PRESENTATION,
-                &MAX_MESSAGES_VALUE,
-            )? else {
-                return Ok(());
-            };
-            let Some(default) = payload.evaluation(
-                &self.registration,
-                &MAX_MESSAGES_PRESENTATION,
-                &MAX_MESSAGES_DEFAULT,
-            )? else {
-                return Ok(());
-            };
-            let row = PresentationRow::new(
-                MAX_MESSAGES_PRESENTATION,
-                Disclosure::Known(Some(project_limit(*default))),
-                Disclosure::Known(project_limit(*value)),
-                Disclosure::Known(ApplyTiming::NextUse),
-                source_for(payload, &MAX_MESSAGES_FIELD)?,
             );
             payload.push(&self.registration, row)?;
         } else if key == FSYNC_PRESENTATION {
@@ -344,18 +277,6 @@ fn owner_declaration() -> OwnerDeclaration {
                 PersistenceSensitivity::Sensitive,
             ),
             FieldDeclaration::new(
-                MAX_MESSAGES_FIELD,
-                MAX_MESSAGES_PATH,
-                MAX_MESSAGES_VALUE.id(),
-                Some(MAX_MESSAGES_DEFAULT.id()),
-                FieldAbsent::DefaultFact,
-                FieldNull::ExplicitNone,
-                ApplyTiming::NextUse,
-                None,
-                DisclosurePolicy::OwnerSafeProjection,
-                PersistenceSensitivity::Ordinary,
-            ),
-            FieldDeclaration::new(
                 FSYNC_FIELD,
                 FSYNC_PATH,
                 FSYNC_VALUE.id(),
@@ -398,25 +319,6 @@ fn compute_data_dir(
     })
 }
 
-fn default_max_messages(_: &Candidate<'_>, _: &DeclaredInputs<'_>) -> CoreResult<Option<usize>> {
-    Ok(None)
-}
-
-fn compute_max_messages(
-    candidate: &Candidate<'_>,
-    inputs: &DeclaredInputs<'_>,
-) -> CoreResult<Option<usize>> {
-    candidate.with_raw_field(&MAX_MESSAGES_FIELD, |document, field_path| {
-        let path = field_path.to_core_path()?;
-        let Some(value) = config_value_at(document, &path) else {
-            return Ok((*inputs.get(&MAX_MESSAGES_DEFAULT)?).clone());
-        };
-        serde_json::from_value::<Option<usize>>(value.clone()).map_err(|_| {
-            CoreError::Config("configuration value 'session_store.max_messages_per_context' is invalid".to_string())
-        })
-    })
-}
-
 fn compute_fsync(candidate: &Candidate<'_>, _: &DeclaredInputs<'_>) -> CoreResult<bool> {
     read_required(candidate, &FSYNC_FIELD, "session_store.fsync_on_append")
 }
@@ -448,13 +350,6 @@ fn source_for(
         .find(|field| field.key() == key)
         .ok_or_else(|| CoreError::Config("session_store presentation field is not registered".to_string()))?;
     Ok(payload.evidence().source(field))
-}
-
-fn project_limit(value: Option<usize>) -> SafeDisplayValue {
-    match value {
-        Some(limit) => SafeDisplayValue::integer(limit as u64),
-        None => SafeDisplayValue::absent(),
-    }
 }
 
 fn project_data_dir(value: &Option<PathBuf>) -> SafeDisplayValue {

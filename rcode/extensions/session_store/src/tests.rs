@@ -18,10 +18,7 @@ use rcode_config_contract::{
     PresentationRequest, PresentationView, SourceFlags,
 };
 use crate::checkpoint::SessionStoreCheckpointParticipant;
-use crate::common::{
-    prune_messages, prune_messages_with_positions, recovery_binds_history,
-    recovery_is_monotonic_progress,
-};
+use crate::common::{recovery_binds_history, recovery_is_monotonic_progress};
 use crate::home::HomeReader;
 use crate::jsonl::{
     write_interrupted_named_admission_for_test, JsonlSessionStore, ListingGate, TransactionGate,
@@ -76,7 +73,6 @@ fn memory_config() -> SessionStoreConfig {
     SessionStoreConfig {
         backend: StoreBackend::Memory,
         data_dir: None,
-        max_messages_per_context: None,
         fsync_on_append: false,
     }
 }
@@ -85,17 +81,15 @@ fn jsonl_config(data_dir: &Path) -> SessionStoreConfig {
     SessionStoreConfig {
         backend: StoreBackend::Jsonl,
         data_dir: Some(data_dir.to_path_buf()),
-        max_messages_per_context: None,
         fsync_on_append: false,
     }
 }
 
 /// JSONL configuration with the omitted `data_dir` (default home layout).
-fn home_jsonl_config(max_messages_per_context: Option<usize>) -> SessionStoreConfig {
+fn home_jsonl_config() -> SessionStoreConfig {
     SessionStoreConfig {
         backend: StoreBackend::Jsonl,
         data_dir: None,
-        max_messages_per_context,
         fsync_on_append: false,
     }
 }
@@ -248,13 +242,12 @@ fn spawn_run(
 
 async fn wait_for_settings(
     mut settings: tokio::sync::watch::Receiver<HotSettings>,
-    max_messages: Option<usize>,
     fsync: bool,
 ) {
     loop {
         let applied = {
             let hot = settings.borrow();
-            hot.max_messages_per_context == max_messages && hot.fsync_on_append == fsync
+            hot.fsync_on_append == fsync
         };
         if applied {
             return;
@@ -497,27 +490,28 @@ async fn exercise_turn_journal(
     lease
         .append_message(&root_agent, DialogMessage::user("old", 1))
         .await
-        .expect("append old retained message");
+        .expect("append old message");
     lease
         .append_message(&root_agent, DialogMessage::user("new", 2))
         .await
-        .expect("append new retained message");
+        .expect("append new message");
+    let complete = vec![DialogMessage::user("old", 1), DialogMessage::user("new", 2)];
     assert_eq!(
-        lease.load_messages(&root_agent).await.expect("load retained message"),
-        vec![DialogMessage::user("new", 2)]
+        lease.load_messages(&root_agent).await.expect("load complete history"),
+        complete
     );
     lease
         .fork_messages(&root_agent, &child_agent)
         .await
-        .expect("fork retained messages");
+        .expect("fork complete history");
     assert_eq!(
-        lease.load_messages(&child_agent).await.expect("load forked message"),
-        vec![DialogMessage::user("new", 2)]
+        lease.load_messages(&child_agent).await.expect("load forked history"),
+        complete
     );
     assert_eq!(
         lease.summarize_turn_metrics().await.expect("summary after fork"),
         Some(summary.clone()),
-        "message retention and forks do not copy or prune session metrics"
+        "message appends and forks do not copy or prune session metrics"
     );
     lease.release().await.expect("release metrics lease");
     summary
@@ -2339,7 +2333,7 @@ async fn required_fields_and_optional_defaults() {
         assert!(extension.runtime_handle().is_none());
     }
 
-    // `data_dir` / `max_messages_per_context` may be omitted for Memory.
+    // `data_dir` may be omitted for Memory.
     let scope = Scope::new_root(raw_document(
         json!({"backend": "memory", "fsync_on_append": false}),
     ));
@@ -2402,7 +2396,6 @@ async fn config_contract_preserves_required_defaults_safe_evidence_and_restart_c
             "session_store.backend",
             "session_store.data_dir",
             "session_store.fsync_on_append",
-            "session_store.max_messages_per_context",
         ]
         .into_iter()
         .collect()
@@ -2426,7 +2419,6 @@ async fn config_contract_preserves_required_defaults_safe_evidence_and_restart_c
         syntax_for("session_store.fsync_on_append"),
         Some(InputSyntax::Bool)
     );
-    assert_eq!(syntax_for("session_store.max_messages_per_context"), None);
 
     let backend_path = ConfigPath::new([CONFIG_NAMESPACE, "backend"]).expect("backend path");
     let data_dir_path = ConfigPath::new([CONFIG_NAMESPACE, "data_dir"]).expect("data_dir path");
@@ -2513,39 +2505,6 @@ async fn config_contract_preserves_required_defaults_safe_evidence_and_restart_c
             .persistence_sensitivity(&unknown_path)
             .expect("unknown sensitivity"),
         None
-    );
-
-    let max_metadata = metadata
-        .iter()
-        .find(|item| item.key().name() == "session_store.max_messages_per_context")
-        .expect("safe message-limit presentation")
-        .clone();
-    assert_eq!(max_metadata.field_closure().len(), 1);
-    assert_eq!(
-        max_metadata.field_closure()[0].path().segments(),
-        &[CONFIG_NAMESPACE, "max_messages_per_context"]
-    );
-    let max_rows = make_presentation_batch(scope, &graph, max_metadata, true)
-        .dispatch(scope)
-        .await
-        .expect("message-limit presentation");
-    let max_row = max_rows.first().expect("message-limit row");
-    assert!(matches!(
-        &max_row.default,
-        Disclosure::Known(Some(value)) if value.as_str() == "absent"
-    ));
-    assert!(matches!(
-        &max_row.effective,
-        Disclosure::Known(value) if value.as_str() == "absent"
-    ));
-    assert_eq!(max_row.apply, Disclosure::Known(ApplyTiming::NextUse));
-    assert_eq!(max_row.pending, Disclosure::Known(None));
-    assert_eq!(
-        max_row.source,
-        Disclosure::Known(SourceFlags {
-            file: true,
-            ..SourceFlags::default()
-        })
     );
 
     let fsync_metadata = metadata
@@ -2675,7 +2634,7 @@ async fn invalid_session_store_section_rejection_is_value_free() {
 
 #[tokio::test]
 async fn jsonl_missing_home_is_config_error() {
-    let config = home_jsonl_config(None);
+    let config = home_jsonl_config();
     let scope = Scope::new_root(document(&config));
     let extension = SessionStoreExtension::with_home_reader(missing_home_reader());
     let error = start_extension(&extension, &scope)
@@ -2697,7 +2656,7 @@ async fn jsonl_missing_home_is_config_error() {
 async fn explicit_tilde_data_dir_expands_with_the_injected_home() {
     let temp = tempfile::tempdir().expect("temp dir");
     let home = temp.path().join("home");
-    let mut config = home_jsonl_config(None);
+    let mut config = home_jsonl_config();
     config.data_dir = Some(PathBuf::from("~/.rcode/custom"));
     let harness = setup_with_home(config, home_reader(home.as_path())).await;
 
@@ -2727,7 +2686,7 @@ async fn explicit_tilde_data_dir_expands_with_the_injected_home() {
 
 #[tokio::test]
 async fn explicit_tilde_data_dir_requires_home_but_memory_ignores_it() {
-    let mut config = home_jsonl_config(None);
+    let mut config = home_jsonl_config();
     config.data_dir = Some(PathBuf::from("~/store"));
     let scope = Scope::new_root(document(&config));
     let extension = SessionStoreExtension::with_home_reader(missing_home_reader());
@@ -2796,13 +2755,7 @@ async fn jsonl_explicit_layout_contract_survives_reopen() {
 
 #[tokio::test]
 async fn memory_prompt_cache_is_process_local_and_excluded_from_checkpoint() {
-    let config = memory_config();
-    let home = missing_home_reader();
-    let context = Arc::new(ConfigResolutionContext::new(home()));
-    let runtime = Arc::new(
-        StoreRuntime::new(&config, context).expect("memory store runtime"),
-    );
-    let memory = Arc::new(MemorySessionStore::new(runtime));
+    let memory = Arc::new(MemorySessionStore::new());
     let session = SessionId::new("memory-prompt-cache");
     let source = AgentId::new("CacheAgent");
     let alias = AgentId::new("cacheagent");
@@ -3828,7 +3781,7 @@ async fn jsonl_native_continuation_and_tool_error_survive_fork_and_reopen() {
 #[tokio::test]
 async fn jsonl_home_default_layout_round_trips() {
     let home = tempfile::tempdir().expect("home temp dir");
-    let config = home_jsonl_config(None);
+    let config = home_jsonl_config();
     let harness = setup_with_home(config.clone(), home_reader(home.path())).await;
     let snapshot = exercise_contract(&*harness.store).await;
 
@@ -3852,10 +3805,8 @@ async fn jsonl_home_default_layout_round_trips() {
 }
 
 #[tokio::test]
-async fn memory_turn_journal_survives_message_retention_and_is_deleted_with_session() {
-    let mut config = memory_config();
-    config.max_messages_per_context = Some(1);
-    let harness = setup(config).await;
+async fn memory_turn_journal_survives_message_appends_and_is_deleted_with_session() {
+    let harness = setup(memory_config()).await;
     let session = SessionId::new("memory-turn-journal");
     let expected = exercise_turn_journal(&*harness.store, &session).await;
 
@@ -3889,7 +3840,6 @@ async fn memory_turn_journal_survives_message_retention_and_is_deleted_with_sess
 async fn jsonl_turn_journal_round_trips_and_is_deleted_with_session() {
     let temp = tempfile::tempdir().expect("temp dir");
     let mut config = jsonl_config(temp.path());
-    config.max_messages_per_context = Some(1);
     config.fsync_on_append = true;
     let harness = setup(config.clone()).await;
     let session = SessionId::new("jsonl-turn-journal");
@@ -3967,8 +3917,8 @@ async fn jsonl_turn_journal_round_trips_and_is_deleted_with_session() {
         lease
             .load_messages(&AgentId::new("metrics-root"))
             .await
-            .expect("reopened retained history"),
-        vec![DialogMessage::user("new", 2)]
+            .expect("reopened complete history"),
+        vec![DialogMessage::user("old", 1), DialogMessage::user("new", 2)]
     );
     assert_eq!(
         lease
@@ -4718,12 +4668,11 @@ async fn jsonl_normal_appends_are_append_only() {
 }
 
 #[tokio::test]
-async fn jsonl_retention_compaction_is_atomic_and_durable() {
+async fn jsonl_appends_preserve_complete_history_without_compaction() {
     let temp = tempfile::tempdir().expect("temp dir");
-    let mut config = jsonl_config(temp.path());
-    config.max_messages_per_context = Some(3);
+    let config = jsonl_config(temp.path());
     let harness = setup(config.clone()).await;
-    let session = SessionId::new("compaction");
+    let session = SessionId::new("complete-history");
     let agent = AgentId::new("main");
     harness.store.create_session(rich_meta(&session, 1)).await.expect("create");
     harness
@@ -4746,31 +4695,30 @@ async fn jsonl_retention_compaction_is_atomic_and_durable() {
     let path = temp
         .path()
         .join("sessions")
-        .join("compaction")
+        .join("complete-history")
         .join("agents")
         .join("main.jsonl");
-    let encoded = tokio::fs::read(&path).await.expect("compacted file");
+    let encoded = tokio::fs::read(&path).await.expect("complete history file");
     assert_eq!(encoded.last(), Some(&b'\n'));
     let text = std::str::from_utf8(&encoded).expect("utf-8 jsonl");
     let lines = text.lines().collect::<Vec<_>>();
-    assert_eq!(lines.len(), 3, "compaction did not enforce retention");
+    assert_eq!(lines.len(), 7, "complete history must not be compacted");
     for line in &lines {
-        serde_json::from_str::<DialogMessage>(line).expect("valid compacted record");
+        serde_json::from_str::<DialogMessage>(line).expect("valid history record");
     }
     let history = harness.store.load_messages(&session, &agent).await.expect("history");
-    assert_eq!(history.len(), 3);
+    assert_eq!(history.len(), 7);
     assert_eq!(history[0].role, Role::System);
-    assert_eq!(history[1].content, "user-4");
-    assert_eq!(history[2].content, "user-5");
+    assert_eq!(history[6].content, "user-5");
 
-    // Compaction leaves no temporary artifact behind.
+    // Appends leave no temporary artifact behind.
     let mut entries = tokio::fs::read_dir(path.parent().expect("agents dir"))
         .await
         .expect("agents dir");
     while let Some(entry) = entries.next_entry().await.expect("entry") {
         assert!(
             !entry.file_name().to_string_lossy().contains(".tmp."),
-            "compaction left a temporary file"
+            "append left a temporary file"
         );
     }
 
@@ -4778,11 +4726,11 @@ async fn jsonl_retention_compaction_is_atomic_and_durable() {
         .store
         .append_message(&session, &agent, DialogMessage::user("user-6", 7))
         .await
-        .expect("append after compaction");
+        .expect("append after complete history");
     let final_history = harness.store.load_messages(&session, &agent).await.expect("final history");
-    assert_eq!(final_history.len(), 3);
-    assert_eq!(final_history[1].content, "user-5");
-    assert_eq!(final_history[2].content, "user-6");
+    assert_eq!(final_history.len(), 8);
+    assert_eq!(final_history[6].content, "user-5");
+    assert_eq!(final_history[7].content, "user-6");
 
     harness.extension.shutdown(&harness.scope).await.expect("flush");
     drop(harness);
@@ -4793,77 +4741,14 @@ async fn jsonl_retention_compaction_is_atomic_and_durable() {
     );
 }
 
-#[test]
-fn injection_receipt_prune_reports_sorted_original_positions_and_preserves_system() {
-    let mut messages = vec![
-        DialogMessage::system("system-0", 0),
-        DialogMessage::user("user-0", 1),
-        DialogMessage::system("system-1", 2),
-        DialogMessage::user("user-1", 3),
-        DialogMessage::user("user-2", 4),
-        DialogMessage::assistant("assistant-0", Vec::new(), 5),
-    ];
-    let mut removed_positions = Vec::new();
-    assert!(prune_messages_with_positions(
-        &mut messages,
-        Some(3),
-        &mut removed_positions
-    ));
-    assert_eq!(removed_positions, vec![1, 3, 4]);
-    let retained = messages
-        .iter()
-        .map(|message| message.content.as_str())
-        .collect::<Vec<_>>();
-    assert_eq!(retained, vec!["system-0", "system-1", "assistant-0"]);
-
-    let mut ordinary = vec![
-        DialogMessage::system("system-0", 0),
-        DialogMessage::user("user-0", 1),
-        DialogMessage::system("system-1", 2),
-        DialogMessage::user("user-1", 3),
-        DialogMessage::user("user-2", 4),
-        DialogMessage::assistant("assistant-0", Vec::new(), 5),
-    ];
-    assert!(prune_messages(&mut ordinary, Some(3)));
-    assert_eq!(ordinary, messages);
-
-    let mut systems = vec![
-        DialogMessage::system("system-0", 0),
-        DialogMessage::system("system-1", 1),
-        DialogMessage::user("new-entry", 2),
-    ];
-    let mut removed_positions = Vec::new();
-    assert!(prune_messages_with_positions(
-        &mut systems,
-        Some(1),
-        &mut removed_positions
-    ));
-    assert_eq!(removed_positions, vec![2], "new entry is indexed after pre-append history");
-    assert_eq!(systems.len(), 2);
-    assert!(systems.iter().all(|message| message.role == Role::System));
-
-    let mut unlimited = vec![DialogMessage::user("kept", 0)];
-    let mut removed_positions = Vec::new();
-    assert!(!prune_messages_with_positions(
-        &mut unlimited,
-        None,
-        &mut removed_positions
-    ));
-    assert!(removed_positions.is_empty());
-}
-
 #[tokio::test]
-async fn injection_receipt_matches_retention_for_memory_and_jsonl() {
+async fn append_receipts_report_no_removals_and_preserve_complete_history() {
     let temp = tempfile::tempdir().expect("temp dir");
-    let mut memory = memory_config();
-    memory.max_messages_per_context = Some(2);
-    let memory = setup(memory).await;
-    let mut jsonl = jsonl_config(temp.path());
-    jsonl.max_messages_per_context = Some(2);
-    let jsonl = setup(jsonl).await;
+    let memory = setup(memory_config()).await;
+    let jsonl = setup(jsonl_config(temp.path())).await;
 
     for (label, store) in [("memory", &memory.store), ("jsonl", &jsonl.store)] {
-        let session = SessionId::new(format!("injection-receipt-{label}"));
+        let session = SessionId::new(format!("append-receipt-{label}"));
         store.create_session(rich_meta(&session, 1)).await.expect("create session");
         let lease = store.lease_session(&session).await.expect("lease session");
 
@@ -4879,65 +4764,48 @@ async fn injection_receipt_matches_retention_for_memory_and_jsonl() {
             assert_eq!(
                 receipt.removed_positions,
                 Vec::<usize>::new(),
-                "{label}: system messages are never pruned"
+                "{label}: official stores report no removals"
             );
         }
         let receipt = lease
             .append_message_with_receipt(&systems, DialogMessage::user("new-entry", 10))
             .await
             .expect("append removable new message");
-        assert_eq!(
-            receipt.removed_positions,
-            vec![3],
-            "{label}: new entry is indexed after pre-append history"
-        );
+        assert!(receipt.removed_positions.is_empty());
         let history = lease.load_messages(&systems).await.expect("systems history");
-        assert_eq!(history.len(), 3, "{label}: system history is preserved");
-        assert!(history.iter().all(|message| message.role == Role::System));
+        assert_eq!(history.len(), 4, "{label}: complete history is preserved");
+        assert_eq!(history[3].content, "new-entry");
 
         let main = AgentId::new("main");
-        let receipt = lease
-            .append_message_with_receipt(&main, DialogMessage::system("system", 20))
-            .await
-            .expect("append system prefix");
-        assert!(receipt.removed_positions.is_empty());
-        let receipt = lease
-            .append_message_with_receipt(&main, DialogMessage::user("user-0", 21))
-            .await
-            .expect("append within limit");
-        assert!(receipt.removed_positions.is_empty());
-        let receipt = lease
-            .append_message_with_receipt(&main, DialogMessage::user("user-1", 22))
-            .await
-            .expect("append over limit");
-        assert_eq!(receipt.removed_positions, vec![1], "{label}: oldest non-system index");
-        let receipt = lease
-            .append_message_with_receipt(&main, DialogMessage::user("user-2", 23))
-            .await
-            .expect("append after pruning");
-        assert_eq!(
-            receipt.removed_positions,
-            vec![1],
-            "{label}: index is measured against pre-append history plus the new entry"
-        );
+        for message in [
+            DialogMessage::system("system", 20),
+            DialogMessage::user("user-0", 21),
+            DialogMessage::user("user-1", 22),
+            DialogMessage::user("user-2", 23),
+        ] {
+            let receipt = lease
+                .append_message_with_receipt(&main, message)
+                .await
+                .expect("append with receipt");
+            assert!(receipt.removed_positions.is_empty());
+        }
         lease
             .append_message(&main, DialogMessage::user("user-3", 24))
             .await
-            .expect("ordinary append keeps retention");
+            .expect("ordinary append");
         let history = lease.load_messages(&main).await.expect("main history");
-        assert_eq!(history.len(), 2);
+        assert_eq!(history.len(), 5);
         assert_eq!(history[0].role, Role::System);
-        assert_eq!(history[1].content, "user-3");
+        assert_eq!(history[1].content, "user-0");
+        assert_eq!(history[4].content, "user-3");
         lease.release().await.expect("release lease");
     }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn jsonl_concurrent_compaction_keeps_valid_records() {
+async fn jsonl_concurrent_appends_keep_valid_complete_records() {
     let temp = tempfile::tempdir().expect("temp dir");
-    let mut config = jsonl_config(temp.path());
-    config.max_messages_per_context = Some(4);
-    let harness = setup(config).await;
+    let harness = setup(jsonl_config(temp.path())).await;
     const SESSIONS: &[&str] = &["c-a", "c-b"];
     const AGENTS: &[&str] = &["main", "worker"];
 
@@ -4949,7 +4817,7 @@ async fn jsonl_concurrent_compaction_keeps_valid_records() {
             .expect("create");
     }
 
-    // One deterministic appender per context; contexts compact concurrently.
+    // One deterministic appender per context; contexts append concurrently.
     let barrier = Arc::new(tokio::sync::Barrier::new(SESSIONS.len() * AGENTS.len()));
     let mut tasks = Vec::new();
     for session in SESSIONS {
@@ -4978,7 +4846,7 @@ async fn jsonl_concurrent_compaction_keeps_valid_records() {
         }
     }
     for task in tasks {
-        task.await.expect("compaction task");
+        task.await.expect("append task");
     }
     for session in SESSIONS {
         for agent in AGENTS {
@@ -4988,29 +4856,28 @@ async fn jsonl_concurrent_compaction_keeps_valid_records() {
                 .store
                 .load_messages(&session_id, &agent_id)
                 .await
-                .expect("compacted history");
-            assert_eq!(history.len(), 4);
+                .expect("complete history");
+            assert_eq!(history.len(), 7);
             assert_eq!(history[0].role, Role::System);
-            assert_eq!(history[1].content, "user-3");
-            assert_eq!(history[2].content, "user-4");
-            assert_eq!(history[3].content, "user-5");
+            assert_eq!(history[1].content, "user-0");
+            assert_eq!(history[6].content, "user-5");
             let path = temp
                 .path()
                 .join("sessions")
                 .join(session)
                 .join("agents")
                 .join(format!("{agent}.jsonl"));
-            let encoded = tokio::fs::read(&path).await.expect("compacted file");
+            let encoded = tokio::fs::read(&path).await.expect("history file");
             let text = std::str::from_utf8(&encoded).expect("utf-8 jsonl");
             let lines = text.lines().collect::<Vec<_>>();
-            assert_eq!(lines.len(), 4);
+            assert_eq!(lines.len(), 7);
             for line in lines {
-                serde_json::from_str::<DialogMessage>(line).expect("valid compacted record");
+                serde_json::from_str::<DialogMessage>(line).expect("valid history record");
             }
         }
     }
 
-    // Same-agent concurrent appends + compaction never duplicate or corrupt retained records.
+    // Same-agent concurrent appends never duplicate or corrupt complete records.
     let shared_session = SessionId::new("c-a");
     let shared_agent = AgentId::new("shared");
     let barrier = Arc::new(tokio::sync::Barrier::new(4));
@@ -5042,11 +4909,11 @@ async fn jsonl_concurrent_compaction_keeps_valid_records() {
         .load_messages(&shared_session, &shared_agent)
         .await
         .expect("shared history");
-    assert_eq!(history.len(), 4);
+    assert_eq!(history.len(), 16);
     let mut contents = history.iter().map(|message| message.content.clone()).collect::<Vec<_>>();
     contents.sort();
     contents.dedup();
-    assert_eq!(contents.len(), 4, "retained records must be unique");
+    assert_eq!(contents.len(), 16, "all appended records must be unique");
     assert!(history.iter().all(|message| message.content.starts_with("shared-")));
 
     let path = temp
@@ -5055,12 +4922,12 @@ async fn jsonl_concurrent_compaction_keeps_valid_records() {
         .join("c-a")
         .join("agents")
         .join("shared.jsonl");
-    let encoded = tokio::fs::read(&path).await.expect("shared compacted file");
+    let encoded = tokio::fs::read(&path).await.expect("shared history file");
     let text = std::str::from_utf8(&encoded).expect("utf-8 jsonl");
     let lines = text.lines().collect::<Vec<_>>();
-    assert_eq!(lines.len(), 4);
+    assert_eq!(lines.len(), 16);
     for line in lines {
-        serde_json::from_str::<DialogMessage>(line).expect("valid compacted record");
+        serde_json::from_str::<DialogMessage>(line).expect("valid history record");
     }
 }
 
@@ -5344,7 +5211,7 @@ async fn config_validation_requires_section_and_fields_and_defers_topology_chang
 
     // Reverting the topology to the active values clears pending paths; the hot field applies.
     let mut hot = memory_config();
-    hot.max_messages_per_context = Some(2);
+    hot.fsync_on_append = true;
     let outcome = harness
         .authority
         .propose_reload(&scope, document(&hot))
@@ -5432,7 +5299,7 @@ async fn partial_reload_keeps_effective_store_and_applies_hot_fields() {
 
     // A valid hot change alongside the pending topology applies to the effective snapshot.
     let mut hot = topology.clone();
-    hot.max_messages_per_context = Some(2);
+    hot.fsync_on_append = true;
     let outcome = harness
         .authority
         .propose_reload(&scope, document(&hot))
@@ -5450,7 +5317,7 @@ async fn partial_reload_keeps_effective_store_and_applies_hot_fields() {
         try_recv(&mut restart).await.is_none(),
         "an unchanged pending path set must not republish config.restart_required"
     );
-    wait_for_settings(settings, Some(2), false).await;
+    wait_for_settings(settings, true).await;
 
     let effective = scope
         .config()
@@ -5459,40 +5326,41 @@ async fn partial_reload_keeps_effective_store_and_applies_hot_fields() {
         .expect("effective section present");
     assert_eq!(effective.backend, StoreBackend::Memory);
     assert_eq!(effective.data_dir, None);
-    assert_eq!(effective.max_messages_per_context, Some(2));
+    assert!(effective.fsync_on_append);
 
-    // The committed hot threshold governs subsequent appends on the still-active Memory store.
-    let pruned = SessionId::new("pending-hot-prune");
+    // The committed hot setting applies to the still-active Memory store without initializing
+    // the pending backend, and subsequent appends preserve complete history.
+    let complete = SessionId::new("pending-hot-fsync");
     harness
         .store
-        .create_session(rich_meta(&pruned, 3))
+        .create_session(rich_meta(&complete, 3))
         .await
-        .expect("create pruned session");
+        .expect("create hot session");
     harness
         .store
-        .append_message(&pruned, &agent, DialogMessage::system("system", 0))
+        .append_message(&complete, &agent, DialogMessage::system("system", 0))
         .await
         .expect("append system");
     for index in 0..4u64 {
         harness
             .store
             .append_message(
-                &pruned,
+                &complete,
                 &agent,
                 DialogMessage::user(format!("user-{index}"), index + 1),
             )
             .await
             .expect("append hot user");
     }
-    let history = harness.store.load_messages(&pruned, &agent).await.expect("pruned history");
-    assert_eq!(history.len(), 2);
+    let history = harness.store.load_messages(&complete, &agent).await.expect("complete history");
+    assert_eq!(history.len(), 5);
     assert_eq!(history[0].role, Role::System);
-    assert_eq!(history[1].content, "user-3");
+    assert_eq!(history[4].content, "user-3");
     assert!(!pending_data_dir.exists(), "hot reload must not initialize the pending backend");
 
     // Reverting topology to the active values clears pending paths without a version bump.
     let mut reverted = memory_config();
-    reverted.max_messages_per_context = Some(2);
+    reverted.fsync_on_append = true;
     let outcome = harness
         .authority
         .propose_reload(&scope, document(&reverted))
@@ -5785,7 +5653,7 @@ async fn home_availability_does_not_block_hot_reload() {
     let reader: HomeReader =
         Arc::new(move || if flag.load(Ordering::SeqCst) { Some(root.clone()) } else { None });
 
-    let config = home_jsonl_config(None);
+    let config = home_jsonl_config();
     let harness = setup_with_home(config.clone(), reader).await;
     let scope = harness.scope.clone();
     let session = SessionId::new("home-reload");
@@ -5805,7 +5673,7 @@ async fn home_availability_does_not_block_hot_reload() {
     // schema-valid hot candidate fail, and the active layout keeps serving (`STR-API-04`).
     available.store(false, Ordering::SeqCst);
     let mut hot = config;
-    hot.max_messages_per_context = Some(2);
+    hot.fsync_on_append = true;
     let outcome = harness
         .authority
         .propose_reload(&scope, document(&hot))
@@ -5837,7 +5705,7 @@ async fn home_availability_does_not_block_hot_reload() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn jsonl_hot_reload_applies_compaction() {
+async fn jsonl_hot_reload_applies_fsync_and_preserves_history() {
     let temp = tempfile::tempdir().expect("temp dir");
     let initial = jsonl_config(temp.path());
     let harness = setup(initial.clone()).await;
@@ -5847,7 +5715,6 @@ async fn jsonl_hot_reload_applies_compaction() {
     let run = spawn_run(&harness.extension, &scope);
 
     let mut hot = initial;
-    hot.max_messages_per_context = Some(2);
     hot.fsync_on_append = true;
     let outcome = harness
         .authority
@@ -5857,9 +5724,9 @@ async fn jsonl_hot_reload_applies_compaction() {
     assert_eq!(outcome.status, ConfigReloadStatus::Applied);
     assert_eq!(outcome.version, 2);
     assert!(outcome.pending_paths.is_empty());
-    wait_for_settings(settings, Some(2), true).await;
+    wait_for_settings(settings, true).await;
 
-    let session = SessionId::new("jsonl-hot-prune");
+    let session = SessionId::new("jsonl-hot-fsync");
     let agent = AgentId::new("main");
     harness
         .store
@@ -5882,10 +5749,11 @@ async fn jsonl_hot_reload_applies_compaction() {
             .await
             .expect("append user");
     }
-    let history = harness.store.load_messages(&session, &agent).await.expect("pruned history");
-    assert_eq!(history.len(), 2);
+    let history = harness.store.load_messages(&session, &agent).await.expect("complete history");
+    assert_eq!(history.len(), 5);
     assert_eq!(history[0].role, Role::System);
-    assert_eq!(history[1].content, "user-3");
+    assert_eq!(history[1].content, "user-0");
+    assert_eq!(history[4].content, "user-3");
 
     harness.extension.shutdown(&scope).await.expect("flush");
     drop(harness);
@@ -5894,13 +5762,13 @@ async fn jsonl_hot_reload_applies_compaction() {
 
     let reopened = setup(hot).await;
     let history = reopened.store.load_messages(&session, &agent).await.expect("reloaded history");
-    assert_eq!(history.len(), 2);
+    assert_eq!(history.len(), 5);
     assert_eq!(history[0].role, Role::System);
-    assert_eq!(history[1].content, "user-3");
+    assert_eq!(history[4].content, "user-3");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn memory_hot_reload_applies_pruning() {
+async fn memory_hot_reload_applies_fsync_without_pruning() {
     let harness = setup(memory_config()).await;
     let scope = harness.scope.clone();
     let runtime = harness.extension.runtime_handle().expect("runtime initialized");
@@ -5908,7 +5776,7 @@ async fn memory_hot_reload_applies_pruning() {
     let run = spawn_run(&harness.extension, &scope);
 
     let mut hot = memory_config();
-    hot.max_messages_per_context = Some(3);
+    hot.fsync_on_append = true;
     let outcome = harness
         .authority
         .propose_reload(&scope, document(&hot))
@@ -5917,9 +5785,9 @@ async fn memory_hot_reload_applies_pruning() {
     assert_eq!(outcome.status, ConfigReloadStatus::Applied);
     assert_eq!(outcome.version, 2);
     assert!(outcome.pending_paths.is_empty());
-    wait_for_settings(settings, Some(3), false).await;
+    wait_for_settings(settings, true).await;
 
-    let session = SessionId::new("memory-prune");
+    let session = SessionId::new("memory-complete");
     let agent = AgentId::new("main");
     harness
         .store
@@ -5942,11 +5810,10 @@ async fn memory_hot_reload_applies_pruning() {
             .await
             .expect("append user");
     }
-    let history = harness.store.load_messages(&session, &agent).await.expect("pruned history");
-    assert_eq!(history.len(), 3);
+    let history = harness.store.load_messages(&session, &agent).await.expect("complete history");
+    assert_eq!(history.len(), 6);
     assert_eq!(history[0].role, Role::System);
-    assert_eq!(history[1].content, "user-3");
-    assert_eq!(history[2].content, "user-4");
+    assert_eq!(history[5].content, "user-4");
 
     scope.cancel();
     run.await.expect("run task").expect("run result");
@@ -6223,15 +6090,15 @@ async fn jsonl_writer_gap_appends_to_the_current_file() {
 
     // No lease is held here: this is exactly the gap in which a cooperating process may
     // atomically rename the file.
-    let compactor = must_complete(second.store.lease_session(&session)).await.expect("compact lease");
-    compactor
+    let replacer = must_complete(second.store.lease_session(&session)).await.expect("replace lease");
+    replacer
         .fork_messages(&imported, &agent)
         .await
         .expect("atomic rename over the agent file");
-    must_complete(compactor.release()).await.expect("release compactor");
-    let compacted = second.store.load_messages(&session, &agent).await.expect("compacted history");
+    must_complete(replacer.release()).await.expect("release replacer");
+    let replaced = second.store.load_messages(&session, &agent).await.expect("replaced history");
     assert_eq!(
-        compacted.iter().map(|message| message.content.as_str()).collect::<Vec<_>>(),
+        replaced.iter().map(|message| message.content.as_str()).collect::<Vec<_>>(),
         vec!["imported-1", "imported-2"]
     );
 

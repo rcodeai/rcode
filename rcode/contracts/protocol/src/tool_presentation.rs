@@ -4,9 +4,10 @@
 
 use crate::domain::root_agent_id;
 use crate::{
-    AgentEventOwner, AgentId, DialogMessage, Role, SessionId, Tool, ToolCallRequest,
-    ToolCallResult, ToolRegistry, TurnId, TurnInterval, TOOL_RESULT_IS_ERROR_KEY,
-    TOOL_RESULT_OUTCOME_KEY, TOOL_RESULT_OUTCOME_UNKNOWN,
+    AgentEventOwner, AgentId, BgTaskReport, BgTaskStatus, DialogMessage, Role, SessionId, Tool,
+    ToolCallRequest, ToolCallResult, ToolRegistry, TurnId, TurnInterval,
+    BACKGROUND_TASK_ARGUMENT, BGTASK_REPORT_EXECUTION_PREFIX, BGTASK_REPORT_KEY,
+    TOOL_RESULT_IS_ERROR_KEY, TOOL_RESULT_OUTCOME_KEY, TOOL_RESULT_OUTCOME_UNKNOWN,
 };
 use rcode_core::{CoreError, CoreResult, EventOwner};
 use serde::{Deserialize, Serialize};
@@ -68,6 +69,9 @@ pub enum ToolPresentationStatus {
     Failed,
     Cancelled,
     OutcomeUnknown,
+    /// The original invocation row was settled as a background handoff acknowledgement.
+    /// Terminal for that row and distinct from the execution's actual completion.
+    Backgrounded,
 }
 
 impl ToolPresentationStatus {
@@ -82,6 +86,7 @@ impl ToolPresentationStatus {
             Self::Failed => "failed",
             Self::Cancelled => "cancelled",
             Self::OutcomeUnknown => "outcome_unknown",
+            Self::Backgrounded => "backgrounded",
         }
     }
 }
@@ -221,11 +226,14 @@ impl ToolPresentation {
         {
             return;
         }
+        let backgrounded = self.status == ToolPresentationStatus::Backgrounded;
         let display_eligible = display.map(|display| display.eligible);
-        let display_id = display.and_then(|display| display.display_id.as_deref());
+        let display_id = display
+            .and_then(|display| display.display_id.as_deref())
+            .filter(|_| !backgrounded);
         let provider_extra = display
             .and_then(|display| display.provider_extra.as_ref())
-            .filter(|extra| provider_extra_within_budget(extra));
+            .filter(|extra| !backgrounded && provider_extra_within_budget(extra));
         let metadata = ToolPresentationMetadataRef {
             version: 1,
             session_id: &self.session_id,
@@ -255,24 +263,98 @@ impl ToolPresentation {
         }
     }
 
-    /// Projects ordered tool-result messages into display snapshots.
+    /// Projects a validated terminal background report into its independent display snapshot.
+    ///
+    /// The report execution identity is derived from the task ID and original execution, the
+    /// description becomes the title, the true result supplies optional content and the
+    /// verified provider callback renders Markdown only when eligible. Returns `None` when the
+    /// report is invalid or does not belong to the expected session and owning agent.
+    ///
+    /// Spec: PROTO-API-13, AGT-API-04
+    pub fn from_bg_task_report(
+        report: &BgTaskReport,
+        expected_session: &SessionId,
+        expected_agent_id: &AgentId,
+        provider: Option<&dyn Tool>,
+    ) -> Option<Self> {
+        report_presentation_inner(
+            report,
+            expected_session,
+            expected_agent_id,
+            provider,
+            true,
+        )
+    }
+
+    /// Writes sanitized public presentation metadata onto a replay copy of one report system row.
+    ///
+    /// Private display provenance is never written, content and rendered Markdown remain absent
+    /// from metadata, and unrelated messages or non-report identities are left unchanged.
+    ///
+    /// Spec: PROTO-API-13, PROTO-API-01
+    pub fn write_report_replay_metadata(&self, message: &mut DialogMessage) -> bool {
+        if message.role != Role::System
+            || !message.tool_calls.is_empty()
+            || message.tool_call_id.is_some()
+            || !self.execution_id.starts_with(BGTASK_REPORT_EXECUTION_PREFIX)
+            || !self.status.is_terminal()
+            || !self.is_valid_linkage()
+        {
+            return false;
+        }
+        let metadata = ToolPresentationMetadataRef {
+            version: 1,
+            session_id: &self.session_id,
+            agent_id: &self.agent_id,
+            turn_id: &self.turn_id,
+            execution_id: &self.execution_id,
+            call_id: &self.call_id,
+            name: &self.name,
+            title: &self.title,
+            summary: &self.summary,
+            is_root: self.is_root,
+            truncated: self.truncated,
+            revision: self.revision,
+            mode: self.mode,
+            status: self.status,
+            references: &self.references,
+            parent_execution_id: self.parent_execution_id.as_deref(),
+            duration_ms: self.duration_ms,
+            display_eligible: None,
+            display_id: None,
+            provider_extra: None,
+        };
+        let Ok(value) = serde_json::to_value(metadata) else {
+            return false;
+        };
+        message
+            .extra
+            .insert(TOOL_PRESENTATION_KEY.to_string(), value);
+        true
+    }
+
+    /// Projects ordered tool-result and validated report messages into display snapshots.
     ///
     /// Valid version-1 metadata supplies the stored snapshot and the canonical message supplies
     /// the full body except for a successful `reference` mode; a confirmed failed reference
     /// restores its canonical error. Confirmed failures always derive a bounded terminal-safe
     /// summary reason from the canonical error, including legacy status-only summaries. Missing,
     /// unknown, or invalid metadata falls back to a generic projection whose identity is derived
-    /// from the validated message view rather than a bare position. Result text is never parsed
-    /// to infer a name, status, or reference.
+    /// from the validated message view rather than a bare position. Validated report
+    /// `Role::System` rows are included in message order for the session's root owner; result
+    /// text is never parsed to infer a name, status, or reference.
     /// This full-body form is retained for ordered replay; summary and detail reads use
     /// [`ToolPresentation::history_summaries`] and [`ToolPresentation::history_detail`].
     ///
     /// Spec: PROTO-API-13
     pub fn history(session_id: &SessionId, messages: &[DialogMessage]) -> Vec<ToolPresentation> {
-        project_history(session_id, messages, true)
+        let agent_id = root_agent_id(session_id);
+        project_history_for_agent(session_id, &agent_id, messages, true)
+            .into_values()
+            .collect()
     }
 
-    /// Projects ordered tool-result messages into body-free summary snapshots.
+    /// Projects ordered messages into body-free summary snapshots.
     ///
     /// The execution identities, ordering, statuses, and metadata match [`ToolPresentation::history`],
     /// but no canonical body is copied into any returned row.
@@ -282,12 +364,42 @@ impl ToolPresentation {
         session_id: &SessionId,
         messages: &[DialogMessage],
     ) -> Vec<ToolPresentation> {
-        project_history(session_id, messages, false)
+        let agent_id = root_agent_id(session_id);
+        project_history_for_agent(session_id, &agent_id, messages, false)
+            .into_values()
+            .collect()
+    }
+
+    /// Projects ordered messages into a message-indexed public snapshot map.
+    ///
+    /// Keys are absolute zero-based message indices. Valid tool-result rows and validated report
+    /// rows appear in the same order and rule as [`ToolPresentation::history`].
+    ///
+    /// Spec: PROTO-API-13
+    pub fn history_indexed(
+        session_id: &SessionId,
+        messages: &[DialogMessage],
+    ) -> BTreeMap<usize, ToolPresentation> {
+        let agent_id = root_agent_id(session_id);
+        project_history_for_agent(session_id, &agent_id, messages, true)
+    }
+
+    /// Projects the same message-indexed rows as [`ToolPresentation::history_indexed`] without
+    /// copying canonical bodies or result output into any snapshot.
+    ///
+    /// Spec: PROTO-API-13
+    pub fn history_indexed_summaries(
+        session_id: &SessionId,
+        messages: &[DialogMessage],
+    ) -> BTreeMap<usize, ToolPresentation> {
+        let agent_id = root_agent_id(session_id);
+        project_history_for_agent(session_id, &agent_id, messages, false)
     }
 
     /// Projects deterministic display-only Markdown results for ordered replay.
     ///
-    /// Each returned entry is keyed by the absolute zero-based tool message index in `messages`.
+    /// Each returned entry is keyed by the absolute zero-based tool or report message index in
+    /// `messages`.
     /// Every assistant tool batch is validated in full—unique ordered calls, exact ordered tool
     /// results, and valid public metadata session/call/name attribution under `session_id`—
     /// before any provider callback runs. A batch attribution failure suppresses the whole batch;
@@ -296,9 +408,28 @@ impl ToolPresentation {
     /// no-extra messages keep ordered unambiguous matching. Provider callbacks run without
     /// holding registry locks and never re-execute tools.
     ///
+    /// Validated report `Role::System` rows use the report request, claimed result and accepted
+    /// provider extra only; independent reports never join an assistant batch.
+    ///
     /// Spec: PROTO-API-13
     pub fn history_results(
         session_id: &SessionId,
+        messages: &[DialogMessage],
+        registry: &ToolRegistry,
+    ) -> BTreeMap<usize, String> {
+        let agent_id = root_agent_id(session_id);
+        Self::history_results_for_agent(session_id, &agent_id, messages, registry)
+    }
+
+    /// Projects deterministic display-only Markdown results for one agent's ordered history.
+    ///
+    /// Report rows are validated against `session_id` and `agent_id`; ordinary tool batches keep
+    /// their existing session/call/name batch validation.
+    ///
+    /// Spec: PROTO-API-13, AGT-API-04
+    pub fn history_results_for_agent(
+        session_id: &SessionId,
+        agent_id: &AgentId,
         messages: &[DialogMessage],
         registry: &ToolRegistry,
     ) -> BTreeMap<usize, String> {
@@ -327,13 +458,38 @@ impl ToolPresentation {
                 }
             }
         }
+        let mut seen_reports = HashSet::new();
+        for (index, message) in messages.iter().enumerate() {
+            if message.role != Role::System || !message.extra.contains_key(BGTASK_REPORT_KEY) {
+                continue;
+            }
+            let Some(report) = message.bg_task_report() else {
+                continue;
+            };
+            if !report_owner_matches(&report, session_id, agent_id) {
+                continue;
+            }
+            if !report_ordered_provenance_valid(messages, index, &report) {
+                continue;
+            }
+            if !seen_reports.insert(report.presentation_execution_id()) {
+                continue;
+            }
+            let Some(provider) = registry.get(&report.request.name) else {
+                continue;
+            };
+            if let Some(markdown) = report_result_markdown(&report, &*provider) {
+                results.insert(index, markdown);
+            }
+        }
         results
     }
 
-    /// Renders only the requested ordered tool-message index after validating its full batch.
+    /// Renders only the requested ordered tool or report message index after validation.
     ///
     /// The batch preflight matches [`ToolPresentation::history_results`], but provider callbacks
     /// run only for `index`; other frames in the owning batch are neither rendered nor invoked.
+    /// Report rows are rendered only from validated store provenance and display eligibility.
     ///
     /// Spec: PROTO-API-13
     pub fn history_result_at(
@@ -342,14 +498,8 @@ impl ToolPresentation {
         registry: &ToolRegistry,
         index: usize,
     ) -> Option<String> {
-        let (assistant_index, call_index) = locate_ordered_result(messages, index)?;
-        let assistant = messages.get(assistant_index)?;
-        if !assistant_batch_valid(session_id, messages, assistant_index, assistant) {
-            return None;
-        }
-        let call = assistant.tool_calls.get(call_index)?;
-        let result_message = messages.get(index)?;
-        history_result_markdown(session_id, call, result_message, registry)
+        let agent_id = root_agent_id(session_id);
+        history_result_at_for_agent(session_id, &agent_id, messages, registry, index)
     }
 
     /// Projects one bounded UTF-8 byte range of a historical presentation's body.
@@ -360,6 +510,9 @@ impl ToolPresentation {
     /// errors. Reference presentations never expose a successful canonical bridge body; a
     /// confirmed failed reference exposes its stored canonical error through the same paging.
     ///
+    /// Validated report `Role::System` rows resolve by their independent report execution ID;
+    /// unknown outcomes expose no body and any detail offset is rejected.
+    ///
     /// Spec: PROTO-API-13
     pub fn history_detail(
         session_id: &SessionId,
@@ -368,44 +521,15 @@ impl ToolPresentation {
         offset: usize,
         limit: usize,
     ) -> CoreResult<Option<ToolPresentationDetail>> {
-        validate_detail_limit(limit)?;
-        let mut legacy_occurrences: HashMap<u64, u32> = HashMap::new();
-        for message in messages {
-            if message.role != Role::Tool {
-                continue;
-            }
-            if let Some(presentation) =
-                metadata_presentation(Some(session_id), message, false)
-            {
-                if presentation.execution_id == execution_id {
-                    let content = if presentation.mode == ToolPresentationMode::Reference
-                        && presentation_failure_output(&presentation, message).is_none()
-                    {
-                        None
-                    } else {
-                        Some(message.content.as_str())
-                    };
-                    let detail = detail_from_summary(presentation, content, offset, limit)?;
-                    return Ok(Some(detail));
-                }
-                continue;
-            }
-            let identity = legacy_identity_hash(session_id, message);
-            let occurrence = legacy_occurrences.entry(identity).or_insert(0);
-            let ordinal = *occurrence;
-            *occurrence = ordinal.saturating_add(1);
-            let presentation = legacy_presentation(session_id, message, identity, ordinal, false);
-            if presentation.execution_id == execution_id {
-                let detail = detail_from_summary(
-                    presentation,
-                    Some(message.content.as_str()),
-                    offset,
-                    limit,
-                )?;
-                return Ok(Some(detail));
-            }
-        }
-        Ok(None)
+        let agent_id = root_agent_id(session_id);
+        history_detail_for_agent(
+            session_id,
+            &agent_id,
+            messages,
+            execution_id,
+            offset,
+            limit,
+        )
     }
 
     /// Whether `newer` is a valid replacement snapshot for this one.
@@ -486,6 +610,7 @@ struct HandleInner {
     started: Instant,
     sealed: bool,
     finishing: bool,
+    backgrounded: bool,
     title_override: Option<String>,
     summary_override: Option<String>,
     provider: Option<BoundProvider>,
@@ -536,6 +661,7 @@ impl ToolPresentationHandle {
                 started: Instant::now(),
                 sealed,
                 finishing: false,
+                backgrounded: false,
                 title_override: None,
                 summary_override: None,
                 provider: None,
@@ -637,7 +763,7 @@ impl ToolPresentationHandle {
         let compact_len = compact_json_len(&extra)
             .ok_or_else(|| provider_extra_error("invalid tool provider extra object"))?;
         let mut inner = self.lock();
-        if inner.sealed || inner.finishing || inner.extra_closed {
+        if inner.finishing || inner.extra_closed || (inner.sealed && !inner.backgrounded) {
             return Err(provider_extra_error(
                 "tool provider extra submission is closed",
             ));
@@ -656,13 +782,34 @@ impl ToolPresentationHandle {
         Ok(())
     }
 
+    /// Returns the invocation's accepted provider display object while it is retained.
+    ///
+    /// A normal terminal seal moves accepted extra into the sealed display record; a background
+    /// handoff acknowledgement keeps it available so settlement can bind the real outcome to the
+    /// terminal report after acknowledging the original row. Returns `None` before acceptance or
+    /// after discard.
+    ///
+    /// Spec: PROTO-API-13
+    pub fn accepted_extra(&self) -> Option<Map<String, Value>> {
+        let inner = self.lock();
+        inner.provider_extra.clone().or_else(|| {
+            inner
+                .display_record
+                .as_ref()
+                .and_then(|record| record.provider_extra.clone())
+        })
+    }
+
     /// Closes provider-extra submission at execution return or cancellation, retaining any
     /// already accepted object for final rendering and metadata.
+    ///
+    /// A backgrounded acknowledgement has already sealed the original row but its execution may
+    /// still be running, so submission remains open until this call or [`Self::discard_extra`].
     ///
     /// Spec: PROTO-API-13
     pub fn close_extra(&self) {
         let mut inner = self.lock();
-        if inner.sealed || inner.finishing {
+        if inner.finishing || (inner.sealed && !inner.backgrounded) {
             return;
         }
         inner.extra_closed = true;
@@ -672,17 +819,30 @@ impl ToolPresentationHandle {
     /// provider result rendering even before a provider is bound.
     ///
     /// Executors call this for unobserved, malformed, rejected, simulated, or unknown outcomes
-    /// so no provider callback runs and no provider extra is persisted.
+    /// so no provider callback runs and no provider extra is persisted. A backgrounded
+    /// acknowledgement remains discardable until its real execution outcome settles.
     ///
     /// Spec: PROTO-API-13
     pub fn discard_extra(&self) {
         let mut inner = self.lock();
-        if inner.sealed || inner.finishing {
+        if inner.finishing || (inner.sealed && !inner.backgrounded) {
             return;
         }
         inner.provider_extra = None;
         inner.extra_closed = true;
         inner.render_revoked = true;
+    }
+
+    /// Whether provider result rendering remains eligible after close/discard.
+    ///
+    /// Closing accepted submissions keeps rendering eligible for a normal provider outcome;
+    /// `discard_extra` permanently revokes it for synthetic, rejected, timed-out, or cancelled
+    /// outcomes. Background report construction uses this to keep executor-generated timeout
+    /// and cancellation failures from resolving the provider display callback.
+    ///
+    /// Spec: PROTO-API-13
+    pub fn render_result_eligible(&self) -> bool {
+        !self.lock().render_revoked
     }
 
     /// Captures the resolved provider and original assistant call for result rendering.
@@ -831,14 +991,46 @@ impl ToolPresentationOwner {
         self.handle.clone()
     }
 
+    /// Marks this invocation as handed off to background execution.
+    ///
+    /// A later terminal [`Self::finish`] then seals the original invocation row with
+    /// [`ToolPresentationStatus::Backgrounded`] regardless of the supplied completion status or
+    /// result: it carries no final content, truncation, or rendered Markdown, never invokes the
+    /// bound provider callback, and persists no provider display metadata. The accepted provider
+    /// extra stays readable through [`ToolPresentationHandle::accepted_extra`] and late
+    /// submissions remain open until execution return closes or discards them.
+    ///
+    /// Marking is rejected without change once sealing has begun or completed, and is idempotent
+    /// while the invocation is open.
+    ///
+    /// Spec: PROTO-API-13
+    pub fn mark_backgrounded(&self) -> bool {
+        let mut inner = self.handle.lock();
+        if inner.sealed || inner.finishing {
+            return false;
+        }
+        inner.backgrounded = true;
+        true
+    }
+
+    /// Whether this invocation was marked for background handoff or sealed as backgrounded.
+    ///
+    /// This is trusted typed state only; tool output or metadata text never determines it.
+    ///
+    /// Spec: PROTO-API-13
+    pub fn is_backgrounded(&self) -> bool {
+        let inner = self.handle.lock();
+        inner.backgrounded || inner.presentation.status == ToolPresentationStatus::Backgrounded
+    }
+
     /// Writes compact version-1 metadata from the sealed snapshot and sealed private display
     /// record onto the canonical tool message.
     ///
     /// This is a no-op until this owner has sealed, so provisional/running state is never
     /// persisted. Every sealed owner writes an explicit `display_eligible` result (including
-    /// negatives for synthetic outcomes); a confirmed display-eligible outcome may also carry
-    /// the provider's stable `display_id` and accepted `provider_extra`. Callback Markdown and
-    /// transient previews are never included.
+    /// negatives for synthetic outcomes and background handoff acknowledgements); a confirmed
+    /// display-eligible outcome may also carry the provider's stable `display_id` and accepted
+    /// `provider_extra`. Callback Markdown and transient previews are never included.
     ///
     /// Spec: PROTO-API-13
     pub fn write_metadata(&self, message: &mut DialogMessage) {
@@ -862,14 +1054,22 @@ impl ToolPresentationOwner {
 
     /// Seals this invocation once with a terminal status and elapsed milliseconds.
     ///
-    /// A `Running` status is rejected without sealing. The provided result contributes raw
-    /// content and truncation only when both its call ID and name match this invocation; the
-    /// summary never copies the body. Missing, unknown, or mismatched results never invent
-    /// content and are persisted as explicitly display-ineligible synthetic outcomes. The unique
-    /// owner freezes the terminal outcome and accepted provider extra before invoking the bound
-    /// provider once outside all locks; callback failures or panics are contained and never
-    /// change execution, reference-mode bridges never render, and
-    /// [`ToolPresentationHandle::discard_extra`] permanently revokes render eligibility. Rendered Markdown is capped at
+    /// A `Running` status is rejected without sealing. When this invocation was handed off with
+    /// [`Self::mark_backgrounded`] (or sealed directly as
+    /// [`ToolPresentationStatus::Backgrounded`]), the original row is settled as a
+    /// `Backgrounded` acknowledgement regardless of the supplied status or result: it carries no
+    /// final content, truncation, rendered Markdown, or provider display metadata, never invokes
+    /// the bound provider callback, and keeps accepted and late provider extra available to the
+    /// owner for the real outcome's report.
+    ///
+    /// Otherwise the provided result contributes raw content and truncation only when both its
+    /// call ID and name match this invocation; the summary never copies the body. Missing,
+    /// unknown, or mismatched results never invent content and are persisted as explicitly
+    /// display-ineligible synthetic outcomes. The unique owner freezes the terminal outcome and
+    /// accepted provider extra before invoking the bound provider once outside all locks; callback
+    /// failures or panics are contained and never change execution, reference-mode bridges never
+    /// render, and [`ToolPresentationHandle::discard_extra`] permanently revokes render
+    /// eligibility. Rendered Markdown is capped at
     /// [`TOOL_PRESENTATION_RESULT_MARKDOWN_MAX_BYTES`] including an omission marker. Any live
     /// preview is closed and cleared, and the terminal snapshot plus rendered Markdown are
     /// installed atomically so no provisional terminal state is observable without its result.
@@ -884,6 +1084,7 @@ impl ToolPresentationOwner {
             return None;
         }
         let (
+            backgrounded,
             provider,
             frozen_extra,
             rendered_mode,
@@ -895,17 +1096,24 @@ impl ToolPresentationOwner {
             if inner.sealed || inner.finishing {
                 return None;
             }
+            let backgrounded =
+                inner.backgrounded || status == ToolPresentationStatus::Backgrounded;
             inner.finishing = true;
-            inner.extra_closed = true;
+            inner.backgrounded = backgrounded;
+            if !backgrounded {
+                inner.extra_closed = true;
+            }
             inner.preview_closed = true;
             let mode = inner.presentation.mode;
-            let matches_result = result.is_some_and(|result| {
-                result.call_id == inner.presentation.call_id
-                    && result.name == inner.presentation.name
-            });
+            let matches_result = !backgrounded
+                && result.is_some_and(|result| {
+                    result.call_id == inner.presentation.call_id
+                        && result.name == inner.presentation.name
+                });
             let failure_summary = match result {
                 Some(result)
-                    if status == ToolPresentationStatus::Failed
+                    if !backgrounded
+                        && status == ToolPresentationStatus::Failed
                         && matches_result
                         && result.is_error =>
                 {
@@ -913,13 +1121,16 @@ impl ToolPresentationOwner {
                 }
                 _ => None,
             };
-            let pre_render_eligible = status != ToolPresentationStatus::OutcomeUnknown
+            let pre_render_eligible = !backgrounded
+                && status != ToolPresentationStatus::OutcomeUnknown
                 && matches_result
                 && mode != ToolPresentationMode::Reference
                 && !inner.render_revoked
                 && inner.provider.is_some();
             let frozen_extra = if pre_render_eligible {
                 inner.provider_extra.clone()
+            } else if backgrounded {
+                None
             } else {
                 inner.provider_extra = None;
                 None
@@ -927,31 +1138,41 @@ impl ToolPresentationOwner {
             let elapsed_ms =
                 u64::try_from(inner.started.elapsed().as_millis()).unwrap_or(u64::MAX);
             let mut staged = inner.presentation.clone();
-            staged.status = status;
-            if let Some(reason) = failure_summary {
-                staged.summary = reason;
-            } else if inner.summary_override.is_none() {
-                staged.summary = status.label().to_string();
-            }
-            match result {
-                Some(result) if matches_result => {
-                    staged.truncated = result.truncated;
-                    if mode == ToolPresentationMode::Reference {
-                        staged.content = None;
-                    } else {
-                        staged.content = Some(result.output.clone());
+            if backgrounded {
+                staged.status = ToolPresentationStatus::Backgrounded;
+                if inner.summary_override.is_none() {
+                    staged.summary = ToolPresentationStatus::Backgrounded.label().to_string();
+                }
+                staged.truncated = false;
+                staged.content = None;
+            } else {
+                staged.status = status;
+                if let Some(reason) = failure_summary {
+                    staged.summary = reason;
+                } else if inner.summary_override.is_none() {
+                    staged.summary = status.label().to_string();
+                }
+                match result {
+                    Some(result) if matches_result => {
+                        staged.truncated = result.truncated;
+                        if mode == ToolPresentationMode::Reference {
+                            staged.content = None;
+                        } else {
+                            staged.content = Some(result.output.clone());
+                        }
                     }
+                    _ if mode == ToolPresentationMode::Reference => {
+                        staged.content = None;
+                    }
+                    _ => {}
                 }
-                _ if mode == ToolPresentationMode::Reference => {
-                    staged.content = None;
-                }
-                _ => {}
             }
             let had_preview = staged.preview.take().is_some();
             staged.result_markdown = None;
             staged.duration_ms = Some(elapsed_ms);
             staged.revision = staged.revision.saturating_add(1);
             (
+                backgrounded,
                 inner.provider.clone(),
                 frozen_extra,
                 mode,
@@ -993,7 +1214,9 @@ impl ToolPresentationOwner {
             inner.presentation = finalized;
             inner.sealed = true;
             inner.finishing = false;
-            inner.provider_extra = None;
+            if !backgrounded {
+                inner.provider_extra = None;
+            }
             inner.display_record = Some(SealedDisplayRecord {
                 eligible: rendered_eligible,
                 display_id: if rendered_eligible {
@@ -1128,8 +1351,9 @@ pub fn tool_presentation_detail(
     offset: usize,
     limit: usize,
 ) -> CoreResult<ToolPresentationDetail> {
-    let content = if row.mode == ToolPresentationMode::Reference
-        && row.status != ToolPresentationStatus::Failed
+    let content = if row.status == ToolPresentationStatus::Backgrounded
+        || (row.mode == ToolPresentationMode::Reference
+            && row.status != ToolPresentationStatus::Failed)
     {
         None
     } else {
@@ -1215,8 +1439,14 @@ fn without_body(row: &ToolPresentation) -> ToolPresentation {
         content: None,
         duration_ms: row.duration_ms,
         turn_interval: row.turn_interval.clone(),
-        preview: row.preview.clone(),
-        result_markdown: if row.mode == ToolPresentationMode::Reference {
+        preview: if row.status == ToolPresentationStatus::Backgrounded {
+            None
+        } else {
+            row.preview.clone()
+        },
+        result_markdown: if row.mode == ToolPresentationMode::Reference
+            || row.status == ToolPresentationStatus::Backgrounded
+        {
             None
         } else {
             row.result_markdown.clone()
@@ -1395,6 +1625,7 @@ fn history_result_markdown(
     if metadata.as_ref().is_some_and(|decoded| {
         decoded.presentation.status == ToolPresentationStatus::OutcomeUnknown
             || decoded.presentation.status == ToolPresentationStatus::Running
+            || decoded.presentation.status == ToolPresentationStatus::Backgrounded
             || decoded.presentation.mode == ToolPresentationMode::Reference
     }) {
         return None;
@@ -1467,6 +1698,7 @@ fn project_render_result(
 ) -> RenderProjection {
     if !status.is_terminal()
         || status == ToolPresentationStatus::OutcomeUnknown
+        || status == ToolPresentationStatus::Backgrounded
         || mode == ToolPresentationMode::Reference
         || call.id.is_empty()
         || call.name.is_empty()
@@ -1677,38 +1909,417 @@ fn decode_private_display_metadata(message: &DialogMessage) -> PrivateDisplayMet
     }
 }
 
-fn project_history(
+fn project_history_for_agent(
     session_id: &SessionId,
+    agent_id: &AgentId,
     messages: &[DialogMessage],
     include_body: bool,
-) -> Vec<ToolPresentation> {
-    let mut presentations = Vec::new();
+) -> BTreeMap<usize, ToolPresentation> {
+    let mut presentations = BTreeMap::new();
     let mut legacy_occurrences: HashMap<u64, u32> = HashMap::new();
+    let mut seen_reports = HashSet::new();
 
-    for message in messages {
-        if message.role != Role::Tool {
-            continue;
+    for (index, message) in messages.iter().enumerate() {
+        match message.role {
+            Role::System => {
+                let Some(presentation) =
+                    report_projection(session_id, agent_id, message, include_body)
+                else {
+                    continue;
+                };
+                if !seen_reports.insert(presentation.execution_id.clone()) {
+                    continue;
+                }
+                presentations.insert(index, presentation);
+            }
+            Role::Tool => {
+                if let Some(presentation) =
+                    metadata_presentation(Some(session_id), message, include_body)
+                {
+                    presentations.insert(index, presentation);
+                    continue;
+                }
+                let identity = legacy_identity_hash(session_id, message);
+                let occurrence = legacy_occurrences.entry(identity).or_insert(0);
+                let ordinal = *occurrence;
+                *occurrence = ordinal.saturating_add(1);
+                presentations.insert(
+                    index,
+                    legacy_presentation(session_id, message, identity, ordinal, include_body),
+                );
+            }
+            _ => {}
         }
-        if let Some(presentation) =
-            metadata_presentation(Some(session_id), message, include_body)
-        {
-            presentations.push(presentation);
-            continue;
-        }
-        let identity = legacy_identity_hash(session_id, message);
-        let occurrence = legacy_occurrences.entry(identity).or_insert(0);
-        let ordinal = *occurrence;
-        *occurrence = ordinal.saturating_add(1);
-        presentations.push(legacy_presentation(
-            session_id,
-            message,
-            identity,
-            ordinal,
-            include_body,
-        ));
     }
 
     presentations
+}
+
+fn report_owner_matches(
+    report: &BgTaskReport,
+    expected_session: &SessionId,
+    expected_agent_id: &AgentId,
+) -> bool {
+    report.origin.session_id == *expected_session
+        && report.origin.agent_id == *expected_agent_id
+        && report.origin.is_root == (*expected_agent_id == root_agent_id(expected_session))
+}
+
+fn report_presentation_inner(
+    report: &BgTaskReport,
+    expected_session: &SessionId,
+    expected_agent_id: &AgentId,
+    provider: Option<&dyn Tool>,
+    include_body: bool,
+) -> Option<ToolPresentation> {
+    if report.validate().is_err()
+        || !report_owner_matches(report, expected_session, expected_agent_id)
+    {
+        return None;
+    }
+    let status = report.presentation_status();
+    let mut presentation = ToolPresentation::running(
+        report.origin.session_id.clone(),
+        report.origin.agent_id.clone(),
+        report.origin.turn_id.clone(),
+        report.presentation_execution_id(),
+        report.origin.parent_execution_id.clone(),
+        report.origin.is_root,
+        &report.request,
+    );
+    presentation.title = report.description.clone();
+    presentation.status = status;
+    presentation.summary = report_summary(report, status);
+    presentation.revision = 1;
+    presentation.truncated = report.result.as_ref().is_some_and(|result| result.truncated);
+    presentation.duration_ms = report.duration_ms;
+    if include_body {
+        if let Some(result) = report.result.as_ref() {
+            presentation.content = Some(result.output.clone());
+        }
+    }
+    if let Some(provider) = provider {
+        presentation.result_markdown = report_result_markdown(report, provider);
+    }
+    Some(presentation)
+}
+
+/// Projects one validated report message for an exact session and owning agent.
+pub(crate) fn report_projection(
+    expected_session: &SessionId,
+    expected_agent: &AgentId,
+    message: &DialogMessage,
+    include_body: bool,
+) -> Option<ToolPresentation> {
+    if message.role != Role::System
+        || !message.tool_calls.is_empty()
+        || message.tool_call_id.is_some()
+    {
+        return None;
+    }
+    if message.extra.contains_key(BGTASK_REPORT_KEY) {
+        let report = message.bg_task_report()?;
+        return report_presentation_inner(
+            &report,
+            expected_session,
+            expected_agent,
+            None,
+            include_body,
+        );
+    }
+    if !message.extra.contains_key(TOOL_PRESENTATION_KEY) {
+        return None;
+    }
+    system_report_metadata_presentation(expected_session, expected_agent, message)
+}
+
+fn report_detail_projection(
+    expected_session: &SessionId,
+    expected_agent: &AgentId,
+    message: &DialogMessage,
+) -> Option<(ToolPresentation, Option<String>)> {
+    if message.role != Role::System
+        || !message.tool_calls.is_empty()
+        || message.tool_call_id.is_some()
+    {
+        return None;
+    }
+    if message.extra.contains_key(BGTASK_REPORT_KEY) {
+        let report = message.bg_task_report()?;
+        let presentation = report_presentation_inner(
+            &report,
+            expected_session,
+            expected_agent,
+            None,
+            false,
+        )?;
+        let body = report.result.as_ref().map(|result| result.output.clone());
+        return Some((presentation, body));
+    }
+    if !message.extra.contains_key(TOOL_PRESENTATION_KEY) {
+        return None;
+    }
+    let presentation =
+        system_report_metadata_presentation(expected_session, expected_agent, message)?;
+    Some((presentation, None))
+}
+
+fn system_report_metadata_presentation(
+    expected_session: &SessionId,
+    expected_agent: &AgentId,
+    message: &DialogMessage,
+) -> Option<ToolPresentation> {
+    let value = message.extra.get(TOOL_PRESENTATION_KEY)?;
+    let metadata: ToolPresentationMetadata = serde_json::from_value(value.clone()).ok()?;
+    if metadata.version != 1
+        || metadata.session_id != *expected_session
+        || metadata.agent_id != *expected_agent
+        || metadata.is_root != (*expected_agent == root_agent_id(expected_session))
+        || !metadata.execution_id.starts_with(BGTASK_REPORT_EXECUTION_PREFIX)
+        || !metadata.status.is_terminal()
+        || metadata._display_eligible.is_some()
+        || metadata._display_id.is_some()
+        || metadata._provider_extra.is_some()
+    {
+        return None;
+    }
+    let presentation = ToolPresentation {
+        session_id: metadata.session_id,
+        agent_id: metadata.agent_id,
+        turn_id: metadata.turn_id,
+        execution_id: metadata.execution_id,
+        call_id: metadata.call_id,
+        name: metadata.name,
+        title: metadata.title,
+        summary: metadata.summary,
+        is_root: metadata.is_root,
+        truncated: metadata.truncated,
+        revision: metadata.revision,
+        mode: metadata.mode,
+        status: metadata.status,
+        references: metadata.references,
+        parent_execution_id: metadata.parent_execution_id,
+        content: None,
+        duration_ms: metadata.duration_ms,
+        turn_interval: None,
+        preview: None,
+        result_markdown: None,
+    };
+    presentation.is_valid_linkage().then_some(presentation)
+}
+
+fn report_ordered_provenance_valid(
+    messages: &[DialogMessage],
+    report_index: usize,
+    report: &BgTaskReport,
+) -> bool {
+    let mut matches = 0usize;
+    for (assistant_index, assistant) in messages
+        .iter()
+        .enumerate()
+        .take(report_index)
+    {
+        if assistant.role != Role::Assistant || assistant.tool_calls.is_empty() {
+            continue;
+        }
+        for (call_index, call) in assistant.tool_calls.iter().enumerate() {
+            let Some(result_index) = assistant_index
+                .checked_add(call_index)
+                .and_then(|index| index.checked_add(1))
+            else {
+                continue;
+            };
+            if result_index >= report_index {
+                break;
+            }
+            let Some(result_message) = messages.get(result_index) else {
+                break;
+            };
+            if result_message.role != Role::Tool
+                || !result_message.tool_calls.is_empty()
+                || result_message.tool_call_id.as_deref() != Some(call.id.as_str())
+            {
+                continue;
+            }
+            let Some(ack) = result_message.bg_task_ack() else {
+                continue;
+            };
+            if ack.task_id != report.task_id
+                || ack.description != report.description
+                || ack.policy != report.policy
+                || ack.origin != report.origin
+            {
+                continue;
+            }
+            if report_original_call_matches(call, &report.request) {
+                matches += 1;
+            }
+        }
+    }
+    matches == 1
+}
+
+fn report_original_call_matches(call: &ToolCallRequest, request: &ToolCallRequest) -> bool {
+    if call.id != request.id || call.name != request.name {
+        return false;
+    }
+    if request.arguments.contains_key(BACKGROUND_TASK_ARGUMENT) {
+        return false;
+    }
+    if request.arguments.len()
+        + usize::from(call.arguments.contains_key(BACKGROUND_TASK_ARGUMENT))
+        != call.arguments.len()
+    {
+        return false;
+    }
+    request
+        .arguments
+        .iter()
+        .all(|(key, value)| call.arguments.get(key) == Some(value))
+        && call.arguments.iter().all(|(key, value)| {
+            key == BACKGROUND_TASK_ARGUMENT || request.arguments.get(key) == Some(value)
+        })
+}
+
+fn report_summary(report: &BgTaskReport, status: ToolPresentationStatus) -> String {
+    if status == ToolPresentationStatus::Failed {
+        if let Some(result) = report.result.as_ref().filter(|result| result.is_error) {
+            if let Some(reason) = failure_summary_reason(&result.output) {
+                return reason;
+            }
+        }
+    }
+    status.label().to_string()
+}
+
+fn report_result_markdown(report: &BgTaskReport, provider: &dyn Tool) -> Option<String> {
+    if report.validate().is_err()
+        || !report.display_eligible
+        || report.status == BgTaskStatus::OutcomeUnknown
+        || report.status == BgTaskStatus::Running
+    {
+        return None;
+    }
+    let result = report.result.as_ref()?;
+    if result.call_id != report.request.id || result.name != report.request.name {
+        return None;
+    }
+    if safe_display_id(provider) != report.display_id {
+        return None;
+    }
+    if report.provider_extra.is_some() && report.display_id.is_none() {
+        return None;
+    }
+    project_render_result(
+        provider,
+        &report.request,
+        result,
+        report.provider_extra.as_ref(),
+        report.presentation_status(),
+        ToolPresentationMode::Collapsible,
+    )
+    .markdown
+}
+
+fn history_result_at_for_agent(
+    session_id: &SessionId,
+    agent_id: &AgentId,
+    messages: &[DialogMessage],
+    registry: &ToolRegistry,
+    index: usize,
+) -> Option<String> {
+    let message = messages.get(index)?;
+    if message.role == Role::System {
+        if !message.extra.contains_key(BGTASK_REPORT_KEY) {
+            return None;
+        }
+        let report = message.bg_task_report()?;
+        if !report_owner_matches(&report, session_id, agent_id) {
+            return None;
+        }
+        if !report_ordered_provenance_valid(messages, index, &report) {
+            return None;
+        }
+        let provider = registry.get(&report.request.name)?;
+        return report_result_markdown(&report, &*provider);
+    }
+    let (assistant_index, call_index) = locate_ordered_result(messages, index)?;
+    let assistant = messages.get(assistant_index)?;
+    if !assistant_batch_valid(session_id, messages, assistant_index, assistant) {
+        return None;
+    }
+    let call = assistant.tool_calls.get(call_index)?;
+    let result_message = messages.get(index)?;
+    history_result_markdown(session_id, call, result_message, registry)
+}
+
+fn history_detail_for_agent(
+    session_id: &SessionId,
+    agent_id: &AgentId,
+    messages: &[DialogMessage],
+    execution_id: &str,
+    offset: usize,
+    limit: usize,
+) -> CoreResult<Option<ToolPresentationDetail>> {
+    validate_detail_limit(limit)?;
+    let mut legacy_occurrences: HashMap<u64, u32> = HashMap::new();
+    let mut seen_reports = HashSet::new();
+    for message in messages {
+        match message.role {
+            Role::System => {
+                let Some((presentation, body)) =
+                    report_detail_projection(session_id, agent_id, message)
+                else {
+                    continue;
+                };
+                if !seen_reports.insert(presentation.execution_id.clone()) {
+                    continue;
+                }
+                if presentation.execution_id == execution_id {
+                    let detail =
+                        detail_from_summary(presentation, body.as_deref(), offset, limit)?;
+                    return Ok(Some(detail));
+                }
+            }
+            Role::Tool => {
+                if let Some(presentation) =
+                    metadata_presentation(Some(session_id), message, false)
+                {
+                    if presentation.execution_id == execution_id {
+                        let content = if presentation.status
+                            == ToolPresentationStatus::Backgrounded
+                            || (presentation.mode == ToolPresentationMode::Reference
+                                && presentation_failure_output(&presentation, message).is_none())
+                        {
+                            None
+                        } else {
+                            Some(message.content.as_str())
+                        };
+                        let detail = detail_from_summary(presentation, content, offset, limit)?;
+                        return Ok(Some(detail));
+                    }
+                    continue;
+                }
+                let identity = legacy_identity_hash(session_id, message);
+                let occurrence = legacy_occurrences.entry(identity).or_insert(0);
+                let ordinal = *occurrence;
+                *occurrence = ordinal.saturating_add(1);
+                let presentation =
+                    legacy_presentation(session_id, message, identity, ordinal, false);
+                if presentation.execution_id == execution_id {
+                    let detail = detail_from_summary(
+                        presentation,
+                        Some(message.content.as_str()),
+                        offset,
+                        limit,
+                    )?;
+                    return Ok(Some(detail));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(None)
 }
 
 /// Projects one child-history tool message into a display snapshot before extras are dropped.
@@ -1789,6 +2400,7 @@ fn metadata_details(
         presentation.summary = reason;
     }
     if include_body
+        && presentation.status != ToolPresentationStatus::Backgrounded
         && (presentation.mode != ToolPresentationMode::Reference || failure_output.is_some())
     {
         presentation.content = Some(message.content.clone());
@@ -1944,6 +2556,10 @@ fn failure_summary_reason(output: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        BgTaskAck, BgTaskId, BgTaskOrigin, BgTaskPolicy, BgTaskReport, BgTaskStatus,
+        BACKGROUND_TASK_ARGUMENT, BGTASK_RECORD_VERSION, BGTASK_REPORT_KEY,
+    };
     use crate::{ToolDefinition, ToolPresentationHints, ToolVisibility, WorkspacePolicy};
     use rcode_core::{CoreResult, Scope};
     use serde_json::{json, Map, Value};
@@ -3718,5 +4334,527 @@ mod tests {
         assert_eq!(finished.content.as_deref(), Some("canonical-body"));
         assert!(finished.truncated);
         assert_eq!(finished.result_markdown.as_deref(), Some("**rendered**"));
+    }
+
+    #[test]
+    fn backgrounded_handoff_never_renders_or_persists_body_and_keeps_real_extra_readable() {
+        let session = SessionId::new("session-bg");
+        let request = call("call-bg-hook", "renderer");
+        let owner = ToolPresentationOwner::new(ToolPresentation::running(
+            session.clone(),
+            AgentId::new("agent"),
+            TurnId::new("turn"),
+            "exec-bg-hook".to_string(),
+            None,
+            true,
+            &request,
+        ));
+        let handle = owner.handle();
+        handle.configure(ToolPresentationHints {
+            mode: ToolPresentationMode::Stream,
+            title: Some("Render".to_string()),
+            summary: None,
+        });
+        handle
+            .chunk("streamed-preview-sentinel")
+            .expect("streamed preview updates");
+        handle.set_preview(Some(ToolPreview {
+            title: "Render".to_string(),
+            message: "preview-sentinel".to_string(),
+            max_lines: 2,
+            kind: ToolPreviewKind::Tool,
+        }));
+
+        let callbacks = Arc::new(AtomicUsize::new(0));
+        let callback_count = Arc::clone(&callbacks);
+        let tool = ProviderTool::new("renderer", ToolPresentationMode::Collapsible)
+            .with_display_id("renderer-v1")
+            .with_render(move |_call, result, extra| {
+                callback_count.fetch_add(1, Ordering::SeqCst);
+                assert!(extra.is_none(), "backgrounded ack never renders provider extra");
+                Some(format!("**{}**", result.output))
+            });
+        handle.bind_provider(Arc::new(tool), request.clone());
+
+        assert!(owner.mark_backgrounded());
+        assert!(owner.is_backgrounded());
+        assert!(owner.mark_backgrounded(), "marking stays idempotent before sealing");
+        assert_eq!(handle.snapshot().status, ToolPresentationStatus::Running);
+
+        let ack_result = result_for("call-bg-hook", "renderer", "ack-body-sentinel", false, true);
+        let sealed = owner
+            .finish(ToolPresentationStatus::Succeeded, Some(&ack_result))
+            .expect("backgrounded handoff seals once");
+        assert!(owner.is_backgrounded());
+        assert_eq!(sealed.status, ToolPresentationStatus::Backgrounded);
+        assert_eq!(sealed.status.label(), "backgrounded");
+        assert_eq!(sealed.summary, "backgrounded");
+        assert_eq!(sealed.content, None);
+        assert!(!sealed.truncated);
+        assert_eq!(sealed.preview, None);
+        assert_eq!(sealed.result_markdown, None);
+        assert!(sealed.duration_ms.is_some());
+        assert_eq!(callbacks.load(Ordering::SeqCst), 0, "ack has no callback");
+        assert!(!owner.mark_backgrounded(), "sealed owner rejects marking");
+        assert_eq!(
+            owner.finish(ToolPresentationStatus::Failed, Some(&ack_result)),
+            None,
+            "acknowledgement is terminal for the original row"
+        );
+
+        let late_extra = extra_map(json!({"tag": "late-extra-sentinel"}));
+        handle
+            .submit_extra(late_extra.clone())
+            .expect("late real-result extra remains accepted after ack");
+        assert_eq!(owner.accepted_extra(), Some(late_extra.clone()));
+        assert!(handle
+            .submit_extra(extra_map(json!({"tag": "duplicate"})))
+            .is_err());
+        handle.close_extra();
+        assert!(handle
+            .submit_extra(extra_map(json!({"tag": "closed"})))
+            .is_err());
+        assert_eq!(owner.accepted_extra(), Some(late_extra.clone()));
+
+        let mut ack_message = DialogMessage::tool_result(&ack_result, 10);
+        owner.write_metadata(&mut ack_message);
+        let metadata = ack_message
+            .extra
+            .get(TOOL_PRESENTATION_KEY)
+            .expect("acknowledgement metadata");
+        assert_eq!(metadata["status"], json!("backgrounded"));
+        assert_eq!(metadata["display_eligible"], json!(false));
+        assert!(metadata.get("content").is_none());
+        assert!(metadata.get("result_markdown").is_none());
+        assert!(metadata.get("display_id").is_none());
+        assert!(metadata.get("provider_extra").is_none());
+        let metadata_json = serde_json::to_string(metadata).expect("metadata json");
+        assert!(!metadata_json.contains("ack-body-sentinel"));
+        assert!(!metadata_json.contains("streamed-preview-sentinel"));
+        assert!(!metadata_json.contains("preview-sentinel"));
+        assert!(!metadata_json.contains("late-extra-sentinel"));
+
+        let messages = vec![
+            DialogMessage::assistant("calling", vec![request.clone()], 5),
+            ack_message.clone(),
+        ];
+        let registry = Arc::new(ToolRegistry::new());
+        let replay_tool: Arc<dyn Tool> = Arc::new(
+            ProviderTool::new("renderer", ToolPresentationMode::Collapsible)
+                .with_display_id("renderer-v1")
+                .with_render(|_, _, _| panic!("replay must not render a backgrounded ack")),
+        );
+        registry.register(replay_tool).expect("register replay provider");
+        let history = ToolPresentation::history(&session, &messages);
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].status, ToolPresentationStatus::Backgrounded);
+        assert_eq!(history[0].summary, "backgrounded");
+        assert_eq!(history[0].content, None);
+        assert_eq!(history[0].result_markdown, None);
+        assert_eq!(history[0].preview, None);
+        let summaries = ToolPresentation::history_summaries(&session, &messages);
+        assert_eq!(summaries[0].content, None);
+        assert_eq!(summaries[0].result_markdown, None);
+        let page = tool_presentation_page(&history, None, 10).expect("page");
+        assert_eq!(page.items[0].content, None);
+        assert_eq!(page.items[0].result_markdown, None);
+        let detail = ToolPresentation::history_detail(
+            &session,
+            &messages,
+            &history[0].execution_id,
+            0,
+            TOOL_PRESENTATION_DETAIL_DEFAULT_LIMIT,
+        )
+        .expect("detail")
+        .expect("row");
+        assert_eq!(detail.presentation.content, None);
+        assert_eq!(detail.presentation.result_markdown, None);
+        assert!(ToolPresentation::history_detail(
+            &session,
+            &messages,
+            &history[0].execution_id,
+            1,
+            TOOL_PRESENTATION_DETAIL_DEFAULT_LIMIT,
+        )
+        .is_err());
+        assert!(ToolPresentation::history_results(&session, &messages, &registry).is_empty());
+        assert_eq!(
+            ToolPresentation::history_result_at(&session, &messages, &registry, 1),
+            None
+        );
+
+        let mut synthetic = history[0].clone();
+        synthetic.content = Some("synthetic-body-sentinel".to_string());
+        synthetic.result_markdown = Some("**synthetic-markdown**".to_string());
+        let synthetic_detail =
+            tool_presentation_detail(&synthetic, 0, TOOL_PRESENTATION_DETAIL_DEFAULT_LIMIT)
+                .expect("backgrounded row detail");
+        assert_eq!(synthetic_detail.presentation.content, None);
+        assert_eq!(synthetic_detail.presentation.result_markdown, None);
+
+        let child_message = crate::SubagentMessage::from_dialog(&ack_message);
+        assert_eq!(child_message.content, "");
+        let child_presentation = child_message
+            .presentation
+            .expect("child backgrounded presentation");
+        assert_eq!(
+            child_presentation.status,
+            ToolPresentationStatus::Backgrounded
+        );
+        assert_eq!(child_presentation.content, None);
+        assert_eq!(child_presentation.result_markdown, None);
+
+        let mut newer = history[0].clone();
+        newer.revision += 1;
+        newer.status = ToolPresentationStatus::Succeeded;
+        assert!(!history[0].accepts(&newer), "ack is final for the original row");
+
+        handle.discard_extra();
+        assert_eq!(owner.accepted_extra(), None);
+        assert!(handle
+            .submit_extra(extra_map(json!({"tag": "discarded"})))
+            .is_err());
+    }
+
+    #[test]
+    fn backgrounded_ack_status_comes_from_typed_state_not_tool_text() {
+        let request = call("call-text", "renderer");
+        let owner = ToolPresentationOwner::new(running(&request, "exec-text"));
+        let handle = owner.handle();
+        let callbacks = Arc::new(AtomicUsize::new(0));
+        let callback_count = Arc::clone(&callbacks);
+        let tool = ProviderTool::new("renderer", ToolPresentationMode::Collapsible).with_render(
+            move |_call, _result, _extra| {
+                callback_count.fetch_add(1, Ordering::SeqCst);
+                Some("**backgrounded**".to_string())
+            },
+        );
+        handle.bind_provider(Arc::new(tool), request.clone());
+        let result = result_for("call-text", "renderer", "backgrounded", false, false);
+        let normal = owner
+            .finish(ToolPresentationStatus::Succeeded, Some(&result))
+            .expect("normal settlement seals");
+        assert_eq!(normal.status, ToolPresentationStatus::Succeeded);
+        assert_eq!(normal.content.as_deref(), Some("backgrounded"));
+        assert_eq!(normal.result_markdown.as_deref(), Some("**backgrounded**"));
+        assert_eq!(callbacks.load(Ordering::SeqCst), 1);
+        assert!(!owner.is_backgrounded());
+
+        let direct = ToolPresentationOwner::new(running(&request, "exec-direct"));
+        let direct_handle = direct.handle();
+        let direct_callbacks = Arc::new(AtomicUsize::new(0));
+        let direct_count = Arc::clone(&direct_callbacks);
+        let direct_tool =
+            ProviderTool::new("renderer", ToolPresentationMode::Collapsible).with_render(
+                move |_call, _result, _extra| {
+                    direct_count.fetch_add(1, Ordering::SeqCst);
+                    Some("**must-not-render**".to_string())
+                },
+            );
+        direct_handle.bind_provider(Arc::new(direct_tool), request);
+        let sealed = direct
+            .finish(ToolPresentationStatus::Backgrounded, Some(&result))
+            .expect("typed backgrounded status seals");
+        assert_eq!(sealed.status, ToolPresentationStatus::Backgrounded);
+        assert_eq!(sealed.content, None);
+        assert_eq!(sealed.result_markdown, None);
+        assert_eq!(direct_callbacks.load(Ordering::SeqCst), 0);
+        assert!(direct.is_backgrounded());
+    }
+
+    #[test]
+    fn report_rows_project_across_history_replay_child_and_verified_callbacks() {
+        let session = session_id_for_tests();
+        let root_agent = AgentId::new("session.agent-0");
+        let child_agent = AgentId::new("child-report");
+        let call = call("call-bg", "renderer");
+        let mut assistant_arguments = call.arguments.clone();
+        assistant_arguments.insert(
+            BACKGROUND_TASK_ARGUMENT.to_string(),
+            json!({"description": "background render"}),
+        );
+        let assistant_call = ToolCallRequest {
+            id: call.id.clone(),
+            name: call.name.clone(),
+            arguments: assistant_arguments,
+        };
+        let origin = BgTaskOrigin {
+            session_id: session.clone(),
+            agent_id: root_agent.clone(),
+            turn_id: TurnId::new("turn-bg"),
+            execution_id: "exec-bg".to_string(),
+            call_id: call.id.clone(),
+            tool_name: call.name.clone(),
+            is_root: true,
+            parent_execution_id: None,
+        };
+        let ack = BgTaskAck {
+            version: BGTASK_RECORD_VERSION,
+            task_id: BgTaskId::new("renderer-1"),
+            description: "background render".to_string(),
+            policy: BgTaskPolicy::Always,
+            origin: origin.clone(),
+        };
+        let result = result_for("call-bg", "renderer", "real result", false, false);
+        let mut extra = Map::new();
+        extra.insert("tag".to_string(), json!("v1"));
+        let report = BgTaskReport {
+            version: BGTASK_RECORD_VERSION,
+            task_id: ack.task_id.clone(),
+            description: ack.description.clone(),
+            policy: ack.policy,
+            status: BgTaskStatus::Succeeded,
+            origin: origin.clone(),
+            request: call.clone(),
+            result: Some(result.clone()),
+            provider_extra: Some(extra),
+            display_eligible: true,
+            display_id: Some("renderer-v1".to_string()),
+            duration_ms: Some(12),
+        };
+        report.validate().expect("valid report");
+        let mut report_message = DialogMessage::system("report body", 20);
+        report
+            .write_to_message(&mut report_message)
+            .expect("report extra");
+
+        let callbacks = Arc::new(AtomicUsize::new(0));
+        let callback_count = Arc::clone(&callbacks);
+        let registry = Arc::new(ToolRegistry::new());
+        registry
+            .register(Arc::new(
+                ProviderTool::new("renderer", ToolPresentationMode::Collapsible)
+                    .with_display_id("renderer-v1")
+                    .with_render(move |_call, result, extra| {
+                        callback_count.fetch_add(1, Ordering::SeqCst);
+                        Some(format!(
+                            "md:{}:{}",
+                            result.output,
+                            extra
+                                .and_then(|extra| extra.get("tag"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("none")
+                        ))
+                    }),
+            ))
+            .expect("register renderer");
+
+        let assistant = DialogMessage::assistant("calling", vec![assistant_call], 19);
+        let original_owner = ToolPresentationOwner::new(ToolPresentation::running(
+            session.clone(),
+            root_agent.clone(),
+            TurnId::new("turn-bg"),
+            "exec-bg".to_string(),
+            None,
+            true,
+            &call,
+        ));
+        assert!(original_owner.mark_backgrounded());
+        original_owner
+            .finish(ToolPresentationStatus::Succeeded, Some(&result))
+            .expect("backgrounded ack seals");
+        let mut ack_message = DialogMessage::tool_result(&ack.tool_result(), 19);
+        original_owner.write_metadata(&mut ack_message);
+        ack.write_to_message(&mut ack_message).expect("ack extra");
+        let messages = vec![
+            assistant.clone(),
+            ack_message.clone(),
+            report_message.clone(),
+        ];
+
+        let history = ToolPresentation::history(&session, &messages);
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[1].execution_id, report.presentation_execution_id());
+        assert_eq!(history[1].title, "background render");
+        assert_eq!(history[1].summary, "succeeded");
+        assert_eq!(history[1].content.as_deref(), Some("real result"));
+        assert_eq!(history[1].duration_ms, Some(12));
+        let summaries = ToolPresentation::history_summaries(&session, &messages);
+        assert_eq!(summaries[1].content, None);
+        let indexed = ToolPresentation::history_indexed(&session, &messages);
+        assert_eq!(indexed.keys().copied().collect::<Vec<_>>(), vec![1, 2]);
+        assert_eq!(
+            indexed[&2].execution_id,
+            report.presentation_execution_id()
+        );
+
+        let detail = ToolPresentation::history_detail(
+            &session,
+            &messages,
+            &report.presentation_execution_id(),
+            0,
+            TOOL_PRESENTATION_DETAIL_DEFAULT_LIMIT,
+        )
+        .expect("report detail")
+        .expect("report row");
+        assert_eq!(detail.presentation.summary, "succeeded");
+        assert_eq!(detail.presentation.content.as_deref(), Some("real result"));
+
+        let rendered = ToolPresentation::history_results(&session, &messages, &registry);
+        assert_eq!(
+            rendered.get(&2).map(String::as_str),
+            Some("md:real result:v1")
+        );
+        assert_eq!(
+            ToolPresentation::history_result_at(&session, &messages, &registry, 2)
+                .as_deref(),
+            Some("md:real result:v1")
+        );
+        assert_eq!(callbacks.load(Ordering::SeqCst), 2);
+
+        let mut unknown = report.clone();
+        unknown.status = BgTaskStatus::OutcomeUnknown;
+        unknown.result = None;
+        unknown.provider_extra = None;
+        unknown.display_eligible = false;
+        unknown.display_id = None;
+        let mut unknown_message = DialogMessage::system("unknown body", 21);
+        unknown
+            .write_to_message(&mut unknown_message)
+            .expect("unknown report extra");
+        let unknown_messages = vec![
+            assistant.clone(),
+            ack_message.clone(),
+            unknown_message,
+        ];
+        assert!(ToolPresentation::history_results(
+            &session,
+            &unknown_messages,
+            &registry,
+        )
+        .is_empty());
+        assert_eq!(
+            ToolPresentation::history_result_at(&session, &unknown_messages, &registry, 2),
+            None
+        );
+        assert!(ToolPresentation::history_detail(
+            &session,
+            &unknown_messages,
+            &unknown.presentation_execution_id(),
+            1,
+            TOOL_PRESENTATION_DETAIL_DEFAULT_LIMIT,
+        )
+        .is_err());
+        assert_eq!(callbacks.load(Ordering::SeqCst), 2);
+
+        let mut mismatched = report.clone();
+        mismatched.display_id = Some("other-renderer".to_string());
+        let mut mismatched_message = DialogMessage::system("mismatched body", 22);
+        mismatched
+            .write_to_message(&mut mismatched_message)
+            .expect("mismatched report extra");
+        let mismatched_messages = vec![
+            assistant.clone(),
+            ack_message.clone(),
+            mismatched_message,
+        ];
+        assert!(ToolPresentation::history_results(
+            &session,
+            &mismatched_messages,
+            &registry,
+        )
+        .is_empty());
+        assert_eq!(callbacks.load(Ordering::SeqCst), 2);
+
+        let mut tampered = report.clone();
+        tampered
+            .request
+            .arguments
+            .insert("tampered".to_string(), json!(true));
+        let mut tampered_message = DialogMessage::system("tampered body", 23);
+        tampered
+            .write_to_message(&mut tampered_message)
+            .expect("tampered report extra");
+        let tampered_messages = vec![
+            assistant.clone(),
+            ack_message.clone(),
+            tampered_message,
+        ];
+        assert!(ToolPresentation::history_results(
+            &session,
+            &tampered_messages,
+            &registry,
+        )
+        .is_empty());
+        assert_eq!(
+            ToolPresentation::history_result_at(&session, &tampered_messages, &registry, 2),
+            None
+        );
+        let unpaired_messages = vec![assistant.clone(), report_message.clone()];
+        assert!(ToolPresentation::history_results(
+            &session,
+            &unpaired_messages,
+            &registry,
+        )
+        .is_empty());
+        assert_eq!(
+            ToolPresentation::history_result_at(&session, &unpaired_messages, &registry, 1),
+            None
+        );
+        assert_eq!(callbacks.load(Ordering::SeqCst), 2);
+
+        let child_expected = ToolPresentation::history_results_for_agent(
+            &session,
+            &child_agent,
+            &messages,
+            &registry,
+        );
+        assert!(child_expected.is_empty());
+        assert_eq!(callbacks.load(Ordering::SeqCst), 2);
+
+        let mut replay_copy = report_message.clone();
+        replay_copy.extra.remove(BGTASK_REPORT_KEY);
+        let report_presentation =
+            ToolPresentation::from_bg_task_report(&report, &session, &root_agent, None)
+                .expect("report presentation");
+        assert!(report_presentation.write_report_replay_metadata(&mut replay_copy));
+        let replay_metadata = replay_copy
+            .extra
+            .get(TOOL_PRESENTATION_KEY)
+            .expect("sanitized replay metadata");
+        let encoded_metadata = serde_json::to_string(replay_metadata).expect("metadata JSON");
+        assert!(!encoded_metadata.contains("provider_extra"));
+        assert!(!encoded_metadata.contains("display_id"));
+        assert!(!encoded_metadata.contains("display_eligible"));
+        assert!(!encoded_metadata.contains("real result"));
+        let replay_rows = ToolPresentation::history_indexed(&session, &[replay_copy]);
+        assert_eq!(
+            replay_rows[&0].execution_id,
+            report.presentation_execution_id()
+        );
+        assert_eq!(replay_rows[&0].content, None);
+        assert!(ToolPresentation::from_bg_task_report(
+            &report,
+            &session,
+            &child_agent,
+            None,
+        )
+        .is_none());
+
+        let child_message = crate::SubagentMessage::from_dialog_for(
+            &session,
+            &root_agent,
+            &report_message,
+        );
+        assert_eq!(child_message.role, Role::System);
+        let child_presentation = child_message
+            .presentation
+            .clone()
+            .expect("child report presentation");
+        assert_eq!(
+            child_presentation.execution_id,
+            report.presentation_execution_id()
+        );
+        assert_eq!(child_presentation.content.as_deref(), Some("real result"));
+        let child_encoded =
+            serde_json::to_string(&child_message).expect("child message JSON");
+        assert!(!child_encoded.contains("bgtask_report"));
+        assert!(!child_encoded.contains("provider_extra"));
+        let foreign_child = crate::SubagentMessage::from_dialog_for(
+            &session,
+            &child_agent,
+            &report_message,
+        );
+        assert!(foreign_child.presentation.is_none());
     }
 }

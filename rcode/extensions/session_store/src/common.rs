@@ -3,7 +3,7 @@
 use rcode_core::{CoreError, CoreResult};
 use rcode_protocol::{
     agent_history_binding_bytes, session_metadata_keys, validate_agent_recovery_record, AgentId,
-    AgentRecovery, ChildConversation, DialogMessage, ModelFieldPatch, ModelSpec, Role, SessionId,
+    AgentRecovery, ChildConversation, DialogMessage, ModelFieldPatch, ModelSpec, SessionId,
     SessionMeta, SessionModelPatch,
 };
 use sha2::{Digest, Sha256};
@@ -209,54 +209,6 @@ pub(crate) fn patch_session_model_meta(
     }
 
     Ok(changed)
-}
-
-/// Prunes the oldest non-system messages until at most `max` messages remain.
-///
-/// System messages are never pruned; a history made solely of system messages may exceed the
-/// limit. Returns whether anything was pruned.
-pub(crate) fn prune_messages(messages: &mut Vec<DialogMessage>, max: Option<usize>) -> bool {
-    prune_messages_inner(messages, max, None)
-}
-
-/// Prunes exactly like [`prune_messages`], also recording each removed message's original
-/// zero-based position in `removed_positions` in ascending order.
-pub(crate) fn prune_messages_with_positions(
-    messages: &mut Vec<DialogMessage>,
-    max: Option<usize>,
-    removed_positions: &mut Vec<usize>,
-) -> bool {
-    prune_messages_inner(messages, max, Some(removed_positions))
-}
-
-fn prune_messages_inner(
-    messages: &mut Vec<DialogMessage>,
-    max: Option<usize>,
-    mut removed_positions: Option<&mut Vec<usize>>,
-) -> bool {
-    let Some(max) = max else { return false };
-    let excess = messages.len().saturating_sub(max);
-    if excess == 0 {
-        return false;
-    }
-    let mut remaining = excess;
-    let mut index = 0usize;
-    let mut pruned = false;
-    messages.retain(|message| {
-        let position = index;
-        index += 1;
-        if remaining > 0 && message.role != Role::System {
-            remaining -= 1;
-            pruned = true;
-            if let Some(positions) = removed_positions.as_deref_mut() {
-                positions.push(position);
-            }
-            false
-        } else {
-            true
-        }
-    });
-    pruned
 }
 
 /// Orders passive listings ascending by `SessionId` (`PROTO-API-06`).

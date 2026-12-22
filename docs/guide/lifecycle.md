@@ -35,6 +35,8 @@ If there is no checkpoint yet, the preset starts without restored state. Startup
 
 Startup restore rebuilds persisted state; it never re-runs an interrupted turn or resumes a child conversation automatically. A crash that happens before a new checkpoint commit leaves the previous complete checkpoint authoritative, and a restart does not infer retry eligibility from stored metrics or history shape.
 
+Transferred background tool calls are not ordinary turn retries. After handoff they are session-owned and survive ordinary turn completion or cancellation; explicit stop or session close cancels and drains them. Unresolved acknowledgements after a crash or restart become `outcome_unknown` reports on admission and are never re-executed.
+
 Explicit retry is available only for the latest request of a live agent when the interruption is proven at a safe boundary, such as an observed cancellation, a settled model-request timeout or failure, or process loss after durable recovery state was saved at a safe boundary.
 
 A timeout is not proof by itself if a model or tool effect remains in flight or unproven.
@@ -53,7 +55,7 @@ Use `/retry` in the chatbot CLI for the focused live session, or `turn.retry` on
 
 A child conversation is continued explicitly with `resume_subagent`: supplying a task continues the same registered child, including after a completed turn, while omitting the task requests the same safe retry of its latest interrupted request.
 
-Resume keeps the child's original identity, role, context mode, title, settings, ceilings, inbox, and shared artifact access, and never forks or recopies parent history; current authorization and parent/workspace restrictions can only narrow the original ceilings.
+Newly spawned children receive a fresh canonical random-word ID (`agent-<word>-<word>-<word>`) unique within their session; stored or caller-supplied legacy child IDs remain valid unchanged. Resume keeps the child's original identity, role, context mode, title, settings, ceilings, inbox, and shared artifact access, and never forks or recopies parent history; current authorization and parent/workspace restrictions can only narrow the original ceilings.
 
 It is gated by the original launch kind's tool switch: a child launched by `spawn_subagent` needs `enable_builtin_subagent_tool`, and one launched by `spawn_custom_subagent` needs `enable_custom_subagent`. See [Agent runtime](/configuration/agent-runtime) and [Tool runtime](/configuration/tool-runtime) for details.
 
@@ -84,6 +86,8 @@ The minimal preset does not include the configuration loader, so `SIGHUP` does n
 ## Graceful shutdown
 
 A graceful shutdown stops new external work and prepares a checkpoint before cancelling remaining work. The three standard presets allow up to **30,000 ms** for checkpoint preparation.
+
+Background work does not bypass shutdown. Session closure cancels and drains transferred tasks; work left unresolved when a process stops is never replayed and appears as `outcome_unknown` on the next admission.
 
 If preparation succeeds, rcode starts one atomic checkpoint commit; that commit is awaited to its actual result and is not cancelled once it begins.
 

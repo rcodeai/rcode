@@ -210,7 +210,30 @@ fn tools() -> Vec<ToolDefinition> {
     }]
 }
 
+fn expected_bgtask_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "description": {"type": "string", "minLength": 1, "pattern": "\\S"},
+            "id": {"type": "string", "minLength": 1, "pattern": "\\S"},
+            "mode": {
+                "type": "string",
+                "enum": ["auto", "foreground", "background"],
+                "default": "auto",
+            },
+            "policy": {
+                "type": "string",
+                "enum": ["always", "on_failure", "never"],
+                "default": "always",
+            },
+        },
+        "required": ["description"],
+        "additionalProperties": false,
+    })
+}
+
 fn expected_shell_input_schema() -> Value {
+    let bgtask = expected_bgtask_schema();
     json!({
         "type": "object",
         "properties": {
@@ -222,6 +245,7 @@ fn expected_shell_input_schema() -> Value {
                 "type": "string",
                 "description": "Optional standard input",
             },
+            "bgtask": bgtask,
         },
         "required": ["cmd"],
     })

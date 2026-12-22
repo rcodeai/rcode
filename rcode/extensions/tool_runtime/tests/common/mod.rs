@@ -27,6 +27,8 @@ pub fn section(workspace_root: &Path) -> Value {
     json!({
         "workspace_root": workspace_root.to_string_lossy().into_owned(),
         "default_timeout_ms": 5_000,
+        "bgtask_auto_after_ms": 120_000,
+        "bgtask_wake_delay_ms": 5_000,
         "max_output_bytes": 4_096,
         "allowed_commands": [],
         "max_parallel_calls": 2,

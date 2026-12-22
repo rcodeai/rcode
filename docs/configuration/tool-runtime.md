@@ -1,11 +1,11 @@
 ---
 title: Tool Runtime
-description: Configure workspace access, built-in tools, command allowlists, and execution limits.
+description: Configure workspace access, built-in tools, background tasks, command allowlists, and execution limits.
 ---
 
 # Tool runtime
 
-`tool_runtime` controls the built-in tools available to the agent, the filesystem workspace they can use, and the resource limits applied to calls. Omit `[tool_runtime]` entirely to use built-in defaults. If you write the table, include **all 9 fields**; a partial table is not filled in from the defaults.
+`tool_runtime` controls built-in tools, background task transfer and wake timing, the filesystem workspace, and resource limits applied to calls. Omit `[tool_runtime]` entirely or include only the fields you want to change: omitted fields use their built-in defaults, and unknown keys are rejected.
 
 ## Configuration fields
 
@@ -13,6 +13,8 @@ description: Configure workspace access, built-in tools, command allowlists, and
 | --- | --- | --- |
 | `workspace_root` | `"."` | Filesystem boundary for file tools and the allowed working-directory boundary for commands. Relative roots use a session's recorded directory when available; legacy sessions and calls without a session use the process working directory. Absolute roots stay fixed. Paths outside the root, including paths reached through symlinks, are rejected by the built-in file tools. It must be a non-empty path without an interior NUL byte. |
 | `default_timeout_ms` | `1800000` | Maximum duration for a tool call, in milliseconds (30 minutes by default). Must be at least `50`. A call already in progress keeps its captured timeout after a reload. |
+| `bgtask_auto_after_ms` | `120000` | Threshold after which an `auto` background-capable call transfers the same running invocation, in milliseconds (120 seconds by default). Accepts an integer or a strict duration string (`ms`, `s`, `m`, `h`, `d`). This is a transfer threshold, not a hard execution deadline; each invocation captures it at admission. |
+| `bgtask_wake_delay_ms` | `5000` | Trailing-edge quiet window for eligible background-completion wakes, in milliseconds (5 seconds by default). Accepts the same duration syntax. Each new eligible completion restarts the window; this is not a hard execution deadline. |
 | `max_output_bytes` | `65536` | Maximum returned output for a tool call; excess output is truncated. For `execute_command`, stdout and stderr share the bounded capture. Must be at least `256`. |
 | `allowed_commands` | `[]` | Exact executable strings permitted for `execute_command`. An empty list denies every external command. Matching is verbatim against the tool's `program` argument; no wildcard, prefix, or basename matching is applied. |
 | `max_parallel_calls` | `8` | Maximum number of tool calls executed concurrently in a batch. Must be at least `1`. A batch already running retains the limit it captured. |
@@ -66,6 +68,8 @@ The optional `allowed_tools` value is a list of tool names such as `["read_file"
 
 `resume_subagent` is an independent bridge; `spawn_subagent` and `spawn_custom_subagent` remain create-only and accept no resume target.
 
+Newly spawned children receive a fresh canonical ID of the form `agent-<word>-<word>-<word>`, made from three random lowercase ASCII words and unique within the session. Spawn and resume output starts with `child agent id: <id>`, preserving the full ID even when output is truncated, and the transferred background result carries the same prefixed output; copy that exact ID into `resume_subagent`. Existing stored or caller-supplied child IDs are accepted unchanged.
+
 A resume call is valid only when the caller directly owns the child in the current session and the child is registered with a matching role and context mode. Unknown, unowned, or unavailable children are rejected without reading their history or changing recency.
 
 A lookup miss reports the supplied ID and current-session lookup scope, advising the model to copy the exact full ID returned by `spawn_subagent` and retry with the task, never guessing another target. Busy children advise waiting; completed requests advise a new nonempty `task` to continue; other retry barriers state the reason and a safe next step without promising automatic replay.
@@ -86,6 +90,52 @@ A lookup miss reports the supplied ID and current-session lookup scope, advising
 - The tool is visible while either `enable_builtin_subagent_tool` or `enable_custom_subagent` is enabled. The original launch kind selects the required switch: a child launched by `spawn_subagent` requires `enable_builtin_subagent_tool`, and a child launched by `spawn_custom_subagent` requires `enable_custom_subagent`.
 - Both switches are sampled together when a resume is admitted; enabling only the other switch rejects the resume, and a later switch change does not change a child's original launch kind. Children launched directly through the runtime service, not through either tool bridge, are not resumable by this tool.
 
+## Background tool calls
+
+Every exposed tool accepts the optional reserved `bgtask` object: built-ins, background management tools, subagent bridges, and user extensions share the same control surface. The framework removes `bgtask` before original argument validation, hooks, or execution, so it is never an ordinary tool argument or a model-visible payload.
+
+An explicit object requires a nonblank `description` and accepts optional `mode`, `policy`, and `id`; unknown fields and blank values are rejected:
+
+| Field | Required | Values |
+| --- | --- | --- |
+| `description` | Yes | Nonblank string saved in the acknowledgement and report. |
+| `mode` | No | `"auto"` (default), `"foreground"`, or `"background"`. |
+| `policy` | No | `"always"` (default), `"on_failure"`, or `"never"`. |
+| `id` | No | Nonblank explicit control ID, unique within the calling agent context. |
+
+Omitting `bgtask` uses `auto` with policy `always` and a description from the tool presentation summary, falling back to the tool name. Without an explicit `id`, rcode generates `toolname-count`; control IDs are independent of tool call IDs, and collisions fail before side effects.
+
+| Mode | Behavior |
+| --- | --- |
+| `foreground` | Never transfers; runs to completion or cancellation in the foreground. |
+| `background` | Transfers the same invocation immediately before its first poll. |
+| `auto` | Starts in the foreground; if it finishes before `bgtask_auto_after_ms`, it returns the real result; otherwise it transfers the same running invocation when the threshold elapses. |
+
+`bgtask_auto_after_ms` is a transfer threshold, not a hard execution deadline. A zero threshold transfers immediately. A caller cancellation observed before handoff wins. After handoff the task is session-owned, so ordinary turn completion or cancellation no longer stops it.
+
+Transferred work keeps its original authorization, workspace policy, limits, and output bounds. Explicit stop or session closure cancels and drains it. Without a session task service, a call with `bgtask` omitted or set to `foreground` runs in the foreground, and explicit non-foreground modes fail.
+
+Policy gates only automatic continuation wakes; the terminal report is persisted under every policy, including when the owner is idle or the policy is `never`. The original paired tool row settles as a `backgrounded` acknowledgement with no final result or callback, while the true result is saved once as a separate model-visible `Role::System` report. See [Agent runtime](/configuration/agent-runtime#background-tool-tasks) for wake debounce, presentation, and recovery behavior.
+
+`bgtask_list`, `bgtask_get`, `bgtask_stop`, and `bgtask_wait` are ordinary policy-filtered built-ins backed by the session task service and scoped to the calling agent context.
+
+| Tool | Required parameters | Optional parameters | What it does |
+| --- | --- | --- | --- |
+| `bgtask_list` | — | — | Lists caller-owned background tasks in deterministic order, without result bodies. |
+| `bgtask_get` | `id: string` | — | Returns one task's status and available confirmed result by exact control ID. |
+| `bgtask_stop` | `id: string` | — | Requests termination of one task by exact control ID and reports its status. |
+| `bgtask_wait` | — | `ids: array of strings` or `id: string`, `mode: "any" or "all"` (default `"any"`), `timeout_ms: unsigned integer` | Waits until selected tasks reach a terminal state (`"any"`) or all do (`"all"`). Omit both ID forms to snapshot all current caller tasks except the caller's own task. |
+
+`bgtask_wait` IDs must be nonempty and unique; lookup is limited to caller-owned tasks, and explicit self-waits are rejected. Omitting `timeout_ms` waits until the condition is met; `timeout_ms` bounds only the wait and never cancels targets, and a timeout returns current task states. Waiting observes completion, not report persistence or delivery, and never acquires a competing session lease.
+
+A terminal result consumed by `bgtask_get`, `bgtask_stop`, or `bgtask_wait` suppresses that result's extra automatic wake, but never its durable report. Management reads omit other contexts and private report display provenance. See [Agent runtime](/configuration/agent-runtime#background-tool-tasks) for report and continuation rules.
+
+### Strict schema projection
+
+Every provider-facing tool schema includes the optional `bgtask` object for built-in, management, subagent-bridge, and user-extension tools alike, whether generated from parameters or supplied as a raw JSON Schema override. All tool-capable provider dialects receive the same projected schema, and non-framework constraints are preserved.
+
+A definition must not declare or require a reserved `bgtask` parameter or property; registration and dynamic resampling reject conflicts. For an executable raw schema, adding optional `bgtask` must be proved to leave every otherwise valid argument map valid. Compatible per-property constraints and safe local references remain intact; an unsafe schema is rejected with a diagnostic naming the offending keyword and location.
+
 ## Command allowlist safety
 
 `allowed_commands` matches the `program` value exactly. For example, allowing `"git"` permits `program = "git"`, but does not permit `program = "/usr/bin/git"`; add the exact string you intend to allow.
@@ -98,40 +148,43 @@ Only allow executables and arguments you trust. Allowing `"sh"` or another shell
 
 ## TOML examples
 
-A safe deny-by-default command setup uses the built-in defaults. File tools and subagents remain enabled, but no external command is allowed until the allowlist is changed:
+`[tool_runtime]` accepts partial tables. This deny-by-default example keeps all other fields at their defaults; file tools and subagents remain enabled, but no external command is allowed until the allowlist changes:
+
+```toml
+[tool_runtime]
+allowed_commands = []
+```
+
+To permit `git` and `rg` and adjust background timings, list only the changed fields. Duration strings such as `"2m"` and `"5s"` are accepted for the background timings:
+
+```toml
+[tool_runtime]
+allowed_commands = ["git", "rg"]
+bgtask_auto_after_ms = "2m"
+bgtask_wake_delay_ms = "5s"
+```
+
+A complete table showing every field and its default:
 
 ```toml
 [tool_runtime]
 workspace_root = "."
 default_timeout_ms = 1800000
+bgtask_auto_after_ms = 120000
+bgtask_wake_delay_ms = 5000
 max_output_bytes = 65536
 allowed_commands = []
-max_parallel_calls = 4
+max_parallel_calls = 8
 enable_builtin_fs = true
 enable_builtin_command = true
 enable_builtin_subagent_tool = true
 enable_custom_subagent = false
 ```
 
-To permit `git` and `rg`, keep the complete table and change only the allowlist:
-
-```toml
-[tool_runtime]
-workspace_root = "."
-default_timeout_ms = 1800000
-max_output_bytes = 65536
-allowed_commands = ["git", "rg"]
-max_parallel_calls = 4
-enable_builtin_fs = true
-enable_builtin_command = true
-enable_builtin_subagent_tool = true
-enable_custom_subagent = false
-```
-
-In the second example the `program` arguments must be exactly `"git"` or `"rg"`; it does not implicitly allow `"/usr/bin/git"`, `"grep"`, or a shell command.
+In the allowlist example the `program` arguments must be exactly `"git"` or `"rg"`; it does not implicitly allow `"/usr/bin/git"`, `"grep"`, or a shell command.
 
 ## Reload behavior
 
-Every `tool_runtime` field is hot-reloadable; no process restart is required. Changes affect calls and batches that capture policy after the reload commits. A call already running keeps its original workspace boundary, allowlist, timeout, and output limit.
+Every `tool_runtime` field is hot-reloadable; no process restart is required. Changes affect calls and batches that capture policy after the reload commits. A call already running keeps its original workspace boundary, allowlist, timeout, output limit, and captured background-transfer timing.
 
 The two subagent switches commit visibility and resume limits together; a resume call samples them together at admission, while the child's original launch kind still selects the required switch. Hiding a built-in prevents future calls from resolving it but does not kill an already-started command or subagent.

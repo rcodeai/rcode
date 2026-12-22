@@ -385,6 +385,11 @@ impl RuntimeCore {
                     "agent runtime observed a live subagent tree",
                 ));
             }
+            if handle.has_active_worker_lease() {
+                return Err(checkpoint_error(
+                    "agent runtime observed an active session lease or wake dispatch",
+                ));
+            }
             if lock_or_recover(&handle.active_turn).is_some() {
                 return Err(checkpoint_error(
                     "agent runtime observed an active turn",
@@ -903,6 +908,7 @@ impl RuntimeCore {
             tool_presentations: Arc::new(
                 crate::tool_presentation::ToolPresentationLive::default(),
             ),
+            background: Arc::new(crate::background::TaskBook::default()),
             active_children: Mutex::new(HashSet::new()),
             active_turn: Mutex::new(None),
             hydration: Mutex::new(SessionHydration {

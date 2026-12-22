@@ -16,14 +16,14 @@ use rcode_protocol::{
     AgentMailboxMessage, AgentMailboxSnapshot, AgentModelSettings, AgentRecovery,
     AgentRecoveryCeiling, AgentRecoveryPhase, AgentRecoverySettings, AgentRetryBlockReason,
     AgentRetryProvenance, AgentRetryState, AgentTerminalOutcome, ArtifactEntry, ArtifactStore,
-    ContextMode,
+    BgTaskAck, BgTaskReport, BgTaskStatus, ContextMode,
     DialogMessage, FiniteTemperature, InjectionRole, MessageAppendReceipt, ModelSpec,
-    PendingInjection, Role, SessionId, SessionLease, TurnCompletionStatus, TurnDisplayAnchor,
-    TurnDisplayAnchorKind, WorkspacePolicy,
-    AGENT_RECOVERY_VERSION,
+    PendingInjection, Role, SessionId, SessionLease, ToolCallRequest, TurnCompletionStatus,
+    TurnDisplayAnchor, TurnDisplayAnchorKind, TurnId, WorkspacePolicy,
+    AGENT_RECOVERY_VERSION, BGTASK_RECORD_VERSION, BGTASK_REPORT_KEY,
 };
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -1072,6 +1072,7 @@ pub(crate) async fn consume_child_new_input(
     session_id: &SessionId,
     child_agent_id: &AgentId,
 ) -> CoreResult<()> {
+    let _owner_fence = lock_recovery_owner(session_id, child_agent_id).await;
     let Some(mut record) = load_record(lease, session_id, child_agent_id).await? else {
         return Ok(());
     };
@@ -1179,6 +1180,7 @@ async fn consume_retry_inner(
     session_id: &SessionId,
     agent_id: &AgentId,
 ) -> Result<AgentRecovery, RetryConsumeError> {
+    let _owner_fence = lock_recovery_owner(session_id, agent_id).await;
     let Some(record) = load_record(lease, session_id, agent_id).await? else {
         return Err(recovery_error("missing recovery record for retry").into());
     };
@@ -1320,7 +1322,186 @@ struct RecoveryExecutionInner {
     mailbox: Arc<AgentMailbox>,
     interrupted: Arc<AtomicBool>,
     ancestor: Option<RecoveryExecution>,
+    /// Per-agent execution generation owning the recovery record.
+    generation: Arc<ExecutionGeneration>,
     state: Mutex<RecoveryState>,
+}
+
+/// Process-local liveness token for one execution generation.
+///
+/// Retained clones of a finished `RecoveryExecution` (for example from descendant or transferred
+/// scopes) keep the token alive, so liveness is ended explicitly through
+/// [`RecoveryExecution::release_generation`] after settlement instead of relying on `Arc` drop.
+struct ExecutionGeneration {
+    active: AtomicBool,
+}
+
+impl ExecutionGeneration {
+    fn new() -> Self {
+        Self {
+            active: AtomicBool::new(true),
+        }
+    }
+
+    fn is_active(&self) -> bool {
+        self.active.load(Ordering::SeqCst)
+    }
+
+    fn retire(&self) {
+        self.active.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Per-owner async fence serializing authoritative recovery reads, generation replacement and
+/// durable record writes across rebind/continuation/admission paths.
+fn recovery_owner_fences(
+) -> &'static std::sync::Mutex<
+    std::collections::HashMap<
+        (SessionId, AgentId),
+        std::sync::Weak<tokio::sync::Mutex<()>>,
+    >,
+> {
+    static FENCES: std::sync::LazyLock<
+        std::sync::Mutex<
+            std::collections::HashMap<
+                (SessionId, AgentId),
+                std::sync::Weak<tokio::sync::Mutex<()>>,
+            >,
+        >,
+    > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    &FENCES
+}
+
+/// Locks the exact owner's recovery write fence; hold from the authoritative read through the
+/// durable write or generation replacement it guards.
+async fn lock_recovery_owner(
+    session_id: &SessionId,
+    agent_id: &AgentId,
+) -> tokio::sync::OwnedMutexGuard<()> {
+    let gate = {
+        let mut fences = crate::util::lock_or_recover(recovery_owner_fences());
+        fences.retain(|_, fence| fence.strong_count() > 0);
+        let key = (session_id.clone(), agent_id.clone());
+        match fences.get(&key).and_then(std::sync::Weak::upgrade) {
+            Some(gate) => gate,
+            None => {
+                let gate = Arc::new(tokio::sync::Mutex::new(()));
+                fences.insert(key, Arc::downgrade(&gate));
+                gate
+            }
+        }
+    };
+    gate.lock_owned().await
+}
+
+/// Process-local execution-generation registry keyed by owning session and agent context.
+///
+/// Shared leases serialize individual store calls but cannot distinguish a stale execution handle
+/// from the current owner of an agent context. Every new `RecoveryExecution` installs a fresh
+/// generation token; stale handles may update only their local snapshot and never overwrite a
+/// newer persisted retry, inbox, or history binding. Weak entries are pruned as executions retire.
+fn execution_generations(
+) -> &'static std::sync::Mutex<
+    std::collections::HashMap<(SessionId, AgentId), std::sync::Weak<ExecutionGeneration>>,
+> {
+    static GENERATIONS: std::sync::LazyLock<
+        std::sync::Mutex<
+            std::collections::HashMap<(SessionId, AgentId), std::sync::Weak<ExecutionGeneration>>,
+        >,
+    > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    &GENERATIONS
+}
+
+fn next_execution_generation(session_id: &SessionId, agent_id: &AgentId) -> Arc<ExecutionGeneration> {
+    let generation = Arc::new(ExecutionGeneration::new());
+    let mut generations = crate::util::lock_or_recover(execution_generations());
+    generations.retain(|_, generation| generation.strong_count() > 0);
+    generations.insert(
+        (session_id.clone(), agent_id.clone()),
+        Arc::downgrade(&generation),
+    );
+    generation
+}
+
+/// Whether an explicitly active execution still owns this agent context's recovery generation.
+fn has_live_execution_generation(session_id: &SessionId, agent_id: &AgentId) -> bool {
+    let generations = crate::util::lock_or_recover(execution_generations());
+    generations
+        .get(&(session_id.clone(), agent_id.clone()))
+        .and_then(std::sync::Weak::upgrade)
+        .is_some_and(|current| current.is_active())
+}
+
+/// Atomically claims the recovery generation for an idle agent context.
+///
+/// Returns `None` when an active execution still owns the context; a newer execution created with
+/// [`next_execution_generation`] supersedes the claim so stale rebinds never persist.
+fn try_claim_execution_generation(
+    session_id: &SessionId,
+    agent_id: &AgentId,
+) -> Option<Arc<ExecutionGeneration>> {
+    let generation = Arc::new(ExecutionGeneration::new());
+    let mut generations = crate::util::lock_or_recover(execution_generations());
+    generations.retain(|_, generation| generation.strong_count() > 0);
+    let key = (session_id.clone(), agent_id.clone());
+    if generations
+        .get(&key)
+        .and_then(std::sync::Weak::upgrade)
+        .is_some_and(|current| current.is_active())
+    {
+        return None;
+    }
+    generations.insert(key, Arc::downgrade(&generation));
+    Some(generation)
+}
+
+fn owns_execution_generation(
+    session_id: &SessionId,
+    agent_id: &AgentId,
+    generation: &Arc<ExecutionGeneration>,
+) -> bool {
+    let generations = crate::util::lock_or_recover(execution_generations());
+    generations
+        .get(&(session_id.clone(), agent_id.clone()))
+        .and_then(std::sync::Weak::upgrade)
+        .is_some_and(|current| Arc::ptr_eq(&current, generation) && current.is_active())
+}
+
+/// Explicit lifetime guard for one execution's live recovery generation.
+///
+/// Dropping the guard retires the generation even while retained `RecoveryExecution` clones and
+/// descendant scopes remain alive. Keep it alive through final recovery settlement.
+pub(crate) struct RecoveryGenerationGuard {
+    execution: RecoveryExecution,
+}
+
+impl RecoveryGenerationGuard {
+    fn new(execution: RecoveryExecution) -> Self {
+        Self { execution }
+    }
+}
+
+impl Drop for RecoveryGenerationGuard {
+    fn drop(&mut self) {
+        self.execution.release_generation();
+    }
+}
+
+/// Returns an explicit release guard for the local execution installed on `scope`.
+pub(crate) fn recovery_generation_guard(scope: &Scope) -> Option<RecoveryGenerationGuard> {
+    RecoveryExecution::from_scope(scope).map(|execution| execution.generation_guard())
+}
+
+/// Explicitly retires the local execution generation installed on `scope` (never an ancestor).
+///
+/// Call after the execution's final settlement recovery barrier completes, including on
+/// cancellation/error exits. Retained scope clones then no longer keep the context busy.
+pub(crate) fn release_recovery_generation(scope: &Scope) -> bool {
+    let Some(guard) = recovery_generation_guard(scope) else {
+        return false;
+    };
+    drop(guard);
+    true
 }
 
 struct RecoveryState {
@@ -1404,6 +1585,29 @@ impl RecoveryExecution {
         persisted: bool,
         ancestor: Option<RecoveryExecution>,
     ) -> Self {
+        let generation = next_execution_generation(&session_id, &agent_id);
+        Self::new_with_generation(
+            lease,
+            session_id,
+            agent_id,
+            mailbox,
+            record,
+            persisted,
+            ancestor,
+            generation,
+        )
+    }
+
+    fn new_with_generation(
+        lease: Arc<dyn SessionLease>,
+        session_id: SessionId,
+        agent_id: AgentId,
+        mailbox: Arc<AgentMailbox>,
+        record: AgentRecovery,
+        persisted: bool,
+        ancestor: Option<RecoveryExecution>,
+        generation: Arc<ExecutionGeneration>,
+    ) -> Self {
         Self {
             inner: Arc::new(RecoveryExecutionInner {
                 lease,
@@ -1412,6 +1616,7 @@ impl RecoveryExecution {
                 mailbox,
                 interrupted: Arc::new(AtomicBool::new(false)),
                 ancestor,
+                generation,
                 state: Mutex::new(RecoveryState {
                     record,
                     persisted,
@@ -1421,6 +1626,36 @@ impl RecoveryExecution {
                 }),
             }),
         }
+    }
+
+    /// Whether this execution still owns its agent context's recovery record generation.
+    fn is_current_generation(&self) -> bool {
+        owns_execution_generation(
+            &self.inner.session_id,
+            &self.inner.agent_id,
+            &self.inner.generation,
+        )
+    }
+
+    /// Explicitly retires this execution generation after settlement.
+    ///
+    /// Idempotent and fenced by exact generation identity: a stale execution can never retire a
+    /// newer generation that replaced it, and retained clones stop keeping the context busy.
+    pub(crate) fn release_generation(&self) {
+        let generations = crate::util::lock_or_recover(execution_generations());
+        if let Some(current) = generations
+            .get(&(self.inner.session_id.clone(), self.inner.agent_id.clone()))
+            .and_then(std::sync::Weak::upgrade)
+        {
+            if Arc::ptr_eq(&current, &self.inner.generation) {
+                current.retire();
+            }
+        }
+    }
+
+    /// Returns an explicit guard that retires this generation when dropped.
+    pub(crate) fn generation_guard(&self) -> RecoveryGenerationGuard {
+        RecoveryGenerationGuard::new(self.clone())
     }
 
     pub(crate) fn install(&self, scope: &Scope) {
@@ -1473,6 +1708,12 @@ impl RecoveryExecution {
             state.record = next;
             return Ok(());
         }
+        if !self.is_current_generation() {
+            // A newer execution owns this agent's recovery record. Keep the late report local
+            // rather than replacing the newer retry, inbox, or history binding.
+            state.record = next;
+            return Ok(());
+        }
         match self
             .inner
             .lease
@@ -1501,6 +1742,41 @@ impl RecoveryExecution {
     /// store cannot persist the replacement.
     pub(crate) async fn persist_initial(&self) -> CoreResult<()> {
         self.persist_update(|_| Ok(())).await
+    }
+
+    /// Persists a prepared report continuation under its claimed generation, failing closed if a
+    /// newer execution has taken ownership of the agent context.
+    async fn persist_continuation_boundary(&self) -> CoreResult<()> {
+        let mut state = self.inner.state.lock().await;
+        let next = state.record.clone();
+        validate_agent_recovery_record(&next, &self.inner.session_id, &self.inner.agent_id)?;
+        if !self.is_current_generation() {
+            return Err(recovery_error(
+                "report continuation lost recovery ownership to a newer execution",
+            ));
+        }
+        match self
+            .inner
+            .lease
+            .store_agent_recovery(&self.inner.agent_id, &next)
+            .await
+        {
+            Ok(true) => {
+                state.persisted = true;
+                state.record = next;
+                Ok(())
+            }
+            Ok(false) => {
+                if state.persisted {
+                    Err(barrier_error())
+                } else {
+                    state.unsupported = true;
+                    state.record = next;
+                    Ok(())
+                }
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Records a new logical input boundary after its input message is committed.
@@ -1629,6 +1905,10 @@ impl RecoveryExecution {
         let mut state = self.inner.state.lock().await;
         validate_agent_recovery_record(&next, &self.inner.session_id, &self.inner.agent_id)?;
         if state.unsupported {
+            state.record = next;
+            return Ok(());
+        }
+        if !self.is_current_generation() {
             state.record = next;
             return Ok(());
         }
@@ -2018,7 +2298,7 @@ impl RecoveryExecution {
         next.mailbox = live;
         update_retry_eligibility(&mut next);
         validate_agent_recovery_record(&next, &self.inner.session_id, &self.inner.agent_id)?;
-        let deliveries = if state.unsupported {
+        let deliveries = if state.unsupported || !self.is_current_generation() {
             state.record = next;
             take_pending_injection_deliveries(&mut state)
         } else {
@@ -2218,7 +2498,7 @@ impl RecoveryExecution {
         }
         update_retry_eligibility(&mut next);
         validate_agent_recovery_record(&next, &self.inner.session_id, &self.inner.agent_id)?;
-        if state.unsupported {
+        if state.unsupported || !self.is_current_generation() {
             state.record = next;
             state.pending_inbox = None;
             state.pending_injections = None;
@@ -2446,7 +2726,7 @@ impl RecoveryExecution {
             retryable_interruption: retryable,
         });
         validate_agent_recovery_record(&next, &self.inner.session_id, &self.inner.agent_id)?;
-        if state.unsupported {
+        if state.unsupported || !self.is_current_generation() {
             state.record = next;
             self.inner.interrupted.store(false, Ordering::SeqCst);
             state.pending_inbox = None;
@@ -2513,6 +2793,7 @@ pub(crate) async fn prepare_root_turn(
     max_iterations: u32,
     mailbox: Arc<AgentMailbox>,
 ) -> CoreResult<RecoveryExecution> {
+    let _owner_fence = lock_recovery_owner(session_id, &agent.agent_id).await;
     let existing = load_record(lease, session_id, &agent.agent_id).await?;
     let history = lease.load_messages(&agent.agent_id).await?;
     if let Some(existing) = existing.as_ref() {
@@ -2626,6 +2907,7 @@ pub(crate) async fn prepare_child_execution(
     max_iterations: u32,
     mailbox: Arc<AgentMailbox>,
 ) -> CoreResult<RecoveryExecution> {
+    let _owner_fence = lock_recovery_owner(&agent.session_id, &agent.agent_id).await;
     let active_ancestor: Option<RecoveryExecution> =
         scope.get_inherited(&RECOVERY_EXECUTION)?;
     if let Some(record) = load_record(lease, &agent.session_id, &agent.agent_id).await? {
@@ -2716,22 +2998,773 @@ pub(crate) async fn prepare_child_execution(
     Ok(execution)
 }
 
+/// Locates the provider-visible request paired with the acknowledgement result at `index`.
+///
+/// Durable acknowledgements do not store original arguments; the preceding assistant batch
+/// retains them. Fallback is an identity-only request so an unknown outcome is still recovered.
+/// Spec: PROTO-API-01, AGT-API-04
+fn paired_background_request(
+    history: &[DialogMessage],
+    index: usize,
+    ack: &BgTaskAck,
+) -> ToolCallRequest {
+    let mut batch_start = index;
+    while batch_start > 0 && history[batch_start - 1].role == Role::Tool {
+        batch_start -= 1;
+    }
+    if batch_start > 0 {
+        let assistant = &history[batch_start - 1];
+        if assistant.role == Role::Assistant && !assistant.tool_calls.is_empty() {
+            if let Some(offset) = index.checked_sub(batch_start) {
+                if let Some(call) = assistant.tool_calls.get(offset) {
+                    if call.id == ack.origin.call_id && call.name == ack.origin.tool_name {
+                        let mut recovered = (*call).clone();
+                        recovered
+                            .arguments
+                            .remove(rcode_protocol::BACKGROUND_TASK_ARGUMENT);
+                        return recovered;
+                    }
+                }
+            }
+        }
+    }
+    ToolCallRequest {
+        id: ack.origin.call_id.clone(),
+        name: ack.origin.tool_name.clone(),
+        arguments: serde_json::Map::new(),
+    }
+}
+
+/// Builds the `OutcomeUnknown` terminal report for one durable acknowledgement.
+///
+/// No result, display eligibility, provider extra, or display identity is fabricated.
+/// Spec: PROTO-API-01, PROTO-API-04, TOOL-API-04
+pub(crate) fn background_unknown_report(
+    ack: &BgTaskAck,
+    request: ToolCallRequest,
+) -> CoreResult<BgTaskReport> {
+    let report = BgTaskReport {
+        version: BGTASK_RECORD_VERSION,
+        task_id: ack.task_id.clone(),
+        description: ack.description.clone(),
+        policy: ack.policy,
+        status: BgTaskStatus::OutcomeUnknown,
+        origin: ack.origin.clone(),
+        request,
+        result: None,
+        provider_extra: None,
+        display_eligible: false,
+        display_id: None,
+        duration_ms: None,
+    };
+    report.validate()?;
+    Ok(report)
+}
+
+/// Returns terminal `OutcomeUnknown` reports for durable acknowledgements missing a report.
+///
+/// Only strictly validated acknowledgements belonging to this session and agent are considered;
+/// control IDs resolved by any existing report (valid or malformed raw provenance) are skipped so
+/// admission recovery is idempotent and never duplicates a report. Unresolved work is never
+/// replayed. Spec: PROTO-API-01, PROTO-API-06, AGT-API-04
+pub(crate) fn unresolved_background_reports(
+    session_id: &SessionId,
+    agent_id: &AgentId,
+    history: &[DialogMessage],
+) -> CoreResult<Vec<BgTaskReport>> {
+    let mut reported: HashSet<String> = HashSet::new();
+    for message in history {
+        if let Some(report) = message.bg_task_report() {
+            if report.origin.session_id == *session_id && report.origin.agent_id == *agent_id {
+                reported.insert(report.task_id.0.clone());
+            }
+            continue;
+        }
+        if let Some(raw) = message.extra.get(BGTASK_REPORT_KEY) {
+            if let Some(task_id) = raw.get("task_id").and_then(serde_json::Value::as_str) {
+                if !task_id.trim().is_empty() {
+                    reported.insert(task_id.to_string());
+                }
+            }
+        }
+    }
+    let mut seen_acks: HashSet<String> = HashSet::new();
+    let mut reports = Vec::new();
+    for (index, message) in history.iter().enumerate() {
+        if message.role != Role::Tool {
+            continue;
+        }
+        let Some(ack) = message.bg_task_ack() else {
+            continue;
+        };
+        if ack.origin.session_id != *session_id || ack.origin.agent_id != *agent_id {
+            continue;
+        }
+        if reported.contains(ack.task_id.as_str()) || !seen_acks.insert(ack.task_id.0.clone()) {
+            continue;
+        }
+        let request = paired_background_request(history, index, &ack);
+        reports.push(background_unknown_report(&ack, request)?);
+    }
+    Ok(reports)
+}
+
+/// Idempotent durable-report presence for one exact validated report.
+///
+/// Conflicting or duplicated provenance for the same owning context and control ID fails closed
+/// instead of being treated as absent, so shared injection reconciliation never appends a second
+/// copy of an already committed report.
+///
+/// Spec: PROTO-API-01, AGT-API-04
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CommittedReportState {
+    Absent,
+    Present,
+}
+
+/// Returns whether `report` is durably present exactly once in `history`.
+///
+/// Spec: PROTO-API-01, AGT-API-04
+pub(crate) fn committed_report_state(
+    history: &[DialogMessage],
+    report: &BgTaskReport,
+) -> CoreResult<CommittedReportState> {
+    report.validate()?;
+    let mut present = false;
+    for message in history {
+        if let Some(existing) = message.bg_task_report() {
+            if existing.origin.session_id == report.origin.session_id
+                && existing.origin.agent_id == report.origin.agent_id
+                && existing.task_id == report.task_id
+            {
+                if &existing != report {
+                    return Err(recovery_error(
+                        "committed history has a conflicting report for the same task",
+                    ));
+                }
+                if present {
+                    return Err(recovery_error(
+                        "committed history has duplicate reports for the same task",
+                    ));
+                }
+                present = true;
+            }
+            continue;
+        }
+        if let Some(raw) = message.extra.get(BGTASK_REPORT_KEY) {
+            let same_task = raw.get("task_id").and_then(serde_json::Value::as_str)
+                == Some(report.task_id.as_str());
+            let origin = raw.get("origin");
+            let same_origin = origin
+                .and_then(|origin| origin.get("session_id"))
+                .and_then(serde_json::Value::as_str)
+                == Some(report.origin.session_id.0.as_str())
+                && origin
+                    .and_then(|origin| origin.get("agent_id"))
+                    .and_then(serde_json::Value::as_str)
+                    == Some(report.origin.agent_id.0.as_str());
+            if same_task && same_origin {
+                return Err(recovery_error(
+                    "committed history has malformed report provenance for the same task",
+                ));
+            }
+        }
+    }
+    Ok(if present {
+        CommittedReportState::Present
+    } else {
+        CommittedReportState::Absent
+    })
+}
+
+/// Verifies one report append against the store's removal receipt and committed history.
+///
+/// Retention must leave the report row intact; unexplained drift, invalid removals, or duplicate
+/// output fail closed so the shared injection path never reports a discarded report as committed.
+///
+/// Spec: PROTO-API-01, PROTO-API-06, AGT-API-04
+pub(crate) fn reconcile_report_append(
+    base_history: &[DialogMessage],
+    report_message: &DialogMessage,
+    receipt: &MessageAppendReceipt,
+    committed_history: &[DialogMessage],
+) -> CoreResult<()> {
+    if report_message.bg_task_report().is_none() {
+        return Err(recovery_error(
+            "appended report message does not carry valid report provenance",
+        ));
+    }
+    let combined_len = base_history
+        .len()
+        .checked_add(1)
+        .ok_or_else(|| recovery_error("report history length overflowed"))?;
+    if !valid_append_receipt(receipt, combined_len) {
+        return Err(recovery_error("report append receipt removals are invalid"));
+    }
+    let report_position = base_history.len();
+    if receipt.removed_positions.contains(&report_position) {
+        return Err(recovery_error(
+            "history retention removed the appended report row",
+        ));
+    }
+    let expected_len = combined_len - receipt.removed_positions.len();
+    if expected_len != committed_history.len() {
+        return Err(recovery_error(
+            "committed history length does not match the report append receipt",
+        ));
+    }
+    let mut removed_index = 0usize;
+    let mut expected_index = 0usize;
+    for (position, message) in base_history.iter().enumerate() {
+        if receipt.removed_positions.get(removed_index) == Some(&position) {
+            removed_index += 1;
+            continue;
+        }
+        if committed_history.get(expected_index) != Some(message) {
+            return Err(recovery_error(
+                "committed history does not match the reconciled report append",
+            ));
+        }
+        expected_index += 1;
+    }
+    if removed_index != receipt.removed_positions.len()
+        || committed_history.get(expected_index) != Some(report_message)
+        || expected_index + 1 != committed_history.len()
+    {
+        return Err(recovery_error(
+            "committed history does not end with the reconciled report row",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_owner_report(
+    report: &BgTaskReport,
+    session_id: &SessionId,
+    agent_id: &AgentId,
+    allow_unknown: bool,
+) -> CoreResult<()> {
+    report.validate()?;
+    if report.origin.session_id != *session_id || report.origin.agent_id != *agent_id {
+        return Err(recovery_error(
+            "background report owner does not match the exact actor",
+        ));
+    }
+    if !allow_unknown && report.status == BgTaskStatus::OutcomeUnknown {
+        return Err(recovery_error(
+            "recovered unknown report cannot trigger autonomous continuation",
+        ));
+    }
+    Ok(())
+}
+
+fn owner_report_messages(
+    messages: &[DialogMessage],
+    session_id: &SessionId,
+    agent_id: &AgentId,
+) -> CoreResult<Vec<BgTaskReport>> {
+    let mut reports = Vec::with_capacity(messages.len());
+    let mut seen_tasks: HashSet<String> = HashSet::new();
+    for message in messages {
+        let Some(report) = message.bg_task_report() else {
+            return Err(recovery_error(
+                "history extends the recovery binding with a non-report message",
+            ));
+        };
+        if report.origin.session_id != *session_id || report.origin.agent_id != *agent_id {
+            return Err(recovery_error(
+                "report boundary includes a report owned by another agent",
+            ));
+        }
+        if !seen_tasks.insert(report.task_id.0.clone()) {
+            return Err(recovery_error(
+                "report boundary contains duplicate reports for one task",
+            ));
+        }
+        reports.push(report);
+    }
+    Ok(reports)
+}
+
+fn verify_confirmed_reports(
+    confirmed_reports: &[BgTaskReport],
+    available: &[BgTaskReport],
+    session_id: &SessionId,
+    agent_id: &AgentId,
+) -> CoreResult<()> {
+    if confirmed_reports.is_empty() {
+        return Err(recovery_error(
+            "report continuation requires at least one confirmed report",
+        ));
+    }
+    for (index, report) in confirmed_reports.iter().enumerate() {
+        validate_owner_report(report, session_id, agent_id, false)?;
+        if confirmed_reports[..index]
+            .iter()
+            .any(|previous| previous == report)
+        {
+            return Err(recovery_error(
+                "report continuation lists a duplicate confirmed report",
+            ));
+        }
+        if available.iter().filter(|candidate| *candidate == report).count() != 1 {
+            return Err(recovery_error(
+                "confirmed report is not present exactly once at the committed boundary",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Builds the rebound recovery record for a report-triggered continuation of a completed owner.
+///
+/// Preserves the original request anchor, retry provenance/links, retry budget and remaining
+/// logical iterations; adds only one runtime-authored continuation provenance link with the
+/// supplied fresh execution identity, clears the terminal state, and rebinds the committed-history
+/// binding. No user input anchor is invented and no retry budget is consumed.
+///
+/// Spec: AGT-API-04, AGT-API-05, PROTO-API-06
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn rebound_report_continuation_record(
+    record: &AgentRecovery,
+    session_id: &SessionId,
+    agent_id: &AgentId,
+    history: &[DialogMessage],
+    confirmed_reports: &[BgTaskReport],
+    attempt_turn_id: &TurnId,
+    attempt_record_id: &str,
+) -> CoreResult<AgentRecovery> {
+    record.validate_for(session_id, agent_id)?;
+    if record.phase != AgentRecoveryPhase::Terminal {
+        return Err(recovery_error(
+            "report continuation requires a completed terminal owner",
+        ));
+    }
+    let Some(outcome) = record.terminal_outcome else {
+        return Err(recovery_error(
+            "report continuation requires a persisted terminal outcome",
+        ));
+    };
+    if outcome.retryable_interruption
+        || !matches!(
+            outcome.status,
+            TurnCompletionStatus::Completed | TurnCompletionStatus::ShortCircuited
+        )
+    {
+        return Err(recovery_error(
+            "report continuation requires a completed non-failed owner",
+        ));
+    }
+    if matches!(
+        record.retry.block_reason,
+        Some(
+            AgentRetryBlockReason::UnknownOutcome
+                | AgentRetryBlockReason::DescendantUncertainty
+                | AgentRetryBlockReason::Mismatch
+        )
+    ) {
+        return Err(recovery_error(
+            "report continuation is blocked by unsafe recovery state",
+        ));
+    }
+    let Some(anchor) = record.latest_request_anchor.as_ref() else {
+        return Err(recovery_error(
+            "report continuation requires a preserved request anchor",
+        ));
+    };
+    if record.retry.remaining_iterations == 0 {
+        return Err(recovery_error(
+            "report continuation has no remaining logical iterations",
+        ));
+    }
+    let existing_links = verified_retry_links(record)?;
+    let Some(provenance) = record.retry.provenance.as_ref() else {
+        return Err(recovery_error(
+            "report continuation requires persisted request provenance",
+        ));
+    };
+    if current_provenance_mismatch(record, anchor, provenance) {
+        return Err(recovery_error(
+            "report continuation provenance does not match the preserved anchor",
+        ));
+    }
+    if rcode_protocol::validate_tool_history(history).is_err() {
+        return Err(recovery_error(
+            "committed history is not a valid tool history for continuation",
+        ));
+    }
+    if !history_contains_anchored_request(history, anchor) {
+        return Err(recovery_error(
+            "committed history does not contain the preserved request anchor",
+        ));
+    }
+    let full_binding = history_binding(history)?;
+    if record.history_binding == full_binding {
+        for (index, report) in confirmed_reports.iter().enumerate() {
+            validate_owner_report(report, session_id, agent_id, false)?;
+            if confirmed_reports[..index]
+                .iter()
+                .any(|previous| previous == report)
+            {
+                return Err(recovery_error(
+                    "report continuation lists a duplicate confirmed report",
+                ));
+            }
+            if committed_report_state(history, report)? != CommittedReportState::Present {
+                return Err(recovery_error(
+                    "confirmed report is not present at the committed boundary",
+                ));
+            }
+        }
+        if confirmed_reports.is_empty() {
+            return Err(recovery_error(
+                "report continuation requires at least one confirmed report",
+            ));
+        }
+    } else {
+        let prefix_count = usize::try_from(record.history_binding.message_count)
+            .map_err(|_| barrier_error())?;
+        if prefix_count >= history.len()
+            || history_binding(&history[..prefix_count])? != record.history_binding
+        {
+            return Err(recovery_error(
+                "committed history does not extend the recovery binding by reports only",
+            ));
+        }
+        let suffix_reports = owner_report_messages(
+            &history[prefix_count..],
+            session_id,
+            agent_id,
+        )?;
+        verify_confirmed_reports(
+            confirmed_reports,
+            &suffix_reports,
+            session_id,
+            agent_id,
+        )?;
+    }
+
+    let link = AgentRetryProvenance {
+        original_input_anchor: anchor.clone(),
+        attempt_turn_id: attempt_turn_id.clone(),
+        attempt_record_id: attempt_record_id.to_string(),
+        parent_record_id: anchor.parent_record_id.clone(),
+        parent_agent_id: anchor.parent_agent_id.clone(),
+    };
+    let mut links = existing_links;
+    validate_new_retry_provenance(record, anchor, &link, &links)?;
+    if !links
+        .iter()
+        .any(|existing| existing.attempt_record_id == link.attempt_record_id)
+    {
+        links.push(link.clone());
+    }
+    let mut next = record.clone();
+    next.history_binding = full_binding;
+    next.latest_request_anchor = Some(anchor.clone());
+    next.phase = AgentRecoveryPhase::Committed;
+    next.terminal_outcome = None;
+    next.retry.remaining_budget = record.retry.remaining_budget;
+    next.retry.remaining_iterations = record.retry.remaining_iterations;
+    next.retry.eligible = false;
+    if next.retry.block_reason == Some(AgentRetryBlockReason::Completed) {
+        next.retry.block_reason = None;
+    }
+    next.retry.provenance = Some(link);
+    next.retry_links = links;
+    next.validate_for(session_id, agent_id)?;
+    Ok(next)
+}
+
+/// Child continuation lineage and root-local final-reply ordinal seed derived from durable state.
+///
+/// Spec: AGT-API-05, PROTO-API-01, PROTO-API-06
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ReportChildContinuationLineage {
+    pub(crate) root_record_id: String,
+    pub(crate) parent_record_id: String,
+    pub(crate) parent_agent_id: AgentId,
+    pub(crate) root_reply_ordinal_seed: u64,
+}
+
+/// Loads the preserved child continuation lineage and next ordinal seed under the held lease.
+///
+/// The seed is the highest `FinalReply` ordinal already committed under the preserved
+/// `root_record_id` across this session's registered child histories (and the current child
+/// history), so a fresh autonomous reply cannot reuse an ordinal.
+///
+/// Spec: AGT-API-05, PROTO-API-01, PROTO-API-06
+pub(crate) async fn report_continuation_lineage(
+    lease: &Arc<dyn SessionLease>,
+    session_id: &SessionId,
+    agent_id: &AgentId,
+) -> CoreResult<ReportChildContinuationLineage> {
+    let Some(record) = load_record(lease, session_id, agent_id).await? else {
+        return Err(recovery_error(
+            "report continuation has no child recovery record",
+        ));
+    };
+    if record.launch_kind == AgentLaunchKind::Root {
+        return Err(recovery_error(
+            "root recovery record has no child continuation lineage",
+        ));
+    }
+    let Some(anchor) = record.latest_request_anchor.as_ref() else {
+        return Err(recovery_error(
+            "child report continuation has no preserved request anchor",
+        ));
+    };
+    if anchor.kind != TurnDisplayAnchorKind::ExecutionInput
+        || anchor.session_id != *session_id
+        || anchor.agent_id != *agent_id
+        || anchor.record_id == anchor.root_record_id
+        || anchor.root_reply_ordinal.is_some()
+    {
+        return Err(recovery_error(
+            "child report continuation anchor has invalid identity",
+        ));
+    }
+    let root_record_id = (!anchor.root_record_id.is_empty())
+        .then(|| anchor.root_record_id.clone())
+        .ok_or_else(|| recovery_error("child continuation anchor has no root record"))?;
+    let parent_record_id = anchor
+        .parent_record_id
+        .clone()
+        .filter(|record_id| !record_id.is_empty())
+        .ok_or_else(|| recovery_error("child continuation anchor has no parent record"))?;
+    let parent_agent_id = anchor
+        .parent_agent_id
+        .clone()
+        .filter(|parent| parent != agent_id)
+        .ok_or_else(|| recovery_error("child continuation anchor has no parent agent"))?;
+    if record.parent_agent_id.as_ref() != Some(&parent_agent_id) {
+        return Err(recovery_error(
+            "child continuation parent agent does not match the recovery parent",
+        ));
+    }
+
+    let mut histories = vec![lease.load_messages(agent_id).await?];
+    match lease.list_child_conversations().await? {
+        Some(children) => {
+            for child in children {
+                if child.child_agent_id == *agent_id {
+                    continue;
+                }
+                let messages = lease.load_messages(&child.child_agent_id).await?;
+                histories.push(messages);
+            }
+        }
+        None => {}
+    }
+    let mut seed = 0u64;
+    for history in &histories {
+        for message in history {
+            let Some(anchor) = message.turn_display_anchor() else {
+                continue;
+            };
+            if anchor.session_id != *session_id
+                || anchor.root_record_id != root_record_id
+                || anchor.kind != TurnDisplayAnchorKind::FinalReply
+            {
+                continue;
+            }
+            if let Some(ordinal) = anchor.root_reply_ordinal {
+                seed = seed.max(ordinal);
+            }
+        }
+    }
+    Ok(ReportChildContinuationLineage {
+        root_record_id,
+        parent_record_id,
+        parent_agent_id,
+        root_reply_ordinal_seed: seed,
+    })
+}
+
+/// Outcome of reconciling a durably appended report onto an idle owner's recovery record.
+///
+/// Spec: AGT-API-04, PROTO-API-01, PROTO-API-06
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReportRebindOutcome {
+    Rebound,
+    AlreadyBound,
+    ActiveOwner,
+    NoRecord,
+    Ineligible,
+}
+
+/// Updates only the history binding of the current idle owner record to include a committed
+/// report suffix, preserving terminal outcome, anchors, retry state, settings and ceilings.
+///
+/// A live execution generation is never touched. A newer completed turn keeps its own anchor and
+/// state; the report suffix is rebound onto that current record instead of replacing it. Report
+/// delivery must not fail or retry a durable append because this returns `Ineligible` or an error.
+///
+/// Spec: AGT-API-04, PROTO-API-01, PROTO-API-06
+pub(crate) async fn rebind_committed_report(
+    lease: &Arc<dyn SessionLease>,
+    session_id: &SessionId,
+    agent_id: &AgentId,
+    confirmed_report: &BgTaskReport,
+) -> CoreResult<ReportRebindOutcome> {
+    validate_owner_report(confirmed_report, session_id, agent_id, true)?;
+    let _owner_fence = lock_recovery_owner(session_id, agent_id).await;
+    if has_live_execution_generation(session_id, agent_id) {
+        return Ok(ReportRebindOutcome::ActiveOwner);
+    }
+    let Some(record) = load_record(lease, session_id, agent_id).await? else {
+        return Ok(ReportRebindOutcome::NoRecord);
+    };
+    let history = lease.load_messages(agent_id).await?;
+    let full_binding = history_binding(&history)?;
+    if record.history_binding == full_binding {
+        return Ok(
+            match committed_report_state(&history, confirmed_report)? {
+                CommittedReportState::Present => ReportRebindOutcome::AlreadyBound,
+                CommittedReportState::Absent => ReportRebindOutcome::Ineligible,
+            },
+        );
+    }
+    if record.phase != AgentRecoveryPhase::Terminal {
+        return Ok(ReportRebindOutcome::Ineligible);
+    }
+    let Ok(prefix_count) = usize::try_from(record.history_binding.message_count) else {
+        return Ok(ReportRebindOutcome::Ineligible);
+    };
+    if prefix_count >= history.len()
+        || history_binding(&history[..prefix_count])? != record.history_binding
+    {
+        return Ok(ReportRebindOutcome::Ineligible);
+    }
+    let Ok(suffix_reports) =
+        owner_report_messages(&history[prefix_count..], session_id, agent_id)
+    else {
+        return Ok(ReportRebindOutcome::Ineligible);
+    };
+    if !suffix_reports
+        .iter()
+        .any(|report| report == confirmed_report)
+    {
+        return Ok(ReportRebindOutcome::Ineligible);
+    }
+    let Some(generation) = try_claim_execution_generation(session_id, agent_id) else {
+        return Ok(ReportRebindOutcome::ActiveOwner);
+    };
+    let mut next = record.clone();
+    next.history_binding = full_binding;
+    next.validate_for(session_id, agent_id)?;
+    if !owns_execution_generation(session_id, agent_id, &generation) {
+        return Ok(ReportRebindOutcome::ActiveOwner);
+    }
+    match lease.store_agent_recovery(agent_id, &next).await? {
+        true => Ok(ReportRebindOutcome::Rebound),
+        false => Err(barrier_error()),
+    }
+}
+
+/// Prepares and durably records a report-triggered continuation for a completed idle owner.
+///
+/// Validates the exact current actor and confirmed committed report(s), preserves the original
+/// request anchor/provenance/budgets, adds the fresh attempt provenance link for replay
+/// authentication, rebinds the history binding, claims a fresh execution generation, persists,
+/// and installs the recovery execution on `scope`.
+///
+/// Spec: AGT-API-04, AGT-API-05, PROTO-API-01, PROTO-API-06
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn prepare_report_continuation(
+    lease: &Arc<dyn SessionLease>,
+    scope: &Scope,
+    session_id: &SessionId,
+    agent_id: &AgentId,
+    mailbox: Arc<AgentMailbox>,
+    confirmed_reports: &[BgTaskReport],
+    attempt_turn_id: &TurnId,
+    attempt_record_id: &str,
+) -> CoreResult<RecoveryExecution> {
+    let _owner_fence = lock_recovery_owner(session_id, agent_id).await;
+    let Some(generation) = try_claim_execution_generation(session_id, agent_id) else {
+        return Err(recovery_error(
+            "report continuation requires an idle agent execution",
+        ));
+    };
+    let Some(record) = load_record(lease, session_id, agent_id).await? else {
+        return Err(recovery_error(
+            "report continuation has no recovery record",
+        ));
+    };
+    let history = lease.load_messages(agent_id).await?;
+    crate::checkpoint::reconcile_root_inbox_with_record(
+        &mailbox,
+        &record.mailbox,
+        &record.history_binding,
+        &history,
+    )?;
+    let mut rebound = rebound_report_continuation_record(
+        &record,
+        session_id,
+        agent_id,
+        &history,
+        confirmed_reports,
+        attempt_turn_id,
+        attempt_record_id,
+    )?;
+    let artifacts = capture_shared_artifacts(scope)?;
+    rebound.shared_artifacts = merge_shared_artifacts(&rebound.shared_artifacts, artifacts)?;
+    rebound.mailbox = mailbox.snapshot();
+    rebound.validate_for(session_id, agent_id)?;
+    let ancestor = parent_recovery_execution(scope);
+    let execution = RecoveryExecution::new_with_generation(
+        Arc::clone(lease),
+        session_id.clone(),
+        agent_id.clone(),
+        mailbox,
+        rebound,
+        true,
+        ancestor,
+        generation,
+    );
+    execution.persist_continuation_boundary().await?;
+    execution.install(scope);
+    Ok(execution)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use rcode_core::ConfigDocument;
+    use futures_util::FutureExt;
     use rcode_protocol::{
-        AgentContextState, AgentMailboxMessage, AgentRecoveryPhase, DialogMessage, InjectionRole,
-        ModelSpec, PendingInjection, SessionId, TurnDisplayAnchorKind, TurnId,
+        AgentContextState, AgentMailboxMessage, AgentRecoveryPhase, BgTaskId, BgTaskOrigin,
+        BgTaskPolicy, ChildConversation, DialogMessage, InjectionRole, ModelSpec,
+        PendingInjection, SessionId, ToolCallRequest, ToolCallResult, TurnDisplayAnchorKind,
+        TurnId, BGTASK_RECORD_VERSION,
     };
     use std::collections::HashMap;
     use std::sync::Mutex as StdMutex;
+
+    struct LoadHold {
+        started: tokio::sync::Notify,
+        resume: tokio::sync::Notify,
+        hit: std::sync::atomic::AtomicBool,
+    }
+
+    impl LoadHold {
+        fn new() -> Self {
+            Self {
+                started: tokio::sync::Notify::new(),
+                resume: tokio::sync::Notify::new(),
+                hit: std::sync::atomic::AtomicBool::new(false),
+            }
+        }
+    }
 
     struct TestLease {
         session_id: SessionId,
         messages: StdMutex<HashMap<AgentId, Vec<DialogMessage>>>,
         recovery: StdMutex<Option<AgentRecovery>>,
         fail_store: StdMutex<bool>,
+        children: StdMutex<Option<Vec<ChildConversation>>>,
+        load_hold: StdMutex<Option<Arc<LoadHold>>>,
     }
 
     impl TestLease {
@@ -2741,6 +3774,8 @@ mod tests {
                 messages: StdMutex::new(HashMap::new()),
                 recovery: StdMutex::new(None),
                 fail_store: StdMutex::new(false),
+                children: StdMutex::new(None),
+                load_hold: StdMutex::new(None),
             }
         }
 
@@ -2776,13 +3811,21 @@ mod tests {
         }
 
         async fn load_messages(&self, agent_id: &AgentId) -> CoreResult<Vec<DialogMessage>> {
-            Ok(self
+            let messages = self
                 .messages
                 .lock()
                 .unwrap()
                 .get(agent_id)
                 .cloned()
-                .unwrap_or_default())
+                .unwrap_or_default();
+            let hold = self.load_hold.lock().unwrap().clone();
+            if let Some(hold) = hold {
+                if !hold.hit.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    hold.started.notify_one();
+                    hold.resume.notified().await;
+                }
+            }
+            Ok(messages)
         }
 
         async fn fork_messages(
@@ -2791,6 +3834,10 @@ mod tests {
             _target_agent: &AgentId,
         ) -> CoreResult<()> {
             Err(CoreError::Config("unsupported".to_string()))
+        }
+
+        async fn list_child_conversations(&self) -> CoreResult<Option<Vec<ChildConversation>>> {
+            Ok(self.children.lock().unwrap().clone())
         }
 
         async fn load_agent_recovery(
@@ -3858,6 +4905,85 @@ mod tests {
         assert!(consume_root_retry(&lease_dyn, &parent_session, &parent_id)
             .await
             .is_err());
+    }
+
+    #[tokio::test]
+    async fn stale_execution_generation_cannot_overwrite_newer_agent_recovery() {
+        let session_id = SessionId::new("session-generation-fence");
+        let (lease, scope1, execution1, agent_id, _anchor1, _history1, _mailbox1) =
+            armed_root_execution(&session_id, 2).await;
+        let lease_dyn = lease.as_lease();
+        let scope2 = Scope::new_root(ConfigDocument::new());
+        let agent = root_agent(&session_id);
+        let mailbox2 = Arc::new(AgentMailbox::new(8));
+        let execution2 = prepare_root_turn(
+            &lease_dyn,
+            &scope2,
+            &session_id,
+            &agent,
+            vec![candidate()],
+            Some("turn-two".to_string()),
+            None,
+            None,
+            120_000,
+            120_000,
+            2,
+            120_000,
+            4,
+            Arc::clone(&mailbox2),
+        )
+        .await
+        .unwrap();
+        let turn2 = TurnId::new("turn-2");
+        let anchor2 = root_anchor(&session_id, &agent_id, &turn2, "record-2");
+        lease
+            .append_message(&agent_id, anchored_user(&anchor2, "input-2"))
+            .await
+            .unwrap();
+        let history2 = lease.load_messages(&agent_id).await.unwrap();
+        execution2
+            .record_input_boundary(
+                &scope2,
+                &anchor2,
+                &provenance(&anchor2, &turn2, "record-2"),
+                &history2,
+                5,
+                AgentArtifactSnapshot::default(),
+            )
+            .await
+            .unwrap();
+        execution2
+            .finalize(&scope2, TurnCompletionStatus::Completed, false)
+            .await
+            .unwrap();
+        let t2_record = lease.recovery().unwrap();
+        assert_eq!(
+            t2_record.latest_request_anchor.as_ref().unwrap().turn_id,
+            turn2
+        );
+        assert_eq!(t2_record.mailbox.capacity, 8);
+
+        // A transferred child from T1 still retains T1's recovery handle as its ancestor. Its
+        // late failure may update the stale local snapshot but must not replace T2's record.
+        execution1.mark_descendant_uncertainty().await.unwrap();
+        assert_eq!(
+            lease.recovery().unwrap(),
+            t2_record,
+            "stale ancestor update must not replace the newer retry, inbox, or history binding"
+        );
+        assert_eq!(
+            execution1.snapshot().await.retry.block_reason,
+            Some(AgentRetryBlockReason::DescendantUncertainty)
+        );
+        execution1
+            .finalize(&scope1, TurnCompletionStatus::Completed, false)
+            .await
+            .unwrap();
+        assert_eq!(
+            lease.recovery().unwrap(),
+            t2_record,
+            "stale execution finalization must not replace the newer record"
+        );
     }
 
     #[tokio::test]
@@ -5113,5 +6239,899 @@ mod tests {
             .terminal_outcome
             .expect("terminal outcome")
             .retryable_interruption);
+    }
+
+    fn bg_report(
+        session_id: &SessionId,
+        agent_id: &AgentId,
+        task_id: &str,
+        origin_turn: &str,
+        status: BgTaskStatus,
+    ) -> BgTaskReport {
+        let call_id = "call-1".to_string();
+        let tool_name = "lookup".to_string();
+        let report = BgTaskReport {
+            version: BGTASK_RECORD_VERSION,
+            task_id: BgTaskId::new(task_id),
+            description: "background work".to_string(),
+            policy: BgTaskPolicy::Always,
+            status,
+            origin: BgTaskOrigin {
+                session_id: session_id.clone(),
+                agent_id: agent_id.clone(),
+                turn_id: TurnId::new(origin_turn),
+                execution_id: "origin-execution".to_string(),
+                call_id: call_id.clone(),
+                tool_name: tool_name.clone(),
+                is_root: true,
+                parent_execution_id: None,
+            },
+            request: ToolCallRequest {
+                id: call_id.clone(),
+                name: tool_name.clone(),
+                arguments: serde_json::Map::new(),
+            },
+            result: (status != BgTaskStatus::OutcomeUnknown).then(|| ToolCallResult {
+                call_id,
+                name: tool_name,
+                output: "done".to_string(),
+                is_error: false,
+                truncated: false,
+            }),
+            provider_extra: None,
+            display_eligible: false,
+            display_id: None,
+            duration_ms: None,
+        };
+        report.validate().unwrap();
+        report
+    }
+
+    fn report_message_for(report: &BgTaskReport) -> DialogMessage {
+        let mut message = DialogMessage::system("background report", 50);
+        report.write_to_message(&mut message).unwrap();
+        message
+    }
+
+    fn anchored_message(
+        mut message: DialogMessage,
+        anchor: &TurnDisplayAnchor,
+    ) -> DialogMessage {
+        message.extra.insert(
+            rcode_protocol::TURN_DISPLAY_ANCHOR_KEY.to_string(),
+            serde_json::to_value(anchor).unwrap(),
+        );
+        message
+    }
+
+    async fn completed_root_owner(
+        session_id: &SessionId,
+        budget: u32,
+    ) -> (
+        Arc<TestLease>,
+        AgentId,
+        TurnDisplayAnchor,
+        AgentRecovery,
+        Arc<AgentMailbox>,
+    ) {
+        let (lease, scope, execution, agent_id, anchor, _history, mailbox) =
+            armed_root_execution(session_id, budget).await;
+        execution
+            .finalize(&scope, TurnCompletionStatus::Completed, false)
+            .await
+            .unwrap();
+        let record = lease.recovery().unwrap();
+        assert_eq!(record.phase, AgentRecoveryPhase::Terminal);
+        drop(execution);
+        drop(scope);
+        (lease, agent_id, anchor, record, mailbox)
+    }
+
+    #[tokio::test]
+    async fn committed_report_state_and_reconciliation_prevent_duplicate_output() {
+        let session_id = SessionId::new("session-report-state");
+        let agent_id = AgentId::new("session-report-state.agent-0");
+        let report = bg_report(
+            &session_id,
+            &agent_id,
+            "task-1",
+            "turn-1",
+            BgTaskStatus::Succeeded,
+        );
+        let message = report_message_for(&report);
+        assert_eq!(
+            committed_report_state(&[], &report).unwrap(),
+            CommittedReportState::Absent
+        );
+        assert_eq!(
+            committed_report_state(std::slice::from_ref(&message), &report).unwrap(),
+            CommittedReportState::Present
+        );
+        assert!(committed_report_state(&[message.clone(), message.clone()], &report).is_err());
+
+        let mut conflicting = report.clone();
+        conflicting.description = "different".to_string();
+        let conflicting_message = report_message_for(&conflicting);
+        assert!(committed_report_state(
+            &[message.clone(), conflicting_message],
+            &report
+        )
+        .is_err());
+
+        let base = vec![
+            DialogMessage::user("one", 1),
+            DialogMessage::assistant("two", Vec::new(), 2),
+        ];
+        assert!(reconcile_report_append(
+            &base,
+            &message,
+            &MessageAppendReceipt {
+                removed_positions: vec![0],
+            },
+            &[base[1].clone(), message.clone()],
+        )
+        .is_ok());
+        assert!(reconcile_report_append(
+            &base,
+            &message,
+            &MessageAppendReceipt {
+                removed_positions: vec![2],
+            },
+            &[base[0].clone(), base[1].clone()],
+        )
+        .is_err());
+        assert!(reconcile_report_append(
+            &base,
+            &message,
+            &MessageAppendReceipt {
+                removed_positions: vec![1, 1],
+            },
+            &[base[0].clone(), message.clone()],
+        )
+        .is_err());
+        assert!(reconcile_report_append(
+            &base,
+            &message,
+            &MessageAppendReceipt {
+                removed_positions: vec![0],
+            },
+            &[base[0].clone(), message.clone()],
+        )
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn report_continuation_rebinds_history_and_preserves_anchor_without_retry_consumption()
+    {
+        let session_id = SessionId::new("session-report-continuation");
+        let (lease, agent_id, anchor, original, mailbox) =
+            completed_root_owner(&session_id, 2).await;
+        let report = bg_report(
+            &session_id,
+            &agent_id,
+            "task-cont",
+            "turn-origin",
+            BgTaskStatus::Succeeded,
+        );
+        let message = report_message_for(&report);
+        lease.append_message(&agent_id, message).await.unwrap();
+        let full_history = lease.load_messages(&agent_id).await.unwrap();
+        let lease_dyn = lease.as_lease();
+        let scope = Scope::new_root(ConfigDocument::new());
+        let turn_id = TurnId::new("turn-continuation");
+        let execution = prepare_report_continuation(
+            &lease_dyn,
+            &scope,
+            &session_id,
+            &agent_id,
+            Arc::clone(&mailbox),
+            std::slice::from_ref(&report),
+            &turn_id,
+            "record-continuation",
+        )
+        .await
+        .unwrap();
+
+        let record = lease.recovery().unwrap();
+        assert_eq!(record.phase, AgentRecoveryPhase::Committed);
+        assert!(record.terminal_outcome.is_none());
+        assert_eq!(record.latest_request_anchor.as_ref(), Some(&anchor));
+        assert_eq!(
+            record.history_binding,
+            history_binding(&full_history).unwrap()
+        );
+        assert_eq!(record.retry.remaining_budget, original.retry.remaining_budget);
+        assert_eq!(
+            record.retry.remaining_iterations,
+            original.retry.remaining_iterations
+        );
+        assert!(!record.retry.eligible);
+        assert_eq!(record.retry_links.len(), 1);
+        let link = &record.retry_links[0];
+        assert_eq!(link.original_input_anchor, anchor);
+        assert_eq!(link.attempt_turn_id, turn_id);
+        assert_eq!(link.attempt_record_id, "record-continuation");
+        assert_eq!(record.retry.provenance.as_ref(), Some(link));
+        assert_eq!(record.settings, original.settings);
+        assert_eq!(record.ceiling, original.ceiling);
+
+        execution
+            .prepare_boundary(
+                &full_history,
+                &anchor,
+                AgentRecoveryPhase::Prepared,
+                AgentArtifactSnapshot::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            lease.recovery().unwrap().latest_request_anchor.as_ref(),
+            Some(&anchor)
+        );
+        execution
+            .finalize(&scope, TurnCompletionStatus::Completed, false)
+            .await
+            .unwrap();
+        let completed = lease.recovery().unwrap();
+        assert_eq!(completed.phase, AgentRecoveryPhase::Terminal);
+        assert_eq!(
+            completed.terminal_outcome.unwrap().status,
+            TurnCompletionStatus::Completed
+        );
+        assert_eq!(completed.latest_request_anchor.as_ref(), Some(&anchor));
+        completed
+            .validate_progress_from(&original)
+            .expect("successful report continuation remains monotonic progress");
+        drop(execution);
+        drop(scope);
+    }
+
+    #[tokio::test]
+    async fn report_continuation_rejects_unsafe_states_and_unknown_or_missing_reports() {
+        let session_id = SessionId::new("session-report-reject");
+        let (lease, agent_id, _anchor, original, _mailbox) =
+            completed_root_owner(&session_id, 2).await;
+        let report = bg_report(
+            &session_id,
+            &agent_id,
+            "task-ok",
+            "turn-origin",
+            BgTaskStatus::Succeeded,
+        );
+        let message = report_message_for(&report);
+        lease.append_message(&agent_id, message).await.unwrap();
+        let history = lease.load_messages(&agent_id).await.unwrap();
+        let turn_id = TurnId::new("turn-reject");
+
+        // Non-completed terminal outcomes cannot start a report continuation.
+        let mut failed = original.clone();
+        failed.terminal_outcome = Some(AgentTerminalOutcome {
+            status: TurnCompletionStatus::Failed,
+            retryable_interruption: false,
+        });
+        failed.retry.block_reason = Some(AgentRetryBlockReason::UnsafePhase);
+        assert!(failed.validate().is_ok());
+        assert!(rebound_report_continuation_record(
+            &failed,
+            &session_id,
+            &agent_id,
+            &history,
+            std::slice::from_ref(&report),
+            &turn_id,
+            "record-reject-failed",
+        )
+        .is_err());
+
+        // Sticky unsafe retry blockers are never bypassed by a report continuation.
+        let mut sticky = original.clone();
+        sticky.retry.block_reason = Some(AgentRetryBlockReason::UnknownOutcome);
+        sticky.retry.eligible = false;
+        assert!(sticky.validate().is_ok());
+        assert!(rebound_report_continuation_record(
+            &sticky,
+            &session_id,
+            &agent_id,
+            &history,
+            std::slice::from_ref(&report),
+            &turn_id,
+            "record-reject-sticky",
+        )
+        .is_err());
+
+        // No remaining logical iteration means the continuation cannot run.
+        let mut exhausted = original.clone();
+        exhausted.retry.remaining_iterations = 0;
+        assert!(exhausted.validate().is_ok());
+        assert!(rebound_report_continuation_record(
+            &exhausted,
+            &session_id,
+            &agent_id,
+            &history,
+            std::slice::from_ref(&report),
+            &turn_id,
+            "record-reject-exhausted",
+        )
+        .is_err());
+
+        // Recovered OutcomeUnknown reports never trigger autonomous continuation.
+        let unknown = bg_report(
+            &session_id,
+            &agent_id,
+            "task-unknown",
+            "turn-origin",
+            BgTaskStatus::OutcomeUnknown,
+        );
+        let unknown_history = vec![
+            history[0].clone(),
+            report_message_for(&unknown),
+        ];
+        assert!(rebound_report_continuation_record(
+            &original,
+            &session_id,
+            &agent_id,
+            &unknown_history,
+            std::slice::from_ref(&unknown),
+            &turn_id,
+            "record-reject-unknown",
+        )
+        .is_err());
+
+        // A confirmed report absent from the committed suffix is rejected.
+        let missing = bg_report(
+            &session_id,
+            &agent_id,
+            "task-missing",
+            "turn-origin",
+            BgTaskStatus::Succeeded,
+        );
+        assert!(rebound_report_continuation_record(
+            &original,
+            &session_id,
+            &agent_id,
+            &history,
+            std::slice::from_ref(&missing),
+            &turn_id,
+            "record-reject-missing",
+        )
+        .is_err());
+
+        // Unexplained non-report drift is rejected.
+        let mut drift = history.clone();
+        drift.push(DialogMessage::user("unexpected", 99));
+        assert!(rebound_report_continuation_record(
+            &original,
+            &session_id,
+            &agent_id,
+            &drift,
+            std::slice::from_ref(&report),
+            &turn_id,
+            "record-reject-drift",
+        )
+        .is_err());
+
+        // Foreign-owner report rows and duplicate confirmed entries are rejected.
+        let foreign_agent = AgentId::new("foreign-agent");
+        let foreign = bg_report(
+            &session_id,
+            &foreign_agent,
+            "task-foreign",
+            "turn-origin",
+            BgTaskStatus::Succeeded,
+        );
+        let foreign_history = vec![history[0].clone(), report_message_for(&foreign)];
+        assert!(rebound_report_continuation_record(
+            &original,
+            &session_id,
+            &agent_id,
+            &foreign_history,
+            std::slice::from_ref(&foreign),
+            &turn_id,
+            "record-reject-foreign",
+        )
+        .is_err());
+        assert!(rebound_report_continuation_record(
+            &original,
+            &session_id,
+            &agent_id,
+            &history,
+            &[report.clone(), report],
+            &turn_id,
+            "record-reject-duplicate",
+        )
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn late_report_rebind_preserves_newer_turn_and_refuses_active_owner() {
+        let session_id = SessionId::new("session-late-report");
+        let (lease, agent_id, anchor, original, mailbox) =
+            completed_root_owner(&session_id, 2).await;
+        let report = bg_report(
+            &session_id,
+            &agent_id,
+            "task-late",
+            "turn-old",
+            BgTaskStatus::Succeeded,
+        );
+        lease
+            .append_message(&agent_id, report_message_for(&report))
+            .await
+            .unwrap();
+        let lease_dyn = lease.as_lease();
+        assert_eq!(
+            rebind_committed_report(&lease_dyn, &session_id, &agent_id, &report)
+                .await
+                .unwrap(),
+            ReportRebindOutcome::Rebound
+        );
+        let rebound = lease.recovery().unwrap();
+        assert_eq!(rebound.latest_request_anchor.as_ref(), Some(&anchor));
+        assert_eq!(rebound.terminal_outcome, original.terminal_outcome);
+        assert_eq!(rebound.retry, original.retry);
+        assert_eq!(rebound.settings, original.settings);
+        assert_eq!(rebound.ceiling, original.ceiling);
+        let full_history = lease.load_messages(&agent_id).await.unwrap();
+        assert_eq!(
+            rebound.history_binding,
+            history_binding(&full_history).unwrap()
+        );
+        assert_eq!(
+            rebind_committed_report(&lease_dyn, &session_id, &agent_id, &report)
+                .await
+                .unwrap(),
+            ReportRebindOutcome::AlreadyBound
+        );
+
+        let scope = Scope::new_root(ConfigDocument::new());
+        let continuation = prepare_report_continuation(
+            &lease_dyn,
+            &scope,
+            &session_id,
+            &agent_id,
+            Arc::clone(&mailbox),
+            std::slice::from_ref(&report),
+            &TurnId::new("turn-late-continuation"),
+            "record-late-continuation",
+        )
+        .await
+        .unwrap();
+        let record = lease.recovery().unwrap();
+        assert_eq!(
+            record.latest_request_anchor.as_ref(),
+            Some(&anchor),
+            "continuation must keep the newer completed turn's preserved anchor"
+        );
+        assert_eq!(
+            record.retry_links.last().unwrap().original_input_anchor,
+            anchor
+        );
+
+        // A report committed while the owner is live must not rebind or steal its record.
+        let second = bg_report(
+            &session_id,
+            &agent_id,
+            "task-late-2",
+            "turn-old",
+            BgTaskStatus::Succeeded,
+        );
+        lease
+            .append_message(&agent_id, report_message_for(&second))
+            .await
+            .unwrap();
+        let live_record = lease.recovery().unwrap();
+        assert_eq!(
+            rebind_committed_report(&lease_dyn, &session_id, &agent_id, &second)
+                .await
+                .unwrap(),
+            ReportRebindOutcome::ActiveOwner
+        );
+        assert_eq!(lease.recovery().unwrap(), live_record);
+        assert!(prepare_report_continuation(
+            &lease_dyn,
+            &scope,
+            &session_id,
+            &agent_id,
+            Arc::clone(&mailbox),
+            std::slice::from_ref(&second),
+            &TurnId::new("turn-conflict"),
+            "record-conflict",
+        )
+        .await
+        .is_err());
+        assert_eq!(lease.recovery().unwrap(), live_record);
+        drop(continuation);
+        drop(scope);
+    }
+
+    #[tokio::test]
+    async fn report_continuation_lineage_preserves_child_lineage_and_ordinal_seed() {
+        let session_id = SessionId::new("session-child-lineage");
+        let lease = Arc::new(TestLease::new(session_id.clone()));
+        let child_id = AgentId::new("agent-child-lineage");
+        let parent_id = AgentId::new("parent-agent");
+        let root_record_id = "root-record-1";
+        let anchor = TurnDisplayAnchor {
+            session_id: session_id.clone(),
+            agent_id: child_id.clone(),
+            turn_id: TurnId::new("turn-child"),
+            record_id: "child-record-1".to_string(),
+            root_record_id: root_record_id.to_string(),
+            parent_record_id: Some("parent-record-1".to_string()),
+            parent_agent_id: Some(parent_id.clone()),
+            kind: TurnDisplayAnchorKind::ExecutionInput,
+            root_reply_ordinal: None,
+        };
+        let history = vec![anchored_user(&anchor, "task")];
+        let mut record = placeholder_child_record(
+            &session_id,
+            &child_id,
+            &parent_id,
+            1,
+            ContextMode::Isolated,
+            None,
+            AgentLaunchKind::Direct,
+        )
+        .unwrap();
+        record.latest_request_anchor = Some(anchor.clone());
+        record.history_binding = history_binding(&history).unwrap();
+        record.validate_for(&session_id, &child_id).unwrap();
+        *lease.recovery.lock().unwrap() = Some(record);
+        lease
+            .messages
+            .lock()
+            .unwrap()
+            .insert(child_id.clone(), history.clone());
+
+        let final_anchor = TurnDisplayAnchor {
+            session_id: session_id.clone(),
+            agent_id: child_id.clone(),
+            turn_id: TurnId::new("turn-child"),
+            record_id: "child-record-2".to_string(),
+            root_record_id: root_record_id.to_string(),
+            parent_record_id: Some("parent-record-1".to_string()),
+            parent_agent_id: Some(parent_id.clone()),
+            kind: TurnDisplayAnchorKind::FinalReply,
+            root_reply_ordinal: Some(2),
+        };
+        let final_message = anchored_message(
+            DialogMessage::assistant("done", Vec::new(), 3),
+            &final_anchor,
+        );
+        lease
+            .messages
+            .lock()
+            .unwrap()
+            .get_mut(&child_id)
+            .unwrap()
+            .push(final_message);
+
+        let sibling_id = AgentId::new("agent-sibling-lineage");
+        let sibling_anchor = TurnDisplayAnchor {
+            agent_id: sibling_id.clone(),
+            record_id: "sibling-record-1".to_string(),
+            root_reply_ordinal: Some(7),
+            ..final_anchor
+        };
+        let sibling_message = anchored_message(
+            DialogMessage::assistant("sibling", Vec::new(), 4),
+            &sibling_anchor,
+        );
+        lease
+            .messages
+            .lock()
+            .unwrap()
+            .insert(sibling_id.clone(), vec![sibling_message]);
+        *lease.children.lock().unwrap() = Some(vec![
+            ChildConversation {
+                child_agent_id: child_id.clone(),
+                parent_agent_id: parent_id.clone(),
+                role: None,
+                title: None,
+                context_mode: ContextMode::Isolated,
+                created_at: None,
+                resumed_at: None,
+            },
+            ChildConversation {
+                child_agent_id: sibling_id,
+                parent_agent_id: parent_id.clone(),
+                role: None,
+                title: None,
+                context_mode: ContextMode::Isolated,
+                created_at: None,
+                resumed_at: None,
+            },
+        ]);
+
+        let lease_dyn = lease.as_lease();
+        let lineage = report_continuation_lineage(&lease_dyn, &session_id, &child_id)
+            .await
+            .unwrap();
+        assert_eq!(lineage.root_record_id, root_record_id);
+        assert_eq!(lineage.parent_record_id, "parent-record-1");
+        assert_eq!(lineage.parent_agent_id, parent_id);
+        assert_eq!(lineage.root_reply_ordinal_seed, 7);
+    }
+
+    #[tokio::test]
+    async fn explicit_generation_release_unblocks_continuation_with_retained_scopes() {
+        let session_id = SessionId::new("session-generation-release");
+        let lease = Arc::new(TestLease::new(session_id.clone()));
+        let lease_dyn = lease.as_lease();
+        let scope = Scope::new_root(ConfigDocument::new());
+        let agent = root_agent(&session_id);
+        let mailbox = Arc::new(AgentMailbox::new(4));
+        let execution = prepare_root_turn(
+            &lease_dyn,
+            &scope,
+            &session_id,
+            &agent,
+            vec![candidate()],
+            Some("sys".to_string()),
+            None,
+            None,
+            120_000,
+            120_000,
+            2,
+            120_000,
+            4,
+            Arc::clone(&mailbox),
+        )
+        .await
+        .unwrap();
+        let turn_id = TurnId::new("turn-retained");
+        let anchor = root_anchor(
+            &session_id,
+            &agent.agent_id,
+            &turn_id,
+            "record-retained",
+        );
+        let message = anchored_user(&anchor, "input");
+        lease.append_message(&agent.agent_id, message).await.unwrap();
+        let history = lease.load_messages(&agent.agent_id).await.unwrap();
+        execution
+            .record_input_boundary(
+                &scope,
+                &anchor,
+                &provenance(&anchor, &turn_id, "record-retained"),
+                &history,
+                2,
+                AgentArtifactSnapshot::default(),
+            )
+            .await
+            .unwrap();
+        execution
+            .prepare_boundary(
+                &history,
+                &anchor,
+                AgentRecoveryPhase::Prepared,
+                AgentArtifactSnapshot::default(),
+            )
+            .await
+            .unwrap();
+        execution
+            .finalize(&scope, TurnCompletionStatus::Completed, false)
+            .await
+            .unwrap();
+        let report = bg_report(
+            &session_id,
+            &agent.agent_id,
+            "task-retained",
+            "turn-old",
+            BgTaskStatus::Succeeded,
+        );
+        lease
+            .append_message(&agent.agent_id, report_message_for(&report))
+            .await
+            .unwrap();
+
+        // Simulate a descendant/background admission scope retaining the finished execution.
+        let retained_scope = scope.clone();
+        let retained_execution = execution.clone();
+        assert_eq!(
+            rebind_committed_report(&lease_dyn, &session_id, &agent.agent_id, &report)
+                .await
+                .unwrap(),
+            ReportRebindOutcome::ActiveOwner
+        );
+        assert!(prepare_report_continuation(
+            &lease_dyn,
+            &scope,
+            &session_id,
+            &agent.agent_id,
+            Arc::clone(&mailbox),
+            std::slice::from_ref(&report),
+            &TurnId::new("turn-blocked"),
+            "record-blocked",
+        )
+        .await
+        .is_err());
+
+        // Explicit release after settlement retires the retired generation despite retained clones.
+        assert!(release_recovery_generation(&scope));
+        assert!(!has_live_execution_generation(&session_id, &agent.agent_id));
+        assert_eq!(
+            rebind_committed_report(&lease_dyn, &session_id, &agent.agent_id, &report)
+                .await
+                .unwrap(),
+            ReportRebindOutcome::Rebound
+        );
+
+        let new_scope = Scope::new_root(ConfigDocument::new());
+        let continuation = prepare_report_continuation(
+            &lease_dyn,
+            &new_scope,
+            &session_id,
+            &agent.agent_id,
+            Arc::clone(&mailbox),
+            std::slice::from_ref(&report),
+            &TurnId::new("turn-released"),
+            "record-released",
+        )
+        .await
+        .unwrap();
+        let after_release = lease.recovery().unwrap();
+        assert_eq!(after_release.phase, AgentRecoveryPhase::Committed);
+        assert_eq!(after_release.latest_request_anchor.as_ref(), Some(&anchor));
+        assert_eq!(
+            after_release.retry_links.last().unwrap().attempt_record_id,
+            "record-released"
+        );
+
+        // The stale retained clone stays write-fenced and cannot retire the newer generation.
+        retained_execution
+            .mark_descendant_uncertainty()
+            .await
+            .unwrap();
+        assert_eq!(lease.recovery().unwrap(), after_release);
+        retained_execution.release_generation();
+        assert!(has_live_execution_generation(&session_id, &agent.agent_id));
+        assert!(prepare_report_continuation(
+            &lease_dyn,
+            &scope,
+            &session_id,
+            &agent.agent_id,
+            Arc::clone(&mailbox),
+            std::slice::from_ref(&report),
+            &TurnId::new("turn-conflict"),
+            "record-conflict",
+        )
+        .await
+        .is_err());
+
+        drop(continuation);
+        drop(new_scope);
+        drop(retained_execution);
+        drop(retained_scope);
+        drop(execution);
+        drop(scope);
+    }
+
+    #[tokio::test]
+    async fn rebind_write_fence_serializes_with_fresh_admission_and_generation_replacement() {
+        let session_id = SessionId::new("session-rebind-fence");
+        let (lease, agent_id, _anchor, _original, _mailbox) =
+            completed_root_owner(&session_id, 2).await;
+        let report = bg_report(
+            &session_id,
+            &agent_id,
+            "task-fence",
+            "turn-old",
+            BgTaskStatus::Succeeded,
+        );
+        lease
+            .append_message(&agent_id, report_message_for(&report))
+            .await
+            .unwrap();
+        let hold = Arc::new(LoadHold::new());
+        *lease.load_hold.lock().unwrap() = Some(Arc::clone(&hold));
+
+        let rebind_lease = lease.as_lease();
+        let rebind_session = session_id.clone();
+        let rebind_agent = agent_id.clone();
+        let rebind_report = report.clone();
+        let rebind_task = tokio::spawn(async move {
+            rebind_committed_report(
+                &rebind_lease,
+                &rebind_session,
+                &rebind_agent,
+                &rebind_report,
+            )
+            .await
+        });
+        hold.started.notified().await;
+
+        let t2_lease = Arc::clone(&lease);
+        let t2_session = session_id.clone();
+        let mut t2_future = Box::pin(async move {
+            let lease_dyn = t2_lease.as_lease();
+            let scope = Scope::new_root(ConfigDocument::new());
+            let agent = root_agent(&t2_session);
+            let mailbox = Arc::new(AgentMailbox::new(4));
+            let execution = prepare_root_turn(
+                &lease_dyn,
+                &scope,
+                &t2_session,
+                &agent,
+                vec![candidate()],
+                Some("t2".to_string()),
+                None,
+                None,
+                120_000,
+                120_000,
+                2,
+                120_000,
+                4,
+                Arc::clone(&mailbox),
+            )
+            .await
+            .unwrap();
+            let turn_id = TurnId::new("turn-t2");
+            let anchor = root_anchor(
+                &t2_session,
+                &agent.agent_id,
+                &turn_id,
+                "record-t2",
+            );
+            let message = anchored_user(&anchor, "input-2");
+            t2_lease
+                .append_message(&agent.agent_id, message)
+                .await
+                .unwrap();
+            let history = t2_lease.load_messages(&agent.agent_id).await.unwrap();
+            execution
+                .record_input_boundary(
+                    &scope,
+                    &anchor,
+                    &provenance(&anchor, &turn_id, "record-t2"),
+                    &history,
+                    2,
+                    AgentArtifactSnapshot::default(),
+                )
+                .await
+                .unwrap();
+            execution
+                .prepare_boundary(
+                    &history,
+                    &anchor,
+                    AgentRecoveryPhase::Prepared,
+                    AgentArtifactSnapshot::default(),
+                )
+                .await
+                .unwrap();
+            execution
+                .finalize(&scope, TurnCompletionStatus::Completed, false)
+                .await
+                .unwrap();
+            assert!(release_recovery_generation(&scope));
+            anchor
+        });
+
+        assert!(
+            t2_future.as_mut().now_or_never().is_none(),
+            "fresh admission must wait for the recovery write fence while rebind is paused"
+        );
+        hold.resume.notify_one();
+        assert_eq!(
+            rebind_task.await.unwrap().unwrap(),
+            ReportRebindOutcome::Rebound
+        );
+        let t2_anchor = t2_future.await;
+        let final_record = lease.recovery().unwrap();
+        assert_eq!(
+            final_record.latest_request_anchor.as_ref(),
+            Some(&t2_anchor),
+            "late rebind must not overwrite the newer turn's recovery record"
+        );
+        assert_eq!(final_record.phase, AgentRecoveryPhase::Terminal);
+        assert_eq!(
+            final_record.terminal_outcome.unwrap().status,
+            TurnCompletionStatus::Completed
+        );
+        let final_history = lease.load_messages(&agent_id).await.unwrap();
+        assert_eq!(
+            final_record.history_binding,
+            history_binding(&final_history).unwrap()
+        );
+        *lease.load_hold.lock().unwrap() = None;
     }
 }

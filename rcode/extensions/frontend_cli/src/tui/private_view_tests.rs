@@ -3151,6 +3151,106 @@ async fn cli_api_10_failed_reference_live_terminal_without_start_renders_once_co
 }
 
 #[tokio::test]
+async fn cli_api_10_background_report_live_and_replay_frames_match_once() {
+    let config = CliConfig::default();
+    let session_id = rcode_protocol::SessionId::new("report-frame-session");
+    let agent_id = rcode_protocol::AgentId::new(format!("{}.agent-0", session_id.0));
+    let mut report = tool_presentation(
+        "bgtask-report:task-1@exec-origin",
+        "Background task",
+        ToolPresentationMode::Collapsible,
+        ToolPresentationStatus::Succeeded,
+        "succeeded",
+        Vec::new(),
+        Some("REPORT PRIVATE BODY"),
+    );
+    report.session_id = session_id.clone();
+    report.agent_id = agent_id;
+    report.is_root = true;
+    report.parent_execution_id = None;
+    report.duration_ms = Some(12);
+    report.result_markdown = Some("**report frame body**".to_string());
+
+    let (mut live_surface, _) = test_surface(&config, 100, 24);
+    live_surface.model.focus_session(Some(&session_id));
+    live_surface
+        .write_tool_presentation(Some(&session_id), &report, true)
+        .await
+        .expect("live report presentation writes");
+    let live_frame = rendered(&draw_rows(&mut live_surface));
+    assert!(live_frame.contains("Background task"), "{live_frame}");
+    assert!(live_frame.contains("report frame body"), "{live_frame}");
+    assert_eq!(live_frame.matches("Background task").count(), 1, "{live_frame}");
+    assert!(!live_frame.contains("REPORT PRIVATE BODY"), "{live_frame}");
+    assert!(!live_frame.contains("[system]"), "{live_frame}");
+
+    let mut report_message = rcode_protocol::DialogMessage {
+        role: rcode_protocol::Role::System,
+        content: "REPORT MODEL BODY".to_string(),
+        tool_calls: Vec::new(),
+        tool_call_id: None,
+        timestamp_ms: 3,
+        extra: serde_json::Map::new(),
+    };
+    assert!(report.write_report_replay_metadata(&mut report_message));
+    let replay = rcode_protocol::SessionReplay {
+        root_messages: vec![report_message],
+        child_replies: Vec::new(),
+        root_retries: Vec::new(),
+        tool_results: std::collections::BTreeMap::from([(
+            0,
+            "**report frame body**".to_string(),
+        )]),
+    };
+    let (mut replay_surface, _) = test_surface(&config, 100, 24);
+    replay_surface.model.focus_session(Some(&session_id));
+    replay_surface.model.seed_session_replay(&session_id, replay);
+    let replay_frame = rendered(&draw_rows(&mut replay_surface));
+    assert!(replay_frame.contains("Background task"), "{replay_frame}");
+    assert!(replay_frame.contains("report frame body"), "{replay_frame}");
+    assert_eq!(
+        replay_frame.matches("Background task").count(),
+        1,
+        "{replay_frame}"
+    );
+    assert!(
+        !replay_frame.contains("[system]"),
+        "a report system row renders only as its tool block:\n{replay_frame}"
+    );
+    assert!(!replay_frame.contains("REPORT MODEL BODY"), "{replay_frame}");
+    assert!(!replay_frame.contains("REPORT PRIVATE BODY"), "{replay_frame}");
+
+    let live_rows = live_surface
+        .model
+        .transcript_visual_lines(100)
+        .into_iter()
+        .map(|line| {
+            line.spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect::<String>()
+        })
+        .filter(|row| !row.trim().is_empty())
+        .collect::<Vec<_>>();
+    let replay_rows = replay_surface
+        .model
+        .transcript_visual_lines(100)
+        .into_iter()
+        .map(|line| {
+            line.spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect::<String>()
+        })
+        .filter(|row| !row.trim().is_empty())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        live_rows, replay_rows,
+        "live and replayed report tool blocks render identically"
+    );
+}
+
+#[tokio::test]
 async fn cli_api_10_failed_reference_replay_renders_header_reason_once() {
     let config = CliConfig::default();
     let (mut surface, _) = test_surface(&config, 120, 60);
@@ -3896,6 +3996,64 @@ async fn subagent_inspector_history_first_terminal_merges_exact_supplemental_int
             "out 13",
         ]
     );
+}
+
+#[tokio::test]
+async fn subagent_inspector_renders_report_system_messages_as_tool_rows_once() {
+    let config = CliConfig::default();
+    let (mut surface, _) = test_surface(&config, 100, 26);
+    let summary = subagent_summary("child-report", false);
+    let child_id = summary.child_agent_id.clone();
+    let session_id = rcode_protocol::SessionId::new("child-report-session");
+    let mut persisted = tool_presentation(
+        "bgtask-report:task-1@exec-origin",
+        "Background task",
+        ToolPresentationMode::Collapsible,
+        ToolPresentationStatus::Succeeded,
+        "succeeded",
+        Vec::new(),
+        Some("REPORT PRIVATE BODY"),
+    );
+    persisted.session_id = session_id.clone();
+    persisted.agent_id = child_id.clone();
+    persisted.is_root = false;
+    persisted.parent_execution_id = Some("root-execution".to_string());
+    persisted.duration_ms = Some(12);
+    let mut message = subagent_message(rcode_protocol::Role::System, "REPORT SYSTEM BODY");
+    message.presentation = Some(persisted);
+    let mut live = tool_presentation(
+        "bgtask-report:task-2@exec-origin",
+        "Background live task",
+        ToolPresentationMode::Collapsible,
+        ToolPresentationStatus::Failed,
+        "failed",
+        Vec::new(),
+        Some("LIVE PRIVATE BODY"),
+    );
+    live.session_id = session_id;
+    live.agent_id = child_id;
+    live.is_root = false;
+    live.parent_execution_id = Some("root-execution".to_string());
+    let mut live_message = subagent_message(rcode_protocol::Role::System, "LIVE SYSTEM BODY");
+    live_message.presentation = Some(live);
+    let view = rcode_protocol::SubagentView {
+        summary: summary.clone(),
+        messages: vec![message],
+        live: vec![rcode_protocol::SubagentActivity::Message(live_message)],
+        metrics: Vec::new(),
+        truncated: false,
+    };
+    surface.set_subagents(std::slice::from_ref(&view.summary));
+    surface.begin_subagent(&summary.child_agent_id);
+    surface.show_subagent(&view);
+    let screen = rendered(&draw_rows(&mut surface));
+    assert!(screen.contains("Background task"), "{screen}");
+    assert!(screen.contains("Background live task"), "{screen}");
+    assert!(!screen.contains("[system]"), "{screen}");
+    assert!(!screen.contains("REPORT SYSTEM BODY"), "{screen}");
+    assert!(!screen.contains("LIVE SYSTEM BODY"), "{screen}");
+    assert!(!screen.contains("REPORT PRIVATE BODY"), "{screen}");
+    assert!(!screen.contains("LIVE PRIVATE BODY"), "{screen}");
 }
 
 #[tokio::test]

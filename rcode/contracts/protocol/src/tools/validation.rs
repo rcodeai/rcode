@@ -519,6 +519,469 @@ fn escape_json_pointer_token(token: &str) -> String {
     token.replace('~', "~0").replace('/', "~1")
 }
 
+/// Why a raw executable schema cannot safely accept the optional framework `bgtask` argument.
+#[derive(Debug)]
+pub(super) struct UnsafeBgtaskProjection {
+    keyword: &'static str,
+    path: String,
+}
+
+impl UnsafeBgtaskProjection {
+    pub(super) fn keyword(&self) -> &'static str {
+        self.keyword
+    }
+
+    pub(super) fn path(&self) -> &str {
+        &self.path
+    }
+}
+
+fn unsafe_projection(keyword: &'static str, path: String) -> UnsafeBgtaskProjection {
+    UnsafeBgtaskProjection { keyword, path }
+}
+
+struct ProjectionResource {
+    root_path: String,
+    anchors: HashMap<String, String>,
+}
+
+struct ProjectionIndex<'a> {
+    locations: HashMap<String, &'a Value>,
+    resources: Vec<ProjectionResource>,
+    resource_paths: HashMap<String, usize>,
+}
+
+impl<'a> ProjectionIndex<'a> {
+    fn build(root: &'a Value) -> Self {
+        let mut index = Self {
+            locations: HashMap::new(),
+            resources: vec![ProjectionResource {
+                root_path: String::new(),
+                anchors: HashMap::new(),
+            }],
+            resource_paths: HashMap::new(),
+        };
+        index.visit(root, String::new(), 0);
+        index
+    }
+
+    fn visit(&mut self, schema: &'a Value, path: String, inherited_resource: usize) {
+        self.locations.insert(path.clone(), schema);
+        let Some(object) = schema.as_object() else {
+            return;
+        };
+        let mut resource = inherited_resource;
+        if object.get("$id").and_then(Value::as_str).is_some() && !path.is_empty() {
+            self.resources.push(ProjectionResource {
+                root_path: path.clone(),
+                anchors: HashMap::new(),
+            });
+            resource = self.resources.len() - 1;
+        }
+        self.resource_paths.insert(path.clone(), resource);
+        for keyword in ["$anchor", "$dynamicAnchor"] {
+            if let Some(anchor) = object.get(keyword).and_then(Value::as_str) {
+                self.resources[resource]
+                    .anchors
+                    .insert(anchor.to_string(), path.clone());
+            }
+        }
+
+        for keyword in [
+            "$defs",
+            "definitions",
+            "dependentSchemas",
+            "patternProperties",
+            "properties",
+        ] {
+            if let Some(subschemas) = object.get(keyword).and_then(Value::as_object) {
+                let keyword_path = append_pointer_token(&path, keyword);
+                for (name, subschema) in subschemas {
+                    self.visit(subschema, append_pointer_token(&keyword_path, name), resource);
+                }
+            }
+        }
+        for keyword in [
+            "additionalProperties",
+            "contains",
+            "contentSchema",
+            "else",
+            "if",
+            "items",
+            "not",
+            "propertyNames",
+            "then",
+            "unevaluatedItems",
+            "unevaluatedProperties",
+        ] {
+            if let Some(subschema) = object.get(keyword) {
+                self.visit(subschema, append_pointer_token(&path, keyword), resource);
+            }
+        }
+        for keyword in ["allOf", "anyOf", "oneOf", "prefixItems"] {
+            if let Some(subschemas) = object.get(keyword).and_then(Value::as_array) {
+                let keyword_path = append_pointer_token(&path, keyword);
+                for (index, subschema) in subschemas.iter().enumerate() {
+                    self.visit(
+                        subschema,
+                        append_pointer_token(&keyword_path, &index.to_string()),
+                        resource,
+                    );
+                }
+            }
+        }
+    }
+
+    fn resource_at(&self, path: &str) -> usize {
+        self.resource_paths.get(path).copied().unwrap_or(0)
+    }
+
+    fn resolve(&self, node_path: &str, reference: &str) -> Option<String> {
+        if !reference.starts_with('#') || reference[1..].contains('#') {
+            return None;
+        }
+        let resource = self.resources.get(self.resource_at(node_path))?;
+        let fragment = percent_decode_fragment(&reference[1..])?;
+        let target_path = if fragment.is_empty() {
+            resource.root_path.clone()
+        } else if !fragment.starts_with('/') {
+            resource.anchors.get(&fragment)?.clone()
+        } else {
+            let tokens = decode_json_pointer(&fragment)?;
+            let mut target = resource.root_path.clone();
+            for token in tokens {
+                target = append_pointer_token(&target, &token);
+            }
+            target
+        };
+        self.locations.contains_key(&target_path).then_some(target_path)
+    }
+}
+
+struct ProjectionAnalyzer {
+    visited: HashSet<(String, bool)>,
+}
+
+impl ProjectionAnalyzer {
+    fn schema<'s>(index: &ProjectionIndex<'s>, path: &str) -> Option<&'s Value> {
+        index.locations.get(path).copied()
+    }
+
+    fn check_schema<'s>(
+        &mut self,
+        index: &ProjectionIndex<'s>,
+        schema_path: &str,
+        projected: bool,
+    ) -> Result<(), UnsafeBgtaskProjection> {
+        if !self.visited.insert((schema_path.to_string(), projected)) {
+            return Ok(());
+        }
+        let Some(schema) = Self::schema(index, schema_path) else {
+            return Ok(());
+        };
+        let Some(object) = schema.as_object() else {
+            return Ok(());
+        };
+        let keyword_path = |keyword: &str| append_pointer_token(schema_path, keyword);
+
+        for keyword in ["const", "enum", "maxProperties"] {
+            if object.contains_key(keyword) {
+                return Err(unsafe_projection(keyword, keyword_path(keyword)));
+            }
+        }
+
+        if let Some(required) = object.get("required").and_then(Value::as_array) {
+            if required
+                .iter()
+                .any(|name| name.as_str() == Some(super::BACKGROUND_TASK_ARGUMENT))
+            {
+                return Err(unsafe_projection("required", keyword_path("required")));
+            }
+        }
+
+        if let Some(properties) = object.get("properties").and_then(Value::as_object) {
+            if properties.contains_key(super::BACKGROUND_TASK_ARGUMENT) {
+                return Err(unsafe_projection(
+                    "properties",
+                    append_pointer_token(
+                        &keyword_path("properties"),
+                        super::BACKGROUND_TASK_ARGUMENT,
+                    ),
+                ));
+            }
+        }
+
+        if let Some(pattern_properties) = object.get("patternProperties") {
+            let path = if pattern_properties
+                .as_object()
+                .is_some_and(|properties| {
+                    properties.contains_key(super::BACKGROUND_TASK_ARGUMENT)
+                })
+            {
+                append_pointer_token(
+                    &keyword_path("patternProperties"),
+                    super::BACKGROUND_TASK_ARGUMENT,
+                )
+            } else {
+                keyword_path("patternProperties")
+            };
+            return Err(unsafe_projection("patternProperties", path));
+        }
+
+        if !projected {
+            if let Some(additional) = object.get("additionalProperties") {
+                let accepts_bgtask = matches!(additional, Value::Bool(true))
+                    || matches!(additional, Value::Object(map) if map.is_empty());
+                if !accepts_bgtask {
+                    return Err(unsafe_projection(
+                        "additionalProperties",
+                        keyword_path("additionalProperties"),
+                    ));
+                }
+            }
+            if object.contains_key("unevaluatedProperties") {
+                return Err(unsafe_projection(
+                    "unevaluatedProperties",
+                    keyword_path("unevaluatedProperties"),
+                ));
+            }
+        }
+
+        if object.contains_key("propertyNames") {
+            let property_names_path = keyword_path("propertyNames");
+            if !self.property_name_schema_accepts(
+                index,
+                &property_names_path,
+                &mut HashSet::new(),
+            ) {
+                return Err(unsafe_projection("propertyNames", property_names_path));
+            }
+        }
+
+        if let Some(dependent_required) = object.get("dependentRequired").and_then(Value::as_object)
+        {
+            if dependent_required.contains_key(super::BACKGROUND_TASK_ARGUMENT) {
+                return Err(unsafe_projection(
+                    "dependentRequired",
+                    append_pointer_token(
+                        &keyword_path("dependentRequired"),
+                        super::BACKGROUND_TASK_ARGUMENT,
+                    ),
+                ));
+            }
+            for (trigger, required) in dependent_required {
+                if required.as_array().is_some_and(|names| {
+                    names
+                        .iter()
+                        .any(|name| name.as_str() == Some(super::BACKGROUND_TASK_ARGUMENT))
+                }) {
+                    return Err(unsafe_projection(
+                        "dependentRequired",
+                        append_pointer_token(
+                            &append_pointer_token(&keyword_path("dependentRequired"), trigger),
+                            super::BACKGROUND_TASK_ARGUMENT,
+                        ),
+                    ));
+                }
+            }
+        }
+
+        if let Some(dependent_schemas) = object.get("dependentSchemas").and_then(Value::as_object)
+        {
+            if dependent_schemas.contains_key(super::BACKGROUND_TASK_ARGUMENT) {
+                return Err(unsafe_projection(
+                    "dependentSchemas",
+                    append_pointer_token(
+                        &keyword_path("dependentSchemas"),
+                        super::BACKGROUND_TASK_ARGUMENT,
+                    ),
+                ));
+            }
+        }
+
+        for keyword in ["not", "oneOf"] {
+            if object.contains_key(keyword) {
+                return Err(unsafe_projection(keyword, keyword_path(keyword)));
+            }
+        }
+        if object.contains_key("if") && (object.contains_key("then") || object.contains_key("else"))
+        {
+            return Err(unsafe_projection("if", keyword_path("if")));
+        }
+
+        for keyword in ["$ref", "$dynamicRef"] {
+            if let Some(reference) = object.get(keyword).and_then(Value::as_str) {
+                let Some(target_path) = index.resolve(schema_path, reference) else {
+                    let keyword = if keyword == "$ref" { "$ref" } else { "$dynamicRef" };
+                    return Err(unsafe_projection(keyword, keyword_path(keyword)));
+                };
+                let projected = target_path.is_empty();
+                self.check_schema(index, &target_path, projected)?;
+            }
+        }
+
+        for keyword in ["allOf", "anyOf"] {
+            if let Some(branches) = object.get(keyword).and_then(Value::as_array) {
+                let branches_path = keyword_path(keyword);
+                for branch_index in 0..branches.len() {
+                    let branch_path =
+                        append_pointer_token(&branches_path, &branch_index.to_string());
+                    self.check_schema(index, &branch_path, false)?;
+                }
+            }
+        }
+
+        if let Some(dependent_schemas) = object.get("dependentSchemas").and_then(Value::as_object)
+        {
+            let schemas_path = keyword_path("dependentSchemas");
+            for key in dependent_schemas.keys() {
+                if key == super::BACKGROUND_TASK_ARGUMENT {
+                    continue;
+                }
+                self.check_schema(
+                    index,
+                    &append_pointer_token(&schemas_path, key),
+                    false,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn property_name_schema_accepts<'s>(
+        &self,
+        index: &ProjectionIndex<'s>,
+        schema_path: &str,
+        visited: &mut HashSet<String>,
+    ) -> bool {
+        if !visited.insert(schema_path.to_string()) {
+            return false;
+        }
+        let Some(schema) = Self::schema(index, schema_path) else {
+            return false;
+        };
+        let Some(object) = schema.as_object() else {
+            return matches!(schema, Value::Bool(true));
+        };
+        for keyword in ["$ref", "$dynamicRef"] {
+            if let Some(reference) = object.get(keyword).and_then(Value::as_str) {
+                let Some(target_path) = index.resolve(schema_path, reference) else {
+                    return false;
+                };
+                let mut nested = visited.clone();
+                if !self.property_name_schema_accepts(index, &target_path, &mut nested) {
+                    return false;
+                }
+            }
+        }
+        if let Some(type_value) = object.get("type") {
+            let accepts_string = match type_value {
+                Value::String(value) => value == "string",
+                Value::Array(values) => {
+                    values.iter().any(|value| value.as_str() == Some("string"))
+                }
+                _ => false,
+            };
+            if !accepts_string {
+                return false;
+            }
+        }
+        if let Some(const_value) = object.get("const") {
+            if const_value.as_str() != Some(super::BACKGROUND_TASK_ARGUMENT) {
+                return false;
+            }
+        }
+        if let Some(enum_value) = object.get("enum") {
+            let Some(values) = enum_value.as_array() else {
+                return false;
+            };
+            if !values
+                .iter()
+                .any(|value| value.as_str() == Some(super::BACKGROUND_TASK_ARGUMENT))
+            {
+                return false;
+            }
+        }
+        let name_length = super::BACKGROUND_TASK_ARGUMENT.chars().count() as u64;
+        if let Some(min_length) = object.get("minLength") {
+            let Some(min_length) = min_length.as_u64() else {
+                return false;
+            };
+            if name_length < min_length {
+                return false;
+            }
+        }
+        if let Some(max_length) = object.get("maxLength") {
+            let Some(max_length) = max_length.as_u64() else {
+                return false;
+            };
+            if name_length > max_length {
+                return false;
+            }
+        }
+        if object.contains_key("pattern") {
+            return false;
+        }
+        if let Some(all_of) = object.get("allOf") {
+            let Some(branches) = all_of.as_array() else {
+                return false;
+            };
+            let branches_path = append_pointer_token(schema_path, "allOf");
+            for branch_index in 0..branches.len() {
+                let branch_path =
+                    append_pointer_token(&branches_path, &branch_index.to_string());
+                let mut nested = visited.clone();
+                if !self.property_name_schema_accepts(index, &branch_path, &mut nested) {
+                    return false;
+                }
+            }
+        }
+        if let Some(any_of) = object.get("anyOf") {
+            let Some(branches) = any_of.as_array() else {
+                return false;
+            };
+            let branches_path = append_pointer_token(schema_path, "anyOf");
+            let mut accepted = false;
+            for branch_index in 0..branches.len() {
+                let branch_path =
+                    append_pointer_token(&branches_path, &branch_index.to_string());
+                let mut nested = visited.clone();
+                if self.property_name_schema_accepts(index, &branch_path, &mut nested) {
+                    accepted = true;
+                    break;
+                }
+            }
+            if !accepted {
+                return false;
+            }
+        }
+        if object.contains_key("oneOf") || object.contains_key("not") {
+            return false;
+        }
+        if object.contains_key("if")
+            && (object.contains_key("then") || object.contains_key("else"))
+        {
+            return false;
+        }
+        true
+    }
+}
+
+/// Proves that adding the optional framework `bgtask` property cannot reject any argument map
+/// that the raw executable schema otherwise accepted.
+pub(super) fn validate_bgtask_projection(
+    definition: &ToolDefinition,
+) -> Result<(), UnsafeBgtaskProjection> {
+    let Some(schema) = &definition.raw_json_schema else {
+        return Ok(());
+    };
+    let index = ProjectionIndex::build(schema);
+    let mut analyzer = ProjectionAnalyzer {
+        visited: HashSet::new(),
+    };
+    analyzer.check_schema(&index, "", true)
+}
+
 fn parameter_type_name(param_type: &ParamType) -> &'static str {
     match param_type {
         ParamType::String => "string",

@@ -87,11 +87,11 @@ pub enum StoreBackend {
 /// `"session_store"` configuration (`STR-API-02`).
 ///
 /// The required section is rejected by startup validation before backend activation. `backend`
-/// and `fsync_on_append` are required fields; the remaining options may be omitted.
+/// and `fsync_on_append` are required fields; `data_dir` may be omitted.
 ///
 /// `backend` and `data_dir` are declared restart-required during `init`: a valid changed
-/// value is validated and reported as pending, never rejected. Only
-/// `max_messages_per_context` and `fsync_on_append` are applied live (`STR-API-04`).
+/// value is validated and reported as pending, never rejected. Only `fsync_on_append` is
+/// applied live (`STR-API-04`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionStoreConfig {
     /// Required field (no serde default): selected persistence backend.
@@ -100,10 +100,6 @@ pub struct SessionStoreConfig {
     /// to `~/.rcode/local/sessions/{id}/data/` (`STR-API-02`); ignored by `Memory`.
     #[serde(default)]
     pub data_dir: Option<PathBuf>,
-    /// Maximum messages retained per agent context before oldest non-system pruning
-    /// (None = unlimited).
-    #[serde(default)]
-    pub max_messages_per_context: Option<usize>,
     /// Required field (no serde default): flush the file descriptor on every append for crash
     /// safety.
     pub fsync_on_append: bool,
@@ -628,7 +624,7 @@ impl BackendStore {
     async fn open(runtime: Arc<StoreRuntime>) -> CoreResult<Self> {
         match runtime.backend().clone() {
             StoreBackend::Memory => {
-                Ok(Self::Memory(Arc::new(MemorySessionStore::new(runtime))))
+                Ok(Self::Memory(Arc::new(MemorySessionStore::new())))
             }
             StoreBackend::Jsonl => {
                 Ok(Self::Jsonl(Arc::new(JsonlSessionStore::open(runtime).await?)))

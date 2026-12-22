@@ -3,10 +3,10 @@
 //! Spec: PROTO-API-02, PROTO-API-06
 
 use crate::{
-    AgentId, ContextMode, DialogMessage, Role, ThinkingDisplay, ToolCallCompletedEvent,
-    ToolCallRequest, ToolCallStartedEvent, ToolOutputChunkEvent, ToolPresentation,
-    ToolPresentationMode, ToolPresentationStatus, TurnDisplayAnchor, TurnId, TurnMetricsView,
-    TURN_DISPLAY_ANCHOR_KEY, THINKING_DISPLAY_KEY,
+    AgentId, ContextMode, DialogMessage, Role, SessionId, ThinkingDisplay,
+    ToolCallCompletedEvent, ToolCallRequest, ToolCallStartedEvent, ToolOutputChunkEvent,
+    ToolPresentation, ToolPresentationMode, ToolPresentationStatus, TurnDisplayAnchor, TurnId,
+    TurnMetricsView, TURN_DISPLAY_ANCHOR_KEY, THINKING_DISPLAY_KEY,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -51,7 +51,8 @@ pub struct SubagentView {
 /// A safe display projection of one persisted dialog message.
 ///
 /// Tool arguments, timestamps, and arbitrary `DialogMessage::extra` data are excluded; tool
-/// messages retain only the typed display presentation.
+/// messages and validated background-report system messages retain only the typed display
+/// presentation without private report provenance.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubagentMessage {
     pub role: Role,
@@ -63,7 +64,8 @@ pub struct SubagentMessage {
     /// Only a correctly shaped anchor valid for the source message is retained.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub anchor: Option<TurnDisplayAnchor>,
-    /// Typed display projection for tool messages; never set on non-tool roles.
+    /// Typed display projection for tool messages and validated report system messages; never
+    /// set on ordinary user, assistant, or system notices.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub presentation: Option<ToolPresentation>,
 }
@@ -72,10 +74,30 @@ impl SubagentMessage {
     /// Projects only public display fields from persisted history.
     ///
     /// Tool messages carry a typed presentation snapshot projected from their reserved metadata
-    /// before any private extras are discarded. Reference projections retain typed child links
-    /// while a successful canonical bridge body is removed from every display field; a confirmed
-    /// failed reference retains its canonical error diagnostic.
+    /// before any private extras are discarded. A validated report system message carries its
+    /// independent terminal presentation when its provenance matches the owning session and
+    /// agent, while private report metadata is excluded from the DTO. Reference projections
+    /// retain typed child links while a successful canonical bridge body is removed from every
+    /// display field; a confirmed failed reference retains its canonical error diagnostic. A
+    /// `backgrounded` acknowledgement is body-free in every display field.
     pub fn from_dialog(message: &DialogMessage) -> Self {
+        Self::from_dialog_with(None, message)
+    }
+
+    /// Projects only public display fields, validating report ownership for the supplied
+    /// session and child agent.
+    pub fn from_dialog_for(
+        session_id: &SessionId,
+        agent_id: &AgentId,
+        message: &DialogMessage,
+    ) -> Self {
+        Self::from_dialog_with(Some((session_id, agent_id)), message)
+    }
+
+    fn from_dialog_with(
+        expected: Option<(&SessionId, &AgentId)>,
+        message: &DialogMessage,
+    ) -> Self {
         let thinking = if message.role == Role::Assistant {
             message
                 .extra
@@ -85,10 +107,27 @@ impl SubagentMessage {
         } else {
             None
         };
-        let presentation = if message.role == Role::Tool {
-            crate::tool_presentation::child_tool_presentation(message)
-        } else {
-            None
+        let presentation = match message.role {
+            Role::Tool => crate::tool_presentation::child_tool_presentation(message),
+            Role::System => match expected {
+                Some((session_id, agent_id)) => {
+                    crate::tool_presentation::report_projection(
+                        session_id,
+                        agent_id,
+                        message,
+                        true,
+                    )
+                }
+                None => message.bg_task_report().and_then(|report| {
+                    ToolPresentation::from_bg_task_report(
+                        &report,
+                        &report.origin.session_id,
+                        &report.origin.agent_id,
+                        None,
+                    )
+                }),
+            },
+            _ => None,
         };
         let is_reference = presentation
             .as_ref()
@@ -99,7 +138,10 @@ impl SubagentMessage {
             presentation.mode == ToolPresentationMode::Reference
                 && presentation.status == ToolPresentationStatus::Failed
         }) && crate::tool_presentation::confirmed_failure_output(message).is_some();
-        let content = if is_reference && !retains_failed_reference {
+        let is_backgrounded = presentation.as_ref().is_some_and(|presentation| {
+            presentation.status == ToolPresentationStatus::Backgrounded
+        });
+        let content = if is_backgrounded || (is_reference && !retains_failed_reference) {
             String::new()
         } else {
             message.content.clone()

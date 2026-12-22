@@ -138,3 +138,5 @@ Session model updates also add no `[frontend.daemon]` settings. New sessions mat
 ## Turn injection
 
 Turn injection adds no `[frontend.daemon]` settings. Clients use the `turn.injection.*` methods and shared `/inject` command documented in the [daemon guide](/presets/daemon#turn-injection), with explicit live-session subscriptions for `turn.injection.updated` and `turn.injection.user_committed`.
+
+Background task reports are not pending injections: they are durable owner-context records, are never affected by `turn.injection.*`, and can deliver without a live execution.

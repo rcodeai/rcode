@@ -1,12 +1,12 @@
-//! Private per-execution live turn-injection queue state.
+//! Shared injection admission and committed delivery.
 //!
-//! One live execution target owns two independent bounded FIFOs (system before user on delivery),
-//! monotonic per-entry deadlines, value-free lifecycle events, and RAII cleanup. Controller lookup
-//! and loop wiring are owned by later phases; this module owns atomic admission, inspection,
-//! withdrawal, claim, append ownership, close, deadline interruption, and ordered event
-//! publication.
+//! Ordinary live input uses one bounded, withdrawable, deadline-aware FIFO per execution role.
+//! Mandatory background reports use durable owner-context identity without entering those
+//! withdrawable queues. Both policies share the per-agent history write fence, the retained
+//! ordered write path in `SettlementRegistry`, append-receipt reconciliation, and commit
+//! authority; mandatory report publication occurs outside all store and fence locks.
 //!
-//! Spec: PROTO-API-03, PROTO-API-06, AGT-API-04
+//! Spec: PROTO-API-01, PROTO-API-03, PROTO-API-06, AGT-API-04
 
 use crate::util::{lock_or_recover, now_ms};
 use crate::SOURCE;
@@ -14,14 +14,16 @@ use futures_util::FutureExt;
 use rcode_core::{CoreError, CoreResult, Scope};
 use rcode_protocol::topics;
 use rcode_protocol::{
-    InjectionRequest, InjectionRole, InjectionTarget, PendingInjection, TurnInjectionStatus,
-    TurnInjectionUpdatedEvent,
+    AgentId, BgTaskReport, DialogMessage, InjectionRequest, InjectionRole, InjectionTarget,
+    PendingInjection, Role, SessionLease, TurnInjectionStatus, TurnInjectionUpdatedEvent,
+    UserInjectionCommittedEvent,
 };
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::watch;
+use tokio::sync::{watch, OwnedMutexGuard};
 use tokio::time::Instant;
 use uuid::Uuid;
 
@@ -162,6 +164,492 @@ impl Drop for AppendCommitGuard {
         if let Some(queue) = self.queue.take() {
             queue.resolve_append(&self.id, false);
         }
+    }
+}
+
+/// Per-agent ordered history write fence shared by tool batches, ordinary live injections,
+/// standalone history appends, and mandatory durable background reports.
+///
+/// A live native-request boundary can stage mandatory reports until the request's assistant and
+/// ordered batch settlement finish (or the request abandons). Waiting reports take priority over
+/// a newly opening boundary so a report committed during one request is applied before the next
+/// request reads history instead of starving behind back-to-back iterations.
+///
+/// Spec: PROTO-API-01, PROTO-API-06, AGT-API-04
+#[derive(Default)]
+pub(crate) struct HistoryWriteFence {
+    agents: Mutex<HashMap<AgentId, Arc<AgentFence>>>,
+}
+
+#[derive(Default)]
+struct BoundaryState {
+    active: usize,
+    waiting_reports: usize,
+}
+
+struct AgentFence {
+    write: Arc<tokio::sync::Mutex<()>>,
+    state: Mutex<BoundaryState>,
+    wake: watch::Sender<u64>,
+}
+
+struct ReportWriteTicket {
+    agent: Option<Arc<AgentFence>>,
+}
+
+impl ReportWriteTicket {
+    fn new(agent: Arc<AgentFence>) -> Self {
+        {
+            let mut state = lock_or_recover(&agent.state);
+            state.waiting_reports = state.waiting_reports.saturating_add(1);
+        }
+        agent
+            .wake
+            .send_modify(|version| *version = version.wrapping_add(1));
+        Self { agent: Some(agent) }
+    }
+
+    fn release(&mut self) {
+        let Some(agent) = self.agent.take() else {
+            return;
+        };
+        {
+            let mut state = lock_or_recover(&agent.state);
+            state.waiting_reports = state.waiting_reports.saturating_sub(1);
+        }
+        agent
+            .wake
+            .send_modify(|version| *version = version.wrapping_add(1));
+    }
+}
+
+impl Drop for ReportWriteTicket {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+/// RAII native-request history boundary.
+///
+/// Dropping the guard releases staged mandatory report writers on every terminal path,
+/// including cancellation and abandonment.
+#[must_use = "dropping the boundary guard releases staged mandatory report writes"]
+pub(crate) struct HistoryBoundaryGuard {
+    agent: Arc<AgentFence>,
+}
+
+impl Drop for HistoryBoundaryGuard {
+    fn drop(&mut self) {
+        {
+            let mut state = lock_or_recover(&self.agent.state);
+            state.active = state.active.saturating_sub(1);
+        }
+        self.agent
+            .wake
+            .send_modify(|version| *version = version.wrapping_add(1));
+    }
+}
+
+impl HistoryWriteFence {
+    fn agent(&self, agent_id: &AgentId) -> Arc<AgentFence> {
+        Arc::clone(
+            lock_or_recover(&self.agents)
+                .entry(agent_id.clone())
+                .or_insert_with(|| {
+                    let (wake, _) = watch::channel(0u64);
+                    Arc::new(AgentFence {
+                        write: Arc::new(tokio::sync::Mutex::new(())),
+                        state: Mutex::new(BoundaryState::default()),
+                        wake,
+                    })
+                }),
+        )
+    }
+
+    /// Returns the per-agent async mutex serializing ordered history writes.
+    pub(crate) fn gate(&self, agent_id: &AgentId) -> Arc<tokio::sync::Mutex<()>> {
+        Arc::clone(&self.agent(agent_id).write)
+    }
+
+    /// Acquires the per-agent write fence; the guard keeps the fence until dropped.
+    pub(crate) async fn lock(&self, agent_id: &AgentId) -> OwnedMutexGuard<()> {
+        self.gate(agent_id).lock_owned().await
+    }
+
+    /// Opens a native-request boundary for `agent_id`.
+    ///
+    /// Acquires the write fence before activating, so an in-flight write completes before the
+    /// provider request reads history. Mandatory reports arriving while the guard lives are
+    /// staged until the guard drops. Nested boundaries on the same exact agent are counted.
+    ///
+    /// Spec: PROTO-API-01, AGT-API-04
+    pub(crate) async fn begin_boundary(&self, agent_id: &AgentId) -> HistoryBoundaryGuard {
+        let agent = self.agent(agent_id);
+        let mut changed = agent.wake.subscribe();
+        loop {
+            let write = Arc::clone(&agent.write).lock_owned().await;
+            let activated = {
+                let mut state = lock_or_recover(&agent.state);
+                if state.active > 0 || state.waiting_reports == 0 {
+                    state.active = state.active.saturating_add(1);
+                    true
+                } else {
+                    false
+                }
+            };
+            if activated {
+                agent
+                    .wake
+                    .send_modify(|version| *version = version.wrapping_add(1));
+                drop(write);
+                return HistoryBoundaryGuard { agent };
+            }
+            drop(write);
+            let _ = changed.changed().await;
+        }
+    }
+
+    /// Acquires the write fence for a mandatory report only after all active native-request
+    /// boundaries for the exact owner agent have released.
+    async fn lock_report_write(&self, agent_id: &AgentId) -> OwnedMutexGuard<()> {
+        let agent = self.agent(agent_id);
+        let mut ticket = ReportWriteTicket::new(Arc::clone(&agent));
+        let mut changed = agent.wake.subscribe();
+        loop {
+            let blocked = lock_or_recover(&agent.state).active != 0;
+            if blocked {
+                let _ = changed.changed().await;
+                continue;
+            }
+            let write = Arc::clone(&agent.write).lock_owned().await;
+            if lock_or_recover(&agent.state).active == 0 {
+                ticket.release();
+                return write;
+            }
+            drop(write);
+            let _ = changed.changed().await;
+        }
+    }
+}
+
+/// Admission policy of one delivery in the shared injection layer.
+///
+/// Spec: PROTO-API-01, PROTO-API-06, AGT-API-04
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DeliveryPolicy {
+    /// Ordinary live execution input: bounded, withdrawable, and deadline-aware.
+    Ordinary,
+    /// Mandatory durable owner-context report: never withdrawable, expirable, or dependent on a
+    /// live execution target.
+    MandatoryReport,
+}
+
+/// Completion authority for one mandatory durable report delivery.
+///
+/// `is_committed` is checked under the shared history fence before appending, and
+/// `mark_committed` is called only after the exact append receipt confirms retention.
+///
+/// Spec: PROTO-API-01, PROTO-API-06, AGT-API-04
+pub(crate) trait MandatoryReportCommit: Send + Sync + 'static {
+    /// The exact validated terminal report this delivery commits.
+    fn report(&self) -> &BgTaskReport;
+    /// Whether this exact report is already durably committed in this session incarnation.
+    fn is_committed(&self) -> bool;
+    /// Marks the report committed while the shared history fence is held.
+    fn mark_committed(&self, appended: bool);
+    /// Whether this attempt appended a new durable report row.
+    fn was_appended(&self) -> bool;
+    /// Publishes the durably committed report outside all history/store locks.
+    fn publish(self: Arc<Self>) -> Pin<Box<dyn Future<Output = ()> + Send>>;
+}
+
+/// Completion authority carried by one typed delivery envelope.
+pub(crate) enum DeliveryCommit {
+    /// Ordinary live injection committed by its queue guard.
+    Ordinary(AppendCommitGuard),
+    /// Mandatory durable background report.
+    MandatoryReport(Arc<dyn MandatoryReportCommit>),
+}
+
+/// Typed delivery admission consumed by the shared retained commit path.
+pub(crate) struct DeliveryEnvelope {
+    pub(crate) policy: DeliveryPolicy,
+    pub(crate) agent_id: AgentId,
+    pub(crate) message: DialogMessage,
+    pub(crate) commit: DeliveryCommit,
+}
+
+impl DeliveryEnvelope {
+    pub(crate) fn ordinary(
+        agent_id: AgentId,
+        message: DialogMessage,
+        guard: AppendCommitGuard,
+    ) -> Self {
+        Self {
+            policy: DeliveryPolicy::Ordinary,
+            agent_id,
+            message,
+            commit: DeliveryCommit::Ordinary(guard),
+        }
+    }
+
+    pub(crate) fn mandatory_report(
+        agent_id: AgentId,
+        message: DialogMessage,
+        commit: Arc<dyn MandatoryReportCommit>,
+    ) -> Self {
+        Self {
+            policy: DeliveryPolicy::MandatoryReport,
+            agent_id,
+            message,
+            commit: DeliveryCommit::MandatoryReport(commit),
+        }
+    }
+}
+
+/// Builds the retained ordered write future shared by ordinary live injections and mandatory
+/// durable reports.
+///
+/// The caller retains this future in `SettlementRegistry`, so dropping the waiter never loses
+/// the lease-owned write or its receipt resolution. Both policies take the same per-agent
+/// history fence, append with `append_message_with_receipt`, and resolve their commit authority
+/// only after the receipt reconciles. Mandatory report publication runs after the fence releases.
+///
+/// Spec: PROTO-API-01, PROTO-API-06, AGT-API-04
+pub(crate) fn retained_delivery_future(
+    scope: Scope,
+    lease: Arc<dyn SessionLease>,
+    fence: Option<Arc<HistoryWriteFence>>,
+    delivery: DeliveryEnvelope,
+    recovery: Option<crate::recovery::RecoveryExecution>,
+) -> Pin<Box<dyn Future<Output = CoreResult<()>> + Send + 'static>> {
+    Box::pin(async move {
+        let DeliveryEnvelope {
+            policy,
+            agent_id,
+            message,
+            commit,
+        } = delivery;
+        let mut publication: Option<Arc<dyn MandatoryReportCommit>> = None;
+        match (policy, commit) {
+            (DeliveryPolicy::Ordinary, DeliveryCommit::Ordinary(guard)) => {
+                let _fence = match fence.as_ref() {
+                    Some(fence) => Some(fence.lock(&agent_id).await),
+                    None => None,
+                };
+                live_delivery_under_fence(scope, lease, agent_id, message, guard, recovery)
+                    .await?;
+            }
+            (DeliveryPolicy::MandatoryReport, DeliveryCommit::MandatoryReport(commit)) => {
+                let _fence = match fence.as_ref() {
+                    Some(fence) => Some(fence.lock_report_write(&agent_id).await),
+                    None => None,
+                };
+                if report_delivery_under_fence(&lease, &agent_id, message, Arc::clone(&commit))
+                    .await?
+                {
+                    publication = Some(commit);
+                }
+            }
+            _ => {
+                return Err(CoreError::Config(
+                    "injection delivery policy does not match its commit authority".to_string(),
+                ));
+            }
+        }
+        if let Some(commit) = publication {
+            commit.publish().await;
+        }
+        Ok(())
+    })
+}
+
+async fn live_delivery_under_fence(
+    scope: Scope,
+    lease: Arc<dyn SessionLease>,
+    agent_id: AgentId,
+    message: DialogMessage,
+    commit_guard: AppendCommitGuard,
+    recovery: Option<crate::recovery::RecoveryExecution>,
+) -> CoreResult<()> {
+    let injection_id = commit_guard.id().to_string();
+    let committed_event = user_injection_committed_event(&commit_guard, &message);
+    let fallback_message = recovery.is_none().then(|| message.clone());
+    let receipt = match lease
+        .append_message_with_receipt(&agent_id, message)
+        .await
+    {
+        Ok(receipt) => receipt,
+        Err(error) => {
+            commit_guard.finish(false);
+            return Err(error);
+        }
+    };
+    if let Some(recovery) = recovery {
+        let outcome = match recovery
+            .record_injection_append_receipt_outcome(&injection_id, receipt)
+            .await
+        {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                commit_guard.finish(false);
+                return Err(error);
+            }
+        };
+        if outcome == crate::recovery::InjectionAppendOutcome::Pruned {
+            commit_guard.finish(false);
+            return Err(injection_pruned_error());
+        }
+        let delivery = PendingInjectionDelivery::new(scope, commit_guard, committed_event);
+        let deliveries = recovery
+            .stage_injection_delivery(&injection_id, delivery)
+            .await?;
+        for delivery in deliveries {
+            delivery.commit().await;
+        }
+        return Ok(());
+    }
+    if !receipt.removed_positions.is_empty() {
+        let history = match lease.load_messages(&agent_id).await {
+            Ok(history) => history,
+            Err(error) => {
+                commit_guard.finish(false);
+                return Err(error);
+            }
+        };
+        let retained = fallback_message
+            .as_ref()
+            .map(|message| {
+                let marker = crate::recovery::message_injection_id(message);
+                history.iter().any(|candidate| match marker {
+                    Some(id) => crate::recovery::message_injection_id(candidate) == Some(id),
+                    None => candidate == message,
+                })
+            })
+            .unwrap_or(false);
+        if !retained {
+            commit_guard.finish(false);
+            return Err(injection_pruned_error());
+        }
+    }
+    if let Some(event) = committed_event {
+        publish_user_injection_committed(&scope, event).await;
+    }
+    commit_guard.finish(true);
+    Ok(())
+}
+
+async fn report_delivery_under_fence(
+    lease: &Arc<dyn SessionLease>,
+    agent_id: &AgentId,
+    message: DialogMessage,
+    commit: Arc<dyn MandatoryReportCommit>,
+) -> CoreResult<bool> {
+    if commit.is_committed() {
+        return Ok(false);
+    }
+    let base_history = lease.load_messages(agent_id).await?;
+    match crate::recovery::committed_report_state(&base_history, commit.report())? {
+        crate::recovery::CommittedReportState::Present => {
+            commit.mark_committed(false);
+            return Ok(false);
+        }
+        crate::recovery::CommittedReportState::Absent => {}
+    }
+    let receipt = lease
+        .append_message_with_receipt(agent_id, message.clone())
+        .await?;
+    let committed_history = lease.load_messages(agent_id).await?;
+    crate::recovery::reconcile_report_append(
+        &base_history,
+        &message,
+        &receipt,
+        &committed_history,
+    )?;
+    commit.mark_committed(true);
+    Ok(true)
+}
+
+fn injection_pruned_error() -> CoreError {
+    CoreError::Config(
+        "agent runtime: injection append retention removed an injected message".to_string(),
+    )
+}
+
+/// One committed injection notification retained until the complete claim commits.
+///
+/// Dropping before `commit` fails the queue guard without publishing user content.
+pub(crate) struct PendingInjectionDelivery {
+    scope: Scope,
+    guard: Option<AppendCommitGuard>,
+    committed_event: Option<UserInjectionCommittedEvent>,
+}
+
+impl PendingInjectionDelivery {
+    pub(crate) fn new(
+        scope: Scope,
+        guard: AppendCommitGuard,
+        committed_event: Option<UserInjectionCommittedEvent>,
+    ) -> Self {
+        Self {
+            scope,
+            guard: Some(guard),
+            committed_event,
+        }
+    }
+
+    pub(crate) async fn commit(mut self) {
+        if let Some(event) = self.committed_event.take() {
+            publish_user_injection_committed(&self.scope, event).await;
+        }
+        if let Some(guard) = self.guard.take() {
+            guard.finish(true);
+        }
+    }
+
+    pub(crate) fn fail(mut self) {
+        if let Some(guard) = self.guard.take() {
+            guard.finish(false);
+        }
+    }
+}
+
+impl Drop for PendingInjectionDelivery {
+    fn drop(&mut self) {
+        if let Some(guard) = self.guard.take() {
+            guard.finish(false);
+        }
+    }
+}
+
+fn user_injection_committed_event(
+    commit_guard: &AppendCommitGuard,
+    message: &DialogMessage,
+) -> Option<UserInjectionCommittedEvent> {
+    if message.role != Role::User {
+        return None;
+    }
+    Some(UserInjectionCommittedEvent {
+        target: commit_guard.target().clone(),
+        id: commit_guard.id().to_string(),
+        source_id: commit_guard.source_id().to_string(),
+        content: message.content.clone(),
+    })
+}
+
+async fn publish_user_injection_committed(scope: &Scope, event: UserInjectionCommittedEvent) {
+    if let Err(error) = scope
+        .event_bus()
+        .publish(
+            &topics::TURN_INJECTION_USER_COMMITTED,
+            scope,
+            crate::SOURCE,
+            None,
+            event,
+        )
+        .await
+    {
+        tracing::warn!(%error, "failed to publish committed user injection");
     }
 }
 
@@ -867,11 +1355,15 @@ impl InjectionQueue {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use async_trait::async_trait;
     use futures_util::FutureExt;
     use rcode_core::{ConfigDocument, EventReceiver, ScopeFilter};
-    use rcode_protocol::{AgentId, SessionId};
+    use rcode_protocol::{
+        AgentId, BgTaskId, BgTaskOrigin, BgTaskPolicy, BgTaskReport, BgTaskStatus, SessionId,
+        ToolCallRequest, ToolCallResult, TurnId, BGTASK_RECORD_VERSION,
+    };
     use std::future;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     fn test_scope() -> Scope {
         Scope::new_root(ConfigDocument::new())
@@ -1988,5 +2480,400 @@ mod tests {
         );
 
         drop(guard);
+    }
+
+    struct TestDeliveryLease {
+        session_id: SessionId,
+        messages: Mutex<Vec<DialogMessage>>,
+        prune_new: bool,
+        append_entered: Option<Arc<tokio::sync::Notify>>,
+        append_release: Option<Arc<tokio::sync::Notify>>,
+    }
+
+    impl TestDeliveryLease {
+        fn new(session_id: SessionId, prune_new: bool) -> Self {
+            Self {
+                session_id,
+                messages: Mutex::new(Vec::new()),
+                prune_new,
+                append_entered: None,
+                append_release: None,
+            }
+        }
+
+        fn blocking(session_id: SessionId) -> Self {
+            Self {
+                session_id,
+                messages: Mutex::new(Vec::new()),
+                prune_new: false,
+                append_entered: Some(Arc::new(tokio::sync::Notify::new())),
+                append_release: Some(Arc::new(tokio::sync::Notify::new())),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl SessionLease for TestDeliveryLease {
+        fn session_id(&self) -> &SessionId {
+            &self.session_id
+        }
+
+        async fn append_message(
+            &self,
+            _agent_id: &AgentId,
+            message: DialogMessage,
+        ) -> CoreResult<()> {
+            lock_or_recover(&self.messages).push(message);
+            Ok(())
+        }
+
+        async fn append_message_with_receipt(
+            &self,
+            _agent_id: &AgentId,
+            message: DialogMessage,
+        ) -> CoreResult<rcode_protocol::MessageAppendReceipt> {
+            if let Some(entered) = self.append_entered.as_ref() {
+                entered.notify_one();
+            }
+            if let Some(release) = self.append_release.as_ref() {
+                release.notified().await;
+            }
+            let removed_positions = if self.prune_new {
+                vec![0]
+            } else {
+                lock_or_recover(&self.messages).push(message);
+                Vec::new()
+            };
+            Ok(rcode_protocol::MessageAppendReceipt { removed_positions })
+        }
+
+        async fn load_messages(&self, _agent_id: &AgentId) -> CoreResult<Vec<DialogMessage>> {
+            Ok(lock_or_recover(&self.messages).clone())
+        }
+
+        async fn fork_messages(
+            &self,
+            _source_agent: &AgentId,
+            _target_agent: &AgentId,
+        ) -> CoreResult<()> {
+            Ok(())
+        }
+
+        async fn release(&self) -> CoreResult<()> {
+            Ok(())
+        }
+    }
+
+    struct TestReportCommit {
+        report: BgTaskReport,
+        committed: AtomicBool,
+        appended: AtomicBool,
+        publishes: AtomicUsize,
+    }
+
+    impl TestReportCommit {
+        fn new(report: BgTaskReport) -> Self {
+            Self {
+                report,
+                committed: AtomicBool::new(false),
+                appended: AtomicBool::new(false),
+                publishes: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl MandatoryReportCommit for TestReportCommit {
+        fn report(&self) -> &BgTaskReport {
+            &self.report
+        }
+
+        fn is_committed(&self) -> bool {
+            self.committed.load(Ordering::Acquire)
+        }
+
+        fn mark_committed(&self, appended: bool) {
+            self.committed.store(true, Ordering::Release);
+            if appended {
+                self.appended.store(true, Ordering::Release);
+            }
+        }
+
+        fn was_appended(&self) -> bool {
+            self.appended.load(Ordering::Acquire)
+        }
+
+        fn publish(self: Arc<Self>) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+            Box::pin(async move {
+                self.publishes.fetch_add(1, Ordering::Release);
+            })
+        }
+    }
+
+    fn test_report(task_id: &str, status: BgTaskStatus) -> BgTaskReport {
+        let target = test_target();
+        let report = BgTaskReport {
+            version: BGTASK_RECORD_VERSION,
+            task_id: BgTaskId::new(task_id),
+            description: "run lookup".to_string(),
+            policy: BgTaskPolicy::Always,
+            status,
+            origin: BgTaskOrigin {
+                session_id: target.session_id,
+                agent_id: target.agent_id,
+                turn_id: TurnId::new("turn-1"),
+                execution_id: "exec-1".to_string(),
+                call_id: "call-1".to_string(),
+                tool_name: "lookup".to_string(),
+                is_root: true,
+                parent_execution_id: None,
+            },
+            request: ToolCallRequest {
+                id: "call-1".to_string(),
+                name: "lookup".to_string(),
+                arguments: serde_json::Map::new(),
+            },
+            result: (status == BgTaskStatus::Succeeded).then(|| ToolCallResult {
+                call_id: "call-1".to_string(),
+                name: "lookup".to_string(),
+                output: "done".to_string(),
+                is_error: false,
+                truncated: false,
+            }),
+            provider_extra: None,
+            display_eligible: false,
+            display_id: None,
+            duration_ms: Some(12),
+        };
+        report.validate().expect("valid test report");
+        report
+    }
+
+    #[tokio::test]
+    async fn shared_fence_orders_ordinary_and_mandatory_report_deliveries() {
+        let scope = test_scope();
+        let target = test_target();
+        let agent = target.agent_id.clone();
+        let fence = Arc::new(HistoryWriteFence::default());
+        let lease: Arc<dyn SessionLease> = Arc::new(TestDeliveryLease::new(
+            target.session_id.clone(),
+            false,
+        ));
+        let report = test_report("job-shared", BgTaskStatus::Succeeded);
+        let message = crate::background_store::report_message(&report).expect("report message");
+        let commit = Arc::new(TestReportCommit::new(report));
+
+        let (queue, close_guard) = InjectionQueue::open(target.clone(), scope.clone());
+        let admitted = queue
+            .enqueue(
+                request(InjectionRole::System, "ordinary notice", None),
+                "cli:1".to_string(),
+            )
+            .expect("enqueue ordinary");
+        match queue.claim_or_close(false).expect("claim ordinary") {
+            ClaimOutcome::Claimed(entries) => assert_eq!(entries.len(), 1),
+            ClaimOutcome::Closed => panic!("ordinary queue must stay open"),
+        }
+        let guard = queue.begin_append(&admitted.id).expect("begin append");
+
+        let held = fence.lock(&agent).await;
+        let report_task = tokio::spawn({
+            let scope = scope.clone();
+            let lease = Arc::clone(&lease);
+            let fence = Arc::clone(&fence);
+            let agent = agent.clone();
+            let message = message.clone();
+            let commit = Arc::clone(&commit);
+            async move {
+                retained_delivery_future(
+                    scope,
+                    lease,
+                    Some(fence),
+                    DeliveryEnvelope::mandatory_report(agent, message, commit),
+                    None,
+                )
+                .await
+            }
+        });
+        let ordinary_task = tokio::spawn({
+            let scope = scope.clone();
+            let lease = Arc::clone(&lease);
+            let fence = Arc::clone(&fence);
+            let agent = agent.clone();
+            async move {
+                retained_delivery_future(
+                    scope,
+                    lease,
+                    Some(fence),
+                    DeliveryEnvelope::ordinary(
+                        agent,
+                        DialogMessage::system("ordinary notice", 1),
+                        guard,
+                    ),
+                    None,
+                )
+                .await
+            }
+        });
+        tokio::task::yield_now().await;
+        assert!(
+            lease.load_messages(&agent).await.unwrap().is_empty(),
+            "both policies must wait on the same history fence"
+        );
+        drop(held);
+        tokio::time::timeout(Duration::from_secs(1), report_task)
+            .await
+            .expect("report did not finish")
+            .expect("report task")
+            .expect("report delivery");
+        tokio::time::timeout(Duration::from_secs(1), ordinary_task)
+            .await
+            .expect("ordinary did not finish")
+            .expect("ordinary task")
+            .expect("ordinary delivery");
+        let history = lease.load_messages(&agent).await.unwrap();
+        assert_eq!(history.len(), 2);
+        assert!(history.iter().any(|candidate| candidate == &message));
+        assert!(commit.was_appended());
+        assert!(commit.is_committed());
+        assert_eq!(commit.publishes.load(Ordering::Acquire), 1);
+
+        retained_delivery_future(
+            scope.clone(),
+            Arc::clone(&lease),
+            Some(Arc::clone(&fence)),
+            DeliveryEnvelope::mandatory_report(agent.clone(), message, commit.clone()),
+            None,
+        )
+        .await
+        .expect("duplicate report delivery must skip");
+        assert_eq!(lease.load_messages(&agent).await.unwrap().len(), 2);
+        assert_eq!(commit.publishes.load(Ordering::Acquire), 1);
+        drop(close_guard);
+    }
+
+    #[tokio::test]
+    async fn mandatory_report_receipt_pruning_fails_closed_without_commit() {
+        let scope = test_scope();
+        let target = test_target();
+        let agent = target.agent_id.clone();
+        let lease: Arc<dyn SessionLease> = Arc::new(TestDeliveryLease::new(
+            target.session_id.clone(),
+            true,
+        ));
+        let report = test_report("job-pruned", BgTaskStatus::Succeeded);
+        let message = crate::background_store::report_message(&report).expect("report message");
+        let commit = Arc::new(TestReportCommit::new(report));
+
+        let result = retained_delivery_future(
+            scope,
+            Arc::clone(&lease),
+            Some(Arc::new(HistoryWriteFence::default())),
+            DeliveryEnvelope::mandatory_report(agent.clone(), message, commit.clone()),
+            None,
+        )
+        .await;
+        assert!(result.is_err());
+        assert!(!commit.is_committed());
+        assert!(!commit.was_appended());
+        assert_eq!(commit.publishes.load(Ordering::Acquire), 0);
+        assert!(lease.load_messages(&agent).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn mandatory_report_stages_for_boundary_and_wins_next_boundary_priority() {
+        let scope = test_scope();
+        let target = test_target();
+        let agent = target.agent_id.clone();
+        let fence = Arc::new(HistoryWriteFence::default());
+        let lease: Arc<dyn SessionLease> = Arc::new(TestDeliveryLease::new(
+            target.session_id.clone(),
+            false,
+        ));
+        let report = test_report("job-staged", BgTaskStatus::Succeeded);
+        let message = crate::background_store::report_message(&report).expect("report message");
+        let commit = Arc::new(TestReportCommit::new(report));
+
+        let boundary = fence.begin_boundary(&agent).await;
+        let mut report_future = Box::pin(retained_delivery_future(
+            scope.clone(),
+            Arc::clone(&lease),
+            Some(Arc::clone(&fence)),
+            DeliveryEnvelope::mandatory_report(agent.clone(), message.clone(), commit.clone()),
+            None,
+        ));
+        assert!(
+            report_future.as_mut().now_or_never().is_none(),
+            "mandatory report must stage while a native-request boundary is active"
+        );
+        assert!(lease.load_messages(&agent).await.unwrap().is_empty());
+        assert!(!commit.is_committed());
+        assert_eq!(commit.publishes.load(Ordering::Acquire), 0);
+
+        drop(boundary);
+        let mut next_boundary = Box::pin(fence.begin_boundary(&agent));
+        assert!(
+            next_boundary.as_mut().now_or_never().is_none(),
+            "a waiting mandatory report must take priority over the next boundary"
+        );
+        report_future.await.expect("staged report commits after boundary exit");
+        let _next_guard = next_boundary.await;
+        let history = lease.load_messages(&agent).await.unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0], message);
+        assert!(commit.was_appended());
+        assert!(commit.is_committed());
+        assert_eq!(commit.publishes.load(Ordering::Acquire), 1);
+    }
+
+    #[tokio::test]
+    async fn report_write_fence_excludes_standalone_history_append() {
+        let scope = test_scope();
+        let target = test_target();
+        let agent = target.agent_id.clone();
+        let fence = Arc::new(HistoryWriteFence::default());
+        let lease_impl = Arc::new(TestDeliveryLease::blocking(target.session_id.clone()));
+        let lease: Arc<dyn SessionLease> = lease_impl.clone();
+        let report = test_report("job-fence", BgTaskStatus::Succeeded);
+        let message = crate::background_store::report_message(&report).expect("report message");
+        let commit = Arc::new(TestReportCommit::new(report));
+
+        let mut report_future = Box::pin(retained_delivery_future(
+            scope.clone(),
+            Arc::clone(&lease),
+            Some(Arc::clone(&fence)),
+            DeliveryEnvelope::mandatory_report(agent.clone(), message.clone(), commit.clone()),
+            None,
+        ));
+        assert!(
+            report_future.as_mut().now_or_never().is_none(),
+            "report must block on its gated append receipt while holding the write fence"
+        );
+        let standalone_message = DialogMessage::system("standalone assistant", 2);
+        let mut standalone = Box::pin({
+            let fence = Arc::clone(&fence);
+            let lease = Arc::clone(&lease);
+            let agent = agent.clone();
+            let message = standalone_message.clone();
+            async move {
+                let _fence = fence.lock(&agent).await;
+                lease.append_message(&agent, message).await
+            }
+        });
+        assert!(
+            standalone.as_mut().now_or_never().is_none(),
+            "standalone assistant append must wait for the report's write fence"
+        );
+        lease_impl
+            .append_release
+            .as_ref()
+            .expect("blocking lease release")
+            .notify_one();
+        report_future.await.expect("report receipt reconcile succeeds");
+        standalone.await.expect("standalone append commits after report");
+        let history = lease.load_messages(&agent).await.unwrap();
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0], message);
+        assert_eq!(history[1], standalone_message);
+        assert!(commit.is_committed());
     }
 }

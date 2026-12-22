@@ -1,6 +1,6 @@
-//! `AGT-API-03`, `AGT-API-05`, `PROTO-API-01`: generated identifiers are UUIDv4 with a type
-//! prefix, the root agent ID stays derived from the session ID, and caller-supplied IDs are
-//! preserved verbatim.
+//! `AGT-API-03`, `AGT-API-05`, `PROTO-API-01`: session and turn identifiers are UUIDv4 with a
+//! type prefix, child agent identifiers are readable `agent-<word>-<word>-<word>` IDs, the root
+//! agent ID stays derived from the session ID, and caller-supplied IDs are preserved verbatim.
 
 mod common;
 
@@ -33,6 +33,25 @@ fn assert_generated_id(value: &str, prefix: &str) {
         parsed.hyphenated().to_string(),
         "generated ID '{value}' must use the lowercase hyphenated UUID form"
     );
+}
+
+/// Asserts `value` is a canonical `agent-<word>-<word>-<word>` lowercase word ID.
+fn assert_child_agent_id(value: &str) {
+    let words = value
+        .strip_prefix("agent-")
+        .unwrap_or_else(|| panic!("generated child ID '{value}' must start with 'agent-'"));
+    let words: Vec<&str> = words.split('-').collect();
+    assert_eq!(
+        words.len(),
+        3,
+        "generated child ID '{value}' must have exactly three words"
+    );
+    for word in words {
+        assert!(
+            !word.is_empty() && word.chars().all(|ch| ch.is_ascii_lowercase()),
+            "generated child ID '{value}' must use lowercase word parts"
+        );
+    }
 }
 
 /// `<session_id>.agent-0` must stay inside the shared safe path-character set (`STR-API-03`).
@@ -169,7 +188,7 @@ async fn explicitly_supplied_session_and_turn_ids_are_never_rewritten() {
 }
 
 #[tokio::test]
-async fn subagent_agent_and_turn_ids_are_fresh_uuid_v4_values() {
+async fn subagent_agent_ids_are_fresh_words_and_turns_are_fresh_uuid_v4_values() {
     within(async {
         let config = AgentRuntimeConfig {
             default_provider: "fake".to_string(),
@@ -238,8 +257,8 @@ async fn subagent_agent_and_turn_ids_are_fresh_uuid_v4_values() {
             assert_eq!(outcomes.len(), 2);
             let first = outcomes[0].as_ref().expect("first subagent must succeed");
             let second = outcomes[1].as_ref().expect("second subagent must succeed");
-            assert_generated_id(&first.child_agent_id.0, "agent-");
-            assert_generated_id(&second.child_agent_id.0, "agent-");
+            assert_child_agent_id(&first.child_agent_id.0);
+            assert_child_agent_id(&second.child_agent_id.0);
             assert_ne!(
                 first.child_agent_id, second.child_agent_id,
                 "each subagent must receive a distinct agent ID"
@@ -250,7 +269,7 @@ async fn subagent_agent_and_turn_ids_are_fresh_uuid_v4_values() {
         let mut spawned_ids = Vec::new();
         for _ in 0..2 {
             let event = spawned.recv().await.expect("spawned event");
-            assert_generated_id(&event.payload.child_agent_id.0, "agent-");
+            assert_child_agent_id(&event.payload.child_agent_id.0);
             spawned_ids.push(event.payload.child_agent_id.clone());
         }
         assert_eq!(

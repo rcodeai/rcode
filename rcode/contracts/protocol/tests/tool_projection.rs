@@ -1,0 +1,252 @@
+//! `PROTO-API-04`: provable-safe `bgtask` projection rules for executable raw schemas.
+
+use async_trait::async_trait;
+use rcode_core::{CoreError, CoreResult, Scope};
+use rcode_protocol::{
+    tool_json_schema, ParamType, ParameterSpec, Tool, ToolDefinition, ToolRegistry, WorkspacePolicy,
+};
+use serde_json::{json, Map, Value};
+use std::sync::{Arc, RwLock};
+
+struct SchemaTool {
+    definition: RwLock<ToolDefinition>,
+}
+
+impl SchemaTool {
+    fn new(definition: ToolDefinition) -> Arc<Self> {
+        Arc::new(Self {
+            definition: RwLock::new(definition),
+        })
+    }
+
+    fn set_definition(&self, definition: ToolDefinition) {
+        *self.definition.write().expect("definition lock") = definition;
+    }
+}
+
+#[async_trait]
+impl Tool for SchemaTool {
+    fn definition(&self) -> ToolDefinition {
+        self.definition.read().expect("definition lock").clone()
+    }
+
+    async fn execute(
+        &self,
+        _scope: &Scope,
+        _workspace_policy: &WorkspacePolicy,
+        _args: Map<String, Value>,
+    ) -> CoreResult<String> {
+        Ok(String::new())
+    }
+}
+
+fn definition(raw_json_schema: Value) -> ToolDefinition {
+    ToolDefinition {
+        name: "probe".to_string(),
+        description: "projection probe".to_string(),
+        parameters: vec![ParameterSpec {
+            name: "path".to_string(),
+            description: "File path".to_string(),
+            param_type: ParamType::String,
+            required: true,
+            default: None,
+        }],
+        raw_json_schema: Some(raw_json_schema),
+    }
+}
+
+fn base_raw_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {"path": {"type": "string"}},
+        "required": ["path"],
+    })
+}
+
+fn error_message(result: CoreResult<()>) -> String {
+    match result {
+        Err(CoreError::External { message, .. }) => message,
+        other => panic!("expected CoreError::External, got {other:?}"),
+    }
+}
+
+fn assert_rejected_keyword(raw_json_schema: Value, keyword: &str, path: &str) {
+    let registry = ToolRegistry::new();
+    let message = error_message(registry.register(SchemaTool::new(definition(raw_json_schema))));
+    assert!(
+        message.contains(keyword),
+        "diagnostic must name keyword {keyword:?}: {message}"
+    );
+    assert!(
+        message.contains(path),
+        "diagnostic must name location {path:?}: {message}"
+    );
+    assert!(registry.list().is_empty());
+    assert!(registry.definitions(None).is_empty());
+    assert!(!registry.is_registered("probe"));
+}
+
+#[test]
+fn safe_property_constraints_and_local_references_register() {
+    let raw = json!({
+        "type": "object",
+        "$defs": {
+            "filePath": {"type": "string", "minLength": 1}
+        },
+        "properties": {
+            "path": {"type": "string", "$ref": "#/$defs/filePath"}
+        },
+        "required": ["path"],
+        "additionalProperties": false,
+        "propertyNames": {"type": "string", "minLength": 1}
+    });
+    let tool_definition = definition(raw.clone());
+    let registry = ToolRegistry::new();
+    let tool = SchemaTool::new(tool_definition.clone());
+    registry.register(tool).expect("safe raw schema registers");
+    assert_eq!(registry.definitions(None), vec![tool_definition.clone()]);
+
+    let projected = tool_json_schema(&tool_definition);
+    assert_eq!(projected["$defs"], raw["$defs"]);
+    assert_eq!(projected["properties"]["path"], raw["properties"]["path"]);
+    assert_eq!(projected["additionalProperties"], json!(false));
+    assert_eq!(projected["propertyNames"], raw["propertyNames"]);
+    assert_eq!(projected["required"], json!(["path"]));
+    assert!(projected["properties"]["bgtask"].is_object());
+}
+
+#[test]
+fn max_properties_and_property_names_reject_unsafe_roots() {
+    let mut max_properties = base_raw_schema();
+    max_properties["maxProperties"] = json!(1);
+    assert_rejected_keyword(max_properties, "maxProperties", "/maxProperties");
+
+    let mut restricted_names = base_raw_schema();
+    restricted_names["propertyNames"] = json!({"enum": ["path"]});
+    assert_rejected_keyword(
+        restricted_names,
+        "propertyNames",
+        "/propertyNames",
+    );
+
+    let mut safe_names = base_raw_schema();
+    safe_names["propertyNames"] = json!({"type": "string", "minLength": 1});
+    let registry = ToolRegistry::new();
+    registry
+        .register(SchemaTool::new(definition(safe_names)))
+        .expect("propertyNames accepting bgtask is safe");
+}
+
+#[test]
+fn combinators_are_proven_safe_or_rejected_with_keyword_and_path() {
+    let mut safe_all_of = base_raw_schema();
+    safe_all_of["allOf"] = json!([
+        {"properties": {"path": {"minLength": 1}}},
+        {"required": ["path"]}
+    ]);
+    ToolRegistry::new()
+        .register(SchemaTool::new(definition(safe_all_of)))
+        .expect("safe allOf property constraints remain registrable");
+
+    let mut unsafe_all_of = base_raw_schema();
+    unsafe_all_of["allOf"] = json!([{"maxProperties": 1}]);
+    assert_rejected_keyword(
+        unsafe_all_of,
+        "maxProperties",
+        "/allOf/0/maxProperties",
+    );
+
+    let mut unsafe_any_of = base_raw_schema();
+    unsafe_any_of["anyOf"] = json!([
+        {"properties": {"path": {"type": "string"}}},
+        {"additionalProperties": false}
+    ]);
+    assert_rejected_keyword(
+        unsafe_any_of,
+        "additionalProperties",
+        "/anyOf/1/additionalProperties",
+    );
+
+    let mut one_of = base_raw_schema();
+    one_of["oneOf"] = json!([{"required": ["path"]}]);
+    assert_rejected_keyword(one_of, "oneOf", "/oneOf");
+
+    let mut negated = base_raw_schema();
+    negated["not"] = json!({"properties": {"path": {"type": "integer"}}});
+    assert_rejected_keyword(negated, "not", "/not");
+
+    let mut conditional = base_raw_schema();
+    conditional["if"] = json!({"required": ["path"]});
+    conditional["then"] = json!({"maxProperties": 1});
+    assert_rejected_keyword(conditional, "if", "/if");
+
+    let mut dependent = base_raw_schema();
+    dependent["dependentSchemas"] = json!({
+        "path": {"maxProperties": 1}
+    });
+    assert_rejected_keyword(
+        dependent,
+        "maxProperties",
+        "/dependentSchemas/path/maxProperties",
+    );
+}
+
+#[test]
+fn reserved_bgtask_fields_in_root_applicable_schemas_are_rejected() {
+    let mut nested_properties = base_raw_schema();
+    nested_properties["allOf"] = json!([
+        {"properties": {"bgtask": {"type": "object"}}}
+    ]);
+    assert_rejected_keyword(
+        nested_properties,
+        "properties",
+        "/allOf/0/properties/bgtask",
+    );
+
+    let mut dependent_required = base_raw_schema();
+    dependent_required["dependentRequired"] = json!({"bgtask": ["path"]});
+    assert_rejected_keyword(
+        dependent_required,
+        "dependentRequired",
+        "/dependentRequired/bgtask",
+    );
+
+    let mut dependent_schemas = base_raw_schema();
+    dependent_schemas["dependentSchemas"] = json!({"bgtask": {}});
+    assert_rejected_keyword(
+        dependent_schemas,
+        "dependentSchemas",
+        "/dependentSchemas/bgtask",
+    );
+
+    let mut pattern_properties = base_raw_schema();
+    pattern_properties["patternProperties"] = json!({
+        "^bgtask$": {"type": "object"}
+    });
+    assert_rejected_keyword(
+        pattern_properties,
+        "patternProperties",
+        "/patternProperties",
+    );
+}
+
+#[test]
+fn dynamic_definitions_with_unsafe_projection_are_omitted() {
+    let registry = ToolRegistry::new();
+    let tool = SchemaTool::new(definition(base_raw_schema()));
+    registry.register(tool.clone()).expect("register safe definition");
+    assert!(registry.get("probe").is_some());
+
+    let mut unsafe_definition = base_raw_schema();
+    unsafe_definition["maxProperties"] = json!(1);
+    tool.set_definition(definition(unsafe_definition));
+    assert!(registry.get("probe").is_none());
+    assert!(registry.get_with_definition("probe").is_none());
+    assert!(registry.list().is_empty());
+    assert!(registry.definitions(None).is_empty());
+    assert!(registry.is_registered("probe"));
+
+    tool.set_definition(definition(base_raw_schema()));
+    assert!(registry.get("probe").is_some());
+    assert_eq!(registry.definitions(None).len(), 1);
+}

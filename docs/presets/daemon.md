@@ -152,9 +152,9 @@ Read methods return their listed result shape directly. Business actions return 
 | `session.list` | None; use `{}` or omit `params`. | Existing `SessionMeta` array: active sessions from the controller, or stored sessions from the store when the controller is absent. Recorded directories are included when present. |
 | `session.stored.list` | Strict `{}`. | Array of `{ session_id: string, title: string | null }` safe projections. |
 | `session.subagents.list` | Required `session_id` (string); strict parameter object. | `SubagentSummary[]` for the current live session, including nested children. Each summary has `child_agent_id`, `parent_agent_id`, `context_mode`, `running`, and optional `role`, `title`, `task_summary`, `created_at`, `resumed_at`, `failed`, `retryable`; absent optional fields are omitted. |
-| `session.subagents.view` | Required `session_id` and `child_agent_id` (strings); strict parameter object. | Display-only `SubagentView` `{ summary, messages, live, metrics, truncated }` for that child in the current live session, including inherited context and in-flight output. Tool messages and live tool activities may carry optional typed `presentation` snapshots with `preview` and `result_markdown`; absent fields are omitted. |
-| `session.tools.list` | Strict parameters: required `session_id` (string), optional `cursor` (string), and optional `limit` (integer, default `50`, range `1..=100`). | Private `ToolPresentationPage` `{ items, next_cursor }` of ordered root tool-invocation summaries for the current live session, including in-flight work and settled history; summaries omit `content`, `preview`, and `result_markdown`, and `next_cursor` is `null` when no more rows exist. |
-| `session.tools.view` | Strict parameters: required `session_id` and `execution_id` (strings), optional `offset` (UTF-8 byte offset, default `0`), and optional `limit` (UTF-8 bytes, default `16384`, range `1..=16384`). | Private `ToolPresentationDetail` `{ presentation, next_offset }`: the snapshot with the requested `content` slice and current or final display fields (`preview`, `result_markdown`); `content` is omitted when absent or for a `reference` unless it is a confirmed failure, which exposes its full stored error through `content` paging; `result_markdown` is omitted for `reference`, and `next_offset` is `null` when complete. |
+| `session.subagents.view` | Required `session_id` and `child_agent_id` (strings); strict parameter object. | Display-only `SubagentView` `{ summary, messages, live, metrics, truncated }` for that child in the current live session, including inherited context and in-flight output. Tool messages, live tool activities, and terminal background reports may carry optional typed `presentation` snapshots with `preview` and `result_markdown`; absent fields are omitted. |
+| `session.tools.list` | Strict parameters: required `session_id` (string), optional `cursor` (string), and optional `limit` (integer, default `50`, range `1..=100`). | Private `ToolPresentationPage` `{ items, next_cursor }` of ordered root tool-invocation summaries for the current live session, including in-flight work, settled history, background acknowledgements, and independent terminal reports; summaries omit `content`, `preview`, and `result_markdown`, and `next_cursor` is `null` when no more rows exist. |
+| `session.tools.view` | Strict parameters: required `session_id` and `execution_id` (strings), optional `offset` (UTF-8 byte offset, default `0`), and optional `limit` (UTF-8 bytes, default `16384`, range `1..=16384`). | Private `ToolPresentationDetail` `{ presentation, next_offset }`: the snapshot with the requested `content` slice and current or final display fields (`preview`, `result_markdown`); `content` is omitted when absent, for a `backgrounded` acknowledgement, or for a `reference` unless it is a confirmed failure, which exposes its full stored error through `content` paging; `result_markdown` is omitted for `reference`, and `next_offset` is `null` when complete. |
 | `session.attach` | Required `session_id` (string). | `OperationResult<{ session_id: string, title: string | null }>` for the attached session. |
 | `session.close` | Required `session_id` (string); optional `reason` (string). | `OperationResult<{ closed: boolean }>`; closes live session state only and does not delete stored data. |
 | `session.delete` | Required `session_id` (string) and `confirm: true` (JSON boolean). | `OperationResult<{ session_id, status: "deleted" \| "not_found" \| "closed_but_not_deleted", was_live: boolean }>`; deletion is a separate confirmed action from close. |
@@ -312,7 +312,9 @@ The view returns a display-only `SubagentView` as a direct read result (not an `
 
 `summary` always has `child_agent_id`, `parent_agent_id`, `context_mode` (`isolated`, `forked_snapshot`, or `shared_workspace`), and `running`. Optional `role`, `title`, `task_summary`, `created_at`, `resumed_at`, `failed`, and `retryable` are omitted when absent. List and view expose the same summary fields.
 
-A `SubagentMessage` has `role` and `content`, with optional `tool_call_names` (omitted when empty), `thinking` (`{ turn_id, text }`), `anchor` (validated `TurnDisplayAnchor`), and `presentation`. `presentation` appears only on tool messages and is omitted when absent. Tool arguments, timestamps, and arbitrary metadata are excluded.
+A `SubagentMessage` has `role` and `content`, with optional `tool_call_names` (omitted when empty), `thinking` (`{ turn_id, text }`), `anchor` (validated `TurnDisplayAnchor`), and `presentation`. `presentation` appears on tool messages and terminal background reports and is omitted when absent. Tool arguments, timestamps, and arbitrary metadata are excluded.
+
+A child's terminal background report appears as its own message row with a presentation; the original invocation row remains a `backgrounded` acknowledgement. Private report provenance is excluded from returned child data and size accounting.
 
 Live `SubagentActivity` entries are `{"kind": ..., "data": ...}`. `message` carries a `SubagentMessage`; `thinking`, `answer`, and `error` carry a string. The three tool kinds carry these objects:
 
@@ -320,7 +322,7 @@ Live `SubagentActivity` entries are `{"kind": ..., "data": ...}`. `message` carr
 - `tool_chunk`: `{ call_id, stream, text, presentation? }`.
 - `tool_completed`: `{ call_id, name, is_error, content, truncated, duration_ms, delegated, presentation? }`.
 
-Only the three tool kinds may carry `presentation`, omitted when absent. A presentation on a child tool message or live activity uses the same `ToolPresentation` shape as root data, including optional live `preview` and final `result_markdown`. Reference presentations omit `content` and `result_markdown`, retaining typed links and any current preview.
+Among live tool activity variants, only the three tool kinds carry top-level `presentation`, omitted when absent; a `message` entry may still carry a presentation inside its `SubagentMessage`. A presentation on a child tool message or live activity uses the same `ToolPresentation` shape as root data, including optional live `preview` and final `result_markdown`. Reference presentations omit `content` and `result_markdown`, retaining typed links and any current preview.
 
 `session.subagents.view` refreshes retained live tool presentations from the exact authoritative invocation before returning, without regressing revisions. Only a uniquely bound running direct child supplies current activity; nested history is never traversed, and a resumed generation is distinct from its predecessor.
 
@@ -345,7 +347,7 @@ Any peer accepted by the daemon can call these methods and read this user-visibl
 
 `session.tools.list` and `session.tools.view` are private, read-only methods for the exact live session and return direct read results (not `OperationResult`s) (`PROTO-API-13`, `DMN-API-06`). The CLI-local `/tools` command is not a shared daemon command; use these methods for remote reads.
 
-The list returns ordered root tool-invocation summaries from live state plus settled history; the view returns one bounded detail. Both recheck the same live session incarnation before delivery.
+The list returns ordered root tool-invocation summaries from live state plus settled history, including background acknowledgements and independent terminal reports as separate rows; the view returns one bounded detail. Both recheck the same live session incarnation before delivery.
 
 Unknown fields, wrong types, or an out-of-range `limit` are rejected as invalid parameters. Any of these fails closed with a fixed RPC error:
 
@@ -364,6 +366,8 @@ List summaries omit `content`, `preview`, and `result_markdown`; `next_cursor` i
 
 Detail reads return only the requested UTF-8 byte range in `presentation.content`, with `next_offset` when more content remains (`null` when complete). They also expose the same live or final display fields as events: a running invocation may carry `preview`, and a confirmed finalized invocation may carry `result_markdown` (at most 64 KiB including its explicit `[truncated]` omission marker).
 
+A `backgrounded` acknowledgement exposes no canonical content or `result_markdown`. A terminal report uses its own stable execution identity, carries the true result content, and follows the same verified result-callback rules as other snapshots; unknown outcomes and invalid provenance produce no frame.
+
 A `reference` presentation omits canonical bridge body content and `result_markdown`; its typed `child_agent_id` is resolved only through `session.subagents.view`. A live reference may still supply its current `preview`. A confirmed failed reference exposes its full stored error through the existing `content` paging contract, even if it failed before establishing a child link.
 
 Historical tool messages without valid presentation metadata use the generic `collapsible` projection with a stable session-local `legacy-…` execution ID; result text is never parsed to infer a name, status, or reference.
@@ -372,13 +376,13 @@ Confirmed failures with a matching error result show a bounded, terminal-safe si
 
 Tool presentation updates are published on three session-scoped topics: `tool.presentation.started`, `tool.presentation.updated`, and `tool.presentation.completed`. A notification's `params` is the `ToolPresentation` object itself (no wrapper).
 
-Only snapshots verified as current root-agent invocations are forwarded: `is_root` is `true`, `parent_execution_id` is absent, `execution_id` is nonempty, the agent is the session's root agent, and the event is published under the live root-turn scope. Child presentations stay with `session.subagents.view`.
+Only snapshots verified as current root-agent invocations are forwarded: `is_root` is `true`, `parent_execution_id` is absent, `execution_id` is nonempty, the agent is the session's root agent, and the event is published under the live root-turn scope. This includes a root task's `backgrounded` acknowledgement and its independent terminal report. Child acknowledgements and reports stay with `session.subagents.view`.
 
 These topics require explicit `events.subscribe` with a live-session selector and follow the same incarnation, lineage, cutoff, unsubscribe, bounded best-effort delivery, and no-replay rules as other session events. They are never globally subscribable.
 
 A `ToolPresentation` has `session_id`, `agent_id`, `turn_id`, `execution_id`, `call_id`, `name`, `title`, `summary`, `is_root`, `truncated`, `revision`, `mode`, `status`, and `references`. Optional `parent_execution_id`, `content`, `duration_ms`, `preview`, `result_markdown`, and live-only `turn_interval` are omitted when absent.
 
-`mode` is `inline`, `collapsible`, `stream`, or `reference`; `status` is `running`, `succeeded`, `failed`, `cancelled`, or `outcome_unknown`; each reference is `{"kind":"subagent","child_agent_id":"..."}`.
+`mode` is `inline`, `collapsible`, `stream`, or `reference`; `status` is `running`, `succeeded`, `failed`, `cancelled`, `outcome_unknown`, or `backgrounded`; each reference is `{"kind":"subagent","child_agent_id":"..."}`. A `backgrounded` acknowledgement settles a transferred invocation without final content or callback.
 
 `preview` is a live-only provider display object `{ "title": string, "message": string, "max_lines": integer, "kind": "status" | "thinking" | "answer" | "tool" }`. `max_lines` is 1–32 visual rows, and the title prefix plus message tail stay within 4096 UTF-8 bytes. Revisions replace prior previews; unchanged or sealed updates are suppressed, and terminal snapshots omit `preview`.
 
@@ -386,7 +390,7 @@ A `ToolPresentation` has `session_id`, `agent_id`, `turn_id`, `execution_id`, `c
 
 Revisions increase within one execution; merge by session and execution identity, ignore stale or duplicate revisions, never concatenate replacement snapshots, and treat a terminal snapshot as sealed.
 
-Missing started notifications are valid, so call `session.tools.list` or `session.tools.view` to recover after connect, reconnect, or dropped updates. `outcome_unknown` is display-only terminal settlement for interrupted work whose outcome was not observed; it does not create a raw tool completion event or metric.
+Missing started notifications are valid, so call `session.tools.list` or `session.tools.view` to recover after connect, reconnect, or dropped updates. `outcome_unknown` is display-only terminal settlement for interrupted work whose outcome was not observed; it does not create a raw tool completion event or metric. `backgrounded` and terminal report snapshots are terminal and may arrive as `tool.presentation.completed` without a started update.
 
 `turn_interval` is live-only: it appears only on the last ordered execution of a fully settled managed batch and carries that batch's frozen `TurnInterval` (`record_id`, zero-based `index`, optional last `tool_execution_id`, `duration_ms`, `completed_at_ms`, and exclusive `totals`).
 
@@ -426,6 +430,8 @@ Subscribe with a live-session selector for the presentation topics you need. The
 **Rendering tool presentations in clients**
 
 Daemon clients receive display-only presentation data and must render it using the shared `PROTO-API-13` rules at their own width. Clients never substitute canonical `content` for an absent callback result and never parse tool names or result text to infer identity, status, or references.
+
+Clients render a `backgrounded` acknowledgement once without final result. A terminal background report renders separately as its own tool block using the same preview, frame, visibility, and sanitization rules; replay does not also emit a system notice for the report.
 
 Preview rendering uses distinct colors for the single-line title and message. Prioritize the title, truncating only its end with an ellipsis if necessary. Wrap the message and keep the latest visual rows within `max_lines` (1–32), marking a clipped beginning with an ellipsis.
 
@@ -616,6 +622,8 @@ Estimated rate, duration, and missing-data behavior follow the selected interval
 #### Turn injection
 
 `turn.injection.targets` reads live open injection targets for one explicit `session_id`; it never attaches a session. All other injection methods address an exact flat target: `{ "session_id": ..., "agent_id": ..., "execution_id": ... }`. Strict parameter objects reject missing or unknown fields, including any caller-supplied `source_id` or operation identity. All accepted streams have identical access and semantics, with no transport-specific privileges or ACL.
+
+Background task reports are not pending injections: they are durable owner-context records, are never returned or removed by `turn.injection.*`, and can deliver without a live execution.
 
 Every root or child execution owns a fresh target, including retries and resumes. `InjectionTarget` has `session_id`, `agent_id`, and opaque `execution_id`. `InjectionRole` is `"user"` or `"system"`. `InjectionRequest` has nonblank `content`, `role`, and optional `timeout_ms`; omitted or `null` adds no deadline, and `0` interrupts immediately. `PendingInjection` reports runtime-issued `id`, execution-local `sequence`, `role`, `content`, `timeout_ms` (number or `null`), `created_at_ms` (Unix milliseconds), and trusted `source_id`.
 
@@ -1028,7 +1036,7 @@ A direct result, command output, error, receipt, or another event never fabricat
 | `turn.chunk` | `{ session_id, agent_id, turn_id, delta, llm_call_id? }`; `llm_call_id` is a JSON integer when present. |
 | `turn.call.completed` | `{ session_id, agent_id, turn_id, llm_call_id }` for an accepted real completion with a call ID; no message or usage data. |
 | `tool.event` | `{ topic, payload }` for an actual `tool.call.started` or `tool.call.completed` event. |
-| `tool.presentation.started`, `tool.presentation.updated`, `tool.presentation.completed` | The `ToolPresentation` object itself (no wrapper) for a verified current root-agent snapshot; optional fields are omitted when absent; session-scoped only. |
+| `tool.presentation.started`, `tool.presentation.updated`, `tool.presentation.completed` | The `ToolPresentation` object itself (no wrapper) for a verified current root-agent snapshot, including a root task's `backgrounded` acknowledgement and independent terminal report; optional fields are omitted when absent; session-scoped only. |
 | `subagent.event` | `{ topic, payload }` for an actual `agent.subagent.spawned` or `agent.subagent.completed` event. |
 | `status.updated` | Actual `{ session_id: string \| null, key: string \| null }` status event; scoped and global selectors receive only their respective scope. |
 | `frontend.presentation` | Exactly `{ session_id, presentation: { target: "message" \| "popup", template, quote_blocks? }, content }`; `quote_blocks` defaults to false and is omitted when false. Session-scoped only; `content` is the plain-text fallback from the presentation. |

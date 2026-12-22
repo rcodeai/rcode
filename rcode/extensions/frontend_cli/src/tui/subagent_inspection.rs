@@ -413,11 +413,13 @@ fn valid_presentation(presentation: Option<&ToolPresentation>) -> Option<&ToolPr
 }
 
 fn inspected_dialog(message: &rcode_protocol::SubagentMessage) -> rcode_protocol::DialogMessage {
-    if message.role == rcode_protocol::Role::Tool
-        && valid_presentation(message.presentation.as_ref()).is_some()
+    if matches!(
+        message.role,
+        rcode_protocol::Role::Tool | rcode_protocol::Role::System
+    ) && valid_presentation(message.presentation.as_ref()).is_some()
     {
         return rcode_protocol::DialogMessage {
-            role: rcode_protocol::Role::Tool,
+            role: message.role,
             content: String::new(),
             tool_calls: Vec::new(),
             tool_call_id: None,
@@ -480,14 +482,18 @@ fn append_inspected_message(
     session_id: &SessionId,
     anchor: Option<TurnDisplayAnchor>,
 ) {
-    if message.role == rcode_protocol::Role::Tool {
+    if matches!(
+        message.role,
+        rcode_protocol::Role::Tool | rcode_protocol::Role::System
+    ) {
         match message.presentation.as_ref() {
             Some(presentation) => {
                 if let Some(presentation) = valid_presentation(Some(presentation)) {
                     append_inspected_tool_presentation(transcript, presentation, false);
                 }
+                return;
             }
-            None => {
+            None if message.role == rcode_protocol::Role::Tool => {
                 if let Some(presentation) =
                     ToolPresentation::history(session_id, std::slice::from_ref(dialog))
                         .into_iter()
@@ -495,9 +501,10 @@ fn append_inspected_message(
                 {
                     append_inspected_tool_presentation(transcript, &presentation, false);
                 }
+                return;
             }
+            None => {}
         }
-        return;
     }
     append_dialog_message(
         &mut transcript.lines,

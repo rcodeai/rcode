@@ -129,7 +129,7 @@ Native provider continuation is separate from thinking display: `show_thinking` 
 
 When a supported adapter returns native payload, it remains attached to the assistant message in history, checkpoints, and completed-response events, and may contain sensitive provider-returned data.
 
-It follows existing history and checkpoint retention behavior. `LLM_BEFORE_REQUEST` receives message copies without `provider_continuation`, and `LLM_AFTER_RESPONSE` does not receive the native envelope.
+It follows existing history and checkpoint persistence behavior. `LLM_BEFORE_REQUEST` receives message copies without `provider_continuation`, and `LLM_AFTER_RESPONSE` does not receive the native envelope.
 
 ### `/thinking` command
 
@@ -145,6 +145,8 @@ Rejected reloads and reloads that apply no new effective version (an `Unchanged`
 
 Tool activity in the focused session is rendered from display-only `ToolPresentation` snapshots (`PROTO-API-13`), both while a turn runs and when a stored session is reopened (`CLI-API-10`).
 
+Background tool calls produce two independent presentations. The original invocation row settles as a terminal `backgrounded` acknowledgement with no final result or callback. Its terminal report renders once as a separate tool block with its own execution identity, original call, true result, and callback frame; replay does not add a duplicate `[system]` row.
+
 Each invocation has a stable `execution_id`; updates replace its single TUI row or block in place by increasing `revision`, and a terminal snapshot seals it. Presentation state is display-only: it never changes tool execution, model-facing results, hooks, or feedback ownership.
 
 Raw canonical tool output is never inserted into the transcript by a presentation mode. It remains available only through explicit inspection: `/tools <execution_id>` in the CLI or `session.tools.view` on the daemon. Visible content comes from a live provider preview and an optional final Markdown frame.
@@ -158,17 +160,17 @@ Raw canonical tool output is never inserted into the transcript by a presentatio
 | `stream` | Intended for live updates. A provider-pushed preview (bounded to 4096 UTF-8 bytes) replaces prior preview content while running; the final result is optional Markdown below the tool. |
 | `reference` | Links to typed child detail without repeating any bridge body. Child references resolve only through `/subagent` or daemon `session.subagents.view`; missing detail remains explicitly unavailable. A running reference may carry a live child preview. A failed reference still shows its bounded failure reason even when no child link was established. |
 
-Statuses are `running`, `succeeded`, `failed`, `cancelled`, and `outcome_unknown`. `outcome_unknown` is a display-only terminal state for interrupted work whose outcome was not observed; it does not fabricate a raw completion event or metric.
+Statuses are `running`, `succeeded`, `failed`, `cancelled`, `outcome_unknown`, and `backgrounded`. `outcome_unknown` is a display-only terminal state for interrupted work whose outcome was not observed; it does not fabricate a raw completion event or metric. `backgrounded` is the terminal acknowledgement for an invocation transferred to background execution.
 
 Confirmed failures with a matching error result show a bounded, terminal-safe single-line reason in the summary in every mode, including `reference` and failed references that never established a child link. It appears once in the terminal header or Plain summary even when previews are collapsed or the start was missed; cancellation, unknown outcomes, and missing results do not invent reasons. The full stored error remains in explicit detail and is not duplicated in notifications.
 
 `truncated` marks a bounded canonical detail. The TUI renders a known tool duration as seconds with three decimals and a ` s` suffix; elapsed time is subdued. In TUI headers, visible live `running` executions show a one-cell Braille spinner at 100 ms intervals. The animation timer advances only while at least one running marker is visible; replay and terminal rows are static.
 
-Status markers are `✓` (succeeded), `✗` (failed), `⊘` (cancelled), and `?` (`outcome_unknown`); non-success statuses retain explicit text.
+Status markers are `✓` (succeeded), `✗` (failed), `⊘` (cancelled), `↪` (`backgrounded`), and `?` (`outcome_unknown`); non-success statuses retain explicit text.
 
 Each header shows the distinct nonblank presentation title immediately after the marker, then the actual tool name separated by ` · `; identical names appear once, and a blank title falls back to the tool name alone.
 
-The marker, bold title and tool name, and bold status use state colors: accent for running, green for success, red for failure, gray for cancellation, and yellow for unknown. Summaries stay neutral and elapsed time subdued.
+The marker, bold title and tool name, and bold status use state colors: accent for running, blue for `backgrounded`, green for success, red for failure, gray for cancellation, and yellow for unknown. Summaries stay neutral and elapsed time subdued.
 
 Spinner frames are local paint only and do not change transcript identity, wrapping, history, Plain output, or daemon events.
 
@@ -210,11 +212,13 @@ A tool's optional stable `display_id` and final display eligibility are recorded
 
 A valid unknown outcome suppresses only its own frame. Saved extra is never passed without a matching stable provider ID; unverifiable or mismatched frames are omitted, and malformed private fields must not disable reference redaction. Missing or ambiguous provenance, unavailable providers, and empty returns produce no frame.
 
+A terminal background report uses the same verified provider callback rules with the original call's true result and accepted extra. Its presentation identity is independent of the acknowledgement row; unknown outcomes and invalid provenance produce no frame, and private task provenance is not exposed.
+
 A stored tool message without valid presentation metadata uses the generic `collapsible` projection in message order with a stable session-local `legacy-…` execution ID; result text is never parsed to infer a name, status, or reference.
 
 Only the focused session's root execution text, thinking, and root tool presentations enter the main transcript. Child chunks, child tool rows, and child answer bodies are never appended to the parent; inspect a child separately with `/subagent`.
 
-A child view renders its own tool presentations from typed child metadata and keeps nested `reference` links for explicit follow-up without bridge text. It uses the same preview and Markdown frame rules, refreshed from the latest authoritative invocation without regressing revisions.
+A child view renders its own tool presentations from typed child metadata and keeps nested `reference` links for explicit follow-up without bridge text. It uses the same preview and Markdown frame rules, refreshed from the latest authoritative invocation without regressing revisions. It also includes the child's own terminal background reports as independent presentation rows.
 
 Plain prints at most one start and one terminal summary per execution; failed calls show the confirmed failure reason once in that summary, while failed `collapsible` bodies require explicit inspection. Live and replayed transcripts use the same projection, ordering, and spacing, with no replay of live previews.
 
@@ -226,7 +230,7 @@ When references exist, `Tab`/`Shift+Tab` selects a child and `Enter` follows it;
 
 These actions stay local, never submit input or change focus, and never infer tool policy from a tool name.
 
-`/tools` lists the focused session's root tool executions in invocation order, including current live work and settled history; `/tools <execution_id>` shows one private detail, including its canonical `content` body when present and the full stored error for a confirmed failure.
+`/tools` lists the focused session's root tool executions in invocation order, including current live work, settled history, and independent terminal background reports; `/tools <execution_id>` shows one private detail, including its canonical `content` body when present and the full stored error for a confirmed failure.
 
 Both are CLI-local reads available while the session is busy, do not attach a session or change focus, and are not written to the conversation, model input, or input history. Reference detail points to child inspection (`/subagent <child_agent_id>`) and never exposes canonical bridge body content; a failed reference still exposes its stored error.
 

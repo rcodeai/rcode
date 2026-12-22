@@ -55,6 +55,173 @@ pub struct ToolDefinition {
     pub raw_json_schema: Option<Value>,
 }
 
+/// Reserved optional framework argument accepted by every exposed tool.
+///
+/// Spec: PROTO-API-04
+pub const BACKGROUND_TASK_ARGUMENT: &str = "bgtask";
+
+/// JSON Schema for the reserved optional `bgtask` object argument.
+///
+/// Spec: PROTO-API-04
+pub fn background_task_schema() -> Value {
+    serde_json::json!({
+        "type": "object",
+        "properties": {
+            "description": {"type": "string", "minLength": 1, "pattern": "\\S"},
+            "id": {"type": "string", "minLength": 1, "pattern": "\\S"},
+            "mode": {
+                "type": "string",
+                "enum": ["auto", "foreground", "background"],
+                "default": "auto",
+            },
+            "policy": {
+                "type": "string",
+                "enum": ["always", "on_failure", "never"],
+                "default": "always",
+            },
+        },
+        "required": ["description"],
+        "additionalProperties": false,
+    })
+}
+
+/// Projects the reserved optional `bgtask` argument onto a JSON Schema object.
+///
+/// The input schema is cloned and every non-framework constraint is preserved; the optional
+/// `bgtask` property is added to the root object's `properties`.
+///
+/// Spec: PROTO-API-04
+pub fn project_background_task_schema(schema: &Value) -> Value {
+    let mut projected = schema.clone();
+    let Some(root) = projected.as_object_mut() else {
+        return projected;
+    };
+    if !matches!(root.get("properties"), Some(Value::Object(_))) {
+        root.insert(
+            "properties".to_string(),
+            Value::Object(serde_json::Map::new()),
+        );
+    }
+    if let Some(Value::Object(properties)) = root.get_mut("properties") {
+        properties.insert(BACKGROUND_TASK_ARGUMENT.to_string(), background_task_schema());
+    }
+    projected
+}
+
+fn generated_tool_schema(definition: &ToolDefinition) -> Value {
+    let mut properties = serde_json::Map::with_capacity(definition.parameters.len());
+    let mut required = Vec::new();
+    for parameter in &definition.parameters {
+        let mut property = serde_json::Map::with_capacity(4);
+        property.insert(
+            "type".to_string(),
+            Value::String(parameter_type_name(&parameter.param_type).to_string()),
+        );
+        property.insert(
+            "description".to_string(),
+            Value::String(parameter.description.clone()),
+        );
+        if let Some(default) = &parameter.default {
+            property.insert("default".to_string(), default.clone());
+        }
+        properties.insert(parameter.name.clone(), Value::Object(property));
+        if parameter.required {
+            required.push(Value::String(parameter.name.clone()));
+        }
+    }
+    let mut schema = serde_json::Map::with_capacity(3);
+    schema.insert("type".to_string(), Value::String("object".to_string()));
+    schema.insert("properties".to_string(), Value::Object(properties));
+    if !required.is_empty() {
+        schema.insert("required".to_string(), Value::Array(required));
+    }
+    Value::Object(schema)
+}
+
+fn parameter_type_name(param_type: &ParamType) -> &'static str {
+    match param_type {
+        ParamType::String => "string",
+        ParamType::Integer => "integer",
+        ParamType::Number => "number",
+        ParamType::Boolean => "boolean",
+        ParamType::Array => "array",
+        ParamType::Object => "object",
+    }
+}
+
+/// Builds the provider-facing JSON Schema for one tool definition.
+///
+/// Both the generated `ParameterSpec` schema and a `raw_json_schema` override are projected with
+/// the reserved optional `bgtask` argument while preserving all non-framework constraints.
+///
+/// Spec: PROTO-API-04, LLM-API-03
+pub fn tool_json_schema(definition: &ToolDefinition) -> Value {
+    let schema = match &definition.raw_json_schema {
+        Some(raw) => raw.clone(),
+        None => generated_tool_schema(definition),
+    };
+    project_background_task_schema(&schema)
+}
+
+fn declares_reserved_argument(definition: &ToolDefinition) -> bool {
+    if definition
+        .parameters
+        .iter()
+        .any(|parameter| parameter.name == BACKGROUND_TASK_ARGUMENT)
+    {
+        return true;
+    }
+    let Some(schema) = &definition.raw_json_schema else {
+        return false;
+    };
+    let Some(root) = schema.as_object() else {
+        return false;
+    };
+    root.get("properties")
+        .and_then(Value::as_object)
+        .is_some_and(|properties| properties.contains_key(BACKGROUND_TASK_ARGUMENT))
+        || root
+            .get("required")
+            .and_then(Value::as_array)
+            .is_some_and(|required| {
+                required
+                    .iter()
+                    .any(|name| name.as_str() == Some(BACKGROUND_TASK_ARGUMENT))
+            })
+}
+
+enum ExecutableDefinitionError {
+    Invalid,
+    UnsafeProjection(validation::UnsafeBgtaskProjection),
+}
+
+impl ExecutableDefinitionError {
+    fn into_core_error(self) -> CoreError {
+        match self {
+            Self::Invalid => invalid_tool_definition_error(),
+            Self::UnsafeProjection(unsafe_projection) => reservation_error(format!(
+                "invalid tool definition: unsafe bgtask projection: keyword '{}' at {}",
+                unsafe_projection.keyword(),
+                unsafe_projection.path()
+            )),
+        }
+    }
+}
+
+fn validate_executable_definition(
+    definition: &ToolDefinition,
+) -> Result<(), ExecutableDefinitionError> {
+    if definition.validate().is_err() || declares_reserved_argument(definition) {
+        return Err(ExecutableDefinitionError::Invalid);
+    }
+    validation::validate_bgtask_projection(definition)
+        .map_err(ExecutableDefinitionError::UnsafeProjection)
+}
+
+fn valid_executable_definition(definition: &ToolDefinition) -> bool {
+    validate_executable_definition(definition).is_ok()
+}
+
 /// Executable tool implementation registered by official or user extensions.
 ///
 /// Spec: PROTO-API-04
@@ -127,7 +294,7 @@ pub trait Tool: Send + Sync {
 
 fn current_valid_definition(name: &str, tool: &dyn Tool) -> Option<ToolDefinition> {
     let definition = tool.definition();
-    if definition.name != name || definition.validate().is_err() {
+    if definition.name != name || !valid_executable_definition(&definition) {
         return None;
     }
     Some(definition)
@@ -236,9 +403,8 @@ impl ToolRegistry {
     pub fn register(&self, tool: Arc<dyn Tool>) -> CoreResult<()> {
         let name = {
             let definition = tool.definition();
-            definition
-                .validate()
-                .map_err(|_| invalid_tool_definition_error())?;
+            validate_executable_definition(&definition)
+                .map_err(ExecutableDefinitionError::into_core_error)?;
             definition.name
         };
         let mut state = self.write();
@@ -271,9 +437,8 @@ impl ToolRegistry {
         }
         let definition_name = {
             let definition = tool.definition();
-            definition
-                .validate()
-                .map_err(|_| invalid_tool_definition_error())?;
+            validate_executable_definition(&definition)
+                .map_err(ExecutableDefinitionError::into_core_error)?;
             definition.name
         };
         if definition_name != reservation.name {

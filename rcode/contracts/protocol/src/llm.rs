@@ -5,8 +5,8 @@
 use crate::{
     DialogMessage, FinishReason, LlmPromptCacheResponse, LlmPromptCacheStream, ModelCatalogProducer,
     ModelCatalogSnapshot, ModelCatalogStatus, ProviderModelCatalog, PromptCacheContext, Role,
-    ThinkingLevel, TokenUsage, ToolCallRequest, ToolDefinition, PROVIDER_CONTINUATION_KEY,
-    THINKING_DISPLAY_KEY, TOOL_PRESENTATION_KEY,
+    ThinkingLevel, TokenUsage, ToolCallRequest, ToolDefinition, BGTASK_PRIVATE_EXTRA_KEYS,
+    PROVIDER_CONTINUATION_KEY, THINKING_DISPLAY_KEY, TOOL_PRESENTATION_KEY,
 };
 use crate::domain::DebugSafeExtra;
 use crate::history::{projected_system_injection_content, TURN_INJECTION_PROJECTED_KEY};
@@ -225,6 +225,11 @@ impl NativeContinuationExtra<'_> {
         if self.map.contains_key(TOOL_PRESENTATION_KEY) {
             entry_count -= 1;
         }
+        for key in BGTASK_PRIVATE_EXTRA_KEYS {
+            if self.map.contains_key(*key) {
+                entry_count -= 1;
+            }
+        }
         if self.skip_projected && self.map.contains_key(TURN_INJECTION_PROJECTED_KEY) {
             entry_count -= 1;
         }
@@ -242,6 +247,7 @@ impl Serialize for NativeContinuationExtra<'_> {
             if key.as_str() == THINKING_DISPLAY_KEY
                 || key.as_str() == PROVIDER_CONTINUATION_KEY
                 || key.as_str() == TOOL_PRESENTATION_KEY
+                || BGTASK_PRIVATE_EXTRA_KEYS.contains(&key.as_str())
                 || (self.skip_projected && key.as_str() == TURN_INJECTION_PROJECTED_KEY)
             {
                 continue;

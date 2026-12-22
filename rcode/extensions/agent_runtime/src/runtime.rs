@@ -245,6 +245,71 @@ impl Drop for AdmissionGuard {
     }
 }
 
+/// One admitted autonomous wake dispatch, tracked until its lease or queued job is released.
+///
+/// The global admission guard keeps `DrainObservers` waiting, while the per-session count makes
+/// close/delete and producer quiescence wait for the same dispatch even before it owns a
+/// session lease. Dropping releases both and wakes every drain/close waiter.
+pub(crate) struct WakeDispatchReservation {
+    admission: Option<AdmissionGuard>,
+    handle: Arc<SessionHandle>,
+    wakeup: watch::Sender<u64>,
+}
+
+impl Drop for WakeDispatchReservation {
+    fn drop(&mut self) {
+        drop(self.admission.take());
+        {
+            let mut activity = lock_or_recover(&self.handle.activity);
+            debug_assert!(
+                activity.wake_dispatches > 0,
+                "a wake dispatch reservation was released without an active count"
+            );
+            activity.wake_dispatches = activity.wake_dispatches.saturating_sub(1);
+        }
+        self.wakeup
+            .send_modify(|version| *version = version.wrapping_add(1));
+    }
+}
+
+/// Tracks one standalone child lease acquisition from before the gate through release.
+struct LeaseAcquisitionGuard {
+    handle: Arc<SessionHandle>,
+    wakeup: watch::Sender<u64>,
+    active: bool,
+}
+
+impl LeaseAcquisitionGuard {
+    fn complete_locked(&mut self, activity: &mut WorkerActivity) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        activity.lease_acquisitions_in_progress =
+            activity.lease_acquisitions_in_progress.saturating_sub(1);
+    }
+}
+
+impl Drop for LeaseAcquisitionGuard {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        {
+            let mut activity = lock_or_recover(&self.handle.activity);
+            debug_assert!(
+                activity.lease_acquisitions_in_progress > 0,
+                "a lease acquisition was released without an active count"
+            );
+            activity.lease_acquisitions_in_progress =
+                activity.lease_acquisitions_in_progress.saturating_sub(1);
+        }
+        self.wakeup
+            .send_modify(|version| *version = version.wrapping_add(1));
+    }
+}
+
 /// Per-worker turn activity and final idle-publication fence for producer quiescence.
 #[derive(Default)]
 pub(crate) struct WorkerActivity {
@@ -256,7 +321,20 @@ pub(crate) struct WorkerActivity {
     /// Current serialized turn's terminal state, retained across unwind recovery.
     pub(crate) current_turn_id: Option<TurnId>,
     pub(crate) terminal_event: Option<TurnCompletedEvent>,
+    /// Shared session lease admitted while at least one tracked participant remains.
     pub(crate) turn_lease: Option<Arc<dyn SessionLease>>,
+    /// Tracked participants sharing `turn_lease` (worker turn plus transferred tasks).
+    pub(crate) lease_participants: usize,
+    /// Last-participant backend `SessionLease::release` calls still awaiting completion.
+    pub(crate) lease_releases_in_progress: usize,
+    /// Standalone child-lease acquisitions counted from before the gate through registration
+    /// or safe release.
+    pub(crate) lease_acquisitions_in_progress: usize,
+    /// Admitted wake dispatches counted from before lease acquisition or root queue claim
+    /// through settlement.
+    pub(crate) wake_dispatches: usize,
+    /// Active worker-turn participant identity for idempotent turn release.
+    pub(crate) turn_lease_participant: Option<TurnId>,
     /// Serializes worker lease acquisition/release with child-inspection access.
     lease_access_gate: Arc<tokio::sync::Mutex<()>>,
     /// Display is idle while the final scoped status invalidation is still pending.
@@ -298,8 +376,18 @@ impl WorkerActivity {
         self.idle_publication_pending = false;
     }
 
+    fn has_active_lease_work(&self) -> bool {
+        self.lease_participants > 0
+            || self.lease_releases_in_progress > 0
+            || self.lease_acquisitions_in_progress > 0
+            || self.wake_dispatches > 0
+    }
+
     fn is_drained(&self) -> bool {
-        self.queued == 0 && !self.running && !self.idle_publication_pending
+        self.queued == 0
+            && !self.running
+            && !self.idle_publication_pending
+            && !self.has_active_lease_work()
     }
 }
 
@@ -446,6 +534,8 @@ pub(crate) struct SessionHandle {
     pub(crate) child_displays: crate::child_display::ChildDisplays,
     /// Live root and child tool invocation snapshots for controller and settlement reads.
     pub(crate) tool_presentations: Arc<crate::tool_presentation::ToolPresentationLive>,
+    /// Per-session background task book (task identities, acknowledgements, and persistence).
+    pub(crate) background: Arc<crate::background::TaskBook>,
     /// Child IDs currently executing, shared by every turn in this session.
     pub(crate) active_children: Mutex<HashSet<AgentId>>,
     pub(crate) worker: Mutex<Option<JoinHandle<()>>>,
@@ -468,6 +558,69 @@ impl SessionHandle {
     pub(crate) fn worker_is_busy(&self) -> bool {
         lock_or_recover(&self.activity).is_busy()
             || lock_or_recover(&self.active_turn).is_some()
+    }
+
+    /// Whether any tracked participant or last-participant release still owns the session lease.
+    pub(crate) fn has_active_worker_lease(&self) -> bool {
+        lock_or_recover(&self.activity).has_active_lease_work()
+    }
+
+    /// Whether the worker still accepts new turns or autonomous wake dispatches.
+    fn is_accepting_turns(&self) -> bool {
+        lock_or_recover(&self.activity).accepting_turns
+    }
+
+    fn lease_access_gate(&self) -> Arc<tokio::sync::Mutex<()>> {
+        Arc::clone(&lock_or_recover(&self.activity).lease_access_gate)
+    }
+
+    /// Tracks one more synchronous participant joining the already-admitted shared lease.
+    fn register_lease_participant(&self) -> CoreResult<Arc<dyn SessionLease>> {
+        if self.scope.cancellation().is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
+        let mut activity = lock_or_recover(&self.activity);
+        if activity.lease_participants == 0 {
+            return Err(CoreError::External {
+                extension: SOURCE.to_string(),
+                message: "no active session worker lease to join".to_string(),
+            });
+        }
+        let lease = activity.turn_lease.as_ref().ok_or_else(|| CoreError::External {
+            extension: SOURCE.to_string(),
+            message: "active session worker lease is missing".to_string(),
+        })?;
+        if lease.session_id() != &self.session_id {
+            return Err(CoreError::External {
+                extension: SOURCE.to_string(),
+                message: "active session worker lease belongs to a different session".to_string(),
+            });
+        }
+        let lease = Arc::clone(lease);
+        activity.lease_participants = activity.lease_participants.saturating_add(1);
+        Ok(lease)
+    }
+
+    /// Removes one tracked participant; returns the lease only when it was the last one.
+    ///
+    /// When a lease is returned, its backend release is now counted as in progress until the
+    /// caller completes or cancels it, so drain never observes zero before release finishes.
+    fn remove_lease_participant(&self) -> Option<Arc<dyn SessionLease>> {
+        let mut activity = lock_or_recover(&self.activity);
+        if activity.lease_participants == 0 {
+            return None;
+        }
+        activity.lease_participants -= 1;
+        if activity.lease_participants == 0 {
+            activity.turn_lease_participant = None;
+            let lease = activity.turn_lease.take();
+            if lease.is_some() {
+                activity.lease_releases_in_progress += 1;
+            }
+            lease
+        } else {
+            None
+        }
     }
 
     /// Registers one fresh live execution injection target and returns its queue plus close guard.
@@ -563,6 +716,154 @@ impl SessionHandle {
     }
 }
 
+/// Owned participant in one session's shared worker lease (`AGT-API-07`, `STR-API-05`).
+///
+/// Obtained synchronously while the original worker turn holds the admitted lease. Dropping the
+/// last participant releases the store/kernel lease synchronously without an asynchronous flush;
+/// prefer [`SessionLeaseParticipant::release`] when cleanup errors must be observed.
+pub(crate) struct SessionLeaseParticipant {
+    handle: Arc<SessionHandle>,
+    lease: Option<Arc<dyn SessionLease>>,
+    wakeup: watch::Sender<u64>,
+    released: bool,
+}
+
+impl SessionLeaseParticipant {
+    /// The shared admitted lease handle bound to this participant.
+    pub(crate) fn lease(&self) -> &Arc<dyn SessionLease> {
+        self.lease
+            .as_ref()
+            .expect("an owned lease participant retains its lease until release")
+    }
+
+    /// Leaves the shared lease; the last participant awaits one fenced store release.
+    pub(crate) async fn release(mut self) -> CoreResult<()> {
+        let gate = self.handle.lease_access_gate();
+        let _lease_access = gate.lock_owned().await;
+        self.released = true;
+        let lease_to_release = self.handle.remove_lease_participant();
+        let Some(lease) = lease_to_release else {
+            drop(self.lease.take());
+            self.wakeup
+                .send_modify(|version| *version = version.wrapping_add(1));
+            return Ok(());
+        };
+        // Release-in-progress is already counted under the activity lock. The completion guard
+        // drops the lease handle and clears the count on normal completion or future cancellation.
+        let completion = LeaseReleaseCompletion::new(
+            Arc::clone(&self.handle),
+            self.wakeup.clone(),
+            lease,
+        );
+        // Drop this token's clone before awaiting the last-participant backend release.
+        drop(self.lease.take());
+        let outcome = match AssertUnwindSafe(completion.lease().release()).catch_unwind().await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(error)) => {
+                tracing::warn!(%error, "failed to release the shared session lease");
+                lock_or_recover(&self.handle.activity).worker_failed = true;
+                Err(error)
+            }
+            Err(_) => {
+                tracing::error!("shared session lease release panicked");
+                lock_or_recover(&self.handle.activity).worker_failed = true;
+                let _ = AssertUnwindSafe(completion.lease().release())
+                    .catch_unwind()
+                    .await;
+                Err(CoreError::External {
+                    extension: SOURCE.to_string(),
+                    message: "shared session lease release panicked".to_string(),
+                })
+            }
+        };
+        completion.finish();
+        outcome
+    }
+}
+
+impl Drop for SessionLeaseParticipant {
+    fn drop(&mut self) {
+        if self.released {
+            return;
+        }
+        self.released = true;
+        let last_lease = self.handle.remove_lease_participant();
+        // Drop this token's clone before a last-participant synchronous release completes.
+        drop(self.lease.take());
+        if let Some(lease) = last_lease {
+            // Dropping the last handles releases the store/kernel lease synchronously
+            // (`STR-API-05`); the guard clears release-in-progress after both clones drop.
+            drop(LeaseReleaseCompletion::new(
+                Arc::clone(&self.handle),
+                self.wakeup.clone(),
+                lease,
+            ));
+        } else {
+            self.wakeup
+                .send_modify(|version| *version = version.wrapping_add(1));
+        }
+    }
+}
+
+/// Clears tracked release-in-progress after the backend lease handle is dropped or released.
+///
+/// Dropping the guard without [`LeaseReleaseCompletion::finish`] covers cancellation of an
+/// explicit last-participant release future: the lease handle drops synchronously, then the
+/// release count is cleared and drain waiters are woken (`STR-API-05`).
+struct LeaseReleaseCompletion {
+    handle: Arc<SessionHandle>,
+    wakeup: watch::Sender<u64>,
+    lease: Option<Arc<dyn SessionLease>>,
+    active: bool,
+}
+
+impl LeaseReleaseCompletion {
+    fn new(
+        handle: Arc<SessionHandle>,
+        wakeup: watch::Sender<u64>,
+        lease: Arc<dyn SessionLease>,
+    ) -> Self {
+        Self {
+            handle,
+            wakeup,
+            lease: Some(lease),
+            active: true,
+        }
+    }
+
+    fn lease(&self) -> &Arc<dyn SessionLease> {
+        self.lease
+            .as_ref()
+            .expect("active lease release completion retains its lease")
+    }
+
+    fn finish(mut self) {
+        drop(self.lease.take());
+        self.active = false;
+        self.clear();
+    }
+
+    fn clear(&self) {
+        {
+            let mut activity = lock_or_recover(&self.handle.activity);
+            activity.lease_releases_in_progress =
+                activity.lease_releases_in_progress.saturating_sub(1);
+        }
+        self.wakeup
+            .send_modify(|version| *version = version.wrapping_add(1));
+    }
+}
+
+impl Drop for LeaseReleaseCompletion {
+    fn drop(&mut self) {
+        if self.active {
+            self.active = false;
+            drop(self.lease.take());
+            self.clear();
+        }
+    }
+}
+
 /// A session lease held for one read-only child inspection.
 struct ChildInspectionLease {
     lease: Arc<dyn SessionLease>,
@@ -627,7 +928,6 @@ fn deleting_session_error() -> CoreError {
     CoreError::Config("session deletion in progress".to_string())
 }
 
-
 /// Deterministic session root agent identity: `<session_id>.agent-0`.
 ///
 /// The `.` separator keeps the derived ID inside the session store's safe path-character set
@@ -659,6 +959,13 @@ pub(crate) struct TurnJob {
     /// Retry turn scope reserved synchronously with idle reservation so `cancel_turn` reaches
     /// preflight and the running transition without gaps.
     retry_scope: Option<Scope>,
+    /// Autonomous root continuation over already-durable background reports: no bus submission,
+    /// no synthetic user input, and no retry consumption.
+    report_wake: bool,
+    /// Actual root wake job outcome handed to the scheduler after worker settlement.
+    wake_outcome: Option<crate::injection_wake::RootWakeJobOutcome>,
+    /// Admission reservation held from root wake queue claim through worker settlement.
+    wake_reservation: Option<WakeDispatchReservation>,
 }
 
 impl TurnJob {
@@ -683,6 +990,39 @@ impl TurnJob {
             worker_ended: false,
             retry: false,
             retry_scope: None,
+            report_wake: false,
+            wake_outcome: None,
+            wake_reservation: None,
+        }
+    }
+
+    /// Builds one autonomous root continuation job for durable background reports.
+    pub(crate) fn for_report_wake(session_id: SessionId) -> Self {
+        let event = Arc::new(TurnSubmittedEvent {
+            session_id,
+            turn_id: crate::injection_wake::root_continuation_turn_id(),
+            input: String::new(),
+            source_frontend: "internal".to_string(),
+            source: rcode_protocol::OperationSource::Internal,
+            operation_id: None,
+        });
+        Self {
+            event,
+            event_origin: false,
+            operation: None,
+            terminal: None,
+            completion: None,
+            failure: None,
+            activity_attempted: false,
+            terminal_settled: false,
+            terminal_event_published: false,
+            worker_started: false,
+            worker_ended: false,
+            retry: false,
+            retry_scope: None,
+            report_wake: true,
+            wake_outcome: None,
+            wake_reservation: None,
         }
     }
 
@@ -1424,19 +1764,212 @@ impl RuntimeCore {
         &self,
         handle: &SessionHandle,
     ) -> OwnedMutexGuard<()> {
-        let gate = {
-            let activity = lock_or_recover(&handle.activity);
-            Arc::clone(&activity.lease_access_gate)
+        handle.lease_access_gate().lock_owned().await
+    }
+
+    /// Registers one tracked participant in an active shared worker session lease.
+    ///
+    /// Synchronous: while the current worker turn holds the admitted lease, transferred
+    /// background execution joins it without re-acquiring the exclusive store lease
+    /// (`AGT-API-07`, `STR-API-05`). The returned owned token must be explicitly released or
+    /// dropped when its execution settles.
+    pub(crate) fn acquire_worker_lease_participant(
+        &self,
+        handle: &Arc<SessionHandle>,
+    ) -> CoreResult<SessionLeaseParticipant> {
+        if self.is_shutting_down() || handle.scope.cancellation().is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
+        let lease = handle.register_lease_participant()?;
+        self.wake_producers();
+        Ok(SessionLeaseParticipant {
+            handle: Arc::clone(handle),
+            lease: Some(lease),
+            wakeup: self.producer_wakeup.clone(),
+            released: false,
+        })
+    }
+
+    /// Acquires or joins the shared session lease for an autonomous continuation without a
+    /// session-worker turn (`AGT-API-04`, `AGT-API-07`, `STR-API-05`).
+    ///
+    /// Cancellation-safe on `scope`. Root worker turns join an already-admitted autonomous lease
+    /// through the normal worker lease gate, so the child continuation does not block next turns.
+    pub(crate) async fn acquire_autonomous_lease_participant(
+        &self,
+        handle: &Arc<SessionHandle>,
+        scope: &Scope,
+    ) -> CoreResult<SessionLeaseParticipant> {
+        if self.is_shutting_down()
+            || self.admission.sealed()
+            || handle.scope.cancellation().is_cancelled()
+            || scope.cancellation().is_cancelled()
+        {
+            return Err(CoreError::Cancelled);
+        }
+        {
+            let sessions = lock_or_recover(&self.sessions);
+            if !sessions
+                .get(&handle.session_id)
+                .is_some_and(|current| Arc::ptr_eq(current, handle))
+            {
+                return Err(CoreError::Cancelled);
+            }
+        }
+        let mut acquisition = self.begin_lease_acquisition(handle)?;
+        let gate = handle.lease_access_gate();
+        let _lease_access = tokio::select! {
+            biased;
+            _ = scope.cancellation().cancelled() => return Err(CoreError::Cancelled),
+            guard = gate.lock_owned() => guard,
         };
-        gate.lock_owned().await
+        if self.is_shutting_down()
+            || self.admission.sealed()
+            || handle.scope.cancellation().is_cancelled()
+            || scope.cancellation().is_cancelled()
+            || !handle.is_accepting_turns()
+        {
+            return Err(CoreError::Cancelled);
+        }
+        let existing = {
+            let mut activity = lock_or_recover(&handle.activity);
+            if let Some(existing) = activity.turn_lease.as_ref() {
+                if existing.session_id() != &handle.session_id {
+                    return Err(CoreError::External {
+                        extension: SOURCE.to_string(),
+                        message: "active session worker lease belongs to a different session"
+                            .to_string(),
+                    });
+                }
+                let lease = Arc::clone(existing);
+                activity.lease_participants = activity.lease_participants.saturating_add(1);
+                acquisition.complete_locked(&mut *activity);
+                Some(lease)
+            } else if activity.lease_participants > 0 {
+                return Err(CoreError::External {
+                    extension: SOURCE.to_string(),
+                    message: "active session worker lease participant has no lease handle"
+                        .to_string(),
+                });
+            } else {
+                None
+            }
+        };
+        if let Some(lease) = existing {
+            self.wake_producers();
+            return Ok(SessionLeaseParticipant {
+                handle: Arc::clone(handle),
+                lease: Some(lease),
+                wakeup: self.producer_wakeup.clone(),
+                released: false,
+            });
+        }
+        let acquired = tokio::select! {
+            biased;
+            _ = scope.cancellation().cancelled() => return Err(CoreError::Cancelled),
+            result = handle.store.lease_session(&handle.session_id) => result,
+        };
+        let lease = acquired.map_err(|error| CoreError::External {
+            extension: SOURCE.to_string(),
+            message: format!("failed to acquire session lease for background continuation: {error}"),
+        })?;
+        if lease.session_id() != &handle.session_id {
+            let _ = lease.release().await;
+            return Err(CoreError::External {
+                extension: SOURCE.to_string(),
+                message: "acquired continuation lease belongs to a different session".to_string(),
+            });
+        }
+        if self.is_shutting_down()
+            || self.admission.sealed()
+            || handle.scope.cancellation().is_cancelled()
+            || scope.cancellation().is_cancelled()
+            || !handle.is_accepting_turns()
+        {
+            let _ = lease.release().await;
+            return Err(CoreError::Cancelled);
+        }
+        let registered = {
+            let mut activity = lock_or_recover(&handle.activity);
+            if !activity.accepting_turns || handle.scope.cancellation().is_cancelled() {
+                false
+            } else {
+                activity.turn_lease = Some(Arc::clone(&lease));
+                activity.lease_participants = 1;
+                activity.turn_lease_participant = None;
+                acquisition.complete_locked(&mut *activity);
+                true
+            }
+        };
+        if !registered {
+            let _ = lease.release().await;
+            return Err(CoreError::Cancelled);
+        }
+        self.wake_producers();
+        Ok(SessionLeaseParticipant {
+            handle: Arc::clone(handle),
+            lease: Some(lease),
+            wakeup: self.producer_wakeup.clone(),
+            released: false,
+        })
+    }
+
+    /// Tracks one standalone child lease acquisition before the lease gate through release.
+    fn begin_lease_acquisition(
+        &self,
+        handle: &Arc<SessionHandle>,
+    ) -> CoreResult<LeaseAcquisitionGuard> {
+        let mut activity = lock_or_recover(&handle.activity);
+        if !activity.accepting_turns || handle.scope.cancellation().is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
+        activity.lease_acquisitions_in_progress =
+            activity.lease_acquisitions_in_progress.saturating_add(1);
+        drop(activity);
+        self.wake_producers();
+        Ok(LeaseAcquisitionGuard {
+            handle: Arc::clone(handle),
+            wakeup: self.producer_wakeup.clone(),
+            active: true,
+        })
+    }
+
+    /// Atomically reserves one wake dispatch against the durable ingress seal and close.
+    ///
+    /// Holds the synchronous ingress gate across the seal check and admission increment, then
+    /// tracks the dispatch on the live session until the returned reservation drops.
+    pub(crate) fn reserve_wake_admission(
+        &self,
+        handle: &Arc<SessionHandle>,
+    ) -> CoreResult<WakeDispatchReservation> {
+        self.ensure_activated()?;
+        let _gate = lock_or_recover(&self.ingress_seal_gate);
+        if self.is_shutting_down() {
+            return Err(CoreError::Cancelled);
+        }
+        let admission = Arc::clone(&self.admission).try_admit()?;
+        {
+            let mut activity = lock_or_recover(&handle.activity);
+            if !activity.accepting_turns || handle.scope.cancellation().is_cancelled() {
+                return Err(CoreError::Cancelled);
+            }
+            activity.wake_dispatches = activity.wake_dispatches.saturating_add(1);
+        }
+        self.wake_producers();
+        Ok(WakeDispatchReservation {
+            admission: Some(admission),
+            handle: Arc::clone(handle),
+            wakeup: self.producer_wakeup.clone(),
+        })
     }
 
     pub(crate) fn prepare_worker_turn(&self, handle: &SessionHandle, turn_id: &TurnId) {
-        let mut activity = lock_or_recover(&handle.activity);
-        activity.current_turn_id = Some(turn_id.clone());
-        activity.terminal_event = None;
-        activity.turn_lease = None;
-        drop(activity);
+        {
+            let mut activity = lock_or_recover(&handle.activity);
+            activity.current_turn_id = Some(turn_id.clone());
+            activity.terminal_event = None;
+            // An admitted shared lease for transferred participants is retained across turns.
+        }
         self.wake_producers();
     }
 
@@ -1463,6 +1996,7 @@ impl RuntimeCore {
         lock_or_recover(&handle.activity).worker_failed = true;
     }
 
+    #[cfg(test)]
     pub(crate) fn set_worker_turn_lease(
         &self,
         handle: &SessionHandle,
@@ -1471,11 +2005,42 @@ impl RuntimeCore {
     ) {
         let updated = {
             let mut activity = lock_or_recover(&handle.activity);
-            if activity.current_turn_id.as_ref() == Some(turn_id) {
-                activity.turn_lease = lease;
-                true
-            } else {
+            if activity.current_turn_id.as_ref() != Some(turn_id) {
                 false
+            } else {
+                match lease {
+                    Some(lease) => {
+                        if activity.turn_lease_participant.as_ref() == Some(turn_id) {
+                            activity.turn_lease = Some(lease);
+                        } else if activity.turn_lease.is_some()
+                            && activity.lease_participants > 0
+                        {
+                            // Join the already-admitted shared lease; keep its single handle.
+                            activity.lease_participants += 1;
+                            activity.turn_lease_participant = Some(turn_id.clone());
+                        } else {
+                            activity.turn_lease = Some(lease);
+                            activity.lease_participants = 1;
+                            activity.turn_lease_participant = Some(turn_id.clone());
+                        }
+                        true
+                    }
+                    None => {
+                        let removed_turn =
+                            activity.turn_lease_participant.as_ref() == Some(turn_id);
+                        if removed_turn {
+                            activity.turn_lease_participant = None;
+                            activity.lease_participants =
+                                activity.lease_participants.saturating_sub(1);
+                            if activity.lease_participants == 0 {
+                                activity.turn_lease = None;
+                            }
+                        } else if activity.lease_participants == 0 {
+                            activity.turn_lease = None;
+                        }
+                        removed_turn
+                    }
+                }
             }
         };
         if updated {
@@ -1502,7 +2067,7 @@ impl RuntimeCore {
             if activity.current_turn_id.as_ref() == Some(turn_id) {
                 activity.current_turn_id = None;
                 activity.terminal_event = None;
-                activity.turn_lease = None;
+                // Release paths own the shared lease; transferred participants may still hold it.
                 true
             } else {
                 false
@@ -1819,6 +2384,8 @@ impl RuntimeCore {
         self.prepare_worker_turn(handle, &job.event.turn_id);
         let operation_id = job.operation_id();
         let retry = job.retry;
+        let report_wake = job.report_wake;
+        let mut wake_outcome = job.wake_outcome.take();
         let retry_scope = job.retry_scope.take();
         let terminal = if retry {
             AssertUnwindSafe(self.run_retry_turn(
@@ -1832,12 +2399,20 @@ impl RuntimeCore {
         } else {
             AssertUnwindSafe(async {
                 Ok::<TurnCompletedEvent, CoreError>(
-                    self.run_turn(handle, &job.event, operation_id.as_ref()).await,
+                    self.run_turn(
+                        handle,
+                        &job.event,
+                        operation_id.as_ref(),
+                        report_wake,
+                        &mut wake_outcome,
+                    )
+                    .await,
                 )
             })
             .catch_unwind()
             .await
         };
+        job.wake_outcome = wake_outcome;
         match terminal {
             Ok(Ok(completion)) => {
                 job.terminal_event_published = true;
@@ -1938,9 +2513,9 @@ impl RuntimeCore {
         queue: &mut mpsc::UnboundedReceiver<TurnJob>,
     ) {
         while let Ok(mut job) = queue.try_recv() {
-            let cleanup = if job.retry {
-                // An unstarted retry never proved eligibility or began a turn: settle it with
-                // the direct cancellation error and no turn lifecycle event.
+            let cleanup = if job.retry || job.report_wake {
+                // An unstarted retry or autonomous continuation never began a turn: settle it
+                // with the direct cancellation error and no turn lifecycle event.
                 job.failure = Some(CoreError::Cancelled);
                 self.clear_active_turn_if_matching(handle, &job.event.turn_id);
                 AssertUnwindSafe(async {
@@ -2028,6 +2603,24 @@ impl RuntimeCore {
                 .await;
                 if processed.is_err() {
                     runtime.recover_worker_job(&worker_handle, &mut job).await;
+                }
+                if job.report_wake {
+                    let outcome = job.wake_outcome.unwrap_or(
+                        crate::injection_wake::RootWakeJobOutcome::Attempted,
+                    );
+                    crate::injection_wake::owner_job_finished(
+                        &runtime,
+                        &worker_handle,
+                        outcome,
+                    )
+                    .await;
+                } else {
+                    crate::injection_wake::owner_settled(
+                        &runtime,
+                        &worker_handle,
+                        &worker_handle.agent_id,
+                    )
+                    .await;
                 }
             }
         });
@@ -2157,6 +2750,16 @@ impl RuntimeCore {
             extension: SOURCE.to_string(),
             message: "session worker failed to settle".to_string(),
         })?;
+        // Session closure cancels supervised work; drain every shared lease participant and any
+        // last-participant backend release before reporting closure so close/delete never observe
+        // zero while the lease is still being released (`AGT-API-07`, `STR-API-05`).
+        let mut lease_wakeup = self.producer_wakeup.subscribe();
+        loop {
+            if !handle.has_active_worker_lease() {
+                break;
+            }
+            lease_wakeup.changed().await.map_err(|_| CoreError::Cancelled)?;
+        }
         if lock_or_recover(&handle.activity).worker_failed {
             return Err(CoreError::External {
                 extension: SOURCE.to_string(),
@@ -2357,16 +2960,26 @@ impl RuntimeCore {
         .await
     }
 
-    /// Atomically reserves one idle live session worker for a direct retry job.
+    /// Atomically reserves one idle live session worker for a direct retry or root wake job.
     ///
     /// The check and queue admission share the worker activity lock with ordinary turn
-    /// admission and the close accepting seal. A busy or closing worker is rejected without
-    /// waiting or queueing behind existing work; an accepted retry becomes the sole busy job.
+    /// admission and the close accepting seal. A busier or closing worker is rejected without
+    /// waiting or queueing behind existing work; an accepted job becomes the sole busy job.
+    /// Root wake jobs atomically reserve wake admission with the durable seal and retain it
+    /// through worker settlement.
     pub(crate) async fn claim_idle_turn(
         &self,
         handle: &Arc<SessionHandle>,
-        job: TurnJob,
+        mut job: TurnJob,
     ) -> Result<(), TurnJob> {
+        let mut reservation = if job.report_wake {
+            match self.reserve_wake_admission(handle) {
+                Ok(reservation) => Some(reservation),
+                Err(_) => return Err(job),
+            }
+        } else {
+            None
+        };
         let (accepted, became_busy, rejected) = {
             let mut activity = lock_or_recover(&handle.activity);
             if !activity.accepting_turns || activity.is_busy() {
@@ -2382,6 +2995,7 @@ impl RuntimeCore {
                 }
                 activity.queued += 1;
                 self.wake_producers();
+                job.wake_reservation = reservation.take();
                 match handle.queue.send(job) {
                     Ok(()) => (true, true, None),
                     Err(error) => {
@@ -2396,6 +3010,13 @@ impl RuntimeCore {
                 }
             }
         };
+        if let Some(mut job) = rejected {
+            // Releasing a wake reservation re-enters the activity lock; drop it outside the lock.
+            job.wake_reservation.take();
+            drop(reservation);
+            return Err(job);
+        }
+        drop(reservation);
         if became_busy {
             self.publish_session_status_updated(handle, Some("session_state"))
                 .await;
@@ -2403,7 +3024,7 @@ impl RuntimeCore {
         if accepted {
             Ok(())
         } else {
-            Err(rejected.expect("rejected idle retry claim retains its job"))
+            unreachable!("rejected idle claim returned its job")
         }
     }
 
@@ -2880,6 +3501,7 @@ impl RuntimeCore {
             tool_presentations: Arc::new(
                 crate::tool_presentation::ToolPresentationLive::default(),
             ),
+            background: Arc::new(crate::background::TaskBook::default()),
             active_children: Mutex::new(HashSet::new()),
             queue,
             worker: Mutex::new(None),
@@ -2996,7 +3618,42 @@ impl RuntimeCore {
             SessionModelConfig::from_metadata(&outcome.meta.metadata)?;
             meta = outcome.meta;
         }
-        let (handle, queue_rx) = self.build_live_handle(meta, store, &config);
+        let (handle, queue_rx) = self.build_live_handle(meta, Arc::clone(&store), &config);
+        // Materialize unresolved durable background outcomes from the attached history before the
+        // handle joins the live set, using one standalone lease scoped to this attach
+        // (`AGT-API-04`, `AGT-API-07`). Recovered rows are `OutcomeUnknown` and never wake.
+        let lease = tokio::select! {
+            biased;
+            _ = self.root.cancellation().cancelled() => return Err(CoreError::Cancelled),
+            result = store.lease_session(session_id) => result?,
+        };
+        let recovery = async {
+            if lease.session_id() != session_id {
+                return Err(CoreError::External {
+                    extension: SOURCE.to_string(),
+                    message: "acquired attach lease belongs to a different session".to_string(),
+                });
+            }
+            let descendants = match lease.list_child_conversations().await? {
+                Some(registrations) => registered_descendants(&handle.agent_id, registrations),
+                None => Vec::new(),
+            };
+            let runtime = self.this();
+            crate::attach_recovery::materialize_unresolved(
+                &runtime,
+                &handle,
+                &lease,
+                descendants,
+            )
+            .await
+        }
+        .await;
+        let release = lease.release().await;
+        match (recovery, release) {
+            (Ok(()), Ok(())) => {}
+            (Ok(()), Err(error)) => return Err(error),
+            (Err(error), _) => return Err(error),
+        }
         {
             let deleting = lock_or_recover(&self.deleting_sessions);
             if deleting.contains(session_id) {
@@ -3148,6 +3805,9 @@ impl RuntimeCore {
             worker_ended: false,
             retry: false,
             retry_scope: None,
+            report_wake: false,
+            wake_outcome: None,
+            wake_reservation: None,
         })
         .await;
         let completion = receiver.await.map_err(|_| CoreError::External {
@@ -3194,6 +3854,9 @@ impl RuntimeCore {
             worker_ended: false,
             retry: true,
             retry_scope: None,
+            report_wake: false,
+            wake_outcome: None,
+            wake_reservation: None,
         };
         let Some(handle) = live_session(self, session_id) else {
             let error = CoreError::Config(format!("unknown session: {}", session_id.0));
@@ -3260,7 +3923,7 @@ impl RuntimeCore {
         if let Some(session) = root_session.as_ref() {
             let pending = lock_or_recover(&session.hydration).pending;
             if pending {
-                if session.worker_is_busy() {
+                if session.worker_is_busy() || session.has_active_worker_lease() {
                     self.push_hydration_routed(session, &mailbox, &key, message);
                     return Ok(());
                 }
@@ -3321,7 +3984,7 @@ impl RuntimeCore {
     ) -> CoreResult<Option<Arc<dyn SessionLease>>> {
         let mut wakeup = self.producer_wakeup.subscribe();
         loop {
-            if session.worker_is_busy() {
+            if session.worker_is_busy() || session.has_active_worker_lease() {
                 return Ok(None);
             }
             let lease = session.store.lease_session(&session.session_id);
@@ -5481,12 +6144,13 @@ impl SessionController for RuntimeCore {
         match (replay, release) {
             (Ok(Some(mut replay)), Ok(())) => {
                 let registry = self.root.service::<ToolRegistry>();
-                replay.tool_results = crate::tool_presentation::history_result_markdown(
+                let root_agent = root_agent_id(session_id);
+                replay.tool_results = crate::tool_presentation::project_replay_messages(
                     session_id,
-                    &replay.root_messages,
+                    &root_agent,
+                    &mut replay.root_messages,
                     registry.as_deref(),
                 );
-                crate::tool_presentation::redact_replay_messages(&mut replay.root_messages);
                 Ok(Some(replay))
             }
             (Ok(None), Ok(())) => Ok(None),
@@ -5607,6 +6271,7 @@ impl SessionController for RuntimeCore {
                         }
                         crate::child_display::ChildDisplays::project_history(
                             session_id,
+                            child_agent_id,
                             &history,
                             tool_registry.as_deref(),
                         )
@@ -6045,6 +6710,9 @@ mod tests {
             worker_ended: false,
             retry,
             retry_scope: None,
+            report_wake: false,
+            wake_outcome: None,
+            wake_reservation: None,
         };
         (job, receiver, operation_id)
     }
@@ -6396,6 +7064,408 @@ mod child_inspection_tests {
         handle.scope.cancel();
         assert!(matches!(inspection.await, Err(CoreError::Cancelled)));
         drop(access);
+    }
+
+    async fn active_shared_lease_session(
+        runtime: &Arc<RuntimeCore>,
+        id: &str,
+        turn: &str,
+    ) -> (SessionId, Arc<SessionHandle>, Arc<dyn SessionLease>, TurnId) {
+        let session_id = SessionId::new(id);
+        let meta = SessionMeta {
+            session_id: session_id.clone(),
+            directory: None,
+            title: None,
+            created_at_ms: 0,
+            tags: Vec::new(),
+            metadata: BTreeMap::new(),
+            extra: serde_json::Map::new(),
+        };
+        let store: Arc<dyn SessionStore> = runtime.fallback_store.clone();
+        store
+            .create_session(meta.clone())
+            .await
+            .expect("create shared-lease test session");
+        let (handle, _queue) =
+            runtime.build_live_handle(meta, store, &AgentRuntimeConfig::default());
+        let turn_id = TurnId::new(turn);
+        runtime.prepare_worker_turn(&handle, &turn_id);
+        let lease = handle
+            .store
+            .lease_session(&session_id)
+            .await
+            .expect("acquire active turn lease");
+        runtime.set_worker_turn_lease(&handle, &turn_id, Some(Arc::clone(&lease)));
+        (session_id, handle, lease, turn_id)
+    }
+
+    struct GatedReleaseLease {
+        inner: Arc<dyn SessionLease>,
+        release_started: watch::Sender<bool>,
+        release_gate: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait::async_trait]
+    impl SessionLease for GatedReleaseLease {
+        fn session_id(&self) -> &SessionId {
+            self.inner.session_id()
+        }
+
+        async fn append_message(
+            &self,
+            agent_id: &AgentId,
+            message: DialogMessage,
+        ) -> CoreResult<()> {
+            self.inner.append_message(agent_id, message).await
+        }
+
+        async fn load_messages(&self, agent_id: &AgentId) -> CoreResult<Vec<DialogMessage>> {
+            self.inner.load_messages(agent_id).await
+        }
+
+        async fn fork_messages(
+            &self,
+            source_agent: &AgentId,
+            target_agent: &AgentId,
+        ) -> CoreResult<()> {
+            self.inner.fork_messages(source_agent, target_agent).await
+        }
+
+        async fn release(&self) -> CoreResult<()> {
+            self.release_started.send_replace(true);
+            self.release_gate.notified().await;
+            self.inner.release().await
+        }
+    }
+
+    async fn gated_release_lease_session(
+        runtime: &Arc<RuntimeCore>,
+        id: &str,
+    ) -> (
+        SessionId,
+        Arc<SessionHandle>,
+        TurnId,
+        Arc<tokio::sync::Notify>,
+        tokio::sync::watch::Receiver<bool>,
+    ) {
+        let session_id = SessionId::new(id);
+        let meta = SessionMeta {
+            session_id: session_id.clone(),
+            directory: None,
+            title: None,
+            created_at_ms: 0,
+            tags: Vec::new(),
+            metadata: BTreeMap::new(),
+            extra: serde_json::Map::new(),
+        };
+        let store: Arc<dyn SessionStore> = runtime.fallback_store.clone();
+        store
+            .create_session(meta.clone())
+            .await
+            .expect("create gated-release test session");
+        let (handle, _queue) =
+            runtime.build_live_handle(meta, store, &AgentRuntimeConfig::default());
+        lock_or_recover(&runtime.sessions).insert(session_id.clone(), Arc::clone(&handle));
+        let inner = handle
+            .store
+            .lease_session(&session_id)
+            .await
+            .expect("acquire inner test lease");
+        let (release_started, started_rx) = watch::channel(false);
+        let release_gate = Arc::new(tokio::sync::Notify::new());
+        let gated: Arc<dyn SessionLease> = Arc::new(GatedReleaseLease {
+            inner,
+            release_started,
+            release_gate: Arc::clone(&release_gate),
+        });
+        let turn_id = TurnId::new(format!("{id}-turn"));
+        runtime.prepare_worker_turn(&handle, &turn_id);
+        runtime.set_worker_turn_lease(&handle, &turn_id, Some(gated));
+        (session_id, handle, turn_id, release_gate, started_rx)
+    }
+
+    #[tokio::test]
+    async fn shared_worker_lease_tracks_participants_and_later_turn_joins() {
+        let root = Scope::new_root(rcode_core::ConfigDocument::new());
+        let runtime = activated_test_runtime(root);
+        let (session_id, handle, lease, turn_id) =
+            active_shared_lease_session(&runtime, "shared-lease-join", "turn-one").await;
+
+        let participant = runtime
+            .acquire_worker_lease_participant(&handle)
+            .expect("background participant joins the active turn lease");
+        assert!(Arc::ptr_eq(participant.lease(), &lease));
+        {
+            let activity = lock_or_recover(&handle.activity);
+            assert_eq!(activity.lease_participants, 2);
+            assert!(activity.turn_lease.is_some());
+        }
+
+        runtime
+            .release_worker_turn_lease(&handle, &turn_id, Some(lease))
+            .await;
+        {
+            let activity = lock_or_recover(&handle.activity);
+            assert_eq!(activity.lease_participants, 1);
+            assert!(activity.turn_lease.is_some());
+            assert!(activity.turn_lease_participant.is_none());
+        }
+
+        let joined_turn = TurnId::new("turn-two");
+        runtime.prepare_worker_turn(&handle, &joined_turn);
+        let turn_scope = handle.agent_scope.fork_pinned();
+        let joined = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            runtime.acquire_turn_lease(&turn_scope, &handle, &joined_turn),
+        )
+        .await
+        .expect("a later same-session turn must join the shared lease without store acquisition");
+        let joined_lease = match joined {
+            crate::turn::LeaseAcquisition::Acquired(lease) => lease,
+            _ => panic!("later turn did not join the active shared lease"),
+        };
+        assert!(Arc::ptr_eq(&joined_lease, participant.lease()));
+        assert_eq!(lock_or_recover(&handle.activity).lease_participants, 2);
+
+        runtime
+            .release_worker_turn_lease(&handle, &joined_turn, Some(joined_lease))
+            .await;
+        assert_eq!(lock_or_recover(&handle.activity).lease_participants, 1);
+
+        participant.release().await.expect("release last participant");
+        {
+            let activity = lock_or_recover(&handle.activity);
+            assert_eq!(activity.lease_participants, 0);
+            assert!(activity.turn_lease.is_none());
+        }
+        let fresh = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            handle.store.lease_session(&session_id),
+        )
+        .await
+        .expect("last participant release must free the store lease")
+        .expect("acquire fresh lease");
+        fresh.release().await.expect("release fresh lease");
+    }
+
+    #[tokio::test]
+    async fn shared_worker_lease_drop_keeps_lease_until_last_participant_and_releases_on_abort() {
+        let root = Scope::new_root(rcode_core::ConfigDocument::new());
+        let runtime = activated_test_runtime(root);
+        let (session_id, handle, lease, turn_id) =
+            active_shared_lease_session(&runtime, "shared-lease-drop", "turn-drop").await;
+        let first = runtime
+            .acquire_worker_lease_participant(&handle)
+            .expect("first background participant");
+        let second = runtime
+            .acquire_worker_lease_participant(&handle)
+            .expect("second background participant");
+        runtime
+            .release_worker_turn_lease(&handle, &turn_id, Some(lease))
+            .await;
+        assert_eq!(lock_or_recover(&handle.activity).lease_participants, 2);
+
+        drop(first);
+        {
+            let activity = lock_or_recover(&handle.activity);
+            assert_eq!(activity.lease_participants, 1);
+            assert!(activity.turn_lease.is_some());
+        }
+
+        let task = tokio::spawn(async move {
+            let _token = second;
+            std::future::pending::<()>().await;
+        });
+        tokio::task::yield_now().await;
+        task.abort();
+        let _ = task.await;
+        {
+            let activity = lock_or_recover(&handle.activity);
+            assert_eq!(activity.lease_participants, 0);
+            assert!(activity.turn_lease.is_none());
+        }
+        let fresh = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            handle.store.lease_session(&session_id),
+        )
+        .await
+        .expect("cancellation drop of the last participant must free the store lease")
+        .expect("acquire fresh lease");
+        fresh.release().await.expect("release fresh lease");
+    }
+
+    #[tokio::test]
+    async fn shared_worker_lease_panic_release_preserves_background_and_fences_last_release() {
+        let root = Scope::new_root(rcode_core::ConfigDocument::new());
+        let runtime = activated_test_runtime(root);
+        let (session_id, handle, lease, turn_id) =
+            active_shared_lease_session(&runtime, "shared-lease-panic", "turn-panic").await;
+        let participant = runtime
+            .acquire_worker_lease_participant(&handle)
+            .expect("background participant");
+        runtime
+            .release_worker_turn_lease(&handle, &turn_id, None)
+            .await;
+        {
+            let activity = lock_or_recover(&handle.activity);
+            assert_eq!(activity.lease_participants, 1);
+            assert!(activity.turn_lease.is_some());
+        }
+
+        let access = runtime.lock_worker_turn_lease_access(&handle).await;
+        let release = participant.release();
+        tokio::pin!(release);
+        let blocked = std::future::poll_fn(|context| {
+            Poll::Ready(release.as_mut().poll(context).is_pending())
+        })
+        .await;
+        assert!(blocked, "last participant release bypassed an active inspection fence");
+        drop(access);
+        release.await.expect("fenced release of last participant");
+        {
+            let activity = lock_or_recover(&handle.activity);
+            assert_eq!(activity.lease_participants, 0);
+            assert!(activity.turn_lease.is_none());
+        }
+        drop(lease);
+        let fresh = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            handle.store.lease_session(&session_id),
+        )
+        .await
+        .expect("fenced release must free the store lease")
+        .expect("acquire fresh lease");
+        fresh.release().await.expect("release fresh lease");
+    }
+
+    #[tokio::test]
+    async fn close_and_drain_wait_for_pending_last_lease_release() {
+        let root = Scope::new_root(rcode_core::ConfigDocument::new());
+        let runtime = activated_test_runtime(root);
+        let (session_id, handle, turn_id, release_gate, mut started_rx) =
+            gated_release_lease_session(&runtime, "gated-last-release").await;
+        let participant = runtime
+            .acquire_worker_lease_participant(&handle)
+            .expect("background participant");
+        runtime
+            .release_worker_turn_lease(&handle, &turn_id, None)
+            .await;
+        assert_eq!(lock_or_recover(&handle.activity).lease_participants, 1);
+
+        let release_task = tokio::spawn(async move { participant.release().await });
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            started_rx.wait_for(|started| *started),
+        )
+        .await
+        .expect("gated last release must start")
+        .expect("release-start watch");
+        {
+            let activity = lock_or_recover(&handle.activity);
+            assert_eq!(activity.lease_participants, 0);
+            assert_eq!(activity.lease_releases_in_progress, 1);
+        }
+        assert!(
+            !runtime.workers_idle(),
+            "checkpoint drain observed zero before the last backend release finished"
+        );
+        let close_runtime = Arc::clone(&runtime);
+        let close_handle = Arc::clone(&handle);
+        let close_task = tokio::spawn(async move {
+            close_runtime.settle_closed_session(&close_handle).await
+        });
+        tokio::task::yield_now().await;
+        assert!(
+            !close_task.is_finished(),
+            "session close observed zero before the last backend release finished"
+        );
+
+        release_gate.notify_one();
+        release_task
+            .await
+            .expect("release task join")
+            .expect("release participant");
+        close_task
+            .await
+            .expect("close task join")
+            .expect("settle closed session");
+        {
+            let activity = lock_or_recover(&handle.activity);
+            assert_eq!(activity.lease_participants, 0);
+            assert_eq!(activity.lease_releases_in_progress, 0);
+        }
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            runtime.wait_workers_idle(),
+        )
+        .await
+        .expect("drain must wake after the last backend release finished")
+        .expect("workers drained");
+        let fresh = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            handle.store.lease_session(&session_id),
+        )
+        .await
+        .expect("completed release must free the store lease")
+        .expect("acquire fresh lease");
+        fresh.release().await.expect("release fresh lease");
+    }
+
+    #[tokio::test]
+    async fn cancelling_pending_last_lease_release_clears_drain_gate_and_wakes_close() {
+        let root = Scope::new_root(rcode_core::ConfigDocument::new());
+        let runtime = activated_test_runtime(root);
+        let (session_id, handle, turn_id, _release_gate, mut started_rx) =
+            gated_release_lease_session(&runtime, "cancelled-last-release").await;
+        let participant = runtime
+            .acquire_worker_lease_participant(&handle)
+            .expect("background participant");
+        runtime
+            .release_worker_turn_lease(&handle, &turn_id, None)
+            .await;
+
+        let release_task = tokio::spawn(async move { participant.release().await });
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            started_rx.wait_for(|started| *started),
+        )
+        .await
+        .expect("gated last release must start")
+        .expect("release-start watch");
+        let close_runtime = Arc::clone(&runtime);
+        let close_handle = Arc::clone(&handle);
+        let close_task = tokio::spawn(async move {
+            close_runtime.settle_closed_session(&close_handle).await
+        });
+        tokio::task::yield_now().await;
+        assert!(!close_task.is_finished());
+
+        release_task.abort();
+        let _ = release_task.await;
+        {
+            let activity = lock_or_recover(&handle.activity);
+            assert_eq!(activity.lease_participants, 0);
+            assert_eq!(activity.lease_releases_in_progress, 0);
+        }
+        close_task
+            .await
+            .expect("close task join")
+            .expect("cancelled release must wake close drain");
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            runtime.wait_workers_idle(),
+        )
+        .await
+        .expect("drain must wake after a cancelled last release")
+        .expect("workers drained");
+        let fresh = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            handle.store.lease_session(&session_id),
+        )
+        .await
+        .expect("dropped release handles must free the store lease")
+        .expect("acquire fresh lease");
+        fresh.release().await.expect("release fresh lease");
     }
 
     fn summary_facts(
@@ -9814,6 +10884,308 @@ mod runtime_service_lifecycle_tests {
             controller.list_active_sessions().await,
             Err(CoreError::Cancelled)
         ));
+    }
+}
+
+#[cfg(test)]
+mod wake_admission_tests {
+    use super::*;
+    use rcode_core::ConfigDocument;
+
+    fn test_meta(id: &str) -> SessionMeta {
+        SessionMeta {
+            session_id: SessionId::new(id),
+            directory: None,
+            title: None,
+            created_at_ms: 0,
+            tags: Vec::new(),
+            metadata: BTreeMap::new(),
+            extra: serde_json::Map::new(),
+        }
+    }
+
+    async fn live_handle(
+        runtime: &Arc<RuntimeCore>,
+        id: &str,
+    ) -> (
+        SessionId,
+        Arc<SessionHandle>,
+        mpsc::UnboundedReceiver<TurnJob>,
+    ) {
+        let session_id = SessionId::new(id);
+        let meta = test_meta(id);
+        let store: Arc<dyn SessionStore> = runtime.fallback_store.clone();
+        store
+            .create_session(meta.clone())
+            .await
+            .expect("create wake admission test session");
+        let (handle, queue_rx) =
+            runtime.build_live_handle(meta, store, &AgentRuntimeConfig::default());
+        lock_or_recover(&runtime.sessions).insert(session_id.clone(), Arc::clone(&handle));
+        (session_id, handle, queue_rx)
+    }
+
+    async fn wait_until(mut condition: impl FnMut() -> bool) {
+        for _ in 0..10_000 {
+            if condition() {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+        panic!("condition was not reached");
+    }
+
+    #[tokio::test]
+    async fn wake_reservation_blocks_drain_and_close_until_release() {
+        let root = Scope::new_root(ConfigDocument::new());
+        let runtime = activated_test_runtime(root);
+        let (_, handle, _queue) = live_handle(&runtime, "wake-reservation-drain").await;
+
+        let reservation = runtime
+            .reserve_wake_admission(&handle)
+            .expect("reserve wake admission before seal");
+        assert_eq!(runtime.admission.active(), 1);
+        assert!(!runtime.workers_idle());
+        assert_eq!(lock_or_recover(&handle.activity).wake_dispatches, 1);
+
+        let drain_runtime = Arc::clone(&runtime);
+        let drain = tokio::spawn(async move { drain_runtime.drain_observers().await });
+        wait_until(|| runtime.admission.sealed()).await;
+        for _ in 0..100 {
+            assert!(
+                !drain.is_finished(),
+                "DrainObservers passed an admitted wake reservation"
+            );
+            tokio::task::yield_now().await;
+        }
+
+        drop(reservation);
+        tokio::time::timeout(std::time::Duration::from_secs(1), drain)
+            .await
+            .expect("DrainObservers remained blocked after wake reservation release")
+            .expect("drain task join")
+            .expect("drain observers");
+        assert!(runtime.observers_drained());
+        assert!(runtime.reserve_wake_admission(&handle).is_err());
+        assert_eq!(runtime.admission.active(), 0);
+        assert_eq!(lock_or_recover(&handle.activity).wake_dispatches, 0);
+
+        // A live session close likewise waits for an admitted wake dispatch to release.
+        let close_root = Scope::new_root(ConfigDocument::new());
+        let close_runtime = activated_test_runtime(close_root);
+        let (_, close_handle, _close_queue) =
+            live_handle(&close_runtime, "wake-reservation-close").await;
+        let reservation = close_runtime
+            .reserve_wake_admission(&close_handle)
+            .expect("reserve close wake admission");
+        let settle_runtime = Arc::clone(&close_runtime);
+        let settle_handle = Arc::clone(&close_handle);
+        let settle = tokio::spawn(async move {
+            settle_runtime.settle_closed_session(&settle_handle).await
+        });
+        for _ in 0..100 {
+            assert!(
+                !settle.is_finished(),
+                "session close passed an admitted wake reservation"
+            );
+            tokio::task::yield_now().await;
+        }
+        drop(reservation);
+        tokio::time::timeout(std::time::Duration::from_secs(1), settle)
+            .await
+            .expect("session close remained blocked after wake reservation release")
+            .expect("settle task join")
+            .expect("settle closed session");
+    }
+
+    #[tokio::test]
+    async fn root_wake_claim_is_atomic_with_seal_and_holds_job_admission() {
+        let root = Scope::new_root(ConfigDocument::new());
+        let runtime = activated_test_runtime(root);
+        let (session_id, handle, mut queue_rx) =
+            live_handle(&runtime, "root-wake-claim").await;
+
+        if runtime
+            .claim_idle_turn(&handle, TurnJob::for_report_wake(session_id.clone()))
+            .await
+            .is_err()
+        {
+            panic!("claim idle root wake was rejected");
+        }
+        assert_eq!(runtime.admission.active(), 1);
+        assert_eq!(lock_or_recover(&handle.activity).wake_dispatches, 1);
+        let job = queue_rx.try_recv().expect("root wake job queued");
+        assert!(job.report_wake);
+        drop(job);
+        assert_eq!(runtime.admission.active(), 0);
+        assert_eq!(lock_or_recover(&handle.activity).wake_dispatches, 0);
+
+        runtime.seal_ingress();
+        let (_, sealed_handle, mut sealed_queue) =
+            live_handle(&runtime, "root-wake-sealed").await;
+        let rejected = TurnJob::for_report_wake(SessionId::new("root-wake-sealed"));
+        assert!(runtime.claim_idle_turn(&sealed_handle, rejected).await.is_err());
+        assert_eq!(runtime.admission.active(), 0);
+        assert_eq!(lock_or_recover(&sealed_handle.activity).wake_dispatches, 0);
+        assert!(sealed_queue.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn close_waits_for_pending_child_lease_acquisition_and_release() {
+        let root = Scope::new_root(ConfigDocument::new());
+        let runtime = activated_test_runtime(root);
+        let (session_id, handle, _queue) = live_handle(&runtime, "child-lease-close").await;
+        let access = runtime.lock_worker_turn_lease_access(&handle).await;
+
+        let acquire_runtime = Arc::clone(&runtime);
+        let acquire_handle = Arc::clone(&handle);
+        let scope = handle.agent_scope.fork_pinned();
+        let acquisition = tokio::spawn(async move {
+            acquire_runtime
+                .acquire_autonomous_lease_participant(&acquire_handle, &scope)
+                .await
+        });
+        wait_until(|| lock_or_recover(&handle.activity).lease_acquisitions_in_progress == 1)
+            .await;
+        assert!(!runtime.workers_idle());
+
+        let settle_runtime = Arc::clone(&runtime);
+        let settle_handle = Arc::clone(&handle);
+        let settle = tokio::spawn(async move {
+            settle_runtime.settle_closed_session(&settle_handle).await
+        });
+        for _ in 0..100 {
+            assert!(
+                !settle.is_finished(),
+                "session close passed a pending child lease acquisition"
+            );
+            tokio::task::yield_now().await;
+        }
+
+        drop(access);
+        let participant = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            acquisition,
+        )
+        .await
+        .expect("child lease acquisition remained blocked after gate release")
+        .expect("acquisition task join")
+        .expect("child lease acquisition");
+        for _ in 0..100 {
+            assert!(
+                !settle.is_finished(),
+                "session close passed an acquired child lease participant"
+            );
+            tokio::task::yield_now().await;
+        }
+
+        participant.release().await.expect("release child lease participant");
+        tokio::time::timeout(std::time::Duration::from_secs(1), settle)
+            .await
+            .expect("session close remained blocked after child lease release")
+            .expect("settle task join")
+            .expect("settle closed session");
+        let fresh = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            handle.store.lease_session(&session_id),
+        )
+        .await
+        .expect("store lease remained blocked after close settled")
+        .expect("acquire fresh lease");
+        fresh.release().await.expect("release fresh lease");
+    }
+
+    #[tokio::test]
+    async fn sealed_gate_cancels_child_lease_acquisition_without_leaking() {
+        let root = Scope::new_root(ConfigDocument::new());
+        let runtime = activated_test_runtime(root);
+        let (session_id, handle, _queue) = live_handle(&runtime, "child-lease-seal").await;
+        let access = runtime.lock_worker_turn_lease_access(&handle).await;
+
+        let acquire_runtime = Arc::clone(&runtime);
+        let acquire_handle = Arc::clone(&handle);
+        let scope = handle.agent_scope.fork_pinned();
+        let acquisition = tokio::spawn(async move {
+            acquire_runtime
+                .acquire_autonomous_lease_participant(&acquire_handle, &scope)
+                .await
+        });
+        wait_until(|| lock_or_recover(&handle.activity).lease_acquisitions_in_progress == 1)
+            .await;
+
+        let drain_runtime = Arc::clone(&runtime);
+        let drain = tokio::spawn(async move { drain_runtime.drain_observers().await });
+        wait_until(|| runtime.admission.sealed()).await;
+        for _ in 0..100 {
+            assert!(
+                !drain.is_finished(),
+                "DrainObservers passed a pending child lease acquisition"
+            );
+            tokio::task::yield_now().await;
+        }
+
+        drop(access);
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            acquisition,
+        )
+        .await
+        .expect("sealed child lease acquisition did not settle")
+        .expect("acquisition task join");
+        assert!(matches!(outcome, Err(CoreError::Cancelled)));
+        {
+            let activity = lock_or_recover(&handle.activity);
+            assert_eq!(activity.lease_acquisitions_in_progress, 0);
+            assert_eq!(activity.lease_participants, 0);
+            assert!(activity.turn_lease.is_none());
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(1), drain)
+            .await
+            .expect("DrainObservers remained blocked after child acquisition cancelled")
+            .expect("drain task join")
+            .expect("drain observers");
+        let fresh = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            handle.store.lease_session(&session_id),
+        )
+        .await
+        .expect("store lease leaked after sealed acquisition")
+        .expect("acquire fresh lease");
+        fresh.release().await.expect("release fresh lease");
+    }
+
+    #[tokio::test]
+    async fn aborted_child_lease_acquisition_releases_pending_tracking() {
+        let root = Scope::new_root(ConfigDocument::new());
+        let runtime = activated_test_runtime(root);
+        let (session_id, handle, _queue) = live_handle(&runtime, "child-lease-abort").await;
+        let access = runtime.lock_worker_turn_lease_access(&handle).await;
+        let acquire_runtime = Arc::clone(&runtime);
+        let acquire_handle = Arc::clone(&handle);
+        let scope = handle.agent_scope.fork_pinned();
+        let acquisition = tokio::spawn(async move {
+            acquire_runtime
+                .acquire_autonomous_lease_participant(&acquire_handle, &scope)
+                .await
+        });
+        wait_until(|| lock_or_recover(&handle.activity).lease_acquisitions_in_progress == 1)
+            .await;
+        acquisition.abort();
+        let _ = acquisition.await;
+        drop(access);
+        {
+            let activity = lock_or_recover(&handle.activity);
+            assert_eq!(activity.lease_acquisitions_in_progress, 0);
+            assert!(activity.turn_lease.is_none());
+        }
+        let fresh = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            handle.store.lease_session(&session_id),
+        )
+        .await
+        .expect("store lease leaked after aborted acquisition")
+        .expect("acquire fresh lease");
+        fresh.release().await.expect("release fresh lease");
     }
 }
 

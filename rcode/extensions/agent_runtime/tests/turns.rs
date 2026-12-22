@@ -21,8 +21,8 @@ use rcode_protocol::{
     SubagentSpawner, ThinkingDisplay, TokenMeasurements, ToolCallRequest, ToolCallResult,
     ToolExecutor, TurnCompleteHookPayload, TurnCompletionStatus, TurnDisplayAnchorKind, TurnId,
     TurnInputHookPayload, TurnMetricsRecord, TurnMetricsTotals, TurnMetricsView, WorkspacePolicy,
-    PROVIDER_CONTINUATION_KEY, THINKING_DISPLAY_KEY, TOOL_PRESENTATION_KEY,
-    TURN_DISPLAY_ANCHOR_KEY,
+    BGTASK_KEY, BGTASK_REPORT_KEY, PROVIDER_CONTINUATION_KEY, THINKING_DISPLAY_KEY,
+    TOOL_PRESENTATION_KEY, TURN_DISPLAY_ANCHOR_KEY,
 };
 use sha2::{Digest, Sha256};
 use std::num::NonZeroU64;
@@ -617,6 +617,14 @@ fn record_and_forge_request<'a>(
             TURN_DISPLAY_ANCHOR_KEY.to_string(),
             serde_json::json!({ "forged": true }),
         );
+        payload.request.extra.insert(
+            BGTASK_KEY.to_string(),
+            serde_json::json!({ "forged": true }),
+        );
+        payload.request.extra.insert(
+            BGTASK_REPORT_KEY.to_string(),
+            serde_json::json!({ "forged": true }),
+        );
         for message in &mut payload.request.messages {
             message.extra.insert(
                 PROVIDER_CONTINUATION_KEY.to_string(),
@@ -628,6 +636,14 @@ fn record_and_forge_request<'a>(
             );
             message.extra.insert(
                 TURN_DISPLAY_ANCHOR_KEY.to_string(),
+                serde_json::json!({ "forged": true }),
+            );
+            message.extra.insert(
+                BGTASK_KEY.to_string(),
+                serde_json::json!({ "forged": true }),
+            );
+            message.extra.insert(
+                BGTASK_REPORT_KEY.to_string(),
                 serde_json::json!({ "forged": true }),
             );
         }
@@ -665,6 +681,22 @@ fn record_and_forge_response<'a>(
         );
         payload.response.extra.insert(
             TURN_DISPLAY_ANCHOR_KEY.to_string(),
+            serde_json::json!({ "forged": true }),
+        );
+        payload.response.extra.insert(
+            BGTASK_KEY.to_string(),
+            serde_json::json!({ "forged": true }),
+        );
+        payload.response.extra.insert(
+            BGTASK_REPORT_KEY.to_string(),
+            serde_json::json!({ "forged": true }),
+        );
+        payload.response.message.extra.insert(
+            BGTASK_KEY.to_string(),
+            serde_json::json!({ "forged": true }),
+        );
+        payload.response.message.extra.insert(
+            BGTASK_REPORT_KEY.to_string(),
             serde_json::json!({ "forged": true }),
         );
         payload.response.extra.insert(
@@ -2409,6 +2441,158 @@ async fn stored_display_metadata_is_filtered_from_request_copies_without_mutatin
 }
 
 #[tokio::test]
+async fn stored_bgtask_private_extras_are_filtered_from_request_copies_without_mutating_history() {
+    within(async {
+        let config = AgentRuntimeConfig {
+            default_provider: "fake".to_string(),
+            default_model: "m".to_string(),
+            ..AgentRuntimeConfig::default()
+        };
+        let provider = FakeProvider::new("fake", text_responder("reply:"));
+        let store = MemoryStore::new();
+        let store_for_setup = Arc::clone(&store);
+        let harness = Harness::start(&config, |root, providers, _tools| {
+            providers.declare_provider(as_provider(Arc::clone(&provider)));
+            root.register_service::<dyn SessionStore>(as_store(store_for_setup))
+                .unwrap();
+        })
+        .await;
+        let hook_requests = Arc::new(Mutex::new(Vec::<LlmRequest>::new()));
+        harness
+            .root
+            .set_local(&HOOK_REQUESTS, Arc::clone(&hook_requests));
+        harness
+            .root
+            .hooks()
+            .register(&hooks::LLM_BEFORE_REQUEST, 0, record_llm_request)
+            .unwrap();
+        let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+        let meta = harness.create_session().await;
+        let agent_id = AgentId::new(format!("{}.agent-0", meta.session_id.0));
+        const REPORT_PRIVATE: &str = "bgtask-report-private-sentinel";
+        const ACK_PRIVATE: &str = "bgtask-ack-private-sentinel";
+        let report_extra = serde_json::json!({
+            "version": 1,
+            "task_id": "job-1",
+            "description": REPORT_PRIVATE,
+            "status": "succeeded",
+        });
+        let ack_extra = serde_json::json!({
+            "version": 1,
+            "task_id": "job-1",
+            "description": ACK_PRIVATE,
+        });
+        let seeded_call = common::tool_call("seeded-bg-call", "echo", &[]);
+        let seeded = DialogMessage::assistant("seeded", vec![seeded_call], 1);
+        let mut seeded_ack = DialogMessage::tool_result(
+            &ToolCallResult {
+                call_id: "seeded-bg-call".to_string(),
+                name: "echo".to_string(),
+                output: "ack visible body".to_string(),
+                is_error: false,
+                truncated: false,
+            },
+            2,
+        );
+        seeded_ack
+            .extra
+            .insert(BGTASK_KEY.to_string(), ack_extra.clone());
+        seeded_ack.extra.insert(
+            "keep_ack_meta".to_string(),
+            serde_json::Value::String("kept-ack".to_string()),
+        );
+        let mut seeded_report = DialogMessage::system("report visible body", 3);
+        seeded_report
+            .extra
+            .insert(BGTASK_REPORT_KEY.to_string(), report_extra.clone());
+        seeded_report.extra.insert(
+            "keep_report_meta".to_string(),
+            serde_json::Value::String("kept-report".to_string()),
+        );
+        let lease = store
+            .lease_session(&meta.session_id)
+            .await
+            .expect("seed lease");
+        lease
+            .append_message(&agent_id, seeded)
+            .await
+            .expect("seed message");
+        lease
+            .append_message(&agent_id, seeded_ack)
+            .await
+            .expect("seed ack");
+        lease
+            .append_message(&agent_id, seeded_report)
+            .await
+            .expect("seed report");
+        lease.release().await.expect("release seed lease");
+
+        harness.submit(&meta.session_id, "masked", "hi").await;
+        let done = Harness::next_completion(&mut completed, &TurnId::new("masked")).await;
+        assert_eq!(done.status, TurnCompletionStatus::Completed);
+        assert_eq!(done.final_content.as_deref(), Some("reply:hi"));
+
+        let recorded = hook_requests.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 1);
+        let provider_request = provider.request(0);
+        for request in [&provider_request, &recorded[0]] {
+            let ack = request
+                .messages
+                .iter()
+                .find(|message| {
+                    message.role == Role::Tool
+                        && message.tool_call_id.as_deref() == Some("seeded-bg-call")
+                })
+                .expect("seeded ack visible");
+            assert_eq!(ack.content, "ack visible body");
+            assert!(!ack.extra.contains_key(BGTASK_KEY));
+            assert_eq!(
+                ack.extra.get("keep_ack_meta"),
+                Some(&serde_json::Value::String("kept-ack".to_string()))
+            );
+            let report = request
+                .messages
+                .iter()
+                .find(|message| message.content == "report visible body")
+                .expect("seeded report visible");
+            assert_eq!(report.role, Role::System);
+            assert!(!report.extra.contains_key(BGTASK_REPORT_KEY));
+            assert_eq!(
+                report.extra.get("keep_report_meta"),
+                Some(&serde_json::Value::String("kept-report".to_string()))
+            );
+            let encoded = serde_json::to_string(request).expect("request serializes");
+            assert!(!encoded.contains(REPORT_PRIVATE));
+            assert!(!encoded.contains(ACK_PRIVATE));
+            assert!(!encoded.contains("\"bgtask\""));
+            assert!(!encoded.contains("\"bgtask_report\""));
+        }
+
+        let stored = store.messages(&meta.session_id, &agent_id);
+        let stored_ack = stored
+            .iter()
+            .find(|message| message.tool_call_id.as_deref() == Some("seeded-bg-call"))
+            .expect("persisted ack");
+        assert_eq!(
+            stored_ack.extra.get(BGTASK_KEY),
+            Some(&ack_extra),
+            "stored history must keep durable ack provenance untouched"
+        );
+        let stored_report = stored
+            .iter()
+            .find(|message| message.content == "report visible body")
+            .expect("persisted report");
+        assert_eq!(
+            stored_report.extra.get(BGTASK_REPORT_KEY),
+            Some(&report_extra),
+            "stored history must keep durable report provenance untouched"
+        );
+        harness.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn final_reply_anchors_require_trusted_completion_and_valid_assistant_shape() {
     within(async {
         let config = AgentRuntimeConfig {
@@ -2655,15 +2839,26 @@ async fn native_continuation_is_masked_from_hooks_and_only_runtime_state_is_comm
                 !message.extra.contains_key(PROVIDER_CONTINUATION_KEY)
                     && !message.extra.contains_key(THINKING_DISPLAY_KEY)
                     && !message.extra.contains_key(TURN_DISPLAY_ANCHOR_KEY)
+                    && !message.extra.contains_key(BGTASK_KEY)
+                    && !message.extra.contains_key(BGTASK_REPORT_KEY)
             }));
             assert!(!request.extra.contains_key(PROVIDER_CONTINUATION_KEY));
             assert!(!request.extra.contains_key(THINKING_DISPLAY_KEY));
             assert!(!request.extra.contains_key(TURN_DISPLAY_ANCHOR_KEY));
+            assert!(!request.extra.contains_key(BGTASK_KEY));
+            assert!(!request.extra.contains_key(BGTASK_REPORT_KEY));
         }
         let provider_request = provider.request(1);
         assert!(!provider_request.extra.contains_key(PROVIDER_CONTINUATION_KEY));
         assert!(!provider_request.extra.contains_key(THINKING_DISPLAY_KEY));
         assert!(!provider_request.extra.contains_key(TURN_DISPLAY_ANCHOR_KEY));
+        assert!(!provider_request.extra.contains_key(BGTASK_KEY));
+        assert!(!provider_request.extra.contains_key(BGTASK_REPORT_KEY));
+        assert!(provider_request
+            .messages
+            .iter()
+            .all(|message| !message.extra.contains_key(BGTASK_KEY)
+                && !message.extra.contains_key(BGTASK_REPORT_KEY)));
         let prior_assistant = provider_request
             .messages
             .iter()
@@ -2706,9 +2901,13 @@ async fn native_continuation_is_masked_from_hooks_and_only_runtime_state_is_comm
                 .message
                 .extra
                 .contains_key(TURN_DISPLAY_ANCHOR_KEY));
+            assert!(!response.message.extra.contains_key(BGTASK_KEY));
+            assert!(!response.message.extra.contains_key(BGTASK_REPORT_KEY));
             assert!(!response.extra.contains_key(PROVIDER_CONTINUATION_KEY));
             assert!(!response.extra.contains_key(THINKING_DISPLAY_KEY));
             assert!(!response.extra.contains_key(TURN_DISPLAY_ANCHOR_KEY));
+            assert!(!response.extra.contains_key(BGTASK_KEY));
+            assert!(!response.extra.contains_key(BGTASK_REPORT_KEY));
         }
         assert_eq!(
             hooked_responses[0].extra.get("provider_response_meta"),

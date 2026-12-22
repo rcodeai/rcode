@@ -193,6 +193,9 @@ Error precedence in `Engine::run` is unchanged: a reverse-shutdown error is retu
 
 - **`CORE-API-03` (Hierarchical `Scope` & `Services`)**: `Scope` is a cheap-to-clone (`Arc`-backed) execution handle exposing all microkernel primitives and supporting arbitrary child forking (`fork()`, `fork_with_pinned_config(...)`).
 
+In addition to ordinary forks, provide a supervised fork that keeps the caller as lookup and identity parent, preserves its effective pinned snapshot, and derives cancellation from a supplied live ancestor in that same scope tree. Reject unrelated lifetime owners. This is the explicit exception to automatic parent cancellation; the caller supervises cancellation until handoff. Core must not interpret domain state.
+
+
 ```rust
 // Spec: CORE-API-03
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]

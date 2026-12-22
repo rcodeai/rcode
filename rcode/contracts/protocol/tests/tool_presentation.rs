@@ -81,6 +81,7 @@ fn tool_presentation_dto_roundtrips_all_modes_statuses_and_references() {
         (ToolPresentationStatus::Failed, "failed"),
         (ToolPresentationStatus::Cancelled, "cancelled"),
         (ToolPresentationStatus::OutcomeUnknown, "outcome_unknown"),
+        (ToolPresentationStatus::Backgrounded, "backgrounded"),
     ] {
         assert_eq!(serde_json::to_value(status).expect("serialize status"), json!(wire));
         let decoded: ToolPresentationStatus =
@@ -1309,6 +1310,112 @@ fn failed_reference_projection_keeps_events_body_free_and_pages_stored_error() {
     assert_eq!(presentation.summary, reason);
     assert_eq!(presentation.content.as_deref(), Some(output));
     assert_eq!(projected.content, output);
+}
+
+#[test]
+fn backgrounded_ack_is_body_free_even_after_replay_and_retains_late_extra() {
+    let session = session_id();
+    let call = tool_call("call-bg", "read_file");
+    let owner = ToolPresentationOwner::new(running_root(&call, "exec-bg"));
+    let handle = owner.handle();
+    handle.configure(ToolPresentationHints {
+        mode: ToolPresentationMode::Stream,
+        title: Some("Read".to_string()),
+        summary: None,
+    });
+    handle.chunk("preview-body-sentinel").expect("preview chunk");
+    assert!(owner.mark_backgrounded());
+    assert!(owner.is_backgrounded());
+
+    let ack_result = result_for("call-bg", "read_file", "ack-body-sentinel", false, true);
+    let sealed = owner
+        .finish(ToolPresentationStatus::Succeeded, Some(&ack_result))
+        .expect("backgrounded handoff seals");
+    assert_eq!(sealed.status, ToolPresentationStatus::Backgrounded);
+    assert_eq!(sealed.summary, "backgrounded");
+    assert_eq!(sealed.content, None);
+    assert!(!sealed.truncated);
+    assert_eq!(sealed.result_markdown, None);
+    assert_eq!(sealed.preview, None);
+    assert_eq!(owner.finish(ToolPresentationStatus::Failed, Some(&ack_result)), None);
+
+    let late_extra = json!({"display": "late-extra-sentinel"})
+        .as_object()
+        .cloned()
+        .expect("extra object");
+    handle
+        .submit_extra(late_extra.clone())
+        .expect("late extra remains accepted after the ack");
+    assert_eq!(owner.accepted_extra(), Some(late_extra.clone()));
+    handle.close_extra();
+    assert!(handle
+        .submit_extra(json!({"display": "closed"}).as_object().cloned().unwrap())
+        .is_err());
+
+    let mut ack_message = DialogMessage::tool_result(&ack_result, 20);
+    owner.write_metadata(&mut ack_message);
+    let metadata = ack_message
+        .extra
+        .get(TOOL_PRESENTATION_KEY)
+        .expect("ack metadata");
+    assert_eq!(metadata["status"], json!("backgrounded"));
+    assert_eq!(metadata["display_eligible"], json!(false));
+    assert!(metadata.get("content").is_none());
+    assert!(metadata.get("result_markdown").is_none());
+    assert!(metadata.get("display_id").is_none());
+    assert!(metadata.get("provider_extra").is_none());
+    let metadata_json = serde_json::to_string(metadata).expect("metadata json");
+    assert!(!metadata_json.contains("ack-body-sentinel"));
+    assert!(!metadata_json.contains("late-extra-sentinel"));
+
+    let messages = vec![
+        DialogMessage::assistant("calling", vec![call], 10),
+        ack_message.clone(),
+    ];
+    let history = ToolPresentation::history(&session, &messages);
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].status, ToolPresentationStatus::Backgrounded);
+    assert_eq!(history[0].content, None);
+    assert_eq!(history[0].result_markdown, None);
+    let summaries = ToolPresentation::history_summaries(&session, &messages);
+    assert_eq!(summaries[0].content, None);
+    assert_eq!(summaries[0].result_markdown, None);
+    let page = tool_presentation_page(&history, None, 10).expect("backgrounded page");
+    assert_eq!(page.items[0].content, None);
+    assert_eq!(page.items[0].result_markdown, None);
+    let detail = ToolPresentation::history_detail(
+        &session,
+        &messages,
+        &history[0].execution_id,
+        0,
+        TOOL_PRESENTATION_DETAIL_DEFAULT_LIMIT,
+    )
+    .expect("backgrounded detail")
+    .expect("backgrounded row");
+    assert_eq!(detail.presentation.content, None);
+    assert_eq!(detail.presentation.result_markdown, None);
+    assert!(ToolPresentation::history_detail(
+        &session,
+        &messages,
+        &history[0].execution_id,
+        1,
+        TOOL_PRESENTATION_DETAIL_DEFAULT_LIMIT,
+    )
+    .is_err());
+
+    let child_message = SubagentMessage::from_dialog(&ack_message);
+    assert_eq!(child_message.content, "");
+    let child_presentation = child_message
+        .presentation
+        .expect("child backgrounded presentation");
+    assert_eq!(child_presentation.status, ToolPresentationStatus::Backgrounded);
+    assert_eq!(child_presentation.content, None);
+    assert_eq!(child_presentation.result_markdown, None);
+
+    let mut newer = history[0].clone();
+    newer.revision += 1;
+    newer.status = ToolPresentationStatus::Succeeded;
+    assert!(!history[0].accepts(&newer));
 }
 
 #[test]

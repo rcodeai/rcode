@@ -475,11 +475,39 @@ impl ResumeSubagentTool {
         arguments: Map<String, Value>,
         presentation: ToolPresentationHandle,
     ) -> CoreResult<SubagentToolOutcome> {
-        self.execute_for_runtime_with(
+        let limits = *self
+            .limits
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.execute_for_runtime_with_limits(
             scope,
             workspace_policy,
             arguments,
             Some(presentation),
+            limits,
+        )
+        .await
+    }
+
+    /// Executes a presented resume with the launch-kind switches pinned at invocation admission.
+    ///
+    /// A later reload cannot change authorization for work already admitted.
+    ///
+    /// Spec: TOOL-API-04, PROTO-API-06
+    pub(crate) async fn execute_for_runtime_presented_with_limits(
+        &self,
+        scope: &Scope,
+        workspace_policy: &WorkspacePolicy,
+        arguments: Map<String, Value>,
+        presentation: ToolPresentationHandle,
+        limits: SubagentLimits,
+    ) -> CoreResult<SubagentToolOutcome> {
+        self.execute_for_runtime_with_limits(
+            scope,
+            workspace_policy,
+            arguments,
+            Some(presentation),
+            limits,
         )
         .await
     }
@@ -490,6 +518,28 @@ impl ResumeSubagentTool {
         workspace_policy: &WorkspacePolicy,
         arguments: Map<String, Value>,
         presentation: Option<ToolPresentationHandle>,
+    ) -> CoreResult<SubagentToolOutcome> {
+        let limits = *self
+            .limits
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.execute_for_runtime_with_limits(
+            scope,
+            workspace_policy,
+            arguments,
+            presentation,
+            limits,
+        )
+        .await
+    }
+
+    async fn execute_for_runtime_with_limits(
+        &self,
+        scope: &Scope,
+        workspace_policy: &WorkspacePolicy,
+        arguments: Map<String, Value>,
+        presentation: Option<ToolPresentationHandle>,
+        limits: SubagentLimits,
     ) -> CoreResult<SubagentToolOutcome> {
         let agent_id = nonblank_string_argument(&arguments, AGENT_ID_ARGUMENT)?;
         let task = match arguments.get(TASK_ARGUMENT) {
@@ -506,10 +556,6 @@ impl ResumeSubagentTool {
                 )));
             }
         };
-        let limits = *self
-            .limits
-            .read()
-            .unwrap_or_else(PoisonError::into_inner);
         let resume = SubagentResume {
             agent_id: AgentId::new(agent_id.to_string()),
             task,

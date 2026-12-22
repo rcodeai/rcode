@@ -204,6 +204,28 @@ fn tools() -> Vec<ToolDefinition> {
     ]
 }
 
+fn expected_bgtask_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "description": {"type": "string", "minLength": 1, "pattern": "\\S"},
+            "id": {"type": "string", "minLength": 1, "pattern": "\\S"},
+            "mode": {
+                "type": "string",
+                "enum": ["auto", "foreground", "background"],
+                "default": "auto",
+            },
+            "policy": {
+                "type": "string",
+                "enum": ["always", "on_failure", "never"],
+                "default": "always",
+            },
+        },
+        "required": ["description"],
+        "additionalProperties": false,
+    })
+}
+
 fn history() -> Vec<DialogMessage> {
     vec![
         DialogMessage::user("read the file", 1),
@@ -427,7 +449,8 @@ async fn streams_text_then_completed_with_tool_calls_and_usage() {
                 "nested": {
                     "type": "object",
                     "properties": { "x": { "type": "integer" } },
-                }
+                },
+                "bgtask": expected_bgtask_schema(),
             },
             "required": ["nested"],
         })
@@ -436,6 +459,7 @@ async fn streams_text_then_completed_with_tool_calls_and_usage() {
 
 #[tokio::test]
 async fn chat_function_tools_send_strict_false_with_unmodified_optional_schema_in_each_dialect() {
+    let bgtask = expected_bgtask_schema();
     let expected_tools = json!([
         {
             "type": "function",
@@ -451,6 +475,7 @@ async fn chat_function_tools_send_strict_false_with_unmodified_optional_schema_i
                             "description": "Maximum lines",
                             "default": 10,
                         },
+                        "bgtask": bgtask.clone(),
                     },
                     "required": ["path"],
                 },
@@ -468,7 +493,8 @@ async fn chat_function_tools_send_strict_false_with_unmodified_optional_schema_i
                         "nested": {
                             "type": "object",
                             "properties": {"x": {"type": "integer"}},
-                        }
+                        },
+                        "bgtask": bgtask,
                     },
                     "required": ["nested"],
                 },

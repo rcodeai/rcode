@@ -206,6 +206,10 @@ Custom thinking-level tokens are passed to provider-native request fields withou
 
 The upstream provider decides whether it accepts an unfamiliar token; rcode does not infer support from a model name or catalog entry.
 
+## Tool schema projection
+
+Every tool-capable provider dialect receives the shared Protocol-projected tool schema. This keeps each tool's non-framework constraints and adds the optional reserved `bgtask` object; adapters preserve framework arguments during complete and streamed decoding, and only the executor strips and interprets them.
+
 ## Turn injection projection
 
 Live turn injections are stored in canonical history with their requested `user` or `system` role and `extra.turn_injection = {"id", "source_id"}` provenance. User injections keep the `user` role for every adapter. Chat Completions (`openai_compat`) and Responses (`openai`, `deepseek_responses`) preserve injected system messages in place.
@@ -213,6 +217,8 @@ Live turn injections are stored in canonical history with their requested `user`
 Anthropic Messages receives a provider-facing copy because it does not accept positional system messages mid-conversation. Each marked system injection becomes a labelled user notice at the same position, prefixed `[Turn injection <id> from <source_id>]` followed by its content. The same projection applies to any adapter reporting that it cannot preserve positional system injections.
 
 Projection changes only the outgoing request copy. Canonical history, message order, count, native continuation prefixes, and the system prompt remain unchanged; notices are never hoisted into the system prompt. The canonical `turn_injection` marker is never exposed to the model wire.
+
+Background task reports are also model-visible system records in the owner's context. Private report provenance is stripped from provider requests, and adapters that cannot preserve positional system messages project the visible report at its original position instead of hoisting it into the system prompt.
 
 ## Native provider continuation and stored data
 
@@ -268,7 +274,7 @@ Hooks and fallback candidates cannot bypass the shape or prefix checks: before-r
 
 The complete native payload remains attached to the assistant message and is retained by session history, checkpoints, and completed-response events. Provider-returned payloads may contain sensitive data, so treat those stores and event consumers accordingly.
 
-Native continuation does not change existing history trimming or checkpoint retention behavior.
+Native continuation does not change existing history storage or checkpoint retention behavior.
 
 `LLM_BEFORE_REQUEST` receives request-message copies with both `provider_continuation` and `thinking_display` removed; `LLM_AFTER_RESPONSE` does not receive the native envelope.
 

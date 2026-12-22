@@ -5,9 +5,10 @@
 use crate::util::lock_or_recover;
 use rcode_core::{CoreError, CoreResult, Scope, StateKey};
 use rcode_protocol::{
-    topics, AgentId, DialogMessage, Role, SessionId, ToolCallRequest, ToolCallResult,
-    ToolPresentation, ToolPresentationHandle, ToolPresentationOwner, ToolPresentationStatus,
-    ToolReference, ToolRegistry, TurnId, TOOL_PRESENTATION_KEY,
+    keys, strip_bgtask_extra, topics, AgentId, BgTaskReport, DialogMessage, Role, SessionId,
+    Tool, ToolCallRequest, ToolCallResult, ToolPresentation, ToolPresentationHandle,
+    ToolPresentationOwner, ToolPresentationStatus, ToolReference, ToolRegistry, TurnId,
+    TOOL_PRESENTATION_KEY,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Mutex;
@@ -176,17 +177,17 @@ pub(crate) fn seal_invocation(
     owner.finish(status, result)
 }
 
-/// Projects display-only Markdown results from ordered persisted tool history.
-///
-/// Missing provider registry support is a safe fallback to no rendered frames; callbacks run
-/// only through the shared zero-I/O projection and never re-execute tools.
-pub(crate) fn history_result_markdown(
+/// Projects display-only Markdown results for one exact agent's persisted history.
+pub(crate) fn history_result_markdown_for_agent(
     session_id: &SessionId,
+    agent_id: &AgentId,
     messages: &[DialogMessage],
     registry: Option<&ToolRegistry>,
 ) -> BTreeMap<usize, String> {
     match registry {
-        Some(registry) => ToolPresentation::history_results(session_id, messages, registry),
+        Some(registry) => {
+            ToolPresentation::history_results_for_agent(session_id, agent_id, messages, registry)
+        }
         None => BTreeMap::new(),
     }
 }
@@ -209,6 +210,7 @@ pub(crate) fn history_result_at(
 /// metadata are left untouched so shared legacy/reference redaction keeps ownership.
 pub(crate) fn redact_replay_messages(messages: &mut [DialogMessage]) {
     for message in messages {
+        strip_bgtask_extra(&mut message.extra);
         let Some(presentation) = message.extra.get_mut(TOOL_PRESENTATION_KEY) else {
             continue;
         };
@@ -221,27 +223,134 @@ pub(crate) fn redact_replay_messages(messages: &mut [DialogMessage]) {
     }
 }
 
-/// Resolves the absolute tool-message index for one validated persisted execution identity.
+/// Projects tool Markdown, writes public report summaries onto replay copies, then redacts
+/// private background and provider metadata without mutating stored history.
+pub(crate) fn project_replay_messages(
+    session_id: &SessionId,
+    agent_id: &AgentId,
+    messages: &mut [DialogMessage],
+    registry: Option<&ToolRegistry>,
+) -> BTreeMap<usize, String> {
+    let results = history_result_markdown_for_agent(session_id, agent_id, messages, registry);
+    for message in messages.iter_mut() {
+        if message.role != Role::System {
+            continue;
+        }
+        let presentation = match message.bg_task_report() {
+            Some(report) => {
+                ToolPresentation::from_bg_task_report(&report, session_id, agent_id, None)
+            }
+            None => None,
+        };
+        if let Some(presentation) = presentation {
+            presentation.write_report_replay_metadata(message);
+        }
+    }
+    redact_replay_messages(messages);
+    results
+}
+
+/// Builds the independent display snapshot for one terminal background report row.
 ///
-/// The ordered summary projection shares the exact metadata and legacy identity rules used by
-/// detail reads, so repeated call IDs within different batches remain distinct.
+/// The shared protocol conversion supplies the stable report execution identity, status, true
+/// result body, description and verified provider Markdown. Unknown outcomes, ineligible
+/// reports, and provider display-id mismatches never yield a frame.
+///
+/// Spec: PROTO-API-13, AGT-API-04
+pub(crate) fn report_presentation(
+    report: &BgTaskReport,
+    provider: Option<&dyn Tool>,
+) -> ToolPresentation {
+    if let Some(presentation) = ToolPresentation::from_bg_task_report(
+        report,
+        &report.origin.session_id,
+        &report.origin.agent_id,
+        provider,
+    ) {
+        return presentation;
+    }
+    let mut presentation = ToolPresentation::running(
+        report.origin.session_id.clone(),
+        report.origin.agent_id.clone(),
+        report.origin.turn_id.clone(),
+        report.presentation_execution_id(),
+        report.origin.parent_execution_id.clone(),
+        report.origin.is_root,
+        &report.request,
+    );
+    presentation.title = report.description.clone();
+    presentation.status = report.presentation_status();
+    presentation.revision = 1;
+    presentation
+}
+
+/// Publishes one durably appended report under its authentic owner scope.
+///
+/// Verifies the retained scope carries the matching inherited agent context and that the
+/// payload identity is the exact report identity before inserting a live child activity or
+/// publishing the terminal presentation. Display failures never affect the durable report.
+///
+/// Spec: PROTO-API-13, PROTO-API-03, AGT-API-04
+pub(crate) async fn publish_report(published: &crate::background_store::ReportPublished<'_>) {
+    let report = published.report;
+    let presentation = published.presentation;
+    if !report_publication_owner_matches(&published.scope, report, presentation) {
+        tracing::warn!(
+            task = %report.task_id.0,
+            "skipped background report publication with mismatched owner or payload identity"
+        );
+        return;
+    }
+    if !report.origin.is_root {
+        published.handle.child_displays.apply_report_presentation(
+            &report.origin.agent_id,
+            presentation,
+        );
+    }
+    publish_completed(&published.scope, presentation.clone()).await;
+}
+
+/// Verifies the retained scope carries the exact authentic owner context and that the payload
+/// identity is the report's independent presentation identity.
+fn report_publication_owner_matches(
+    scope: &Scope,
+    report: &BgTaskReport,
+    presentation: &ToolPresentation,
+) -> bool {
+    if report.validate().is_err() {
+        return false;
+    }
+    let Ok(Some(context)) = scope.get_inherited(&keys::AGENT_CONTEXT) else {
+        return false;
+    };
+    let root_agent = crate::runtime::root_agent_id(&report.origin.session_id);
+    let root_context = context.parent_agent_id.is_none()
+        && context.depth == 0
+        && context.agent_id == root_agent;
+    report.origin.session_id == context.session_id
+        && report.origin.agent_id == context.agent_id
+        && report.origin.is_root == (report.origin.agent_id == root_agent)
+        && report.origin.is_root == root_context
+        && presentation.session_id == report.origin.session_id
+        && presentation.agent_id == report.origin.agent_id
+        && presentation.is_root == report.origin.is_root
+        && presentation.execution_id == report.presentation_execution_id()
+}
+
+/// Resolves the absolute message index for one validated persisted execution identity.
+///
+/// The ordered summary and detail projections share the exact metadata, legacy and report
+/// identity rules, so repeated call IDs within different batches remain distinct and report
+/// rows stay aligned with their system-message positions.
 pub(crate) fn persisted_tool_message_index(
     session_id: &SessionId,
     messages: &[DialogMessage],
     execution_id: &str,
 ) -> Option<usize> {
-    let summaries = ToolPresentation::history_summaries(session_id, messages);
-    let mut rows = summaries.into_iter();
-    for (index, message) in messages.iter().enumerate() {
-        if message.role != Role::Tool {
-            continue;
-        }
-        let row = rows.next()?;
-        if row.execution_id == execution_id {
-            return Some(index);
-        }
-    }
-    None
+    ToolPresentation::history_indexed_summaries(session_id, messages)
+        .into_iter()
+        .find(|(_, row)| row.execution_id == execution_id)
+        .map(|(index, _)| index)
 }
 
 fn has_valid_linkage(presentation: &ToolPresentation) -> bool {
@@ -372,7 +481,13 @@ pub(crate) fn merge_root_presentations(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rcode_protocol::{TurnInterval, TurnMetricsTotals, TOOL_PRESENTATION_KEY};
+    use rcode_protocol::{
+        AgentContextState, BgTaskAck, BgTaskId, BgTaskOrigin, BgTaskPolicy, BgTaskStatus,
+        ContextMode, ToolCallRequest, ToolCallResult, ToolDefinition, ToolPresentationHints,
+        TurnId, TurnInterval, TurnMetricsTotals, WorkspacePolicy, BGTASK_KEY,
+        BGTASK_RECORD_VERSION, BGTASK_REPORT_KEY, TOOL_PRESENTATION_KEY,
+    };
+    use std::sync::Arc;
 
     fn call(id: &str) -> ToolCallRequest {
         ToolCallRequest {
@@ -556,5 +671,370 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["exec-1", "exec-2"]
         );
+    }
+
+    struct ReportRenderTool {
+        display_id: Option<&'static str>,
+    }
+
+    #[async_trait::async_trait]
+    impl Tool for ReportRenderTool {
+        fn definition(&self) -> ToolDefinition {
+            ToolDefinition {
+                name: "lookup".to_string(),
+                description: "lookup tool".to_string(),
+                parameters: Vec::new(),
+                raw_json_schema: None,
+            }
+        }
+
+        fn presentation(&self, _call: &ToolCallRequest) -> ToolPresentationHints {
+            ToolPresentationHints::default()
+        }
+
+        async fn execute(
+            &self,
+            _scope: &Scope,
+            _workspace_policy: &WorkspacePolicy,
+            _args: serde_json::Map<String, serde_json::Value>,
+        ) -> CoreResult<String> {
+            Ok(String::new())
+        }
+
+        fn render_result(
+            &self,
+            _call: &ToolCallRequest,
+            result: &ToolCallResult,
+            extra: Option<&serde_json::Map<String, serde_json::Value>>,
+        ) -> Option<String> {
+            let marker = extra
+                .and_then(|extra| extra.get("kind"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("none");
+            Some(format!("rendered:{}:{marker}", result.output))
+        }
+
+        fn display_id(&self) -> Option<&str> {
+            self.display_id
+        }
+    }
+
+    fn background_report(status: BgTaskStatus) -> BgTaskReport {
+        let session = SessionId::new("report-session");
+        let agent = AgentId::new("report-session.agent-0");
+        let ack = BgTaskAck {
+            version: BGTASK_RECORD_VERSION,
+            task_id: BgTaskId::new("job-report"),
+            description: "render it".to_string(),
+            policy: BgTaskPolicy::Always,
+            origin: BgTaskOrigin {
+                session_id: session,
+                agent_id: agent,
+                turn_id: TurnId::new("turn-report"),
+                execution_id: "exec-report".to_string(),
+                call_id: "call-report".to_string(),
+                tool_name: "lookup".to_string(),
+                is_root: true,
+                parent_execution_id: None,
+            },
+        };
+        let result = (status != BgTaskStatus::OutcomeUnknown).then(|| ToolCallResult {
+            call_id: ack.origin.call_id.clone(),
+            name: ack.origin.tool_name.clone(),
+            output: "done".to_string(),
+            is_error: false,
+            truncated: false,
+        });
+        let mut provider_extra = serde_json::Map::new();
+        provider_extra.insert("kind".to_string(), serde_json::json!("extra"));
+        BgTaskReport {
+            version: BGTASK_RECORD_VERSION,
+            task_id: ack.task_id.clone(),
+            description: ack.description.clone(),
+            policy: ack.policy,
+            status,
+            origin: ack.origin.clone(),
+            request: ToolCallRequest {
+                id: ack.origin.call_id.clone(),
+                name: ack.origin.tool_name.clone(),
+                arguments: serde_json::Map::new(),
+            },
+            result,
+            provider_extra: Some(provider_extra),
+            display_eligible: true,
+            display_id: Some("stable-display".to_string()),
+            duration_ms: Some(9),
+        }
+    }
+
+    #[test]
+    fn report_presentation_binds_independent_identity_and_verified_render_only() {
+        let report = background_report(BgTaskStatus::Succeeded);
+        report.validate().expect("valid report");
+        let tool = ReportRenderTool {
+            display_id: Some("stable-display"),
+        };
+        let tool_ref: &dyn Tool = &tool;
+        let presentation = report_presentation(&report, Some(tool_ref));
+        assert_eq!(
+            presentation.execution_id,
+            "bgtask-report:job-report@exec-report"
+        );
+        assert_ne!(presentation.execution_id, report.origin.execution_id);
+        assert_eq!(presentation.status, ToolPresentationStatus::Succeeded);
+        assert_eq!(presentation.summary, "succeeded");
+        assert_eq!(presentation.content.as_deref(), Some("done"));
+        assert_eq!(
+            presentation.result_markdown.as_deref(),
+            Some("rendered:done:extra")
+        );
+        assert_eq!(presentation.duration_ms, Some(9));
+
+        let mut mismatched = report.clone();
+        mismatched.display_id = Some("other-display".to_string());
+        mismatched.validate().expect("still structurally valid");
+        assert_eq!(
+            report_presentation(&mismatched, Some(tool_ref)).result_markdown,
+            None
+        );
+
+        let mut unknown = background_report(BgTaskStatus::OutcomeUnknown);
+        unknown.result = None;
+        unknown.display_eligible = false;
+        unknown.display_id = None;
+        unknown.provider_extra = None;
+        unknown.validate().expect("valid unknown outcome");
+        let unknown_presentation = report_presentation(&unknown, Some(tool_ref));
+        assert_eq!(
+            unknown_presentation.status,
+            ToolPresentationStatus::OutcomeUnknown
+        );
+        assert_eq!(unknown_presentation.summary, "outcome_unknown");
+        assert_eq!(unknown_presentation.content, None);
+        assert_eq!(unknown_presentation.result_markdown, None);
+    }
+
+    #[test]
+    fn replay_redaction_strips_private_background_provenance_and_projects_report_rows() {
+        let report = background_report(BgTaskStatus::Succeeded);
+        let mut report_message = DialogMessage::system("report body", 5);
+        report.write_to_message(&mut report_message).expect("report extra");
+        let mut ack_message = DialogMessage::tool_result(
+            &ToolCallResult {
+                call_id: report.origin.call_id.clone(),
+                name: report.origin.tool_name.clone(),
+                output: "ack".to_string(),
+                is_error: false,
+                truncated: false,
+            },
+            4,
+        );
+        let ack = BgTaskAck {
+            version: BGTASK_RECORD_VERSION,
+            task_id: report.task_id.clone(),
+            description: report.description.clone(),
+            policy: report.policy,
+            origin: report.origin.clone(),
+        };
+        ack.write_to_message(&mut ack_message).expect("ack extra");
+        let original_owner = ToolPresentationOwner::new(ToolPresentation::running(
+            report.origin.session_id.clone(),
+            report.origin.agent_id.clone(),
+            report.origin.turn_id.clone(),
+            report.origin.execution_id.clone(),
+            report.origin.parent_execution_id.clone(),
+            report.origin.is_root,
+            &report.request,
+        ));
+        assert!(original_owner.mark_backgrounded());
+        original_owner
+            .finish(ToolPresentationStatus::Succeeded, None)
+            .expect("backgrounded ack seals");
+        original_owner.write_metadata(&mut ack_message);
+        let assistant = DialogMessage::assistant("calling", vec![report.request.clone()], 3);
+        assert!(report_message.extra.contains_key(BGTASK_REPORT_KEY));
+        assert!(ack_message.extra.contains_key(BGTASK_KEY));
+
+        let stored = vec![
+            assistant,
+            ack_message.clone(),
+            report_message.clone(),
+        ];
+        let stored_rows =
+            ToolPresentation::history_indexed(&report.origin.session_id, &stored);
+        let stored_report = stored_rows.get(&2).expect("stored report row");
+        assert_eq!(stored_report.execution_id, report.presentation_execution_id());
+        assert_eq!(stored_report.status, ToolPresentationStatus::Succeeded);
+        assert_eq!(stored_report.title, report.description);
+
+        let registry = Arc::new(ToolRegistry::new());
+        registry
+            .register(Arc::new(ReportRenderTool {
+                display_id: Some("stable-display"),
+            }))
+            .expect("register report render provider");
+        let mut replay = stored.clone();
+        let results = project_replay_messages(
+            &report.origin.session_id,
+            &report.origin.agent_id,
+            &mut replay,
+            Some(registry.as_ref()),
+        );
+        assert_eq!(
+            results.get(&2).map(String::as_str),
+            Some("rendered:done:extra")
+        );
+        assert!(!replay[1].extra.contains_key(BGTASK_KEY));
+        assert!(!replay[2].extra.contains_key(BGTASK_REPORT_KEY));
+        assert!(replay[2].extra.contains_key(TOOL_PRESENTATION_KEY));
+        assert!(stored[1].extra.contains_key(BGTASK_KEY));
+        assert!(stored[2].extra.contains_key(BGTASK_REPORT_KEY));
+
+        let rows = ToolPresentation::history_indexed(&report.origin.session_id, &replay);
+        let replay_report = rows.get(&2).expect("replay report row");
+        assert_eq!(replay_report.execution_id, report.presentation_execution_id());
+        assert_eq!(replay_report.status, ToolPresentationStatus::Succeeded);
+        assert_eq!(replay_report.title, report.description);
+        assert_eq!(replay_report.content, None);
+        assert_eq!(replay_report.result_markdown, None);
+        let sanitized = serde_json::to_string(&replay[2].extra)
+            .expect("sanitized report replay metadata");
+        assert!(!sanitized.contains("bgtask_report"));
+        assert!(!sanitized.contains("provider_extra"));
+        assert!(!sanitized.contains("display_id"));
+        assert!(!sanitized.contains("display_eligible"));
+        let other_rows = ToolPresentation::history_indexed(
+            &SessionId::new("other-session"),
+            &stored,
+        );
+        assert!(!other_rows
+            .values()
+            .any(|row| row.execution_id == report.presentation_execution_id()));
+    }
+
+    #[test]
+    fn persisted_tool_message_index_stays_aligned_with_report_rows() {
+        let report = background_report(BgTaskStatus::Succeeded);
+        let mut report_message = DialogMessage::system("report body", 2);
+        report
+            .write_to_message(&mut report_message)
+            .expect("report extra");
+        let ack_message = DialogMessage::tool_result(
+            &ToolCallResult {
+                call_id: report.origin.call_id.clone(),
+                name: report.origin.tool_name.clone(),
+                output: "ack".to_string(),
+                is_error: false,
+                truncated: false,
+            },
+            1,
+        );
+        let messages = vec![ack_message, report_message];
+        let summaries =
+            ToolPresentation::history_summaries(&report.origin.session_id, &messages);
+        assert_eq!(summaries.len(), 2);
+        assert_eq!(
+            persisted_tool_message_index(
+                &report.origin.session_id,
+                &messages,
+                &summaries[0].execution_id,
+            ),
+            Some(0)
+        );
+        assert_eq!(
+            persisted_tool_message_index(
+                &report.origin.session_id,
+                &messages,
+                &report.presentation_execution_id(),
+            ),
+            Some(1)
+        );
+        assert_eq!(
+            persisted_tool_message_index(
+                &report.origin.session_id,
+                &messages,
+                &summaries[1].execution_id,
+            ),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn report_publication_requires_authentic_owner_scope_and_exact_payload() {
+        let root_report = background_report(BgTaskStatus::Succeeded);
+        let session = root_report.origin.session_id.clone();
+        let root_agent = root_report.origin.agent_id.clone();
+        let root_presentation =
+            ToolPresentation::from_bg_task_report(&root_report, &session, &root_agent, None)
+                .expect("root report presentation");
+
+        let root_scope = Scope::new_root(rcode_core::ConfigDocument::new());
+        assert!(!report_publication_owner_matches(
+            &root_scope,
+            &root_report,
+            &root_presentation,
+        ));
+        let agent_scope = root_scope.fork();
+        agent_scope.set_local(
+            &keys::AGENT_CONTEXT,
+            AgentContextState {
+                session_id: session.clone(),
+                agent_id: root_agent.clone(),
+                parent_agent_id: None,
+                depth: 0,
+                context_mode: ContextMode::Isolated,
+                role: None,
+                allowed_tools: None,
+            },
+        );
+        assert!(report_publication_owner_matches(
+            &agent_scope,
+            &root_report,
+            &root_presentation,
+        ));
+        let task_scope = agent_scope.fork();
+        assert!(report_publication_owner_matches(
+            &task_scope,
+            &root_report,
+            &root_presentation,
+        ));
+
+        let mut child_report = root_report.clone();
+        let child = AgentId::new("child-owner");
+        child_report.origin.agent_id = child.clone();
+        child_report.origin.is_root = false;
+        let child_presentation =
+            ToolPresentation::from_bg_task_report(&child_report, &session, &child, None)
+                .expect("child report presentation");
+        assert!(!report_publication_owner_matches(
+            &agent_scope,
+            &child_report,
+            &child_presentation,
+        ));
+        let child_agent_scope = root_scope.fork();
+        child_agent_scope.set_local(
+            &keys::AGENT_CONTEXT,
+            AgentContextState {
+                session_id: session.clone(),
+                agent_id: child.clone(),
+                parent_agent_id: Some(root_agent),
+                depth: 1,
+                context_mode: ContextMode::Isolated,
+                role: None,
+                allowed_tools: None,
+            },
+        );
+        assert!(report_publication_owner_matches(
+            &child_agent_scope,
+            &child_report,
+            &child_presentation,
+        ));
+        let mut wrong_identity = child_presentation.clone();
+        wrong_identity.execution_id = "bgtask-report:job-report@other-exec".to_string();
+        assert!(!report_publication_owner_matches(
+            &child_agent_scope,
+            &child_report,
+            &wrong_identity,
+        ));
     }
 }

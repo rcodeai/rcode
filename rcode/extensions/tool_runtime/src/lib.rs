@@ -12,6 +12,7 @@ mod config;
 mod bindings;
 mod events;
 mod executor;
+mod executor_bgtask;
 mod output;
 mod policy;
 mod tools;
@@ -30,9 +31,9 @@ use rcode_protocol::{
     keys, SubagentSpawner, Tool, ToolExecutor, ToolRegistry, ToolReservation, ToolVisibility,
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
-/// Registry-lifetime ownership handles and bindings for the six built-in tool names.
+/// Registry-lifetime ownership handles and bindings for the built-in tool names.
 ///
 /// Spec: TOOL-API-01, TOOL-API-04, TOOL-DEC-04
 struct BuiltinBindings {
@@ -44,6 +45,10 @@ struct BuiltinBindings {
     spawn_subagent: ToolReservation,
     spawn_custom_subagent: ToolReservation,
     resume_subagent: ToolReservation,
+    bgtask_list: ToolReservation,
+    bgtask_get: ToolReservation,
+    bgtask_stop: ToolReservation,
+    bgtask_wait: ToolReservation,
     subagent_tools: Arc<executor::SubagentToolBindings>,
     subagent_limits: Arc<std::sync::RwLock<tools::SubagentLimits>>,
     /// Set once `post_init` found the spawner service and registered both spawn bridges.
@@ -96,11 +101,55 @@ fn visibility(enabled: bool) -> ToolVisibility {
     if enabled { ToolVisibility::Visible } else { ToolVisibility::Hidden }
 }
 
+/// Background-task timing values pinned for one tool invocation.
+///
+/// Spec: TOOL-API-02
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BgtaskTiming {
+    pub(crate) auto_after_ms: u64,
+    pub(crate) wake_delay_ms: u64,
+}
+
+impl Default for BgtaskTiming {
+    fn default() -> Self {
+        let configuration = ToolRuntimeConfig::default();
+        Self {
+            auto_after_ms: configuration.bgtask_auto_after_ms,
+            wake_delay_ms: configuration.bgtask_wake_delay_ms,
+        }
+    }
+}
+
+/// Hot-reloadable background-task timing state sampled once per invocation.
+///
+/// Spec: TOOL-API-02
+#[derive(Debug, Default)]
+pub(crate) struct BgtaskTimingSampler {
+    current: RwLock<BgtaskTiming>,
+}
+
+impl BgtaskTimingSampler {
+    /// Samples both timing values as one consistent pair for an invocation.
+    pub(crate) fn sample(&self) -> BgtaskTiming {
+        *self.current.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Applies a committed effective configuration.
+    pub(crate) fn apply(&self, configuration: &ToolRuntimeConfig) {
+        let timing = BgtaskTiming {
+            auto_after_ms: configuration.bgtask_auto_after_ms,
+            wake_delay_ms: configuration.bgtask_wake_delay_ms,
+        };
+        *self.current.write().unwrap_or_else(PoisonError::into_inner) = timing;
+    }
+}
+
 /// Official tool-runtime extension.
 ///
 /// Spec: TOOL-API-01
 pub struct ToolRuntimeExtension {
     max_parallel_calls: Arc<AtomicUsize>,
+    bgtask_timing: Arc<BgtaskTimingSampler>,
     builtins: Mutex<Option<BuiltinBindings>>,
     config_bindings: Mutex<Option<bindings::OwnerBindings>>,
     resolution: Arc<ConfigResolutionContext>,
@@ -112,6 +161,7 @@ pub struct ToolRuntimeExtension {
 pub fn create_extension() -> CoreResult<Arc<dyn Extension>> {
     Ok(Arc::new(ToolRuntimeExtension {
         max_parallel_calls: Arc::new(AtomicUsize::new(1)),
+        bgtask_timing: Arc::new(BgtaskTimingSampler::default()),
         builtins: Mutex::new(None),
         config_bindings: Mutex::new(None),
         resolution: Arc::new(ConfigResolutionContext::new(system_home())),
@@ -125,6 +175,7 @@ impl ToolRuntimeExtension {
     fn with_home(home: Option<std::path::PathBuf>) -> Self {
         Self {
             max_parallel_calls: Arc::new(AtomicUsize::new(1)),
+            bgtask_timing: Arc::new(BgtaskTimingSampler::default()),
             builtins: Mutex::new(None),
             config_bindings: Mutex::new(None),
             resolution: Arc::new(ConfigResolutionContext::new(home)),
@@ -200,10 +251,15 @@ impl Extension for ToolRuntimeExtension {
         let spawn_subagent = registry.reserve("spawn_subagent")?;
         let spawn_custom_subagent = registry.reserve("spawn_custom_subagent")?;
         let resume_subagent = registry.reserve("resume_subagent")?;
+        let bgtask_list = registry.reserve(tools::BGTASK_LIST_TOOL_NAME)?;
+        let bgtask_get = registry.reserve(tools::BGTASK_GET_TOOL_NAME)?;
+        let bgtask_stop = registry.reserve(tools::BGTASK_STOP_TOOL_NAME)?;
+        let bgtask_wait = registry.reserve(tools::BGTASK_WAIT_TOOL_NAME)?;
 
         // Keep the exact command implementation in the executor before it is callable-bound.
         let execute_command_tool: Arc<dyn Tool> = Arc::new(tools::ExecuteCommandTool);
         let subagent_tools = Arc::new(executor::SubagentToolBindings::default());
+        let subagent_limits = Arc::new(std::sync::RwLock::new(tools::SubagentLimits::default()));
 
         *self.builtins.lock().unwrap_or_else(PoisonError::into_inner) = Some(BuiltinBindings {
             registry: Arc::clone(&registry),
@@ -214,8 +270,12 @@ impl Extension for ToolRuntimeExtension {
             spawn_subagent,
             spawn_custom_subagent,
             resume_subagent,
+            bgtask_list,
+            bgtask_get,
+            bgtask_stop,
+            bgtask_wait,
             subagent_tools: Arc::clone(&subagent_tools),
-            subagent_limits: Arc::new(std::sync::RwLock::new(tools::SubagentLimits::default())),
+            subagent_limits: Arc::clone(&subagent_limits),
             spawner_bound: false,
             post_initialized: false,
         });
@@ -225,6 +285,8 @@ impl Extension for ToolRuntimeExtension {
             execute_command_tool,
             subagent_tools,
             Arc::clone(&self.max_parallel_calls),
+            Arc::clone(&self.bgtask_timing),
+            subagent_limits,
         ));
         scope.register_service::<dyn ToolExecutor>(executor)?;
         Ok(())
@@ -266,6 +328,29 @@ impl Extension for ToolRuntimeExtension {
             &bindings.execute_command,
             Arc::clone(&bindings.execute_command_tool),
             visibility(configuration.enable_builtin_command),
+        )?;
+        // Management tools are ordinary visible built-ins bound unconditionally: the per-batch
+        // `BgTaskOwner` is resolved from the caller scope at execution because composition does
+        // not register an owner at the root scope.
+        bindings.registry.register_reserved(
+            &bindings.bgtask_list,
+            Arc::new(tools::BgtaskListTool),
+            ToolVisibility::Visible,
+        )?;
+        bindings.registry.register_reserved(
+            &bindings.bgtask_get,
+            Arc::new(tools::BgtaskGetTool),
+            ToolVisibility::Visible,
+        )?;
+        bindings.registry.register_reserved(
+            &bindings.bgtask_stop,
+            Arc::new(tools::BgtaskStopTool),
+            ToolVisibility::Visible,
+        )?;
+        bindings.registry.register_reserved(
+            &bindings.bgtask_wait,
+            Arc::new(tools::BgtaskWaitTool),
+            ToolVisibility::Visible,
         )?;
 
         if let Some(spawner) = scope.service::<dyn SubagentSpawner>() {
@@ -323,6 +408,7 @@ impl Extension for ToolRuntimeExtension {
         scope.set_local(&keys::WORKSPACE_POLICY, configuration.to_policy());
         self.max_parallel_calls
             .store(configuration.max_parallel_calls, Ordering::Relaxed);
+        self.bgtask_timing.apply(&configuration);
         bindings.post_initialized = true;
         Ok(())
     }
@@ -401,6 +487,7 @@ impl ToolRuntimeExtension {
         scope.set_local(&keys::WORKSPACE_POLICY, configuration.to_policy());
         self.max_parallel_calls
             .store(configuration.max_parallel_calls, Ordering::Relaxed);
+        self.bgtask_timing.apply(&configuration);
     }
 }
 
@@ -418,6 +505,8 @@ mod tests {
             json!({
                 "workspace_root": workspace_root,
                 "default_timeout_ms": 5_000,
+                "bgtask_auto_after_ms": 120_000,
+                "bgtask_wake_delay_ms": 5_000,
                 "max_output_bytes": 4_096,
                 "allowed_commands": [],
                 "max_parallel_calls": 4,
@@ -488,5 +577,56 @@ mod tests {
             std::path::PathBuf::from("/home/user/project")
         );
         assert!(registry.is_registered("read_file"));
+    }
+
+    #[tokio::test]
+    async fn committed_reload_samples_bgtask_durations_and_rejects_invalid_ones() {
+        let (scope, authority) =
+            Scope::new_root_with_config_source(document(json!(".")));
+        let extension = ToolRuntimeExtension::with_home(None);
+        extension.init(&scope).await.expect("init installs stable services");
+        scope
+            .config_store()
+            .freeze_startup()
+            .expect("freeze startup configuration");
+        extension
+            .post_init(&scope)
+            .await
+            .expect("startup configuration applies");
+        assert_eq!(
+            extension.bgtask_timing.sample(),
+            BgtaskTiming { auto_after_ms: 120_000, wake_delay_ms: 5_000 }
+        );
+
+        let mut reloaded = document(json!("."));
+        let section = reloaded
+            .get_mut(config::NAMESPACE)
+            .and_then(|value| value.as_object_mut())
+            .expect("tool_runtime section");
+        section.insert("bgtask_auto_after_ms".to_string(), json!("2s"));
+        section.insert("bgtask_wake_delay_ms".to_string(), json!("250ms"));
+        let outcome = authority
+            .propose_reload(&scope, reloaded)
+            .await
+            .expect("valid bgtask durations commit");
+        assert_eq!(outcome.status, rcode_core::ConfigReloadStatus::Applied);
+        extension.apply_reload(&scope);
+        assert_eq!(
+            extension.bgtask_timing.sample(),
+            BgtaskTiming { auto_after_ms: 2_000, wake_delay_ms: 250 }
+        );
+
+        let mut invalid = document(json!("."));
+        let section = invalid
+            .get_mut(config::NAMESPACE)
+            .and_then(|value| value.as_object_mut())
+            .expect("tool_runtime section");
+        section.insert("bgtask_auto_after_ms".to_string(), json!("1.5s"));
+        assert!(authority.propose_reload(&scope, invalid).await.is_err());
+        extension.apply_reload(&scope);
+        assert_eq!(
+            extension.bgtask_timing.sample(),
+            BgtaskTiming { auto_after_ms: 2_000, wake_delay_ms: 250 }
+        );
     }
 }

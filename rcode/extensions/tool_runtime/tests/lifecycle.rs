@@ -46,6 +46,10 @@ async fn init_defers_policy_and_callable_tools_until_post_init() {
         .expect("tool registry service");
     assert!(registry.list().is_empty());
     for name in [
+        "bgtask_get",
+        "bgtask_list",
+        "bgtask_stop",
+        "bgtask_wait",
         "execute_command",
         "read_file",
         "resume_subagent",
@@ -68,6 +72,10 @@ async fn init_defers_policy_and_callable_tools_until_post_init() {
     assert_eq!(
         registry.list(),
         vec![
+            "bgtask_get".to_string(),
+            "bgtask_list".to_string(),
+            "bgtask_stop".to_string(),
+            "bgtask_wait".to_string(),
             "execute_command".to_string(),
             "read_file".to_string(),
             "write_file".to_string()
@@ -99,6 +107,10 @@ async fn absent_section_uses_fallback_defaults() {
     assert_eq!(
         registry.list(),
         vec![
+            "bgtask_get".to_string(),
+            "bgtask_list".to_string(),
+            "bgtask_stop".to_string(),
+            "bgtask_wait".to_string(),
             "execute_command".to_string(),
             "read_file".to_string(),
             "write_file".to_string()
@@ -106,6 +118,63 @@ async fn absent_section_uses_fallback_defaults() {
     );
     assert!(registry.is_reserved("spawn_subagent"));
     assert!(!registry.is_registered("spawn_subagent"));
+}
+
+#[tokio::test]
+async fn partial_section_fills_defaults_and_rejects_unknown_keys() {
+    let root = Scope::new_root(config_document(json!({
+        "enable_builtin_command": false,
+        "bgtask_auto_after_ms": "2s",
+    })));
+    let _extension = init(&root).await;
+
+    let policy = workspace_policy(&root);
+    assert_eq!(policy.workspace_root, std::path::PathBuf::from("."));
+    assert_eq!(policy.default_timeout_ms, 1_800_000);
+    assert_eq!(policy.max_output_bytes, 64 * 1024);
+    assert!(policy.allowed_commands.is_empty());
+    let registry = root
+        .require_service::<ToolRegistry>()
+        .expect("tool registry service");
+    assert_eq!(
+        registry.list(),
+        vec![
+            "bgtask_get".to_string(),
+            "bgtask_list".to_string(),
+            "bgtask_stop".to_string(),
+            "bgtask_wait".to_string(),
+            "read_file".to_string(),
+            "write_file".to_string()
+        ]
+    );
+
+    let unknown_root = Scope::new_root(config_document(json!({
+        "enable_builtin_fs": false,
+        "unexpected": true,
+    })));
+    let extension = rcode_tool_runtime::create_extension().expect("factory");
+    extension
+        .init(&unknown_root)
+        .await
+        .expect("init installs stable services");
+    assert!(common::validate_startup(&unknown_root).await.is_err());
+    assert!(unknown_root
+        .get_inherited(&rcode_protocol::keys::WORKSPACE_POLICY)
+        .expect("policy state")
+        .is_none());
+    let registry = unknown_root
+        .require_service::<ToolRegistry>()
+        .expect("tool registry service");
+    assert!(registry.is_reserved("read_file"));
+    assert!(!registry.is_registered("read_file"));
+
+    let null_root = Scope::new_root(config_document(serde_json::Value::Null));
+    let extension = rcode_tool_runtime::create_extension().expect("factory");
+    extension
+        .init(&null_root)
+        .await
+        .expect("init installs stable services");
+    assert!(common::validate_startup(&null_root).await.is_err());
 }
 
 #[tokio::test]
@@ -162,7 +231,19 @@ async fn builtin_tool_groups_can_be_disabled() {
     let registry = root
         .require_service::<ToolRegistry>()
         .expect("tool registry service");
-    assert!(registry.list().is_empty());
+    assert_eq!(
+        registry.list(),
+        vec![
+            "bgtask_get".to_string(),
+            "bgtask_list".to_string(),
+            "bgtask_stop".to_string(),
+            "bgtask_wait".to_string()
+        ],
+        "management built-ins remain available while configurable groups are disabled"
+    );
+    assert!(registry.get("read_file").is_none());
+    assert!(registry.get("execute_command").is_none());
+    assert!(registry.get("spawn_subagent").is_none());
     assert!(root.require_service::<dyn ToolExecutor>().is_ok());
 }
 
