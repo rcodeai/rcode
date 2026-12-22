@@ -3702,7 +3702,12 @@ impl RuntimeCore {
                 let config = match self.read_config_snapshot(&self.root.config()) {
                     Ok(config) => config,
                     Err(error) => {
-                        self.fail_unknown_turn(job, error).await;
+                        let event_error = if job.event_origin {
+                            "configuration error".to_string()
+                        } else {
+                            String::new()
+                        };
+                        self.fail_unknown_turn(job, error, event_error).await;
                         return;
                     }
                 };
@@ -3713,6 +3718,7 @@ impl RuntimeCore {
                             "unknown session '{}' and auto_create_session is disabled",
                             event.session_id.0
                         )),
+                        "unknown session".to_string(),
                     )
                     .await;
                     return;
@@ -3730,7 +3736,12 @@ impl RuntimeCore {
                 {
                     Ok(session) => session,
                     Err(error) => {
-                        self.fail_unknown_turn(job, error).await;
+                        let event_error = if job.event_origin {
+                            error.to_string()
+                        } else {
+                            String::new()
+                        };
+                        self.fail_unknown_turn(job, error, event_error).await;
                         return;
                     }
                 }
@@ -3755,7 +3766,12 @@ impl RuntimeCore {
         self.settle_turn_job(scope, &mut job).await;
     }
 
-    async fn fail_unknown_turn(&self, mut job: TurnJob, error: CoreError) {
+    async fn fail_unknown_turn(
+        &self,
+        mut job: TurnJob,
+        error: CoreError,
+        event_error: String,
+    ) {
         if job.event_origin {
             let agent_id = root_agent_id(&job.event.session_id);
             let completion = self.turn_terminal(
@@ -3763,7 +3779,7 @@ impl RuntimeCore {
                 &agent_id,
                 &job,
                 TurnCompletionStatus::Failed,
-                Some("unknown session".to_string()),
+                Some(event_error),
             );
             self.publish_turn_terminal(&self.root, &mut job, completion)
                 .await;
