@@ -4,8 +4,8 @@
 //! Spec: CSP-API-02, CSP-ACC-01, CSP-DEC-05, CSP-DEC-11
 
 use rcode_core::{
-    ConfigDocument, ConfigPath, ConfigResolutionContext, CoreError, CoreResult, PathExpansion,
-    PathResolver,
+    ConfigDiagnostic, ConfigDocument, ConfigPath, ConfigResolutionContext, ConfigValueErrorKind,
+    CoreError, CoreResult, PathExpansion, PathResolver,
 };
 use serde::{Deserialize, Serialize};
 use std::path::{Component, Path, PathBuf};
@@ -52,77 +52,112 @@ impl Default for CheckpointConfig {
     }
 }
 
+const OWNER: &str = "checkpoint_support";
+
+pub(crate) fn diagnostic(
+    field: &'static str,
+    code: &'static str,
+    guidance: &'static str,
+) -> ConfigDiagnostic {
+    ConfigDiagnostic::new(OWNER, field, code, guidance)
+}
+
 /// Runs the complete owner validation path with an injected context in config tests.
 #[cfg(test)]
 fn validate(
     config: &CheckpointConfig,
     context: &ConfigResolutionContext,
-) -> CoreResult<()> {
-    validate_fields(config, config.retention)?;
+) -> Result<(), ConfigDiagnostic> {
+    validate_retention(config.retention)?;
     let raw = config
         .directory
         .as_deref()
         .unwrap_or_else(|| Path::new(DEFAULT_DIRECTORY_TEMPLATE));
-    let resolved = resolve_directory(raw, context)?;
+    validate_directory(raw)?;
+    let resolved = resolve_directory_diagnostic(raw, context)?;
     validate_resolved_directory(&resolved)
 }
 
-/// Validates parser-owned fields using the candidate's typed retention fact.
-pub(crate) fn validate_fields(config: &CheckpointConfig, retention: usize) -> CoreResult<()> {
+/// Validates the parsed retention fact against the component domain constraint.
+pub(crate) fn validate_retention(retention: usize) -> Result<(), ConfigDiagnostic> {
     if retention < MIN_RETENTION {
-        return Err(CoreError::Config(
-            "'checkpoint.retention' must be at least 1".to_string(),
+        return Err(diagnostic(
+            "retention",
+            "range",
+            "use an integer greater than zero",
         ));
     }
-    let raw = config
-        .directory
-        .as_deref()
-        .unwrap_or_else(|| Path::new(DEFAULT_DIRECTORY_TEMPLATE));
-    validate_directory(raw)
+    Ok(())
 }
 
-pub(crate) fn validate_resolved_directory(directory: &Path) -> CoreResult<()> {
+pub(crate) fn validate_resolved_directory(directory: &Path) -> Result<(), ConfigDiagnostic> {
     if !directory.is_absolute() {
-        return Err(CoreError::Config(
-            "'checkpoint.directory' must resolve to an absolute path".to_string(),
+        return Err(diagnostic(
+            "directory",
+            "path",
+            "use an absolute path or a path starting with '~/'",
         ));
     }
     Ok(())
 }
 
 /// Applies the owner-static `ExpandHome` conversion to a validated raw directory.
+pub(crate) fn resolve_directory_diagnostic(
+    directory: &Path,
+    context: &ConfigResolutionContext,
+) -> Result<PathBuf, ConfigDiagnostic> {
+    let text = directory
+        .to_str()
+        .ok_or_else(|| diagnostic("directory", "path", "use a valid UTF-8 path string"))?;
+    let raw = serde_json::Value::String(text.to_string());
+    DIRECTORY_RESOLVER
+        .resolve(&raw, DIRECTORY_FIELD_LABEL, context)
+        .map_err(|error| match error.kind() {
+            ConfigValueErrorKind::MissingHome => diagnostic(
+                "directory",
+                "missing_home",
+                "provide a home directory or use an absolute path for checkpoint.directory",
+            ),
+            _ => diagnostic(
+                "directory",
+                "type",
+                "use an absolute path string or a path starting with '~/'",
+            ),
+        })
+}
+
 pub(crate) fn resolve_directory(
     directory: &Path,
     context: &ConfigResolutionContext,
 ) -> CoreResult<PathBuf> {
-    let text = directory.to_str().ok_or_else(|| {
-        CoreError::Config("'checkpoint.directory' must be a valid UTF-8 path".to_string())
-    })?;
-    let raw = serde_json::Value::String(text.to_string());
-    DIRECTORY_RESOLVER
-        .resolve(&raw, DIRECTORY_FIELD_LABEL, context)
-        .map_err(CoreError::from)
+    resolve_directory_diagnostic(directory, context)
+        .map_err(|diagnostic| CoreError::Config(diagnostic.to_string()))
 }
 
-
-fn validate_directory(directory: &Path) -> CoreResult<()> {
+pub(crate) fn validate_directory(directory: &Path) -> Result<(), ConfigDiagnostic> {
     let text = directory.as_os_str().to_string_lossy();
     if text.is_empty() {
-        return Err(CoreError::Config(
-            "'checkpoint.directory' must not be empty".to_string(),
+        return Err(diagnostic(
+            "directory",
+            "path",
+            "use an absolute path or a path starting with '~/'",
         ));
     }
     if directory.components().any(|component| component == Component::ParentDir) {
-        return Err(CoreError::Config(
-            "'checkpoint.directory' must not contain '..' components".to_string(),
+        return Err(diagnostic(
+            "directory",
+            "path",
+            "remove '..' components from the path",
         ));
     }
     let Some(rest) = text.strip_prefix('~') else {
         return if directory.is_absolute() {
             Ok(())
         } else {
-            Err(CoreError::Config(
-                "'checkpoint.directory' must be absolute or start with '~'".to_string(),
+            Err(diagnostic(
+                "directory",
+                "path",
+                "use an absolute path or a path starting with '~/'",
             ))
         };
     };
@@ -131,8 +166,10 @@ fn validate_directory(directory: &Path) -> CoreResult<()> {
     if rest.is_empty() || rest.starts_with('/') || (cfg!(windows) && rest.starts_with('\\')) {
         Ok(())
     } else {
-        Err(CoreError::Config(
-            "'checkpoint.directory' must use '~' or '~/...', not '~user'".to_string(),
+        Err(diagnostic(
+            "directory",
+            "path",
+            "use '~' or '~/' followed by a path; '~user' is not supported",
         ))
     }
 }
@@ -298,21 +335,56 @@ mod tests {
     #[test]
     fn validation_rejects_invalid_directories_and_retention() {
         let context = validation_context(None);
-        for directory in [
-            PathBuf::from(""),
-            PathBuf::from("relative/base"),
-            PathBuf::from("/srv/../escape"),
-            PathBuf::from("~someone/checkpoints"),
-            PathBuf::from("~/../escape"),
+        for (directory, expected) in [
+            (
+                PathBuf::from(""),
+                diagnostic(
+                    "directory",
+                    "path",
+                    "use an absolute path or a path starting with '~/'",
+                ),
+            ),
+            (
+                PathBuf::from("relative/base"),
+                diagnostic(
+                    "directory",
+                    "path",
+                    "use an absolute path or a path starting with '~/'",
+                ),
+            ),
+            (
+                PathBuf::from("/srv/../escape"),
+                diagnostic("directory", "path", "remove '..' components from the path"),
+            ),
+            (
+                PathBuf::from("~someone/checkpoints"),
+                diagnostic(
+                    "directory",
+                    "path",
+                    "use '~' or '~/' followed by a path; '~user' is not supported",
+                ),
+            ),
+            (
+                PathBuf::from("~/../escape"),
+                diagnostic("directory", "path", "remove '..' components from the path"),
+            ),
         ] {
             let config = CheckpointConfig { directory: Some(directory), retention: 3 };
-            assert!(
-                matches!(validate(&config, &context), Err(CoreError::Config(_))),
+            assert_eq!(
+                validate(&config, &context),
+                Err(expected),
                 "an invalid directory was unexpectedly accepted"
             );
         }
         let zero = CheckpointConfig { directory: None, retention: 0 };
-        assert!(matches!(validate(&zero, &context), Err(CoreError::Config(_))));
+        assert_eq!(
+            validate(&zero, &context),
+            Err(diagnostic(
+                "retention",
+                "range",
+                "use an integer greater than zero",
+            ))
+        );
     }
 
     #[test]
@@ -349,7 +421,14 @@ mod tests {
         let missing_home = validation_context(None);
         let error = validate(&tilde, &missing_home)
             .expect_err("a tilde path requires the injected home");
-        assert!(matches!(error, CoreError::Config(_)));
+        assert_eq!(
+            error,
+            diagnostic(
+                "directory",
+                "missing_home",
+                "provide a home directory or use an absolute path for checkpoint.directory",
+            )
+        );
         assert!(
             validate(&CheckpointConfig::default(), &missing_home).is_err(),
             "the default template is also home-bearing"

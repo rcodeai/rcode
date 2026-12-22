@@ -262,7 +262,7 @@ For covered actions, Plain and TUI render each safe `operation.message` as a glo
 
 The labels are client-side presentation; every subscriber receives the same event. The CLI compares `source_id` locally only to label its own source, never to authorize, filter, or deduplicate messages. Keep each message as a separate notice.
 
-Global operation messages appear only in the chat transcript, never inside a result overlay or child inspector; TUI `hidden_notifications` hides their chat rows only and does not affect Plain output or delivery. Summaries omit private input, configuration values, and raw errors (`CTR-EVT-02/03`, `PROTO-API-03/12`, `CLI-API-03`).
+Global operation messages appear only in the chat transcript, never inside a result overlay or child inspector; TUI `hidden_notifications` hides their chat rows only and does not affect Plain output or delivery. Summaries omit private input, configuration values, and raw errors (`CTR-EVT-02/03`, `PROTO-API-03/12`, `CLI-API-03`). A failed config reload or editor validation carries the same actionable owner `ConfigDiagnostic` once to all subscribers.
 
 Only in automatic custody, when the vault confirms that the OS credential service is unavailable and uses its private key file, it attempts a best-effort global notice with kind `vault.key_file_fallback`, status `partial`, internal source, and no operation ID.
 
@@ -420,9 +420,9 @@ api_key = <hidden>
 
 Its source-participation hint is generic (`none`, `present`, or `unknown`) and includes no source name, path, environment variable name, or value; unknown provenance is not treated as `none`.
 
-A confirmable save preview lists all staged paths and the masked subset. Private diagnostics may identify a field path and affected source category, with actionable guidance when known, but not configuration values, `!command` output, or raw underlying errors.
+A confirmable save preview lists all staged paths and the masked subset. Private diagnostics may identify the affected field or rule, source category, and owner guidance, but not configuration values, `!command` output, or raw underlying errors. Validation failures preserve the owner's `ConfigDiagnostic` in both private text representations.
 
-These replies remain private to the invoking CLI or daemon connection and do not publish their paths or diagnostics through global notifications.
+These replies remain private to the invoking CLI or daemon connection and do not copy their paths, values, or previews into global notifications. A reload rejection instead reports the same actionable owner `ConfigDiagnostic` once to all subscribers through existing global and private feedback.
 
 A custom composition without the extension has no `/config` command; with the extension but without Loader, only owner-attested built-in defaults can be shown and status, editing, saving, and reload are unavailable.
 

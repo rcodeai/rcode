@@ -3,8 +3,8 @@
 //! Spec: OBS-API-02, OBS-API-04, OBS-ACC-02, OBS-ACC-08
 
 use rcode_core::{
-    ConfigDocument, ConfigPath, ConfigResolutionContext, ConfigValueError, CoreError, CoreResult,
-    PathExpansion, PathResolver,
+    ConfigDiagnostic, ConfigDocument, ConfigPath, ConfigResolutionContext, ConfigValueError,
+    ConfigValueErrorKind, CoreError, CoreResult, PathExpansion, PathResolver,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -125,6 +125,114 @@ fn is_path_separator(character: char) -> bool {
     {
         character == '/'
     }
+}
+
+fn diagnostic(
+    field: &'static str,
+    code: &'static str,
+    guidance: &'static str,
+) -> ConfigDiagnostic {
+    ConfigDiagnostic::new(NAMESPACE, field, code, guidance)
+}
+
+fn value_error_guidance(kind: ConfigValueErrorKind) -> &'static str {
+    match kind {
+        ConfigValueErrorKind::InvalidType => "use a file path string or null",
+        ConfigValueErrorKind::InvalidSyntax => "use a valid file path",
+        ConfigValueErrorKind::UnsupportedUnit => "use a valid file path",
+        ConfigValueErrorKind::InvalidValue => "use a valid file path",
+        ConfigValueErrorKind::MissingHome => {
+            "set a home directory or use a file path without a leading ~"
+        }
+        ConfigValueErrorKind::Overflow => "use a shorter file path",
+        ConfigValueErrorKind::InexactConversion => "use a valid file path",
+    }
+}
+
+/// Classifies one invalid raw candidate into the narrowest public field diagnostic.
+///
+/// Called only after owner evaluation rejects a candidate, so it never duplicates a successful
+/// parse and never exposes submitted values or arbitrary parser errors.
+pub(crate) fn diagnose_invalid_section(
+    document: &ConfigDocument,
+    context: &ConfigResolutionContext,
+) -> Option<ConfigDiagnostic> {
+    let section = match document.get(NAMESPACE) {
+        None => return None,
+        Some(Value::Object(section)) => section,
+        Some(_) => {
+            return Some(diagnostic(
+                "",
+                "invalid_section",
+                "configure observability as a table of named fields",
+            ))
+        }
+    };
+    if let Some(value) = section.get("log_filter") {
+        if !value.is_string() {
+            return Some(diagnostic(
+                "log_filter",
+                "invalid_type",
+                "use a string tracing filter directive",
+            ));
+        }
+    }
+    if let Some(value) = section.get("format") {
+        if !value.is_string() {
+            return Some(diagnostic(
+                "format",
+                "invalid_type",
+                "use \"compact\", \"pretty\", or \"json\"",
+            ));
+        }
+        if !matches!(value.as_str(), Some("compact" | "pretty" | "json")) {
+            return Some(diagnostic(
+                "format",
+                "invalid_value",
+                "use \"compact\", \"pretty\", or \"json\"",
+            ));
+        }
+    }
+    if let Some(value) = section.get("log_file") {
+        match value {
+            Value::Null => {}
+            Value::String(path) => {
+                if !is_file_shaped_path(path) {
+                    return Some(diagnostic(
+                        "log_file",
+                        "directory_shaped",
+                        "use a file path, not a directory-shaped path",
+                    ));
+                }
+                if let Err(error) = resolve_log_file(Some(value), context) {
+                    return Some(diagnostic(
+                        LOG_FILE_FIELD,
+                        error.kind().code(),
+                        value_error_guidance(error.kind()),
+                    ));
+                }
+            }
+            _ => {
+                return Some(diagnostic(
+                    "log_file",
+                    "invalid_type",
+                    "use a file path string or null",
+                ))
+            }
+        }
+    }
+    for field in [
+        "track_token_usage",
+        "track_tool_latency",
+        "track_subagent_tree",
+    ] {
+        if let Some(value) = section.get(field) {
+            if !value.is_boolean() {
+                return Some(diagnostic(field, "invalid_type", "use true or false"));
+            }
+        }
+    }
+    None
 }
 
 

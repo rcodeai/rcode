@@ -6,7 +6,8 @@
 use async_trait::async_trait;
 use rcode_core::{
     BoxFuture, CheckpointBackend, CheckpointData, CheckpointParticipant,
-    CheckpointParticipation, ConfigDocument, ConfigPath, ConfigReloadOutcome, ConfigReloadStatus,
+    CheckpointParticipation, ConfigDiagnostic, ConfigDocument, ConfigPath, ConfigReloadOutcome,
+    ConfigReloadStatus,
     ConfigSourceAuthority, CoreError, CoreResult, Engine, EngineBuilder, EventTopic, Extension,
     HookOutcome, InMemoryCheckpointBackend, InterruptSignalPayload, ParticipantSnapshot,
     QuiescePhase, Scope, ScopeFilter, CHECKPOINT_FORMAT_VERSION, HOOK_CONFIG_VALIDATE,
@@ -1771,7 +1772,7 @@ impl CallerCommand for RegisteredDirectReloadCommand {
 enum ReloadResponse {
     Outcome(ConfigReloadOutcome),
     Config(ConfigDocument),
-    Error(String),
+    Error(ConfigDiagnostic),
 }
 
 struct MockReloader {
@@ -2028,9 +2029,18 @@ fn install_outcome_reloader(
 fn install_failing_reloader(
     scope: &Scope,
     authority: &ConfigSourceAuthority,
-    reason: &str,
+    guidance: &'static str,
 ) {
-    install_reloader(scope, authority, [ReloadResponse::Error(reason.to_string())]);
+    install_reloader(
+        scope,
+        authority,
+        [ReloadResponse::Error(ConfigDiagnostic::new(
+            "frontend_cli",
+            "",
+            "injected_failure",
+            guidance,
+        ))],
+    );
 }
 
 fn freeze_reload(scope: &Scope) {
@@ -6953,6 +6963,10 @@ async fn invalid_frontend_cli_config_is_rejected_by_the_validate_hook() {
     let extension: Arc<dyn Extension> = Arc::new(FrontendCliExtension::with_io(io));
     extension.init(&scope).await.expect("init registers validation");
     freeze_reload(&scope);
+    let rejection = |error: CoreError| match error {
+        CoreError::ConfigReloadRejected { reason } => reason,
+        other => panic!("expected ConfigReloadRejected, got {other}"),
+    };
 
     let mut invalid = CliConfig::default();
     invalid.history_file = Some(PathBuf::new());
@@ -6960,7 +6974,10 @@ async fn invalid_frontend_cli_config_is_rejected_by_the_validate_hook() {
         .propose_reload(&scope, config_document(&invalid))
         .await
         .expect_err("empty history path is rejected");
-    assert!(matches!(error, CoreError::ConfigReloadRejected { .. }));
+    let diagnostic = rejection(error);
+    assert_eq!(diagnostic.owner(), "frontend_cli");
+    assert_eq!(diagnostic.field(), "frontend.cli.history_file");
+    assert_eq!(diagnostic.code(), "empty_path");
     assert_eq!(scope.config().version(), 1);
 
     let mut invalid = CliConfig::default();
@@ -6969,7 +6986,10 @@ async fn invalid_frontend_cli_config_is_rejected_by_the_validate_hook() {
         .propose_reload(&scope, config_document(&invalid))
         .await
         .expect_err("empty local state directory is rejected");
-    assert!(matches!(error, CoreError::ConfigReloadRejected { .. }));
+    let diagnostic = rejection(error);
+    assert_eq!(diagnostic.owner(), "frontend_cli");
+    assert_eq!(diagnostic.field(), "frontend.cli.local_state_dir");
+    assert_eq!(diagnostic.code(), "empty_path");
     assert_eq!(scope.config().version(), 1);
 
     let directory = tempfile::tempdir().expect("temporary directory");
@@ -6992,7 +7012,11 @@ async fn invalid_frontend_cli_config_is_rejected_by_the_validate_hook() {
         .propose_reload(&scope, document)
         .await
         .expect_err("non-string prompt is rejected");
-    assert!(matches!(error, CoreError::ConfigReloadRejected { .. }));
+    let diagnostic = rejection(error);
+    assert_eq!(diagnostic.owner(), "frontend_cli");
+    assert_eq!(diagnostic.field(), "frontend.cli.prompt");
+    assert_eq!(diagnostic.code(), "invalid_type");
+    assert_eq!(diagnostic.guidance(), "use a string");
     assert_eq!(scope.config().version(), 2);
     let mut invalid_shared = ConfigDocument::new();
     invalid_shared.insert(
@@ -7003,7 +7027,10 @@ async fn invalid_frontend_cli_config_is_rejected_by_the_validate_hook() {
         .propose_reload(&scope, invalid_shared)
         .await
         .expect_err("malformed shared template is rejected");
-    assert!(matches!(error, CoreError::ConfigReloadRejected { .. }));
+    let diagnostic = rejection(error);
+    assert_eq!(diagnostic.owner(), "frontend_shared");
+    assert_eq!(diagnostic.field(), "frontend.top_status_bar");
+    assert_eq!(diagnostic.code(), "invalid_type");
     assert_eq!(scope.config().version(), 2);
 
 
@@ -7117,6 +7144,12 @@ async fn tui_keybindings_are_validated_at_startup_and_reload() {
         error.to_string().contains("keybindings.submit"),
         "{error}"
     );
+    assert!(
+        error
+            .to_string()
+            .contains("set a non-empty supported key chord"),
+        "{error}"
+    );
 
     let config = CliConfig::default();
     let (scope, authority) = scope_with_authority(&config);
@@ -7130,7 +7163,13 @@ async fn tui_keybindings_are_validated_at_startup_and_reload() {
         .propose_reload(&scope, config_document(&duplicate))
         .await
         .expect_err("duplicate key chords are rejected");
-    assert!(matches!(error, CoreError::ConfigReloadRejected { .. }));
+    let reason = match error {
+        CoreError::ConfigReloadRejected { reason } => reason,
+        other => panic!("expected ConfigReloadRejected, got {other}"),
+    };
+    assert_eq!(reason.owner(), "frontend_cli");
+    assert_eq!(reason.field(), "frontend.cli.keybindings.scroll_down");
+    assert_eq!(reason.code(), "duplicate_binding");
     let active = active_cli_config(&scope);
     assert_eq!(active.keybindings, TuiKeybindings::default());
     assert_eq!(scope.config().version(), 1);
@@ -7173,7 +7212,13 @@ async fn tui_keybindings_are_validated_at_startup_and_reload() {
         )
         .await
         .expect_err("duplicate submit and newline bindings are rejected");
-    assert!(matches!(error, CoreError::ConfigReloadRejected { .. }));
+    let reason = match error {
+        CoreError::ConfigReloadRejected { reason } => reason,
+        other => panic!("expected ConfigReloadRejected, got {other}"),
+    };
+    assert_eq!(reason.owner(), "frontend_cli");
+    assert_eq!(reason.field(), "frontend.cli.keybindings.newline");
+    assert_eq!(reason.code(), "duplicate_binding");
     assert_eq!(scope.config().version(), 3);
 
     let mut valid = config.clone();

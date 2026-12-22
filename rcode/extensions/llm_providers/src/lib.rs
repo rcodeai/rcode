@@ -45,10 +45,10 @@ pub use openai::OpenAiCompatProvider;
 pub use responses::{ResponsesDialect, ResponsesProvider};
 
 use catalog::{BuiltinDiscoveryHandle, CatalogProducer, CatalogProviderBinding};
-use config::validate_config;
+use config::{diagnose_invalid_section, validate_config};
 use rcode_config_contract::{BindingRegistry, OwnerRegistration};
 use rcode_core::{
-    BoxFuture, CheckpointParticipation, ConfigReloadedEvent, ConfigSnapshot,
+    BoxFuture, CheckpointParticipation, ConfigDiagnostic, ConfigReloadedEvent, ConfigSnapshot,
     ConfigValidationPayload, CoreError, CoreResult, EventReceiver, Extension, HookOutcome,
     QuiescePhase, Scope, ScopeFilter, HOOK_CONFIG_VALIDATE, TOPIC_CONFIG_RELOADED,
 };
@@ -108,10 +108,6 @@ pub(crate) struct ProviderKindDescriptor {
 }
 
 impl ProviderKindDescriptor {
-    pub(crate) const fn kind(&self) -> &'static str {
-        self.kind
-    }
-
     pub(crate) const fn enabled(&self) -> bool {
         self.enabled
     }
@@ -133,10 +129,6 @@ impl ProviderKindDescriptor {
 
     pub(crate) const fn requires_explicit_base_url(&self) -> bool {
         matches!(self.endpoint, EndpointRequirement::Explicit)
-    }
-
-    pub(crate) const fn chat_protocols(&self) -> &'static [&'static str] {
-        self.chat_protocols
     }
 
     pub(crate) fn supports_chat_protocol(&self) -> bool {
@@ -214,10 +206,6 @@ static PROVIDER_KIND_DESCRIPTORS: &[ProviderKindDescriptor] = &[
 
 pub(crate) fn provider_kind_descriptor(kind: &str) -> Option<&'static ProviderKindDescriptor> {
     PROVIDER_KIND_DESCRIPTORS.iter().find(|descriptor| descriptor.kind == kind)
-}
-
-pub(crate) fn provider_kind_names() -> impl Iterator<Item = &'static str> {
-    PROVIDER_KIND_DESCRIPTORS.iter().map(|descriptor| descriptor.kind)
 }
 
 #[cfg(feature = "openai")]
@@ -1152,7 +1140,7 @@ fn validate_hook<'a>(
         let graph = match registry.verify() {
             Ok(graph) => graph,
             Err(error) => {
-                payload.rejection_reason = Some(error.to_string());
+                payload.rejection_reason = Some(error.diagnostic(CONFIG_NAMESPACE));
                 return Ok(HookOutcome::ShortCircuit);
             }
         };
@@ -1163,28 +1151,44 @@ fn validate_hook<'a>(
         ) {
             Ok(config) => config,
             Err(_) => {
-                payload.rejection_reason =
-                    Some("llm_providers: invalid configuration".to_string());
+                let diagnostic = diagnose_invalid_section(
+                    payload.candidate.raw_section(CONFIG_NAMESPACE),
+                )
+                .unwrap_or_else(|| {
+                    ConfigDiagnostic::new(
+                        CONFIG_NAMESPACE,
+                        "",
+                        "evaluation_failed",
+                        "check the llm_providers configuration binding declaration",
+                    )
+                });
+                payload.rejection_reason = Some(diagnostic);
                 return Ok(HookOutcome::ShortCircuit);
             }
         };
-        if let Err(reason) = validate_config(&config) {
-            payload.rejection_reason = Some(format!("{CONFIG_NAMESPACE}: {reason}"));
+        if let Err(diagnostic) = validate_config(&config) {
+            payload.rejection_reason = Some(diagnostic);
             return Ok(HookOutcome::ShortCircuit);
         }
         let mut ids: Vec<String> = config.providers.keys().cloned().collect();
         ids.sort();
         let configured_owner = LlmProvidersExtension::lock(&runtime.configured_owner);
         let Some(configured_owner) = configured_owner.as_ref() else {
-            payload.rejection_reason =
-                Some("llm_providers: configured provider ownership is unavailable".to_string());
+            payload.rejection_reason = Some(ConfigDiagnostic::new(
+                CONFIG_NAMESPACE,
+                "providers",
+                "owner_unavailable",
+                "check extension initialization order for the configured provider owner",
+            ));
             return Ok(HookOutcome::ShortCircuit);
         };
         if configured_owner.validate_ids(&ids).is_err() {
-            payload.rejection_reason = Some(
-                "llm_providers: configured provider ID conflicts with a reserved plugin ID"
-                    .to_string(),
-            );
+            payload.rejection_reason = Some(ConfigDiagnostic::new(
+                CONFIG_NAMESPACE,
+                "providers",
+                "reserved_provider_id",
+                "use a provider ID that is not reserved by a plugin",
+            ));
             return Ok(HookOutcome::ShortCircuit);
         }
         Ok(HookOutcome::Continue)
@@ -1324,12 +1328,13 @@ mod tests {
                 .expect("validation returns a fixed rejection"),
             HookOutcome::ShortCircuit
         );
-        assert!(
-            payload
-                .rejection_reason
-                .as_deref()
-                .is_some_and(|reason| reason.contains("base_url"))
-        );
+        let diagnostic = payload
+            .rejection_reason
+            .expect("validation rejection must include a diagnostic");
+        assert_eq!(diagnostic.owner(), "llm_providers");
+        assert_eq!(diagnostic.field(), "base_url");
+        assert_eq!(diagnostic.code(), "invalid_url");
+        assert!(!diagnostic.guidance().is_empty());
         assert!(LlmProvidersExtension::lock(
             &scope
                 .service::<super::ProviderRuntime>()

@@ -9,11 +9,11 @@ use crate::metrics::{
     CollectorState, StoredAgent, StoredLatency, StoredSession, StoredTurnUsage,
 };
 use rcode_core::{
-    CheckpointBackend, CheckpointParticipant, CheckpointParticipation, ConfigDocument,
-    ConfigPath, ConfigReloadStatus, ConfigSourceAuthority, ConfigStore, ConfigValidationPayload,
-    CoreError, EngineBuilder, EventEnvelope, EventReceiver, Extension, HookOutcome,
-    InMemoryCheckpointBackend, QuiescePhase, Scope, ScopeFilter, HOOK_CONFIG_VALIDATE,
-    TOPIC_CONFIG_RELOADED, TOPIC_CONFIG_RESTART_REQUIRED,
+    CheckpointBackend, CheckpointParticipant, CheckpointParticipation, ConfigDiagnostic,
+    ConfigDocument, ConfigPath, ConfigReloadStatus, ConfigSourceAuthority, ConfigStore,
+    ConfigValidationPayload, CoreError, EngineBuilder, EventEnvelope, EventReceiver, Extension,
+    HookOutcome, InMemoryCheckpointBackend, QuiescePhase, Scope, ScopeFilter,
+    HOOK_CONFIG_VALIDATE, TOPIC_CONFIG_RELOADED, TOPIC_CONFIG_RESTART_REQUIRED,
 };
 
 use rcode_protocol::{
@@ -53,7 +53,7 @@ fn valid_section() -> serde_json::Value {
     })
 }
 
-async fn validate_startup(root: &Scope) -> (HookOutcome, Option<String>) {
+async fn validate_startup(root: &Scope) -> (HookOutcome, Option<ConfigDiagnostic>) {
     let current = root.config();
     let mut payload = ConfigValidationPayload {
         current: Arc::clone(&current),
@@ -67,6 +67,13 @@ async fn validate_startup(root: &Scope) -> (HookOutcome, Option<String>) {
         .await
         .expect("startup validation hook");
     (outcome, payload.rejection_reason)
+}
+
+fn assert_diagnostic(reason: &ConfigDiagnostic, field: &str, code: &str) {
+    assert_eq!(reason.owner(), "observability", "unexpected owner: {reason}");
+    assert_eq!(reason.field(), field, "unexpected field: {reason}");
+    assert_eq!(reason.code(), code, "unexpected code: {reason}");
+    assert!(!reason.guidance().is_empty(), "guidance must be actionable");
 }
 
 async fn init_and_activate(extension: &ObservabilityExtension, root: &Scope) {
@@ -104,12 +111,14 @@ async fn validation_verifies_the_composition_graph_before_owner_facts() {
     let (outcome, rejection) = validate_startup(&root).await;
     assert!(matches!(outcome, HookOutcome::ShortCircuit));
     let rejection = rejection.expect("invalid graph rejects validation");
+    assert_eq!(rejection.owner(), "observability");
+    assert_eq!(rejection.field(), "binding_graph");
+    assert_eq!(rejection.code(), "duplicate_owner");
     assert_eq!(
-        rejection,
-        "observability configuration binding graph verification failed: \
-         duplicate owner: observability, observability.conflicting_owner"
+        rejection.guidance(),
+        "register each owner name and namespace exactly once"
     );
-    assert!(!rejection.contains("credential-marker"));
+    assert!(!rejection.to_string().contains("credential-marker"));
 }
 
 
@@ -963,7 +972,12 @@ async fn invalid_candidates_are_rejected_without_altering_the_active_snapshot() 
         .propose_reload(&root, candidate)
         .await
         .expect_err("invalid EnvFilter must be rejected");
-    assert!(matches!(error, CoreError::ConfigReloadRejected { .. }));
+    match error {
+        CoreError::ConfigReloadRejected { reason } => {
+            assert_diagnostic(&reason, "log_filter", "invalid_filter");
+        }
+        other => panic!("expected ConfigReloadRejected, got {other:?}"),
+    }
     assert_eq!(root.config().version(), original_version);
     assert_eq!(
         root.config()
@@ -980,7 +994,40 @@ async fn invalid_candidates_are_rejected_without_altering_the_active_snapshot() 
         .propose_reload(&root, candidate)
         .await
         .expect_err("malformed section must be rejected");
-    assert!(matches!(error, CoreError::ConfigReloadRejected { .. }));
+    match error {
+        CoreError::ConfigReloadRejected { reason } => {
+            assert_diagnostic(&reason, "format", "invalid_value");
+        }
+        other => panic!("expected ConfigReloadRejected, got {other:?}"),
+    }
+    assert_eq!(root.config().version(), original_version);
+
+    let mut candidate = root.config().document().clone();
+    candidate.insert(NAMESPACE.to_string(), json!({ "log_file": 17 }));
+    let error = authority
+        .propose_reload(&root, candidate)
+        .await
+        .expect_err("non-string log_file must be rejected");
+    match error {
+        CoreError::ConfigReloadRejected { reason } => {
+            assert_diagnostic(&reason, "log_file", "invalid_type");
+        }
+        other => panic!("expected ConfigReloadRejected, got {other:?}"),
+    }
+    assert_eq!(root.config().version(), original_version);
+
+    let mut candidate = root.config().document().clone();
+    candidate.insert(NAMESPACE.to_string(), json!({ "track_tool_latency": "yes" }));
+    let error = authority
+        .propose_reload(&root, candidate)
+        .await
+        .expect_err("non-boolean tracking toggle must be rejected");
+    match error {
+        CoreError::ConfigReloadRejected { reason } => {
+            assert_diagnostic(&reason, "track_tool_latency", "invalid_type");
+        }
+        other => panic!("expected ConfigReloadRejected, got {other:?}"),
+    }
     assert_eq!(root.config().version(), original_version);
 
     let mut candidate = root.config().document().clone();
@@ -2427,8 +2474,8 @@ async fn init_defers_missing_home_rejection_until_validation() {
     let (outcome, rejection) = validate_startup(&root).await;
     assert!(matches!(outcome, HookOutcome::ShortCircuit));
     let rejection = rejection.expect("missing home rejects validation");
-    assert!(rejection.contains("missing_home"));
-    assert!(!rejection.contains("/observability.log"));
+    assert_diagnostic(&rejection, "log_file", "missing_home");
+    assert!(!rejection.to_string().contains("/observability.log"));
     assert!(lock(&extension.writer).is_none());
 }
 
@@ -2444,8 +2491,8 @@ async fn invalid_directory_shaped_output_never_creates_a_file_or_parent() {
     let (outcome, rejection) = validate_startup(&root).await;
     assert!(matches!(outcome, HookOutcome::ShortCircuit));
     let rejection = rejection.expect("directory-shaped output rejects validation");
-    assert!(rejection.contains("must name a file"));
-    assert!(!rejection.contains(&output.display().to_string()));
+    assert_diagnostic(&rejection, "log_file", "directory_shaped");
+    assert!(!rejection.to_string().contains(&output.display().to_string()));
     assert!(!output.parent().expect("output parent").exists());
     assert!(lock(&extension.writer).is_none());
 }

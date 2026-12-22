@@ -5,7 +5,7 @@
 //! CTR-INV-07: every test owns its own `Scope` tree; no sleeps or global process state.
 
 use rcode_core::{
-    BoxFuture, ConfigDocument, ConfigPath, ConfigReloadFailedEvent, ConfigReloadOutcome,
+    BoxFuture, ConfigDiagnostic, ConfigDocument, ConfigPath, ConfigReloadFailedEvent, ConfigReloadOutcome,
     ConfigReloadStatus, ConfigReloadedEvent, ConfigReloader, ConfigRestartRequiredEvent,
     ConfigSourceAuthority, ConfigValidationPayload, CoreError, CoreResult, EventReceiver,
     HookOutcome, InterruptSignalPayload, Scope, ScopeFilter, HOOK_CONFIG_VALIDATE,
@@ -241,14 +241,14 @@ fn gate_first_validation(
 
 fn reject_when(
     predicate: fn(&ConfigDocument) -> bool,
-    reason: &'static str,
+    diagnostic: ConfigDiagnostic,
 ) -> impl for<'a> Fn(&'a Scope, &'a mut ConfigValidationPayload) -> BoxFuture<'a, CoreResult<HookOutcome>>
        + Send
        + Sync
        + 'static {
     move |_scope, payload| {
         if predicate(payload.candidate.document()) {
-            payload.rejection_reason = Some(reason.to_string());
+            payload.rejection_reason = Some(diagnostic.clone());
             Box::pin(async { Ok(HookOutcome::ShortCircuit) })
         } else {
             Box::pin(async { Ok(HookOutcome::Continue) })
@@ -261,6 +261,13 @@ fn fail_validation<'a>(
     _payload: &'a mut ConfigValidationPayload,
 ) -> BoxFuture<'a, CoreResult<HookOutcome>> {
     Box::pin(async move { Err(CoreError::Config("validation exploded".to_string())) })
+}
+
+fn short_circuit_without_diagnostic<'a>(
+    _scope: &'a Scope,
+    _payload: &'a mut ConfigValidationPayload,
+) -> BoxFuture<'a, CoreResult<HookOutcome>> {
+    Box::pin(async { Ok(HookOutcome::ShortCircuit) })
 }
 
 fn handle_interrupt<'a>(
@@ -328,7 +335,12 @@ fn debug_rendering_redacts_config_documents() {
         current: Arc::clone(&snapshot),
         candidate: Arc::new(candidate),
         changed_sections: vec!["provider".to_string()],
-        rejection_reason: Some("rotate credentials".to_string()),
+        rejection_reason: Some(ConfigDiagnostic::new(
+            "provider",
+            "api_key",
+            "credential",
+            "rotate credentials",
+        )),
     };
     let payload_debug = format!("{payload:?}");
     assert!(payload_debug.contains("changed_sections"));
@@ -350,6 +362,35 @@ fn debug_rendering_redacts_config_documents() {
     );
     assert_eq!(snapshot.raw_section("provider"), Some(&provider));
     assert_eq!(snapshot.section::<serde_json::Value>("provider").unwrap(), Some(provider));
+}
+
+#[test]
+fn config_diagnostic_renders_static_labels_and_stable_ids() {
+    let owner_rule = ConfigDiagnostic::new("rcode_core", "", "rule", "fix it");
+    assert_eq!(owner_rule.to_string(), "rcode_core: fix it");
+
+    let field = ConfigDiagnostic::new(
+        "tool_runtime",
+        "max_parallel_calls",
+        "range",
+        "use an integer greater than zero",
+    );
+    assert_eq!(field.owner(), "tool_runtime");
+    assert_eq!(field.field(), "max_parallel_calls");
+    assert_eq!(field.code(), "range");
+    assert_eq!(field.guidance(), "use an integer greater than zero");
+    assert_eq!(
+        field.to_string(),
+        "tool_runtime.max_parallel_calls: use an integer greater than zero"
+    );
+    assert!(field.stable_ids().is_empty());
+
+    let with_ids = field.with_stable_ids(["b".to_string(), "a".to_string(), "b".to_string()]);
+    assert_eq!(with_ids.stable_ids(), ["a".to_string(), "b".to_string()].as_slice());
+    assert_eq!(
+        with_ids.to_string(),
+        "tool_runtime.max_parallel_calls: use an integer greater than zero (ids: a, b)"
+    );
 }
 
 #[tokio::test]
@@ -831,7 +872,7 @@ async fn rejected_desired_pass_rolls_back_whole_transaction() {
             0,
             reject_when(
                 |candidate| candidate.get("a").and_then(serde_json::Value::as_i64) == Some(9),
-                "desired candidate rejected",
+                ConfigDiagnostic::new("test_owner", "a", "not_nine", "desired candidate rejected"),
             ),
         )
         .unwrap();
@@ -844,10 +885,12 @@ async fn rejected_desired_pass_rolls_back_whole_transaction() {
         )
         .await
         .unwrap_err();
+    let expected = ConfigDiagnostic::new("test_owner", "a", "not_nine", "desired candidate rejected");
     match error {
         CoreError::ConfigReloadRejected { reason } => {
-            assert_eq!(reason, "desired candidate rejected");
-            assert!(!reason.contains(CREDENTIAL_SENTINEL));
+            assert_eq!(reason, expected);
+            assert_eq!(reason.to_string(), "test_owner.a: desired candidate rejected");
+            assert!(!reason.to_string().contains(CREDENTIAL_SENTINEL));
         }
         other => panic!("expected ConfigReloadRejected, got {other:?}"),
     }
@@ -859,7 +902,7 @@ async fn rejected_desired_pass_rolls_back_whole_transaction() {
 
     let envelope = failed.recv().await.unwrap();
     assert_eq!(envelope.payload.active_version, 1);
-    assert!(envelope.payload.reason.contains("desired candidate rejected"));
+    assert_eq!(envelope.payload.reason, expected.to_string());
     assert!(!format!("{envelope:?}").contains(CREDENTIAL_SENTINEL));
 }
 
@@ -887,7 +930,7 @@ async fn rejected_effective_pass_rolls_back_whole_transaction() {
                     candidate.get("a").and_then(serde_json::Value::as_i64) == Some(9)
                         && candidate.get("mark").and_then(serde_json::Value::as_i64) == Some(1)
                 },
-                "effective candidate rejected",
+                ConfigDiagnostic::new("test_owner", "a", "not_nine", "effective candidate rejected"),
             ),
         )
         .unwrap();
@@ -897,8 +940,9 @@ async fn rejected_effective_pass_rolls_back_whole_transaction() {
         .propose_reload(&scope, document(json!({ "a": 9, "mark": 2 })))
         .await
         .unwrap_err();
+    let expected = ConfigDiagnostic::new("test_owner", "a", "not_nine", "effective candidate rejected");
     match error {
-        CoreError::ConfigReloadRejected { reason } => assert_eq!(reason, "effective candidate rejected"),
+        CoreError::ConfigReloadRejected { reason } => assert_eq!(reason, expected),
         other => panic!("expected ConfigReloadRejected, got {other:?}"),
     }
     assert_eq!(scope.config().version(), 1);
@@ -909,7 +953,7 @@ async fn rejected_effective_pass_rolls_back_whole_transaction() {
 
     let envelope = failed.recv().await.unwrap();
     assert_eq!(envelope.payload.active_version, 1);
-    assert_eq!(envelope.payload.reason, "effective candidate rejected");
+    assert_eq!(envelope.payload.reason, expected.to_string());
 }
 
 #[tokio::test]
@@ -923,16 +967,55 @@ async fn failing_validation_hook_rejects_reload_without_swapping() {
         .propose_reload(&scope, ConfigDocument::new())
         .await
         .unwrap_err();
-    match error {
-        CoreError::ConfigReloadRejected { reason } => assert!(reason.contains("validation exploded")),
+    let contract_failure = match error {
+        CoreError::ConfigReloadRejected { reason } => {
+            assert_eq!(reason.owner(), "rcode-core");
+            assert_eq!(reason.field(), "config.validate");
+            assert_eq!(reason.code(), "validator_error");
+            assert!(!reason.to_string().contains("validation exploded"));
+            reason
+        }
         other => panic!("expected ConfigReloadRejected, got {other:?}"),
-    }
+    };
     assert_eq!(scope.config().version(), 1);
 
     let envelope = failed.recv().await.unwrap();
     let ConfigReloadFailedEvent { active_version, reason } = &*envelope.payload;
     assert_eq!(*active_version, 1);
-    assert!(reason.contains("validation exploded"));
+    assert_eq!(reason, &contract_failure.to_string());
+    assert!(!reason.contains("validation exploded"));
+}
+
+#[tokio::test]
+async fn short_circuit_without_diagnostic_reports_validator_contract_failure() {
+    let (scope, authority) = source_scope(ConfigDocument::new());
+    scope
+        .hooks()
+        .register(&HOOK_CONFIG_VALIDATE, 0, short_circuit_without_diagnostic)
+        .unwrap();
+    scope.config_store().freeze_startup().unwrap();
+    let mut failed = subscribe_failed(&scope);
+
+    let error = authority
+        .propose_reload(&scope, ConfigDocument::new())
+        .await
+        .unwrap_err();
+    match error {
+        CoreError::ConfigReloadRejected { reason } => {
+            assert_eq!(reason.owner(), "rcode-core");
+            assert_eq!(reason.field(), "config.validate");
+            assert_eq!(reason.code(), "missing_diagnostic");
+        }
+        other => panic!("expected ConfigReloadRejected, got {other:?}"),
+    }
+    assert_eq!(scope.config().version(), 1);
+
+    let envelope = failed.recv().await.unwrap();
+    assert_eq!(envelope.payload.active_version, 1);
+    assert_eq!(
+        envelope.payload.reason,
+        "rcode-core.config.validate: validator rejected without setting rejection_reason; fix the validator implementation"
+    );
 }
 
 #[tokio::test]
@@ -967,7 +1050,7 @@ async fn pinned_child_scope_keeps_snapshot_across_reloads() {
             0,
             reject_when(
                 |candidate| candidate.get("value").and_then(serde_json::Value::as_str) == Some("reject"),
-                "rejected",
+                ConfigDiagnostic::new("test_owner", "value", "rejected", "rejected"),
             ),
         )
         .unwrap();
@@ -1277,9 +1360,17 @@ async fn comparator_error_rejects_value_free_without_commit() {
         .unwrap_err();
     match error {
         CoreError::ConfigReloadRejected { reason } => {
-            assert!(reason.contains("test.failing"), "reason names the comparator: {reason}");
-            assert!(reason.contains("target.value"), "reason names the path: {reason}");
-            assert!(!reason.contains(CREDENTIAL_SENTINEL));
+            assert_eq!(reason.owner(), "rcode-core");
+            assert_eq!(reason.field(), "restart_required");
+            assert_eq!(reason.code(), "comparator_failed");
+            assert_eq!(
+                reason.stable_ids().iter().map(String::as_str).collect::<Vec<_>>(),
+                vec!["target.value", "test.failing"]
+            );
+            assert!(reason.to_string().contains("test.failing"), "reason names the comparator: {reason}");
+            assert!(reason.to_string().contains("target.value"), "reason names the path: {reason}");
+            assert!(!reason.to_string().contains("comparator exploded"));
+            assert!(!reason.to_string().contains(CREDENTIAL_SENTINEL));
         }
         other => panic!("expected ConfigReloadRejected, got {other:?}"),
     }
@@ -1313,7 +1404,12 @@ async fn desired_validation_rejection_precedes_comparator_evaluation() {
             0,
             reject_when(
                 |candidate| candidate.get("reject").is_some(),
-                "desired candidate rejected before comparators",
+                ConfigDiagnostic::new(
+                    "test_owner",
+                    "reject",
+                    "present",
+                    "desired candidate rejected before comparators",
+                ),
             ),
         )
         .unwrap();
@@ -1326,16 +1422,20 @@ async fn desired_validation_rejection_precedes_comparator_evaluation() {
         )
         .await
         .unwrap_err();
+    let expected = ConfigDiagnostic::new(
+        "test_owner",
+        "reject",
+        "present",
+        "desired candidate rejected before comparators",
+    );
     match error {
-        CoreError::ConfigReloadRejected { reason } => {
-            assert_eq!(reason, "desired candidate rejected before comparators")
-        }
+        CoreError::ConfigReloadRejected { reason } => assert_eq!(reason, expected),
         other => panic!("expected ConfigReloadRejected, got {other:?}"),
     }
     assert_eq!(scope.config().version(), 1);
     assert_eq!(scope.config().document(), &initial);
     let envelope = failed.recv().await.unwrap();
-    assert_eq!(envelope.payload.reason, "desired candidate rejected before comparators");
+    assert_eq!(envelope.payload.reason, expected.to_string());
 }
 
 #[tokio::test]
@@ -1616,9 +1716,13 @@ async fn source_proposal_comparator_error_preserves_pending_free_state() {
         .unwrap_err();
     match error {
         CoreError::ConfigReloadRejected { reason } => {
-            assert!(reason.contains("test.failing"));
-            assert!(reason.contains("target.value"));
-            assert!(!reason.contains(CREDENTIAL_SENTINEL));
+            assert_eq!(reason.code(), "comparator_failed");
+            assert_eq!(
+                reason.stable_ids().iter().map(String::as_str).collect::<Vec<_>>(),
+                vec!["target.value", "test.failing"]
+            );
+            assert!(!reason.to_string().contains("comparator exploded"));
+            assert!(!reason.to_string().contains(CREDENTIAL_SENTINEL));
         }
         other => panic!("expected ConfigReloadRejected, got {other:?}"),
     }

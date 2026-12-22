@@ -491,7 +491,7 @@ impl AgentRuntimeBindings {
     ) -> CoreResult<AgentRuntimeConfig> {
         let graph = self
             .verify()
-            .map_err(|_| CoreError::Config("agent_runtime binding graph is invalid".to_string()))?;
+            .map_err(|error| CoreError::Config(error.diagnostic(SECTION).to_string()))?;
         self.evaluate_with_graph(snapshot, &graph)
     }
 

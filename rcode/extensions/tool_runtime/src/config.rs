@@ -4,9 +4,9 @@
 
 use crate::bindings::OwnerBindings;
 use rcode_core::{
-    ByteSizeResolver, ConfigResolutionContext, ConfigSnapshot, ConfigValidationPayload,
-    ConfigValueError, CoreResult, DurationResolver, DurationUnit, HookOutcome, PathExpansion,
-    PathResolver, Scope, HOOK_CONFIG_VALIDATE,
+    ByteSizeResolver, ConfigDiagnostic, ConfigResolutionContext, ConfigSnapshot,
+    ConfigValidationPayload, ConfigValueError, CoreResult, DurationResolver, DurationUnit,
+    HookOutcome, PathExpansion, PathResolver, Scope, HOOK_CONFIG_VALIDATE,
 };
 #[cfg(test)]
 use rcode_core::CoreError;
@@ -302,21 +302,46 @@ impl ToolRuntimeConfig {
     /// Rejects policy values that cannot be enforced safely.
     ///
     /// Spec: TOOL-API-02
-    pub(crate) fn validate(&self) -> Result<(), String> {
+    pub(crate) fn validate(&self) -> Result<(), ConfigDiagnostic> {
         if self.default_timeout_ms < 50 {
-            return Err("tool_runtime.default_timeout_ms must be at least 50".to_string());
+            return Err(ConfigDiagnostic::new(
+                NAMESPACE,
+                DEFAULT_TIMEOUT_MS_FIELD,
+                "range",
+                "use a timeout of at least 50 milliseconds",
+            ));
         }
         if self.max_output_bytes < 256 {
-            return Err("tool_runtime.max_output_bytes must be at least 256".to_string());
+            return Err(ConfigDiagnostic::new(
+                NAMESPACE,
+                MAX_OUTPUT_BYTES_FIELD,
+                "range",
+                "use an output cap of at least 256 bytes",
+            ));
         }
         if self.max_parallel_calls < 1 {
-            return Err("tool_runtime.max_parallel_calls must be at least 1".to_string());
+            return Err(ConfigDiagnostic::new(
+                NAMESPACE,
+                "max_parallel_calls",
+                "range",
+                "use an integer of at least 1",
+            ));
         }
         if self.workspace_root.as_os_str().is_empty() {
-            return Err("tool_runtime.workspace_root must be a non-empty path".to_string());
+            return Err(ConfigDiagnostic::new(
+                NAMESPACE,
+                WORKSPACE_ROOT_FIELD,
+                "invalid_value",
+                "use a non-empty workspace path",
+            ));
         }
         if self.workspace_root.as_os_str().as_encoded_bytes().contains(&0) {
-            return Err("tool_runtime.workspace_root contains an interior NUL byte".to_string());
+            return Err(ConfigDiagnostic::new(
+                NAMESPACE,
+                WORKSPACE_ROOT_FIELD,
+                "invalid_value",
+                "remove NUL characters from the workspace path",
+            ));
         }
         Ok(())
     }
@@ -368,21 +393,29 @@ fn validate_candidate(
     let graph = match owner.verify() {
         Ok(graph) => graph,
         Err(error) => {
-            payload.rejection_reason = Some(crate::bindings::graph_failure_reason(&error));
+            payload.rejection_reason = Some(error.diagnostic(NAMESPACE));
             return Ok(HookOutcome::ShortCircuit);
         }
     };
     let configuration = match owner.evaluate(&graph, Arc::clone(&payload.candidate)) {
         Ok(configuration) => configuration,
-        Err(error) => {
-            payload.rejection_reason = Some(error.to_string());
+        Err(_) => {
+            let diagnostic = owner.diagnose(&payload.candidate).err().unwrap_or_else(|| {
+                ConfigDiagnostic::new(
+                    NAMESPACE,
+                    "",
+                    "evaluation_failed",
+                    "check the tool_runtime configuration bindings",
+                )
+            });
+            payload.rejection_reason = Some(diagnostic);
             return Ok(HookOutcome::ShortCircuit);
         }
     };
     match configuration.validate() {
         Ok(()) => Ok(HookOutcome::Continue),
-        Err(reason) => {
-            payload.rejection_reason = Some(reason);
+        Err(diagnostic) => {
+            payload.rejection_reason = Some(diagnostic);
             Ok(HookOutcome::ShortCircuit)
         }
     }
@@ -596,19 +629,79 @@ mod tests {
         let error = configuration
             .validate()
             .expect_err("timeout below minimum rejects");
-        assert_eq!(
-            error,
-            "tool_runtime.default_timeout_ms must be at least 50"
-        );
+        assert_eq!(error.owner(), NAMESPACE);
+        assert_eq!(error.field(), "default_timeout_ms");
+        assert_eq!(error.code(), "range");
+        assert!(!error.guidance().is_empty());
 
         let configuration =
             resolve(json!({ "max_output_bytes": "255B" }), None).expect("conversion succeeds");
         let error = configuration
             .validate()
             .expect_err("output cap below minimum rejects");
+        assert_eq!(error.owner(), NAMESPACE);
+        assert_eq!(error.field(), "max_output_bytes");
+        assert_eq!(error.code(), "range");
+        assert!(!error.guidance().is_empty());
+    }
+
+    #[tokio::test]
+    async fn hook_reports_independently_actionable_diagnostics_for_partial_sections() {
+        let hook_scope = Scope::new_root(ConfigDocument::new());
+        let owner = crate::bindings::register(&hook_scope, &context(Some("/home/user")))
+            .expect("owner bindings register");
+
+        let invalid_cases = [
+            (json!({ "default_timeout_ms": "1.5s" }), "default_timeout_ms", "invalid_syntax"),
+            (json!({ "bgtask_wake_delay_ms": "1w" }), "bgtask_wake_delay_ms", "unsupported_unit"),
+            (json!({ "max_output_bytes": "not-a-size" }), "max_output_bytes", "invalid_syntax"),
+            (json!({ "enable_builtin_fs": "true" }), "enable_builtin_fs", "invalid_type"),
+            (json!({ "allowed_commands": [1] }), "allowed_commands", "invalid_type"),
+            (json!({ "max_parallel_calls": 1.5 }), "max_parallel_calls", "invalid_type"),
+            (json!({ "default_timeout_ms": 49 }), "default_timeout_ms", "range"),
+            (json!({ "max_parallel_calls": 0 }), "max_parallel_calls", "range"),
+            (json!({ "workspace_root": "" }), "workspace_root", "invalid_value"),
+            (json!({ "unexpected": true }), "", "unknown_field"),
+            (json!(null), "", "invalid_type"),
+        ];
+        for (section_value, field, code) in invalid_cases {
+            let current = Scope::new_root(ConfigDocument::new()).config();
+            let mut document = ConfigDocument::new();
+            document.insert(NAMESPACE.to_string(), section_value);
+            let candidate = Scope::new_root(document).config();
+            let mut payload = ConfigValidationPayload {
+                current,
+                candidate,
+                changed_sections: vec![NAMESPACE.to_string()],
+                rejection_reason: None,
+            };
+            let outcome = validate_candidate(&mut payload, &owner)
+                .expect("hook must not return an arbitrary error");
+            assert_eq!(outcome, HookOutcome::ShortCircuit);
+            let diagnostic = payload.rejection_reason.expect("rejection diagnostic");
+            assert_eq!(diagnostic.owner(), NAMESPACE);
+            assert_eq!(diagnostic.field(), field);
+            assert_eq!(diagnostic.code(), code);
+            assert!(!diagnostic.guidance().is_empty());
+        }
+
+        let current = Scope::new_root(ConfigDocument::new()).config();
+        let mut document = ConfigDocument::new();
+        document.insert(
+            NAMESPACE.to_string(),
+            json!({ "bgtask_auto_after_ms": "2s", "enable_builtin_fs": false }),
+        );
+        let candidate = Scope::new_root(document).config();
+        let mut payload = ConfigValidationPayload {
+            current,
+            candidate,
+            changed_sections: vec![NAMESPACE.to_string()],
+            rejection_reason: None,
+        };
         assert_eq!(
-            error,
-            "tool_runtime.max_output_bytes must be at least 256"
+            validate_candidate(&mut payload, &owner)
+                .expect("hook must not return an arbitrary error"),
+            HookOutcome::Continue
         );
     }
 

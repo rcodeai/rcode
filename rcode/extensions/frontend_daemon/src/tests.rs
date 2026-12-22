@@ -209,6 +209,7 @@ async fn validate_daemon_startup(scope: &Scope) {
             "valid daemon test configuration rejected: {}",
             payload
                 .rejection_reason
+                .map(|reason| reason.to_string())
                 .unwrap_or_else(|| "no rejection reason".to_string())
         ),
     }
@@ -5472,7 +5473,13 @@ async fn scheduled_turn_ids_follow_hot_reload_and_reject_invalid_updates() {
         .propose_reload(&scope, document(&invalid))
         .await
         .expect_err("invalid interval must be rejected");
-    assert!(matches!(rejection, CoreError::ConfigReloadRejected { .. }));
+    let reason = match rejection {
+        CoreError::ConfigReloadRejected { reason } => reason,
+        other => panic!("expected ConfigReloadRejected, got {other}"),
+    };
+    assert_eq!(reason.owner(), "frontend_daemon");
+    assert_eq!(reason.field(), "frontend.daemon.schedules[*].interval_secs");
+    assert_eq!(reason.code(), "range");
     assert_eq!(scope.config().version(), 2);
 
     scope.request_shutdown();
@@ -5711,7 +5718,13 @@ async fn rate_limit_is_per_connection_and_hot_reloaded() {
         .propose_reload(&scope, document(&invalid))
         .await
         .expect_err("zero burst must be rejected");
-    assert!(matches!(rejection, CoreError::ConfigReloadRejected { .. }));
+    let reason = match rejection {
+        CoreError::ConfigReloadRejected { reason } => reason,
+        other => panic!("expected ConfigReloadRejected, got {other}"),
+    };
+    assert_eq!(reason.owner(), "frontend_daemon");
+    assert_eq!(reason.field(), "frontend.daemon.max_request_burst");
+    assert_eq!(reason.code(), "range");
     assert_eq!(scope.config().version(), 2);
     assert_eq!(extension.active_config_for_test().max_request_burst, 2);
 
@@ -15428,10 +15441,15 @@ async fn assert_startup_error(
         .await
         .expect_err("invalid startup configuration must be rejected");
     match error {
-        CoreError::ConfigReloadRejected { reason } => assert!(
-            reason.contains(expected_field),
-            "unexpected validation reason: {reason}"
-        ),
+        CoreError::ConfigReloadRejected { reason } => {
+            assert_eq!(reason.owner(), "frontend_daemon");
+            assert!(
+                reason.field().contains(expected_field),
+                "unexpected validation field: {}",
+                reason.field()
+            );
+            assert!(!reason.guidance().is_empty());
+        }
         other => panic!("unexpected startup error: {other}"),
     }
     assert_eq!(extension.bound_endpoint(), None);
@@ -16664,8 +16682,10 @@ async fn unix_socket_directory_shaped_paths_are_rejected_before_commit() {
             .expect_err("directory-shaped socket paths must be rejected");
         match error {
             CoreError::ConfigReloadRejected { reason } => {
-                assert!(reason.contains("transport.path"));
-                assert!(!reason.contains(&invalid_path));
+                assert_eq!(reason.owner(), "frontend_daemon");
+                assert_eq!(reason.field(), "frontend.daemon.transport.path");
+                assert_eq!(reason.code(), "invalid_value");
+                assert!(!reason.to_string().contains(&invalid_path));
             }
             other => panic!("unexpected reload error: {other}"),
         }
@@ -16721,9 +16741,10 @@ async fn invalid_byte_size_reload_is_rejected_without_changing_the_active_snapsh
         .expect_err("invalid units must be rejected");
     match error {
         CoreError::ConfigReloadRejected { reason } => {
-            assert!(reason.contains("max_frame_bytes"));
-            assert!(reason.contains("invalid_syntax"));
-            assert!(!reason.contains("1.5KB"));
+            assert_eq!(reason.owner(), "frontend_daemon");
+            assert_eq!(reason.field(), "frontend.daemon.max_frame_bytes");
+            assert_eq!(reason.code(), "invalid_syntax");
+            assert!(!reason.to_string().contains("1.5KB"));
         }
         other => panic!("unexpected error: {other:?}"),
     }
@@ -16754,7 +16775,9 @@ async fn invalid_daemon_settings_reload_preserves_effective_and_runtime_state() 
         .expect_err("invalid daemon limits must reject the candidate");
     match error {
         CoreError::ConfigReloadRejected { reason } => {
-            assert!(reason.contains("max_connections"));
+            assert_eq!(reason.owner(), "frontend_daemon");
+            assert_eq!(reason.field(), "frontend.daemon.max_connections");
+            assert_eq!(reason.code(), "range");
         }
         other => panic!("unexpected reload error: {other:?}"),
     }
@@ -16783,9 +16806,9 @@ fn interval_duration_units_must_convert_exactly_to_whole_seconds() {
     });
     let error = crate::resolve_config(&raw, &rcode_core::ConfigResolutionContext::new(None))
         .expect_err("sub-second intervals are not exactly representable in seconds");
-    let reason = error.to_string();
-    assert!(reason.contains("interval_secs"));
-    assert!(reason.contains("inexact_conversion"));
+    assert_eq!(error.owner(), "frontend_daemon");
+    assert_eq!(error.field(), "frontend.daemon.schedules[*].interval_secs");
+    assert_eq!(error.code(), "inexact_conversion");
 }
 
 #[cfg(unix)]

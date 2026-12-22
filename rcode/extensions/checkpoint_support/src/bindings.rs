@@ -12,8 +12,8 @@ use rcode_config_contract::{
     UnknownFields,
 };
 use rcode_core::{
-    ConfigDocument, ConfigResolutionContext, ConfigSnapshot, ConfigValidationPayload, CoreError,
-    CoreResult, HookOutcome,
+    ConfigDiagnostic, ConfigDocument, ConfigResolutionContext, ConfigSnapshot,
+    ConfigValidationPayload, CoreError, CoreResult, HookOutcome,
 };
 use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
@@ -149,38 +149,110 @@ pub(crate) fn verify(registry: &BindingRegistry) -> CoreResult<BindingGraph> {
 pub(crate) fn validate_candidate(
     registry: &BindingRegistry,
     owner: &OwnerRegistration,
+    context: &ConfigResolutionContext,
     payload: &mut ConfigValidationPayload,
 ) -> HookOutcome {
     let graph = match registry.verify() {
         Ok(graph) => graph,
         Err(error) => {
-            payload.rejection_reason = Some(error.to_string());
+            payload.rejection_reason = Some(error.diagnostic(OWNER));
             return HookOutcome::ShortCircuit;
         }
     };
-
-    let config = match payload.candidate.section::<CheckpointConfig>(config::CONFIG_NAMESPACE) {
-        Ok(Some(config)) => config,
-        Ok(None) => CheckpointConfig::default(),
-        Err(_) => {
-            payload.rejection_reason = Some(CONFIG_INVALID.to_string());
-            return HookOutcome::ShortCircuit;
-        }
-    };
-    let result = (|| -> CoreResult<()> {
-        let evaluation = owner.evaluation(&graph, Arc::clone(&payload.candidate))?;
-        let retention = evaluation.get(&RETENTION_VALUE)?;
-        config::validate_fields(&config, *retention)?;
-        let directory = evaluation.get(&DIRECTORY_VALUE)?;
+    let result = (|| -> Result<(), ConfigDiagnostic> {
+        let raw_directory = validate_raw_section(payload.candidate.document())?;
+        let evaluation = owner
+            .evaluation(&graph, Arc::clone(&payload.candidate))
+            .map_err(|_| evaluation_diagnostic())?;
+        let retention = evaluation
+            .get(&RETENTION_VALUE)
+            .map_err(|_| evaluation_diagnostic())?;
+        config::validate_retention(*retention)?;
+        let raw_directory = raw_directory.as_deref().unwrap_or_else(|| {
+            Path::new(config::DEFAULT_DIRECTORY_TEMPLATE)
+        });
+        config::validate_directory(raw_directory)?;
+        let _ = config::resolve_directory_diagnostic(raw_directory, context)?;
+        let directory = evaluation
+            .get(&DIRECTORY_VALUE)
+            .map_err(|_| evaluation_diagnostic())?;
         config::validate_resolved_directory(directory.as_path())
     })();
     match result {
         Ok(()) => HookOutcome::Continue,
-        Err(error) => {
-            payload.rejection_reason = Some(error.to_string());
+        Err(diagnostic) => {
+            payload.rejection_reason = Some(diagnostic);
             HookOutcome::ShortCircuit
         }
     }
+}
+
+fn evaluation_diagnostic() -> ConfigDiagnostic {
+    config::diagnostic(
+        "bindings",
+        "evaluation",
+        "check the checkpoint_support binding registration for invalid field declarations",
+    )
+}
+
+fn validate_raw_section(document: &ConfigDocument) -> Result<Option<PathBuf>, ConfigDiagnostic> {
+    let Some(section) = document.get(config::CONFIG_NAMESPACE) else {
+        return Ok(None);
+    };
+    let Some(object) = section.as_object() else {
+        return Err(config::diagnostic(
+            "section",
+            "type",
+            "use a [checkpoint] table with optional directory and retention, or omit the section",
+        ));
+    };
+    let directory = match object.get(config::DIRECTORY_FIELD) {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) => Some(PathBuf::from(text.as_str())),
+        Some(_) => {
+            return Err(config::diagnostic(
+                "directory",
+                "type",
+                "use an absolute path string or a path starting with '~/'",
+            ));
+        }
+    };
+    if let Some(retention) = object.get(RETENTION_FIELD.name()) {
+        let value = match retention {
+            Value::Number(number) => {
+                if let Some(value) = number.as_u64() {
+                    value
+                } else if number.is_i64() || number.is_u64() {
+                    return Err(config::diagnostic(
+                        "retention",
+                        "range",
+                        "use an integer greater than zero",
+                    ));
+                } else {
+                    return Err(config::diagnostic(
+                        "retention",
+                        "type",
+                        "use an integer greater than zero",
+                    ));
+                }
+            }
+            _ => {
+                return Err(config::diagnostic(
+                    "retention",
+                    "type",
+                    "use an integer greater than zero",
+                ));
+            }
+        };
+        if usize::try_from(value).is_err() {
+            return Err(config::diagnostic(
+                "retention",
+                "range",
+                "use an integer greater than zero",
+            ));
+        }
+    }
+    Ok(directory)
 }
 
 pub(crate) fn runtime_config(

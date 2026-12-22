@@ -2,8 +2,9 @@
 
 use async_trait::async_trait;
 use rcode_core::{
-    BoxFuture, CheckpointParticipation, ConfigSnapshot, ConfigValidationPayload, CoreError,
-    CoreResult, Extension, HookOutcome, Scope, HOOK_CONFIG_VALIDATE,
+    BoxFuture, CheckpointParticipation, ConfigDiagnostic, ConfigSnapshot,
+    ConfigValidationPayload, CoreError, CoreResult, Extension, HookOutcome, Scope,
+    HOOK_CONFIG_VALIDATE,
 };
 use rcode_protocol::{
     hooks, ParamType, ParameterSpec, Tool, ToolDefinition, ToolRegistry, TurnInputHookPayload,
@@ -20,7 +21,6 @@ pub const NAMESPACE: &str = "starter_template";
 pub const ECHO_NOTE_TOOL: &str = "echo_note";
 
 const EXTENSION_NAME: &str = "starter_template";
-const INVALID_CONFIG_REASON: &str = "starter_template configuration is invalid";
 const EMPTY_TURN_REPLY: &str = "A non-empty turn input is required.";
 
 /// Hot-reloadable settings for the starter extension.
@@ -46,25 +46,100 @@ impl Default for StarterTemplateConfig {
 }
 
 impl StarterTemplateConfig {
-    fn validate(&self) -> CoreResult<()> {
-        if self.max_note_chars == 0
-            || self.echo_prefix.chars().count() > 64
-            || self.echo_prefix.contains('\n')
-            || self.echo_prefix.contains('\r')
-        {
-            return Err(CoreError::Config(INVALID_CONFIG_REASON.to_string()));
+    fn validate_diagnostic(&self) -> Result<(), ConfigDiagnostic> {
+        if self.max_note_chars == 0 {
+            return Err(ConfigDiagnostic::new(
+                NAMESPACE,
+                "max_note_chars",
+                "range",
+                "set max_note_chars to 1 or greater",
+            ));
+        }
+        if self.echo_prefix.chars().count() > 64 {
+            return Err(ConfigDiagnostic::new(
+                NAMESPACE,
+                "echo_prefix",
+                "range",
+                "use an echo_prefix of at most 64 characters",
+            ));
+        }
+        if self.echo_prefix.contains('\n') || self.echo_prefix.contains('\r') {
+            return Err(ConfigDiagnostic::new(
+                NAMESPACE,
+                "echo_prefix",
+                "invalid_value",
+                "remove line breaks from echo_prefix",
+            ));
         }
         Ok(())
     }
 }
 
-fn read_config(snapshot: &ConfigSnapshot) -> CoreResult<StarterTemplateConfig> {
+fn section_type_diagnostic() -> ConfigDiagnostic {
+    ConfigDiagnostic::new(
+        NAMESPACE,
+        "",
+        "invalid_type",
+        "configure the starter_template section as a table",
+    )
+}
+
+fn unknown_field_diagnostic() -> ConfigDiagnostic {
+    ConfigDiagnostic::new(
+        NAMESPACE,
+        "",
+        "unknown_field",
+        "remove unknown keys from the starter_template section",
+    )
+}
+
+fn field_type_diagnostic(field: &'static str, guidance: &'static str) -> ConfigDiagnostic {
+    ConfigDiagnostic::new(NAMESPACE, field, "invalid_type", guidance)
+}
+
+fn read_config_diagnostic(
+    snapshot: &ConfigSnapshot,
+) -> Result<StarterTemplateConfig, ConfigDiagnostic> {
+    let Some(section) = snapshot.raw_section(NAMESPACE) else {
+        return Ok(StarterTemplateConfig::default());
+    };
+    let object = section.as_object().ok_or_else(section_type_diagnostic)?;
+    if object
+        .keys()
+        .any(|key| !matches!(key.as_str(), "echo_prefix" | "max_note_chars" | "block_empty_turns"))
+    {
+        return Err(unknown_field_diagnostic());
+    }
+    if let Some(value) = object.get("echo_prefix") {
+        serde_json::from_value::<String>(value.clone())
+            .map_err(|_| field_type_diagnostic("echo_prefix", "use a string"))?;
+    }
+    if let Some(value) = object.get("max_note_chars") {
+        serde_json::from_value::<usize>(value.clone())
+            .map_err(|_| field_type_diagnostic("max_note_chars", "use a non-negative integer"))?;
+    }
+    if let Some(value) = object.get("block_empty_turns") {
+        serde_json::from_value::<bool>(value.clone())
+            .map_err(|_| field_type_diagnostic("block_empty_turns", "use true or false"))?;
+    }
     let config = snapshot
         .section::<StarterTemplateConfig>(NAMESPACE)
-        .map_err(|_| CoreError::Config(INVALID_CONFIG_REASON.to_string()))?
+        .map_err(|_| {
+            ConfigDiagnostic::new(
+                NAMESPACE,
+                "",
+                "invalid_section",
+                "use only starter_template fields with valid value types",
+            )
+        })?
         .unwrap_or_default();
-    config.validate()?;
+    config.validate_diagnostic()?;
     Ok(config)
+}
+
+fn read_config(snapshot: &ConfigSnapshot) -> CoreResult<StarterTemplateConfig> {
+    read_config_diagnostic(snapshot)
+        .map_err(|diagnostic| CoreError::Config(diagnostic.to_string()))
 }
 
 fn validate_candidate<'a>(
@@ -72,11 +147,13 @@ fn validate_candidate<'a>(
     payload: &'a mut ConfigValidationPayload,
 ) -> BoxFuture<'a, CoreResult<HookOutcome>> {
     Box::pin(async move {
-        if read_config(&payload.candidate).is_ok() {
-            return Ok(HookOutcome::Continue);
+        match read_config_diagnostic(&payload.candidate) {
+            Ok(_) => Ok(HookOutcome::Continue),
+            Err(diagnostic) => {
+                payload.rejection_reason = Some(diagnostic);
+                Ok(HookOutcome::ShortCircuit)
+            }
         }
-        payload.rejection_reason = Some(INVALID_CONFIG_REASON.to_string());
-        Ok(HookOutcome::ShortCircuit)
     })
 }
 
@@ -230,12 +307,12 @@ fn truncate_utf8(mut output: String, max_output_bytes: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        create_extension, StarterTemplateExtension, EMPTY_TURN_REPLY, ECHO_NOTE_TOOL,
-        INVALID_CONFIG_REASON, NAMESPACE,
+        create_extension, StarterTemplateExtension, EMPTY_TURN_REPLY, ECHO_NOTE_TOOL, NAMESPACE,
     };
     use rcode_core::{
-        CheckpointBackend, CheckpointParticipation, ConfigDocument, ConfigReloadStatus, CoreError,
-        EngineBuilder, Extension, HookOutcome, InMemoryCheckpointBackend, Scope,
+        CheckpointBackend, CheckpointParticipation, ConfigDocument, ConfigReloadStatus,
+        ConfigValidationPayload, CoreError, EngineBuilder, Extension, HookOutcome,
+        InMemoryCheckpointBackend, Scope, HOOK_CONFIG_VALIDATE,
     };
     use rcode_protocol::{
         hooks, SessionId, ToolRegistry, TurnId, TurnInputHookPayload, WorkspacePolicy,
@@ -378,6 +455,68 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn config_validation_reports_independently_actionable_field_diagnostics() {
+        let scope = Scope::new_root(ConfigDocument::new());
+        let extension = StarterTemplateExtension;
+        extension.init(&scope).await.unwrap();
+
+        let invalid_cases = [
+            (json!({ "max_note_chars": 0 }), "max_note_chars", "range"),
+            (json!({ "echo_prefix": "x".repeat(65) }), "echo_prefix", "range"),
+            (json!({ "echo_prefix": "sentinelleft\nsentinelright" }), "echo_prefix", "invalid_value"),
+            (json!({ "echo_prefix": 7 }), "echo_prefix", "invalid_type"),
+            (json!({ "max_note_chars": "many" }), "max_note_chars", "invalid_type"),
+            (json!({ "block_empty_turns": "yes" }), "block_empty_turns", "invalid_type"),
+            (json!({ "unexpected": true }), "", "unknown_field"),
+            (json!("not-a-table"), "", "invalid_type"),
+        ];
+        for (section, field, code) in invalid_cases {
+            let current = Scope::new_root(ConfigDocument::new()).config();
+            let candidate = Scope::new_root(config_document(section)).config();
+            let mut payload = ConfigValidationPayload {
+                current,
+                candidate,
+                changed_sections: vec![NAMESPACE.to_string()],
+                rejection_reason: None,
+            };
+            let outcome = scope
+                .hooks()
+                .trigger(&HOOK_CONFIG_VALIDATE, &scope, &mut payload)
+                .await
+                .unwrap();
+            assert_eq!(outcome, HookOutcome::ShortCircuit);
+            let diagnostic = payload.rejection_reason.expect("rejection diagnostic");
+            assert_eq!(diagnostic.owner(), NAMESPACE);
+            assert_eq!(diagnostic.field(), field);
+            assert_eq!(diagnostic.code(), code);
+            assert!(!diagnostic.guidance().is_empty());
+            if field == "echo_prefix" && code == "invalid_value" {
+                assert!(
+                    !diagnostic.to_string().contains("sentinelleft")
+                        && !diagnostic.to_string().contains("sentinelright"),
+                    "diagnostic must not expose raw input fragments: {diagnostic}"
+                );
+            }
+        }
+
+        let current = Scope::new_root(ConfigDocument::new()).config();
+        let candidate = Scope::new_root(ConfigDocument::new()).config();
+        let mut payload = ConfigValidationPayload {
+            current,
+            candidate,
+            changed_sections: Vec::new(),
+            rejection_reason: None,
+        };
+        let outcome = scope
+            .hooks()
+            .trigger(&HOOK_CONFIG_VALIDATE, &scope, &mut payload)
+            .await
+            .unwrap();
+        assert_eq!(outcome, HookOutcome::Continue);
+        assert!(payload.rejection_reason.is_none());
+    }
+
+    #[tokio::test]
     async fn config_reload_is_value_free_and_changes_tool_and_hook_behavior() {
         let (scope, authority) = Scope::new_root_with_config_source(config_document(json!({
             "echo_prefix": "[old] ",
@@ -396,8 +535,10 @@ mod tests {
         }));
         match authority.propose_reload(&scope, invalid).await.unwrap_err() {
             CoreError::ConfigReloadRejected { reason } => {
-                assert_eq!(reason, INVALID_CONFIG_REASON);
-                assert!(!reason.contains("private"));
+                assert_eq!(reason.owner(), NAMESPACE);
+                assert_eq!(reason.field(), "echo_prefix");
+                assert_eq!(reason.code(), "invalid_value");
+                assert!(!reason.to_string().contains("private"));
             }
             error => panic!("expected a value-free reload rejection, got {error}"),
         }

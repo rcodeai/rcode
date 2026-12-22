@@ -4,10 +4,13 @@
 //! injectable seams, then hands the raw data to these deterministic transformations
 //! (`CFG-API-02`, `CFG-EXC-01`, `CTR-INV-07`).
 
-use super::{ConfigLoaderConfig, SelectedPath, CONFIG_PATH_RESOLVER, NAMESPACE, DEFAULT_ENV_PREFIX};
+use super::{
+    loader_diagnostic, ConfigLoaderConfig, SelectedPath, CONFIG_PATH_RESOLVER,
+    DEFAULT_ENV_PREFIX, NAMESPACE,
+};
 use rcode_core::{
-    ConfigDocument, ConfigResolutionContext, CoreError, CoreResult, DurationResolver,
-    DurationUnit,
+    ConfigDiagnostic, ConfigDocument, ConfigResolutionContext, ConfigValueError,
+    ConfigValueErrorKind, CoreError, CoreResult, DurationResolver, DurationUnit,
 };
 use serde_json::{Map, Value};
 use std::path::PathBuf;
@@ -47,27 +50,91 @@ const DEBOUNCE_RESOLVER: DurationResolver = DurationResolver::new(DurationUnit::
 const PATH_FIELD: &str = "config_loader.path";
 const DEBOUNCE_FIELD: &str = "config_loader.debounce_ms";
 
+pub(crate) type DiagnosticResult<T> = Result<T, ConfigDiagnostic>;
+
+fn path_value_diagnostic(error: ConfigValueError) -> ConfigDiagnostic {
+    match error.kind() {
+        ConfigValueErrorKind::InvalidType => loader_diagnostic(
+            "path",
+            "type",
+            "set config_loader.path to a string naming a single configuration file",
+        ),
+        ConfigValueErrorKind::MissingHome => loader_diagnostic(
+            "path",
+            "home",
+            "make a home directory available or use an absolute configuration file path",
+        ),
+        _ => loader_diagnostic(
+            "path",
+            "value",
+            "set config_loader.path to a single configuration file path",
+        ),
+    }
+}
+
+fn debounce_value_diagnostic(error: ConfigValueError) -> ConfigDiagnostic {
+    match error.kind() {
+        ConfigValueErrorKind::InvalidType => loader_diagnostic(
+            "debounce_ms",
+            "type",
+            "set debounce_ms to a nonnegative integer in milliseconds or a duration string such as 20ms, 1s, or 2m",
+        ),
+        ConfigValueErrorKind::InvalidSyntax => loader_diagnostic(
+            "debounce_ms",
+            "syntax",
+            "use a nonnegative integer followed by one case-sensitive unit ms, s, m, h, or d",
+        ),
+        ConfigValueErrorKind::UnsupportedUnit => loader_diagnostic(
+            "debounce_ms",
+            "unit",
+            "use one of the duration units ms, s, m, h, or d",
+        ),
+        ConfigValueErrorKind::InvalidValue => loader_diagnostic(
+            "debounce_ms",
+            "value",
+            "use a nonnegative whole number of milliseconds",
+        ),
+        ConfigValueErrorKind::Overflow => loader_diagnostic(
+            "debounce_ms",
+            "overflow",
+            "use a smaller whole number of milliseconds",
+        ),
+        ConfigValueErrorKind::InexactConversion => loader_diagnostic(
+            "debounce_ms",
+            "conversion",
+            "use a whole millisecond value; fractional seconds are not allowed",
+        ),
+        ConfigValueErrorKind::MissingHome => loader_diagnostic(
+            "debounce_ms",
+            "value",
+            "use a nonnegative whole number of milliseconds",
+        ),
+    }
+}
+
 /// Resolves a path field only after validating its original platform-specific selector shape.
 pub(crate) fn resolve_path_value(
     value: &Value,
     context: &ConfigResolutionContext,
-) -> CoreResult<PathBuf> {
+) -> DiagnosticResult<PathBuf> {
     if let Some(raw) = value.as_str() {
         validate_path_shape(raw)?;
     }
     CONFIG_PATH_RESOLVER
         .resolve(value, PATH_FIELD, context)
-        .map_err(Into::into)
+        .map_err(path_value_diagnostic)
 }
 
 /// Rejects directory-shaped selector spellings without normalizing or consulting the filesystem.
-pub(crate) fn validate_path_shape(raw: &str) -> CoreResult<()> {
+pub(crate) fn validate_path_shape(raw: &str) -> DiagnosticResult<()> {
     let invalid = raw.chars().last().is_some_and(is_path_separator)
         || matches!(raw.rsplit(is_path_separator).next(), Some("." | ".."));
     if invalid {
-        return Err(CoreError::Config(format!(
-            "invalid '{PATH_FIELD}' configuration: path must identify a file"
-        )));
+        return Err(loader_diagnostic(
+            "path",
+            "shape",
+            "path must identify a file; remove any trailing separator or final '.' or '..' component",
+        ));
     }
     Ok(())
 }
@@ -82,17 +149,17 @@ fn is_path_separator(character: char) -> bool {
     character == '/'
 }
 
-pub(crate) fn debounce_ms_from(value: &Value) -> CoreResult<u64> {
+pub(crate) fn debounce_ms_from(value: &Value) -> DiagnosticResult<u64> {
     DEBOUNCE_RESOLVER
         .resolve(value, DEBOUNCE_FIELD)
-        .map_err(Into::into)
+        .map_err(debounce_value_diagnostic)
 }
 
 pub(crate) fn path_value_from(
     value: Option<&Value>,
     default: Option<PathBuf>,
     context: &ConfigResolutionContext,
-) -> CoreResult<Option<PathBuf>> {
+) -> DiagnosticResult<Option<PathBuf>> {
     match value {
         None => Ok(default),
         Some(Value::Null) => Ok(None),
@@ -103,43 +170,59 @@ pub(crate) fn path_value_from(
 pub(crate) fn watch_enabled_value_from(
     value: Option<&Value>,
     default: bool,
-) -> CoreResult<bool> {
+) -> DiagnosticResult<bool> {
     match value {
         None => Ok(default),
         Some(Value::Bool(value)) => Ok(*value),
-        Some(_) => Err(invalid_loader_config()),
+        Some(_) => Err(loader_diagnostic(
+            "watch_enabled",
+            "type",
+            "set watch_enabled to true or false",
+        )),
     }
 }
 
 pub(crate) fn debounce_ms_value_from(
     value: Option<&Value>,
     default: u64,
-) -> CoreResult<u64> {
+) -> DiagnosticResult<u64> {
     value.map_or(Ok(default), debounce_ms_from)
 }
 
 pub(crate) fn env_prefix_value_from(
     value: Option<&Value>,
     default: String,
-) -> CoreResult<String> {
+) -> DiagnosticResult<String> {
     match value {
         None => Ok(default),
         Some(Value::String(value)) => Ok(value.clone()),
-        Some(_) => Err(invalid_loader_config()),
+        Some(_) => Err(loader_diagnostic(
+            "env_prefix",
+            "type",
+            "set env_prefix to a string prefix, or an empty string to disable environment overrides",
+        )),
     }
 }
 
+/// Why a TOML source could not become a schema-agnostic configuration document.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TomlParseError {
+    Syntax,
+    RootNotTable,
+    InvalidNumber,
+}
 
 /// Parses a TOML document into the schema-agnostic root configuration map.
 ///
 /// Datetimes are represented as their canonical TOML string form because JSON has no
 /// datetime primitive. Non-finite floats are rejected rather than silently corrupted.
-pub(crate) fn parse_toml_document(contents: &str) -> Result<ConfigDocument, String> {
-    let root: TomlValue =
-        toml::from_str(contents).map_err(|error| format!("TOML syntax error: {error}"))?;
-    match toml_to_json(root)? {
+pub(crate) fn parse_toml_document(
+    contents: &str,
+) -> Result<ConfigDocument, TomlParseError> {
+    let root: TomlValue = toml::from_str(contents).map_err(|_| TomlParseError::Syntax)?;
+    match toml_to_json(root).map_err(|_| TomlParseError::InvalidNumber)? {
         Value::Object(document) => Ok(document),
-        _ => Err("the TOML root must be a table".to_string()),
+        _ => Err(TomlParseError::RootNotTable),
     }
 }
 
@@ -355,7 +438,7 @@ fn insert_nested_map(map: &mut Map<String, Value>, path: &[String], value: Value
 pub(crate) fn configured_path_from(
     document: &ConfigDocument,
     context: &ConfigResolutionContext,
-) -> CoreResult<Option<SelectedPath>> {
+) -> DiagnosticResult<Option<SelectedPath>> {
     let Some(value) = document
         .get(NAMESPACE)
         .and_then(Value::as_object)
@@ -369,10 +452,11 @@ pub(crate) fn configured_path_from(
             let resolved = resolve_path_value(value, context)?;
             Ok(Some(SelectedPath { raw: PathBuf::from(raw), resolved }))
         }
-        _ => Err(CoreError::Config(format!(
-            "invalid '{}.path' configuration: expected a string",
-            NAMESPACE
-        ))),
+        _ => Err(loader_diagnostic(
+            "path",
+            "type",
+            "set config_loader.path to a string naming a single configuration file",
+        )),
     }
 }
 
@@ -382,17 +466,18 @@ pub(crate) fn configured_path_from(
 /// have the highest precedence and may repair other fields in a lower-precedence section. A
 /// non-object section falls back to the default here and is still rejected by the final
 /// full-section parse when no higher layer replaces it (`CFG-API-02`, `CTR-INV-04`).
-pub(crate) fn env_prefix_from(document: &ConfigDocument) -> CoreResult<String> {
+pub(crate) fn env_prefix_from(document: &ConfigDocument) -> DiagnosticResult<String> {
     match document
         .get(NAMESPACE)
         .and_then(|section| section.get("env_prefix"))
     {
         None => Ok(DEFAULT_ENV_PREFIX.to_string()),
         Some(Value::String(prefix)) => Ok(prefix.clone()),
-        Some(_) => Err(CoreError::Config(format!(
-            "invalid '{}.env_prefix' configuration: expected a string",
-            NAMESPACE
-        ))),
+        Some(_) => Err(loader_diagnostic(
+            "env_prefix",
+            "type",
+            "set env_prefix to a string prefix, or an empty string to disable environment overrides",
+        )),
     }
 }
 
@@ -402,15 +487,19 @@ pub(crate) fn env_prefix_from(document: &ConfigDocument) -> CoreResult<String> {
 /// Raw documents remain untouched: the returned value is an owner-local resolved view used by
 /// startup, validation, and runtime readers. Unit strings never pass through the derived
 /// `u64` serde field; only the raw JSON value reaches [`DurationResolver`].
-pub(crate) fn loader_config_from(
+pub(crate) fn loader_config_diagnostic(
     document: &ConfigDocument,
     context: &ConfigResolutionContext,
-) -> CoreResult<ConfigLoaderConfig> {
+) -> DiagnosticResult<ConfigLoaderConfig> {
     let Some(section) = document.get(NAMESPACE) else {
         return Ok(ConfigLoaderConfig::default());
     };
     let Some(object) = section.as_object() else {
-        return Err(invalid_loader_config());
+        return Err(loader_diagnostic(
+            "",
+            "section_type",
+            "make config_loader a table of loader settings",
+        ));
     };
     let defaults = ConfigLoaderConfig::default();
 
@@ -423,6 +512,11 @@ pub(crate) fn loader_config_from(
     Ok(ConfigLoaderConfig { path, watch_enabled, debounce_ms, env_prefix })
 }
 
-pub(crate) fn invalid_loader_config() -> CoreError {
-    CoreError::Config(format!("invalid '{}' configuration", NAMESPACE))
+pub(crate) fn loader_config_from(
+    document: &ConfigDocument,
+    context: &ConfigResolutionContext,
+) -> CoreResult<ConfigLoaderConfig> {
+    loader_config_diagnostic(document, context).map_err(|diagnostic| {
+        CoreError::Config(diagnostic.to_string())
+    })
 }

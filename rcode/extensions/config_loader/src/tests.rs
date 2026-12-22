@@ -12,12 +12,13 @@ use super::{
     PresetDefaults, ShellCommandRunner,
 };
 use rcode_core::{
-    BoxFuture, CheckpointBackend, CheckpointParticipation, ConfigDocument, ConfigPath,
-    ConfigReloadStatus, ConfigReloadedEvent, ConfigReloader, ConfigResolutionContext,
-    ConfigValidationPayload, CoreError, CoreResult, Engine, EngineBuilder, EventEnvelope,
-    EventReceiver, Extension, HookOutcome, InMemoryCheckpointBackend, QuiescePhase, Scope,
-    ScopeFilter, SourceContext, HOOK_CONFIG_VALIDATE, TOPIC_CONFIG_RELOAD_FAILED,
-    TOPIC_CONFIG_RELOADED, TOPIC_CONFIG_RESTART_REQUIRED,
+    BoxFuture, CheckpointBackend, CheckpointParticipation, ConfigDiagnostic, ConfigDocument,
+    ConfigPath, ConfigReloadStatus, ConfigReloadedEvent, ConfigReloader,
+    ConfigResolutionContext, ConfigValidationPayload, CoreError, CoreResult, Engine,
+    EngineBuilder, EventEnvelope, EventReceiver, Extension, HookOutcome,
+    InMemoryCheckpointBackend, QuiescePhase, Scope, ScopeFilter, SourceContext,
+    HOOK_CONFIG_VALIDATE, TOPIC_CONFIG_RELOAD_FAILED, TOPIC_CONFIG_RELOADED,
+    TOPIC_CONFIG_RESTART_REQUIRED,
 };
 use rcode_config_contract::{
     ApplyTiming, BindingRegistry, Candidate, ConfigEditor, ConfigOverrides,
@@ -963,8 +964,12 @@ fn reject_poison<'a>(
             .and_then(Value::as_bool)
             .unwrap_or(false);
         if poison {
-            payload.rejection_reason =
-                Some("demo.poison rejected by test validator".to_string());
+            payload.rejection_reason = Some(ConfigDiagnostic::new(
+                "test_validator",
+                "poison",
+                "rejected",
+                "remove or change the rejected configuration value",
+            ));
             Ok(HookOutcome::ShortCircuit)
         } else {
             Ok(HookOutcome::Continue)
@@ -1350,7 +1355,10 @@ async fn reload_service_returns_versions_and_reports_invalid_reloads() {
     assert!(matches!(error, CoreError::ConfigReloadRejected { .. }));
     let event = recv_event(&mut failed).await;
     assert_eq!(event.payload.active_version, 2);
-    assert_eq!(event.payload.reason, "configuration reload failed");
+    assert_eq!(
+        event.payload.reason,
+        "config_loader.toml: fix the TOML syntax in the active configuration file"
+    );
     assert_eq!(harness.scope.config().version(), 2);
     assert_eq!(
         harness
@@ -1379,7 +1387,10 @@ async fn reload_service_returns_versions_and_reports_invalid_reloads() {
     assert!(matches!(error, CoreError::ConfigReloadRejected { .. }));
     let event = recv_event(&mut failed).await;
     assert_eq!(event.payload.active_version, 3);
-    assert_eq!(event.payload.reason, "configuration reload failed");
+    assert_eq!(
+        event.payload.reason,
+        "config_loader.path: ensure the active configuration file exists and is readable, then retry the reload"
+    );
     assert_eq!(harness.scope.config().version(), 3);
 }
 
@@ -1432,7 +1443,9 @@ async fn explicit_config_reloader_publishes_internal_success_and_failure_message
     assert_eq!(message.payload.operation_id, None);
     assert_eq!(message.payload.source, OperationSource::Internal);
     assert_eq!(message.payload.status, ActivityStatus::Failed);
-    assert_eq!(message.payload.content, "Configuration reload failed");
+    assert!(message.payload.content.contains(
+        "config_loader.toml: fix the TOML syntax in the active configuration file"
+    ));
     assert!(!message.payload.content.contains("invalid TOML"));
     assert!(!message.payload.content.contains(config_path.to_string_lossy().as_ref()));
 }
@@ -1524,7 +1537,9 @@ async fn operation_reload_messages_are_safe_source_attributed_and_root_owned() {
     assert_eq!(message.payload.operation_id, Some(operation_id));
     assert_eq!(message.payload.source, source);
     assert_eq!(message.payload.status, ActivityStatus::Failed);
-    assert_eq!(message.payload.content, "Configuration reload failed");
+    assert!(message.payload.content.contains(
+        "config_loader.toml: fix the TOML syntax in the active configuration file"
+    ));
     assert!(!message.payload.content.contains("invalid TOML"));
     assert!(!message.payload.content.contains(config_path.to_string_lossy().as_ref()));
 }
@@ -1626,6 +1641,16 @@ async fn operation_reload_reports_source_failure_without_leaking_diagnostics() {
             ScopeFilter::All,
         )
         .expect("subscribe activity completion");
+    let mut failed = harness
+        .scope
+        .event_bus()
+        .subscribe_observer(&TOPIC_CONFIG_RELOAD_FAILED, ScopeFilter::All)
+        .expect("subscribe config.reload.failed");
+    let mut messages = harness
+        .scope
+        .event_bus()
+        .subscribe_observer(&topics::OPERATION_MESSAGE, ScopeFilter::All)
+        .expect("subscribe operation.message");
     let probe = Arc::new(ReloadTerminalProbe::default());
     write_file(&config_path, "[demo\nvalue = ");
     let operation_id = next_operation_id();
@@ -1637,7 +1662,14 @@ async fn operation_reload_reports_source_failure_without_leaking_diagnostics() {
         .await
         .expect_err("invalid source is rejected");
 
-    assert!(matches!(error, CoreError::ConfigReloadRejected { .. }));
+    let CoreError::ConfigReloadRejected { reason } = &error else {
+        panic!("expected CoreError::ConfigReloadRejected, got {error:?}");
+    };
+    assert_eq!(reason.owner(), "config_loader");
+    assert_eq!(reason.field(), "toml");
+    assert_eq!(reason.code(), "syntax");
+    let expected = "config_loader.toml: fix the TOML syntax in the active configuration file";
+    assert_eq!(reason.to_string(), expected);
     let terminal = reload_terminal_events(&probe);
     assert_eq!(terminal.len(), 1);
     assert_eq!(terminal[0].operation_id, operation_id);
@@ -1649,6 +1681,19 @@ async fn operation_reload_reports_source_failure_without_leaking_diagnostics() {
     let activity = recv_event(&mut activity).await;
     assert_eq!(activity.payload.operation_id, operation_id);
     assert_eq!(activity.payload.status, ActivityStatus::Failed);
+    let event = recv_event(&mut failed).await;
+    assert_eq!(event.payload.reason, expected);
+    assert!(!event.payload.reason.contains(config_path.to_string_lossy().as_ref()));
+    assert!(!event.payload.reason.contains("[demo"));
+    let message = recv_event(&mut messages).await;
+    assert_eq!(message.payload.kind, "config.reload");
+    assert_eq!(message.payload.operation_id, Some(operation_id));
+    assert_eq!(message.payload.status, ActivityStatus::Failed);
+    assert!(message.payload.content.contains(expected));
+    assert!(!message.payload.content.contains(config_path.to_string_lossy().as_ref()));
+    assert!(!message.payload.content.contains("[demo"));
+    assert!(failed.drain_observer_snapshot().unwrap().is_empty());
+    assert!(messages.drain_observer_snapshot().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -1862,15 +1907,20 @@ async fn reload_rejects_environment_prefix_override_and_recovers() {
         .err()
         .expect("environment cannot replace env_prefix during reload");
     match error {
-        CoreError::ConfigReloadRejected { reason } => assert!(
-            reason.contains("config_loader.env_prefix"),
-            "unexpected rejection reason: {reason}"
-        ),
+        CoreError::ConfigReloadRejected { reason } => {
+            assert_eq!(reason.owner(), "config_loader");
+            assert_eq!(reason.field(), "env_prefix");
+            assert_eq!(reason.code(), "source_forbidden");
+            assert!(reason.to_string().contains("config_loader.env_prefix"));
+        }
         other => panic!("expected CoreError::ConfigReloadRejected, got {other:?}"),
     }
     let event = recv_event(&mut failed).await;
     assert_eq!(event.payload.active_version, 1);
-    assert_eq!(event.payload.reason, "configuration reload failed");
+    assert_eq!(
+        event.payload.reason,
+        "config_loader.env_prefix: set config_loader.env_prefix in TOML or presets; environment overrides cannot change it"
+    );
     assert_eq!(harness.scope.config().version(), 1);
     assert_eq!(
         demo_value(&harness).as_deref(),
@@ -1959,13 +2009,18 @@ async fn watcher_reports_invalid_toml_and_recovers_on_next_edit() {
     write_file(&config_path, "[demo\nvalue = ");
     let event = recv_event(&mut failed).await;
     let active_version = event.payload.active_version;
-    assert_eq!(event.payload.reason, "configuration reload failed");
+    assert_eq!(
+        event.payload.reason,
+        "config_loader.toml: fix the TOML syntax in the active configuration file"
+    );
     assert_eq!(harness.scope.config().version(), active_version);
     let message = recv_event(&mut messages).await;
     assert_eq!(message.payload.operation_id, None);
     assert_eq!(message.payload.source, OperationSource::Watcher);
     assert_eq!(message.payload.status, ActivityStatus::Failed);
-    assert_eq!(message.payload.content, "Configuration reload failed");
+    assert!(message.payload.content.contains(
+        "config_loader.toml: fix the TOML syntax in the active configuration file"
+    ));
     assert!(!message.payload.content.contains(config_path.to_string_lossy().as_ref()));
     assert_eq!(
         demo_value(&harness).as_deref(),
@@ -2019,7 +2074,10 @@ async fn watcher_rolls_back_validation_rejection_and_recovers() {
     );
     let event = recv_event(&mut failed).await;
     let active_version = event.payload.active_version;
-    assert_eq!(event.payload.reason, "configuration reload failed");
+    assert_eq!(
+        event.payload.reason,
+        "test_validator.poison: remove or change the rejected configuration value"
+    );
     assert_eq!(harness.scope.config().version(), active_version);
     assert_eq!(
         demo_value(&harness).as_deref(),
@@ -2148,6 +2206,11 @@ async fn validation_rejects_small_debounce() {
         .event_bus()
         .subscribe_observer(&TOPIC_CONFIG_RELOAD_FAILED, ScopeFilter::All)
         .expect("subscribe config.reload.failed");
+    let mut messages = harness
+        .scope
+        .event_bus()
+        .subscribe_observer(&topics::OPERATION_MESSAGE, ScopeFilter::All)
+        .expect("subscribe operation.message");
     let reloader = harness
         .scope
         .require_service::<dyn ConfigReloader>()
@@ -2159,10 +2222,25 @@ async fn validation_rejects_small_debounce() {
         .await
         .err()
         .expect("debounce below the floor is rejected");
-    assert!(matches!(error, CoreError::ConfigReloadRejected { .. }));
+    let CoreError::ConfigReloadRejected { reason } = &error else {
+        panic!("expected ConfigReloadRejected, got {error:?}");
+    };
+    assert_eq!(reason.owner(), "config_loader");
+    assert_eq!(reason.field(), "debounce_ms");
+    assert_eq!(reason.code(), "range");
+    assert!(reason.guidance().contains("at least 20ms"));
+    let expected = "config_loader.debounce_ms: set debounce_ms to at least 20ms (for example 20ms, 1s, or 2m)";
+    assert_eq!(reason.to_string(), expected);
     let event = recv_event(&mut failed).await;
     assert_eq!(event.payload.active_version, 1);
-    assert_eq!(event.payload.reason, "configuration reload failed");
+    assert_eq!(event.payload.reason, expected);
+    assert!(!event.payload.reason.contains(config_path.to_string_lossy().as_ref()));
+    assert!(!event.payload.reason.contains("19"));
+    let message = recv_event(&mut messages).await;
+    assert_eq!(message.payload.kind, "config.reload");
+    assert_eq!(message.payload.status, ActivityStatus::Failed);
+    assert!(message.payload.content.contains(expected));
+    assert!(!message.payload.content.contains(config_path.to_string_lossy().as_ref()));
     assert_eq!(harness.scope.config().version(), 1);
 
     write_file(&config_path, "[config_loader]\ndebounce_ms = 20\n");
@@ -2205,10 +2283,17 @@ async fn validation_rejects_invalid_path_schema_during_reload() {
         .await
         .err()
         .expect("a non-string path schema is rejected");
-    assert!(matches!(error, CoreError::ConfigReloadRejected { .. }));
+    let CoreError::ConfigReloadRejected { reason } = &error else {
+        panic!("expected ConfigReloadRejected, got {error:?}");
+    };
+    assert_eq!(reason.owner(), "config_loader");
+    assert_eq!(reason.field(), "path");
+    assert_eq!(reason.code(), "type");
+    let expected = "config_loader.path: set config_loader.path to a string naming a single configuration file";
+    assert_eq!(reason.to_string(), expected);
     let event = recv_event(&mut failed).await;
     assert_eq!(event.payload.active_version, active_version);
-    assert_eq!(event.payload.reason, "configuration reload failed");
+    assert_eq!(event.payload.reason, expected);
 
     assert_eq!(harness.scope.config().version(), active_version);
     assert_eq!(demo_value(&harness).as_deref(), Some("ok"));
@@ -2220,6 +2305,98 @@ async fn validation_rejects_invalid_path_schema_during_reload() {
         .expect("loader settings present");
     assert_eq!(loader.path.as_deref(), Some(config_path.as_path()));
     assert_eq!(active_path(&harness).as_deref(), Some(config_path.as_path()));
+}
+
+#[tokio::test]
+async fn effective_validation_rejection_reaches_global_feedback_with_actionable_detail() {
+    let directory = TempDir::new().expect("unique temporary directory");
+    let config_path = directory.path().join("active.toml");
+    let desired_path = directory.path().join("desired.toml");
+    write_file(&config_path, "[demo]\nvalue = \"active\"\n");
+    write_file(&desired_path, "[demo]\nvalue = \"desired\"\n");
+    let environment = MapEnvironment::new().with("RCODE_CONFIG", path_string(&config_path));
+    let environment_handle = environment.clone();
+    let harness = init_harness(
+        environment,
+        json!({ "config_loader": { "watch_enabled": false, "debounce_ms": 20 } }),
+        false,
+    )
+    .await;
+    let active_selector = path_string(&config_path);
+    harness
+        .scope
+        .hooks()
+        .register(
+            &HOOK_CONFIG_VALIDATE,
+            5,
+            move |_scope, payload: &mut ConfigValidationPayload| {
+                let active_selector = active_selector.clone();
+                let reject = payload
+                    .candidate
+                    .raw_section("config_loader")
+                    .and_then(|section| section.get("path"))
+                    .and_then(Value::as_str)
+                    == Some(active_selector.as_str());
+                Box::pin(async move {
+                    if reject {
+                        payload.rejection_reason = Some(ConfigDiagnostic::new(
+                            "test_validator",
+                            "path",
+                            "effective_rejected",
+                            "remove the restart-required change before retrying",
+                        ));
+                        Ok(HookOutcome::ShortCircuit)
+                    } else {
+                        Ok(HookOutcome::Continue)
+                    }
+                })
+            },
+        )
+        .expect("register effective-only rejecting validator");
+    let mut failed = harness
+        .scope
+        .event_bus()
+        .subscribe_observer(&TOPIC_CONFIG_RELOAD_FAILED, ScopeFilter::All)
+        .expect("subscribe config.reload.failed");
+    let mut messages = harness
+        .scope
+        .event_bus()
+        .subscribe_observer(&topics::OPERATION_MESSAGE, ScopeFilter::All)
+        .expect("subscribe operation.message");
+    let reloader = harness
+        .scope
+        .require_service::<dyn ConfigReloader>()
+        .expect("ConfigReloader service registered");
+
+    environment_handle.set("RCODE_CONFIG", path_string(&desired_path));
+    let error = reloader
+        .reload_now()
+        .await
+        .err()
+        .expect("effective validation rejection is returned");
+    let CoreError::ConfigReloadRejected { reason } = &error else {
+        panic!("expected ConfigReloadRejected, got {error:?}");
+    };
+    assert_eq!(reason.owner(), "test_validator");
+    assert_eq!(reason.field(), "path");
+    assert_eq!(reason.code(), "effective_rejected");
+    let expected =
+        "test_validator.path: remove the restart-required change before retrying";
+    assert_eq!(reason.to_string(), expected);
+    let event = recv_event(&mut failed).await;
+    assert_eq!(event.payload.reason, expected);
+    assert!(!event.payload.reason.contains("desired.toml"));
+    let message = recv_event(&mut messages).await;
+    assert_eq!(message.payload.kind, "config.reload");
+    assert_eq!(message.payload.status, ActivityStatus::Failed);
+    assert!(message.payload.content.contains(expected));
+    assert!(!message.payload.content.contains("desired.toml"));
+    assert_eq!(harness.scope.config().version(), 1);
+    assert_eq!(demo_value(&harness).as_deref(), Some("active"));
+    assert_eq!(active_path(&harness).as_deref(), Some(config_path.as_path()));
+    assert!(harness.scope.config_store().pending_restart_paths().is_empty());
+    assert!(failed.drain_observer_snapshot().unwrap().is_empty());
+    assert!(messages.drain_observer_snapshot().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -2962,7 +3139,10 @@ async fn selected_toml_path_is_rejected_at_startup_and_reload() {
     assert!(matches!(error, CoreError::ConfigReloadRejected { .. }));
     let event = recv_event(&mut failed).await;
     assert_eq!(event.payload.active_version, active_version);
-    assert_eq!(event.payload.reason, "configuration reload failed");
+    assert_eq!(
+        event.payload.reason,
+        "config_loader.path: remove config_loader.path from the configuration file; select the file only through RCODE_CONFIG, RCODE__CONFIG_LOADER__PATH, or preset selectors"
+    );
     assert!(
         !event.payload.reason.contains("forbidden.toml"),
         "failure events must not echo path values"
@@ -3764,7 +3944,12 @@ async fn duration_strings_are_validated_before_commit() {
         .await
         .expect_err("a duration below the floor is rejected");
     match error {
-        CoreError::ConfigReloadRejected { reason } => assert!(reason.contains("debounce_ms")),
+        CoreError::ConfigReloadRejected { reason } => {
+            assert_eq!(reason.owner(), "config_loader");
+            assert_eq!(reason.field(), "debounce_ms");
+            assert_eq!(reason.code(), "range");
+            assert!(reason.guidance().contains("at least 20ms"));
+        }
         other => panic!("expected ConfigReloadRejected, got {other:?}"),
     }
 
@@ -3997,13 +4182,12 @@ async fn selector_path_shape_preflight_preserves_valid_lexical_paths() {
             super::CONFIG_PATH_ENV,
         )
         .expect_err("directory-shaped selectors are rejected before file access");
-        match error {
-            CoreError::Config(reason) => {
-                assert!(reason.contains("config_loader.path"));
-                assert!(!reason.contains(&raw));
-            }
-            other => panic!("expected value-free configuration error, got {other:?}"),
-        }
+        assert_eq!(error.owner(), "config_loader");
+        assert_eq!(error.field(), "path");
+        assert_eq!(error.code(), "shape");
+        let rendered = error.to_string();
+        assert!(rendered.contains("config_loader.path"));
+        assert!(!rendered.contains(&raw));
 
         let preset_path = document(json!({ "config_loader": { "path": raw } }));
         assert!(
@@ -5070,15 +5254,21 @@ async fn command_resolution_rejects_empty_and_failed_commands_on_reload() {
         let CoreError::ConfigReloadRejected { reason } = &error else {
             panic!("expected CoreError::ConfigReloadRejected");
         };
+        assert_eq!(reason.owner(), "config_loader");
+        assert_eq!(reason.field(), "command");
+        if value == "!" {
+            assert_eq!(reason.code(), "empty");
+        } else {
+            assert_eq!(reason.code(), "failed");
+        }
         let diagnostic = error.to_string();
-        assert_eq!(reason, "configuration command resolution failed");
         assert!(!diagnostic.contains("demo.value"));
         assert!(!diagnostic.contains(TEST_RUNNER_SECRET_OUTPUT));
         assert!(!diagnostic.contains(forbidden));
 
         let event = recv_event(&mut failed).await;
         assert_eq!(event.payload.active_version, 1);
-        assert_eq!(event.payload.reason, "configuration reload failed");
+        assert_eq!(event.payload.reason, reason.to_string());
         assert!(!event.payload.reason.contains("demo.value"));
         assert!(!event.payload.reason.contains(TEST_RUNNER_SECRET_OUTPUT));
         assert!(!event.payload.reason.contains(forbidden));
@@ -5140,15 +5330,17 @@ async fn command_timeout_rejects_startup_and_reload_without_disclosure() {
     let CoreError::ConfigReloadRejected { reason } = &reload_error else {
         panic!("expected CoreError::ConfigReloadRejected");
     };
+    assert_eq!(reason.owner(), "config_loader");
+    assert_eq!(reason.field(), "command");
+    assert_eq!(reason.code(), "failed");
     let reload_diagnostic = reload_error.to_string();
-    assert_eq!(reason, "configuration command resolution failed");
     assert!(!reload_diagnostic.contains("demo.value"));
     assert!(!reload_diagnostic.contains(command));
     assert!(!reload_diagnostic.contains("private-command-output"));
 
     let event = recv_event(&mut failed).await;
     assert_eq!(event.payload.active_version, 1);
-    assert_eq!(event.payload.reason, "configuration reload failed");
+    assert_eq!(event.payload.reason, reason.to_string());
     assert!(!event.payload.reason.contains("demo.value"));
     assert!(!event.payload.reason.contains(command));
     assert!(!event.payload.reason.contains("private-command-output"));
@@ -5438,7 +5630,11 @@ async fn editor_mutations_publish_safe_source_attributed_success_noop_and_failur
     assert_eq!(message.payload.kind, "config.set");
     assert_eq!(message.payload.source, source);
     assert_eq!(message.payload.status, ActivityStatus::Failed);
-    assert_eq!(message.payload.content, "Configuration edit failed");
+    assert_eq!(
+        message.payload.content,
+        "Configuration edit failed: test_validator.poison: remove or change the rejected configuration value"
+    );
+    assert!(message.payload.content.contains("remove or change"));
     assert!(!message.payload.content.contains("test validator"));
     assert!(!message.payload.content.contains("demo.poison"));
     assert!(!message.payload.content.contains(config_path.to_string_lossy().as_ref()));
@@ -5543,9 +5739,14 @@ async fn admitted_confirmed_save_conflict_correlates_with_failed_activity() {
     assert_eq!(completed[0].payload.operation_id, operation_id);
     assert_eq!(completed[0].payload.status, ActivityStatus::Failed);
     let message = recv_event(&mut messages).await;
+    assert_eq!(message.payload.kind, "config.save");
     assert_eq!(message.payload.operation_id, Some(operation_id));
     assert_eq!(message.payload.source, OperationSource::Internal);
     assert_eq!(message.payload.status, ActivityStatus::Failed);
+    assert_eq!(
+        message.payload.content,
+        "Configuration save failed: the active TOML file changed on disk; review it and save again"
+    );
     assert!(!message.payload.content.contains("external"));
     assert!(!message.payload.content.contains(config_path.to_string_lossy().as_ref()));
 }
@@ -6862,7 +7063,12 @@ async fn no_op_and_failed_editor_operations_leave_overlay_and_snapshot_unchanged
                     .and_then(Value::as_str)
                     == Some("rejected")
                 {
-                    payload.rejection_reason = Some("test validation rejection".to_string());
+                    payload.rejection_reason = Some(ConfigDiagnostic::new(
+                        "test_validator",
+                        "value",
+                        "rejected",
+                        "choose a different configuration value",
+                    ));
                     return Ok(HookOutcome::ShortCircuit);
                 }
                 Ok(HookOutcome::Continue)
@@ -6871,7 +7077,12 @@ async fn no_op_and_failed_editor_operations_leave_overlay_and_snapshot_unchanged
         .expect("register rejecting test validator");
     assert_editor_error(
         editor_set(&harness, "demo.value", "'rejected'").await,
-        EditorError::ValidationRejected,
+        EditorError::ValidationRejected(ConfigDiagnostic::new(
+            "test_validator",
+            "value",
+            "rejected",
+            "choose a different configuration value",
+        )),
     );
     assert_editor_error(
         editor_set(&harness, "demo.value", "[not a value").await,

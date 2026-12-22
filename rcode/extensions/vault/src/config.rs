@@ -7,8 +7,8 @@
 //! (`VEX-ACC-01`).
 
 use rcode_core::{
-    ConfigDocument, ConfigPath, ConfigResolutionContext, ConfigValueErrorKind, CoreError,
-    CoreResult, PathExpansion, PathResolver,
+    ConfigDiagnostic, ConfigDocument, ConfigPath, ConfigResolutionContext, ConfigValueErrorKind,
+    CoreError, CoreResult, PathExpansion, PathResolver,
 };
 use serde_json::Value;
 use std::path::{Component, Path, PathBuf};
@@ -33,10 +33,16 @@ pub(crate) const STORE_PATH_COMPARATOR_ID: &str = "vault.store_path";
 pub(crate) const KEY_PATH_COMPARATOR_ID: &str = "vault.key_path";
 
 const CONFIG_INVALID: &str = "invalid 'vault' configuration";
-const PATHS_IDENTICAL: &str = "vault store_path and key_path must differ";
-pub(crate) const STORE_PATH_LABEL: &str = "vault.store_path";
-pub(crate) const KEY_PATH_LABEL: &str = "vault.key_path";
+const OWNER: &str = "vault";
 const PATH_RESOLVER: PathResolver = PathResolver::new(PathExpansion::ExpandHome);
+
+pub(crate) fn diagnostic(
+    field: &'static str,
+    code: &'static str,
+    guidance: &'static str,
+) -> ConfigDiagnostic {
+    ConfigDiagnostic::new(OWNER, field, code, guidance)
+}
 
 /// Validated settings used by one vault service instance.
 ///
@@ -64,19 +70,34 @@ impl VaultPath {
     pub(crate) fn parse(
         raw: &str,
         context: &ConfigResolutionContext,
-        label: &'static str,
+        field: &'static str,
     ) -> CoreResult<Self> {
-        validate_raw_path(raw)?;
+        Self::parse_diagnostic(raw, context, field)
+            .map_err(|diagnostic| CoreError::Config(diagnostic.to_string()))
+    }
+
+    pub(crate) fn parse_diagnostic(
+        raw: &str,
+        context: &ConfigResolutionContext,
+        field: &'static str,
+    ) -> Result<Self, ConfigDiagnostic> {
+        validate_raw_path(raw, field)?;
         let value = Value::String(raw.to_string());
-        let resolved = match PATH_RESOLVER.resolve(&value, label, context) {
+        let resolved = match PATH_RESOLVER.resolve(&value, field, context) {
             Ok(path) => {
                 if !path.is_absolute() || path.file_name().is_none() {
-                    return Err(invalid());
+                    return Err(diagnostic(
+                        field,
+                        "path",
+                        "use an absolute file path with a file name",
+                    ));
                 }
                 Some(path)
             }
             Err(error) if error.kind() == ConfigValueErrorKind::MissingHome => None,
-            Err(error) => return Err(CoreError::from(error)),
+            Err(_) => {
+                return Err(diagnostic(field, "type", "use a file path string"));
+            }
         };
         Ok(Self {
             raw: raw.to_string(),
@@ -118,80 +139,207 @@ fn invalid() -> CoreError {
 
 /// Validates the raw `[vault]` section shape, field types, and unknown fields.
 pub(crate) fn validate_section(document: &ConfigDocument) -> CoreResult<()> {
+    validate_section_diagnostic(document)
+        .map_err(|diagnostic| CoreError::Config(diagnostic.to_string()))
+}
+
+pub(crate) fn validate_section_diagnostic(
+    document: &ConfigDocument,
+) -> Result<(), ConfigDiagnostic> {
     let Some(section) = document.get(CONFIG_NAMESPACE) else {
         return Ok(());
     };
     let Some(object) = section.as_object() else {
-        return Err(invalid());
+        return Err(diagnostic(
+            "section",
+            "type",
+            "use a [vault] table or omit the section",
+        ));
     };
     for (name, value) in object {
-        let valid = match name.as_str() {
-            SYSTEM_STORAGE_FIELD => value.is_boolean(),
-            STORE_PATH_FIELD | KEY_PATH_FIELD => value.is_string(),
-            _ => false,
-        };
-        if !valid {
-            return Err(invalid());
+        match name.as_str() {
+            SYSTEM_STORAGE_FIELD if value.is_boolean() => {}
+            SYSTEM_STORAGE_FIELD => {
+                return Err(diagnostic(
+                    SYSTEM_STORAGE_FIELD,
+                    "type",
+                    "use a boolean (true or false), or omit system_storage",
+                ));
+            }
+            STORE_PATH_FIELD if value.is_string() => {}
+            STORE_PATH_FIELD => {
+                return Err(diagnostic(
+                    STORE_PATH_FIELD,
+                    "type",
+                    "use a file path string, or omit store_path",
+                ));
+            }
+            KEY_PATH_FIELD if value.is_string() => {}
+            KEY_PATH_FIELD => {
+                return Err(diagnostic(
+                    KEY_PATH_FIELD,
+                    "type",
+                    "use a file path string, or omit key_path",
+                ));
+            }
+            _ => {
+                return Err(diagnostic(
+                    "section",
+                    "unknown_field",
+                    "remove unknown fields; allowed fields are system_storage, store_path, and key_path",
+                ));
+            }
         }
+    }
+    Ok(())
+}
+
+/// Validates configured path fields and the default templates through the single
+/// owner-static `ExpandHome` parser without filesystem access.
+pub(crate) fn validate_path_fields(
+    document: &ConfigDocument,
+    context: &ConfigResolutionContext,
+) -> Result<(), ConfigDiagnostic> {
+    let object = document.get(CONFIG_NAMESPACE).and_then(Value::as_object);
+    for (field, default_raw) in [
+        (STORE_PATH_FIELD, DEFAULT_STORE_PATH),
+        (KEY_PATH_FIELD, DEFAULT_KEY_PATH),
+    ] {
+        VaultPath::parse_diagnostic(default_raw, context, field)?;
+        let raw = object
+            .and_then(|object| object.get(field))
+            .and_then(Value::as_str)
+            .unwrap_or(default_raw);
+        VaultPath::parse_diagnostic(raw, context, field)?;
     }
     Ok(())
 }
 
 /// Validates two resolved/lexical path settings do not select the same target.
 pub(crate) fn validate_distinct_targets(store: &VaultPath, key: &VaultPath) -> CoreResult<()> {
+    validate_distinct_targets_diagnostic(store, key)
+        .map_err(|diagnostic| CoreError::Config(diagnostic.to_string()))
+}
+
+pub(crate) fn validate_distinct_targets_diagnostic(
+    store: &VaultPath,
+    key: &VaultPath,
+) -> Result<(), ConfigDiagnostic> {
     if store.same_target(key) {
-        return Err(CoreError::Config(PATHS_IDENTICAL.to_string()));
+        return Err(diagnostic(
+            "store_path",
+            "path",
+            "set store_path and key_path to different files",
+        ));
     }
     Ok(())
 }
 
-fn validate_raw_path(raw: &str) -> CoreResult<()> {
-    if raw.is_empty() || raw.contains('\0') {
-        return Err(invalid());
+fn validate_raw_path(raw: &str, field: &'static str) -> Result<(), ConfigDiagnostic> {
+    if raw.is_empty() {
+        return Err(diagnostic(field, "path", "use a non-empty file path"));
     }
-    if raw == "~" || raw.ends_with('/') || (cfg!(windows) && raw.ends_with('\\')) {
-        return Err(invalid());
+    if raw.contains('\0') {
+        return Err(diagnostic(
+            field,
+            "path",
+            "remove NUL characters from the path",
+        ));
+    }
+    if raw == "~" {
+        return Err(diagnostic(
+            field,
+            "path",
+            "use '~/' followed by a file name, or an absolute path",
+        ));
+    }
+    if raw.ends_with('/') || (cfg!(windows) && raw.ends_with('\\')) {
+        return Err(diagnostic(
+            field,
+            "path",
+            "use a file path that does not end with a separator",
+        ));
     }
     if let Some(rest) = raw.strip_prefix('~') {
         let absolute_after_tilde =
             rest.starts_with('/') || (cfg!(windows) && rest.starts_with('\\'));
         if !absolute_after_tilde {
-            return Err(invalid());
+            return Err(diagnostic(
+                field,
+                "path",
+                "use '~/' for a home-relative path or an absolute path; '~user' is not supported",
+            ));
         }
     } else if !Path::new(raw).is_absolute() {
-        return Err(invalid());
+        return Err(diagnostic(
+            field,
+            "path",
+            "use an absolute path or a path starting with '~/'",
+        ));
     }
     let path = Path::new(raw);
-    if path
-        .components()
-        .any(|component| component == Component::ParentDir)
-        || path.file_name().is_none()
-    {
-        return Err(invalid());
+    if path.components().any(|component| component == Component::ParentDir) {
+        return Err(diagnostic(
+            field,
+            "path",
+            "remove '..' components from the path",
+        ));
+    }
+    if path.file_name().is_none() {
+        return Err(diagnostic(
+            field,
+            "path",
+            "use an absolute file path with a file name",
+        ));
     }
     // Validate the raw spelling before `Path` component normalization, which otherwise
     // collapses repeated separators and interior `.` segments.
-    validate_raw_segments(raw)?;
-    Ok(())
+    validate_raw_segments(raw, field)
 }
 
-fn validate_raw_segments(raw: &str) -> CoreResult<()> {
+fn validate_raw_segments(raw: &str, field: &'static str) -> Result<(), ConfigDiagnostic> {
     #[cfg(not(windows))]
     {
         let mut segments = raw.split('/');
         let first = segments.next().unwrap_or_default();
         if !first.is_empty() && first != "~" {
-            return Err(invalid());
+            return Err(diagnostic(
+                field,
+                "path",
+                "use an absolute path or a path starting with '~/'",
+            ));
         }
         let mut count = 0usize;
         for segment in segments {
             count += 1;
-            if segment.is_empty() || segment == "." || segment == ".." {
-                return Err(invalid());
+            if segment == "." {
+                return Err(diagnostic(
+                    field,
+                    "path",
+                    "remove '.' components from the path",
+                ));
+            }
+            if segment == ".." {
+                return Err(diagnostic(
+                    field,
+                    "path",
+                    "remove '..' components from the path",
+                ));
+            }
+            if segment.is_empty() {
+                return Err(diagnostic(
+                    field,
+                    "path",
+                    "remove repeated or trailing separators from the path",
+                ));
             }
         }
         if count == 0 {
-            return Err(invalid());
+            return Err(diagnostic(
+                field,
+                "path",
+                "use an absolute file path with a file name",
+            ));
         }
     }
     #[cfg(windows)]
@@ -208,15 +356,41 @@ fn validate_raw_segments(raw: &str) -> CoreResult<()> {
             0
         };
         if segments.len() <= start {
-            return Err(invalid());
+            return Err(diagnostic(
+                field,
+                "path",
+                "use an absolute file path with a file name",
+            ));
         }
         for segment in segments.iter().skip(start) {
-            if segment.is_empty() || *segment == "." || *segment == ".." {
-                return Err(invalid());
+            if *segment == "." {
+                return Err(diagnostic(
+                    field,
+                    "path",
+                    "remove '.' components from the path",
+                ));
+            }
+            if *segment == ".." {
+                return Err(diagnostic(
+                    field,
+                    "path",
+                    "remove '..' components from the path",
+                ));
+            }
+            if segment.is_empty() {
+                return Err(diagnostic(
+                    field,
+                    "path",
+                    "remove repeated or trailing separators from the path",
+                ));
             }
         }
         if start == 0 && segments[0].is_empty() {
-            return Err(invalid());
+            return Err(diagnostic(
+                field,
+                "path",
+                "use an absolute path or a path starting with '~/'",
+            ));
         }
     }
     Ok(())
@@ -379,28 +553,91 @@ mod tests {
 
     #[test]
     fn section_validation_rejects_unknown_fields_null_and_invalid_types() {
-        assert!(validate_section(&ConfigDocument::new()).is_ok());
-        assert!(validate_section(&document(json!({}))).is_ok());
-        assert!(validate_section(&document(json!({
+        assert!(validate_section_diagnostic(&ConfigDocument::new()).is_ok());
+        assert!(validate_section_diagnostic(&document(json!({}))).is_ok());
+        assert!(validate_section_diagnostic(&document(json!({
             "system_storage": false,
             "store_path": "/tmp/vault.db",
             "key_path": "/tmp/vault.key"
         })))
         .is_ok());
 
-        for invalid in [
-            json!(null),
-            json!([]),
-            json!({ "extra": true }),
-            json!({ "system_storage": null }),
-            json!({ "system_storage": "true" }),
-            json!({ "system_storage": 1 }),
-            json!({ "store_path": null }),
-            json!({ "store_path": 1 }),
-            json!({ "key_path": false }),
+        for (invalid, expected) in [
+            (
+                json!(null),
+                ConfigDiagnostic::new("vault", "section", "type", "use a [vault] table or omit the section"),
+            ),
+            (
+                json!([]),
+                ConfigDiagnostic::new("vault", "section", "type", "use a [vault] table or omit the section"),
+            ),
+            (
+                json!({ "extra": true }),
+                ConfigDiagnostic::new(
+                    "vault",
+                    "section",
+                    "unknown_field",
+                    "remove unknown fields; allowed fields are system_storage, store_path, and key_path",
+                ),
+            ),
+            (
+                json!({ "system_storage": null }),
+                ConfigDiagnostic::new(
+                    "vault",
+                    "system_storage",
+                    "type",
+                    "use a boolean (true or false), or omit system_storage",
+                ),
+            ),
+            (
+                json!({ "system_storage": "true" }),
+                ConfigDiagnostic::new(
+                    "vault",
+                    "system_storage",
+                    "type",
+                    "use a boolean (true or false), or omit system_storage",
+                ),
+            ),
+            (
+                json!({ "system_storage": 1 }),
+                ConfigDiagnostic::new(
+                    "vault",
+                    "system_storage",
+                    "type",
+                    "use a boolean (true or false), or omit system_storage",
+                ),
+            ),
+            (
+                json!({ "store_path": null }),
+                ConfigDiagnostic::new(
+                    "vault",
+                    "store_path",
+                    "type",
+                    "use a file path string, or omit store_path",
+                ),
+            ),
+            (
+                json!({ "store_path": 1 }),
+                ConfigDiagnostic::new(
+                    "vault",
+                    "store_path",
+                    "type",
+                    "use a file path string, or omit store_path",
+                ),
+            ),
+            (
+                json!({ "key_path": false }),
+                ConfigDiagnostic::new(
+                    "vault",
+                    "key_path",
+                    "type",
+                    "use a file path string, or omit key_path",
+                ),
+            ),
         ] {
-            assert!(
-                validate_section(&document(invalid.clone())).is_err(),
+            assert_eq!(
+                validate_section_diagnostic(&document(invalid.clone())),
+                Err(expected),
                 "invalid section was unexpectedly accepted: {invalid}"
             );
         }
@@ -414,17 +651,17 @@ mod tests {
         let absolute_path = VaultPath::parse(
             absolute_raw.to_str().expect("UTF-8 absolute fixture"),
             &context,
-            "vault.store_path",
+            STORE_PATH_FIELD,
         )
         .expect("absolute path");
         assert_eq!(absolute_path.resolved(), Some(absolute_raw.as_path()));
 
-        let tilde = VaultPath::parse("~/nested/vault.key", &context, "vault.key_path")
+        let tilde = VaultPath::parse("~/nested/vault.key", &context, KEY_PATH_FIELD)
             .expect("tilde path");
         assert_eq!(tilde.resolved(), Some(home.join("nested/vault.key").as_path()));
 
         let missing_home = ConfigResolutionContext::new(None);
-        let deferred = VaultPath::parse("~/nested/vault.key", &missing_home, "vault.key_path")
+        let deferred = VaultPath::parse("~/nested/vault.key", &missing_home, KEY_PATH_FIELD)
             .expect("missing home is deferred, not a validation failure");
         assert_eq!(deferred.resolved(), None);
         assert_eq!(deferred.display(), "~/nested/vault.key");
@@ -444,7 +681,7 @@ mod tests {
             "~/./vault.db",
         ] {
             assert!(
-                VaultPath::parse(invalid, &context, "vault.store_path").is_err(),
+                VaultPath::parse(invalid, &context, STORE_PATH_FIELD).is_err(),
                 "invalid path was unexpectedly accepted: {invalid}"
             );
         }
@@ -459,21 +696,21 @@ mod tests {
         let same_absolute = VaultPath::parse(
             same_absolute_raw.to_str().expect("UTF-8 path"),
             &context,
-            STORE_PATH_LABEL,
+            STORE_PATH_FIELD,
         )
         .unwrap();
         let same_absolute_lexical = same_absolute.clone();
         let other_absolute = VaultPath::parse(
             other_absolute_raw.to_str().expect("UTF-8 path"),
             &context,
-            KEY_PATH_LABEL,
+            KEY_PATH_FIELD,
         )
         .unwrap();
-        let tilde = VaultPath::parse("~/vault.db", &context, STORE_PATH_LABEL).unwrap();
+        let tilde = VaultPath::parse("~/vault.db", &context, STORE_PATH_FIELD).unwrap();
         let resolved_home = VaultPath::parse(
             same_absolute_raw.to_str().expect("UTF-8 path"),
             &context,
-            KEY_PATH_LABEL,
+            KEY_PATH_FIELD,
         )
         .unwrap();
 
@@ -482,10 +719,10 @@ mod tests {
         assert!(validate_distinct_targets(&same_absolute, &other_absolute).is_ok());
 
         let missing_home = ConfigResolutionContext::new(None);
-        let left = VaultPath::parse("~/vault.db", &missing_home, STORE_PATH_LABEL).unwrap();
-        let right = VaultPath::parse("~/vault.db", &missing_home, KEY_PATH_LABEL).unwrap();
+        let left = VaultPath::parse("~/vault.db", &missing_home, STORE_PATH_FIELD).unwrap();
+        let right = VaultPath::parse("~/vault.db", &missing_home, KEY_PATH_FIELD).unwrap();
         assert!(validate_distinct_targets(&left, &right).is_err());
-        let different = VaultPath::parse("~/vault.key", &missing_home, KEY_PATH_LABEL).unwrap();
+        let different = VaultPath::parse("~/vault.key", &missing_home, KEY_PATH_FIELD).unwrap();
         assert!(validate_distinct_targets(&left, &different).is_ok());
     }
 
@@ -496,7 +733,7 @@ mod tests {
         let snapshot = ConfigStore::new(ConfigDocument::new()).current();
         assert_eq!(snapshot.version(), 1);
         let default_store =
-            VaultPath::parse(DEFAULT_STORE_PATH, &context, STORE_PATH_LABEL).unwrap();
+            VaultPath::parse(DEFAULT_STORE_PATH, &context, STORE_PATH_FIELD).unwrap();
         assert_eq!(
             default_store.resolved(),
             Some(home.path().join(".rcode/local/vault.db").as_path())

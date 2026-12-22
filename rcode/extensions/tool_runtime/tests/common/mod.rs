@@ -8,9 +8,9 @@
 use async_trait::async_trait;
 use futures_util::FutureExt;
 use rcode_core::{
-    BoxFuture, CheckpointParticipation, ConfigDocument, ConfigReloadOutcome, ConfigReloadStatus,
-    ConfigSourceAuthority, ConfigValidationPayload, CoreError, CoreResult, Extension, HookOutcome,
-    Scope, ScopeId, HOOK_CONFIG_VALIDATE,
+    BoxFuture, CheckpointParticipation, ConfigDiagnostic, ConfigDocument, ConfigReloadOutcome,
+    ConfigReloadStatus, ConfigSourceAuthority, ConfigValidationPayload, CoreError, CoreResult,
+    Extension, HookOutcome, Scope, ScopeId, HOOK_CONFIG_VALIDATE,
 };
 use rcode_protocol::{
     keys, AgentContextState, AgentId, ContextMode, ParamType, ParameterSpec, SessionId, SessionMeta,
@@ -96,9 +96,14 @@ pub async fn validate_startup(scope: &Scope) -> CoreResult<()> {
     {
         HookOutcome::Continue => Ok(()),
         HookOutcome::ShortCircuit => Err(CoreError::ConfigReloadRejected {
-            reason: payload
-                .rejection_reason
-                .unwrap_or_else(|| "startup configuration validation was rejected".to_string()),
+            reason: payload.rejection_reason.unwrap_or_else(|| {
+                ConfigDiagnostic::new(
+                    "tool_runtime_test",
+                    "",
+                    "missing_diagnostic",
+                    "validator returned ShortCircuit without a diagnostic",
+                )
+            }),
         }),
     }
 }

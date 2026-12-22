@@ -76,16 +76,34 @@ async fn invalid_initial_configuration_is_rejected() {
     section["max_tool_iterations"] = serde_json::json!(0);
     let mut document = ConfigDocument::new();
     document.insert("agent_runtime".to_string(), section);
-    let root = Scope::new_root(document);
-    let error = create_extension()
-        .unwrap()
-        .init(&root)
+    let engine = EngineBuilder::new()
+        .register_arc(create_extension().expect("factory"))
+        .expect("register agent runtime")
+        .with_initial_config(document)
+        .with_root_checkpoint_participation(CheckpointParticipation::Stateless)
+        .build()
+        .expect("build engine");
+    engine
+        .root_scope()
+        .register_service::<dyn CheckpointBackend>(Arc::new(
+            InMemoryCheckpointBackend::new(),
+        ))
+        .expect("in-memory checkpoint backend");
+    let root = engine.root_scope();
+    let error = engine
+        .init()
         .await
-        .expect_err("invalid initial configuration must be rejected");
-    assert!(
-        matches!(error, CoreError::Config(_)),
-        "unexpected error: {error:?}"
-    );
+        .expect_err("invalid initial configuration must be rejected at startup");
+    match error {
+        CoreError::ConfigReloadRejected { reason } => {
+            assert_eq!(reason.owner(), "agent_runtime");
+            assert_eq!(reason.field(), "max_tool_iterations");
+            assert_eq!(reason.code(), "range");
+            assert!(!reason.to_string().contains('0'));
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+    assert!(!root.config_store().is_startup_frozen());
 }
 
 #[tokio::test]
@@ -94,17 +112,34 @@ async fn zero_mailbox_capacity_is_rejected_at_startup() {
     section["mailbox_capacity"] = serde_json::json!(0);
     let mut document = ConfigDocument::new();
     document.insert("agent_runtime".to_string(), section);
-    let root = Scope::new_root(document);
-    let error = create_extension()
-        .unwrap()
-        .init(&root)
+    let engine = EngineBuilder::new()
+        .register_arc(create_extension().expect("factory"))
+        .expect("register agent runtime")
+        .with_initial_config(document)
+        .with_root_checkpoint_participation(CheckpointParticipation::Stateless)
+        .build()
+        .expect("build engine");
+    engine
+        .root_scope()
+        .register_service::<dyn CheckpointBackend>(Arc::new(
+            InMemoryCheckpointBackend::new(),
+        ))
+        .expect("in-memory checkpoint backend");
+    let root = engine.root_scope();
+    let error = engine
+        .init()
         .await
         .expect_err("mailbox_capacity = 0 must be rejected at startup");
     match error {
-        CoreError::Config(message) => assert!(
-            message.contains("mailbox_capacity"),
-            "unexpected rejection: {message}"
-        ),
+        CoreError::ConfigReloadRejected { reason } => {
+            assert_eq!(reason.owner(), "agent_runtime");
+            assert_eq!(reason.field(), "mailbox_capacity");
+            assert_eq!(reason.code(), "range");
+            assert!(
+                reason.to_string().contains("mailbox_capacity"),
+                "unexpected rejection: {reason}"
+            );
+        }
         other => panic!("unexpected error: {other:?}"),
     }
     assert!(!root.config_store().is_startup_frozen());

@@ -151,6 +151,10 @@ On a repeat preparation pass, only the violating owner's contribution for that p
 
 Other preparation and validation errors remain atomic.
 
+Every configuration owner validator on `HOOK_CONFIG_VALIDATE` must reject expected failures by setting `ConfigValidationPayload.rejection_reason` to `Some(ConfigDiagnostic::new(owner, field, code, guidance))` and returning `HookOutcome::ShortCircuit`. The diagnostic identifies the owner, the narrowest static public field or rule label, a stable `code`, and actionable `guidance`; it never contains raw values, dynamic keys, or arbitrary error strings.
+
+The same diagnostic is reported once to all subscribers: `CoreError::ConfigReloadRejected` carries `reason: ConfigDiagnostic`, `ConfigReloadFailedEvent.reason` is its safe `Display` string, and existing `operation.message.content` and private command errors carry the same diagnostic. `BindingGraphError::diagnostic(owner)` supplies a `ConfigDiagnostic` for graph verification failures on that same rejection path.
+
 After a successful pass with restart violations, the Loader publishes one best-effort internal background `config.extension.restart_rejected` warning with no operation ID, paths, values, owner IDs, or raw errors.
 
 ```rust

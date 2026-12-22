@@ -78,6 +78,18 @@ fn entry(kind: &str, base_url: &str) -> ProviderEntryConfig {
     }
 }
 
+fn assert_rejected(error: CoreError, field: &str, code: &str) {
+    match error {
+        CoreError::ConfigReloadRejected { reason } => {
+            assert_eq!(reason.owner(), "llm_providers", "unexpected owner: {reason}");
+            assert_eq!(reason.field(), field, "unexpected field: {reason}");
+            assert_eq!(reason.code(), code, "unexpected code: {reason}");
+            assert!(!reason.guidance().is_empty(), "guidance must be actionable");
+        }
+        other => panic!("expected ConfigReloadRejected, got {other:?}"),
+    }
+}
+
 fn config(entries: &[(&str, ProviderEntryConfig)]) -> ConfigDocument {
     let mut providers = HashMap::new();
     for (id, provider) in entries {
@@ -237,10 +249,7 @@ async fn init_preserves_third_party_providers_and_reload_upserts_and_removes() {
         .propose_reload(&scope, bad)
         .await
         .expect_err("malformed base URL must be rejected");
-    match error {
-        CoreError::ConfigReloadRejected { reason } => assert!(reason.contains("base_url")),
-        other => panic!("expected ConfigReloadRejected, got {other:?}"),
-    }
+    assert_rejected(error, "base_url", "invalid_url");
     assert!(
         Arc::ptr_eq(
             &registry.get("alpha").expect("alpha provider"),
@@ -290,12 +299,7 @@ async fn disabled_plugin_reservation_rejects_configured_provider_hot_reload() {
         .propose_reload(&scope, candidate)
         .await
         .expect_err("disabled plugin IDs remain reserved during hot reload");
-    match error {
-        CoreError::ConfigReloadRejected { reason } => {
-            assert!(reason.contains("reserved plugin ID"));
-        }
-        other => panic!("expected ConfigReloadRejected, got {other:?}"),
-    }
+    assert_rejected(error, "providers", "reserved_provider_id");
     assert!(registry.get("disabled-owner").is_none());
     assert!(registry.list().is_empty());
 }
@@ -370,12 +374,7 @@ async fn reload_validation_handles_unrelated_pending_paths() {
         .propose_reload(&scope, invalid)
         .await
         .expect_err("invalid provider section is rejected during pending reload");
-    match error {
-        CoreError::ConfigReloadRejected { reason } => {
-            assert!(reason.contains("base_url"), "unexpected rejection: {reason}");
-        }
-        other => panic!("expected ConfigReloadRejected, got {other:?}"),
-    }
+    assert_rejected(error, "base_url", "invalid_url");
     assert!(
         Arc::ptr_eq(
             &registry.get("alpha").expect("alpha after rejected reload"),
@@ -418,12 +417,7 @@ async fn startup_validation_rejects_invalid_configuration_before_activation() {
     let error = validate_startup(&scope)
         .await
         .expect_err("invalid startup config fails validation before activation");
-    match error {
-        CoreError::ConfigReloadRejected { reason } => {
-            assert!(reason.contains("base_url"));
-        }
-        other => panic!("expected ConfigReloadRejected, got {other:?}"),
-    }
+    assert_rejected(error, "base_url", "invalid_url");
     assert!(
         scope
             .service::<ProviderRegistry>()
@@ -464,12 +458,7 @@ async fn config_validate_rejects_unsupported_kinds_and_bad_timeouts() {
         .propose_reload(&scope, bad_kind)
         .await
         .expect_err("unsupported kind is rejected");
-    match error {
-        CoreError::ConfigReloadRejected { reason } => {
-            assert!(reason.contains("unsupported kind"));
-        }
-        other => panic!("expected ConfigReloadRejected, got {other:?}"),
-    }
+    assert_rejected(error, "kind", "unsupported_kind");
 
     let bad_timeout = config(&[(
         "openai",
@@ -493,12 +482,7 @@ async fn config_validate_rejects_unsupported_kinds_and_bad_timeouts() {
         .propose_reload(&scope, bad_timeout)
         .await
         .expect_err("zero timeout is rejected");
-    match error {
-        CoreError::ConfigReloadRejected { reason } => {
-            assert!(reason.contains("default_timeout_ms"));
-        }
-        other => panic!("expected ConfigReloadRejected, got {other:?}"),
-    }
+    assert_rejected(error, "default_timeout_ms", "range");
 
     for api_key in ["", " \t\n"] {
         let bad_api_key = config(&[(
@@ -512,12 +496,7 @@ async fn config_validate_rejects_unsupported_kinds_and_bad_timeouts() {
             .propose_reload(&scope, bad_api_key)
             .await
             .expect_err("empty API keys are rejected");
-        match error {
-            CoreError::ConfigReloadRejected { reason } => {
-                assert!(reason.contains("provider 'openai': api_key must not be empty"));
-            }
-            other => panic!("expected ConfigReloadRejected, got {other:?}"),
-        }
+        assert_rejected(error, "api_key", "empty");
     }
 
     let wrong_chat_kind = config(&[(
@@ -531,12 +510,7 @@ async fn config_validate_rejects_unsupported_kinds_and_bad_timeouts() {
         .propose_reload(&scope, wrong_chat_kind)
         .await
         .expect_err("chat_protocol is restricted to openai_compat");
-    match error {
-        CoreError::ConfigReloadRejected { reason } => {
-            assert!(reason.contains("chat_protocol is only valid for kind"));
-        }
-        other => panic!("expected ConfigReloadRejected, got {other:?}"),
-    }
+    assert_rejected(error, "chat_protocol", "kind_restricted");
 
     let empty_scope = config(&[(
         "openai",
@@ -549,12 +523,7 @@ async fn config_validate_rejects_unsupported_kinds_and_bad_timeouts() {
         .propose_reload(&scope, empty_scope)
         .await
         .expect_err("an empty native_context_scope is rejected");
-    match error {
-        CoreError::ConfigReloadRejected { reason } => {
-            assert!(reason.contains("native_context_scope must not be empty"));
-        }
-        other => panic!("expected ConfigReloadRejected, got {other:?}"),
-    }
+    assert_rejected(error, "native_context_scope", "empty");
     let empty_prompt_cache_scope = config(&[(
         "openai",
         ProviderEntryConfig {
@@ -569,13 +538,7 @@ async fn config_validate_rejects_unsupported_kinds_and_bad_timeouts() {
         .propose_reload(&scope, empty_prompt_cache_scope)
         .await
         .expect_err("an empty prompt-cache scope is rejected");
-    match error {
-        CoreError::ConfigReloadRejected { reason } => {
-            assert!(reason.contains("prompt_cache.scope must not be empty"));
-            assert!(!reason.contains(" \t "));
-        }
-        other => panic!("expected ConfigReloadRejected, got {other:?}"),
-    }
+    assert_rejected(error, "prompt_cache.scope", "empty");
 
 
     #[cfg(feature = "openai-compat")]
@@ -602,12 +565,7 @@ async fn config_validate_rejects_unsupported_kinds_and_bad_timeouts() {
             .propose_reload(&scope, missing_base_url)
             .await
             .expect_err("openai_compat without base_url is rejected");
-        match error {
-            CoreError::ConfigReloadRejected { reason } => {
-                assert!(reason.contains("requires an explicit base_url"));
-            }
-            other => panic!("expected ConfigReloadRejected, got {other:?}"),
-        }
+        assert_rejected(error, "base_url", "required");
 
         for chat_protocol in ["generic", "deepseek", "kimi"] {
             let valid_chat_protocol = config(&[(
@@ -635,12 +593,7 @@ async fn config_validate_rejects_unsupported_kinds_and_bad_timeouts() {
             .propose_reload(&scope, invalid_chat_protocol)
             .await
             .expect_err("unsupported chat_protocol is rejected");
-        match error {
-            CoreError::ConfigReloadRejected { reason } => {
-                assert!(reason.contains("unsupported chat_protocol"));
-            }
-            other => panic!("expected ConfigReloadRejected, got {other:?}"),
-        }
+        assert_rejected(error, "chat_protocol", "invalid_value");
 
         let deepseek_responses = config(&[(
             "deepseek",
@@ -657,6 +610,75 @@ async fn config_validate_rejects_unsupported_kinds_and_bad_timeouts() {
             .expect("deepseek_responses is a supported openai-compat kind");
     }
 }
+#[tokio::test]
+async fn config_validate_reports_static_field_diagnostics_for_invalid_models_and_settings() {
+    let extension = LlmProvidersExtension::with_env(environment()).expect("extension");
+    let (scope, authority) = Scope::new_root_with_config_source(config(&[]));
+    initialize_llm_providers(&extension, &scope)
+        .await
+        .expect("initialize extension");
+
+    let cases = [
+        (
+            json!({ "providers": { "custom": {
+                "kind": "openai",
+                "models": [{ "id": "model", "unknown_metadata": "secret-model-marker" }]
+            } } }),
+            "models",
+            "unknown_field",
+            "secret-model-marker",
+        ),
+        (
+            json!({ "providers": { "custom": {
+                "kind": "openai",
+                "models": [{ "id": "model", "thinking_levels": ["secret level"] }]
+            } } }),
+            "models.thinking_levels",
+            "invalid_value",
+            "secret level",
+        ),
+        (
+            json!({ "providers": { "custom": {
+                "kind": "openai",
+                "default_timeout_ms": "1.5s"
+            } } }),
+            "default_timeout_ms",
+            "invalid_syntax",
+            "1.5s",
+        ),
+        (
+            json!({ "providers": { "custom": {
+                "kind": "openai",
+                "prompt_cache": ["secret-cache-scope", true]
+            } } }),
+            "prompt_cache",
+            "invalid_type",
+            "secret-cache-scope",
+        ),
+    ];
+    for (section, field, code, forbidden) in cases {
+        let mut candidate = ConfigDocument::new();
+        candidate.insert("llm_providers".to_string(), section);
+        let error = authority
+            .propose_reload(&scope, candidate)
+            .await
+            .expect_err("invalid model metadata or settings must be rejected");
+        match error {
+            CoreError::ConfigReloadRejected { reason } => {
+                assert_eq!(reason.owner(), "llm_providers");
+                assert_eq!(reason.field(), field, "unexpected diagnostic: {reason}");
+                assert_eq!(reason.code(), code, "unexpected diagnostic: {reason}");
+                assert!(!reason.guidance().is_empty());
+                assert!(
+                    !reason.to_string().contains(forbidden),
+                    "diagnostic must not echo submitted values: {reason}"
+                );
+            }
+            other => panic!("expected ConfigReloadRejected, got {other:?}"),
+        }
+    }
+}
+
 #[tokio::test]
 async fn reload_rejects_positional_prompt_cache_without_replacing_provider() {
     let extension = LlmProvidersExtension::with_env(environment()).expect("extension");
@@ -690,7 +712,7 @@ async fn reload_rejects_positional_prompt_cache_without_replacing_provider() {
         .propose_reload(&scope, malformed)
         .await
         .expect_err("positional prompt-cache config must be rejected");
-    assert!(matches!(error, CoreError::ConfigReloadRejected { .. }));
+    assert_rejected(error, "prompt_cache", "invalid_type");
     let current = registry
         .get("openai")
         .expect("invalid reload keeps the current provider");
@@ -1202,12 +1224,7 @@ async fn shared_provider_extension_keeps_two_engine_owners_root_local() {
         .propose_reload(&scope_a, candidate)
         .await
         .expect_err("the first root's disabled plugin ID remains reserved");
-    match error {
-        CoreError::ConfigReloadRejected { reason } => {
-            assert!(reason.contains("reserved plugin ID"));
-        }
-        other => panic!("expected ConfigReloadRejected, got {other:?}"),
-    }
+    assert_rejected(error, "providers", "reserved_provider_id");
 
     engine_a.shutdown().await.expect("shut down first engine");
     assert!(registry_a.get("provider-a").is_none());
@@ -1250,10 +1267,5 @@ async fn thinking_source_is_restricted_to_openai_responses() {
         .propose_reload(&scope, anthropic)
         .await
         .expect_err("explicit policy on a non-OpenAI kind is rejected");
-    match error {
-        CoreError::ConfigReloadRejected { reason } => {
-            assert!(reason.contains("thinking_source is only valid for kind"));
-        }
-        other => panic!("expected ConfigReloadRejected, got {other:?}"),
-    }
+    assert_rejected(error, "thinking_source", "kind_restricted");
 }

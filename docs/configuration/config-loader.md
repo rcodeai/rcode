@@ -94,7 +94,7 @@ A reload can be triggered by a watched file change when `watch_enabled = true`, 
 
 Disabling the watcher does not disable these explicit triggers. See the [chatbot commands](/presets/chatbot) and [daemon JSON-RPC reference](/presets/daemon) for their reload interfaces.
 
-Each reload reads the selected file and current environment overrides again. If the TOML cannot be read or parsed, or a candidate fails configuration validation, rcode rejects that candidate and keeps the last valid active configuration. The watcher continues running.
+Each reload reads the selected file and current environment overrides again. If the TOML cannot be read or parsed, or a candidate fails configuration validation, rcode rejects that candidate and keeps the last valid active configuration. The watcher continues running. A rejected candidate reports the owner's actionable `ConfigDiagnostic` (field or rule label and fix, never raw values) once to all subscribers in `config.reload.failed`, `operation.message`, and private feedback.
 
 A valid change to `path` is restart-pending: it does not switch the file being read or watched until the process restarts.
 

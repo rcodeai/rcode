@@ -19,7 +19,7 @@ fn verified_graph(
         Some(registry) => registry.verify(),
         None => BindingRegistry::new().verify(),
     };
-    graph.map_err(|_| EditorError::SourceUnavailable)
+    graph.map_err(|error| EditorError::ValidationRejected(error.diagnostic(super::NAMESPACE)))
 }
 
 /// Captures the accepted proof once and requires its pending set to match Core's sampled set.
@@ -183,9 +183,7 @@ impl LoaderCore {
         scope: &Scope,
         prefix: &[String],
     ) -> Result<Vec<SafePathCandidate>, EditorError> {
-        let Ok(graph) = verified_graph(scope) else {
-            return Ok(Vec::new());
-        };
+        let graph = verified_graph(scope)?;
         let metadata = graph.select_presentation_metadata(prefix);
         let mut candidates = Vec::with_capacity(metadata.len());
         for metadata in metadata {
@@ -213,7 +211,9 @@ fn map_read_error(error: CoreError) -> EditorError {
             }
         }
         CoreError::Cancelled => EditorError::Cancelled,
-        CoreError::ConfigReloadRejected { .. } => EditorError::ValidationRejected,
+        CoreError::ConfigReloadRejected { reason } => {
+            EditorError::ValidationRejected(reason)
+        }
         _ => EditorError::SourceUnavailable,
     }
 }

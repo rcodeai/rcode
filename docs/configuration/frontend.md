@@ -238,6 +238,8 @@ Keep literal-only items and mixed items with at least one nonempty value. Unknow
 | `config.extension.conflict` |
 | `config.extension.restart_rejected` |
 
+An explicit or automatic reload publishes one `operation.message` with kind `config.reload` and the terminal status; a rejection carries the same actionable owner `ConfigDiagnostic` as `config.reload.failed` and private feedback. Admitted editor mutations also report validation rejections with that same diagnostic; all subscribers receive it once, without raw values, dynamic paths, or underlying errors.
+
 For each evaluation with conflicting extension fields, the Loader publishes one best-effort global warning with kind `config.extension.conflict`, listing sorted public conflict paths only, never values or owner IDs.
 
 Startup publication is deferred until `run` so the CLI subscription is ready; later subscribers receive no replay (`CFG-API-10`, [PROTO-API-12](https://github.com/rcodeai/rcode/blob/main/rcode/contracts/protocol/spec.md)).

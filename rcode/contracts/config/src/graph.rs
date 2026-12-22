@@ -1,8 +1,8 @@
 //! Owner-static typed configuration graph and exact metadata queries (`CQC-API-01..02`).
 use crate::inventory::{ProtectedEntry, ProtectedPath};
 use rcode_core::{
-    ConfigComparator, ConfigDocument, ConfigPath, ConfigResolutionContext, ConfigSnapshot,
-    CoreError, CoreResult,
+    ConfigComparator, ConfigDiagnostic, ConfigDocument, ConfigPath, ConfigResolutionContext,
+    ConfigSnapshot, CoreError, CoreResult,
 };
 use std::any::{Any, TypeId};
 use std::cell::RefCell;
@@ -539,6 +539,36 @@ impl BindingGraphErrorKind {
             Self::DuplicatePresentationPath => "duplicate presentation path",
         }
     }
+
+    const fn code(self) -> &'static str {
+        match self {
+            Self::InvalidDeclaration => "invalid_declaration",
+            Self::DuplicateOwner => "duplicate_owner",
+            Self::DuplicateField => "duplicate_field",
+            Self::DuplicateProducer => "duplicate_producer",
+            Self::MissingRequiredProducer => "missing_required_producer",
+            Self::TypeMismatch => "type_mismatch",
+            Self::DependencyCycle => "dependency_cycle",
+            Self::DuplicatePresentationKey => "duplicate_presentation_key",
+            Self::DuplicatePresentationPath => "duplicate_presentation_path",
+        }
+    }
+
+    const fn guidance(self) -> &'static str {
+        match self {
+            Self::InvalidDeclaration => {
+                "declare non-empty unique owner, namespace, validator, field, fact and presentation identities"
+            }
+            Self::DuplicateOwner => "register each owner name and namespace exactly once",
+            Self::DuplicateField => "declare each exact field path and field key exactly once",
+            Self::DuplicateProducer => "register exactly one fact producer per fact id",
+            Self::MissingRequiredProducer => "register the producer for every required input fact",
+            Self::TypeMismatch => "bind each fact input only to a producer with the same Rust type",
+            Self::DependencyCycle => "remove the cycle so fact dependencies form a DAG",
+            Self::DuplicatePresentationKey => "register each presentation key name exactly once",
+            Self::DuplicatePresentationPath => "register each exact presentation path exactly once",
+        }
+    }
 }
 
 /// Stable value-free whole-graph verification failure (`CQC-API-01`, `CQC-ACC-02`).
@@ -552,6 +582,17 @@ impl BindingGraphError {
     pub fn kind(&self) -> BindingGraphErrorKind { self.kind }
 
     pub fn ids(&self) -> &[String] { &self.ids }
+
+    /// Stable value-free owner diagnostic retaining the graph's sorted stable IDs (`CQC-API-01`, `CQC-ACC-02`).
+    pub fn diagnostic(&self, owner: &'static str) -> ConfigDiagnostic {
+        ConfigDiagnostic::new(
+            owner,
+            "binding_graph",
+            self.kind.code(),
+            self.kind.guidance(),
+        )
+        .with_stable_ids(self.ids.iter().cloned())
+    }
 }
 
 impl fmt::Display for BindingGraphError {
@@ -1841,6 +1882,18 @@ mod tests {
         let error = registry.verify().err().unwrap();
         assert_eq!(error.kind(), BindingGraphErrorKind::DependencyCycle);
         assert_eq!(error.ids(), &["test.cycle_a".to_string(), "test.cycle_b".to_string()]);
+        let diagnostic = error.diagnostic("test");
+        assert_eq!(diagnostic.owner(), "test");
+        assert_eq!(diagnostic.field(), "binding_graph");
+        assert_eq!(diagnostic.code(), "dependency_cycle");
+        assert_eq!(
+            diagnostic.stable_ids(),
+            &["test.cycle_a".to_string(), "test.cycle_b".to_string()]
+        );
+        assert_eq!(
+            diagnostic.to_string(),
+            "test.binding_graph: remove the cycle so fact dependencies form a DAG (ids: test.cycle_a, test.cycle_b)"
+        );
         assert_eq!(CYCLE_RUNS.load(Ordering::SeqCst), 0);
     }
 

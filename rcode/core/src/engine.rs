@@ -5,9 +5,8 @@ use crate::checkpoint::{
     CheckpointData, CheckpointParticipant, CheckpointParticipation, CheckpointStaging,
     ParticipantSnapshot, QuiescePhase, CHECKPOINT_FORMAT_VERSION, ROOT_PARTICIPANT_ID,
 };
-use crate::config::{ConfigDocument, ConfigSourceAuthority, ConfigValidationPayload, HOOK_CONFIG_VALIDATE};
+use crate::config::{validate_config_candidate, ConfigDocument, ConfigSourceAuthority};
 use crate::error::{CoreError, CoreResult};
-use crate::keys::HookOutcome;
 use crate::scope::Scope;
 use crate::sources::{PreparedSources, SourceContext, SourceInputs, SourcePass};
 use async_trait::async_trait;
@@ -283,15 +282,8 @@ impl Engine {
         }
         self.clear_startup_source_inputs();
         let snapshot = self.root.config();
-        let mut payload = ConfigValidationPayload {
-            current: Arc::clone(&snapshot), candidate: snapshot,
-            changed_sections: Vec::new(), rejection_reason: None,
-        };
-        match self.root.hooks().trigger(&HOOK_CONFIG_VALIDATE, &self.root, &mut payload).await? {
-            HookOutcome::Continue => {}
-            HookOutcome::ShortCircuit => return Err(CoreError::ConfigReloadRejected {
-                reason: payload.rejection_reason.unwrap_or_else(|| "startup configuration validation was rejected".to_string()),
-            }),
+        if let Err(reason) = validate_config_candidate(&self.root, &snapshot, &snapshot).await {
+            return Err(CoreError::ConfigReloadRejected { reason });
         }
         self.root.config_store().freeze_startup()?;
         for index in &self.order {

@@ -154,11 +154,42 @@ fn save_activity_status(result: &Result<SaveOutcome, EditorError>) -> ActivitySt
 }
 fn editor_failure_summary(action: &str, error: &EditorError) -> String {
     match error {
-        EditorError::Cancelled => format!("Configuration {action} cancelled"),
-        EditorError::TerminalObserverPanic { .. } => {
-            format!("Configuration {action} failed; commit status unknown")
+        EditorError::ValidationRejected(diagnostic) => {
+            format!("Configuration {action} failed: {diagnostic}")
         }
-        _ => format!("Configuration {action} failed"),
+        EditorError::InvalidPath => format!(
+            "Configuration {action} failed: the field path cannot be edited; choose a configurable field path"
+        ),
+        EditorError::InvalidInput => format!(
+            "Configuration {action} failed: the input must be one valid TOML value without executable command values"
+        ),
+        EditorError::SourceUnavailable if action == "save" => format!(
+            "Configuration {action} failed: the active TOML file is unavailable; select a readable configuration file before saving"
+        ),
+        EditorError::SourceUnavailable => format!(
+            "Configuration {action} failed: the configuration source is unavailable; ensure the active TOML file is readable"
+        ),
+        EditorError::Conflict if action == "save" => format!(
+            "Configuration {action} failed: the active TOML file changed on disk; review it and save again"
+        ),
+        EditorError::Conflict => format!(
+            "Configuration {action} failed: the configuration changed while the edit was being applied; retry the edit"
+        ),
+        EditorError::InvalidConfirmation => format!(
+            "Configuration {action} failed: the save confirmation is no longer valid; create a fresh save preview and confirm it"
+        ),
+        EditorError::SaveFailed if action == "save" => format!(
+            "Configuration {action} failed: the active TOML file could not be saved; check the file and retry"
+        ),
+        EditorError::SaveFailed => format!(
+            "Configuration {action} failed unexpectedly; retry the edit or restart the application"
+        ),
+        EditorError::Cancelled => {
+            format!("Configuration {action} cancelled; no configuration changes were applied")
+        }
+        EditorError::TerminalObserverPanic { .. } => format!(
+            "Configuration {action} failed; commit status unknown; restart the application before further configuration changes"
+        ),
     }
 }
 

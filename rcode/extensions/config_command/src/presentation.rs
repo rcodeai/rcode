@@ -7,7 +7,7 @@ use rcode_config_contract::{
     SaveWarning,
     SourceFlags,
 };
-use rcode_core::{ConfigPath, Scope};
+use rcode_core::{ConfigDiagnostic, ConfigPath, CoreError, Scope};
 use rcode_protocol::{CommandSpec, Presentation};
 use std::collections::BTreeMap;
 use std::fmt::{self, Write as _};
@@ -105,6 +105,41 @@ pub(super) fn reload_failed() -> Rendered {
     Rendered::message(RELOAD_FAILED, Role::Error, true)
 }
 
+pub(super) fn reload_error(error: &CoreError) -> Rendered {
+    match error {
+        CoreError::ConfigReloadRejected { reason } => {
+            let mut rendered =
+                Rendered::message("Configuration reload failed.", Role::Error, true);
+            append_diagnostic(&mut rendered.presentation, reason);
+            push_static(&mut rendered.presentation, "\n");
+            push_role(&mut rendered.presentation, "Suggested action:", Role::Label);
+            push_static(&mut rendered.presentation, " ");
+            push_role(
+                &mut rendered.presentation,
+                "Check the configuration source and retry /config reload.",
+                Role::Notice,
+            );
+            rendered
+        }
+        CoreError::Cancelled => Rendered::message(
+            "Configuration reload was cancelled. Repeat /config reload if you still want to reload.",
+            Role::Error,
+            true,
+        ),
+        CoreError::ConfigObserverPanicked { .. } => Rendered::message(
+            "Configuration reload failed after an internal observer failure; commit status is unknown. Restart the application before retrying.",
+            Role::Error,
+            true,
+        ),
+        CoreError::ConfigStoreNotReady => Rendered::message(
+            "Configuration reload is unavailable until startup completes. Retry /config reload after startup completes.",
+            Role::Error,
+            true,
+        ),
+        _ => reload_failed(),
+    }
+}
+
 pub(super) fn reload_submitted() -> Rendered {
     Rendered::message(RELOAD_SUBMITTED, Role::Notice, false)
 }
@@ -158,7 +193,7 @@ pub(super) fn editor_error(
     let message = match (error, action) {
         (EditorError::InvalidPath, _) => "Configuration field path is invalid.",
         (EditorError::InvalidInput, _) => "Configuration input was rejected.",
-        (EditorError::ValidationRejected, _) => "Configuration change was rejected.",
+        (EditorError::ValidationRejected(_), _) => "Configuration change was rejected.",
         (EditorError::SourceUnavailable, EditorAction::Save) => {
             "The active TOML file is unavailable."
         }
@@ -175,6 +210,9 @@ pub(super) fn editor_error(
         }
     };
     let mut rendered = Rendered::message(message, Role::Error, true);
+    if let EditorError::ValidationRejected(diagnostic) = error {
+        append_diagnostic(&mut rendered.presentation, diagnostic);
+    }
     if !matches!(error, EditorError::InvalidPath) {
         if let Some(field) = field {
             append_field(&mut rendered.presentation, field);
@@ -919,6 +957,13 @@ fn append_field(presentation: &mut Presentation, field: &str) {
     push_role(presentation, field, Role::Key);
 }
 
+fn append_diagnostic(presentation: &mut Presentation, diagnostic: &ConfigDiagnostic) {
+    push_static(presentation, "\n");
+    push_role(presentation, "Diagnostic:", Role::Label);
+    push_static(presentation, " ");
+    push_role(presentation, &diagnostic.to_string(), Role::Notice);
+}
+
 fn canonical_field_path(path: &ConfigPath) -> String {
     display_path(path.segments().iter().map(String::as_str))
 }
@@ -1465,6 +1510,26 @@ extra = <hidden>
         let conflict_text = conflict.presentation.plain_text();
         assert!(conflict_text.contains("Source category: active TOML file"));
         assert!(conflict_text.contains("fresh preview"));
+
+        let diagnostic = ConfigDiagnostic::new(
+            "llm_providers",
+            "default_model",
+            "model_format",
+            "use a provider/model:level target",
+        )
+        .with_stable_ids(["llm_providers.default_model".to_string()]);
+        let rejected = editor_error(
+            &EditorError::ValidationRejected(diagnostic),
+            EditorAction::Set,
+            Some("providers.openai.default_model"),
+        );
+        let text = rejected.presentation.plain_text();
+        assert!(text.contains("Diagnostic: llm_providers.default_model: use a provider/model:level target (ids: llm_providers.default_model)"));
+        assert!(text.contains("Field: providers.openai.default_model"));
+        assert!(rejected
+            .presentation
+            .template
+            .contains("llm_providers.default_model"));
     }
 
     #[test]

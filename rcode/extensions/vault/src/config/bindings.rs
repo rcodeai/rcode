@@ -2,10 +2,12 @@
 //! presentation, and validated startup settings capture (`CQC-API-01..02`, `VEX-API-01..05`).
 
 use super::{
-    compare_key_path, compare_store_path, compare_system_storage, validate_distinct_targets,
-    validate_section, VaultPath, VaultSettings, CONFIG_NAMESPACE, DEFAULT_KEY_PATH,
-    DEFAULT_STORE_PATH, KEY_PATH_COMPARATOR_ID, KEY_PATH_FIELD, KEY_PATH_LABEL, STORE_PATH_COMPARATOR_ID,
-    STORE_PATH_FIELD, STORE_PATH_LABEL, SYSTEM_STORAGE_COMPARATOR_ID, SYSTEM_STORAGE_FIELD,
+    compare_key_path, compare_store_path, compare_system_storage, diagnostic,
+    validate_distinct_targets, validate_distinct_targets_diagnostic, validate_path_fields,
+    validate_section, validate_section_diagnostic, VaultPath, VaultSettings, CONFIG_NAMESPACE,
+    DEFAULT_KEY_PATH, DEFAULT_STORE_PATH, KEY_PATH_COMPARATOR_ID, KEY_PATH_FIELD,
+    STORE_PATH_COMPARATOR_ID, STORE_PATH_FIELD, SYSTEM_STORAGE_COMPARATOR_ID,
+    SYSTEM_STORAGE_FIELD,
 };
 use rcode_config_contract::{
     ApplyTiming, BindingGraph, BindingRegistry, Candidate, ConfigPresentationPayload, DeclaredInputs,
@@ -16,8 +18,8 @@ use rcode_config_contract::{
     SourceFlags, UnknownFields,
 };
 use rcode_core::{
-    ConfigDocument, ConfigResolutionContext, ConfigSnapshot, ConfigValidationPayload, CoreError,
-    CoreResult, HookOutcome,
+    ConfigDiagnostic, ConfigDocument, ConfigResolutionContext, ConfigSnapshot,
+    ConfigValidationPayload, CoreError, CoreResult, HookOutcome,
 };
 use rcode_vault_contract::VaultError;
 use serde_json::Value;
@@ -205,30 +207,48 @@ pub(crate) fn register(
 pub(crate) fn validate_candidate(
     registry: &BindingRegistry,
     owner: &OwnerRegistration,
+    context: &ConfigResolutionContext,
     payload: &mut ConfigValidationPayload,
 ) -> HookOutcome {
     let graph = match registry.verify() {
         Ok(graph) => graph,
         Err(error) => {
-            payload.rejection_reason = Some(format!("{BINDINGS_INVALID}: {error}"));
+            payload.rejection_reason = Some(error.diagnostic(OWNER));
             return HookOutcome::ShortCircuit;
         }
     };
-    let result = (|| -> CoreResult<()> {
-        validate_section(payload.candidate.document())?;
-        let evaluation = owner.evaluation(&graph, Arc::clone(&payload.candidate))?;
-        let _system_storage = evaluation.get(&SYSTEM_STORAGE_VALUE)?;
-        let store_path = evaluation.get(&STORE_PATH_VALUE)?;
-        let key_path = evaluation.get(&KEY_PATH_VALUE)?;
-        validate_distinct_targets(&store_path, &key_path)
+    let result = (|| -> Result<(), ConfigDiagnostic> {
+        validate_section_diagnostic(payload.candidate.document())?;
+        validate_path_fields(payload.candidate.document(), context)?;
+        let evaluation = owner
+            .evaluation(&graph, Arc::clone(&payload.candidate))
+            .map_err(|_| evaluation_diagnostic())?;
+        let _system_storage = evaluation
+            .get(&SYSTEM_STORAGE_VALUE)
+            .map_err(|_| evaluation_diagnostic())?;
+        let store_path = evaluation
+            .get(&STORE_PATH_VALUE)
+            .map_err(|_| evaluation_diagnostic())?;
+        let key_path = evaluation
+            .get(&KEY_PATH_VALUE)
+            .map_err(|_| evaluation_diagnostic())?;
+        validate_distinct_targets_diagnostic(&store_path, &key_path)
     })();
     match result {
         Ok(()) => HookOutcome::Continue,
-        Err(error) => {
-            payload.rejection_reason = Some(error.to_string());
+        Err(diagnostic) => {
+            payload.rejection_reason = Some(diagnostic);
             HookOutcome::ShortCircuit
         }
     }
+}
+
+fn evaluation_diagnostic() -> ConfigDiagnostic {
+    diagnostic(
+        "bindings",
+        "evaluation",
+        "check the vault binding registration for invalid field declarations",
+    )
 }
 
 /// Captures validated frozen startup settings from one validated candidate snapshot.
@@ -436,7 +456,7 @@ fn default_store_path(
     candidate: &Candidate<'_>,
     _inputs: &DeclaredInputs<'_>,
 ) -> CoreResult<VaultPath> {
-    VaultPath::parse(DEFAULT_STORE_PATH, candidate.context(), STORE_PATH_LABEL)
+    VaultPath::parse(DEFAULT_STORE_PATH, candidate.context(), STORE_PATH_FIELD)
 }
 
 fn final_store_path(
@@ -448,7 +468,7 @@ fn final_store_path(
         inputs,
         &STORE_PATH_DEFAULT,
         &STORE_PATH_FIELD_KEY,
-        STORE_PATH_LABEL,
+        STORE_PATH_FIELD,
     )
 }
 
@@ -456,7 +476,7 @@ fn default_key_path(
     candidate: &Candidate<'_>,
     _inputs: &DeclaredInputs<'_>,
 ) -> CoreResult<VaultPath> {
-    VaultPath::parse(DEFAULT_KEY_PATH, candidate.context(), KEY_PATH_LABEL)
+    VaultPath::parse(DEFAULT_KEY_PATH, candidate.context(), KEY_PATH_FIELD)
 }
 
 fn final_key_path(
@@ -468,7 +488,7 @@ fn final_key_path(
         inputs,
         &KEY_PATH_DEFAULT,
         &KEY_PATH_FIELD_KEY,
-        KEY_PATH_LABEL,
+        KEY_PATH_FIELD,
     )
 }
 
@@ -527,8 +547,9 @@ mod tests {
     fn validation(
         registry: &BindingRegistry,
         owner: &OwnerRegistration,
+        context: &ConfigResolutionContext,
         section: Option<JsonValue>,
-    ) -> (HookOutcome, Option<String>) {
+    ) -> (HookOutcome, Option<ConfigDiagnostic>) {
         let candidate = snapshot(section);
         let current = Arc::clone(&candidate);
         let mut payload = ConfigValidationPayload {
@@ -537,7 +558,7 @@ mod tests {
             changed_sections: Vec::new(),
             rejection_reason: None,
         };
-        let outcome = validate_candidate(registry, owner, &mut payload);
+        let outcome = validate_candidate(registry, owner, context, &mut payload);
         (outcome, payload.rejection_reason)
     }
 
@@ -607,7 +628,7 @@ mod tests {
         let missing_home = ConfigResolutionContext::new(None);
         let (registry, owner) = registered(&missing_home);
 
-        let (outcome, reason) = validation(&registry, &owner, None);
+        let (outcome, reason) = validation(&registry, &owner, &missing_home, None);
         assert_eq!(outcome, HookOutcome::Continue, "reason: {reason:?}");
 
         let tilde_snapshot = snapshot(Some(json!({
@@ -630,6 +651,7 @@ mod tests {
         let (outcome, reason) = validation(
             &registry,
             &owner,
+            &missing_home,
             Some(json!({ "store_path": absolute_store, "key_path": absolute_key })),
         );
         assert_eq!(outcome, HookOutcome::Continue, "reason: {reason:?}");
@@ -647,32 +669,144 @@ mod tests {
         let context = ConfigResolutionContext::new(Some(home.path().to_path_buf()));
         let (registry, owner) = registered(&context);
 
-        let same_via_home = format!("{}/vault.db", home.path().display());
+        let same_via_home = home.path().join("vault.db").to_string_lossy().into_owned();
+        let escape_path: &str = if cfg!(windows) {
+            r"C:\rcode\vault\..\escape.db"
+        } else {
+            "/tmp/../escape.db"
+        };
+        let identical_path: &str = if cfg!(windows) {
+            r"C:\rcode\vault.db"
+        } else {
+            "/tmp/vault.db"
+        };
+        let redundant_path: &str = if cfg!(windows) {
+            r"C:\rcode\vault//.\vault.db"
+        } else {
+            "/tmp//./vault.db"
+        };
         let invalid_sections = [
-            json!(null),
-            json!({ "unknown": true }),
-            json!({ "system_storage": "true" }),
-            json!({ "system_storage": null }),
-            json!({ "store_path": 4 }),
-            json!({ "key_path": null }),
-            json!({ "store_path": "relative/vault.db" }),
-            json!({ "store_path": "~user/vault.db" }),
-            json!({ "store_path": "/tmp/../escape.db" }),
-            json!({ "store_path": "/tmp/vault.db", "key_path": "/tmp/vault.db" }),
-            json!({ "store_path": "/tmp//./vault.db", "key_path": "/tmp/vault.db" }),
-            json!({
-                "store_path": same_via_home,
-                "key_path": "~/vault.db"
-            }),
+            (
+                json!(null),
+                ConfigDiagnostic::new(
+                    "vault",
+                    "section",
+                    "type",
+                    "use a [vault] table or omit the section",
+                ),
+            ),
+            (
+                json!({ "unknown": true }),
+                ConfigDiagnostic::new(
+                    "vault",
+                    "section",
+                    "unknown_field",
+                    "remove unknown fields; allowed fields are system_storage, store_path, and key_path",
+                ),
+            ),
+            (
+                json!({ "system_storage": "true" }),
+                ConfigDiagnostic::new(
+                    "vault",
+                    "system_storage",
+                    "type",
+                    "use a boolean (true or false), or omit system_storage",
+                ),
+            ),
+            (
+                json!({ "system_storage": null }),
+                ConfigDiagnostic::new(
+                    "vault",
+                    "system_storage",
+                    "type",
+                    "use a boolean (true or false), or omit system_storage",
+                ),
+            ),
+            (
+                json!({ "store_path": 4 }),
+                ConfigDiagnostic::new(
+                    "vault",
+                    "store_path",
+                    "type",
+                    "use a file path string, or omit store_path",
+                ),
+            ),
+            (
+                json!({ "key_path": null }),
+                ConfigDiagnostic::new(
+                    "vault",
+                    "key_path",
+                    "type",
+                    "use a file path string, or omit key_path",
+                ),
+            ),
+            (
+                json!({ "store_path": "relative/vault.db" }),
+                ConfigDiagnostic::new(
+                    "vault",
+                    "store_path",
+                    "path",
+                    "use an absolute path or a path starting with '~/'",
+                ),
+            ),
+            (
+                json!({ "store_path": "~user/vault.db" }),
+                ConfigDiagnostic::new(
+                    "vault",
+                    "store_path",
+                    "path",
+                    "use '~/' for a home-relative path or an absolute path; '~user' is not supported",
+                ),
+            ),
+            (
+                json!({ "store_path": escape_path }),
+                ConfigDiagnostic::new(
+                    "vault",
+                    "store_path",
+                    "path",
+                    "remove '..' components from the path",
+                ),
+            ),
+            (
+                json!({ "store_path": identical_path, "key_path": identical_path }),
+                ConfigDiagnostic::new(
+                    "vault",
+                    "store_path",
+                    "path",
+                    "set store_path and key_path to different files",
+                ),
+            ),
+            (
+                json!({ "store_path": redundant_path, "key_path": identical_path }),
+                ConfigDiagnostic::new(
+                    "vault",
+                    "store_path",
+                    "path",
+                    "remove repeated or trailing separators from the path",
+                ),
+            ),
+            (
+                json!({
+                    "store_path": same_via_home,
+                    "key_path": "~/vault.db"
+                }),
+                ConfigDiagnostic::new(
+                    "vault",
+                    "store_path",
+                    "path",
+                    "set store_path and key_path to different files",
+                ),
+            ),
         ];
-        for section in invalid_sections {
-            let (outcome, reason) = validation(&registry, &owner, Some(section.clone()));
+        for (section, expected) in invalid_sections {
+            let (outcome, reason) =
+                validation(&registry, &owner, &context, Some(section.clone()));
             assert_eq!(
                 outcome,
                 HookOutcome::ShortCircuit,
                 "invalid section was accepted: {section}"
             );
-            assert!(reason.is_some());
+            assert_eq!(reason, Some(expected), "unexpected diagnostic for {section}");
         }
     }
 

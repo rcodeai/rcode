@@ -1,4 +1,7 @@
-use super::{compare_path_setting, merge, ConfigLoaderConfig, NAMESPACE, PATH_COMPARATOR_ID};
+use super::{
+    compare_path_setting, loader_diagnostic, merge, ConfigLoaderConfig, NAMESPACE,
+    PATH_COMPARATOR_ID,
+};
 use rcode_config_contract::{
     ApplyTiming, BindingRegistry, ConfigPresentationPayload, Disclosure, DisclosurePolicy,
     FactDeclaration, FactKey, FieldAbsent, FieldDeclaration, FieldKey, FieldNull, FieldPath,
@@ -233,6 +236,7 @@ fn final_path(
             default.as_ref().clone(),
             candidate.context(),
         )
+        .map_err(|diagnostic| rcode_core::CoreError::Config(diagnostic.to_string()))
     })
 }
 
@@ -250,6 +254,7 @@ fn final_watch_enabled(
     let default = inputs.get(&WATCH_ENABLED_DEFAULT)?;
     candidate.with_raw_field(&WATCH_ENABLED_FIELD, |document, path| {
         merge::watch_enabled_value_from(value_at_path(document, path)?, *default)
+            .map_err(|diagnostic| rcode_core::CoreError::Config(diagnostic.to_string()))
     })
 }
 
@@ -267,6 +272,7 @@ fn final_debounce_ms(
     let default = inputs.get(&DEBOUNCE_MS_DEFAULT)?;
     candidate.with_raw_field(&DEBOUNCE_MS_FIELD, |document, path| {
         merge::debounce_ms_value_from(value_at_path(document, path)?, *default)
+            .map_err(|diagnostic| rcode_core::CoreError::Config(diagnostic.to_string()))
     })
 }
 
@@ -284,6 +290,7 @@ fn final_env_prefix(
     let default = inputs.get(&ENV_PREFIX_DEFAULT)?;
     candidate.with_raw_field(&ENV_PREFIX_FIELD, |document, path| {
         merge::env_prefix_value_from(value_at_path(document, path)?, default.as_ref().clone())
+            .map_err(|diagnostic| rcode_core::CoreError::Config(diagnostic.to_string()))
     })
 }
 
@@ -291,18 +298,28 @@ fn value_at_path<'a>(
     document: &'a ConfigDocument,
     path: &FieldPath,
 ) -> CoreResult<Option<&'a Value>> {
+    let section_error = || {
+        rcode_core::CoreError::Config(
+            loader_diagnostic(
+                "",
+                "section_type",
+                "make config_loader a table of loader settings",
+            )
+            .to_string(),
+        )
+    };
     let mut segments = path.segments().iter();
     let Some(namespace) = segments.next() else {
-        return Err(merge::invalid_loader_config());
+        return Err(section_error());
     };
     let Some(section_value) = document.get(*namespace) else {
         return Ok(None);
     };
     let Some(section) = section_value.as_object() else {
-        return Err(merge::invalid_loader_config());
+        return Err(section_error());
     };
     let Some(field) = segments.next() else {
-        return Err(merge::invalid_loader_config());
+        return Err(section_error());
     };
     let mut value = section.get(*field);
     for segment in segments {

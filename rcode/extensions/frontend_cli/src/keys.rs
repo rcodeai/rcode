@@ -2,8 +2,9 @@
 //!
 //! Compiled only with the opt-in `tui` feature (`CLI-EXC-03`).
 
-use crate::config::TuiKeybindings;
+use crate::config::{TuiKeybindings, CLI_OWNER};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use rcode_core::ConfigDiagnostic;
 
 /// Semantic action selected by a TUI key chord.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -201,43 +202,54 @@ impl Default for ParsedKeybindings {
 ///
 /// Actions within the same priority tier must differ; actions in distinct priority tiers
 /// (e.g. `clear_input` at priority 1 and `cancel_turn` at priority 2) may bind the same chord.
-pub(crate) fn validate(bindings: &TuiKeybindings) -> Result<(), String> {
+pub(crate) fn validate(bindings: &TuiKeybindings) -> Result<(), ConfigDiagnostic> {
     // Priority 1
-    let priority_1 = [("clear_input", &bindings.clear_input)];
+    let priority_1 = [("frontend.cli.keybindings.clear_input", &bindings.clear_input)];
     // Priority 2
     let priority_2 = [
-        ("submit", &bindings.submit),
-        ("newline", &bindings.newline),
-        ("cancel_turn", &bindings.cancel_turn),
-        ("pop_injection", &bindings.pop_injection),
-        ("next_session", &bindings.next_session),
-        ("scroll_up", &bindings.scroll_up),
-        ("scroll_down", &bindings.scroll_down),
-        ("quit", &bindings.quit),
+        ("frontend.cli.keybindings.submit", &bindings.submit),
+        ("frontend.cli.keybindings.newline", &bindings.newline),
+        ("frontend.cli.keybindings.cancel_turn", &bindings.cancel_turn),
+        ("frontend.cli.keybindings.pop_injection", &bindings.pop_injection),
+        ("frontend.cli.keybindings.next_session", &bindings.next_session),
+        ("frontend.cli.keybindings.scroll_up", &bindings.scroll_up),
+        ("frontend.cli.keybindings.scroll_down", &bindings.scroll_down),
+        ("frontend.cli.keybindings.quit", &bindings.quit),
     ];
 
-    for (name, text) in priority_1.iter().chain(priority_2.iter()) {
+    for (field, text) in priority_1.iter().chain(priority_2.iter()) {
         if text.trim().is_empty() {
-            return Err(format!("frontend.cli.keybindings.{name} must not be empty"));
+            return Err(ConfigDiagnostic::new(
+                CLI_OWNER,
+                *field,
+                "empty_value",
+                "set a non-empty supported key chord",
+            ));
         }
         if parse_binding(text).is_none() {
-            return Err(format!(
-                "frontend.cli.keybindings.{name} is not a supported key chord"
+            return Err(ConfigDiagnostic::new(
+                CLI_OWNER,
+                *field,
+                "invalid_value",
+                "use a supported key chord such as 'enter' or 'ctrl+c'",
             ));
         }
     }
 
     // Check uniqueness within priority 2
     let mut parsed_p2 = Vec::with_capacity(priority_2.len());
-    for (name, text) in priority_2 {
+    for (field, text) in priority_2 {
         let spec = parse_binding(text).expect("validated above");
-        parsed_p2.push((name, spec));
+        parsed_p2.push((field, spec));
     }
-    for (index, (left_name, left)) in parsed_p2.iter().enumerate() {
-        for (right_name, right) in parsed_p2.iter().skip(index + 1) {
+    for (index, (_, left)) in parsed_p2.iter().enumerate() {
+        for (right_field, right) in parsed_p2.iter().skip(index + 1) {
             if left == right {
-                return Err(format!(
-                    "frontend.cli.keybindings.{left_name} and .{right_name} must differ"
+                return Err(ConfigDiagnostic::new(
+                    CLI_OWNER,
+                    *right_field,
+                    "duplicate_binding",
+                    "use a key chord distinct from other actions in the same priority tier",
                 ));
             }
         }
@@ -354,7 +366,10 @@ mod tests {
 
         let mut bindings = TuiKeybindings::default();
         bindings.clear_input = String::new();
-        assert!(validate(&bindings).is_err());
+        let error = validate(&bindings).expect_err("empty chord rejects");
+        assert_eq!(error.owner(), CLI_OWNER);
+        assert_eq!(error.field(), "frontend.cli.keybindings.clear_input");
+        assert_eq!(error.code(), "empty_value");
 
         let mut bindings = TuiKeybindings::default();
         bindings.submit = String::new();
@@ -380,10 +395,14 @@ mod tests {
 
         let mut bindings = TuiKeybindings::default();
         bindings.quit = "ctrl+c".to_string();
-        assert!(validate(&bindings).is_err());
+        let error = validate(&bindings).expect_err("same-tier conflict rejects");
+        assert_eq!(error.field(), "frontend.cli.keybindings.quit");
+        assert_eq!(error.code(), "duplicate_binding");
 
         let mut bindings = TuiKeybindings::default();
         bindings.submit = "nonsense-chord".to_string();
-        assert!(validate(&bindings).is_err());
+        let error = validate(&bindings).expect_err("unsupported chord rejects");
+        assert_eq!(error.field(), "frontend.cli.keybindings.submit");
+        assert_eq!(error.code(), "invalid_value");
     }
 }

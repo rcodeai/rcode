@@ -34,7 +34,7 @@ Its notice is fixed and independent of hidden membership, with no hidden or dyna
 
 A confirmable save preview lists all staged paths and its masked subset.
 
-Private diagnostics may identify a field path, source category, and actionable reason when known, but never expose configuration values, `!command` output, or raw underlying errors. These details are returned only to the invoking connection and are not broadcast in global notifications.
+Private diagnostics may identify the affected field or rule, source category, and owner guidance, but never expose configuration values, `!command` output, or raw underlying errors. Validation failures preserve the owner's `ConfigDiagnostic` in both private text representations. These details are returned only to the invoking connection; a reload rejection reports the same diagnostic once to all subscribers through existing global and private feedback.
 
 Save confirmation uses no client-supplied token. After a confirmable preview's full response has been flushed, the daemon sends the invoking connection a private reliable `command.confirmation_ready` notification with the preview request ID in `params.request_id`.
 

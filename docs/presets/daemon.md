@@ -190,7 +190,7 @@ Each admitted action has one actual owner that publishes one value-free `activit
 Ordinary `command.execute` actions without a JSON-RPC `id` still run as notifications, with no direct reply or result lookup. Caller-bound commands such as `/config` require an ID-bearing request; an ID-less caller-bound execution is ignored without editor effects. Read and control methods have no operation ID or activity event.
 
 
-For covered admitted actions (session create/close/delete/model mutation and config reload/editor mutation), the outer owner also makes one safe global `operation.message` attempt, independent of `activity.completed`, the direct result, and business/state events.
+For covered admitted actions (session create/close/delete/model mutation and config reload/editor mutation), the outer owner also makes one safe global `operation.message` attempt, independent of `activity.completed`, the direct result, and business/state events. A failed config reload or editor validation carries the same actionable owner `ConfigDiagnostic` once to all subscribers.
 
 The summary reports an outcome, not state; only actual owner-published events such as `session.created` or Core `config.*` events establish those facts.
 
@@ -702,7 +702,7 @@ Secrets, provider headers, opaque subtrees, and unproven rows are withheld; prom
 
 Its source-participation hint is generic (`none`, `present`, or `unknown`) with no source name, path, environment variable name, or value.
 
-A confirmable save preview lists every staged path and identifies the masked subset. Private diagnostics may include the canonical field path, affected source category, and actionable reason when known, but never configuration values, `!command` output, or raw underlying errors.
+A confirmable save preview lists every staged path and identifies the masked subset. Private diagnostics may identify the affected field or rule, source category, and owner guidance, but never configuration values, `!command` output, or raw underlying errors. Validation failures preserve the owner's `ConfigDiagnostic` in both private text representations.
 
 If `rcode-config-command` is present without the Loader, it can show only owner-attested built-in defaults; status, editing, saving, and reload are unavailable. There is no raw-snapshot fallback.
 
@@ -753,7 +753,7 @@ Confirmation is bound to the same connection and canonical command, and can be c
 
 Failed preview delivery does not arm a confirmation; failed readiness delivery closes the connection and revokes pending confirmation state.
 
-Private preview, status, and diagnostic details are never forwarded through global notifications; global operation messages remain separate safe summaries.
+Private preview and status details are never forwarded through global notifications. Global operation messages remain separate, and a reload rejection reports the same actionable owner `ConfigDiagnostic` once to all subscribers through `operation.message.content` and private errors.
 
 The Loader's `config.extension.conflict` and `config.extension.restart_rejected` extension warnings are global `operation.message` notifications; clients must subscribe explicitly to the global notification scope before publication, and warnings are not replayed to later connections.
 
@@ -1042,7 +1042,7 @@ A direct result, command output, error, receipt, or another event never fabricat
 | `frontend.presentation` | Exactly `{ session_id, presentation: { target: "message" \| "popup", template, quote_blocks? }, content }`; `quote_blocks` defaults to false and is omitted when false. Session-scoped only; `content` is the plain-text fallback from the presentation. |
 | `activity.completed` | `{ operation_id, kind, status }`; status is `succeeded`, `no_op`, `partial`, `failed`, or `cancelled`. `session_id` is never exposed. |
 | `config.reloaded` | The unchanged Core `ConfigReloadedEvent` payload; global selector only. |
-| `config.reload.failed` | The unchanged value-free Core `ConfigReloadFailedEvent` payload; global selector only. |
+| `config.reload.failed` | The unchanged Core `ConfigReloadFailedEvent` payload; `reason` is the safe `Display` string of the actionable `ConfigDiagnostic`, never raw values; global selector only. |
 | `config.restart_required` | The unchanged value-free Core `ConfigRestartRequiredEvent` payload; global selector only. |
 | `models.updated` | Exactly `{ provider_id, generation, count }` from a committed catalog snapshot; global selector only. It is a wake-up hint and contains no model rows. |
 | `operation.message` | Exactly `{ operation_id?, source_id, kind, status, content }`; global selector only. `kind` is required; see [operation-message kinds](/configuration/frontend#operation-message-notifications). |

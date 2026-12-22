@@ -4,7 +4,8 @@
 //! are read independently from the parent `[frontend]` table.
 
 use rcode_core::{
-    ConfigResolutionContext, ConfigValueError, PathExpansion, PathResolver,
+    ConfigDiagnostic, ConfigResolutionContext, ConfigValueError, ConfigValueErrorKind,
+    PathExpansion, PathResolver,
 };
 use rcode_protocol::{
     status_template_from_raw, DEFAULT_BOTTOM_STATUS_TEMPLATE, DEFAULT_TOP_STATUS_TEMPLATE,
@@ -17,6 +18,10 @@ use std::path::PathBuf;
 
 /// Parent configuration namespace containing CLI-owned settings under `frontend.cli`.
 pub(crate) const CONFIG_NAMESPACE: &str = "frontend";
+/// Static owner label for CLI-owned configuration fields.
+pub(crate) const CLI_OWNER: &str = "frontend_cli";
+/// Static owner label for shared `[frontend]` template fields.
+pub(crate) const SHARED_OWNER: &str = "frontend_shared";
 
 pub(crate) const DEFAULT_PROMPT: &str = "rcode> ";
 const DEFAULT_LOCAL_STATE_DIR: &str = "~/.rcode/local";
@@ -96,19 +101,116 @@ pub(crate) enum ConfigReadError {
     Section(&'static str),
     /// A shared template field had the wrong shape.
     Field(&'static str),
+    /// A CLI-owned field had the wrong JSON type.
+    CliField(&'static str),
     /// A present raw field failed the declared resolver.
     Value(ConfigValueError),
     /// The resolved merged configuration failed owner validation.
-    Validation(String),
+    Validation(ConfigDiagnostic),
+}
+
+impl ConfigReadError {
+    /// Projects this failure into a value-free actionable owner diagnostic (`CTR-API-05`).
+    pub(crate) fn into_diagnostic(self) -> ConfigDiagnostic {
+        match self {
+            Self::Section("frontend") => ConfigDiagnostic::new(
+                SHARED_OWNER,
+                "frontend",
+                "invalid_section",
+                "configure [frontend] as a table",
+            ),
+            Self::Section(path) => ConfigDiagnostic::new(
+                CLI_OWNER,
+                path,
+                "invalid_section",
+                "configure [frontend.cli] as a table with valid field types",
+            ),
+            Self::Field(path) => ConfigDiagnostic::new(
+                SHARED_OWNER,
+                path,
+                "invalid_type",
+                shared_template_guidance(path),
+            ),
+            Self::CliField(path) => ConfigDiagnostic::new(
+                CLI_OWNER,
+                path,
+                "invalid_type",
+                cli_field_guidance(path),
+            ),
+            Self::Value(error) => ConfigDiagnostic::new(
+                CLI_OWNER,
+                error.field(),
+                error.kind().code(),
+                path_value_guidance(error.kind()),
+            ),
+            Self::Validation(diagnostic) => diagnostic,
+        }
+    }
+}
+
+fn shared_template_guidance(path: &'static str) -> &'static str {
+    match path {
+        "frontend.top_status_bar" | "frontend.status_bar" => {
+            "use an array of status template strings"
+        }
+        "frontend.turn_footer" => "use an array of turn footer template strings",
+        _ => "use an array of template strings",
+    }
+}
+
+fn cli_field_guidance(path: &'static str) -> &'static str {
+    match path {
+        "frontend.cli.prompt" | "frontend.cli.divider_color" => "use a string",
+        "frontend.cli.history_file" => "use a string path or null",
+        "frontend.cli.local_state_dir" => "use a string directory path",
+        "frontend.cli.enable_syntax_highlighting"
+        | "frontend.cli.enable_mouse_scroll"
+        | "frontend.cli.show_subagent_tree"
+        | "frontend.cli.show_tool_output"
+        | "frontend.cli.show_thinking" => "use true or false",
+        "frontend.cli.hidden_notifications" => "use an array of strings",
+        "frontend.cli.notification_grouping" => {
+            "use one of global, normal, all, or none"
+        }
+        "frontend.cli.keybindings" => "configure keybindings as a table of key chords",
+        "frontend.cli.keybindings.submit"
+        | "frontend.cli.keybindings.newline"
+        | "frontend.cli.keybindings.clear_input"
+        | "frontend.cli.keybindings.cancel_turn"
+        | "frontend.cli.keybindings.pop_injection"
+        | "frontend.cli.keybindings.next_session"
+        | "frontend.cli.keybindings.scroll_up"
+        | "frontend.cli.keybindings.scroll_down"
+        | "frontend.cli.keybindings.quit" => "use a string key chord",
+        _ => "use a value of the expected type",
+    }
+}
+
+fn path_value_guidance(kind: ConfigValueErrorKind) -> &'static str {
+    match kind {
+        ConfigValueErrorKind::InvalidType => "use a string path",
+        ConfigValueErrorKind::InvalidSyntax => "use a supported path spelling",
+        ConfigValueErrorKind::UnsupportedUnit => "use a supported unit for this field",
+        ConfigValueErrorKind::InvalidValue => "use a non-empty path",
+        ConfigValueErrorKind::MissingHome => {
+            "cannot expand '~' without a home directory; use an absolute or relative path"
+        }
+        ConfigValueErrorKind::Overflow => "use a path within the supported length",
+        ConfigValueErrorKind::InexactConversion => {
+            "use a value that converts exactly to the field unit"
+        }
+    }
 }
 
 impl fmt::Display for ConfigReadError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Section(path) => write!(formatter, "invalid '{path}' configuration section"),
-            Self::Field(path) => write!(formatter, "invalid '{path}' configuration value"),
+            Self::Field(path) | Self::CliField(path) => {
+                write!(formatter, "invalid '{path}' configuration value")
+            }
             Self::Value(error) => write!(formatter, "{error}"),
-            Self::Validation(reason) => write!(formatter, "{reason}"),
+            Self::Validation(diagnostic) => write!(formatter, "{diagnostic}"),
         }
     }
 }
@@ -147,8 +249,11 @@ pub(crate) fn read_section(
         Some(section) if !section.is_object() => {
             return Err(ConfigReadError::Section("frontend.cli"));
         }
-        Some(section) => CliConfig::deserialize(section)
-            .map_err(|_| ConfigReadError::Section("frontend.cli"))?,
+        Some(section) => {
+            validate_cli_field_types(section)?;
+            CliConfig::deserialize(section)
+                .map_err(|_| ConfigReadError::Section("frontend.cli"))?
+        }
         None => CliConfig::default(),
     };
     let mut config = ResolvedFrontendConfig {
@@ -170,6 +275,79 @@ pub(crate) fn read_section(
     config.cli.local_state_dir = resolve_local_state_dir_value(local_state_dir, context)?;
     config.cli.validate().map_err(ConfigReadError::Validation)?;
     Ok(config)
+}
+
+fn validate_cli_field_types(section: &Value) -> Result<(), ConfigReadError> {
+    let Some(object) = section.as_object() else {
+        return Err(ConfigReadError::Section("frontend.cli"));
+    };
+    for (key, field) in [
+        ("prompt", "frontend.cli.prompt"),
+        ("divider_color", "frontend.cli.divider_color"),
+        ("local_state_dir", "frontend.cli.local_state_dir"),
+    ] {
+        match object.get(key) {
+            None | Some(Value::String(_)) => {}
+            Some(_) => return Err(ConfigReadError::CliField(field)),
+        }
+    }
+    match object.get("history_file") {
+        None | Some(Value::String(_)) | Some(Value::Null) => {}
+        Some(_) => return Err(ConfigReadError::CliField("frontend.cli.history_file")),
+    }
+    for (key, field) in [
+        ("enable_syntax_highlighting", "frontend.cli.enable_syntax_highlighting"),
+        ("enable_mouse_scroll", "frontend.cli.enable_mouse_scroll"),
+        ("show_subagent_tree", "frontend.cli.show_subagent_tree"),
+        ("show_tool_output", "frontend.cli.show_tool_output"),
+        ("show_thinking", "frontend.cli.show_thinking"),
+    ] {
+        match object.get(key) {
+            None | Some(Value::Bool(_)) => {}
+            Some(_) => return Err(ConfigReadError::CliField(field)),
+        }
+    }
+    match object.get("hidden_notifications") {
+        None => {}
+        Some(Value::Array(entries)) if entries.iter().all(Value::is_string) => {}
+        Some(_) => {
+            return Err(ConfigReadError::CliField(
+                "frontend.cli.hidden_notifications",
+            ))
+        }
+    }
+    match object.get("notification_grouping") {
+        None | Some(Value::String(_)) => {}
+        Some(_) => {
+            return Err(ConfigReadError::CliField(
+                "frontend.cli.notification_grouping",
+            ))
+        }
+    }
+    #[cfg(feature = "tui")]
+    match object.get("keybindings") {
+        None => {}
+        Some(Value::Object(keybindings)) => {
+            for (key, field) in [
+                ("submit", "frontend.cli.keybindings.submit"),
+                ("newline", "frontend.cli.keybindings.newline"),
+                ("clear_input", "frontend.cli.keybindings.clear_input"),
+                ("cancel_turn", "frontend.cli.keybindings.cancel_turn"),
+                ("pop_injection", "frontend.cli.keybindings.pop_injection"),
+                ("next_session", "frontend.cli.keybindings.next_session"),
+                ("scroll_up", "frontend.cli.keybindings.scroll_up"),
+                ("scroll_down", "frontend.cli.keybindings.scroll_down"),
+                ("quit", "frontend.cli.keybindings.quit"),
+            ] {
+                match keybindings.get(key) {
+                    None | Some(Value::String(_)) | Some(Value::Null) => {}
+                    Some(_) => return Err(ConfigReadError::CliField(field)),
+                }
+            }
+        }
+        Some(_) => return Err(ConfigReadError::CliField("frontend.cli.keybindings")),
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -356,31 +534,45 @@ impl CliConfig {
     }
 
     /// Validates a merged configuration section before it may become active (`CLI-API-02`).
-    pub(crate) fn validate(&self) -> Result<(), String> {
+    pub(crate) fn validate(&self) -> Result<(), ConfigDiagnostic> {
         if let Some(path) = &self.history_file {
             if path.as_os_str().is_empty() {
-                return Err("frontend.cli.history_file must not be empty".to_string());
+                return Err(ConfigDiagnostic::new(
+                    CLI_OWNER,
+                    HISTORY_FILE_FIELD,
+                    "empty_path",
+                    "set history_file to a non-empty path or remove it to disable history",
+                ));
             }
         }
         if self.local_state_dir.as_os_str().is_empty() {
-            return Err("frontend.cli.local_state_dir must not be empty".to_string());
+            return Err(ConfigDiagnostic::new(
+                CLI_OWNER,
+                LOCAL_STATE_DIR_FIELD,
+                "empty_path",
+                "set local_state_dir to a non-empty directory path",
+            ));
         }
         if self
             .hidden_notifications
             .iter()
             .any(|pattern| !Self::valid_hidden_notification_pattern(pattern))
         {
-            return Err(
-                "frontend.cli.hidden_notifications entries must be non-empty exact kinds or use one trailing '*'"
-                    .to_string(),
-            );
+            return Err(ConfigDiagnostic::new(
+                CLI_OWNER,
+                "frontend.cli.hidden_notifications",
+                "invalid_filter",
+                "use non-empty exact notification kinds or a single trailing '*' prefix",
+            ));
         }
 
         if parse_tui_color(&self.divider_color).is_none() {
-            return Err(
-                "frontend.cli.divider_color must be a supported named color or #RRGGBB"
-                    .to_string(),
-            );
+            return Err(ConfigDiagnostic::new(
+                CLI_OWNER,
+                "frontend.cli.divider_color",
+                "invalid_color",
+                "use a supported named color or #RRGGBB",
+            ));
         }
         #[cfg(feature = "tui")]
         self.keybindings.validate()?;
@@ -466,7 +658,7 @@ impl Default for TuiKeybindings {
 
 #[cfg(feature = "tui")]
 impl TuiKeybindings {
-    pub(crate) fn validate(&self) -> Result<(), String> {
+    pub(crate) fn validate(&self) -> Result<(), ConfigDiagnostic> {
         crate::keys::validate(self)
     }
 }
@@ -581,10 +773,17 @@ mod tests {
                 Some("/home/user"),
             )
             .expect_err("invalid filter rejects");
-            assert!(matches!(error, ConfigReadError::Validation(_)));
+            let ConfigReadError::Validation(diagnostic) = error else {
+                panic!("invalid filter must be an owner validation diagnostic");
+            };
             assert_eq!(
-                error.to_string(),
-                "frontend.cli.hidden_notifications entries must be non-empty exact kinds or use one trailing '*'"
+                diagnostic,
+                ConfigDiagnostic::new(
+                    CLI_OWNER,
+                    "frontend.cli.hidden_notifications",
+                    "invalid_filter",
+                    "use non-empty exact notification kinds or a single trailing '*' prefix",
+                )
             );
         }
     }
@@ -803,7 +1002,17 @@ mod tests {
     fn empty_resolved_history_path_is_still_rejected() {
         let error = read(json!({ "history_file": "" }), Some("/home"))
             .expect_err("empty path rejects");
-        assert!(matches!(error, ConfigReadError::Validation(_)));
+        assert!(matches!(
+            error,
+            ConfigReadError::Validation(diagnostic)
+                if diagnostic
+                    == ConfigDiagnostic::new(
+                        CLI_OWNER,
+                        HISTORY_FILE_FIELD,
+                        "empty_path",
+                        "set history_file to a non-empty path or remove it to disable history",
+                    )
+        ));
     }
 
     #[cfg(feature = "tui")]
@@ -826,14 +1035,15 @@ mod tests {
     fn malformed_sections_are_value_free() {
         let error = read(json!({ "history_file": 7 }), Some("/home"))
             .expect_err("wrong type rejects");
-        assert!(matches!(
-            error,
-            ConfigReadError::Section("frontend.cli")
-        ));
         assert_eq!(
             error.to_string(),
-            "invalid 'frontend.cli' configuration section"
+            "invalid 'frontend.cli.history_file' configuration value"
         );
+        let diagnostic = error.into_diagnostic();
+        assert_eq!(diagnostic.owner(), CLI_OWNER);
+        assert_eq!(diagnostic.field(), "frontend.cli.history_file");
+        assert_eq!(diagnostic.code(), "invalid_type");
+        assert_eq!(diagnostic.guidance(), "use a string path or null");
 
         let error = read_frontend(json!(false), Some("/home"))
             .expect_err("malformed frontend parent rejects");

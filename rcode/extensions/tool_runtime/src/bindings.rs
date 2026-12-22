@@ -9,8 +9,8 @@ use rcode_config_contract::{
     SectionNull, UnknownFields, CONFIG_CONTRACT_PRESENTATION,
 };
 use rcode_core::{
-    ConfigDocument, ConfigResolutionContext, ConfigSnapshot, CoreError, CoreResult, HookOutcome,
-    Scope,
+    ConfigDiagnostic, ConfigDocument, ConfigResolutionContext, ConfigSnapshot, CoreError,
+    CoreResult, HookOutcome, Scope,
 };
 use serde_json::Value;
 use std::path::PathBuf;
@@ -145,6 +145,7 @@ const ENABLE_CUSTOM_SUBAGENT_PRESENTATION: PresentationKey =
 pub(crate) struct OwnerBindings {
     registry: Arc<BindingRegistry>,
     registration: OwnerRegistration,
+    context: Arc<ConfigResolutionContext>,
 }
 
 impl OwnerBindings {
@@ -174,19 +175,80 @@ impl OwnerBindings {
         })
     }
 
+    /// Resolves the raw candidate into typed configuration using the same field parsers as
+    /// evaluation, reporting the first independently actionable field diagnostic.
+    pub(crate) fn diagnose(
+        &self,
+        snapshot: &ConfigSnapshot,
+    ) -> Result<ToolRuntimeConfig, ConfigDiagnostic> {
+        check_section_shape_diagnostic(snapshot)?;
+        let Some(section) = snapshot.raw_section(NAMESPACE) else {
+            return Ok(ToolRuntimeConfig::default());
+        };
+        let object = section
+            .as_object()
+            .ok_or_else(section_type_diagnostic)?;
+        let context = self.context.as_ref();
+        let mut configuration = ToolRuntimeConfig::default();
+        if let Some(value) = object.get(WORKSPACE_ROOT_FIELD.name()) {
+            configuration.workspace_root =
+                resolve_workspace_root(value, context, WORKSPACE_ROOT_FIELD.name())?;
+        }
+        if let Some(value) = object.get(DEFAULT_TIMEOUT_MS_FIELD.name()) {
+            configuration.default_timeout_ms =
+                resolve_default_timeout_ms(value, context, DEFAULT_TIMEOUT_MS_FIELD.name())?;
+        }
+        if let Some(value) = object.get(BGTASK_AUTO_AFTER_MS_FIELD.name()) {
+            configuration.bgtask_auto_after_ms =
+                resolve_bgtask_auto_after_ms(value, context, BGTASK_AUTO_AFTER_MS_FIELD.name())?;
+        }
+        if let Some(value) = object.get(BGTASK_WAKE_DELAY_MS_FIELD.name()) {
+            configuration.bgtask_wake_delay_ms =
+                resolve_bgtask_wake_delay_ms(value, context, BGTASK_WAKE_DELAY_MS_FIELD.name())?;
+        }
+        if let Some(value) = object.get(MAX_OUTPUT_BYTES_FIELD.name()) {
+            configuration.max_output_bytes =
+                resolve_max_output_bytes(value, context, MAX_OUTPUT_BYTES_FIELD.name())?;
+        }
+        if let Some(value) = object.get(ALLOWED_COMMANDS_FIELD.name()) {
+            configuration.allowed_commands =
+                parse_allowed_commands(value, context, ALLOWED_COMMANDS_FIELD.name())?;
+        }
+        if let Some(value) = object.get(MAX_PARALLEL_CALLS_FIELD.name()) {
+            configuration.max_parallel_calls =
+                parse_usize(value, context, MAX_PARALLEL_CALLS_FIELD.name())?;
+        }
+        if let Some(value) = object.get(ENABLE_BUILTIN_FS_FIELD.name()) {
+            configuration.enable_builtin_fs =
+                parse_bool(value, context, ENABLE_BUILTIN_FS_FIELD.name())?;
+        }
+        if let Some(value) = object.get(ENABLE_BUILTIN_COMMAND_FIELD.name()) {
+            configuration.enable_builtin_command =
+                parse_bool(value, context, ENABLE_BUILTIN_COMMAND_FIELD.name())?;
+        }
+        if let Some(value) = object.get(ENABLE_BUILTIN_SUBAGENT_TOOL_FIELD.name()) {
+            configuration.enable_builtin_subagent_tool = parse_bool(
+                value,
+                context,
+                ENABLE_BUILTIN_SUBAGENT_TOOL_FIELD.name(),
+            )?;
+        }
+        if let Some(value) = object.get(ENABLE_CUSTOM_SUBAGENT_FIELD.name()) {
+            configuration.enable_custom_subagent =
+                parse_bool(value, context, ENABLE_CUSTOM_SUBAGENT_FIELD.name())?;
+        }
+        Ok(configuration)
+    }
+
     pub(crate) fn evaluate_snapshot(
         &self,
         snapshot: Arc<ConfigSnapshot>,
     ) -> CoreResult<ToolRuntimeConfig> {
         let graph = self
             .verify()
-            .map_err(|error| CoreError::Config(graph_failure_reason(&error)))?;
+            .map_err(|error| CoreError::Config(error.diagnostic(NAMESPACE).to_string()))?;
         self.evaluate(&graph, snapshot)
     }
-}
-
-pub(crate) fn graph_failure_reason(error: &BindingGraphError) -> String {
-    format!("invalid tool_runtime configuration bindings: {error}")
 }
 
 pub(crate) fn register(
@@ -304,7 +366,11 @@ pub(crate) fn register(
         registration.clone(),
     )?;
 
-    Ok(OwnerBindings { registry, registration })
+    Ok(OwnerBindings {
+        registry,
+        registration,
+        context: Arc::new(copy_context(context)),
+    })
 }
 
 fn declaration() -> OwnerDeclaration {
@@ -586,7 +652,7 @@ fn register_presentation_hook(
             Box::pin(async move {
                 registry
                     .verify()
-                    .map_err(|error| CoreError::Config(graph_failure_reason(&error)))?;
+                    .map_err(|error| CoreError::Config(error.diagnostic(NAMESPACE).to_string()))?;
                 batch.for_owner(&owner, |payload: &mut ConfigPresentationPayload| {
                     present(payload, &owner)
                 })?;
@@ -1008,14 +1074,16 @@ fn resolve_field<T: Clone + Send + Sync + 'static>(
     inputs: &DeclaredInputs<'_>,
     field: &FieldKey,
     default_fact: &FactKey<T>,
-    parse: fn(&Value, &ConfigResolutionContext) -> CoreResult<T>,
+    parse: fn(&Value, &ConfigResolutionContext, &'static str) -> Result<T, ConfigDiagnostic>,
 ) -> CoreResult<T> {
     let context = candidate.context();
     let value = candidate.with_raw_field(field, |document, path| {
         match raw_field(document, path)? {
             RawField::SectionAbsent => Ok(ResolvedField::SectionAbsent),
             RawField::Missing => Ok(ResolvedField::Missing),
-            RawField::Value(value) => parse(value, context).map(ResolvedField::Value),
+            RawField::Value(value) => parse(value, context, field.name())
+                .map(ResolvedField::Value)
+                .map_err(|diagnostic| CoreError::Config(diagnostic.to_string())),
         }
     })?;
     match value {
@@ -1026,18 +1094,52 @@ fn resolve_field<T: Clone + Send + Sync + 'static>(
     }
 }
 
-fn check_section_shape(snapshot: &ConfigSnapshot) -> CoreResult<()> {
+const WORKSPACE_ROOT_GUIDANCE: &str =
+    "use a path string; a leading '~' expands only when a home directory is configured";
+const DURATION_GUIDANCE: &str =
+    "use whole milliseconds or a duration string ending in 'ms', 's', 'm', 'h', or 'd'";
+const BYTE_SIZE_GUIDANCE: &str =
+    "use bytes or a byte-size string ending in 'B', 'KB', 'MB', 'GB', 'TB', 'KiB', 'MiB', 'GiB', or 'TiB'";
+
+fn section_type_diagnostic() -> ConfigDiagnostic {
+    ConfigDiagnostic::new(
+        NAMESPACE,
+        "",
+        "invalid_type",
+        "configure the tool_runtime section as a table",
+    )
+}
+
+fn unknown_field_diagnostic() -> ConfigDiagnostic {
+    ConfigDiagnostic::new(
+        NAMESPACE,
+        "",
+        "unknown_field",
+        "remove unknown keys from the tool_runtime section",
+    )
+}
+
+fn field_type_diagnostic(field: &'static str, guidance: &'static str) -> ConfigDiagnostic {
+    ConfigDiagnostic::new(NAMESPACE, field, "invalid_type", guidance)
+}
+
+fn check_section_shape_diagnostic(snapshot: &ConfigSnapshot) -> Result<(), ConfigDiagnostic> {
     let Some(section) = snapshot.raw_section(NAMESPACE) else {
         return Ok(());
     };
-    let object = section.as_object().ok_or_else(invalid_section)?;
+    let object = section.as_object().ok_or_else(section_type_diagnostic)?;
     if object
         .keys()
         .any(|key| !DECLARED_FIELDS.iter().any(|field| (*field).name() == key.as_str()))
     {
-        return Err(invalid_section());
+        return Err(unknown_field_diagnostic());
     }
     Ok(())
+}
+
+fn check_section_shape(snapshot: &ConfigSnapshot) -> CoreResult<()> {
+    check_section_shape_diagnostic(snapshot)
+        .map_err(|diagnostic| CoreError::Config(diagnostic.to_string()))
 }
 
 fn raw_field<'a>(document: &'a ConfigDocument, path: &FieldPath) -> CoreResult<RawField<'a>> {
@@ -1063,75 +1165,96 @@ fn raw_field<'a>(document: &'a ConfigDocument, path: &FieldPath) -> CoreResult<R
 fn resolve_workspace_root(
     value: &Value,
     context: &ConfigResolutionContext,
-) -> CoreResult<PathBuf> {
-    config::resolve_workspace_root(value, context)
-        .map_err(|error| CoreError::Config(error.to_string()))
+    field: &'static str,
+) -> Result<PathBuf, ConfigDiagnostic> {
+    config::resolve_workspace_root(value, context).map_err(|error| {
+        ConfigDiagnostic::new(
+            NAMESPACE,
+            field,
+            error.kind().code(),
+            WORKSPACE_ROOT_GUIDANCE,
+        )
+    })
 }
 
 fn resolve_default_timeout_ms(
     value: &Value,
-    context: &ConfigResolutionContext,
-) -> CoreResult<u64> {
-    let _ = context;
-    config::resolve_default_timeout_ms(value)
-        .map_err(|error| CoreError::Config(error.to_string()))
+    _context: &ConfigResolutionContext,
+    field: &'static str,
+) -> Result<u64, ConfigDiagnostic> {
+    config::resolve_default_timeout_ms(value).map_err(|error| {
+        ConfigDiagnostic::new(NAMESPACE, field, error.kind().code(), DURATION_GUIDANCE)
+    })
 }
 
 fn resolve_bgtask_auto_after_ms(
     value: &Value,
-    context: &ConfigResolutionContext,
-) -> CoreResult<u64> {
-    let _ = context;
-    config::resolve_bgtask_auto_after_ms(value)
-        .map_err(|error| CoreError::Config(error.to_string()))
+    _context: &ConfigResolutionContext,
+    field: &'static str,
+) -> Result<u64, ConfigDiagnostic> {
+    config::resolve_bgtask_auto_after_ms(value).map_err(|error| {
+        ConfigDiagnostic::new(NAMESPACE, field, error.kind().code(), DURATION_GUIDANCE)
+    })
 }
 
 fn resolve_bgtask_wake_delay_ms(
     value: &Value,
-    context: &ConfigResolutionContext,
-) -> CoreResult<u64> {
-    let _ = context;
-    config::resolve_bgtask_wake_delay_ms(value)
-        .map_err(|error| CoreError::Config(error.to_string()))
+    _context: &ConfigResolutionContext,
+    field: &'static str,
+) -> Result<u64, ConfigDiagnostic> {
+    config::resolve_bgtask_wake_delay_ms(value).map_err(|error| {
+        ConfigDiagnostic::new(NAMESPACE, field, error.kind().code(), DURATION_GUIDANCE)
+    })
 }
 
 fn resolve_max_output_bytes(
     value: &Value,
-    context: &ConfigResolutionContext,
-) -> CoreResult<usize> {
-    let _ = context;
-    config::resolve_max_output_bytes(value)
-        .map_err(|error| CoreError::Config(error.to_string()))
+    _context: &ConfigResolutionContext,
+    field: &'static str,
+) -> Result<usize, ConfigDiagnostic> {
+    config::resolve_max_output_bytes(value).map_err(|error| {
+        ConfigDiagnostic::new(NAMESPACE, field, error.kind().code(), BYTE_SIZE_GUIDANCE)
+    })
 }
 
 fn parse_allowed_commands(
     value: &Value,
-    context: &ConfigResolutionContext,
-) -> CoreResult<Vec<String>> {
-    let _ = context;
-    let values = value.as_array().ok_or_else(invalid_section)?;
+    _context: &ConfigResolutionContext,
+    field: &'static str,
+) -> Result<Vec<String>, ConfigDiagnostic> {
+    let values = value
+        .as_array()
+        .ok_or_else(|| field_type_diagnostic(field, "use an array of command strings"))?;
     values
         .iter()
         .map(|value| {
             value
                 .as_str()
                 .map(str::to_owned)
-                .ok_or_else(invalid_section)
+                .ok_or_else(|| field_type_diagnostic(field, "use an array of command strings"))
         })
         .collect()
 }
 
-fn parse_usize(value: &Value, context: &ConfigResolutionContext) -> CoreResult<usize> {
-    let _ = context;
+fn parse_usize(
+    value: &Value,
+    _context: &ConfigResolutionContext,
+    field: &'static str,
+) -> Result<usize, ConfigDiagnostic> {
     value
         .as_u64()
         .and_then(|value| usize::try_from(value).ok())
-        .ok_or_else(invalid_section)
+        .ok_or_else(|| field_type_diagnostic(field, "use a non-negative integer"))
 }
 
-fn parse_bool(value: &Value, context: &ConfigResolutionContext) -> CoreResult<bool> {
-    let _ = context;
-    value.as_bool().ok_or_else(invalid_section)
+fn parse_bool(
+    value: &Value,
+    _context: &ConfigResolutionContext,
+    field: &'static str,
+) -> Result<bool, ConfigDiagnostic> {
+    value
+        .as_bool()
+        .ok_or_else(|| field_type_diagnostic(field, "use true or false"))
 }
 
 fn invalid_section() -> CoreError {

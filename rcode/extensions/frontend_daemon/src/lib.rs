@@ -21,10 +21,11 @@ mod config_bindings;
 mod tests;
 
 use rcode_core::{
-    BoxFuture, ByteSizeResolver, CheckpointParticipation, ConfigDocument, ConfigPath,
-    ConfigReloadedEvent, ConfigResolutionContext, ConfigSnapshot, ConfigValidationPayload,
-    CoreError, CoreResult, DurationResolver, DurationUnit, EventReceiver, Extension, HookOutcome,
-    QuiescePhase, Scope, ScopeFilter, HOOK_CONFIG_VALIDATE, TOPIC_CONFIG_RELOADED,
+    BoxFuture, ByteSizeResolver, CheckpointParticipation, ConfigDiagnostic, ConfigDocument,
+    ConfigPath, ConfigReloadedEvent, ConfigResolutionContext, ConfigSnapshot,
+    ConfigValidationPayload, ConfigValueErrorKind, CoreError, CoreResult, DurationResolver,
+    DurationUnit, EventReceiver, Extension, HookOutcome, QuiescePhase, Scope, ScopeFilter,
+    HOOK_CONFIG_VALIDATE, TOPIC_CONFIG_RELOADED,
 };
 use rcode_protocol::{OperationIdIssuer, TurnId};
 use serde::{Deserialize, Serialize};
@@ -45,6 +46,23 @@ const DAEMON_CONFIG_SECTION: &str = "daemon";
 pub(crate) const EXTENSION_NAME: &str = "frontend_daemon";
 /// `source_frontend` recorded on every submitted turn (`DMN-API-03`).
 pub(crate) const SOURCE_FRONTEND: &str = "frontend_daemon";
+
+/// Static owner field labels used by value-free validation diagnostics (`CTR-API-05`).
+const FIELD_DAEMON: &str = "frontend.daemon";
+const FIELD_TRANSPORT: &str = "frontend.daemon.transport";
+const FIELD_TRANSPORT_TYPE: &str = "frontend.daemon.transport.type";
+const FIELD_TRANSPORT_PATH: &str = "frontend.daemon.transport.path";
+const FIELD_TRANSPORT_PORT: &str = "frontend.daemon.transport.port";
+const FIELD_MAX_CONNECTIONS: &str = "frontend.daemon.max_connections";
+const FIELD_MAX_FRAME_BYTES: &str = "frontend.daemon.max_frame_bytes";
+const FIELD_MAX_REQUESTS_PER_SECOND: &str = "frontend.daemon.max_requests_per_second";
+const FIELD_MAX_REQUEST_BURST: &str = "frontend.daemon.max_request_burst";
+const FIELD_SCHEDULES: &str = "frontend.daemon.schedules";
+const FIELD_SCHEDULE_ID: &str = "frontend.daemon.schedules[*].id";
+const FIELD_SCHEDULE_SESSION_ID: &str = "frontend.daemon.schedules[*].session_id";
+const FIELD_SCHEDULE_INTERVAL: &str = "frontend.daemon.schedules[*].interval_secs";
+const FIELD_SCHEDULE_PROMPT: &str = "frontend.daemon.schedules[*].prompt";
+const FIELD_SCHEDULE_ENABLED: &str = "frontend.daemon.schedules[*].enabled";
 
 /// Default cap on simultaneously accepted client connections.
 const DEFAULT_MAX_CONNECTIONS: usize = 64;
@@ -247,30 +265,40 @@ impl DaemonConfig {
     /// A schema-valid transport change is accepted; restart-required equivalence and pending
     /// reporting belong to the registered `"frontend_daemon.transport"` comparator
     /// (`DMN-API-04`, `CORE-API-07`).
-    fn validate(&self) -> Result<(), String> {
+    fn validate(&self) -> Result<(), ConfigDiagnostic> {
         if self.max_connections < 1 {
-            return Err(format!(
-                "invalid value for '{CONFIG_NAMESPACE}.max_connections': invalid_value (must be >= 1)"
+            return Err(config_diagnostic(
+                FIELD_MAX_CONNECTIONS,
+                "range",
+                "use an integer greater than zero",
             ));
         }
         if self.max_frame_bytes < 1024 {
-            return Err(format!(
-                "invalid value for '{CONFIG_NAMESPACE}.max_frame_bytes': invalid_value (must be >= 1024)"
+            return Err(config_diagnostic(
+                FIELD_MAX_FRAME_BYTES,
+                "range",
+                "use a value of at least 1024 bytes",
             ));
         }
         if self.max_requests_per_second < 1 {
-            return Err(format!(
-                "invalid value for '{CONFIG_NAMESPACE}.max_requests_per_second': invalid_value (must be >= 1)"
+            return Err(config_diagnostic(
+                FIELD_MAX_REQUESTS_PER_SECOND,
+                "range",
+                "use an integer greater than zero",
             ));
         }
         if self.max_request_burst < 1 {
-            return Err(format!(
-                "invalid value for '{CONFIG_NAMESPACE}.max_request_burst': invalid_value (must be >= 1)"
+            return Err(config_diagnostic(
+                FIELD_MAX_REQUEST_BURST,
+                "range",
+                "use an integer greater than zero",
             ));
         }
         if self.schedules.iter().any(|trigger| trigger.interval_secs < 1) {
-            return Err(format!(
-                "invalid value for '{CONFIG_NAMESPACE}.schedules[*].interval_secs': invalid_value (must be >= 1)"
+            return Err(config_diagnostic(
+                FIELD_SCHEDULE_INTERVAL,
+                "range",
+                "use a duration of at least one second",
             ));
         }
         Ok(())
@@ -305,49 +333,396 @@ fn transport_comparator(
     Ok(normalized_transport(active, path)? == normalized_transport(desired, path)?)
 }
 
-/// Resolves the owner-local byte-size field without changing the snapshot.
-fn resolve_max_frame_bytes(value: &Value) -> CoreResult<usize> {
-    Ok(ByteSizeResolver::new()
-        .resolve_usize(value, "frontend.daemon.max_frame_bytes")?)
-}
-/// Resolves every statically known schedule interval in an owner-local value.
-fn resolve_schedules(schedules: &mut Value) -> CoreResult<()> {
-    if let Some(schedules) = schedules.as_array_mut() {
-        let resolver = DurationResolver::new(DurationUnit::Seconds);
-        for trigger in schedules {
-            if let Some(value) = trigger.get_mut("interval_secs") {
-                let seconds = resolver.resolve(
-                    value,
-                    "frontend.daemon.schedules[*].interval_secs",
-                )?;
-                *value = Value::from(seconds);
-            }
-        }
-    }
-    Ok(())
+fn config_diagnostic(
+    field: &'static str,
+    code: &'static str,
+    guidance: &'static str,
+) -> ConfigDiagnostic {
+    ConfigDiagnostic::new(EXTENSION_NAME, field, code, guidance)
 }
 
-/// Resolves one typed transport, including the immutable Unix-path context.
-fn resolve_transport_value(
+fn byte_size_guidance(kind: ConfigValueErrorKind) -> &'static str {
+    match kind {
+        ConfigValueErrorKind::InvalidType | ConfigValueErrorKind::InvalidValue => {
+            "use a byte count integer or a strict size string such as 512KiB"
+        }
+        ConfigValueErrorKind::InvalidSyntax => {
+            "use a byte count integer or a strict size string such as 512KiB"
+        }
+        ConfigValueErrorKind::UnsupportedUnit => {
+            "use units B, KB, MB, GB, TB, KiB, MiB, GiB, or TiB"
+        }
+        ConfigValueErrorKind::MissingHome => {
+            "use a byte count integer or a strict size string such as 512KiB"
+        }
+        ConfigValueErrorKind::Overflow | ConfigValueErrorKind::InexactConversion => {
+            "use a byte size within the supported range"
+        }
+    }
+}
+
+fn duration_guidance(kind: ConfigValueErrorKind) -> &'static str {
+    match kind {
+        ConfigValueErrorKind::InvalidType
+        | ConfigValueErrorKind::InvalidValue
+        | ConfigValueErrorKind::MissingHome => {
+            "use a non-negative integer or a duration string such as 30s"
+        }
+        ConfigValueErrorKind::InvalidSyntax => {
+            "use a non-negative integer or a duration string such as 30s"
+        }
+        ConfigValueErrorKind::UnsupportedUnit => "use duration units ms, s, m, h, or d",
+        ConfigValueErrorKind::Overflow => "use a duration within the supported range",
+        ConfigValueErrorKind::InexactConversion => {
+            "use a duration that converts exactly to whole seconds"
+        }
+    }
+}
+
+fn path_guidance(kind: ConfigValueErrorKind) -> &'static str {
+    match kind {
+        ConfigValueErrorKind::InvalidType => "use a string socket path",
+        ConfigValueErrorKind::InvalidSyntax => "use a supported socket path spelling",
+        ConfigValueErrorKind::UnsupportedUnit => "use a string socket path",
+        ConfigValueErrorKind::InvalidValue => "use a non-empty socket path",
+        ConfigValueErrorKind::MissingHome => {
+            "cannot expand '~' without a home directory; use an absolute or relative path"
+        }
+        ConfigValueErrorKind::Overflow => "use a socket path within the supported length",
+        ConfigValueErrorKind::InexactConversion => "use a string socket path",
+    }
+}
+
+fn parse_bounded_u64(
+    value: &Value,
+    field: &'static str,
+    type_guidance: &'static str,
+    range_guidance: &'static str,
+) -> Result<u64, ConfigDiagnostic> {
+    match value.as_u64() {
+        Some(number) => Ok(number),
+        None if value.is_number() => Err(config_diagnostic(field, "range", range_guidance)),
+        None => Err(config_diagnostic(field, "invalid_type", type_guidance)),
+    }
+}
+
+fn parse_max_connections(value: &Value) -> Result<usize, ConfigDiagnostic> {
+    let number = parse_bounded_u64(
+        value,
+        FIELD_MAX_CONNECTIONS,
+        "use a non-negative integer",
+        "use an integer greater than zero within the supported range",
+    )?;
+    usize::try_from(number).map_err(|_| {
+        config_diagnostic(
+            FIELD_MAX_CONNECTIONS,
+            "range",
+            "use an integer greater than zero within the supported range",
+        )
+    })
+}
+
+fn parse_max_frame_bytes(value: &Value) -> Result<usize, ConfigDiagnostic> {
+    ByteSizeResolver::new()
+        .resolve_usize(value, FIELD_MAX_FRAME_BYTES)
+        .map_err(|error| {
+            config_diagnostic(error.field(), error.kind().code(), byte_size_guidance(error.kind()))
+        })
+}
+
+fn parse_bounded_u32(
+    value: &Value,
+    field: &'static str,
+) -> Result<u32, ConfigDiagnostic> {
+    let number = parse_bounded_u64(
+        value,
+        field,
+        "use a non-negative integer",
+        "use an integer greater than zero within the supported range",
+    )?;
+    u32::try_from(number).map_err(|_| {
+        config_diagnostic(
+            field,
+            "range",
+            "use an integer greater than zero within the supported range",
+        )
+    })
+}
+
+fn parse_max_requests_per_second(value: &Value) -> Result<u32, ConfigDiagnostic> {
+    parse_bounded_u32(value, FIELD_MAX_REQUESTS_PER_SECOND)
+}
+
+fn parse_max_request_burst(value: &Value) -> Result<u32, ConfigDiagnostic> {
+    parse_bounded_u32(value, FIELD_MAX_REQUEST_BURST)
+}
+
+fn parse_required_string(
+    object: &serde_json::Map<String, Value>,
+    key: &str,
+    field: &'static str,
+) -> Result<String, ConfigDiagnostic> {
+    match object.get(key) {
+        None => Err(config_diagnostic(
+            field,
+            "missing",
+            "set a value for this required field",
+        )),
+        Some(Value::String(value)) => Ok(value.clone()),
+        Some(_) => Err(config_diagnostic(
+            field,
+            "invalid_type",
+            "use a string",
+        )),
+    }
+}
+
+fn parse_required_bool(
+    object: &serde_json::Map<String, Value>,
+    key: &str,
+    field: &'static str,
+) -> Result<bool, ConfigDiagnostic> {
+    match object.get(key) {
+        None => Err(config_diagnostic(
+            field,
+            "missing",
+            "set a value for this required field",
+        )),
+        Some(Value::Bool(value)) => Ok(*value),
+        Some(_) => Err(config_diagnostic(
+            field,
+            "invalid_type",
+            "use true or false",
+        )),
+    }
+}
+
+fn parse_schedules(value: &Value) -> Result<Vec<ScheduledTrigger>, ConfigDiagnostic> {
+    let Some(entries) = value.as_array() else {
+        return Err(config_diagnostic(
+            FIELD_SCHEDULES,
+            "invalid_type",
+            "use an array of schedule tables",
+        ));
+    };
+    let resolver = DurationResolver::new(DurationUnit::Seconds);
+    let mut schedules = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let Some(object) = entry.as_object() else {
+            return Err(config_diagnostic(
+                FIELD_SCHEDULES,
+                "invalid_type",
+                "each schedule entry must be a table",
+            ));
+        };
+        let id = parse_required_string(object, "id", FIELD_SCHEDULE_ID)?;
+        let session_id =
+            parse_required_string(object, "session_id", FIELD_SCHEDULE_SESSION_ID)?;
+        let Some(interval) = object.get("interval_secs") else {
+            return Err(config_diagnostic(
+                FIELD_SCHEDULE_INTERVAL,
+                "missing",
+                "set interval_secs to a non-negative duration of at least one second",
+            ));
+        };
+        let interval_secs = resolver
+            .resolve(interval, FIELD_SCHEDULE_INTERVAL)
+            .map_err(|error| {
+                config_diagnostic(
+                    error.field(),
+                    error.kind().code(),
+                    duration_guidance(error.kind()),
+                )
+            })?;
+        let prompt = parse_required_string(object, "prompt", FIELD_SCHEDULE_PROMPT)?;
+        let enabled = parse_required_bool(object, "enabled", FIELD_SCHEDULE_ENABLED)?;
+        schedules.push(ScheduledTrigger {
+            id,
+            session_id,
+            interval_secs,
+            prompt,
+            enabled,
+        });
+    }
+    Ok(schedules)
+}
+
+#[cfg(unix)]
+const TRANSPORT_TYPE_GUIDANCE: &str =
+    "use stdio_ndjson, unix_socket, or tcp_loopback";
+#[cfg(not(unix))]
+const TRANSPORT_TYPE_GUIDANCE: &str = "use stdio_ndjson or tcp_loopback";
+
+/// Parses one typed transport, including the immutable Unix-path context.
+fn parse_transport_value(
     value: &Value,
     context: &ConfigResolutionContext,
-) -> CoreResult<DaemonTransport> {
-    validate_transport_spelling(value)?;
-    let transport = DaemonTransport::deserialize(value).map_err(|_| invalid_transport())?;
-    #[cfg(unix)]
-    if matches!(transport, DaemonTransport::UnixSocket { .. }) {
-        let path_value = value.get("path").ok_or_else(invalid_transport)?;
-        let path = PathResolver::new(PathExpansion::ExpandHome).resolve(
-            path_value,
-            "frontend.daemon.transport.path",
-            context,
-        )?;
-        validate_unix_socket_path(&path)?;
-        return Ok(DaemonTransport::UnixSocket { path });
-    }
+) -> Result<DaemonTransport, ConfigDiagnostic> {
     #[cfg(not(unix))]
     let _ = context;
-    Ok(transport)
+    let Some(object) = value.as_object() else {
+        return Err(config_diagnostic(
+            FIELD_TRANSPORT,
+            "invalid_type",
+            "configure a transport table such as { type = \"tcp_loopback\", port = 7878 }",
+        ));
+    };
+    let Some(kind) = object.get("type") else {
+        return Err(config_diagnostic(
+            FIELD_TRANSPORT_TYPE,
+            "missing",
+            "set type to a supported transport type",
+        ));
+    };
+    let Some(kind) = kind.as_str() else {
+        return Err(config_diagnostic(
+            FIELD_TRANSPORT_TYPE,
+            "invalid_type",
+            TRANSPORT_TYPE_GUIDANCE,
+        ));
+    };
+    match kind {
+        "stdio_ndjson" => Ok(DaemonTransport::StdioNdjson),
+        "tcp_loopback" => {
+            let Some(port) = object.get("port") else {
+                return Err(config_diagnostic(
+                    FIELD_TRANSPORT_PORT,
+                    "missing",
+                    "set port to an integer between 0 and 65535",
+                ));
+            };
+            let number = parse_bounded_u64(
+                port,
+                FIELD_TRANSPORT_PORT,
+                "use an integer between 0 and 65535",
+                "use an integer between 0 and 65535",
+            )?;
+            let port = u16::try_from(number).map_err(|_| {
+                config_diagnostic(
+                    FIELD_TRANSPORT_PORT,
+                    "range",
+                    "use an integer between 0 and 65535",
+                )
+            })?;
+            Ok(DaemonTransport::TcpLoopback { port })
+        }
+        #[cfg(unix)]
+        "unix_socket" => {
+            let Some(path_value) = object.get("path") else {
+                return Err(config_diagnostic(
+                    FIELD_TRANSPORT_PATH,
+                    "missing",
+                    "set path to a string socket path",
+                ));
+            };
+            let Some(raw_path) = path_value.as_str() else {
+                return Err(config_diagnostic(
+                    FIELD_TRANSPORT_PATH,
+                    "invalid_type",
+                    "use a string socket path",
+                ));
+            };
+            if !valid_unix_socket_path(std::path::Path::new(raw_path)) {
+                return Err(config_diagnostic(
+                    FIELD_TRANSPORT_PATH,
+                    "invalid_value",
+                    "use a socket path without a trailing separator or final '.' or '..'",
+                ));
+            }
+            let path = PathResolver::new(PathExpansion::ExpandHome)
+                .resolve(path_value, FIELD_TRANSPORT_PATH, context)
+                .map_err(|error| {
+                    config_diagnostic(
+                        error.field(),
+                        error.kind().code(),
+                        path_guidance(error.kind()),
+                    )
+                })?;
+            if !valid_unix_socket_path(&path) {
+                return Err(config_diagnostic(
+                    FIELD_TRANSPORT_PATH,
+                    "invalid_value",
+                    "use a socket path without a trailing separator or final '.' or '..'",
+                ));
+            }
+            Ok(DaemonTransport::UnixSocket { path })
+        }
+        _ => Err(config_diagnostic(
+            FIELD_TRANSPORT_TYPE,
+            "invalid_value",
+            TRANSPORT_TYPE_GUIDANCE,
+        )),
+    }
+}
+
+fn parse_daemon_section(
+    section: Option<&Value>,
+    context: &ConfigResolutionContext,
+) -> Result<DaemonConfig, ConfigDiagnostic> {
+    let Some(section) = section else {
+        return Ok(DaemonConfig::default());
+    };
+    let Some(object) = section.as_object() else {
+        return Err(config_diagnostic(
+            FIELD_DAEMON,
+            "invalid_type",
+            "configure [frontend.daemon] as a table",
+        ));
+    };
+    let defaults = DaemonConfig::default();
+    let transport = match object.get("transport") {
+        None => defaults.transport,
+        Some(value) => parse_transport_value(value, context)?,
+    };
+    let max_connections = match object.get("max_connections") {
+        None => defaults.max_connections,
+        Some(value) => parse_max_connections(value)?,
+    };
+    let max_frame_bytes = match object.get("max_frame_bytes") {
+        None => defaults.max_frame_bytes,
+        Some(value) => parse_max_frame_bytes(value)?,
+    };
+    let max_requests_per_second = match object.get("max_requests_per_second") {
+        None => defaults.max_requests_per_second,
+        Some(value) => parse_max_requests_per_second(value)?,
+    };
+    let max_request_burst = match object.get("max_request_burst") {
+        None => defaults.max_request_burst,
+        Some(value) => parse_max_request_burst(value)?,
+    };
+    let schedules = match object.get("schedules") {
+        None => defaults.schedules,
+        Some(value) => parse_schedules(value)?,
+    };
+    Ok(DaemonConfig {
+        transport,
+        max_connections,
+        max_frame_bytes,
+        max_requests_per_second,
+        max_request_burst,
+        schedules,
+    })
+}
+
+/// Parses a candidate `[frontend]` section for daemon validation (`DMN-API-02`).
+fn read_section(
+    frontend: Option<&Value>,
+    context: &ConfigResolutionContext,
+) -> Result<DaemonConfig, ConfigDiagnostic> {
+    let section = match frontend {
+        None => None,
+        Some(frontend) => {
+            let Some(object) = frontend.as_object() else {
+                return Err(config_diagnostic(
+                    FIELD_DAEMON,
+                    "invalid_type",
+                    "configure [frontend] and its daemon child as tables",
+                ));
+            };
+            object.get(DAEMON_CONFIG_SECTION)
+        }
+    };
+    parse_daemon_section(section, context)
 }
 
 fn invalid_transport() -> CoreError {
@@ -365,40 +740,25 @@ fn validate_transport_spelling(value: &Value) -> CoreResult<()> {
             .ok_or_else(|| CoreError::Config(format!(
                 "invalid value for '{CONFIG_NAMESPACE}.transport.path': invalid_type"
             )))?;
-        validate_unix_socket_path(std::path::Path::new(raw_path))?;
+        if !valid_unix_socket_path(std::path::Path::new(raw_path)) {
+            return Err(CoreError::Config(format!(
+                "invalid value for '{CONFIG_NAMESPACE}.transport.path': invalid_value"
+            )));
+        }
     }
     Ok(())
 }
 
 #[cfg(unix)]
-fn validate_unix_socket_path(path: &std::path::Path) -> CoreResult<()> {
+fn valid_unix_socket_path(path: &std::path::Path) -> bool {
     use std::os::unix::ffi::OsStrExt;
 
     let bytes = path.as_os_str().as_bytes();
     let final_component = bytes.rsplit(|byte| *byte == b'/').next().unwrap_or(bytes);
-    if bytes.is_empty()
+    !(bytes.is_empty()
         || bytes.last() == Some(&b'/')
         || final_component == b"."
-        || final_component == b".."
-    {
-        return Err(CoreError::Config(format!(
-            "invalid value for '{CONFIG_NAMESPACE}.transport.path': invalid_value"
-        )));
-    }
-    Ok(())
-}
-
-/// Resolves the owner-local unit fields in a local section copy.
-#[cfg(test)]
-fn resolve_numeric_fields(resolved: &mut ConfigDocument) -> CoreResult<()> {
-    if let Some(value) = resolved.get_mut("max_frame_bytes") {
-        let bytes = resolve_max_frame_bytes(value)?;
-        *value = Value::from(bytes as u64);
-    }
-    if let Some(schedules) = resolved.get_mut("schedules") {
-        resolve_schedules(schedules)?;
-    }
-    Ok(())
+        || final_component == b"..")
 }
 
 /// Normalizes one document's `[frontend.daemon].transport` under the declared serde schema.
@@ -439,34 +799,8 @@ fn normalized_transport(
 pub(crate) fn resolve_config(
     section: &Value,
     context: &ConfigResolutionContext,
-) -> CoreResult<DaemonConfig> {
-    let mut resolved = section.as_object().cloned().ok_or_else(|| {
-        CoreError::Config(format!("configuration section '{CONFIG_NAMESPACE}' must be an object"))
-    })?;
-    let defaults =
-        serde_json::to_value(DaemonConfig::default()).expect("daemon defaults serialize");
-    for (field, default) in defaults
-        .as_object()
-        .expect("daemon defaults serialize as an object")
-    {
-        resolved
-            .entry(field.clone())
-            .or_insert_with(|| default.clone());
-    }
-    resolve_numeric_fields(&mut resolved)?;
-    let transport = resolved
-        .get("transport")
-        .map(|value| resolve_transport_value(value, context))
-        .transpose()?;
-    let config = serde_json::from_value(Value::Object(resolved)).map_err(|error| {
-        CoreError::Config(format!(
-            "invalid configuration section '{CONFIG_NAMESPACE}': {error}"
-        ))
-    })?;
-    Ok(match transport {
-        Some(transport) => DaemonConfig { transport, ..config },
-        None => config,
-    })
+) -> Result<DaemonConfig, ConfigDiagnostic> {
+    parse_daemon_section(Some(section), context)
 }
 
 /// Durable graceful-ingress latch and admitted-work accounting for checkpoint preparation
@@ -802,10 +1136,16 @@ impl Extension for FrontendDaemonExtension {
         self.inner.set_config_bindings(bindings.clone());
         let reload_rx = scope.event_bus().subscribe(&TOPIC_CONFIG_RELOADED, ScopeFilter::All)?;
         let hook_bindings = bindings.clone();
+        let hook_context = Arc::clone(&context);
         scope
             .hooks()
             .register(&HOOK_CONFIG_VALIDATE, 0, move |scope, payload| {
-                validate_daemon_reload(hook_bindings.clone(), scope, payload)
+                validate_daemon_reload(
+                    hook_bindings.clone(),
+                    hook_context.clone(),
+                    scope,
+                    payload,
+                )
             })?;
         config_bindings::register_presentation_hook(scope, bindings.presentation_owner())?;
         scope.config_store().declare_restart_required_with_comparator(
@@ -850,11 +1190,15 @@ impl Extension for FrontendDaemonExtension {
             .verify()
             .map_err(|error| CoreError::Config(error.to_string()))?;
         let config = Arc::new(bindings.evaluate(&graph, scope.config())?);
-        config.validate().map_err(CoreError::Config)?;
+        config
+            .validate()
+            .map_err(|diagnostic| CoreError::Config(diagnostic.to_string()))?;
         let (prepared, endpoint) = transport::PreparedListener::bind(&config.transport)?;
         match scope.config_store().admit(|snapshot| {
             let current = bindings.evaluate(&graph, Arc::new(snapshot.clone()))?;
-            current.validate().map_err(CoreError::Config)?;
+            current
+                .validate()
+                .map_err(|diagnostic| CoreError::Config(diagnostic.to_string()))?;
             self.inner.set_config(Arc::new(current));
             Ok(())
         }) {
@@ -972,6 +1316,7 @@ pub fn create_extension() -> CoreResult<Arc<dyn Extension>> {
 /// `config.validate` gatekeeper for the `[frontend.daemon]` section (`DMN-API-02`).
 fn validate_daemon_reload<'a>(
     bindings: config_bindings::DaemonConfigBindings,
+    context: Arc<ConfigResolutionContext>,
     _scope: &'a Scope,
     payload: &'a mut ConfigValidationPayload,
 ) -> BoxFuture<'a, CoreResult<HookOutcome>> {
@@ -979,21 +1324,43 @@ fn validate_daemon_reload<'a>(
         let graph = match bindings.verify() {
             Ok(graph) => graph,
             Err(error) => {
-                payload.rejection_reason = Some(error.to_string());
+                payload.rejection_reason = Some(error.diagnostic(EXTENSION_NAME));
+                return Ok(HookOutcome::ShortCircuit);
+            }
+        };
+        let parsed = match read_section(
+            payload.candidate.raw_section(FRONTEND_CONFIG_NAMESPACE),
+            context.as_ref(),
+        ) {
+            Ok(config) => config,
+            Err(diagnostic) => {
+                payload.rejection_reason = Some(diagnostic);
                 return Ok(HookOutcome::ShortCircuit);
             }
         };
         let candidate = match bindings.evaluate(&graph, Arc::clone(&payload.candidate)) {
-            Ok(candidate) => candidate,
-            Err(error) => {
-                payload.rejection_reason = Some(format!("{CONFIG_NAMESPACE}: {error}"));
+            Ok(candidate) if candidate == parsed => candidate,
+            Ok(_) => {
+                payload.rejection_reason = Some(config_diagnostic(
+                    "",
+                    "fact_mismatch",
+                    "daemon configuration facts do not match parsed values",
+                ));
+                return Ok(HookOutcome::ShortCircuit);
+            }
+            Err(_) => {
+                payload.rejection_reason = Some(config_diagnostic(
+                    "",
+                    "resolve_failed",
+                    "daemon configuration values could not be resolved",
+                ));
                 return Ok(HookOutcome::ShortCircuit);
             }
         };
         match candidate.validate() {
             Ok(()) => Ok(HookOutcome::Continue),
-            Err(reason) => {
-                payload.rejection_reason = Some(reason);
+            Err(diagnostic) => {
+                payload.rejection_reason = Some(diagnostic);
                 Ok(HookOutcome::ShortCircuit)
             }
         }

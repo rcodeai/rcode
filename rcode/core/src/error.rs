@@ -1,4 +1,5 @@
 //! Structured core error model shared by `rcode-protocol`, extensions, and presets (`CTR-ERR-01`).
+use crate::config::ConfigDiagnostic;
 /// Canonical result alias for every `rcode-core` API (`CTR-ERR-01`).
 pub type CoreResult<T> = Result<T, CoreError>;
 #[derive(Debug, thiserror::Error)]
@@ -29,7 +30,7 @@ pub enum CoreError {
     StateTypeMismatch { key: String, expected: &'static str },
     #[error("configuration error: {0}")] Config(String),
     #[error("configuration reload rejected: {reason}")]
-    ConfigReloadRejected { reason: String },
+    ConfigReloadRejected { reason: ConfigDiagnostic },
     #[error("config store startup is not frozen; hot reload is not ready")]
     ConfigStoreNotReady,
     #[error("config store startup is closed: {operation} is startup-only")]

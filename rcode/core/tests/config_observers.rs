@@ -5,7 +5,7 @@
 
 use async_trait::async_trait;
 use rcode_core::{
-    BoxFuture, CheckpointBackend, CheckpointParticipation, ConfigDocument, ConfigPath,
+    BoxFuture, CheckpointBackend, CheckpointParticipation, ConfigDiagnostic, ConfigDocument, ConfigPath,
     ConfigReloadFailedEvent, ConfigReloadStatus, ConfigReloadedEvent, ConfigRestartRequiredEvent,
     ConfigSourceAuthority, ConfigStore, ConfigValidationPayload, CoreError, CoreResult, Engine,
     EngineBuilder, EventReceiver, Extension, HookOutcome, InMemoryCheckpointBackend, Scope,
@@ -170,7 +170,12 @@ fn reject_validation(
        + Sync
        + 'static {
     move |_scope, payload| {
-        payload.rejection_reason = Some("rejected by test".to_string());
+        payload.rejection_reason = Some(ConfigDiagnostic::new(
+            "test",
+            "value",
+            "rejected",
+            "rejected by test",
+        ));
         Box::pin(async { Ok(HookOutcome::ShortCircuit) })
     }
 }
@@ -334,7 +339,10 @@ async fn observers_skip_silent_rejected_and_pending_only_transactions() {
 
     scope.hooks().register(&HOOK_CONFIG_VALIDATE, 0, reject_validation()).unwrap();
     match authority.propose_reload(&scope, document(json!({ "value": 3 }))).await {
-        Err(CoreError::ConfigReloadRejected { .. }) => {}
+        Err(CoreError::ConfigReloadRejected { reason }) => assert_eq!(
+            reason,
+            ConfigDiagnostic::new("test", "value", "rejected", "rejected by test")
+        ),
         other => panic!("expected ConfigReloadRejected, got {other:?}"),
     }
     assert_eq!(calls.load(Ordering::SeqCst), 1);

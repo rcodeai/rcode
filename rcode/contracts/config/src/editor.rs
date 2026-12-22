@@ -1,6 +1,6 @@
 //! CQC-API-03: Optional local configuration editor contract.
 use crate::{InputSyntax, PresentationKey, PresentationRow, ProtectedEntry};
-use rcode_core::{ConfigPath, ConfigReloadOutcome};
+use rcode_core::{ConfigDiagnostic, ConfigPath, ConfigReloadOutcome};
 use std::future::Future;
 use std::hash::{Hash, Hasher};
 use std::pin::Pin;
@@ -78,7 +78,7 @@ pub type EditorMutationFuture<'a, T> =
 pub enum EditorError {
     InvalidPath,
     InvalidInput,
-    ValidationRejected,
+    ValidationRejected(ConfigDiagnostic),
     SourceUnavailable,
     Conflict,
     InvalidConfirmation,

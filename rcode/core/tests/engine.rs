@@ -6,7 +6,7 @@
 
 use async_trait::async_trait;
 use rcode_core::{
-    BoxFuture, CheckpointBackend, CheckpointParticipation, ConfigDocument, ConfigPath,
+    BoxFuture, CheckpointBackend, CheckpointParticipation, ConfigDiagnostic, ConfigDocument, ConfigPath,
     ConfigReloadStatus, ConfigSourceAuthority, ConfigValidationPayload, CoreError, CoreResult,
     Engine, EngineBuilder, Extension, ExtensionRegistry, HookOutcome, InMemoryCheckpointBackend,
     Scope, StateKey, HOOK_CONFIG_VALIDATE,
@@ -363,12 +363,16 @@ fn observe_startup_validation<'a>(
     })
 }
 
+fn startup_rejection() -> ConfigDiagnostic {
+    ConfigDiagnostic::new("test_validator", "startup", "rejected", "startup rejected")
+}
+
 fn reject_startup_validation<'a>(
     _scope: &'a Scope,
     payload: &'a mut ConfigValidationPayload,
 ) -> BoxFuture<'a, CoreResult<HookOutcome>> {
     Box::pin(async move {
-        payload.rejection_reason = Some("startup rejected".to_string());
+        payload.rejection_reason = Some(startup_rejection());
         Ok(HookOutcome::ShortCircuit)
     })
 }
@@ -891,7 +895,7 @@ async fn startup_validation_rejection_rolls_back_every_extension() {
 
     let error = engine.init().await.unwrap_err();
     match error {
-        CoreError::ConfigReloadRejected { reason } => assert_eq!(reason, "startup rejected"),
+        CoreError::ConfigReloadRejected { reason } => assert_eq!(reason, startup_rejection()),
         other => panic!("expected ConfigReloadRejected, got {other}"),
     }
     assert_eq!(
@@ -1081,7 +1085,7 @@ async fn failed_startup_validation_leaves_registry_unfrozen() {
 
     let error = engine.init().await.unwrap_err();
     match error {
-        CoreError::ConfigReloadRejected { reason } => assert_eq!(reason, "startup rejected"),
+        CoreError::ConfigReloadRejected { reason } => assert_eq!(reason, startup_rejection()),
         other => panic!("expected ConfigReloadRejected, got {other}"),
     }
     let root = engine.root_scope();

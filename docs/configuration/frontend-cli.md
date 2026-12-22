@@ -500,14 +500,14 @@ The same selector and protected policy apply with or without the Loader, and wit
 
 Its source-participation hint is generic (`none`, `present`, or `unknown`) and contains no source name, path, environment variable name, or value; unknown provenance is reported as `unknown`, not `none`, and no reload hint is shown when none applies or provenance is unknown.
 
-A confirmable save preview lists every staged path and identifies the masked subset. Private diagnostics may identify the affected field path and source category, with actionable guidance when known, but never expose configuration values, `!command` output, or raw underlying errors.
+A confirmable save preview lists every staged path and identifies the masked subset. Private diagnostics may identify the affected field or rule, source category, and owner guidance, but never expose configuration values, `!command` output, or raw underlying errors. Validation failures preserve the owner's `ConfigDiagnostic` in both private text representations.
 
-These details stay in the local viewer and are not sent through global notifications, generic output hooks, or logs.
+These preview and status details stay in the local viewer and are not sent through global notifications, generic output hooks, or logs; a reload rejection separately carries the same actionable owner `ConfigDiagnostic` once to all subscribers.
 
 
-With no viewer open, value-free reload notices and short, fixed private receipts for `/config set`, `/config unset`, and `/config save` appear as local system rows in the active TUI chat view.
+With no viewer open, reload notices and short, fixed private receipts for `/config set`, `/config unset`, and `/config save` appear as local system rows in the active TUI chat view. A failed reload or validation includes the owner's actionable `ConfigDiagnostic` without raw values.
 
-Fixed syntax errors and safe failure or unavailable notices use the same rows. They contain no supplied names, values, paths, raw diagnostics, or capabilities.
+Fixed syntax errors and safe failure or unavailable notices use the same rows. They contain no supplied names, values, paths, raw underlying errors, or capabilities.
 
 These rows are visible only in the local TUI transcript, follow its per-session in-memory retention and manual-reading behavior, and remain available after switching away and back only while retained.
 

@@ -232,7 +232,7 @@ async fn reload(scope: &Scope, operation: Option<OperationContext>) -> CommandRe
         Ok(result) => {
             presentation::reload_submitted().with_operation_id(Some(result.operation_id))
         }
-        Err(_) => presentation::reload_failed().with_operation_id(Some(operation_id)),
+        Err(error) => presentation::reload_error(&error).with_operation_id(Some(operation_id)),
     }
 }
 

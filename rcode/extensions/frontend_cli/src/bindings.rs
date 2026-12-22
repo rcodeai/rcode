@@ -1,6 +1,6 @@
 use crate::config::{
     resolve_history_file_value, resolve_local_state_dir_value, CliConfig, NotificationGrouping,
-    ResolvedFrontendConfig, SharedFrontendTemplates,
+    ResolvedFrontendConfig, SharedFrontendTemplates, CLI_OWNER, SHARED_OWNER,
 };
 #[cfg(feature = "tui")]
 use crate::config::TuiKeybindings;
@@ -24,9 +24,6 @@ use rcode_protocol::{
 use serde_json::Value;
 use std::path::PathBuf;
 use std::sync::Arc;
-
-const CLI_OWNER: &str = "frontend_cli";
-const SHARED_OWNER: &str = "frontend_shared";
 
 const FIELD_TOP_STATUS: FieldKey = FieldKey::new("frontend.shared.top_status_bar");
 const FIELD_STATUS: FieldKey = FieldKey::new("frontend.shared.status_bar");

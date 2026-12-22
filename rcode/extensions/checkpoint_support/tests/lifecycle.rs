@@ -10,9 +10,9 @@ use rcode_checkpoint_support::{
 };
 use rcode_core::{
     BoxFuture, CheckpointBackend, CheckpointData, CheckpointParticipant, CheckpointParticipation,
-    ConfigDocument, ConfigStore, ConfigValidationPayload, CoreError, CoreResult, EngineBuilder,
-    Extension, HookOutcome, InMemoryCheckpointBackend, ParticipantSnapshot, PreparedRestore, Scope,
-    HOOK_CONFIG_VALIDATE, CHECKPOINT_FORMAT_VERSION,
+    ConfigDiagnostic, ConfigDocument, ConfigStore, ConfigValidationPayload, CoreError, CoreResult,
+    EngineBuilder, Extension, HookOutcome, InMemoryCheckpointBackend, ParticipantSnapshot,
+    PreparedRestore, Scope, HOOK_CONFIG_VALIDATE, CHECKPOINT_FORMAT_VERSION,
 };
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -248,7 +248,12 @@ fn reject_startup_validation<'a>(
     payload: &'a mut ConfigValidationPayload,
 ) -> BoxFuture<'a, CoreResult<HookOutcome>> {
     Box::pin(async move {
-        payload.rejection_reason = Some("startup rejected".to_string());
+        payload.rejection_reason = Some(ConfigDiagnostic::new(
+            "startup_validation_rejector",
+            "config",
+            "rejected",
+            "startup rejected for test",
+        ));
         Ok(HookOutcome::ShortCircuit)
     })
 }
@@ -535,9 +540,17 @@ async fn validation_failure_does_not_create_or_register_the_checkpoint_backend()
         Ok(()) => panic!("startup validation rejection must fail startup"),
         Err(error) => error,
     };
-    assert!(
-        matches!(&error, CoreError::ConfigReloadRejected { .. }),
-        "unexpected error: {error}"
+    let CoreError::ConfigReloadRejected { reason } = error else {
+        panic!("startup validation rejection must fail with ConfigReloadRejected");
+    };
+    assert_eq!(
+        reason,
+        ConfigDiagnostic::new(
+            "startup_validation_rejector",
+            "config",
+            "rejected",
+            "startup rejected for test",
+        )
     );
     assert!(
         !namespace_directory.exists(),

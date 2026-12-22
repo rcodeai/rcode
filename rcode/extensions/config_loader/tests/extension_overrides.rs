@@ -6,10 +6,10 @@ use rcode_config_contract::{
 };
 use rcode_config_loader::PresetDefaults;
 use rcode_core::{
-    CheckpointBackend, CheckpointParticipation, ConfigDocument, ConfigPath, ConfigReloadStatus,
-    ConfigReloader, ConfigValidationPayload, CoreError, CoreResult, Engine, EngineBuilder,
-    Extension, HookOutcome, InMemoryCheckpointBackend, Scope, ScopeFilter, SourceContext,
-    HOOK_CONFIG_VALIDATE,
+    CheckpointBackend, CheckpointParticipation, ConfigDiagnostic, ConfigDocument, ConfigPath,
+    ConfigReloadStatus, ConfigReloader, ConfigValidationPayload, CoreError, CoreResult, Engine,
+    EngineBuilder, Extension, HookOutcome, InMemoryCheckpointBackend, Scope, ScopeFilter,
+    SourceContext, HOOK_CONFIG_VALIDATE,
 };
 use rcode_protocol::{operation_message_kinds, topics, ActivityStatus, OperationSource};
 use serde_json::{json, Value};
@@ -291,8 +291,12 @@ impl Extension for RejectingValidator {
                         .and_then(Value::as_bool)
                         == Some(true);
                     if reject {
-                        payload.rejection_reason =
-                            Some("reload rejected by override integration validator".to_string());
+                        payload.rejection_reason = Some(ConfigDiagnostic::new(
+                            "override_test_validator",
+                            "reject",
+                            "rejected",
+                            "remove the rejected test setting",
+                        ));
                         Ok(HookOutcome::ShortCircuit)
                     } else {
                         Ok(HookOutcome::Continue)

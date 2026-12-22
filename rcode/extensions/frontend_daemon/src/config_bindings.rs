@@ -1,5 +1,6 @@
 use super::{
-    resolve_max_frame_bytes, resolve_schedules, resolve_transport_value, DaemonConfig,
+    parse_max_connections, parse_max_frame_bytes, parse_max_request_burst,
+    parse_max_requests_per_second, parse_schedules, parse_transport_value, DaemonConfig,
     DaemonTransport, ScheduledTrigger, CONFIG_NAMESPACE, FRONTEND_CONFIG_NAMESPACE,
     TRANSPORT_COMPARATOR_ID,
 };
@@ -13,9 +14,9 @@ use rcode_config_contract::{
     CONFIG_CONTRACT_PRESENTATION,
 };
 use rcode_core::{
-    ConfigDocument, ConfigResolutionContext, ConfigSnapshot, CoreError, CoreResult, Scope,
+    ConfigDiagnostic, ConfigDocument, ConfigResolutionContext, ConfigSnapshot, CoreError,
+    CoreResult, Scope,
 };
-use serde::Deserialize;
 use serde_json::Value;
 use std::sync::Arc;
 
@@ -474,6 +475,10 @@ fn with_raw_field<R>(
     })
 }
 
+fn diagnostic_error(diagnostic: ConfigDiagnostic) -> CoreError {
+    CoreError::Config(diagnostic.to_string())
+}
+
 fn invalid_field(field: FieldKey) -> CoreError {
     CoreError::Config(format!(
         "invalid value for '{CONFIG_NAMESPACE}.{}': invalid_value",
@@ -503,7 +508,9 @@ fn final_transport(
     with_raw_field(candidate, &TRANSPORT_FIELD, |field| match field {
         RawField::SectionAbsent | RawField::Missing => Ok((*default).clone()),
         RawField::Null => Err(invalid_field(TRANSPORT_FIELD)),
-        RawField::Present(value) => resolve_transport_value(value, candidate.context()),
+        RawField::Present(value) => {
+            parse_transport_value(value, candidate.context()).map_err(diagnostic_error)
+        }
     })
 }
 
@@ -522,9 +529,7 @@ fn final_max_connections(
     with_raw_field(candidate, &MAX_CONNECTIONS_FIELD, |field| match field {
         RawField::SectionAbsent | RawField::Missing => Ok(*default),
         RawField::Null => Err(invalid_field(MAX_CONNECTIONS_FIELD)),
-        RawField::Present(value) => {
-            usize::deserialize(value).map_err(|_| invalid_field(MAX_CONNECTIONS_FIELD))
-        }
+        RawField::Present(value) => parse_max_connections(value).map_err(diagnostic_error),
     })
 }
 
@@ -543,7 +548,7 @@ fn final_max_frame_bytes(
     with_raw_field(candidate, &MAX_FRAME_BYTES_FIELD, |field| match field {
         RawField::SectionAbsent | RawField::Missing => Ok(*default),
         RawField::Null => Err(invalid_field(MAX_FRAME_BYTES_FIELD)),
-        RawField::Present(value) => resolve_max_frame_bytes(value),
+        RawField::Present(value) => parse_max_frame_bytes(value).map_err(diagnostic_error),
     })
 }
 
@@ -563,7 +568,7 @@ fn final_max_requests_per_second(
         RawField::SectionAbsent | RawField::Missing => Ok(*default),
         RawField::Null => Err(invalid_field(MAX_REQUESTS_PER_SECOND_FIELD)),
         RawField::Present(value) => {
-            u32::deserialize(value).map_err(|_| invalid_field(MAX_REQUESTS_PER_SECOND_FIELD))
+            parse_max_requests_per_second(value).map_err(diagnostic_error)
         }
     })
 }
@@ -583,9 +588,7 @@ fn final_max_request_burst(
     with_raw_field(candidate, &MAX_REQUEST_BURST_FIELD, |field| match field {
         RawField::SectionAbsent | RawField::Missing => Ok(*default),
         RawField::Null => Err(invalid_field(MAX_REQUEST_BURST_FIELD)),
-        RawField::Present(value) => {
-            u32::deserialize(value).map_err(|_| invalid_field(MAX_REQUEST_BURST_FIELD))
-        }
+        RawField::Present(value) => parse_max_request_burst(value).map_err(diagnostic_error),
     })
 }
 
@@ -604,11 +607,7 @@ fn final_schedules(
     with_raw_field(candidate, &SCHEDULES_FIELD, |field| match field {
         RawField::SectionAbsent | RawField::Missing => Ok((*default).clone()),
         RawField::Null => Err(invalid_schedules()),
-        RawField::Present(value) => {
-            let mut raw = value.clone();
-            resolve_schedules(&mut raw)?;
-            serde_json::from_value(raw).map_err(|_| invalid_schedules())
-        }
+        RawField::Present(value) => parse_schedules(value).map_err(diagnostic_error),
     })
 }
 

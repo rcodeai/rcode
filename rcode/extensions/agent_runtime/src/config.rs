@@ -4,8 +4,8 @@
 
 use crate::config_bindings::{defaults, AgentRuntimeBindings};
 use rcode_core::{
-    BoxFuture, ConfigSnapshot, ConfigValidationPayload, CoreError, CoreResult, DurationResolver,
-    DurationUnit, HookOutcome, Scope, HOOK_CONFIG_VALIDATE,
+    BoxFuture, ConfigDiagnostic, ConfigSnapshot, ConfigValidationPayload, CoreError, CoreResult,
+    DurationResolver, DurationUnit, HookOutcome, Scope, HOOK_CONFIG_VALIDATE,
 };
 use rcode_protocol::{ModelSpec, ThinkingLevel};
 use serde::{Deserialize, Serialize};
@@ -20,6 +20,32 @@ pub const SECTION: &str = "agent_runtime";
 const REQUEST_TIMEOUT_FIELD: &str = "request_timeout_ms";
 const STREAMING_TIMEOUT_FIELD: &str = "streaming_timeout_ms";
 const TOOL_BATCH_TIMEOUT_FIELD: &str = "tool_batch_timeout_ms";
+
+/// Public static agent_runtime fields in declaration order for deterministic diagnostics.
+const AGENT_RUNTIME_FIELDS: [&str; 19] = [
+    "default_provider",
+    "default_model",
+    "default_thinking_level",
+    "fallback_models",
+    "subagent_roles",
+    "system_prompt",
+    "temperature",
+    "max_tokens",
+    REQUEST_TIMEOUT_FIELD,
+    STREAMING_TIMEOUT_FIELD,
+    "max_retries",
+    "stream_responses",
+    "max_tool_iterations",
+    "max_concurrent_sessions",
+    "max_subagent_depth",
+    "max_concurrent_subagents",
+    TOOL_BATCH_TIMEOUT_FIELD,
+    "auto_create_session",
+    "mailbox_capacity",
+];
+
+const DURATION_GUIDANCE: &str =
+    "use whole milliseconds or a duration string ending in 'ms', 's', 'm', 'h', or 'd'";
 
 /// Configuration for one named subagent role.
 ///
@@ -134,50 +160,68 @@ impl AgentRuntimeConfig {
 
     /// Enforces numeric bounds and fallback-model syntax from `AGT-API-02`.
     pub(crate) fn validate(&self) -> CoreResult<()> {
+        self.validate_diagnostic()
+            .map_err(|diagnostic| CoreError::Config(diagnostic.to_string()))
+    }
+
+    /// Validates domain rules into an actionable owner diagnostic for `config.validate`.
+    fn validate_diagnostic(&self) -> Result<(), ConfigDiagnostic> {
         let checks = [
             (
                 self.max_tool_iterations >= 1,
-                "max_tool_iterations must be >= 1",
+                "max_tool_iterations",
+                "set max_tool_iterations to 1 or greater",
             ),
             (
                 self.max_concurrent_sessions >= 1,
-                "max_concurrent_sessions must be >= 1",
+                "max_concurrent_sessions",
+                "set max_concurrent_sessions to 1 or greater",
             ),
             (
                 self.max_concurrent_subagents >= 1,
-                "max_concurrent_subagents must be >= 1",
+                "max_concurrent_subagents",
+                "set max_concurrent_subagents to 1 or greater",
             ),
             (
                 self.request_timeout_ms >= 100,
-                "request_timeout_ms must be >= 100",
+                "request_timeout_ms",
+                "set request_timeout_ms to at least 100 milliseconds",
             ),
             (
                 self.streaming_timeout_ms >= 100,
-                "streaming_timeout_ms must be >= 100",
+                "streaming_timeout_ms",
+                "set streaming_timeout_ms to at least 100 milliseconds",
             ),
             (
                 self.tool_batch_timeout_ms >= 100,
-                "tool_batch_timeout_ms must be >= 100",
+                "tool_batch_timeout_ms",
+                "set tool_batch_timeout_ms to at least 100 milliseconds",
             ),
             (
                 self.mailbox_capacity >= 1,
-                "mailbox_capacity must be >= 1",
+                "mailbox_capacity",
+                "set mailbox_capacity to 1 or greater",
             ),
         ];
-        for (valid, message) in checks {
+        for (valid, field, guidance) in checks {
             if !valid {
-                return Err(CoreError::Config(format!(
-                    "agent_runtime configuration invalid: {message}"
-                )));
+                return Err(ConfigDiagnostic::new(SECTION, field, "range", guidance));
             }
         }
-        self.default_primary().map_err(|error| {
-            CoreError::Config(format!(
-                "agent_runtime configuration invalid: default model target is invalid: {error}"
-            ))
-        })?;
-        for fallback in &self.fallback_models {
-            ModelSpec::parse(fallback)?;
+        if self.default_primary().is_err() {
+            return Err(self.default_target_diagnostic());
+        }
+        if self
+            .fallback_models
+            .iter()
+            .any(|fallback| ModelSpec::parse(fallback).is_err())
+        {
+            return Err(ConfigDiagnostic::new(
+                SECTION,
+                "fallback_models",
+                "invalid_value",
+                "use complete provider/model:level model targets in fallback_models",
+            ));
         }
         for (name, role_cfg) in &self.subagent_roles {
             if name.is_empty()
@@ -187,62 +231,241 @@ impl AgentRuntimeConfig {
                         || matches!(byte, b'_' | b'-')
                 })
             {
-                return Err(CoreError::Config(format!(
-                    "agent_runtime configuration invalid: subagent role name '{name}' must be non-empty and contain only ASCII lowercase letters, digits, '_' or '-'"
-                )));
+                return Err(ConfigDiagnostic::new(
+                    SECTION,
+                    "subagent_roles",
+                    "role_name",
+                    "use subagent role names containing only lowercase ASCII letters, digits, '_' or '-'",
+                ));
             }
             if role_cfg.description.trim().is_empty() {
-                return Err(CoreError::Config(format!(
-                    "agent_runtime configuration invalid: subagent role '{name}' description must be non-empty"
-                )));
+                return Err(ConfigDiagnostic::new(
+                    SECTION,
+                    "subagent_roles",
+                    "role_description",
+                    "give every subagent role a non-empty description",
+                ));
             }
-            if let Some(model) = &role_cfg.model {
-                ModelSpec::parse(model).map_err(|error| {
-                    CoreError::Config(format!(
-                        "agent_runtime configuration invalid: subagent role '{name}' has invalid model: {error}"
-                    ))
-                })?;
+            if role_cfg
+                .model
+                .as_deref()
+                .is_some_and(|model| ModelSpec::parse(model).is_err())
+            {
+                return Err(ConfigDiagnostic::new(
+                    SECTION,
+                    "subagent_roles",
+                    "role_model",
+                    "use a complete provider/model:level model target for each subagent role model",
+                ));
             }
-            for fallback in &role_cfg.fallback_models {
-                ModelSpec::parse(fallback).map_err(|error| {
-                    CoreError::Config(format!(
-                        "agent_runtime configuration invalid: subagent role '{name}' has invalid fallback model: {error}"
-                    ))
-                })?;
+            if role_cfg
+                .fallback_models
+                .iter()
+                .any(|fallback| ModelSpec::parse(fallback).is_err())
+            {
+                return Err(ConfigDiagnostic::new(
+                    SECTION,
+                    "subagent_roles",
+                    "role_fallback_models",
+                    "use complete provider/model:level model targets for each subagent role fallback model",
+                ));
             }
             if role_cfg.max_iterations == Some(0) {
-                return Err(CoreError::Config(format!(
-                    "agent_runtime configuration invalid: subagent role '{name}' max_iterations must be >= 1"
-                )));
+                return Err(ConfigDiagnostic::new(
+                    SECTION,
+                    "subagent_roles",
+                    "role_max_iterations",
+                    "set subagent role max_iterations to 1 or greater",
+                ));
             }
         }
         Ok(())
     }
+
+    /// Attributes a rejected split default model target to the narrowest invalid field.
+    fn default_target_diagnostic(&self) -> ConfigDiagnostic {
+        let level = self.default_thinking_level.as_str();
+        if !matches!(level, "default" | "auto") && ThinkingLevel::parse(level).is_none() {
+            return ConfigDiagnostic::new(
+                SECTION,
+                "default_thinking_level",
+                "invalid_value",
+                "use 'default', 'auto', 'none', or a thinking level name without whitespace, ':' or ','",
+            );
+        }
+        if self.default_provider.is_empty()
+            || self.default_provider.trim() != self.default_provider
+            || self.default_provider.chars().any(char::is_whitespace)
+            || self.default_provider.contains('/')
+        {
+            return ConfigDiagnostic::new(
+                SECTION,
+                "default_provider",
+                "invalid_value",
+                "use a non-empty provider name without whitespace or '/'",
+            );
+        }
+        if self.default_model.is_empty()
+            || self.default_model.trim() != self.default_model
+            || self.default_model.chars().any(char::is_whitespace)
+        {
+            return ConfigDiagnostic::new(
+                SECTION,
+                "default_model",
+                "invalid_value",
+                "use a non-empty model name without whitespace",
+            );
+        }
+        ConfigDiagnostic::new(
+            SECTION,
+            "",
+            "invalid_value",
+            "configure default_provider, default_model, and default_thinking_level as one complete model target",
+        )
+    }
 }
 
-/// Resolves the owner-static duration fields over a raw section, then deserializes the section
-/// through the ordinary numeric schema. Absent sections use `AgentRuntimeConfig::default()`.
-fn resolve_section(snapshot: &ConfigSnapshot) -> CoreResult<AgentRuntimeConfig> {
+fn section_type_diagnostic() -> ConfigDiagnostic {
+    ConfigDiagnostic::new(
+        SECTION,
+        "",
+        "invalid_type",
+        "configure the agent_runtime section as a table",
+    )
+}
+
+fn unknown_field_diagnostic() -> ConfigDiagnostic {
+    ConfigDiagnostic::new(
+        SECTION,
+        "",
+        "unknown_field",
+        "remove unknown keys from the agent_runtime section",
+    )
+}
+
+fn field_type_diagnostic(field: &'static str, guidance: &'static str) -> ConfigDiagnostic {
+    ConfigDiagnostic::new(SECTION, field, "invalid_type", guidance)
+}
+
+/// Rejects a non-table section and unknown top-level keys before typed field evaluation.
+fn validate_section_shape(snapshot: &ConfigSnapshot) -> Result<(), ConfigDiagnostic> {
+    let Some(section) = snapshot.raw_section(SECTION) else {
+        return Ok(());
+    };
+    let object = section.as_object().ok_or_else(section_type_diagnostic)?;
+    if object
+        .keys()
+        .any(|key| !AGENT_RUNTIME_FIELDS.contains(&key.as_str()))
+    {
+        return Err(unknown_field_diagnostic());
+    }
+    Ok(())
+}
+
+fn validate_raw_field(
+    field: &'static str,
+    value: &Value,
+) -> Result<Option<u64>, ConfigDiagnostic> {
+    match field {
+        REQUEST_TIMEOUT_FIELD | STREAMING_TIMEOUT_FIELD | TOOL_BATCH_TIMEOUT_FIELD => {
+            let milliseconds = DurationResolver::new(DurationUnit::Milliseconds)
+                .resolve(value, field)
+                .map_err(|error| {
+                    ConfigDiagnostic::new(
+                        SECTION,
+                        field,
+                        error.kind().code(),
+                        DURATION_GUIDANCE,
+                    )
+                })?;
+            Ok(Some(milliseconds))
+        }
+        "default_provider" | "default_model" | "default_thinking_level" => {
+            serde_json::from_value::<String>(value.clone())
+                .map_err(|_| field_type_diagnostic(field, "use a string"))?;
+            Ok(None)
+        }
+        "fallback_models" => {
+            serde_json::from_value::<Vec<String>>(value.clone())
+                .map_err(|_| field_type_diagnostic(field, "use an array of strings"))?;
+            Ok(None)
+        }
+        "subagent_roles" => {
+            serde_json::from_value::<BTreeMap<String, SubagentRoleConfig>>(value.clone())
+                .map_err(|_| {
+                    field_type_diagnostic(
+                        field,
+                        "configure subagent_roles as a table of role definitions with known fields and correct value types",
+                    )
+                })?;
+            Ok(None)
+        }
+        "system_prompt" => {
+            serde_json::from_value::<Option<String>>(value.clone())
+                .map_err(|_| field_type_diagnostic(field, "use a string or null"))?;
+            Ok(None)
+        }
+        "temperature" => {
+            serde_json::from_value::<Option<f32>>(value.clone())
+                .map_err(|_| field_type_diagnostic(field, "use a number or null"))?;
+            Ok(None)
+        }
+        "max_tokens" => {
+            serde_json::from_value::<Option<u32>>(value.clone())
+                .map_err(|_| field_type_diagnostic(field, "use a non-negative integer or null"))?;
+            Ok(None)
+        }
+        "max_retries" | "max_tool_iterations" | "max_subagent_depth" => {
+            serde_json::from_value::<u32>(value.clone())
+                .map_err(|_| field_type_diagnostic(field, "use a non-negative integer"))?;
+            Ok(None)
+        }
+        "stream_responses" | "auto_create_session" => {
+            serde_json::from_value::<bool>(value.clone())
+                .map_err(|_| field_type_diagnostic(field, "use true or false"))?;
+            Ok(None)
+        }
+        "max_concurrent_sessions" | "max_concurrent_subagents" | "mailbox_capacity" => {
+            serde_json::from_value::<usize>(value.clone())
+                .map_err(|_| field_type_diagnostic(field, "use a non-negative integer"))?;
+            Ok(None)
+        }
+        _ => unreachable!("all agent_runtime fields are statically classified"),
+    }
+}
+
+/// Resolves a raw section into typed configuration with an actionable diagnostic on rejection.
+fn resolve_section_diagnostic(
+    snapshot: &ConfigSnapshot,
+) -> Result<AgentRuntimeConfig, ConfigDiagnostic> {
+    validate_section_shape(snapshot)?;
     let Some(section) = snapshot.raw_section(SECTION) else {
         return Ok(AgentRuntimeConfig::default());
     };
+    let object = section.as_object().ok_or_else(section_type_diagnostic)?;
     let mut resolved = section.clone();
-    if let Some(object) = resolved.as_object_mut() {
-        let resolver = DurationResolver::new(DurationUnit::Milliseconds);
-        for field in [
-            REQUEST_TIMEOUT_FIELD,
-            STREAMING_TIMEOUT_FIELD,
-            TOOL_BATCH_TIMEOUT_FIELD,
-        ] {
-            if let Some(value) = object.get(field) {
-                let milliseconds = resolver.resolve(value, field).map_err(CoreError::from)?;
-                object.insert(field.to_string(), Value::from(milliseconds));
-            }
+    let resolved_object = resolved.as_object_mut().ok_or_else(section_type_diagnostic)?;
+    for field in AGENT_RUNTIME_FIELDS {
+        let Some(value) = object.get(field) else {
+            continue;
+        };
+        if let Some(milliseconds) = validate_raw_field(field, value)? {
+            resolved_object.insert(field.to_string(), Value::from(milliseconds));
         }
     }
-    serde_json::from_value(resolved).map_err(|error| {
-        CoreError::Config(format!("invalid configuration section '{SECTION}': {error}"))
+    serde_json::from_value(resolved).map_err(|_| {
+        ConfigDiagnostic::new(
+            SECTION,
+            "",
+            "invalid_section",
+            "use only agent_runtime fields with valid value types",
+        )
     })
+}
+
+#[cfg(test)]
+fn resolve_section(snapshot: &ConfigSnapshot) -> CoreResult<AgentRuntimeConfig> {
+    resolve_section_diagnostic(snapshot).map_err(|diagnostic| CoreError::Config(diagnostic.to_string()))
 }
 
 /// Registers the `"agent_runtime"` validator for startup validation and atomic hot reload.
@@ -265,20 +488,33 @@ fn validate_section<'a>(
         let graph = match bindings.verify() {
             Ok(graph) => graph,
             Err(error) => {
-                payload.rejection_reason = Some(error.to_string());
+                payload.rejection_reason = Some(error.diagnostic(SECTION));
                 return Ok(HookOutcome::ShortCircuit);
             }
         };
+        if let Err(diagnostic) = validate_section_shape(&payload.candidate) {
+            payload.rejection_reason = Some(diagnostic);
+            return Ok(HookOutcome::ShortCircuit);
+        }
         let config = match bindings.evaluate_with_graph(payload.candidate.clone(), &graph) {
             Ok(config) => config,
-            Err(error) => {
-                payload.rejection_reason = Some(error.to_string());
+            Err(_) => {
+                let diagnostic = resolve_section_diagnostic(&payload.candidate)
+                    .err()
+                    .unwrap_or_else(|| {
+                        ConfigDiagnostic::new(
+                            SECTION,
+                            "",
+                            "evaluation_failed",
+                            "check the agent_runtime configuration bindings",
+                        )
+                    });
+                payload.rejection_reason = Some(diagnostic);
                 return Ok(HookOutcome::ShortCircuit);
             }
         };
-        if resolve_section(&payload.candidate).is_err() || config.validate().is_err() {
-            payload.rejection_reason =
-                Some("agent_runtime configuration is invalid".to_string());
+        if let Err(diagnostic) = config.validate_diagnostic() {
+            payload.rejection_reason = Some(diagnostic);
             return Ok(HookOutcome::ShortCircuit);
         }
         Ok(HookOutcome::Continue)
@@ -413,9 +649,10 @@ mod tests {
                 .expect("hook must not return an arbitrary error");
             assert_eq!(outcome, HookOutcome::ShortCircuit);
             let reason = payload.rejection_reason.expect("rejection reason");
-            assert!(reason.contains(field), "unexpected reason for {field}: {reason}");
-            assert!(reason.contains("invalid_syntax"));
-            assert!(!reason.contains("1.5s"));
+            assert_eq!(reason.owner(), SECTION);
+            assert_eq!(reason.field(), field);
+            assert_eq!(reason.code(), "invalid_syntax");
+            assert!(!reason.to_string().contains("1.5s"));
         }
     }
 
@@ -544,8 +781,11 @@ mod tests {
                 .expect("hook must not return an arbitrary error");
             assert_eq!(outcome, HookOutcome::ShortCircuit);
             let reason = payload.rejection_reason.expect("rejection reason");
+            assert_eq!(reason.owner(), SECTION);
+            assert_eq!(reason.field(), "default_thinking_level");
+            assert_eq!(reason.code(), "invalid_value");
             assert!(
-                !reason.contains(level),
+                !reason.to_string().contains(level),
                 "reason must not expose '{level}': {reason}"
             );
         }

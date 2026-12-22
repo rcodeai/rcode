@@ -235,10 +235,18 @@ async fn invalid_checkpoint_sections_child_probe() {
         Ok(()) => panic!("an invalid 'checkpoint' section must fail startup"),
         Err(error) => error,
     };
-    assert!(
-        matches!(&error, CoreError::ConfigReloadRejected { .. }),
-        "unexpected startup error: {error}"
-    );
+    let CoreError::ConfigReloadRejected { reason } = error else {
+        panic!("invalid checkpoint startup must fail with ConfigReloadRejected");
+    };
+    let (field, code) = match case {
+        0 => ("retention", "range"),
+        1..=3 => ("directory", "path"),
+        4 => ("section", "type"),
+        other => panic!("unknown invalid checkpoint probe case {other}"),
+    };
+    assert_eq!(reason.owner(), "checkpoint_support");
+    assert_eq!(reason.field(), field);
+    assert_eq!(reason.code(), code);
 }
 
 #[test]
@@ -817,7 +825,12 @@ async fn reload_applies_normalized_equal_raw_changes_and_pends_directory_changes
         .propose_reload(&scope, checkpoint_document(json!(raw_equal), 0))
         .await
         .unwrap_err();
-    assert!(matches!(rejected, CoreError::ConfigReloadRejected { .. }));
+    let CoreError::ConfigReloadRejected { reason } = rejected else {
+        panic!("retention below one must be rejected by reload validation");
+    };
+    assert_eq!(reason.owner(), "checkpoint_support");
+    assert_eq!(reason.field(), "retention");
+    assert_eq!(reason.code(), "range");
     assert_eq!(store.current().version(), pending.version);
     assert!(store.pending_restart_paths().is_empty());
 

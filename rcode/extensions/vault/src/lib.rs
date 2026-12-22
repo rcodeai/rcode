@@ -163,14 +163,19 @@ impl Extension for VaultExtension {
 
         let validation_registry = Arc::clone(&registry);
         let validation_owner = owner.clone();
+        let validation_context = Arc::new(ConfigResolutionContext::new(self.home.clone()));
         scope
             .hooks()
             .register(&HOOK_CONFIG_VALIDATE, 0, move |_scope, payload| {
                 let registry = Arc::clone(&validation_registry);
                 let owner = validation_owner.clone();
+                let context = Arc::clone(&validation_context);
                 Box::pin(async move {
                     Ok::<HookOutcome, CoreError>(config::bindings::validate_candidate(
-                        &registry, &owner, payload,
+                        &registry,
+                        &owner,
+                        context.as_ref(),
+                        payload,
                     ))
                 })
             })?;

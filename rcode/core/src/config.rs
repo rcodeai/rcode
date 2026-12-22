@@ -64,10 +64,51 @@ impl ConfigSnapshot {
         self.document.get(namespace)
     }
 }
+/// Structured, value-free configuration validation diagnostic (`CORE-API-07`, `CTR-API-05`).
+/// Public text derives only from these static labels and never from raw values or errors.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigDiagnostic {
+    owner: &'static str,
+    field: &'static str,
+    code: &'static str,
+    guidance: &'static str,
+    stable_ids: Vec<String>,
+}
+impl ConfigDiagnostic {
+    /// `field` is the narrowest public static field or rule label; empty means an owner-level rule.
+    pub const fn new(owner: &'static str, field: &'static str, code: &'static str, guidance: &'static str) -> Self {
+        Self { owner, field, code, guidance, stable_ids: Vec::new() }
+    }
+    /// Attaches optional trusted static graph/comparator identifiers, stored sorted and deduplicated.
+    pub fn with_stable_ids<I: IntoIterator<Item = String>>(mut self, ids: I) -> Self {
+        self.stable_ids = ids.into_iter().collect();
+        self.stable_ids.sort();
+        self.stable_ids.dedup();
+        self
+    }
+    pub const fn owner(&self) -> &'static str { self.owner }
+    pub const fn field(&self) -> &'static str { self.field }
+    pub const fn code(&self) -> &'static str { self.code }
+    pub const fn guidance(&self) -> &'static str { self.guidance }
+    pub fn stable_ids(&self) -> &[String] { &self.stable_ids }
+}
+impl fmt::Display for ConfigDiagnostic {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.field.is_empty() {
+            write!(f, "{}: {}", self.owner, self.guidance)?;
+        } else {
+            write!(f, "{}.{}: {}", self.owner, self.field, self.guidance)?;
+        }
+        if !self.stable_ids.is_empty() {
+            write!(f, " (ids: {})", self.stable_ids.join(", "))?;
+        }
+        Ok(())
+    }
+}
 #[derive(Debug, Clone)]
 pub struct ConfigValidationPayload {
     pub current: Arc<ConfigSnapshot>, pub candidate: Arc<ConfigSnapshot>,
-    pub changed_sections: Vec<String>, pub rejection_reason: Option<String>,
+    pub changed_sections: Vec<String>, pub rejection_reason: Option<ConfigDiagnostic>,
 }
 #[derive(Debug, Clone)]
 pub struct ConfigReloadedEvent {
@@ -121,8 +162,13 @@ struct ConfigStoreInner {
     active: watch::Sender<Arc<ConfigSnapshot>>, reload: Mutex<()>, registry: StdMutex<StartupRegistry>,
     pending: StdMutex<Vec<ConfigPath>>, gate: StdRwLock<()>, terminal: StdMutex<Option<(&'static str, u64)>>,
 }
-async fn validate_candidate(scope: &Scope, current: &Arc<ConfigSnapshot>, candidate: &Arc<ConfigSnapshot>)
-    -> Result<Vec<String>, String> {
+/// Shared startup/reload validation dispatch: the only path from `HOOK_CONFIG_VALIDATE` to a
+/// rejection, discarding raw hook errors and mapping missing diagnostics to a contract failure.
+pub(crate) async fn validate_config_candidate(
+    scope: &Scope,
+    current: &Arc<ConfigSnapshot>,
+    candidate: &Arc<ConfigSnapshot>,
+) -> Result<Vec<String>, ConfigDiagnostic> {
     let changed_sections = changed_sections(current.document(), candidate.document());
     let mut payload = ConfigValidationPayload {
         current: Arc::clone(current), candidate: Arc::clone(candidate),
@@ -131,9 +177,34 @@ async fn validate_candidate(scope: &Scope, current: &Arc<ConfigSnapshot>, candid
     match scope.hooks().trigger(&HOOK_CONFIG_VALIDATE, scope, &mut payload).await {
         Ok(HookOutcome::Continue) => Ok(changed_sections),
         Ok(HookOutcome::ShortCircuit) => Err(payload.rejection_reason
-            .unwrap_or_else(|| "configuration validation short-circuited".to_string())),
-        Err(error) => Err(error.to_string()),
+            .unwrap_or_else(missing_diagnostic_failure)),
+        Err(_) => Err(validator_hook_failure()),
     }
+}
+fn missing_diagnostic_failure() -> ConfigDiagnostic {
+    ConfigDiagnostic::new(
+        "rcode-core",
+        "config.validate",
+        "missing_diagnostic",
+        "validator rejected without setting rejection_reason; fix the validator implementation",
+    )
+}
+fn validator_hook_failure() -> ConfigDiagnostic {
+    ConfigDiagnostic::new(
+        "rcode-core",
+        "config.validate",
+        "validator_error",
+        "validator returned an error instead of rejecting in the payload; fix the validator implementation",
+    )
+}
+fn comparator_failure(comparator_id: &'static str, path: &ConfigPath) -> ConfigDiagnostic {
+    ConfigDiagnostic::new(
+        "rcode-core",
+        "restart_required",
+        "comparator_failed",
+        "restart-required comparator failed; check that its implementation is pure and value-free",
+    )
+    .with_stable_ids([comparator_id.to_string(), path.segments().join(".")])
 }
 #[derive(Clone)]
 pub struct ConfigStore {
@@ -340,7 +411,7 @@ impl ConfigStore {
         let current = self.current();
         let previous_pending = self.pending_restart_paths();
         let desired = Arc::new(ConfigSnapshot::new(current.version + 1, desired));
-        let desired_sections = match validate_candidate(scope, &current, &desired).await {
+        let desired_sections = match validate_config_candidate(scope, &current, &desired).await {
             Ok(sections) => sections,
             Err(reason) => return self.reject(scope, current.version, reason).await,
         };
@@ -356,7 +427,7 @@ impl ConfigStore {
                 (Arc::clone(&desired), desired_sections)
             } else {
                 let candidate = Arc::new(ConfigSnapshot::new(desired.version, document));
-                match validate_candidate(scope, &current, &candidate).await {
+                match validate_config_candidate(scope, &current, &candidate).await {
                     Ok(sections) => (candidate, sections),
                     Err(reason) => return self.reject(scope, current.version, reason).await,
                 }
@@ -411,12 +482,12 @@ impl ConfigStore {
         &self,
         scope: &Scope,
         active_version: u64,
-        reason: String,
+        reason: ConfigDiagnostic,
     ) -> CoreResult<T> {
         self.publish(
             scope,
             &TOPIC_CONFIG_RELOAD_FAILED,
-            ConfigReloadFailedEvent { active_version, reason: reason.clone() },
+            ConfigReloadFailedEvent { active_version, reason: reason.to_string() },
         )
         .await;
         Err(CoreError::ConfigReloadRejected { reason })
@@ -440,19 +511,13 @@ fn evaluate_comparators(
     active: &ConfigDocument,
     desired: &ConfigDocument,
     registered: &BTreeMap<ConfigPath, RegisteredComparator>,
-) -> Result<Vec<ConfigPath>, String> {
+) -> Result<Vec<ConfigPath>, ConfigDiagnostic> {
     let mut pending = Vec::new();
     for (path, entry) in registered {
         match (entry.compare)(active, desired, path) {
             Ok(true) => {}
             Ok(false) => pending.push(path.clone()),
-            Err(error) => {
-                return Err(format!(
-                    "restart-required comparator '{}' failed for path '{}': {error}",
-                    entry.id,
-                    path.segments().join(".")
-                ));
-            }
+            Err(_) => return Err(comparator_failure(entry.id, path)),
         }
     }
     Ok(pending)

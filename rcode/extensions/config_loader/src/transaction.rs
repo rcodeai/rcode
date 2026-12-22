@@ -342,7 +342,9 @@ fn update_error(error: &CoreError) -> EditorError {
             effective_version: *version,
         },
         CoreError::Cancelled => EditorError::Cancelled,
-        CoreError::ConfigReloadRejected { .. } => EditorError::ValidationRejected,
+        CoreError::ConfigReloadRejected { reason } => {
+            EditorError::ValidationRejected((*reason).clone())
+        }
         CoreError::Config(_) => EditorError::SourceUnavailable,
         CoreError::ConfigStoreNotReady => EditorError::SourceUnavailable,
         _ => EditorError::SourceUnavailable,
@@ -980,7 +982,7 @@ impl LoaderCore {
                 &next_overlay,
                 &extension_overrides,
             )
-            .map_err(|error| update_error(&error))?;
+            .map_err(EditorError::ValidationRejected)?;
         *lock(&conflicts) = std::mem::take(&mut sources.extension_conflicts);
         let (outcome, reverted_paths, candidate_cache) = self
             .propose_resolved_candidate(
@@ -990,7 +992,12 @@ impl LoaderCore {
                 None,
             )
             .await
-            .map_err(|error| update_error(&error))?;
+            .map_err(|error| match error {
+                super::CandidateProposalError::CommandResolution(failure) => {
+                    EditorError::ValidationRejected(failure.diagnostic())
+                }
+                super::CandidateProposalError::Proposal(error) => update_error(&error),
+            })?;
         let command_cache =
             super::command_cache::CommandResolutionCache::preserve_reverted(
                 &active_command_cache,

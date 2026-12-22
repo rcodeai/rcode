@@ -59,7 +59,7 @@ pub async fn validate_startup(scope: &Scope) -> CoreResult<()> {
         HookOutcome::ShortCircuit => Err(CoreError::ConfigReloadRejected {
             reason: payload
                 .rejection_reason
-                .unwrap_or_else(|| "startup configuration validation was rejected".to_string()),
+                .expect("validation hook must supply a ConfigDiagnostic"),
         }),
     }
 }

@@ -49,7 +49,7 @@ The preset composition already owns checkpoint-backend setup; a user extension m
 
 ## What to Customize
 
-- **Configuration:** default values are in `StarterTemplateConfig`; keep deserialization strict and validate every candidate through `HOOK_CONFIG_VALIDATE`. Reads use the current `Scope::config()` snapshot, so committed reloads apply immediately.
+- **Configuration:** default values are in `StarterTemplateConfig`; keep deserialization strict and validate every candidate through `HOOK_CONFIG_VALIDATE`, rejecting with an actionable `ConfigDiagnostic` and `HookOutcome::ShortCircuit`. Reads use the current `Scope::config()` snapshot, so committed reloads apply immediately.
 - **Hooks:** the template demonstrates `rcode_protocol::hooks::SESSION_BEFORE_TURN`; preserve `HookOutcome::Continue` and `ShortCircuit` semantics and only mutate the hook payload.
 - **Tool:** `EchoNoteTool` implements the current `Tool::execute(&Scope, &WorkspacePolicy, Map<String, Value>)` contract. It validates its input, performs no I/O, and truncates to the caller's `max_output_bytes` on a UTF-8 boundary. For richer display, optionally override `Tool::presentation`, `Tool::execute_presented` with `ToolPresentationHandle::set_preview` / `submit_extra`, and pure `Tool::render_result`; see the [provider guide](../../../docs/developer/extensions.md#tool-presentation-providers).
 - **Checkpointing:** keep `Stateless` if the extension owns no checkpointed runtime state. If it gains persistent runtime state, supply its own `CheckpointParticipant` and document payload ownership, schema version, redaction, and fail-closed restore behavior. Do not checkpoint config, hooks, or tool registrations.

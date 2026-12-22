@@ -4,7 +4,8 @@
 use crate::home;
 use crate::{SessionStoreConfig, StoreBackend};
 use rcode_core::{
-    ConfigResolutionContext, CoreError, CoreResult, PathExpansion, PathResolver,
+    ConfigDiagnostic, ConfigResolutionContext, ConfigValueErrorKind, CoreError, CoreResult,
+    PathExpansion, PathResolver,
 };
 use rcode_protocol::{AgentId, SessionId};
 use std::path::{Path, PathBuf};
@@ -148,38 +149,68 @@ impl StoreRuntime {
     }
 }
 
+fn diagnostic(field: &'static str, code: &'static str, guidance: &'static str) -> ConfigDiagnostic {
+    ConfigDiagnostic::new(crate::EXTENSION_NAME, field, code, guidance)
+}
+
+fn data_dir_resolver_diagnostic(kind: ConfigValueErrorKind) -> ConfigDiagnostic {
+    match kind {
+        ConfigValueErrorKind::MissingHome => diagnostic(
+            "data_dir",
+            "missing_home",
+            "provide a home directory or use an absolute path for data_dir",
+        ),
+        _ => diagnostic("data_dir", "path", "use a path string or null"),
+    }
+}
+
 /// Validates the parts of `"session_store"` configuration shared by startup and hot reload.
 ///
 /// Only an explicit JSONL `data_dir` opts into `ExpandHome`; a `Memory` candidate keeps its
 /// existing ignore-`data_dir` semantics and never needs home. Relative, `..`, and `~user`
 /// literals keep their existing owner policy because the resolver leaves them untouched.
-pub(crate) fn validate_config(
+pub(crate) fn validate_config_diagnostic(
     config: &SessionStoreConfig,
     context: &ConfigResolutionContext,
-) -> CoreResult<()> {
+) -> Result<(), ConfigDiagnostic> {
     if let Some(data_dir) = config.data_dir.as_deref() {
         if data_dir.as_os_str().is_empty() {
-            return Err(CoreError::Config(
-                "session_store.data_dir must not be empty".to_string(),
-            ));
+            return Err(diagnostic("data_dir", "path", "use a non-empty path or null"));
         }
         if config.backend == StoreBackend::Jsonl {
-            resolve_data_dir(data_dir, context)?;
+            resolve_data_dir_diagnostic(data_dir, context)?;
         }
     }
     Ok(())
 }
 
+pub(crate) fn validate_config(
+    config: &SessionStoreConfig,
+    context: &ConfigResolutionContext,
+) -> CoreResult<()> {
+    validate_config_diagnostic(config, context).map_err(|diagnostic| {
+        CoreError::Config(diagnostic.to_string())
+    })
+}
+
 /// Applies the statically declared `ExpandHome` policy to an explicit `data_dir`.
+pub(crate) fn resolve_data_dir_diagnostic(
+    data_dir: &Path,
+    context: &ConfigResolutionContext,
+) -> Result<PathBuf, ConfigDiagnostic> {
+    let text = data_dir
+        .to_str()
+        .ok_or_else(|| diagnostic("data_dir", "path", "use a valid UTF-8 path"))?;
+    let raw = serde_json::Value::String(text.to_string());
+    DATA_DIR_RESOLVER
+        .resolve(&raw, DATA_DIR_FIELD, context)
+        .map_err(|error| data_dir_resolver_diagnostic(error.kind()))
+}
+
 pub(crate) fn resolve_data_dir(
     data_dir: &Path,
     context: &ConfigResolutionContext,
 ) -> CoreResult<PathBuf> {
-    let text = data_dir.to_str().ok_or_else(|| {
-        CoreError::Config("session_store.data_dir must be a valid UTF-8 path".to_string())
-    })?;
-    let raw = serde_json::Value::String(text.to_string());
-    DATA_DIR_RESOLVER
-        .resolve(&raw, DATA_DIR_FIELD, context)
-        .map_err(CoreError::from)
+    resolve_data_dir_diagnostic(data_dir, context)
+        .map_err(|diagnostic| CoreError::Config(diagnostic.to_string()))
 }

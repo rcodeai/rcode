@@ -27,10 +27,10 @@ use crate::memory::MemorySessionStore;
 use crate::locks::shared_session_gate;
 use crate::runtime::{HotSettings, StoreRuntime};
 use rcode_core::{
-    CheckpointParticipant, ConfigDocument, ConfigPath, ConfigReloadStatus, ConfigResolutionContext,
-    ConfigSourceAuthority, ConfigValidationPayload, CoreError, CoreResult, EventEnvelope,
-    EventReceiver, Extension, HookOutcome, Scope, ScopeFilter, HOOK_CONFIG_VALIDATE,
-    TOPIC_CONFIG_RELOADED, TOPIC_CONFIG_RESTART_REQUIRED,
+    CheckpointParticipant, ConfigDiagnostic, ConfigDocument, ConfigPath, ConfigReloadStatus,
+    ConfigResolutionContext, ConfigSourceAuthority, ConfigValidationPayload, CoreError, CoreResult,
+    EventEnvelope, EventReceiver, Extension, HookOutcome, Scope, ScopeFilter,
+    HOOK_CONFIG_VALIDATE, TOPIC_CONFIG_RELOADED, TOPIC_CONFIG_RESTART_REQUIRED,
 };
 use rcode_protocol::{
     agent_history_binding_bytes, project_turn_status_value, session_metadata_keys,
@@ -150,7 +150,7 @@ async fn validate_startup(scope: &Scope) -> CoreResult<()> {
         HookOutcome::ShortCircuit => Err(CoreError::ConfigReloadRejected {
             reason: payload
                 .rejection_reason
-                .unwrap_or_else(|| "startup configuration validation was rejected".to_string()),
+                .expect("validation rejection must set a diagnostic"),
         }),
     }
 }
@@ -2304,7 +2304,18 @@ async fn extension_identity_and_required_section() {
         Err(CoreError::InvalidLifecycleState { .. })
     ));
     let error = validate_startup(&scope).await.expect_err("missing section is rejected");
-    assert!(matches!(error, CoreError::ConfigReloadRejected { .. }));
+    let CoreError::ConfigReloadRejected { reason } = error else {
+        panic!("missing section must be rejected by startup validation");
+    };
+    assert_eq!(
+        reason,
+        ConfigDiagnostic::new(
+            "session_store",
+            "section",
+            "missing",
+            "add the required [session_store] table with backend and fsync_on_append",
+        )
+    );
     assert!(extension.runtime_handle().is_none());
     extension.shutdown(&scope).await.expect("rollback shutdown");
     let same_store = scope.require_service::<dyn SessionStore>().expect("facade remains visible");
@@ -2319,17 +2330,44 @@ async fn extension_identity_and_required_section() {
 async fn required_fields_and_optional_defaults() {
     // `backend`, `fsync_on_append`, and a recognized backend tag are checked during startup
     // validation, before post-init can create or open the backend.
-    for section in [
-        json!({"fsync_on_append": false}),
-        json!({"backend": "memory"}),
-        json!({"backend": "sqlite", "fsync_on_append": false}),
+    for (section, expected) in [
+        (
+            json!({"fsync_on_append": false}),
+            ConfigDiagnostic::new(
+                "session_store",
+                "backend",
+                "missing",
+                "set backend to \"memory\" or \"jsonl\"",
+            ),
+        ),
+        (
+            json!({"backend": "memory"}),
+            ConfigDiagnostic::new(
+                "session_store",
+                "fsync_on_append",
+                "missing",
+                "set fsync_on_append to true or false",
+            ),
+        ),
+        (
+            json!({"backend": "sqlite", "fsync_on_append": false}),
+            ConfigDiagnostic::new(
+                "session_store",
+                "backend",
+                "invalid_value",
+                "use \"memory\" or \"jsonl\"",
+            ),
+        ),
     ] {
         let scope = Scope::new_root(raw_document(section));
         let extension = SessionStoreExtension::new();
         let error = start_extension(&extension, &scope)
             .await
             .expect_err("invalid required fields must fail startup validation");
-        assert!(matches!(error, CoreError::ConfigReloadRejected { .. }));
+        let CoreError::ConfigReloadRejected { reason } = error else {
+            panic!("invalid required fields must be rejected by startup validation");
+        };
+        assert_eq!(reason, expected);
         assert!(extension.runtime_handle().is_none());
     }
 
@@ -2627,8 +2665,16 @@ async fn invalid_session_store_section_rejection_is_value_free() {
     let CoreError::ConfigReloadRejected { reason } = error else {
         panic!("invalid section must be rejected by startup validation");
     };
-    assert_eq!(reason, invalid_section_message());
-    assert!(!reason.contains("sensitive-invalid-backend"));
+    assert_eq!(
+        reason,
+        ConfigDiagnostic::new(
+            "session_store",
+            "backend",
+            "invalid_value",
+            "use \"memory\" or \"jsonl\"",
+        )
+    );
+    assert!(!reason.to_string().contains("sensitive-invalid-backend"));
     assert!(extension.runtime_handle().is_none());
 }
 
@@ -2693,7 +2739,18 @@ async fn explicit_tilde_data_dir_requires_home_but_memory_ignores_it() {
     let error = start_extension(&extension, &scope)
         .await
         .expect_err("explicit tilde data_dir requires home for jsonl");
-    assert!(matches!(error, CoreError::ConfigReloadRejected { .. }));
+    let CoreError::ConfigReloadRejected { reason } = error else {
+        panic!("missing home must be rejected by startup validation");
+    };
+    assert_eq!(
+        reason,
+        ConfigDiagnostic::new(
+            "session_store",
+            "data_dir",
+            "missing_home",
+            "provide a home directory or use an absolute path for data_dir",
+        )
+    );
     assert!(extension.runtime_handle().is_none());
 
     let mut memory = memory_config();
@@ -5074,21 +5131,67 @@ async fn config_validation_requires_section_and_fields_and_defers_topology_chang
         .propose_reload(&scope, ConfigDocument::new())
         .await
         .expect_err("missing section rejected");
-    assert!(matches!(error, CoreError::ConfigReloadRejected { .. }));
+    let CoreError::ConfigReloadRejected { reason } = error else {
+        panic!("missing section must be rejected by reload validation");
+    };
+    assert_eq!(
+        reason,
+        ConfigDiagnostic::new(
+            "session_store",
+            "section",
+            "missing",
+            "add the required [session_store] table with backend and fsync_on_append",
+        )
+    );
 
     // Missing required fields, unknown backend tags, and a non-path data_dir are rejected.
-    for section in [
-        json!({"fsync_on_append": false}),
-        json!({"backend": "memory"}),
-        json!({"backend": "sqlite", "fsync_on_append": false}),
-        json!({"backend": "memory", "fsync_on_append": false, "data_dir": {"bad": true}}),
+    for (section, expected) in [
+        (
+            json!({"fsync_on_append": false}),
+            ConfigDiagnostic::new(
+                "session_store",
+                "backend",
+                "missing",
+                "set backend to \"memory\" or \"jsonl\"",
+            ),
+        ),
+        (
+            json!({"backend": "memory"}),
+            ConfigDiagnostic::new(
+                "session_store",
+                "fsync_on_append",
+                "missing",
+                "set fsync_on_append to true or false",
+            ),
+        ),
+        (
+            json!({"backend": "sqlite", "fsync_on_append": false}),
+            ConfigDiagnostic::new(
+                "session_store",
+                "backend",
+                "invalid_value",
+                "use \"memory\" or \"jsonl\"",
+            ),
+        ),
+        (
+            json!({"backend": "memory", "fsync_on_append": false, "data_dir": {"bad": true}}),
+            ConfigDiagnostic::new(
+                "session_store",
+                "data_dir",
+                "type",
+                "use a path string or null",
+            ),
+        ),
     ] {
         let error = harness
             .authority
             .propose_reload(&scope, raw_document(section))
             .await
             .expect_err("invalid section rejected");
-        assert!(matches!(error, CoreError::ConfigReloadRejected { .. }));
+        let CoreError::ConfigReloadRejected { reason } = error else {
+            panic!("invalid section must be rejected by reload validation");
+        };
+        assert_eq!(reason, expected);
     }
     assert_eq!(scope.config().version(), 1);
     assert!(scope.config_store().pending_restart_paths().is_empty());

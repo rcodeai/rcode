@@ -3,7 +3,9 @@
 //! Spec: LLM-API-02, LLM-EXC-03, LLM-ACC-01
 
 use crate::CONFIG_NAMESPACE;
-use rcode_core::{CoreError, CoreResult, DurationResolver, DurationUnit};
+use rcode_core::{
+    ConfigDiagnostic, ConfigValueErrorKind, CoreError, CoreResult, DurationResolver, DurationUnit,
+};
 use secrecy::SecretString;
 #[cfg(any(feature = "openai", feature = "anthropic", feature = "openai-compat", test))]
 use secrecy::ExposeSecret;
@@ -308,21 +310,66 @@ impl fmt::Debug for ProviderSettings {
 }
 
 
+fn diagnostic(
+    field: &'static str,
+    code: &'static str,
+    guidance: &'static str,
+) -> ConfigDiagnostic {
+    ConfigDiagnostic::new(CONFIG_NAMESPACE, field, code, guidance)
+}
+
+fn duration_guidance(kind: ConfigValueErrorKind) -> &'static str {
+    match kind {
+        ConfigValueErrorKind::InvalidType => {
+            "use an integer or a duration string with ms, s, m, h, or d"
+        }
+        ConfigValueErrorKind::InvalidSyntax => {
+            "write durations as digits followed by ms, s, m, h, or d"
+        }
+        ConfigValueErrorKind::UnsupportedUnit => "use one of the duration units ms, s, m, h, or d",
+        ConfigValueErrorKind::InvalidValue => "use a nonnegative integer duration",
+        ConfigValueErrorKind::MissingHome => "use a duration without home expansion",
+        ConfigValueErrorKind::Overflow => "use a duration that fits in milliseconds",
+        ConfigValueErrorKind::InexactConversion => {
+            "use a duration exactly representable in milliseconds"
+        }
+    }
+}
+
+fn feature_guidance(feature: &'static str) -> &'static str {
+    match feature {
+        "openai" => "enable the \"openai\" Cargo feature or remove the provider",
+        "anthropic" => "enable the \"anthropic\" Cargo feature or remove the provider",
+        "openai-compat" => "enable the \"openai-compat\" Cargo feature or remove the provider",
+        _ => "enable the Cargo feature for this provider kind or remove the provider",
+    }
+}
+
 /// Validates manual catalog rows without normalizing identifiers or allocating copies.
 fn validate_catalog_models(
-    provider_id: &str,
     models: &[rcode_protocol::ProviderModelInfo],
-) -> Result<(), String> {
+) -> Result<(), ConfigDiagnostic> {
     let mut ids = HashSet::with_capacity(models.len());
-    for (index, model) in models.iter().enumerate() {
-        if model.id.is_empty() || model.id.chars().any(char::is_control) {
-            return Err(format!(
-                "provider '{provider_id}': models[{index}].id must be nonempty and contain no control characters"
+    for model in models {
+        if model.id.is_empty() {
+            return Err(diagnostic(
+                "models.id",
+                "empty",
+                "use a non-empty model ID",
+            ));
+        }
+        if model.id.chars().any(char::is_control) {
+            return Err(diagnostic(
+                "models.id",
+                "control_character",
+                "remove control characters from the model ID",
             ));
         }
         if !ids.insert(model.id.as_str()) {
-            return Err(format!(
-                "provider '{provider_id}': models[{index}].id duplicates another model id"
+            return Err(diagnostic(
+                "models.id",
+                "duplicate",
+                "use unique model IDs within a provider",
             ));
         }
         if model
@@ -330,69 +377,78 @@ fn validate_catalog_models(
             .as_deref()
             .is_some_and(|name| name.chars().any(char::is_control))
         {
-            return Err(format!(
-                "provider '{provider_id}': models[{index}].display_name must not contain control characters"
+            return Err(diagnostic(
+                "models.display_name",
+                "control_character",
+                "remove control characters from display_name",
             ));
         }
         if model.context_window == Some(0) {
-            return Err(format!(
-                "provider '{provider_id}': models[{index}].context_window must be greater than zero"
+            return Err(diagnostic(
+                "models.context_window",
+                "range",
+                "use an integer greater than zero",
             ));
         }
         if model.max_output_tokens == Some(0) {
-            return Err(format!(
-                "provider '{provider_id}': models[{index}].max_output_tokens must be greater than zero"
+            return Err(diagnostic(
+                "models.max_output_tokens",
+                "range",
+                "use an integer greater than zero",
             ));
         }
     }
     Ok(())
 }
 
-/// Validates the whole `"llm_providers"` section, returning a human-readable rejection reason.
-///
-/// Spec: LLM-API-01 (hook `config.validate`), LLM-ACC-04
-pub(crate) fn validate_config(config: &LlmProvidersConfig) -> Result<(), String> {
-    // Deterministic validation order so the reported reason is reproducible.
+/// Validates the whole `"llm_providers"` section (`LLM-API-02`, LLM-ACC-04).
+pub(crate) fn validate_config(config: &LlmProvidersConfig) -> Result<(), ConfigDiagnostic> {
+    // Deterministic validation order so the reported diagnostic is reproducible.
     let mut entries: Vec<(&String, &ProviderEntryConfig)> = config.providers.iter().collect();
     entries.sort_by(|left, right| left.0.cmp(right.0));
     for (provider_id, entry) in entries {
         if provider_id.trim().is_empty() {
-            return Err("provider ids must not be empty".to_string());
+            return Err(diagnostic(
+                "providers",
+                "empty",
+                "use a non-empty provider ID as each map key",
+            ));
         }
         let kind = entry.kind.as_str();
         let Some(descriptor) = crate::provider_kind_descriptor(kind) else {
-            let expected = crate::provider_kind_names().collect::<Vec<_>>().join(", ");
-            return Err(format!(
-                "provider '{provider_id}': unsupported kind '{kind}'; expected {expected}"
+            return Err(diagnostic(
+                "kind",
+                "unsupported_kind",
+                "set kind to \"openai\", \"anthropic\", \"openai_compat\", or \"deepseek_responses\"",
             ));
         };
         if !descriptor.enabled() {
-            return Err(format!(
-                "provider '{provider_id}': kind '{kind}' requires feature '{}' which is not enabled in this build",
-                descriptor.feature()
+            return Err(diagnostic(
+                "kind",
+                "feature_disabled",
+                feature_guidance(descriptor.feature()),
             ));
         }
         if entry.thinking_source.is_some() && kind != "openai" {
-            return Err(format!(
-                "provider '{provider_id}': thinking_source is only valid for kind \"openai\""
+            return Err(diagnostic(
+                "thinking_source",
+                "kind_restricted",
+                "use thinking_source only with kind \"openai\" or remove it",
             ));
         }
         if entry.chat_protocol.is_some() && !descriptor.supports_chat_protocol() {
-            return Err(format!(
-                "provider '{provider_id}': chat_protocol is only valid for kind \"{}\"",
-                descriptor.kind()
+            return Err(diagnostic(
+                "chat_protocol",
+                "kind_restricted",
+                "use chat_protocol only with kind \"openai_compat\" or remove it",
             ));
         }
         if let Some(chat_protocol) = entry.chat_protocol.as_deref() {
             if !descriptor.supports_chat_protocol_value(chat_protocol) {
-                let expected = descriptor
-                    .chat_protocols()
-                    .iter()
-                    .map(|value| format!("\"{value}\""))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                return Err(format!(
-                    "provider '{provider_id}': unsupported chat_protocol '{chat_protocol}'; expected {expected}"
+                return Err(diagnostic(
+                    "chat_protocol",
+                    "invalid_value",
+                    "use \"generic\", \"deepseek\", or \"kimi\" for chat_protocol",
                 ));
             }
         }
@@ -401,8 +457,10 @@ pub(crate) fn validate_config(config: &LlmProvidersConfig) -> Result<(), String>
             .as_deref()
             .is_some_and(|scope| scope.trim().is_empty())
         {
-            return Err(format!(
-                "provider '{provider_id}': native_context_scope must not be empty"
+            return Err(diagnostic(
+                "native_context_scope",
+                "empty",
+                "use a non-empty stable label or remove native_context_scope",
             ));
         }
         if entry
@@ -410,44 +468,64 @@ pub(crate) fn validate_config(config: &LlmProvidersConfig) -> Result<(), String>
             .as_ref()
             .is_some_and(|policy| policy.scope.trim().is_empty())
         {
-            return Err(format!(
-                "provider '{provider_id}': prompt_cache.scope must not be empty"
+            return Err(diagnostic(
+                "prompt_cache.scope",
+                "empty",
+                "use a non-empty stable scope or remove prompt_cache",
             ));
         }
 
-        validate_catalog_models(provider_id, &entry.models)?;
+        validate_catalog_models(&entry.models)?;
 
         match &entry.base_url {
-            Some(base_url) => validate_base_url(provider_id, base_url)?,
+            Some(base_url) => validate_base_url(base_url)?,
             None if descriptor.requires_explicit_base_url() => {
-                return Err(format!(
-                    "provider '{provider_id}': kind \"{kind}\" requires an explicit base_url"
+                return Err(diagnostic(
+                    "base_url",
+                    "required",
+                    "set base_url for kind \"openai_compat\"",
                 ));
             }
             None => {}
         }
         if entry.default_timeout_ms == Some(0) {
-            return Err(format!(
-                "provider '{provider_id}': default_timeout_ms must be greater than zero"
+            return Err(diagnostic(
+                "default_timeout_ms",
+                "range",
+                "use an integer greater than zero",
             ));
         }
         if let Some(name) = &entry.api_key_env {
             if name.trim().is_empty() {
-                return Err(format!("provider '{provider_id}': api_key_env must not be empty"));
+                return Err(diagnostic(
+                    "api_key_env",
+                    "empty",
+                    "use a non-empty environment variable name or remove api_key_env",
+                ));
             }
         }
         if let Some(api_key) = &entry.api_key {
             if api_key.trim().is_empty() {
-                return Err(format!("provider '{provider_id}': api_key must not be empty"));
+                return Err(diagnostic(
+                    "api_key",
+                    "empty",
+                    "provide a non-empty api_key or remove api_key",
+                ));
             }
         }
         for (name, value) in &entry.extra_headers {
             reqwest::header::HeaderName::from_bytes(name.as_bytes()).map_err(|_| {
-                format!("provider '{provider_id}': invalid extra header name '{name}'")
+                diagnostic(
+                    "extra_headers",
+                    "invalid_header_name",
+                    "use valid HTTP header names",
+                )
             })?;
             reqwest::header::HeaderValue::from_str(value).map_err(|_| {
-                format!(
-                    "provider '{provider_id}': invalid value for extra header '{name}'"
+                diagnostic(
+                    "extra_headers",
+                    "invalid_header_value",
+                    "use valid HTTP header values",
                 )
             })?;
         }
@@ -456,21 +534,409 @@ pub(crate) fn validate_config(config: &LlmProvidersConfig) -> Result<(), String>
 }
 
 /// Validates one base URL as an absolute `http`/`https` endpoint (`LLM-ACC-04`).
-pub(crate) fn validate_base_url(provider_id: &str, base_url: &str) -> Result<(), String> {
-    let url = reqwest::Url::parse(base_url).map_err(|error| {
-        format!("provider '{provider_id}': invalid base_url: {error}")
+pub(crate) fn validate_base_url(base_url: &str) -> Result<(), ConfigDiagnostic> {
+    let url = reqwest::Url::parse(base_url).map_err(|_| {
+        diagnostic(
+            "base_url",
+            "invalid_url",
+            "use an absolute http or https URL",
+        )
     })?;
     if !matches!(url.scheme(), "http" | "https") {
-        return Err(format!(
-            "provider '{provider_id}': base_url must use the http or https scheme"
+        return Err(diagnostic(
+            "base_url",
+            "invalid_scheme",
+            "use an http or https URL",
         ));
     }
     if url.host_str().is_none() {
-        return Err(format!(
-            "provider '{provider_id}': base_url is missing a host"
+        return Err(diagnostic(
+            "base_url",
+            "missing_host",
+            "include a host in base_url",
         ));
     }
     Ok(())
+}
+
+fn diagnose_option_string(
+    entry: &serde_json::Map<String, Value>,
+    field: &'static str,
+    guidance: &'static str,
+) -> Option<ConfigDiagnostic> {
+    match entry.get(field) {
+        None | Some(Value::Null | Value::String(_)) => None,
+        Some(_) => Some(diagnostic(field, "invalid_type", guidance)),
+    }
+}
+
+fn diagnose_optional_u64(
+    entry: &serde_json::Map<String, Value>,
+    field: &'static str,
+) -> Option<ConfigDiagnostic> {
+    match entry.get(field) {
+        None | Some(Value::Null) => None,
+        Some(Value::Number(number)) if number.as_u64().is_some() => None,
+        Some(Value::Number(_)) => Some(diagnostic(
+            field,
+            "invalid_value",
+            "use an integer greater than zero",
+        )),
+        Some(_) => Some(diagnostic(
+            field,
+            "invalid_type",
+            "use an integer greater than zero",
+        )),
+    }
+}
+
+fn diagnose_bool_field(
+    entry: &serde_json::Map<String, Value>,
+    field: &'static str,
+    guidance: &'static str,
+) -> Option<ConfigDiagnostic> {
+    match entry.get(field) {
+        None | Some(Value::Null | Value::Bool(_)) => None,
+        Some(_) => Some(diagnostic(field, "invalid_type", guidance)),
+    }
+}
+
+fn diagnose_model(model: &Value) -> Option<ConfigDiagnostic> {
+    let Value::Object(model) = model else {
+        return Some(diagnostic(
+            "models",
+            "invalid_type",
+            "configure each model as a metadata table",
+        ));
+    };
+    const ALLOWED: &[&str] = &[
+        "id",
+        "display_name",
+        "context_window",
+        "max_output_tokens",
+        "thinking_levels",
+        "vision",
+        "tool_calling",
+    ];
+    if model.keys().any(|key| !ALLOWED.contains(&key.as_str())) {
+        return Some(diagnostic(
+            "models",
+            "unknown_field",
+            "use only id, display_name, context_window, max_output_tokens, thinking_levels, vision, and tool_calling in model entries",
+        ));
+    }
+    match model.get("id") {
+        None => {
+            return Some(diagnostic(
+                "models.id",
+                "required",
+                "set a non-empty id for each model",
+            ))
+        }
+        Some(Value::String(_)) => {}
+        Some(_) => {
+            return Some(diagnostic(
+                "models.id",
+                "invalid_type",
+                "set a string id for each model",
+            ))
+        }
+    }
+    if let Some(value) = model.get("display_name") {
+        if !value.is_null() && !value.is_string() {
+            return Some(diagnostic(
+                "models.display_name",
+                "invalid_type",
+                "use a string or null for display_name",
+            ));
+        }
+    }
+    if let Some(error) = diagnose_optional_u64(model, "context_window") {
+        return Some(error);
+    }
+    if let Some(error) = diagnose_optional_u64(model, "max_output_tokens") {
+        return Some(error);
+    }
+    if let Some(value) = model.get("thinking_levels") {
+        match value {
+            Value::Null => {}
+            Value::Array(levels) => {
+                for level in levels {
+                    let Some(token) = level.as_str() else {
+                        return Some(diagnostic(
+                            "models.thinking_levels",
+                            "invalid_type",
+                            "use an array of thinking level strings",
+                        ));
+                    };
+                    if rcode_protocol::ThinkingLevel::parse(token).is_none() {
+                        return Some(diagnostic(
+                            "models.thinking_levels",
+                            "invalid_value",
+                            "use valid built-in or custom thinking level tokens",
+                        ));
+                    }
+                }
+            }
+            _ => {
+                return Some(diagnostic(
+                    "models.thinking_levels",
+                    "invalid_type",
+                    "use an array of thinking level strings",
+                ))
+            }
+        }
+    }
+    for field in ["vision", "tool_calling"] {
+        if let Some(value) = model.get(field) {
+            if !value.is_null() && !value.is_boolean() {
+                return Some(diagnostic(
+                    field,
+                    "invalid_type",
+                    "use true, false, or null for capability flags",
+                ));
+            }
+        }
+    }
+    None
+}
+
+fn diagnose_prompt_cache(value: &Value) -> Option<ConfigDiagnostic> {
+    if value.is_null() {
+        return None;
+    }
+    let Value::Object(policy) = value else {
+        return Some(diagnostic(
+            "prompt_cache",
+            "invalid_type",
+            "configure prompt_cache as a table with scope and explicit_writes",
+        ));
+    };
+    if policy
+        .keys()
+        .any(|key| key != "scope" && key != "explicit_writes")
+    {
+        return Some(diagnostic(
+            "prompt_cache",
+            "unknown_field",
+            "use only scope and explicit_writes under prompt_cache",
+        ));
+    }
+    match policy.get("scope") {
+        None => {
+            return Some(diagnostic(
+                "prompt_cache.scope",
+                "required",
+                "set a non-empty scope for prompt_cache",
+            ))
+        }
+        Some(Value::String(_)) => {}
+        Some(_) => {
+            return Some(diagnostic(
+                "prompt_cache.scope",
+                "invalid_type",
+                "set a string scope for prompt_cache",
+            ))
+        }
+    }
+    if let Some(value) = policy.get("explicit_writes") {
+        if !value.is_boolean() {
+            return Some(diagnostic(
+                "prompt_cache.explicit_writes",
+                "invalid_type",
+                "use true or false for prompt_cache.explicit_writes",
+            ));
+        }
+    }
+    None
+}
+
+fn diagnose_provider_entry(entry: &Value) -> Option<ConfigDiagnostic> {
+    let Value::Object(entry) = entry else {
+        return Some(diagnostic(
+            "providers",
+            "invalid_type",
+            "configure each provider as a table",
+        ));
+    };
+    match entry.get("kind") {
+        None => {
+            return Some(diagnostic(
+                "kind",
+                "required",
+                "set kind to \"openai\", \"anthropic\", \"openai_compat\", or \"deepseek_responses\"",
+            ))
+        }
+        Some(Value::String(_)) => {}
+        Some(_) => {
+            return Some(diagnostic(
+                "kind",
+                "invalid_type",
+                "set kind to \"openai\", \"anthropic\", \"openai_compat\", or \"deepseek_responses\"",
+            ))
+        }
+    }
+    if let Some(error) = diagnose_option_string(
+        entry,
+        "chat_protocol",
+        "use a chat protocol string or null",
+    ) {
+        return Some(error);
+    }
+    if let Some(value) = entry.get("thinking_source") {
+        match value {
+            Value::Null => {}
+            Value::String(source) if matches!(source.as_str(), "live_first" | "prefer_summary") => {}
+            Value::String(_) => {
+                return Some(diagnostic(
+                    "thinking_source",
+                    "invalid_value",
+                    "use \"live_first\" or \"prefer_summary\"",
+                ))
+            }
+            _ => {
+                return Some(diagnostic(
+                    "thinking_source",
+                    "invalid_type",
+                    "use \"live_first\" or \"prefer_summary\"",
+                ))
+            }
+        }
+    }
+    if let Some(error) = diagnose_option_string(
+        entry,
+        "native_context_scope",
+        "use a string label or null for native_context_scope",
+    ) {
+        return Some(error);
+    }
+    if let Some(value) = entry.get("prompt_cache") {
+        if let Some(error) = diagnose_prompt_cache(value) {
+            return Some(error);
+        }
+    }
+    if let Some(error) = diagnose_bool_field(
+        entry,
+        "auto_discover",
+        "use true or false for auto_discover",
+    ) {
+        return Some(error);
+    }
+    if let Some(value) = entry.get("models") {
+        let Value::Array(models) = value else {
+            return Some(diagnostic(
+                "models",
+                "invalid_type",
+                "set models to an array of model metadata tables",
+            ));
+        };
+        for model in models {
+            if let Some(error) = diagnose_model(model) {
+                return Some(error);
+            }
+        }
+    }
+    for (field, guidance) in [
+        ("base_url", "use a string URL or null for base_url"),
+        ("api_key_env", "use a string or null for api_key_env"),
+        ("api_key", "use a string or null for api_key"),
+    ] {
+        if let Some(error) = diagnose_option_string(entry, field, guidance) {
+            return Some(error);
+        }
+    }
+    if let Some(value) = entry.get("default_max_retries") {
+        if !value.is_null() {
+            match value {
+                Value::Number(number)
+                    if number
+                        .as_u64()
+                        .is_some_and(|retries| retries <= u64::from(u32::MAX)) => {}
+                Value::Number(_) => {
+                    return Some(diagnostic(
+                        "default_max_retries",
+                        "invalid_value",
+                        "use a nonnegative integer that fits in 32 bits",
+                    ))
+                }
+                _ => {
+                    return Some(diagnostic(
+                        "default_max_retries",
+                        "invalid_type",
+                        "use a nonnegative integer that fits in 32 bits",
+                    ))
+                }
+            }
+        }
+    }
+    if let Some(value) = entry.get("extra_headers") {
+        let valid = value
+            .as_object()
+            .is_some_and(|headers| headers.values().all(Value::is_string));
+        if !valid {
+            return Some(diagnostic(
+                "extra_headers",
+                "invalid_type",
+                "use a table of header names to string values",
+            ));
+        }
+    }
+    None
+}
+
+/// Classifies one invalid raw candidate into the narrowest public field diagnostic.
+///
+/// Called only after owner evaluation rejects a candidate, so it never duplicates a successful
+/// parse and never exposes submitted values or arbitrary parser errors.
+pub(crate) fn diagnose_invalid_section(section: Option<&Value>) -> Option<ConfigDiagnostic> {
+    let section = match section {
+        None => return None,
+        Some(Value::Object(section)) => section,
+        Some(_) => {
+            return Some(diagnostic(
+                "",
+                "invalid_section",
+                "configure llm_providers as a table of named fields",
+            ))
+        }
+    };
+    let Some(providers) = section.get("providers") else {
+        return None;
+    };
+    let Value::Object(providers) = providers else {
+        return Some(diagnostic(
+            "providers",
+            "invalid_type",
+            "configure providers as a table keyed by provider ID",
+        ));
+    };
+    let mut entries: Vec<(&String, &Value)> = providers.iter().collect();
+    entries.sort_by(|left, right| left.0.cmp(right.0));
+    let resolver = DurationResolver::new(DurationUnit::Milliseconds);
+    for (_, entry) in &entries {
+        let Some(entry) = entry.as_object() else {
+            continue;
+        };
+        let Some(value) = entry.get(DEFAULT_TIMEOUT_FIELD) else {
+            continue;
+        };
+        if value.is_null() {
+            continue;
+        }
+        if let Err(error) = resolver.resolve(value, DEFAULT_TIMEOUT_FIELD) {
+            return Some(diagnostic(
+                DEFAULT_TIMEOUT_FIELD,
+                error.kind().code(),
+                duration_guidance(error.kind()),
+            ));
+        }
+    }
+    for (_, entry) in entries {
+        if let Some(error) = diagnose_provider_entry(entry) {
+            return Some(error);
+        }
+    }
+    None
 }
 
 /// Resolves owner-static durations over one raw provider section without mutating it.
@@ -510,7 +976,10 @@ pub(crate) fn resolve_section_value(section: Option<&Value>) -> CoreResult<LlmPr
 
 #[cfg(test)]
 mod tests {
-    use super::{resolve_section_value, validate_catalog_models, ApiKeySource, EnvSource};
+    use super::{
+        diagnose_invalid_section, resolve_section_value, validate_catalog_models, ApiKeySource,
+        EnvSource,
+    };
     use rcode_core::{ConfigDocument, Scope};
     use secrecy::SecretString;
     use serde_json::{json, Value};
@@ -759,6 +1228,16 @@ mod tests {
                 resolve_section_value(Some(&config)).is_err(),
                 "invalid manual model metadata must be rejected"
             );
+            let diagnostic = diagnose_invalid_section(Some(&config))
+                .expect("invalid model metadata must map to a field diagnostic");
+            assert_eq!(diagnostic.owner(), "llm_providers");
+            assert!(
+                matches!(
+                    (diagnostic.field(), diagnostic.code()),
+                    ("models", "unknown_field") | ("models.thinking_levels", "invalid_value")
+                ),
+                "unexpected diagnostic: {diagnostic}"
+            );
         }
     }
 
@@ -775,21 +1254,112 @@ mod tests {
         zero_max_output_tokens.max_output_tokens = Some(0);
         let duplicate_ids = vec![model_metadata("same"), model_metadata("same")];
         let invalid_cases = [
-            ("empty id", vec![empty_id]),
-            ("control character in id", vec![control_id]),
-            ("duplicate ids", duplicate_ids),
-            ("control character in display name", vec![control_display_name]),
-            ("zero context window", vec![zero_context_window]),
-            ("zero output limit", vec![zero_max_output_tokens]),
+            ("empty id", vec![empty_id], "models.id", "empty"),
+            ("control character in id", vec![control_id], "models.id", "control_character"),
+            ("duplicate ids", duplicate_ids, "models.id", "duplicate"),
+            (
+                "control character in display name",
+                vec![control_display_name],
+                "models.display_name",
+                "control_character",
+            ),
+            ("zero context window", vec![zero_context_window], "models.context_window", "range"),
+            ("zero output limit", vec![zero_max_output_tokens], "models.max_output_tokens", "range"),
         ];
 
-        for (case, models) in invalid_cases {
+        for (case, models, field, code) in invalid_cases {
+            let diagnostic = validate_catalog_models(&models)
+                .expect_err("invalid manual model metadata must be rejected");
+            assert_eq!(diagnostic.owner(), "llm_providers", "{case}");
+            assert_eq!(diagnostic.field(), field, "{case}");
+            assert_eq!(diagnostic.code(), code, "{case}");
+            assert!(!diagnostic.guidance().is_empty(), "{case}");
+        }
+        assert!(validate_catalog_models(&[model_metadata("valid")]).is_ok());
+    }
+
+    #[test]
+    fn raw_section_failures_identify_static_fields_without_echoing_values() {
+        let cases = [
+            (
+                json!(["raw-top-level-marker"]),
+                "",
+                "invalid_section",
+                "raw-top-level-marker",
+            ),
+            (
+                json!({ "providers": ["raw-providers-marker"] }),
+                "providers",
+                "invalid_type",
+                "raw-providers-marker",
+            ),
+            (
+                json!({ "providers": { "custom": {
+                    "kind": "openai",
+                    "prompt_cache": ["secret-cache-scope", true]
+                } } }),
+                "prompt_cache",
+                "invalid_type",
+                "secret-cache-scope",
+            ),
+            (
+                json!({ "providers": { "custom": {
+                    "kind": "openai",
+                    "models": [{ "id": "model", "unknown_metadata": true }]
+                } } }),
+                "models",
+                "unknown_field",
+                "unknown_metadata",
+            ),
+            (
+                json!({ "providers": { "custom": {
+                    "kind": "openai",
+                    "models": [{ "display_name": "missing-id" }]
+                } } }),
+                "models.id",
+                "required",
+                "missing-id",
+            ),
+            (
+                json!({ "providers": { "custom": {
+                    "kind": "openai",
+                    "models": [{ "id": "model", "thinking_levels": ["bad level"] }]
+                } } }),
+                "models.thinking_levels",
+                "invalid_value",
+                "bad level",
+            ),
+            (
+                json!({ "providers": { "custom": {
+                    "kind": "openai",
+                    "default_timeout_ms": "1.5s"
+                } } }),
+                "default_timeout_ms",
+                "invalid_syntax",
+                "1.5s",
+            ),
+            (
+                json!({ "providers": { "custom": {
+                    "kind": "openai",
+                    "default_max_retries": 1.5
+                } } }),
+                "default_max_retries",
+                "invalid_value",
+                "1.5",
+            ),
+        ];
+        for (section, field, code, forbidden) in cases {
+            let diagnostic = diagnose_invalid_section(Some(&section))
+                .unwrap_or_else(|| panic!("expected a diagnostic for {section}"));
+            assert_eq!(diagnostic.owner(), "llm_providers");
+            assert_eq!(diagnostic.field(), field);
+            assert_eq!(diagnostic.code(), code);
+            assert!(!diagnostic.guidance().is_empty());
             assert!(
-                validate_catalog_models("provider", &models).is_err(),
-                "{case} must be rejected"
+                !diagnostic.to_string().contains(forbidden),
+                "diagnostic must not echo submitted values: {diagnostic}"
             );
         }
-        assert!(validate_catalog_models("provider", &[model_metadata("valid")]).is_ok());
     }
 
 }

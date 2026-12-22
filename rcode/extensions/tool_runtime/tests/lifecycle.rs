@@ -157,7 +157,18 @@ async fn partial_section_fills_defaults_and_rejects_unknown_keys() {
         .init(&unknown_root)
         .await
         .expect("init installs stable services");
-    assert!(common::validate_startup(&unknown_root).await.is_err());
+    match common::validate_startup(&unknown_root)
+        .await
+        .expect_err("unknown keys must reject startup")
+    {
+        rcode_core::CoreError::ConfigReloadRejected { reason } => {
+            assert_eq!(reason.owner(), "tool_runtime");
+            assert_eq!(reason.field(), "");
+            assert_eq!(reason.code(), "unknown_field");
+            assert!(!reason.to_string().contains("unexpected"));
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
     assert!(unknown_root
         .get_inherited(&rcode_protocol::keys::WORKSPACE_POLICY)
         .expect("policy state")
@@ -174,7 +185,17 @@ async fn partial_section_fills_defaults_and_rejects_unknown_keys() {
         .init(&null_root)
         .await
         .expect("init installs stable services");
-    assert!(common::validate_startup(&null_root).await.is_err());
+    match common::validate_startup(&null_root)
+        .await
+        .expect_err("null section must reject startup")
+    {
+        rcode_core::CoreError::ConfigReloadRejected { reason } => {
+            assert_eq!(reason.owner(), "tool_runtime");
+            assert_eq!(reason.field(), "");
+            assert_eq!(reason.code(), "invalid_type");
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
 }
 
 #[tokio::test]
@@ -195,10 +216,15 @@ async fn invalid_startup_configuration_is_rejected_before_activation() {
     let error = common::validate_startup(&root)
         .await
         .expect_err("invalid configuration rejects startup");
-    assert!(matches!(
-        error,
-        rcode_core::CoreError::ConfigReloadRejected { .. }
-    ));
+    match error {
+        rcode_core::CoreError::ConfigReloadRejected { reason } => {
+            assert_eq!(reason.owner(), "tool_runtime");
+            assert_eq!(reason.field(), "max_parallel_calls");
+            assert_eq!(reason.code(), "range");
+            assert!(!reason.to_string().contains('0'));
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
     assert!(root
         .get_inherited(&rcode_protocol::keys::WORKSPACE_POLICY)
         .expect("policy state")
@@ -484,7 +510,19 @@ async fn hot_reload_updates_policy_and_rejects_invalid_candidates() {
         &workspace,
         json!({ "default_timeout_ms": 10 }),
     ));
-    assert!(authority.propose_reload(&root, invalid).await.is_err());
+    match authority
+        .propose_reload(&root, invalid)
+        .await
+        .expect_err("invalid timeout must reject reload")
+    {
+        rcode_core::CoreError::ConfigReloadRejected { reason } => {
+            assert_eq!(reason.owner(), "tool_runtime");
+            assert_eq!(reason.field(), "default_timeout_ms");
+            assert_eq!(reason.code(), "range");
+            assert!(!reason.to_string().contains("10"));
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
     assert_eq!(workspace_policy(&root).max_output_bytes, 4_096);
 
     let valid = config_document(section_with(

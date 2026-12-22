@@ -21,7 +21,7 @@ pub use checkpoint::{
     QuiescePhase, CHECKPOINT_FORMAT_VERSION, ROOT_PARTICIPANT_ID,
 };
 pub use config::{
-    ConfigComparator, ConfigDocument, ConfigPath, ConfigValue, ConfigReloadFailedEvent, ConfigReloadOutcome,
+    ConfigComparator, ConfigDiagnostic, ConfigDocument, ConfigPath, ConfigValue, ConfigReloadFailedEvent, ConfigReloadOutcome,
     ConfigReloadStatus, ConfigReloadedEvent, ConfigReloader, ConfigRestartRequiredEvent,
     ConfigSnapshot, ConfigSourceAuthority, ConfigStore, ConfigValidationPayload,
     InterruptSignalPayload,

@@ -38,11 +38,11 @@ use crate::home::HomeReader;
 use crate::jsonl::JsonlSessionStore;
 use crate::locks::lock_or_recover;
 use crate::memory::MemorySessionStore;
-use crate::runtime::{validate_config, StoreRuntime};
+use crate::runtime::{validate_config, validate_config_diagnostic, StoreRuntime};
 use async_trait::async_trait;
 use rcode_config_contract::CONFIG_CONTRACT_PRESENTATION;
 use rcode_core::{
-    CheckpointParticipation, ConfigDocument, ConfigPath, ConfigReloadedEvent,
+    CheckpointParticipation, ConfigDiagnostic, ConfigDocument, ConfigPath, ConfigReloadedEvent,
     ConfigResolutionContext, ConfigValidationPayload, CoreError, CoreResult, EventEnvelope,
     EventReceiver, Extension, HookOutcome, QuiescePhase, Scope, ScopeFilter,
     HOOK_CONFIG_VALIDATE, TOPIC_CONFIG_RELOADED,
@@ -436,33 +436,109 @@ fn validate_candidate(
     let graph = match bindings.verify() {
         Ok(graph) => graph,
         Err(error) => {
-            payload.rejection_reason = Some(error.to_string());
+            payload.rejection_reason = Some(error.diagnostic(EXTENSION_NAME));
             return HookOutcome::ShortCircuit;
         }
     };
-    match payload.candidate.section::<SessionStoreConfig>(CONFIG_NAMESPACE) {
-        Ok(Some(_)) => {}
-        Ok(None) => {
-            payload.rejection_reason = Some(missing_section_message());
-            return HookOutcome::ShortCircuit;
-        }
-        Err(_) => {
-            payload.rejection_reason = Some(invalid_section_message());
-            return HookOutcome::ShortCircuit;
-        }
+    if let Err(diagnostic) = validate_candidate_section(payload.candidate.document()) {
+        payload.rejection_reason = Some(diagnostic);
+        return HookOutcome::ShortCircuit;
     }
     let candidate = match bindings.evaluate(&graph, Arc::clone(&payload.candidate)) {
         Ok(candidate) => candidate,
-        Err(error) => {
-            payload.rejection_reason = Some(error.to_string());
+        Err(_) => {
+            payload.rejection_reason = Some(evaluation_diagnostic());
             return HookOutcome::ShortCircuit;
         }
     };
-    if let Err(error) = validate_config(&candidate, context) {
-        payload.rejection_reason = Some(error.to_string());
+    if let Err(diagnostic) = validate_config_diagnostic(&candidate, context) {
+        payload.rejection_reason = Some(diagnostic);
         return HookOutcome::ShortCircuit;
     }
     HookOutcome::Continue
+}
+
+fn diagnostic(field: &'static str, code: &'static str, guidance: &'static str) -> ConfigDiagnostic {
+    ConfigDiagnostic::new(EXTENSION_NAME, field, code, guidance)
+}
+
+fn evaluation_diagnostic() -> ConfigDiagnostic {
+    diagnostic(
+        "bindings",
+        "evaluation",
+        "check the session_store binding registration for invalid field declarations",
+    )
+}
+
+fn validate_candidate_section(document: &ConfigDocument) -> Result<(), ConfigDiagnostic> {
+    let Some(section) = document.get(CONFIG_NAMESPACE) else {
+        return Err(diagnostic(
+            "section",
+            "missing",
+            "add the required [session_store] table with backend and fsync_on_append",
+        ));
+    };
+    let Some(object) = section.as_object() else {
+        return Err(diagnostic(
+            "section",
+            "type",
+            "use a [session_store] table with backend, fsync_on_append, and optional data_dir",
+        ));
+    };
+    match object.get("backend") {
+        None => {
+            return Err(diagnostic(
+                "backend",
+                "missing",
+                "set backend to \"memory\" or \"jsonl\"",
+            ));
+        }
+        Some(serde_json::Value::String(value))
+            if matches!(value.as_str(), "memory" | "jsonl") => {}
+        Some(serde_json::Value::String(_)) => {
+            return Err(diagnostic(
+                "backend",
+                "invalid_value",
+                "use \"memory\" or \"jsonl\"",
+            ));
+        }
+        Some(_) => {
+            return Err(diagnostic(
+                "backend",
+                "type",
+                "use a string: \"memory\" or \"jsonl\"",
+            ));
+        }
+    }
+    match object.get("data_dir") {
+        None | Some(serde_json::Value::Null) => {}
+        Some(serde_json::Value::String(_)) => {}
+        Some(_) => {
+            return Err(diagnostic(
+                "data_dir",
+                "type",
+                "use a path string or null",
+            ));
+        }
+    }
+    match object.get("fsync_on_append") {
+        None => {
+            return Err(diagnostic(
+                "fsync_on_append",
+                "missing",
+                "set fsync_on_append to true or false",
+            ));
+        }
+        Some(serde_json::Value::Bool(_)) => {}
+        Some(_) => {
+            return Err(diagnostic(
+                "fsync_on_append",
+                "type",
+                "use a boolean: true or false",
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn missing_section_message() -> String {

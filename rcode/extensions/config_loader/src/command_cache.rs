@@ -1,9 +1,59 @@
 use std::collections::HashMap;
 
-use rcode_core::{ConfigDocument, ConfigPath, CoreError, CoreResult};
+use rcode_core::{ConfigDiagnostic, ConfigDocument, ConfigPath, CoreError};
 use serde_json::Value;
 
-use super::CommandRunner;
+use super::{loader_diagnostic, CommandRunner};
+
+/// Value-free classification of an executable `!command` resolution failure.
+pub(super) enum CommandResolutionFailure {
+    Empty { path: String },
+    Failed { path: String },
+}
+
+impl std::fmt::Debug for CommandResolutionFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Empty { .. } => formatter.write_str("CommandResolutionFailure::Empty"),
+            Self::Failed { .. } => formatter.write_str("CommandResolutionFailure::Failed"),
+        }
+    }
+}
+
+impl CommandResolutionFailure {
+    fn path(&self) -> &str {
+        match self {
+            Self::Empty { path } | Self::Failed { path } => path,
+        }
+    }
+
+    pub(super) fn diagnostic(&self) -> ConfigDiagnostic {
+        match self {
+            Self::Empty { .. } => loader_diagnostic(
+                "command",
+                "empty",
+                "provide a non-empty shell command or remove the command marker",
+            ),
+            Self::Failed { .. } => loader_diagnostic(
+                "command",
+                "failed",
+                "fix or remove the failing executable command value; commands must exit successfully and emit UTF-8 output",
+            ),
+        }
+    }
+
+    pub(super) fn into_core_error(self) -> CoreError {
+        let path = self.path().to_owned();
+        match self {
+            Self::Empty { .. } => CoreError::Config(format!(
+                "empty shell command at configuration path '{path}'; provide a non-empty shell command or remove the command marker"
+            )),
+            Self::Failed { .. } => CoreError::Config(format!(
+                "shell command failed at configuration path '{path}'; fix or remove the failing executable command value"
+            )),
+        }
+    }
+}
 
 /// Process-local evidence for command results already accepted at their original paths.
 ///
@@ -171,7 +221,7 @@ pub(super) async fn resolve_command_values(
     document: &mut ConfigDocument,
     runner: &dyn CommandRunner,
     reusable: Option<&CommandResolutionCache>,
-) -> CoreResult<CommandResolutionCache> {
+) -> Result<CommandResolutionCache, CommandResolutionFailure> {
     let mut commands = Vec::new();
     let mut path = Vec::new();
     let mut display_path = String::new();
@@ -190,9 +240,7 @@ pub(super) async fn resolve_command_values(
             .strip_prefix('!')
             .expect("only executable command values are collected");
         if command.trim().is_empty() {
-            return Err(CoreError::Config(format!(
-                "empty shell command at configuration path '{display_path}'"
-            )));
+            return Err(CommandResolutionFailure::Empty { path: display_path });
         }
 
         let output = match reusable
@@ -200,11 +248,10 @@ pub(super) async fn resolve_command_values(
             .and_then(|cached| cached.matching(&expression))
         {
             Some(cached) => cached.output.clone(),
-            None => runner.run(command).await.map_err(|_| {
-                CoreError::Config(format!(
-                    "shell command failed at configuration path '{display_path}'"
-                ))
-            })?,
+            None => runner
+                .run(command)
+                .await
+                .map_err(|_| CommandResolutionFailure::Failed { path: display_path })?,
         };
 
         *value = output.clone();
@@ -302,7 +349,7 @@ mod tests {
 
     #[async_trait]
     impl CommandRunner for RecordingRunner {
-        async fn run(&self, command: &str) -> CoreResult<String> {
+        async fn run(&self, command: &str) -> rcode_core::CoreResult<String> {
             self.commands.lock().unwrap().push(command.to_owned());
             Ok(self.output.clone())
         }

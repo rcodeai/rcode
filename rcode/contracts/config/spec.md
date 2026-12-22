@@ -161,7 +161,7 @@ pub trait ConfigEditor: Send + Sync + 'static {
 
 | Surface | Observable variants and fields |
 | :--- | :--- |
-| `EditorError` | `InvalidPath`, `InvalidInput`, `ValidationRejected`, `SourceUnavailable`, `Conflict`, `InvalidConfirmation`, `SaveFailed`, `Cancelled`, `TerminalObserverPanic { observer_id: &'static str, effective_version: u64 }` |
+| `EditorError` | `InvalidPath`, `InvalidInput`, `ValidationRejected(ConfigDiagnostic)`, `SourceUnavailable`, `Conflict`, `InvalidConfirmation`, `SaveFailed`, `Cancelled`, `TerminalObserverPanic { observer_id: &'static str, effective_version: u64 }` |
 | `OverrideHint` | `None`, `Present`, `Unknown` |
 | `SaveStatus` | Public `unsaved_entries`, `saved_but_masked_entries` counts of visible names only and private-reply `unsaved_paths`, `saved_but_masked_paths` lists (`Vec<ConfigPath>`) |
 | `EditorStatus` | Public `effective_version`, `pending_paths`, `override_hint`, `save` |
@@ -171,7 +171,7 @@ pub trait ConfigEditor: Send + Sync + 'static {
 | `SaveOutcome` | `Saved { entry_count, saved_but_masked }`; `ConfirmationRequired { token, warnings, paths: Vec<ConfigPath>, masked_paths: Vec<ConfigPath> }`; `NoEntries` |
 | `EditOutcome` | Public `reload: ConfigReloadOutcome` |
 
-`SaveConfirmation` is opaque, private, non-`Clone`, and one-shot; `issue()` returns it with an opaque `SaveConfirmationKey` (`Clone + Eq + Hash`), and consuming it yields that key. Errors are value-free; only `TerminalObserverPanic` carries its stable observer ID and diagnostic effective version, which is never commit attribution.
+`SaveConfirmation` is opaque, private, non-`Clone`, and one-shot; `issue()` returns it with an opaque `SaveConfirmationKey` (`Clone + Eq + Hash`), and consuming it yields that key. Errors are value-free; `ValidationRejected` preserves the owner diagnostic from `CORE-API-07` and `TerminalObserverPanic` carries its stable observer ID and diagnostic effective version, which is never commit attribution.
 
 The non-serializable `EditorReply` carries the owner-issued identity for admitted mutations, including admitted failures. Non-actions and preflight failures have `None`. Do not reconstruct an identity from presentation data or publish editor data as activity. This contract grants no completion authority.
 `source: OperationSource` (the trusted `source_id`) on `set`, `unset`, and `save` is trusted invocation metadata supplied by the shared command from the active client instance; it is opaque, is not parsed or authorized by Loader, and MUST NOT be populated from command/RPC input. It is forwarded unchanged only to the corresponding Protocol `operation.message`. The Loader remains the operation-ID issuer and completion owner as specified by `CFG-API-09`; `EditorReply` retains its existing `operation_id` and `outcome` contents. The feedback message is a separate global safe summary, not an editor result or presentation receipt, and never contains editor rows, submitted values/paths, warnings, raw errors, or confirmation capabilities. This contract adds no `is_self` field or server-side viewer comparison.

@@ -70,10 +70,17 @@ async fn default_thinking_level_validation_accepts_levels_and_rejects_malformed(
                 .await
                 .expect_err("malformed default thinking level must be rejected");
             match error {
-                CoreError::ConfigReloadRejected { reason } => assert_eq!(
-                    reason, "agent_runtime configuration is invalid",
-                    "unexpected rejection reason: {reason}"
-                ),
+                CoreError::ConfigReloadRejected { reason } => {
+                    assert_eq!(reason.owner(), "agent_runtime");
+                    assert_eq!(reason.field(), "default_thinking_level");
+                    assert_eq!(reason.code(), "invalid_value");
+                    if !level.is_empty() {
+                        assert!(
+                            !reason.to_string().contains(level),
+                            "diagnostic must not expose '{level}': {reason}"
+                        );
+                    }
+                }
                 other => panic!("unexpected error: {other:?}"),
             }
             assert_eq!(harness.root.config().version(), active_version);
@@ -244,12 +251,12 @@ async fn invalid_reload_is_rejected_and_the_active_snapshot_is_unchanged() {
             .expect_err("max_tool_iterations = 0 must be rejected");
         match error {
             CoreError::ConfigReloadRejected { reason } => {
+                assert_eq!(reason.owner(), "agent_runtime");
+                assert_eq!(reason.field(), "max_tool_iterations");
+                assert_eq!(reason.code(), "range");
+                assert!(!reason.guidance().is_empty());
                 assert!(
-                    !reason.is_empty(),
-                    "rejection reason must not be empty"
-                );
-                assert!(
-                    !reason.contains('0'),
+                    !reason.to_string().contains('0'),
                     "rejection reason must not leak raw values: {reason}"
                 );
             }
@@ -267,7 +274,14 @@ async fn invalid_reload_is_rejected_and_the_active_snapshot_is_unchanged() {
             .propose_reload(&harness.root, malformed)
             .await
             .expect_err("malformed section must be rejected");
-        assert!(matches!(error, CoreError::ConfigReloadRejected { .. }));
+        match error {
+            CoreError::ConfigReloadRejected { reason } => {
+                assert_eq!(reason.owner(), "agent_runtime");
+                assert_eq!(reason.field(), "");
+                assert_eq!(reason.code(), "invalid_type");
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
         assert_eq!(harness.root.config().version(), active_version);
 
         // The still-active snapshot remains functional.
@@ -302,12 +316,12 @@ async fn zero_mailbox_capacity_reload_is_rejected_without_changing_the_active_sn
             .expect_err("mailbox_capacity = 0 must be rejected on reload");
         match error {
             CoreError::ConfigReloadRejected { reason } => {
+                assert_eq!(reason.owner(), "agent_runtime");
+                assert_eq!(reason.field(), "mailbox_capacity");
+                assert_eq!(reason.code(), "range");
+                assert!(!reason.guidance().is_empty());
                 assert!(
-                    !reason.is_empty(),
-                    "rejection reason must not be empty"
-                );
-                assert!(
-                    !reason.contains('0'),
+                    !reason.to_string().contains('0'),
                     "rejection reason must not leak raw values: {reason}"
                 );
             }
@@ -347,12 +361,12 @@ async fn unknown_fields_in_reload_are_rejected_without_changing_active_snapshot(
             .expect_err("unknown agent runtime fields must be rejected on reload");
         match error {
             CoreError::ConfigReloadRejected { reason } => {
+                assert_eq!(reason.owner(), "agent_runtime");
+                assert_eq!(reason.field(), "");
+                assert_eq!(reason.code(), "unknown_field");
                 assert!(
-                    !reason.is_empty(),
-                    "rejection reason must not be empty"
-                );
-                assert!(
-                    !reason.contains("unknown_field") && !reason.contains("oops"),
+                    !reason.to_string().contains("unknown_field")
+                        && !reason.to_string().contains("oops"),
                     "rejection reason must not leak raw keys or values: {reason}"
                 );
             }
@@ -399,10 +413,12 @@ async fn fallback_models_validation_accepts_valid_and_rejects_invalid_specs() {
             .expect_err("invalid fallback model specs must be rejected");
         match error {
             CoreError::ConfigReloadRejected { reason } => {
-                assert_eq!(
-                    reason,
-                    "agent_runtime configuration is invalid",
-                    "unexpected rejection reason: {reason}"
+                assert_eq!(reason.owner(), "agent_runtime");
+                assert_eq!(reason.field(), "fallback_models");
+                assert_eq!(reason.code(), "invalid_value");
+                assert!(
+                    !reason.to_string().contains("openai/gpt-4o"),
+                    "diagnostic must not expose raw model specs: {reason}"
                 );
             }
             other => panic!("unexpected error: {other:?}"),
@@ -467,17 +483,17 @@ async fn subagent_role_configuration_is_validated_on_reload() {
             (
                 "CodeReview",
                 serde_json::json!({ "description": "Reviews code changes" }),
-                "subagent role name",
+                "role_name",
             ),
             (
                 "",
                 serde_json::json!({ "description": "Reviews code changes" }),
-                "subagent role name",
+                "role_name",
             ),
             (
                 "reviewer",
                 serde_json::json!({ "description": "  " }),
-                "description",
+                "role_description",
             ),
             (
                 "reviewer",
@@ -485,7 +501,7 @@ async fn subagent_role_configuration_is_validated_on_reload() {
                     "description": "Reviews code changes",
                     "model": "openai/gpt-4o",
                 }),
-                "model specification",
+                "role_model",
             ),
             (
                 "reviewer",
@@ -493,7 +509,7 @@ async fn subagent_role_configuration_is_validated_on_reload() {
                     "description": "Reviews code changes",
                     "fallback_models": ["anthropic/claude-3-7-sonnet"],
                 }),
-                "model specification",
+                "role_fallback_models",
             ),
             (
                 "reviewer",
@@ -501,10 +517,10 @@ async fn subagent_role_configuration_is_validated_on_reload() {
                     "description": "Reviews code changes",
                     "max_iterations": 0,
                 }),
-                "max_iterations",
+                "role_max_iterations",
             ),
         ];
-        for (name, role, case) in invalid_roles {
+        for (name, role, code) in invalid_roles {
             let error = harness
                 .config_source
                 .propose_reload(&harness.root, role_document(name, role))
@@ -512,11 +528,15 @@ async fn subagent_role_configuration_is_validated_on_reload() {
                 .expect_err("invalid subagent role configuration must be rejected");
             match error {
                 CoreError::ConfigReloadRejected { reason } => {
-                    assert_eq!(
-                        reason,
-                        "agent_runtime configuration is invalid",
-                        "{case}: unexpected rejection reason: {reason}"
-                    );
+                    assert_eq!(reason.owner(), "agent_runtime");
+                    assert_eq!(reason.field(), "subagent_roles");
+                    assert_eq!(reason.code(), code);
+                    if !name.is_empty() {
+                        assert!(
+                            !reason.to_string().contains(name),
+                            "diagnostic must not expose dynamic role name '{name}': {reason}"
+                        );
+                    }
                 }
                 other => panic!("unexpected error: {other:?}"),
             }

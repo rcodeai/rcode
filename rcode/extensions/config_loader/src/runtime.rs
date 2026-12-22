@@ -32,14 +32,20 @@ impl LoaderCore {
         let scope = lock(&self.state)
             .scope
             .clone()
-            .ok_or_else(|| CoreError::Config("'config_loader' has not been initialized".into()))?;
+            .ok_or_else(|| {
+                CoreError::Config(
+                    "'config_loader' has not been initialized; initialize rcode before applying extension overrides"
+                        .into(),
+                )
+            })?;
         preflight(&scope)?;
 
         let transaction = Arc::clone(&self.transaction).lock_owned().await;
         preflight(&scope)?;
         if ops.is_empty() {
             return Err(CoreError::Config(
-                "extension override batch must not be empty".to_string(),
+                "extension override batch must not be empty; include at least one set or remove operation"
+                    .to_string(),
             ));
         }
         let context = self.resolution_context()?;
@@ -47,7 +53,10 @@ impl LoaderCore {
         let lower_sources = self
             .accepted_lower_sources()
             .ok_or_else(|| {
-                CoreError::Config("accepted configuration source is unavailable".to_string())
+                CoreError::Config(
+                    "accepted configuration source is unavailable; reload the configuration before applying extension overrides"
+                        .to_string(),
+                )
             })?;
         let (
             active_path,
@@ -75,7 +84,8 @@ impl LoaderCore {
         };
         if active_path.is_some() && !source_available {
             return Err(CoreError::Config(
-                "accepted configuration source is unavailable".to_string(),
+                "accepted configuration source is unavailable; reload the configuration before applying extension overrides"
+                    .to_string(),
             ));
         }
 
@@ -85,13 +95,15 @@ impl LoaderCore {
             .map_err(|error| {
                 CoreError::Config(super::extension_override_failure("runtime", owner, &error))
             })?;
-        let sources = self.build_candidate_from_lower_sources(
-            &lower_sources,
-            desired_path.as_ref(),
-            path_source,
-            &overlay,
-            &extension_overrides,
-        )?;
+        let sources = self
+            .build_candidate_from_lower_sources(
+                &lower_sources,
+                desired_path.as_ref(),
+                path_source,
+                &overlay,
+                &extension_overrides,
+            )
+            .map_err(|diagnostic| CoreError::Config(diagnostic.to_string()))?;
         let conflicts = sources.extension_conflicts;
         let proposal = self
             .propose_candidate(
@@ -109,9 +121,9 @@ impl LoaderCore {
                     override_warning::publish(&scope, conflicts).await;
                 }
                 return Err(match error {
-                    super::CandidateProposalError::CommandResolution(_) => CoreError::Config(
-                        "configuration command resolution failed".to_string(),
-                    ),
+                    super::CandidateProposalError::CommandResolution(failure) => {
+                        failure.into_core_error()
+                    }
                     super::CandidateProposalError::Proposal(error) => error,
                 });
             }

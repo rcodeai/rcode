@@ -31,11 +31,11 @@ mod tests;
 
 use async_trait::async_trait;
 use rcode_core::{
-    CheckpointParticipation, ConfigDocument, ConfigPath, ConfigReloadFailedEvent,
-    ConfigReloadOutcome, ConfigReloader, ConfigResolutionContext, ConfigSourceAuthority,
-    ConfigValidationPayload, CoreError, CoreResult, Extension, ConfigReloadStatus,
-    HookOutcome, PathExpansion, PathResolver, QuiescePhase, Scope, HOOK_CONFIG_VALIDATE,
-    TOPIC_CONFIG_RELOAD_FAILED,
+    CheckpointParticipation, ConfigDiagnostic, ConfigDocument, ConfigPath,
+    ConfigReloadFailedEvent, ConfigReloadOutcome, ConfigReloader, ConfigResolutionContext,
+    ConfigSourceAuthority, ConfigValidationPayload, CoreError, CoreResult, Extension,
+    ConfigReloadStatus, HookOutcome, PathExpansion, PathResolver, QuiescePhase, Scope,
+    HOOK_CONFIG_VALIDATE, TOPIC_CONFIG_RELOAD_FAILED,
 };
 use rcode_core::{PreparedSources, SourceInputs, SourcePass};
 use rcode_config_contract::{
@@ -100,6 +100,15 @@ const PATH_COMPARATOR_ID: &str = "config_loader.path";
 /// Static selector-path conversion shared by startup, reload, and validation (`CFG-API-02`).
 const CONFIG_PATH_RESOLVER: PathResolver = PathResolver::new(PathExpansion::ExpandHome);
 
+/// Builds one value-free owner diagnostic with static labels and guidance (`CTR-API-05`).
+fn loader_diagnostic(
+    field: &'static str,
+    code: &'static str,
+    guidance: &'static str,
+) -> ConfigDiagnostic {
+    ConfigDiagnostic::new(NAMESPACE, field, code, guidance)
+}
+
 /// Raw selector spelling plus its statically resolved reader/watcher path.
 ///
 /// The raw value remains the only one written into snapshots and compared for restart
@@ -121,6 +130,19 @@ struct PathSelection {
     selected: Option<SelectedPath>,
     source: provenance::SourceLayer,
     source_label: &'static str,
+}
+
+/// Typed, value-free selector failure retaining its static selector label.
+struct SelectorFailure {
+    diagnostic: ConfigDiagnostic,
+    source_label: &'static str,
+}
+
+/// Startup source failure paired with the static report labels used by source inputs.
+struct StartupFailure {
+    core: CoreError,
+    field: Option<&'static str>,
+    reason: &'static str,
 }
 
 struct LowerSources {
@@ -229,7 +251,8 @@ impl CommandRunner for ShellCommandRunner {
     async fn run(&self, command: &str) -> CoreResult<String> {
         if command.trim().is_empty() {
             return Err(CoreError::Config(
-                "shell command must not be empty".to_string(),
+                "shell command must not be empty; provide a non-empty shell command"
+                    .to_string(),
             ));
         }
 
@@ -249,18 +272,41 @@ impl CommandRunner for ShellCommandRunner {
             .stderr(Stdio::piped())
             .kill_on_drop(true)
             .spawn()
-            .map_err(|_| CoreError::Config("failed to start shell command".to_string()))?;
+            .map_err(|_| {
+                CoreError::Config(
+                    "failed to start shell command; ensure the platform shell is available"
+                        .to_string(),
+                )
+            })?;
         let output = tokio::time::timeout(Duration::from_secs(10), child.wait_with_output())
             .await
-            .map_err(|_| CoreError::Config("shell command timed out".to_string()))?
-            .map_err(|_| CoreError::Config("failed to collect shell command output".to_string()))?;
+            .map_err(|_| {
+                CoreError::Config(
+                    "shell command timed out after 10s; make the command finish promptly"
+                        .to_string(),
+                )
+            })?
+            .map_err(|_| {
+                CoreError::Config(
+                    "failed to collect shell command output; check that the shell process can run"
+                        .to_string(),
+                )
+            })?;
 
         if !output.status.success() {
-            return Err(CoreError::Config("shell command failed".to_string()));
+            return Err(CoreError::Config(
+                "shell command exited with a non-zero status; fix the command or replace it with a literal value"
+                    .to_string(),
+            ));
         }
 
         let mut output = String::from_utf8(output.stdout)
-            .map_err(|_| CoreError::Config("shell command output is not valid UTF-8".to_string()))?;
+            .map_err(|_| {
+                CoreError::Config(
+                    "shell command output is not valid UTF-8; make the command emit UTF-8 text"
+                        .to_string(),
+                )
+            })?;
         let output_length = output.trim_end_matches(&['\r', '\n'][..]).len();
         output.truncate(output_length);
         Ok(output)
@@ -436,57 +482,30 @@ fn set_terminal_failure(
         **terminal_failure = failure;
     }
 }
-fn selector_error(startup: bool, source: &'static str) -> CoreError {
-    let phase = if startup { "startup" } else { "reload" };
+fn startup_selector_error(failure: &SelectorFailure) -> CoreError {
     CoreError::Config(format!(
-        "{phase} selector '{source}' for field '{NAMESPACE}.path' is invalid"
+        "startup selector '{}' for field '{NAMESPACE}.path' is invalid: {}",
+        failure.source_label,
+        failure.diagnostic.guidance()
     ))
 }
 
-fn startup_file_error(source: &'static str, reason: &'static str) -> CoreError {
+const STARTUP_FILE_READ_GUIDANCE: &str =
+    "the selected configuration file could not be read; check that it exists and is readable";
+
+fn startup_file_error(source: &'static str) -> CoreError {
     CoreError::Config(format!(
-        "startup source selected by {source} for field '{NAMESPACE}.path': {reason}"
+        "startup source selected by {source} for field '{NAMESPACE}.path': {STARTUP_FILE_READ_GUIDANCE}"
     ))
 }
 
-fn safe_source_failure_reason(error: &CoreError) -> &'static str {
-    match error {
-        CoreError::Config(reason)
-            if reason.contains("invalid TOML") || reason.contains("TOML syntax error") =>
-        {
-            "selected TOML source has invalid syntax"
-        }
-        CoreError::Config(reason) if reason.contains("TOML root must be a table") => {
-            "selected TOML source root must be a table"
-        }
-        CoreError::Config(reason) if reason.contains("must not define") => {
-            "selected TOML source must not define config_loader.path"
-        }
-        CoreError::Config(reason)
-            if reason.contains("environment overrides may not modify")
-                && reason.contains("config_loader.env_prefix") =>
-        {
-            "environment overrides may not modify config_loader.env_prefix"
-        }
-        CoreError::Config(reason)
-            if reason.contains("environment overrides may not modify")
-                && reason.contains("config_loader.path") =>
-        {
-            "environment overrides may not modify config_loader.path"
-        }
-        CoreError::Config(reason) if reason.contains("config_loader.env_prefix") => {
-            "configuration field config_loader.env_prefix is invalid"
-        }
-        CoreError::Config(reason) if reason.contains("config_loader.path") => {
-            "configuration field config_loader.path is invalid"
-        }
-        CoreError::Config(reason) if reason.contains("config_loader.debounce_ms") => {
-            "configuration field config_loader.debounce_ms is invalid"
-        }
-        CoreError::Config(reason) if reason.contains("invalid 'config_loader' configuration") => {
-            "configuration section config_loader is invalid"
-        }
-        _ => "configuration source could not be parsed or merged",
+fn startup_report_field(field: &'static str) -> Option<&'static str> {
+    match field {
+        "path" => Some("config_loader.path"),
+        "watch_enabled" => Some("config_loader.watch_enabled"),
+        "debounce_ms" => Some("config_loader.debounce_ms"),
+        "env_prefix" => Some("config_loader.env_prefix"),
+        _ => None,
     }
 }
 
@@ -497,112 +516,47 @@ fn extension_override_failure(
 ) -> String {
     let reason = match error {
         CoreError::Config(reason) if reason.contains("cannot modify config_loader.path") => {
-            "extension overrides cannot modify field config_loader.path"
+            "extension overrides cannot modify field config_loader.path; use RCODE_CONFIG or preset selectors instead"
         }
         CoreError::Config(reason) if reason.contains("cannot modify config_loader.env_prefix") => {
-            "extension overrides cannot modify field config_loader.env_prefix"
+            "extension overrides cannot modify field config_loader.env_prefix; configure it in TOML or preset configuration"
         }
         CoreError::Config(reason) if reason.contains("cannot replace config_loader") => {
-            "extension overrides cannot replace the config_loader section"
+            "extension overrides cannot replace the config_loader section; set ordinary child fields instead"
         }
         CoreError::Config(reason) if reason.contains("invalid extension override path") => {
-            "an extension override field path is invalid"
+            "an extension override field path is invalid; use non-empty public key segments without control characters"
         }
         CoreError::Config(reason) if reason.contains("restart-required") => {
-            "extension overrides cannot modify restart-required configuration fields after startup"
+            "extension overrides cannot modify restart-required configuration fields after startup; omit those paths from the runtime batch"
         }
         CoreError::Config(reason) if reason.contains("invalid extension override") => {
-            "an extension override is invalid"
+            "an extension override is invalid; use plain data values without executable commands"
         }
         CoreError::LimitExceeded { resource, .. } if resource == "extension override paths" => {
-            "the extension override path limit was exceeded"
+            "the extension override path limit was exceeded; reduce the number or total length of override paths"
         }
-        _ => "extension owner override preparation failed",
+        _ => "extension owner override preparation failed; check the contributing extension's override batch",
     };
     format!("{phase} extension owner '{source}' override source failed: {reason}")
 }
 
-fn startup_source_error(source: &'static str, error: &CoreError) -> CoreError {
+fn startup_source_failure(source: &'static str, diagnostic: &ConfigDiagnostic) -> CoreError {
     CoreError::Config(format!(
-        "startup source selected by {source} for field '{NAMESPACE}.path': {}",
-        safe_source_failure_reason(error)
+        "startup source selected by {source}: {diagnostic}"
     ))
 }
 
-fn startup_input_failure_report(error: &CoreError) -> (Option<&'static str>, &'static str) {
-    if let CoreError::Config(reason) = error {
-        if reason.contains("could not read the selected TOML file") {
-            return (
-                Some("config_loader.path"),
-                "the selected configuration file could not be read",
-            );
-        }
-        if reason.contains("startup selector") {
-            return (
-                Some("config_loader.path"),
-                "the startup configuration path selector is invalid",
-            );
-        }
-        if reason.contains("selected TOML source has invalid syntax") {
-            return (None, "selected TOML source has invalid syntax");
-        }
-        if reason.contains("selected TOML source root must be a table") {
-            return (None, "selected TOML source root must be a table");
-        }
-        if reason.contains("selected TOML source must not define config_loader.path") {
-            return (
-                Some("config_loader.path"),
-                "selected TOML file must not define config_loader.path",
-            );
-        }
-        if reason.contains("environment overrides may not modify config_loader.env_prefix") {
-            return (
-                Some("config_loader.env_prefix"),
-                "environment overrides may not modify config_loader.env_prefix",
-            );
-        }
-        if reason.contains("environment overrides may not modify config_loader.path") {
-            return (
-                Some("config_loader.path"),
-                "environment overrides may not modify config_loader.path",
-            );
-        }
-    }
-    let reason = safe_source_failure_reason(error);
-    let field = match reason {
-        "configuration field config_loader.path is invalid" => Some("config_loader.path"),
-        "configuration field config_loader.env_prefix is invalid" => {
-            Some("config_loader.env_prefix")
-        }
-        "configuration field config_loader.debounce_ms is invalid" => {
-            Some("config_loader.debounce_ms")
-        }
-        _ => None,
-    };
-    (field, reason)
+fn startup_field_error(diagnostic: ConfigDiagnostic) -> CoreError {
+    CoreError::Config(format!("startup configuration field: {diagnostic}"))
 }
 
-fn startup_field_error(error: &CoreError) -> CoreError {
-    let reason = match error {
-        CoreError::Config(reason) if reason.contains("config_loader.path") => {
-            "startup field config_loader.path is invalid"
-        }
-        CoreError::Config(reason) if reason.contains("config_loader.env_prefix") => {
-            "startup field config_loader.env_prefix is invalid"
-        }
-        CoreError::Config(reason) if reason.contains("config_loader.debounce_ms") => {
-            "startup field config_loader.debounce_ms is invalid"
-        }
-        CoreError::Config(reason) if reason.contains("config_loader.watch_enabled") => {
-            "startup field config_loader.watch_enabled is invalid"
-        }
-        _ => "startup configuration section config_loader is invalid",
-    };
-    CoreError::Config(reason.to_string())
-}
-
-fn active_file_read_failure() -> String {
-    format!("active configuration file for field '{NAMESPACE}.path' could not be read")
+fn active_file_read_diagnostic() -> ConfigDiagnostic {
+    loader_diagnostic(
+        "path",
+        "read",
+        "ensure the active configuration file exists and is readable, then retry the reload",
+    )
 }
 
 
@@ -620,21 +574,42 @@ struct PreparedOverrideOutcome {
     restart_rejected: bool,
 }
 
+struct OverrideFailure {
+    owner: String,
+    error: CoreError,
+}
+
+fn override_failure_diagnostic(failure: &OverrideFailure) -> ConfigDiagnostic {
+    match &failure.error {
+        CoreError::LimitExceeded { resource, .. } if resource == "extension override paths" => {
+            loader_diagnostic(
+                "overrides",
+                "limit",
+                "reduce the number or total length of extension override paths",
+            )
+        }
+        _ => loader_diagnostic(
+            "overrides",
+            "invalid",
+            "fix the contributing extension override batch; use plain data and leave config_loader selector fields and restart-required fields unchanged",
+        ),
+    }
+}
+
 fn apply_prepared_overrides(
     overrides: &mut Overrides,
     prepared: &PreparedSources,
-    phase: &'static str,
     restart_paths: Option<&[ConfigPath]>,
-) -> CoreResult<PreparedOverrideOutcome> {
+) -> Result<PreparedOverrideOutcome, OverrideFailure> {
     let original = overrides.clone();
     let mut restart_rejected = false;
     let staged = prepared.take::<Vec<OverrideOp>>();
     match restart_paths {
         None => {
             for (owner, ops) in staged {
-                overrides.apply(&owner, ops).map_err(|error| {
-                    CoreError::Config(extension_override_failure(phase, &owner, &error))
-                })?;
+                overrides
+                    .apply(&owner, ops)
+                    .map_err(|error| OverrideFailure { owner, error })?;
             }
         }
         Some(restart_paths) => {
@@ -654,8 +629,9 @@ fn apply_prepared_overrides(
             for (owner, batches) in grouped {
                 let accepted = overrides
                     .apply_repeat_batches(&owner, &batches, restart_paths)
-                    .map_err(|error| {
-                        CoreError::Config(extension_override_failure(phase, &owner, &error))
+                    .map_err(|error| OverrideFailure {
+                        owner: owner.clone(),
+                        error,
                     })?;
                 if !accepted {
                     restart_rejected = true;
@@ -674,19 +650,30 @@ async fn collect_extension_overrides(
     inputs: SourceInputs,
     mut overrides: Overrides,
     restart_paths: &[ConfigPath],
-) -> CoreResult<(Overrides, bool)> {
+) -> Result<(Overrides, bool), ConfigDiagnostic> {
     let Some(source_pass) = scope.service::<SourcePass>() else {
         return Ok((overrides, false));
     };
     let prepared = source_pass.collect(scope, inputs).await.map_err(|error| {
-        CoreError::Config(extension_override_failure("reload", "source pass", &error))
+        match &error {
+            CoreError::LimitExceeded { resource, .. }
+                if resource == "extension override paths" =>
+            {
+                loader_diagnostic(
+                    "overrides",
+                    "limit",
+                    "reduce the number or total length of extension override paths",
+                )
+            }
+            _ => loader_diagnostic(
+                "overrides",
+                "preparation",
+                "configuration source preparation failed; check the contributing extension's override preparation",
+            ),
+        }
     })?;
-    let outcome = apply_prepared_overrides(
-        &mut overrides,
-        &prepared,
-        "reload",
-        Some(restart_paths),
-    )?;
+    let outcome = apply_prepared_overrides(&mut overrides, &prepared, Some(restart_paths))
+        .map_err(|failure| override_failure_diagnostic(&failure))?;
     Ok((overrides, outcome.restart_rejected))
 }
 
@@ -716,15 +703,34 @@ fn reload_error_feedback(error: &CoreError) -> (ActivityStatus, String) {
     match error {
         CoreError::Cancelled => (
             ActivityStatus::Cancelled,
-            "Configuration reload cancelled".to_string(),
+            "Configuration reload cancelled; no configuration changes were applied".to_string(),
         ),
         CoreError::ConfigObserverPanicked { .. } => (
             ActivityStatus::Failed,
-            "Configuration reload failed; commit status unknown".to_string(),
+            "Configuration reload failed; commit status unknown; restart the application before loading configuration again"
+                .to_string(),
+        ),
+        CoreError::ConfigReloadRejected { reason } => (
+            ActivityStatus::Failed,
+            format!("Configuration reload failed: {reason}"),
+        ),
+        CoreError::ConfigStoreNotReady => (
+            ActivityStatus::Failed,
+            "Configuration reload failed: the configuration store is not ready; wait for startup to complete and retry"
+                .to_string(),
+        ),
+        CoreError::Config(_) => (
+            ActivityStatus::Failed,
+            "Configuration reload failed: the configuration loader is not ready; initialize rcode before reloading"
+                .to_string(),
+        ),
+        CoreError::External { .. } => (
+            ActivityStatus::Failed,
+            "Configuration reload failed: the reload task did not complete; retry the reload".to_string(),
         ),
         _ => (
             ActivityStatus::Failed,
-            "Configuration reload failed".to_string(),
+            "Configuration reload failed: check the configuration source and retry".to_string(),
         ),
     }
 }
@@ -777,16 +783,8 @@ impl ReloadTrigger {
 
 /// Distinguishes command resolution failures from candidate proposal rejections.
 enum CandidateProposalError {
-    CommandResolution(CoreError),
+    CommandResolution(command_cache::CommandResolutionFailure),
     Proposal(CoreError),
-}
-
-impl CandidateProposalError {
-    fn into_core_error(self) -> CoreError {
-        match self {
-            Self::CommandResolution(error) | Self::Proposal(error) => error,
-        }
-    }
 }
 /// Shared loader core: owned by the extension for lifecycle and registered as
 /// `Arc<dyn ConfigReloader>` for frontends and user extensions (`CFG-API-03`, `CTR-API-02`).
@@ -890,7 +888,9 @@ impl LoaderCore {
     /// Returns the immutable home facts sampled during `initialize`.
     fn resolution_context(&self) -> CoreResult<Arc<ConfigResolutionContext>> {
         lock(&self.state).resolution_context.clone().ok_or_else(|| {
-            CoreError::Config(format!("'{NAMESPACE}' has not been initialized"))
+            CoreError::Config(format!(
+                "'{NAMESPACE}' has not been initialized; initialize rcode before reloading"
+            ))
         })
     }
     /// Stores the composition-private source authority exactly once before initialization.
@@ -898,7 +898,8 @@ impl LoaderCore {
         let mut state = lock(&self.state);
         if state.source_authority.is_some() {
             return Err(CoreError::Config(
-                "configuration source authority is already bound".to_string(),
+                "configuration source authority is already bound; bind it only once during startup"
+                    .to_string(),
             ));
         }
         state.source_authority = Some(authority);
@@ -908,7 +909,8 @@ impl LoaderCore {
     fn source_authority(&self) -> CoreResult<ConfigSourceAuthority> {
         lock(&self.state).source_authority.clone().ok_or_else(|| {
             CoreError::Config(
-                "configuration source authority is unavailable".to_string(),
+                "configuration source authority is unavailable; bind it during composition before initialization"
+                    .to_string(),
             )
         })
     }
@@ -1019,7 +1021,7 @@ impl LoaderCore {
     async fn capture_startup_source_inputs(
         &self,
         scope: &Scope,
-    ) -> CoreResult<StartupSourceCapture> {
+    ) -> Result<StartupSourceCapture, StartupFailure> {
         let preset_initial = Arc::new(scope.config().document().clone());
         let preset_defaults = scope
             .service::<PresetDefaults>()
@@ -1038,8 +1040,18 @@ impl LoaderCore {
             self.default_file(),
             true,
         )
-        .await?;
+        .await
+        .map_err(|failure| StartupFailure {
+            core: startup_selector_error(&failure),
+            field: Some("config_loader.path"),
+            reason: failure.diagnostic.guidance(),
+        })?;
         let source_label = path_selection.source_label;
+        let file_failure = || StartupFailure {
+            core: startup_file_error(source_label),
+            field: Some("config_loader.path"),
+            reason: STARTUP_FILE_READ_GUIDANCE,
+        };
         let source_observation = match path_selection
             .selected
             .as_ref()
@@ -1048,19 +1060,13 @@ impl LoaderCore {
             Some(path) => Some(
                 observe_document_blocking(path.to_path_buf())
                     .await
-                    .map_err(|_| {
-                        startup_file_error(source_label, "could not read the selected TOML file")
-                    })?,
+                    .map_err(|_| file_failure())?,
             ),
             None => None,
         };
         let source_contents = source_observation
             .as_ref()
-            .map(|observation| {
-                observation.contents().ok_or_else(|| {
-                    startup_file_error(source_label, "could not read the selected TOML file")
-                })
-            })
+            .map(|observation| observation.contents().ok_or_else(|| file_failure()))
             .transpose()?;
         let lower_sources = self
             .capture_lower_sources(
@@ -1070,7 +1076,11 @@ impl LoaderCore {
                 None,
                 path_selection.selected.as_ref(),
             )
-            .map_err(|error| startup_source_error(source_label, &error))?;
+            .map_err(|diagnostic| StartupFailure {
+                core: startup_source_failure(source_label, &diagnostic),
+                field: startup_report_field(diagnostic.field()),
+                reason: diagnostic.guidance(),
+            })?;
         Ok(StartupSourceCapture {
             context,
             path_selection,
@@ -1095,12 +1105,16 @@ impl LoaderCore {
             CoreError::Config("'config_loader' startup source inputs were already consumed".to_string())
         })?;
         let mut extension_overrides = Overrides::default();
-        let startup_overrides = apply_prepared_overrides(
-            &mut extension_overrides,
-            &prepared,
-            "startup",
-            None,
-        )?;
+        let startup_overrides =
+            apply_prepared_overrides(&mut extension_overrides, &prepared, None).map_err(
+                |failure| {
+                    CoreError::Config(extension_override_failure(
+                        "startup",
+                        &failure.owner,
+                        &failure.error,
+                    ))
+                },
+            )?;
         let extension_writes = startup_overrides.changed;
         let StartupSourceCapture {
             context,
@@ -1131,7 +1145,9 @@ impl LoaderCore {
                 &BTreeMap::new(),
                 &extension_overrides,
             )
-            .map_err(|error| startup_source_error(source_label, &error))?;
+            .map_err(|diagnostic| {
+                startup_source_failure(source_label, &diagnostic)
+            })?;
         let candidate_provenance = sources.provenance;
         let extension_conflicts = sources.extension_conflicts;
         let mut merged = sources.document;
@@ -1140,9 +1156,10 @@ impl LoaderCore {
             self.command_runner.as_ref(),
             None,
         )
-        .await?;
-        let effective_settings = merge::loader_config_from(&merged, &context)
-            .map_err(|error| startup_field_error(&error))?;
+        .await
+        .map_err(command_cache::CommandResolutionFailure::into_core_error)?;
+        let effective_settings = merge::loader_config_diagnostic(&merged, &context)
+            .map_err(startup_field_error)?;
         lock(&self.state).settings = effective_settings;
 
         self.source_authority()?.replace_initial(scope, merged)?;
@@ -1171,15 +1188,17 @@ impl LoaderCore {
         let binding_owner = bindings::register(&binding_registry, &context)?;
         let validation_registry = Arc::clone(&binding_registry);
         let validation_owner = binding_owner.clone();
+        let validation_context = Arc::clone(&context);
         let presentation_owner = binding_owner.clone();
         scope
             .hooks()
             .register(&HOOK_CONFIG_VALIDATE, 0, move |_scope, payload| {
                 let registry = Arc::clone(&validation_registry);
                 let owner = validation_owner.clone();
+                let context = Arc::clone(&validation_context);
                 Box::pin(async move {
                     Ok::<HookOutcome, CoreError>(validate_loader_config(
-                        &registry, &owner, payload,
+                        &registry, &owner, &context, payload,
                     ))
                 })
             })?;
@@ -1249,13 +1268,15 @@ impl LoaderCore {
                 state.preset_defaults.clone(),
             )
         };
-        let lower_sources = self.capture_lower_sources(
-            source_contents,
-            preset_initial,
-            preset_defaults,
-            environment_sample,
-            desired_path,
-        )?;
+        let lower_sources = self
+            .capture_lower_sources(
+                source_contents,
+                preset_initial,
+                preset_defaults,
+                environment_sample,
+                desired_path,
+            )
+            .map_err(|diagnostic| CoreError::Config(diagnostic.to_string()))?;
         self.build_candidate_from_lower_sources(
             &lower_sources,
             desired_path,
@@ -1263,6 +1284,7 @@ impl LoaderCore {
             overlay,
             extension_overrides,
         )
+        .map_err(|diagnostic| CoreError::Config(diagnostic.to_string()))
     }
 
     fn capture_lower_sources(
@@ -1272,15 +1294,27 @@ impl LoaderCore {
         preset_defaults: Option<Arc<ConfigDocument>>,
         environment_sample: Option<&merge::EnvironmentSample>,
         selected_path: Option<&SelectedPath>,
-    ) -> CoreResult<Arc<LowerSources>> {
+    ) -> Result<Arc<LowerSources>, ConfigDiagnostic> {
         let toml = source_contents
             .map(|contents| {
                 merge::parse_toml_document(contents)
                     .map(Arc::new)
-                    .map_err(|_| {
-                        CoreError::Config(
-                            "invalid TOML in the active configuration file".to_string(),
-                        )
+                    .map_err(|error| match error {
+                        merge::TomlParseError::Syntax => loader_diagnostic(
+                            "toml",
+                            "syntax",
+                            "fix the TOML syntax in the active configuration file",
+                        ),
+                        merge::TomlParseError::RootNotTable => loader_diagnostic(
+                            "toml",
+                            "root_table",
+                            "make the configuration file root a TOML table",
+                        ),
+                        merge::TomlParseError::InvalidNumber => loader_diagnostic(
+                            "toml",
+                            "number",
+                            "replace non-finite floating-point values with finite numbers or strings",
+                        ),
                     })
             })
             .transpose()?;
@@ -1288,9 +1322,11 @@ impl LoaderCore {
             .as_deref()
             .is_some_and(merge::toml_defines_path)
         {
-            return Err(CoreError::Config(format!(
-                "the selected TOML file must not define '{NAMESPACE}.path'"
-            )));
+            return Err(loader_diagnostic(
+                "path",
+                "source_forbidden",
+                "remove config_loader.path from the configuration file; select the file only through RCODE_CONFIG, RCODE__CONFIG_LOADER__PATH, or preset selectors",
+            ));
         }
 
         let mut pre_environment = ConfigDocument::new();
@@ -1320,16 +1356,18 @@ impl LoaderCore {
                 merge::EnvironmentSample::new(normal, Vec::new())
             });
             if merge::env_attempts_env_prefix_override(sample.variables(), &env_prefix) {
-                return Err(CoreError::Config(format!(
-                    "environment overrides may not modify '{}.env_prefix'",
-                    NAMESPACE
-                )));
+                return Err(loader_diagnostic(
+                    "env_prefix",
+                    "source_forbidden",
+                    "set config_loader.env_prefix in TOML or presets; environment overrides cannot change it",
+                ));
             }
             if merge::env_attempts_path_override(sample.variables(), &env_prefix) {
-                return Err(CoreError::Config(format!(
-                    "environment overrides may not modify '{}.path'",
-                    NAMESPACE
-                )));
+                return Err(loader_diagnostic(
+                    "path",
+                    "source_forbidden",
+                    "select the configuration file only through RCODE_CONFIG, RCODE__CONFIG_LOADER__PATH, or presets; environment overrides cannot change it",
+                ));
             }
             sample
         };
@@ -1363,7 +1401,7 @@ impl LoaderCore {
         selected_path_source: provenance::SourceLayer,
         overlay: &BTreeMap<Vec<String>, toml::Value>,
         extension_overrides: &Overrides,
-    ) -> CoreResult<transaction::CandidateSources> {
+    ) -> Result<transaction::CandidateSources, ConfigDiagnostic> {
         let mut source = ConfigDocument::new();
         let mut provenance = provenance::CandidateProvenance::default();
         if let Some(defaults) = lower_sources.preset_defaults.as_deref() {
@@ -1392,8 +1430,21 @@ impl LoaderCore {
             &source,
         );
         let (extension_document, extension_conflicts) =
-            extension_overrides.merge().map_err(|_| {
-                CoreError::Config("invalid extension override layer".to_string())
+            extension_overrides.merge().map_err(|error| match error {
+                CoreError::LimitExceeded { resource, .. }
+                    if resource == "extension override paths" =>
+                {
+                    loader_diagnostic(
+                        "overrides",
+                        "limit",
+                        "reduce the number or total length of extension override paths",
+                    )
+                }
+                _ => loader_diagnostic(
+                    "overrides",
+                    "invalid",
+                    "fix extension overrides; they must be plain data and cannot change config_loader.path or config_loader.env_prefix",
+                ),
             })?;
         provenance.record_extension_conflicts(&extension_conflicts);
         if !extension_document.is_empty() || !extension_conflicts.is_empty() {
@@ -1412,7 +1463,13 @@ impl LoaderCore {
         provenance.set_selected_path_source(&source, selected_path_source);
         let mut document = source;
         if !overlay.is_empty() {
-            let overlay_document = transaction::overlay_document(overlay)?;
+            let overlay_document = transaction::overlay_document(overlay).map_err(|_| {
+                loader_diagnostic(
+                    "overlay",
+                    "invalid",
+                    "remove invalid temporary overlay values and retry the configuration edit",
+                )
+            })?;
             provenance.merge_layer(
                 &overlay_document,
                 provenance::SourceLayer::TemporaryOverlay,
@@ -1438,7 +1495,7 @@ impl LoaderCore {
     async fn desired_path(
         &self,
         context: &ConfigResolutionContext,
-    ) -> CoreResult<PathSelection> {
+    ) -> Result<PathSelection, SelectorFailure> {
         let (preset_overrides, preset_defaults) = {
             let state = lock(&self.state);
             (
@@ -1507,14 +1564,16 @@ impl LoaderCore {
         candidate: ConfigDocument,
         provenance: provenance::CandidateProvenance,
         reusable: Option<&command_cache::CommandResolutionCache>,
-    ) -> CoreResult<(
-        ConfigReloadOutcome,
-        Vec<ConfigPath>,
-        command_cache::CommandResolutionCache,
-    )> {
+    ) -> Result<
+        (
+            ConfigReloadOutcome,
+            Vec<ConfigPath>,
+            command_cache::CommandResolutionCache,
+        ),
+        CandidateProposalError,
+    > {
         self.propose_candidate(scope, candidate, provenance, reusable)
             .await
-            .map_err(CandidateProposalError::into_core_error)
     }
 
     async fn propose_candidate(
@@ -1588,12 +1647,12 @@ impl LoaderCore {
 
         let path_selection = match self.desired_path(&context).await {
             Ok(path) => path,
-            Err(error) => {
+            Err(failure) => {
                 set_terminal_failure(&mut terminal_failure, SafeReloadFailure::Source);
-                let reason = error.to_string();
+                let reason = failure.diagnostic;
                 drop(transaction);
                 tracing::warn!("configuration selector resolution failed");
-                self.publish_failure(scope).await;
+                self.publish_failure(scope, &reason).await;
                 return Err(CoreError::ConfigReloadRejected { reason });
             }
         };
@@ -1615,16 +1674,16 @@ impl LoaderCore {
                     set_terminal_failure(&mut terminal_failure, SafeReloadFailure::Source);
                     let _permit = permit;
                     drop(transaction);
-                    let reason = active_file_read_failure();
+                    let reason = active_file_read_diagnostic();
                     tracing::warn!("configuration reload failed while reading active source");
-                    self.publish_failure(scope).await;
+                    self.publish_failure(scope, &reason).await;
                     return Err(CoreError::ConfigReloadRejected { reason });
                 }
                 Err(_) => {
                     set_terminal_failure(&mut terminal_failure, SafeReloadFailure::Source);
-                    let reason = active_file_read_failure();
+                    let reason = active_file_read_diagnostic();
                     tracing::warn!("configuration reload failed while reading active source");
-                    self.publish_failure(scope).await;
+                    self.publish_failure(scope, &reason).await;
                     return Err(CoreError::ConfigReloadRejected { reason });
                 }
             },
@@ -1634,11 +1693,11 @@ impl LoaderCore {
             Some(observation) => match observation.contents() {
                 Some(contents) => Some(contents),
                 None => {
-                    let reason = active_file_read_failure();
+                    let reason = active_file_read_diagnostic();
                     set_terminal_failure(&mut terminal_failure, SafeReloadFailure::Source);
                     drop(transaction);
                     tracing::warn!("configuration reload failed while reading active source");
-                    self.publish_failure(scope).await;
+                    self.publish_failure(scope, &reason).await;
                     return Err(CoreError::ConfigReloadRejected { reason });
                 }
             },
@@ -1677,20 +1736,30 @@ impl LoaderCore {
             desired_path.as_ref(),
         ) {
             Ok(sources) => sources,
-            Err(error) => {
+            Err(reason) => {
                 set_terminal_failure(&mut terminal_failure, SafeReloadFailure::Source);
-                let reason = format!(
-                    "active configuration source: {}",
-                    safe_source_failure_reason(&error)
-                );
                 drop(transaction);
                 tracing::warn!("configuration reload failed while preparing lower source inputs");
-                self.publish_failure(scope).await;
+                self.publish_failure(scope, &reason).await;
                 return Err(CoreError::ConfigReloadRejected { reason });
             }
         };
         let mut inputs = SourceInputs::default();
-        inputs.insert(Arc::clone(&lower_sources.lower_config))?;
+        if inputs
+            .insert(Arc::clone(&lower_sources.lower_config))
+            .is_err()
+        {
+            let reason = loader_diagnostic(
+                "",
+                "source_inputs",
+                "configuration source inputs could not be prepared; retry the reload",
+            );
+            set_terminal_failure(&mut terminal_failure, SafeReloadFailure::Source);
+            drop(transaction);
+            tracing::warn!("configuration reload failed while preparing source inputs");
+            self.publish_failure(scope, &reason).await;
+            return Err(CoreError::ConfigReloadRejected { reason });
+        }
         let restart_paths = scope.config_store().restart_required_paths();
         let (next_overrides, restart_rejected) = match collect_extension_overrides(
             scope,
@@ -1701,16 +1770,11 @@ impl LoaderCore {
         .await
         {
             Ok(result) => result,
-            Err(error) => {
+            Err(reason) => {
                 set_terminal_failure(&mut terminal_failure, SafeReloadFailure::Source);
-                let reason = match error {
-                    CoreError::Config(reason) => reason,
-                    _ => "reload extension owner override source failed: preparation failed"
-                        .to_string(),
-                };
                 drop(transaction);
                 tracing::warn!("configuration reload failed during extension source preparation");
-                self.publish_failure(scope).await;
+                self.publish_failure(scope, &reason).await;
                 return Err(CoreError::ConfigReloadRejected { reason });
             }
         };
@@ -1722,15 +1786,11 @@ impl LoaderCore {
             &next_overrides,
         ) {
             Ok(sources) => sources,
-            Err(error) => {
+            Err(reason) => {
                 set_terminal_failure(&mut terminal_failure, SafeReloadFailure::Source);
-                let reason = format!(
-                    "active configuration source: {}",
-                    safe_source_failure_reason(&error)
-                );
                 drop(transaction);
                 tracing::warn!("configuration reload failed while preparing source layers");
-                self.publish_failure(scope).await;
+                self.publish_failure(scope, &reason).await;
                 return Err(CoreError::ConfigReloadRejected { reason });
             }
         };
@@ -1741,15 +1801,15 @@ impl LoaderCore {
             .await
         {
             Ok(proposal) => proposal,
-            Err(CandidateProposalError::CommandResolution(_)) => {
+            Err(CandidateProposalError::CommandResolution(failure)) => {
                 set_terminal_failure(&mut terminal_failure, SafeReloadFailure::Source);
-                let reason = "configuration command resolution failed".to_string();
+                let reason = failure.diagnostic();
                 drop(transaction);
                 if !extension_conflicts.is_empty() {
                     override_warning::publish(scope, extension_conflicts).await;
                 }
                 tracing::warn!("configuration reload failed during command resolution");
-                self.publish_failure(scope).await;
+                self.publish_failure(scope, &reason).await;
                 return Err(CoreError::ConfigReloadRejected { reason });
             }
             Err(CandidateProposalError::Proposal(error)) => {
@@ -1806,7 +1866,7 @@ impl LoaderCore {
             None => {
                 *terminal_failure = SafeReloadFailure::Unavailable;
                 return Err(CoreError::Config(format!(
-                    "'{NAMESPACE}' has not been initialized"
+                    "'{NAMESPACE}' has not been initialized; initialize rcode before reloading"
                 )));
             }
         };
@@ -1837,10 +1897,10 @@ impl LoaderCore {
         None
     }
 
-    async fn publish_failure(&self, scope: &Scope) {
+    async fn publish_failure(&self, scope: &Scope, reason: &ConfigDiagnostic) {
         let event = ConfigReloadFailedEvent {
             active_version: scope.config().version(),
-            reason: "configuration reload failed".to_string(),
+            reason: reason.to_string(),
         };
         if let Err(_error) = scope
             .event_bus()
@@ -2063,7 +2123,9 @@ impl ConfigReloader for LoaderCore {
             .scope
             .clone()
             .ok_or_else(|| {
-                CoreError::Config(format!("'{NAMESPACE}' has not been initialized"))
+                CoreError::Config(format!(
+                    "'{NAMESPACE}' has not been initialized; initialize rcode before reloading"
+                ))
             })?;
         let result = match self
             .reload_and_report(&scope, ReloadTrigger::Manual, permit, None)
@@ -2251,10 +2313,9 @@ impl Extension for ConfigLoaderExtension {
     ) -> CoreResult<()> {
         let captured = match self.core.capture_startup_source_inputs(scope).await {
             Ok(captured) => captured,
-            Err(error) => {
-                let (field, reason) = startup_input_failure_report(&error);
-                inputs.report_failure(field, reason);
-                return Err(error);
+            Err(failure) => {
+                inputs.report_failure(failure.field, failure.reason);
+                return Err(failure.core);
             }
         };
         let lower_config = Arc::clone(&captured.lower_sources.lower_config);
@@ -2334,9 +2395,12 @@ async fn resolve_path_selectors(
     preset_defaults: &ConfigDocument,
     default_file: Option<&Path>,
     create_default_if_missing: bool,
-) -> CoreResult<PathSelection> {
+) -> Result<PathSelection, SelectorFailure> {
     if let Some(path) = selected_environment_path(environment, context, CONFIG_PATH_ENV)
-        .map_err(|_| selector_error(create_default_if_missing, CONFIG_PATH_ENV))?
+        .map_err(|diagnostic| SelectorFailure {
+            diagnostic,
+            source_label: CONFIG_PATH_ENV,
+        })?
     {
         return Ok(PathSelection {
             selected: Some(path),
@@ -2345,7 +2409,10 @@ async fn resolve_path_selectors(
         });
     }
     if let Some(path) = selected_environment_path(environment, context, BOOTSTRAP_PATH_ENV)
-        .map_err(|_| selector_error(create_default_if_missing, BOOTSTRAP_PATH_ENV))?
+        .map_err(|diagnostic| SelectorFailure {
+            diagnostic,
+            source_label: BOOTSTRAP_PATH_ENV,
+        })?
     {
         return Ok(PathSelection {
             selected: Some(path),
@@ -2354,8 +2421,12 @@ async fn resolve_path_selectors(
         });
     }
     if let Some(path) = non_empty_path(
-        merge::configured_path_from(preset_overrides, context)
-            .map_err(|_| selector_error(create_default_if_missing, "preset initial config"))?,
+        merge::configured_path_from(preset_overrides, context).map_err(|diagnostic| {
+            SelectorFailure {
+                diagnostic,
+                source_label: "preset initial config",
+            }
+        })?,
     ) {
         return Ok(PathSelection {
             selected: Some(path),
@@ -2364,8 +2435,12 @@ async fn resolve_path_selectors(
         });
     }
     if let Some(path) = non_empty_path(
-        merge::configured_path_from(preset_defaults, context)
-            .map_err(|_| selector_error(create_default_if_missing, "PresetDefaults"))?,
+        merge::configured_path_from(preset_defaults, context).map_err(|diagnostic| {
+            SelectorFailure {
+                diagnostic,
+                source_label: "PresetDefaults",
+            }
+        })?,
     ) {
         return Ok(PathSelection {
             selected: Some(path),
@@ -2503,7 +2578,7 @@ fn selected_environment_path(
     environment: &dyn Environment,
     context: &ConfigResolutionContext,
     key: &str,
-) -> CoreResult<Option<SelectedPath>> {
+) -> Result<Option<SelectedPath>, ConfigDiagnostic> {
     let Some(raw) = environment.get(key).filter(|value| !value.is_empty()) else {
         return Ok(None);
     };
@@ -2584,9 +2659,14 @@ fn normalized_path<'a>(
         return Ok(None);
     };
     if !section.is_object() {
-        return Err(CoreError::Config(format!(
-            "invalid '{NAMESPACE}.path' configuration"
-        )));
+        return Err(CoreError::Config(
+            loader_diagnostic(
+                "",
+                "section_type",
+                "make config_loader a table of loader settings",
+            )
+            .to_string(),
+        ));
     }
     let mut value = Some(section);
     for segment in rest {
@@ -2595,13 +2675,18 @@ fn normalized_path<'a>(
     match value {
         None | Some(serde_json::Value::Null) => Ok(None),
         Some(serde_json::Value::String(path)) => {
-            merge::validate_path_shape(path)?;
+            merge::validate_path_shape(path)
+                .map_err(|diagnostic| CoreError::Config(diagnostic.to_string()))?;
             Ok(Some(Path::new(path)))
         }
-        Some(_) => Err(CoreError::Config(format!(
-            "invalid '{}.path' configuration: expected a string",
-            NAMESPACE
-        ))),
+        Some(_) => Err(CoreError::Config(
+            loader_diagnostic(
+                "path",
+                "type",
+                "set config_loader.path to a string naming a single configuration file",
+            )
+            .to_string(),
+        )),
     }
 }
 
@@ -2613,43 +2698,57 @@ fn normalized_path<'a>(
 fn validate_loader_config(
     registry: &BindingRegistry,
     owner: &OwnerRegistration,
+    context: &ConfigResolutionContext,
     payload: &mut ConfigValidationPayload,
 ) -> HookOutcome {
     let graph = match registry.verify() {
         Ok(graph) => graph,
         Err(error) => {
-            payload.rejection_reason = Some(error.to_string());
+            payload.rejection_reason = Some(error.diagnostic(NAMESPACE));
             return HookOutcome::ShortCircuit;
         }
     };
     let evaluation = match owner.evaluation(&graph, Arc::clone(&payload.candidate)) {
         Ok(evaluation) => evaluation,
         Err(_) => {
-            payload.rejection_reason =
-                Some("config_loader binding evaluation failed".to_string());
+            payload.rejection_reason = Some(loader_diagnostic(
+                "",
+                "binding",
+                "verify the config_loader typed binding registration and try again",
+            ));
             return HookOutcome::ShortCircuit;
         }
     };
 
-    if evaluation.get(&bindings::PATH_VALUE).is_err()
-        || evaluation.get(&bindings::WATCH_ENABLED_VALUE).is_err()
-        || evaluation.get(&bindings::ENV_PREFIX_VALUE).is_err()
-    {
-        payload.rejection_reason =
-            Some("invalid 'config_loader' configuration".to_string());
-        return HookOutcome::ShortCircuit;
-    }
-    let debounce_ms = match evaluation.get(&bindings::DEBOUNCE_MS_VALUE) {
-        Ok(value) => *value,
-        Err(_) => {
-            payload.rejection_reason =
-                Some("invalid 'config_loader' configuration".to_string());
+    let debounce = match (
+        evaluation.get(&bindings::PATH_VALUE),
+        evaluation.get(&bindings::WATCH_ENABLED_VALUE),
+        evaluation.get(&bindings::DEBOUNCE_MS_VALUE),
+        evaluation.get(&bindings::ENV_PREFIX_VALUE),
+    ) {
+        (Ok(_), Ok(_), Ok(debounce), Ok(_)) => *debounce,
+        _ => {
+            payload.rejection_reason = Some(
+                match merge::loader_config_diagnostic(
+                    payload.candidate.document(),
+                    context,
+                ) {
+                    Err(diagnostic) => diagnostic,
+                    Ok(_) => loader_diagnostic(
+                        "",
+                        "binding",
+                        "the config_loader typed evaluation failed; verify its binding registration and try again",
+                    ),
+                },
+            );
             return HookOutcome::ShortCircuit;
         }
     };
-    if debounce_ms < MIN_DEBOUNCE_MS {
-        payload.rejection_reason = Some(format!(
-            "'{NAMESPACE}.debounce_ms' must be at least {MIN_DEBOUNCE_MS}ms"
+    if debounce < MIN_DEBOUNCE_MS {
+        payload.rejection_reason = Some(loader_diagnostic(
+            "debounce_ms",
+            "range",
+            "set debounce_ms to at least 20ms (for example 20ms, 1s, or 2m)",
         ));
         return HookOutcome::ShortCircuit;
     }

@@ -9,8 +9,8 @@ use rcode_config_contract::{
     CONFIG_CONTRACT_PRESENTATION,
 };
 use rcode_core::{
-    CheckpointParticipation, ConfigDocument, ConfigPath, ConfigReloadOutcome, ConfigReloadStatus,
-    ConfigResolutionContext, CoreError, HookOutcome,
+    CheckpointParticipation, ConfigDiagnostic, ConfigDocument, ConfigPath, ConfigReloadOutcome,
+    ConfigReloadStatus, ConfigResolutionContext, CoreError, HookOutcome,
 };
 use rcode_protocol::{
     command_input_policy, parse_command, CallerCommand, CommandCompletionContext,
@@ -581,7 +581,8 @@ fn reload_preserves_confirmation_and_returns_one_fixed_private_receipt() {
     }
 
     let failed_id = OperationIdIssuer::new().issue().unwrap();
-    reloader_state.lock().unwrap().fail = true;
+    reloader_state.lock().unwrap().failure =
+        Some(CoreError::Config("underlying secret detail".to_string()));
     let failed = execute_line_with_operation(
         &registry,
         &scope,
@@ -599,6 +600,39 @@ fn reload_preserves_confirmation_and_returns_one_fixed_private_receipt() {
     assert!(!failed.output.content.contains("underlying secret detail"));
     assert!(caller.has_confirmation());
     assert_eq!(reloader_state.lock().unwrap().calls, 2);
+
+    let rejected_id = OperationIdIssuer::new().issue().unwrap();
+    reloader_state.lock().unwrap().failure = Some(CoreError::ConfigReloadRejected {
+        reason: ConfigDiagnostic::new(
+            "config_loader",
+            "debounce_ms",
+            "range",
+            "use a non-negative integer",
+        )
+        .with_stable_ids(["config_loader.debounce_ms".to_string()]),
+    });
+    let rejected = execute_line_with_operation(
+        &registry,
+        &scope,
+        &mut caller,
+        "/config reload",
+        Some(OperationContext::new(rejected_id.clone()).with_source(source)),
+    )
+    .unwrap();
+    assert_eq!(rejected.operation_id, Some(rejected_id));
+    assert!(rejected.output.is_error);
+    assert_eq!(
+        rejected.output.content,
+        "Configuration reload failed.\n\
+         Diagnostic: config_loader.debounce_ms: use a non-negative integer (ids: config_loader.debounce_ms)\n\
+         Suggested action: Check the configuration source and retry /config reload."
+    );
+    assert!(!rejected.output.content.contains("underlying secret detail"));
+    let rejected_presentation = rejected.output.presentation.as_ref().unwrap();
+    assert_eq!(rejected_presentation.plain_text(), rejected.output.content);
+    assert!(rejected_presentation.template.contains("config_loader.debounce_ms"));
+    assert!(caller.has_confirmation());
+    assert_eq!(reloader_state.lock().unwrap().calls, 3);
 }
 
 #[test]
@@ -663,6 +697,62 @@ fn set_forwards_decoded_path_and_raw_toml_but_returns_fixed_private_feedback() {
     assert_eq!(
         state.set_args.as_ref().map(|(_, _, source)| *source),
         Some(source)
+    );
+}
+
+#[test]
+fn validation_rejection_preserves_owner_diagnostic_in_private_plain_and_styled_text() {
+    let operation_id = OperationIdIssuer::new().issue().unwrap();
+    let editor = SaveEditor::new(operation_id.clone());
+    let state = Arc::clone(&editor.state);
+    state.lock().unwrap().set_validation = Some(
+        ConfigDiagnostic::new(
+            "llm_providers",
+            "default_model",
+            "model_format",
+            "use a provider/model:level target",
+        )
+        .with_stable_ids(["llm_providers.default_model".to_string()]),
+    );
+    let scope = rcode_core::Scope::new_root(ConfigDocument::new());
+    scope
+        .register_service::<dyn ConfigEditor>(Arc::new(editor))
+        .unwrap();
+    let registry = config_command_registry();
+    let mut caller = CommandCaller::with_source(OperationSource::rpc());
+
+    let result = execute_line(
+        &registry,
+        &scope,
+        &mut caller,
+        r#"/config set providers.openai.default_model { model = "SECRET-VALUE" }"#,
+    );
+
+    assert_eq!(result.operation_id, Some(operation_id));
+    assert!(result.output.is_error);
+    assert_eq!(
+        result.output.content,
+        "Configuration change was rejected.\n\
+         Diagnostic: llm_providers.default_model: use a provider/model:level target (ids: llm_providers.default_model)\n\
+         Field: providers.openai.default_model\n\
+         Suggested action: Use /config show to find a setting path, then retry /config set with a valid TOML value."
+    );
+    assert!(!result.output.content.contains("SECRET-VALUE"));
+    let presentation = result.output.presentation.as_ref().unwrap();
+    assert_eq!(presentation.plain_text(), result.output.content);
+    assert!(presentation.template.contains("llm_providers.default_model"));
+    assert!(!presentation.template.contains("SECRET-VALUE"));
+    assert_eq!(
+        state
+            .lock()
+            .unwrap()
+            .set_args
+            .as_ref()
+            .map(|(path, value, _)| (path.as_str(), value.as_str())),
+        Some((
+            "providers.openai.default_model",
+            r#"{ model = "SECRET-VALUE" }"#,
+        ))
     );
 }
 
@@ -1222,7 +1312,7 @@ struct ReloaderState {
     calls: usize,
     operation_ids: Vec<OperationId>,
     sources: Vec<OperationSource>,
-    fail: bool,
+    failure: Option<CoreError>,
 }
 
 struct RecordingReloader {
@@ -1239,8 +1329,8 @@ impl OperationReloader for RecordingReloader {
         state.calls += 1;
         state.operation_ids.push(operation.operation_id().clone());
         state.sources.push(operation.source());
-        if state.fail {
-            return Err(CoreError::Config("underlying secret detail".to_string()));
+        if let Some(error) = state.failure.take() {
+            return Err(error);
         }
         Ok(OperationResult {
             operation_id: operation.operation_id().clone(),
@@ -1330,6 +1420,7 @@ struct SaveEditorState {
     calls: usize,
     operation_id: OperationId,
     set_args: Option<(String, String, OperationSource)>,
+    set_validation: Option<ConfigDiagnostic>,
     unset_source: Option<OperationSource>,
     save_sources: Vec<OperationSource>,
 }
@@ -1342,6 +1433,7 @@ impl SaveEditor {
                 calls: 0,
                 operation_id,
                 set_args: None,
+                set_validation: None,
                 unset_source: None,
                 save_sources: Vec::new(),
             })),
@@ -1391,6 +1483,11 @@ impl ConfigEditor for SaveEditor {
                 EditorReply {
                     operation_id: None,
                     outcome: Err(EditorError::InvalidPath),
+                }
+            } else if let Some(diagnostic) = state.set_validation.take() {
+                EditorReply {
+                    operation_id: Some(state.operation_id.clone()),
+                    outcome: Err(EditorError::ValidationRejected(diagnostic)),
                 }
             } else {
                 EditorReply {

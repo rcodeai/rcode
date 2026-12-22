@@ -38,16 +38,19 @@ pub use io::CliIo;
 use crate::bus::EventStreams;
 use crate::checkpoint::{DrainControl, HistoryCheckpointParticipant};
 use crate::bindings::CliBindings;
-use crate::config::{read_section, system_home, ResolvedFrontendConfig, CONFIG_NAMESPACE};
+use crate::config::{
+    read_section, system_home, ResolvedFrontendConfig, CLI_OWNER, CONFIG_NAMESPACE,
+};
 use crate::plain::PlainSurface;
 use crate::runtime::Ui;
 use crate::state::{lock, CliState};
 use crate::surface::Surface;
 use async_trait::async_trait;
 use rcode_core::{
-    BoxFuture, CheckpointParticipation, ConfigResolutionContext, ConfigValidationPayload,
-    CoreError, CoreResult, Extension, HookOutcome, InterruptSignalPayload, QuiescePhase, Scope,
-    StateKey, HOOK_CONFIG_VALIDATE, HOOK_SIGNAL_INTERRUPT,
+    BoxFuture, CheckpointParticipation, ConfigDiagnostic, ConfigResolutionContext,
+    ConfigValidationPayload, CoreError, CoreResult, Extension, HookOutcome,
+    InterruptSignalPayload, QuiescePhase, Scope, StateKey, HOOK_CONFIG_VALIDATE,
+    HOOK_SIGNAL_INTERRUPT,
 };
 use rcode_protocol::{OperationContext, OperationIdIssuer, SessionController};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -324,7 +327,7 @@ fn validate_config(
     let graph = match bindings.verify() {
         Ok(graph) => graph,
         Err(error) => {
-            payload.rejection_reason = Some(error.to_string());
+            payload.rejection_reason = Some(error.diagnostic(CLI_OWNER));
             return Ok(HookOutcome::ShortCircuit);
         }
     };
@@ -332,19 +335,27 @@ fn validate_config(
         Ok(parsed) => match bindings.resolve_with_graph(&graph, Arc::clone(&payload.candidate)) {
             Ok(evaluated) if evaluated == parsed => Ok(HookOutcome::Continue),
             Ok(_) => {
-                payload.rejection_reason =
-                    Some("frontend configuration facts do not match parsed values".to_string());
+                payload.rejection_reason = Some(ConfigDiagnostic::new(
+                    CLI_OWNER,
+                    "",
+                    "fact_mismatch",
+                    "frontend configuration facts do not match parsed values",
+                ));
                 Ok(HookOutcome::ShortCircuit)
             }
             Err(_) => {
-                payload.rejection_reason =
-                    Some("frontend configuration values could not be resolved".to_string());
+                payload.rejection_reason = Some(ConfigDiagnostic::new(
+                    CLI_OWNER,
+                    "",
+                    "resolve_failed",
+                    "frontend configuration values could not be resolved",
+                ));
                 Ok(HookOutcome::ShortCircuit)
             }
         },
         Err(error) => {
             // Resolver failures are value-free and serde details are never echoed.
-            payload.rejection_reason = Some(error.to_string());
+            payload.rejection_reason = Some(error.into_diagnostic());
             Ok(HookOutcome::ShortCircuit)
         }
     }
@@ -507,10 +518,13 @@ mod tests {
                 .expect("validator returns short circuit"),
             HookOutcome::ShortCircuit
         ));
-        assert_eq!(
-            payload.rejection_reason.as_deref(),
-            Some("invalid 'frontend.top_status_bar' configuration value")
-        );
+        let reason = payload
+            .rejection_reason
+            .expect("rejection carries a structured diagnostic");
+        assert_eq!(reason.owner(), "frontend_shared");
+        assert_eq!(reason.field(), "frontend.top_status_bar");
+        assert_eq!(reason.code(), "invalid_type");
+        assert_eq!(reason.guidance(), "use an array of status template strings");
     }
 
     #[test]
@@ -534,7 +548,7 @@ mod tests {
         let bindings = CliBindings::register(&scope, &resolution)
             .expect("frontend owner bindings register");
         let expected_reason = match bindings.verify() {
-            Err(error) => error.to_string(),
+            Err(error) => error.diagnostic(CLI_OWNER),
             Ok(_) => panic!("duplicate owner graph should be rejected"),
         };
         let mut invalid_document = rcode_core::ConfigDocument::new();
@@ -555,10 +569,7 @@ mod tests {
                 .expect("validator returns short circuit"),
             HookOutcome::ShortCircuit
         ));
-        assert_eq!(
-            payload.rejection_reason.as_deref(),
-            Some(expected_reason.as_str())
-        );
+        assert_eq!(payload.rejection_reason, Some(expected_reason));
     }
 
     #[tokio::test]

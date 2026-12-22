@@ -24,17 +24,17 @@ pub use config::{LogFormat, ObservabilityConfig};
 
 use crate::checkpoint::MetricsParticipant;
 use crate::config::{
-    format_comparator, log_file_comparator, system_home, FORMAT_COMPARATOR_ID,
-    LOG_FILE_COMPARATOR_ID, NAMESPACE,
+    diagnose_invalid_section, format_comparator, log_file_comparator, system_home,
+    FORMAT_COMPARATOR_ID, LOG_FILE_COMPARATOR_ID, NAMESPACE,
 };
 use crate::logging::{install_subscriber, open_writer, LiveConfig, SharedWriter};
 use crate::metrics::{MetricsCollector, TrackingConfig};
 use rcode_config_contract::{BindingGraph, BindingRegistry, OwnerRegistration};
 use rcode_core::{
-    CheckpointParticipant, CheckpointParticipation, ConfigPath, ConfigResolutionContext,
-    ConfigSnapshot, ConfigValidationPayload, CoreError, CoreResult, EventEnvelope, EventReceiver,
-    Extension, HookOutcome, QuiescePhase, Scope, ScopeFilter, HOOK_CONFIG_VALIDATE,
-    TOPIC_CONFIG_RELOAD_FAILED, TOPIC_CONFIG_RELOADED,
+    CheckpointParticipant, CheckpointParticipation, ConfigDiagnostic, ConfigPath,
+    ConfigResolutionContext, ConfigSnapshot, ConfigValidationPayload, CoreError, CoreResult,
+    EventEnvelope, EventReceiver, Extension, HookOutcome, QuiescePhase, Scope, ScopeFilter,
+    HOOK_CONFIG_VALIDATE, TOPIC_CONFIG_RELOAD_FAILED, TOPIC_CONFIG_RELOADED,
 };
 use rcode_protocol::topics;
 use rcode_protocol::MetricsReader;
@@ -300,13 +300,12 @@ fn validation_outcome(
     payload: &mut ConfigValidationPayload,
     registry: &BindingRegistry,
     owner: &OwnerBindings,
+    resolution: &ConfigResolutionContext,
 ) -> CoreResult<HookOutcome> {
     let graph = match registry.verify() {
         Ok(graph) => graph,
         Err(error) => {
-            payload.rejection_reason = Some(format!(
-                "observability configuration binding graph verification failed: {error}"
-            ));
+            payload.rejection_reason = Some(error.diagnostic(NAMESPACE));
             return Ok(HookOutcome::ShortCircuit);
         }
     };
@@ -316,13 +315,27 @@ fn validation_outcome(
         Arc::clone(&payload.candidate),
     ) {
         Ok(config) => config,
-        Err(error) => {
-            payload.rejection_reason = Some(error.to_string());
+        Err(_) => {
+            let diagnostic = diagnose_invalid_section(payload.candidate.document(), resolution)
+                .unwrap_or_else(|| {
+                    ConfigDiagnostic::new(
+                        NAMESPACE,
+                        "",
+                        "evaluation_failed",
+                        "check the observability configuration binding declaration",
+                    )
+                });
+            payload.rejection_reason = Some(diagnostic);
             return Ok(HookOutcome::ShortCircuit);
         }
     };
     if EnvFilter::try_new(&config.log_filter).is_err() {
-        payload.rejection_reason = Some("observability.log_filter is invalid".to_string());
+        payload.rejection_reason = Some(ConfigDiagnostic::new(
+            NAMESPACE,
+            "log_filter",
+            "invalid_filter",
+            "use a valid tracing EnvFilter directive (for example \"info\")",
+        ));
         return Ok(HookOutcome::ShortCircuit);
     }
     Ok(HookOutcome::Continue)
@@ -411,10 +424,12 @@ impl ObservabilityExtension {
         registry: Arc<BindingRegistry>,
         owner: OwnerBindings,
     ) -> CoreResult<()> {
+        let resolution = Arc::clone(&self.resolution);
         scope.hooks().register(&HOOK_CONFIG_VALIDATE, 0, move |_scope, payload| {
             let registry = Arc::clone(&registry);
             let owner = owner.clone();
-            Box::pin(async move { validation_outcome(payload, &registry, &owner) })
+            let resolution = Arc::clone(&resolution);
+            Box::pin(async move { validation_outcome(payload, &registry, &owner, &resolution) })
         })
     }
 

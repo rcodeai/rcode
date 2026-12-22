@@ -83,11 +83,13 @@ The exclusions in [`spec.md`](spec.md#exclusions-must-not) are equally binding:
 
 Give each extension its own stable top-level config namespace. Deserialize its section into a typed config owned by that extension, with explicit defaults and unknown-field handling. Read the committed snapshot on each operation rather than keeping an untracked copy.
 
-Register a side-effect-free `HOOK_CONFIG_VALIDATE` callback during `init`. It validates the supplied candidate and rejects malformed values with a value-free reason; validation must not activate or mutate runtime resources. Core runs this callback during startup and atomic reload.
+Register a side-effect-free `HOOK_CONFIG_VALIDATE` callback during `init`; validation must not activate or mutate runtime resources. Core runs it during startup and atomic reload. On every expected rejection, set `ConfigValidationPayload.rejection_reason` to `Some(ConfigDiagnostic::new(owner, field, code, guidance))` and return `HookOutcome::ShortCircuit`.
+
+Every owner must supply an actionable diagnostic: the owner name, the narrowest static field or rule label, a stable `code`, and `guidance` stating the violated constraint or corrective action. Never derive public text from raw values, dynamic keys, or arbitrary error strings. The same diagnostic is reported once to all subscribers through `CoreError::ConfigReloadRejected`, the rendered `ConfigReloadFailedEvent.reason`, `operation.message.content`, and private errors.
 
 The existing `post_init` callback runs after successful startup validation and restart-required registry freeze, so activate resources derived from startup config there. Apply committed reloads from `run`.
 
-For owner-scoped typed config, register declarations and facts through `rcode-config-contract`'s `OwnerRegistration` during `init`; the existing validation callback calls `BindingRegistry::verify()` before evaluating its candidate. This uses the existing lifecycle and does not add a Core phase.
+For owner-scoped typed config, register declarations and facts through `rcode-config-contract`'s `OwnerRegistration` during `init`; the existing validation callback calls `BindingRegistry::verify()` before evaluating its candidate. `BindingGraphError::diagnostic(owner)` supplies a `ConfigDiagnostic` for a graph failure, which sets `rejection_reason` and returns `HookOutcome::ShortCircuit` like any validator rejection. This uses the existing lifecycle and does not add a Core phase.
 
 Extension configuration contributions through `ConfigOverrides` are plain data merged by `rcode-config-loader`; they are never persisted to TOML or checkpoints and cannot change restart-required configuration.
 
