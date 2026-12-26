@@ -260,23 +260,27 @@ Message roles must be valid, and every assistant tool call must have exactly one
 
 The active tool history is the suffix after the latest user message or final assistant message without tool calls; if neither boundary exists, trailing tool history is active.
 
-Active continuation remains strictly pinned to the provider, model, dialect, capability, effective scope, and required request prefix. A missing or mismatched active continuation fails rather than being downgraded to ordinary history.
+Active continuation remains strictly pinned to the provider, model, dialect, capability, effective scope, and required request prefix. Missing or mismatched active continuation, malformed envelopes, invalid tool pairing, or prefix computation errors fail rather than downgrading to ordinary history; hooks cannot bypass an active binding.
 
-For settled history, a change in provider, model, dialect, effective scope, or native-continuation capability may instead be sent as ordinary history: rcode omits only the incompatible native envelope from the outgoing copy, leaves stored history unchanged, and never reruns tools.
+For settled history, a change in provider, model, dialect, effective scope, native-continuation capability, or a well-formed nonmatching request prefix may be sent as ordinary history. rcode omits only incompatible native envelopes from the outgoing copy, leaves stored history unchanged, never reruns tools, and synthesizes no reasoning.
 
-This permits a provider/model switch from A to B and back to A when the history is otherwise unchanged. It does not relax structural validation or proof checks: when the identity still matches, a missing or mismatched prefix—including one caused by truncation, reordering, or changed system prompt or tools—still fails.
+This permits a provider/model switch from A to B and back to A, or continued chat after a system prompt, tools, or prefix change. Historical tool calls and results remain ordinary paired messages even when a tool is removed or no longer registered; only current definitions are advertised.
+
+Fallback neither authorizes execution nor changes response verification. For display, unavailable or removed tools produce no fabricated frame or synthesized Markdown; tool headers, confirmed failure summaries, and authorized canonical detail remain available.
 
 The continuation envelope remains version 1, but its request-prefix fingerprint uses the clean-cutover v2 domain. It covers the effective provider, model, system prompt, message prefix, tools, and request extras; it excludes `temperature`, `thinking_level`, `max_tokens`, `timeout_ms`, and `max_retries`.
 
 Changes to those excluded controls alone do not invalidate the proof. Previous prefix proofs are not migrated or accepted.
 
-Hooks and fallback candidates cannot bypass the shape or prefix checks: before-request hooks receive copies without native envelopes, hook-supplied values are discarded, and each fallback candidate is validated independently.
+Hooks and fallback candidates cannot bypass structural or active-binding checks: before-request hooks receive copies without native envelopes, hook-supplied values are discarded, and each fallback candidate is validated independently.
+
+Direct adapters still reject foreign or invalid envelopes; ordinary projection is the runtime's responsibility.
 
 The complete native payload remains attached to the assistant message and is retained by session history, checkpoints, and completed-response events. Provider-returned payloads may contain sensitive data, so treat those stores and event consumers accordingly.
 
 Native continuation does not change existing history storage or checkpoint retention behavior.
 
-`LLM_BEFORE_REQUEST` receives request-message copies with both `provider_continuation` and `thinking_display` removed; `LLM_AFTER_RESPONSE` does not receive the native envelope.
+`LLM_BEFORE_REQUEST` receives request-message copies with `provider_continuation`, `thinking_display`, and `tool_presentation` removed; `LLM_AFTER_RESPONSE` does not receive the native envelope.
 
 Unrelated message and response data remains available to the hooks. See `LLM-API-02`, `LLM-API-03`, `PROTO-API-05`, `AGT-API-04`, and `AGT-ACC-21..23`.
 

@@ -310,6 +310,9 @@ struct TestController {
     injection_enqueues: Mutex<Vec<(OperationSource, InjectionTarget, InjectionRequest)>>,
     injection_pops: Mutex<Vec<(OperationSource, InjectionTarget, InjectionRole)>>,
     next_injection_id: Mutex<u64>,
+    retry_failure: Mutex<Option<String>>,
+    retry_gate: Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
+    retried_sessions: Mutex<Vec<SessionId>>,
 }
 #[async_trait]
 impl SessionController for TestController {
@@ -755,6 +758,44 @@ impl SessionController for TestController {
         Err(fixture_error())
     }
 
+    async fn retry_turn(
+        &self,
+        operation: OperationContext,
+        session_id: &SessionId,
+        _turn_id: TurnId,
+        _source_frontend: String,
+    ) -> CoreResult<OperationResult<rcode_protocol::TurnCompletedEvent>> {
+        self.retried_sessions
+            .lock()
+            .expect("retried sessions lock")
+            .push(session_id.clone());
+        let gate = self
+            .retry_gate
+            .lock()
+            .expect("retry gate lock")
+            .clone();
+        if let Some((entered, release)) = gate {
+            entered.notify_one();
+            release.notified().await;
+        }
+        let message = self
+            .retry_failure
+            .lock()
+            .expect("retry failure lock")
+            .clone()
+            .unwrap_or_else(|| fixture_error().to_string());
+        complete_test_operation(
+            &self.scope,
+            operation,
+            "turn.submit",
+            None,
+            ActivityStatus::Failed,
+            Some(session_id.clone()),
+        )
+        .await?;
+        Err(CoreError::Config(message))
+    }
+
     async fn load_session_messages(&self, session_id: &SessionId) -> CoreResult<Vec<DialogMessage>> {
         self.loaded.lock().expect("loaded lock").push(session_id.clone());
         if self.fail_seed.as_ref() == Some(session_id) {
@@ -1084,6 +1125,15 @@ struct ViewSnapshot {
     sync_count: usize,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SessionNoticeRecord {
+    session_id: Option<SessionId>,
+    kind: OutputKind,
+    content: String,
+    origin: SessionNoticeOrigin,
+    stream_chunk: bool,
+}
+
 #[derive(Default)]
 struct SurfaceLog {
     seeded: Vec<(SessionId, Vec<DialogMessage>)>,
@@ -1092,6 +1142,7 @@ struct SurfaceLog {
     hydrated_tool_intervals: Vec<(SessionId, Vec<ToolPresentation>)>,
     forgotten: Vec<SessionId>,
     session_transcripts: HashMap<SessionId, Vec<String>>,
+    session_notices: Vec<SessionNoticeRecord>,
     writes: Vec<String>,
     echoed_submissions: Vec<String>,
     injection_views: Vec<(SessionId, Vec<InjectionTarget>, Vec<PendingInjection>)>,
@@ -1210,6 +1261,29 @@ impl Surface for TestSurface {
                 .push(content.to_string());
         }
         self.write(kind, content, stream_chunk).await
+    }
+    async fn write_session_notice(
+        &mut self,
+        session_id: Option<&SessionId>,
+        kind: OutputKind,
+        content: &str,
+        origin: SessionNoticeOrigin,
+        _standard: bool,
+        stream_chunk: bool,
+    ) -> CoreResult<()> {
+        self.log
+            .lock()
+            .expect("surface lock")
+            .session_notices
+            .push(SessionNoticeRecord {
+                session_id: session_id.cloned(),
+                kind,
+                content: content.to_string(),
+                origin,
+                stream_chunk,
+            });
+        self.write_session(session_id, kind, content, stream_chunk)
+            .await
     }
 
     async fn seed_session_history(
@@ -1487,6 +1561,9 @@ fn replay_controller(
         injection_enqueues: Mutex::new(Vec::new()),
         injection_pops: Mutex::new(Vec::new()),
         next_injection_id: Mutex::new(0),
+        retry_failure: Mutex::new(None),
+        retry_gate: Mutex::new(None),
+        retried_sessions: Mutex::new(Vec::new()),
     })
 }
 
@@ -1727,6 +1804,9 @@ impl Harness {
             injection_enqueues: Mutex::new(Vec::new()),
             injection_pops: Mutex::new(Vec::new()),
             next_injection_id: Mutex::new(0),
+            retry_failure: Mutex::new(None),
+            retry_gate: Mutex::new(None),
+            retried_sessions: Mutex::new(Vec::new()),
         });
         let controller_service: Arc<dyn SessionController> = controller.clone();
         scope.register_service::<dyn SessionController>(controller_service).expect("controller registers");
@@ -5691,6 +5771,10 @@ async fn retry_rejections_are_private_and_do_not_echo() {
     let log = Arc::new(Mutex::new(SurfaceLog::default()));
     let mut ui = generic_confirmation_ui(&scope, Arc::clone(&log));
     ui.refresh_command_view().expect("command view refreshes");
+    let mut displayed = scope
+        .event_bus()
+        .subscribe(&topics::FRONTEND_OUTPUT_DISPLAY, ScopeFilter::All)
+        .expect("display topic subscribes");
 
     ui.handle_input(InputEvent::Line("/retry".to_string()))
         .await
@@ -5706,20 +5790,269 @@ async fn retry_rejections_are_private_and_do_not_echo() {
         log.echoed_submissions
     );
     assert!(
-        log.timeline.iter().all(|entry| !entry.starts_with("write:")),
-        "rejections must not mutate the transcript: {:?}",
+        log.presentation_targets.is_empty(),
+        "/retry rejections must not open a popup: {:?}",
+        log.presentation_targets
+    );
+    assert!(
+        log.presentations.is_empty(),
+        "/retry rejections must not use a private presentation: {:?}",
+        log.presentations
+    );
+    assert!(
+        log.timeline.iter().all(|entry| !entry.starts_with("presentation:")),
+        "rejections must not present a popup: {:?}",
         log.timeline
     );
-    assert_eq!(log.presentation_targets.len(), 2, "{:?}", log.presentation_targets);
+    assert!(
+        log.session_transcripts.is_empty(),
+        "no-focus rejections must not attach to a session: {:?}",
+        log.session_transcripts
+    );
+    assert_eq!(log.session_notices.len(), 2, "{:?}", log.session_notices);
+    for notice in &log.session_notices {
+        assert_eq!(notice.session_id, None, "no-focus feedback has no session");
+        assert_eq!(notice.kind, OutputKind::Error);
+        assert_eq!(notice.origin, SessionNoticeOrigin::TurnFailed);
+        assert!(!notice.stream_chunk);
+    }
+    assert!(
+        log.session_notices[0].content.contains("no focused session"),
+        "{:?}",
+        log.session_notices
+    );
+    assert!(
+        log.session_notices[1].content.contains("/retry"),
+        "{:?}",
+        log.session_notices
+    );
+    drop(log);
+    let published = tokio::select! {
+        biased;
+        event = displayed.recv() => Some(event),
+        _ = tokio::task::yield_now() => None,
+    };
+    assert!(
+        published.is_none(),
+        "/retry rejections must not publish output: {published:?}"
+    );
+}
+
+#[tokio::test]
+async fn retry_rejection_stays_with_the_initiating_session_after_focus_switch() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let a = meta("session-a", None);
+    let b = meta("session-b", None);
+    let mut harness = Harness::start(
+        directory.path(),
+        vec![a.clone(), b.clone()],
+        vec![a.clone(), b.clone()],
+        None,
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(harness.initial.focused, Some(a.session_id.clone()));
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    *harness
+        .controller
+        .retry_gate
+        .lock()
+        .expect("retry gate lock") = Some((Arc::clone(&entered), Arc::clone(&release)));
+    *harness
+        .controller
+        .retry_failure
+        .lock()
+        .expect("retry failure lock") =
+        Some("agent retry rejected: unsafe phase".to_string());
+    let mut submitted = harness
+        .scope
+        .event_bus()
+        .subscribe(&topics::SESSION_TURN_SUBMITTED, ScopeFilter::All)
+        .expect("submitted topic subscribes");
+    let mut completed = harness
+        .scope
+        .event_bus()
+        .subscribe(&topics::SESSION_TURN_COMPLETED, ScopeFilter::All)
+        .expect("completed topic subscribes");
+
+    harness.send("/retry");
+    tokio::time::timeout(WAIT, entered.notified())
+        .await
+        .expect("retry reaches the controller gate");
+    assert_eq!(
+        harness
+            .controller
+            .retried_sessions
+            .lock()
+            .expect("retried sessions lock")
+            .as_slice(),
+        &[a.session_id.clone()]
+    );
+
+    harness.send("/session sw session-b");
+    let view = harness
+        .next_view(|view| view.focused.as_ref() == Some(&b.session_id))
+        .await;
+    assert_eq!(view.focused, Some(b.session_id.clone()));
+    let mut displayed = harness
+        .scope
+        .event_bus()
+        .subscribe(&topics::FRONTEND_OUTPUT_DISPLAY, ScopeFilter::All)
+        .expect("display topic subscribes");
+
+    release.notify_one();
+    let log_handle = Arc::clone(&harness.log);
+    tokio::time::timeout(WAIT, async {
+        loop {
+            if !log_handle
+                .lock()
+                .expect("surface lock")
+                .session_notices
+                .is_empty()
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("retry rejection settles as a session notice");
+
+    let log = harness.log.lock().expect("surface lock");
+    assert!(
+        log.presentation_targets.is_empty(),
+        "async retry rejection must not popup: {:?}",
+        log.presentation_targets
+    );
+    assert!(
+        log.presentations.is_empty(),
+        "async retry rejection must not present: {:?}",
+        log.presentations
+    );
+    assert_eq!(
+        log.echoed_submissions,
+        vec!["/session sw session-b".to_string()],
+        "only the focus switch command echoes; /retry must not echo: {:?}",
+        log.echoed_submissions
+    );
+    assert_eq!(log.session_notices.len(), 1, "{:?}", log.session_notices);
+    let notice = &log.session_notices[0];
+    assert_eq!(notice.session_id, Some(a.session_id.clone()));
+    assert_eq!(notice.kind, OutputKind::Error);
+    assert_eq!(notice.origin, SessionNoticeOrigin::TurnFailed);
+    assert!(!notice.stream_chunk);
+    assert!(
+        notice
+            .content
+            .contains("failed to retry turn: configuration error: agent retry rejected: unsafe phase"),
+        "{:?}",
+        notice.content
+    );
     assert!(log
-        .presentation_targets
-        .iter()
-        .all(|target| *target == PresentationTarget::Popup));
+        .session_transcripts
+        .get(&a.session_id)
+        .is_some_and(|lines| lines.iter().any(|line| line.contains("unsafe phase"))));
+    assert!(!log.session_transcripts.contains_key(&b.session_id));
+    assert_eq!(lock(&harness.state).focused, Some(b.session_id.clone()));
+    drop(log);
+    let published = tokio::select! {
+        biased;
+        event = displayed.recv() => Some(event),
+        _ = tokio::task::yield_now() => None,
+    };
+    assert!(
+        published.is_none(),
+        "async retry rejection must not publish output: {published:?}"
+    );
+    let unexpected_submission = tokio::select! {
+        biased;
+        event = submitted.recv() => Some(event),
+        _ = tokio::task::yield_now() => None,
+    };
+    assert!(
+        unexpected_submission.is_none(),
+        "/retry must not submit a prompt"
+    );
+    let unexpected_completion = tokio::select! {
+        biased;
+        event = completed.recv() => Some(event),
+        _ = tokio::task::yield_now() => None,
+    };
+    assert!(
+        unexpected_completion.is_none(),
+        "/retry must not fabricate a turn"
+    );
+    harness.finish().await;
+}
+
+#[tokio::test]
+async fn focused_retry_surplus_argument_rejection_uses_the_focused_session_notice() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let a = meta("session-a", None);
+    let harness = Harness::start(
+        directory.path(),
+        vec![a.clone()],
+        vec![a.clone()],
+        None,
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(harness.initial.focused, Some(a.session_id.clone()));
+    harness.send("/retry extra");
+    let log_handle = Arc::clone(&harness.log);
+    tokio::time::timeout(WAIT, async {
+        loop {
+            if !log_handle
+                .lock()
+                .expect("surface lock")
+                .session_notices
+                .is_empty()
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("surplus argument rejection settles as a session notice");
+    assert!(
+        harness
+            .controller
+            .retried_sessions
+            .lock()
+            .expect("retried sessions lock")
+            .is_empty(),
+        "rejected syntax must not dispatch a retry"
+    );
+    let log = harness.log.lock().expect("surface lock");
+    assert!(
+        log.presentation_targets.is_empty(),
+        "surplus arguments must not popup: {:?}",
+        log.presentation_targets
+    );
+    assert!(
+        log.echoed_submissions.is_empty(),
+        "/retry must not echo: {:?}",
+        log.echoed_submissions
+    );
+    assert_eq!(log.session_notices.len(), 1, "{:?}", log.session_notices);
+    let notice = &log.session_notices[0];
+    assert_eq!(notice.session_id, Some(a.session_id.clone()));
+    assert_eq!(notice.kind, OutputKind::Error);
+    assert_eq!(notice.origin, SessionNoticeOrigin::TurnFailed);
+    assert!(!notice.stream_chunk);
+    assert!(notice.content.contains("/retry"), "{:?}", notice.content);
     assert!(log
-        .writes
-        .iter()
-        .any(|write| write.contains("no focused session")));
-    assert!(log.writes.iter().any(|write| write.contains("/retry")));
+        .session_transcripts
+        .get(&a.session_id)
+        .is_some_and(|lines| lines.iter().any(|line| line.contains("/retry"))));
+    drop(log);
+    harness.finish().await;
 }
 
 #[tokio::test]

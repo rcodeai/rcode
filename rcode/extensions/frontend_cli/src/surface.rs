@@ -82,6 +82,15 @@ impl SessionNoticeOrigin {
         }
     }
 
+    /// Whether unmodified content carries this origin's default prefix label.
+    pub(crate) fn has_standard_prefix(self, content: &str) -> bool {
+        match self {
+            Self::Llm => content.starts_with(crate::display::LLM_ERROR_PREFIX),
+            Self::TurnFailed => content.starts_with(crate::display::TURN_FAILED_PREFIX),
+            Self::TurnCancelled | Self::TurnMaxIterations | Self::TurnShortCircuited => true,
+        }
+    }
+
     #[cfg(feature = "tui")]
     pub(crate) fn activity_status(self) -> ActivityStatus {
         match self {

@@ -226,7 +226,7 @@ Provider extra is storage metadata, not conversation content. It is excluded fro
 
 A tool's optional stable `display_id` and final display eligibility are recorded in compact presentation metadata, never in presentation DTOs. Only confirmed matching provider outcomes, including real errors, qualify. Replay checks the whole ordered assistant batch, position, session, call, and tool attribution before invoking any callback.
 
-A valid unknown outcome suppresses only its own frame. Saved extra is never passed without a matching stable provider ID; unverifiable or mismatched frames are omitted, and malformed private fields must not disable reference redaction. Missing or ambiguous provenance, unavailable providers, and empty returns produce no frame.
+A valid unknown outcome suppresses only its own frame. Saved extra is never passed without a matching stable provider ID; unverifiable or mismatched frames are omitted, and malformed private fields must not disable reference redaction. Missing or ambiguous provenance, unavailable providers (including a removed or disabled tool), and empty returns produce no frame or synthesized Markdown; tool headers, confirmed failure summaries, and authorized `/tools` detail remain available.
 
 A terminal background report uses the same verified provider callback rules with the original call's true result and accepted extra. Its presentation identity is independent of the acknowledgement row; unknown outcomes and invalid provenance produce no frame, and private task provenance is not exposed.
 

@@ -407,13 +407,22 @@ fn native_prefix_digest(request: &LlmRequest, prefix_len: usize) -> CoreResult<S
     Ok(encoded)
 }
 
+enum NativeBinding {
+    Matched,
+    PrefixMismatch,
+}
+
+fn native_prefix_mismatch_error() -> CoreError {
+    continuation_error("native continuation SHA-256 request-prefix fingerprint does not match")
+}
+
 fn validate_native_binding(
     continuation: &ProviderContinuation,
     provider: &dyn LlmProvider,
     request: &LlmRequest,
     capability: &NativeContinuationCapability,
     prefix_len: usize,
-) -> CoreResult<()> {
+) -> CoreResult<NativeBinding> {
     if continuation.version != 1 {
         return Err(continuation_error(format!(
             "unsupported native continuation version {}",
@@ -442,11 +451,9 @@ fn validate_native_binding(
     }
     let expected_prefix = native_prefix_digest(request, prefix_len)?;
     if continuation.prefix != expected_prefix {
-        return Err(continuation_error(
-            "native continuation SHA-256 request-prefix fingerprint does not match",
-        ));
+        return Ok(NativeBinding::PrefixMismatch);
     }
-    Ok(())
+    Ok(NativeBinding::Matched)
 }
 
 fn mask_request_message_keys(request: &mut LlmRequest) {
@@ -550,6 +557,7 @@ fn attach_native_history(
         return Ok(());
     }
 
+    let mut attach = Vec::with_capacity(continuations.len());
     for entry in continuations {
         if !native_identity_matches(&entry.continuation, provider, request, capability) {
             if entry.index >= active_history_start {
@@ -579,21 +587,25 @@ fn attach_native_history(
                 entry.index
             )));
         }
-        validate_native_binding(
+        match validate_native_binding(
             &entry.continuation,
             provider,
             request,
             capability.expect("matching native identity requires a capability"),
             entry.index,
-        )?;
+        )? {
+            NativeBinding::Matched => attach.push(entry),
+            NativeBinding::PrefixMismatch if entry.index >= active_history_start => {
+                return Err(native_prefix_mismatch_error());
+            }
+            NativeBinding::PrefixMismatch => {}
+        }
     }
 
-    for entry in continuations {
-        if native_identity_matches(&entry.continuation, provider, request, capability) {
-            request.messages[entry.index]
-                .extra
-                .insert(PROVIDER_CONTINUATION_KEY.to_string(), entry.value.clone());
-        }
+    for entry in attach {
+        request.messages[entry.index]
+            .extra
+            .insert(PROVIDER_CONTINUATION_KEY.to_string(), entry.value.clone());
     }
     Ok(())
 }
@@ -705,13 +717,16 @@ fn capture_native_response(
                     "provider returned native continuation without an advertised capability",
                 )
             })?;
-            validate_native_binding(
+            match validate_native_binding(
                 &continuation,
                 attempt.provider.as_ref(),
                 &attempt.request,
                 capability,
                 attempt.request.messages.len(),
-            )?;
+            )? {
+                NativeBinding::Matched => {}
+                NativeBinding::PrefixMismatch => return Err(native_prefix_mismatch_error()),
+            }
             Some(NativeResponseState {
                 value,
                 content: response.message.content.clone(),

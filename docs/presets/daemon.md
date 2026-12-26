@@ -366,7 +366,7 @@ List summaries omit `content`, `preview`, and callback display fields (`result_m
 
 Detail reads return only the requested UTF-8 byte range in `presentation.content`, with `next_offset` when more content remains (`null` when complete). They also expose the same live or final display fields as events: a running invocation may carry `preview`, and a confirmed finalized invocation may carry `result_markdown` (at most 64 KiB bytes including its explicit `[truncated]` omission marker), `result_max_lines`, and `result_header_suffix`.
 
-A `backgrounded` acknowledgement exposes no canonical content or `result_markdown`. A terminal report uses its own stable execution identity, carries the true result content, and follows the same verified result-callback rules as other snapshots; unknown outcomes and invalid provenance produce no frame.
+A `backgrounded` acknowledgement exposes no canonical content or `result_markdown`. A terminal report uses its own stable execution identity, carries the true result content, and follows the same verified result-callback rules as other snapshots; unknown outcomes, invalid provenance, and unavailable providers produce no frame or synthesized Markdown.
 
 A `reference` presentation omits canonical bridge body content and `result_markdown`; its typed `child_agent_id` is resolved only through `session.subagents.view`. A live reference may still supply its current `preview`. A confirmed failed reference exposes its full stored error through the existing `content` paging contract, even if it failed before establishing a child link.
 

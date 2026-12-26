@@ -208,7 +208,9 @@ Clients show a separate rewrite notice once when `hook_rewritten` is true, even 
 
 `ToolPresentationHandle::submit_extra` accepts one provider display object per invocation, at most 16 KiB as compact JSON; duplicate, late, or oversized submissions are rejected. Only a confirmed result retains it, stored as optional `DialogMessage.extra.tool_presentation.provider_extra` beside the canonical result. It is excluded from LLM input, hooks, raw events, presentation DTOs, accounting, fingerprints, and cache identity; callback Markdown is never stored.
 
-Optional stable `display_id` and display eligibility are recorded in compact metadata, never DTOs. Replay validates the ordered batch, position, session, call, and tool attribution, pairs the visible provider, and supplies saved extra only when `display_id` matches. Missing or ambiguous provenance, unknown outcomes, unavailable providers, empty returns, and references produce no frame; tools are never re-executed.
+Optional stable `display_id` and display eligibility are recorded in compact metadata, never DTOs. Replay validates the ordered batch, position, session, call, and tool attribution, pairs the visible provider, and supplies saved extra only when `display_id` matches. Missing or ambiguous provenance, unknown outcomes, unavailable providers (including a removed or disabled tool), empty returns, and references produce no frame or synthesized Markdown; tools are never re-executed.
+
+Tool headers, confirmed failure summaries, and authorized `/tools` detail remain available.
 
 Only the focused session's root execution text, thinking, and root tool presentations enter the main transcript. Child chunks, child tool rows, and child answer bodies are never appended to the parent.
 

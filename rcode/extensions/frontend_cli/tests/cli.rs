@@ -5475,6 +5475,17 @@ async fn retry_command_rejects_no_focus_and_surplus_arguments_without_dispatch()
     terminal.send_line("/retry extra").await;
     terminal.wait_for("/retry").await;
     terminal.wait_for_occurrences(PROMPT, 3).await;
+    terminal.drain_available();
+    assert!(
+        !terminal.output.contains("[session · turn]"),
+        "Plain renders the rejection as plain text: {}",
+        terminal.output
+    );
+    assert!(
+        terminal.output.contains("no focused session"),
+        "{}",
+        terminal.output
+    );
 
     assert!(controller.retry_calls().is_empty());
     assert!(controller
@@ -5587,6 +5598,152 @@ async fn retry_command_surfaces_controller_rejection_and_restores_the_prompt() {
     );
     let history = read_history(&history_path);
     assert!(history.contains("/retry"), "/retry is recorded in history: {history}");
+}
+
+#[tokio::test]
+async fn retry_rejection_after_focus_switch_respects_the_focused_plain_session() {
+    let scope = scope_with(&CliConfig::default());
+    let controller = install_controller(&scope);
+    controller.fail_retry("agent retry rejected: unsafe phase");
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    controller.gate_retry(Arc::clone(&entered), Arc::clone(&release));
+    let mut submitted = scope
+        .event_bus()
+        .subscribe(&topics::SESSION_TURN_SUBMITTED, ScopeFilter::All)
+        .expect("submitted topic subscribes");
+    let mut completed = scope
+        .event_bus()
+        .subscribe(&topics::SESSION_TURN_COMPLETED, ScopeFilter::All)
+        .expect("completed topic subscribes");
+
+    let (io, mut terminal) = TerminalHarness::new();
+    let (extension, handle) = start(&scope, io).await;
+    terminal.wait_for(PROMPT).await;
+    let prompts = terminal.occurrences(PROMPT);
+    terminal.send_line("/new alpha").await;
+    terminal.wait_for("[you · cli] created session s-1").await;
+    terminal.wait_for_occurrences(PROMPT, prompts + 1).await;
+    let prompts = terminal.occurrences(PROMPT);
+    terminal.send_line("/new beta").await;
+    terminal.wait_for("[you · cli] created session s-2").await;
+    terminal.wait_for_occurrences(PROMPT, prompts + 1).await;
+    let prompts = terminal.occurrences(PROMPT);
+    terminal.send_line("/session sw s-1").await;
+    terminal.wait_for("focused session s-1").await;
+    terminal.wait_for_occurrences(PROMPT, prompts + 1).await;
+
+    terminal.send_line("/retry").await;
+    tokio::time::timeout(WAIT, entered.notified())
+        .await
+        .expect("retry reaches its controller gate");
+    let calls = controller.retry_calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].session_id, SessionId::new("s-1"));
+
+    let prompts = terminal.occurrences(PROMPT);
+    terminal.send_line("/session sw s-2").await;
+    terminal.wait_for("focused session s-2").await;
+    terminal.wait_for_occurrences(PROMPT, prompts + 1).await;
+
+    let prompts = terminal.occurrences(PROMPT);
+    release.notify_one();
+    terminal.wait_for_occurrences(PROMPT, prompts + 1).await;
+    terminal.drain_available();
+    assert!(
+        !terminal.output.contains("failed to retry turn"),
+        "background retry rejection must not leak into the focused Plain session: {}",
+        terminal.output
+    );
+    assert!(
+        !terminal.output.contains("unsafe phase"),
+        "{}",
+        terminal.output
+    );
+    let unexpected_submission = tokio::select! {
+        biased;
+        event = submitted.recv() => Some(event),
+        _ = tokio::task::yield_now() => None,
+    };
+    assert!(
+        unexpected_submission.is_none(),
+        "/retry must not submit command text"
+    );
+    let unexpected_completion = tokio::select! {
+        biased;
+        event = completed.recv() => Some(event),
+        _ = tokio::task::yield_now() => None,
+    };
+    assert!(
+        unexpected_completion.is_none(),
+        "a rejected retry must not fabricate a terminal turn event"
+    );
+
+    let focus_s1 = terminal.occurrences("focused session s-1");
+    let prompts = terminal.occurrences(PROMPT);
+    terminal.send_line("/session sw s-1").await;
+    terminal
+        .wait_for_occurrences("focused session s-1", focus_s1 + 1)
+        .await;
+    terminal.wait_for_occurrences(PROMPT, prompts + 1).await;
+    terminal.drain_available();
+    assert!(
+        !terminal.output.contains("failed to retry turn"),
+        "returning to the initiating Plain session does not replay the transient rejection: {}",
+        terminal.output
+    );
+
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    controller.gate_retry(Arc::clone(&entered), Arc::clone(&release));
+    terminal.send_line("/retry").await;
+    tokio::time::timeout(WAIT, entered.notified())
+        .await
+        .expect("second retry reaches its controller gate");
+    assert_eq!(controller.retry_calls().len(), 2);
+
+    let prompts = terminal.occurrences(PROMPT);
+    let focus_s2 = terminal.occurrences("focused session s-2");
+    terminal.send_line("/session sw s-2").await;
+    terminal
+        .wait_for_occurrences("focused session s-2", focus_s2 + 1)
+        .await;
+    terminal.wait_for_occurrences(PROMPT, prompts + 1).await;
+    let focus_s1 = terminal.occurrences("focused session s-1");
+    terminal.send_line("/session sw s-1").await;
+    terminal
+        .wait_for_occurrences("focused session s-1", focus_s1 + 1)
+        .await;
+    let prompts = terminal.occurrences(PROMPT);
+    release.notify_one();
+    terminal
+        .wait_for("failed to retry turn: configuration error: agent retry rejected: unsafe phase")
+        .await;
+    terminal.wait_for_occurrences(PROMPT, prompts + 1).await;
+    terminal.drain_available();
+    assert_eq!(
+        terminal
+            .output
+            .matches("failed to retry turn: configuration error: agent retry rejected: unsafe phase")
+            .count(),
+        1,
+        "the rejected retry is shown once in plain text when its session is focused: {}",
+        terminal.output
+    );
+    assert!(
+        !terminal.output.contains("[session · turn]"),
+        "Plain keeps the rejection as plain text: {}",
+        terminal.output
+    );
+    assert!(
+        !terminal.output.contains("/retry"),
+        "/retry must not echo command input: {}",
+        terminal.output
+    );
+
+    terminal.send_line("/exit").await;
+    finish_run(handle).await;
+    extension.shutdown(&scope).await.expect("shutdown");
 }
 
 #[tokio::test]

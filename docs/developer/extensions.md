@@ -333,7 +333,7 @@ Accepted extra persists only as optional `DialogMessage.extra.tool_presentation.
 
 Optionally return a stable nonempty `Tool::display_id(&self)` to verify replay ownership. Display eligibility and that ID are recorded in compact private metadata, never emitted in presentation DTOs. Replay validates the ordered assistant batch, position, session, call, and tool attribution, then pairs the current provider and passes saved extra only when the stable ID matches.
 
-Missing or ambiguous provenance, unknown outcomes, unavailable providers, or empty callbacks produce no frame; a valid `outcome_unknown` suppresses only its own frame. Malformed private fields must not disable reference redaction. Legacy tool messages without valid presentation metadata project as generic `collapsible` rows without inferring presentation from result text.
+Missing or ambiguous provenance, unknown outcomes, unavailable providers (including removed or disabled tools), or empty callbacks produce no frame or synthesized Markdown; a valid `outcome_unknown` suppresses only its own frame. Malformed private fields must not disable reference redaction. Legacy tool messages without valid presentation metadata project as generic `collapsible` rows without inferring presentation from result text.
 
 Background task reports use the same verified result callback and display metadata rules with the original invocation's true result. A transferred call's acknowledgement row is `backgrounded` and never receives the final body or callback.
 

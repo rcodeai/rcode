@@ -348,6 +348,8 @@ struct RetryOutcome {
     session_id: SessionId,
     turn_id: TurnId,
     operation_id: OperationId,
+    live_scope: Option<ScopeId>,
+    event_floor: Option<u64>,
     result: CoreResult<()>,
 }
 
@@ -4896,10 +4898,9 @@ impl Ui {
         let FrontendOutputHookPayload { session_id, content, is_stream_chunk } = payload;
         let syntax = syntax.filter(|syntax| syntax.text == content);
         let session_notice = session_notice.map(|origin| {
-            (
-                origin,
-                standard_notice_content.as_deref() == Some(content.as_str()),
-            )
+            let standard = standard_notice_content.as_deref() == Some(content.as_str())
+                && origin.has_standard_prefix(&content);
+            (origin, standard)
         });
         let notice_default_text = error_notice.map(|candidate| candidate.is_default_text(&content));
         let notice_destination = error_notice
@@ -6538,6 +6539,9 @@ impl Ui {
         if command_name.is_some() {
             self.refresh_command_view()?;
         }
+        let retry_local = command_name
+            .as_ref()
+            .is_some_and(|classification| classification.decoded_name == "/retry");
         let private_local = command_name.as_ref().is_some_and(|classification| {
             matches!(classification.decoded_name.as_str(), "/subagent" | "/tools" | "/retry")
         });
@@ -6686,6 +6690,12 @@ impl Ui {
             Err(error) => {
                 let message = crate::commands::usage_for_input(line, self.command_view.specs())
                     .unwrap_or_else(|| error.to_string());
+                if retry_local {
+                    let session_id = lock(&self.state).focused.clone();
+                    self.write_private_retry_feedback(session_id, &message)
+                        .await?;
+                    return Ok(LineOutcome::Continue);
+                }
                 if private_local {
                     self.write_private_popup_message(&message, true).await?;
                 } else {
@@ -8210,23 +8220,36 @@ impl Ui {
     /// (`CLI-API-03`).
     async fn dispatch_retry_command(&mut self) -> CoreResult<LineOutcome> {
         let Some(session_id) = lock(&self.state).focused.clone() else {
-            self.write_private_retry_feedback("no focused session").await?;
+            self.write_private_retry_feedback(None, "no focused session")
+                .await?;
             return Ok(LineOutcome::Continue);
         };
         if self.stored_only_sessions.contains(&session_id) || !self.is_known_session(&session_id) {
-            self.write_private_retry_feedback("no focused live session").await?;
+            self.write_private_retry_feedback(Some(session_id), "no focused live session")
+                .await?;
             return Ok(LineOutcome::Continue);
         }
         if !self.focused_is_idle() {
-            self.write_private_retry_feedback("a turn is already running; wait for it to finish")
-                .await?;
+            self.write_private_retry_feedback(
+                Some(session_id),
+                "a turn is already running; wait for it to finish",
+            )
+            .await?;
             return Ok(LineOutcome::Continue);
         }
         let Some(controller) = self.scope.service::<dyn SessionController>() else {
-            self.write_private_retry_feedback("failed to retry turn: session controller unavailable")
-                .await?;
+            self.write_private_retry_feedback(
+                Some(session_id),
+                "failed to retry turn: session controller unavailable",
+            )
+            .await?;
             return Ok(LineOutcome::Continue);
         };
+        let live_scope = self
+            .live_session_scopes
+            .get(&session_id)
+            .map(|live| live.scope_id);
+        let event_floor = self.session_event_floor.get(&session_id).copied();
         let operation_id = self.issue_operation_id()?;
         let Some(permit) = self.control.try_admit() else {
             self.finish_command().await?;
@@ -8278,6 +8301,8 @@ impl Ui {
                 session_id: task_session_id,
                 turn_id: task_turn_id,
                 operation_id: task_operation_id,
+                live_scope,
+                event_floor,
                 result,
             });
         });
@@ -8285,9 +8310,62 @@ impl Ui {
         Ok(LineOutcome::Continue)
     }
 
-    async fn write_private_retry_feedback(&mut self, text: &str) -> CoreResult<()> {
-        self.write_private_popup_message(text, true).await?;
+    /// Routes a `/retry` failure through the transient session notice path (`CLI-API-03`,
+    /// `CLI-API-06`). Focused-only surfaces keep background failures silent.
+    async fn write_retry_feedback(
+        &mut self,
+        session_id: Option<SessionId>,
+        text: &str,
+    ) -> CoreResult<()> {
+        if let Some(session_id) = session_id.as_ref() {
+            if !self.is_focused(session_id) && !self.surface.isolates_session_transcripts() {
+                return Ok(());
+            }
+        }
+        self.render_session_notice(
+            SessionNoticeOrigin::TurnFailed,
+            session_id,
+            text.to_string(),
+            false,
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn write_private_retry_feedback(
+        &mut self,
+        session_id: Option<SessionId>,
+        text: &str,
+    ) -> CoreResult<()> {
+        self.write_retry_feedback(session_id, text).await?;
         self.finish_command().await
+    }
+
+    /// Binds asynchronous retry feedback to the initiating live session incarnation, dropping
+    /// deleted, closed, and recreated generations (`CLI-API-03`).
+    fn retry_outcome_incarnation_is_current(
+        &self,
+        session_id: &SessionId,
+        live_scope: Option<ScopeId>,
+        event_floor: Option<u64>,
+    ) -> bool {
+        if self.deleted_sessions.contains_key(session_id)
+            || self.stored_only_sessions.contains(session_id)
+            || !self.is_known_session(session_id)
+        {
+            return false;
+        }
+        if let Some(live_scope) = live_scope {
+            if self
+                .live_session_scopes
+                .get(session_id)
+                .map(|live| live.scope_id)
+                != Some(live_scope)
+            {
+                return false;
+            }
+        }
+        self.session_event_floor.get(session_id).copied() == event_floor
     }
 
     async fn handle_retry_outcome(&mut self, outcome: RetryOutcome) -> CoreResult<()> {
@@ -8327,7 +8405,15 @@ impl Ui {
             CoreError::Cancelled => "turn cancelled.".to_string(),
             error => format!("failed to retry turn: {error}"),
         };
-        self.write_private_retry_feedback(&message).await
+        if self.retry_outcome_incarnation_is_current(
+            &outcome.session_id,
+            outcome.live_scope,
+            outcome.event_floor,
+        ) {
+            self.write_retry_feedback(Some(outcome.session_id.clone()), &message)
+                .await?;
+        }
+        self.finish_command().await
     }
 
     async fn finish_command(&mut self) -> CoreResult<()> {

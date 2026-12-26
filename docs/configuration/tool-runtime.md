@@ -100,6 +100,8 @@ Exact built-in choices: `execute_command` renders canonical output as literal Ma
 
 When a before or after tool hook actually changes arguments or the outcome, clients show a separate rewrite notice once, even when result frames are hidden; this uses the `hook_rewritten` flag and never replaces a confirmed failure reason.
 
+Removing or disabling a tool does not rewrite stored calls or results; later requests advertise only current definitions, and settled native continuation falls back to ordinary history as described in [LLM providers](/configuration/llm-providers#native-provider-continuation-and-stored-data). When a removed tool is unavailable for display, replay synthesizes no Markdown or frame: tool headers, confirmed failure summaries, and explicit canonical detail remain available.
+
 ## Background tool calls
 
 Every exposed tool accepts the optional reserved `bgtask` object: built-ins, background management tools, subagent bridges, and user extensions share the same control surface. The framework removes `bgtask` before original argument validation, hooks, or execution, so it is never an ordinary tool argument or a model-visible payload.

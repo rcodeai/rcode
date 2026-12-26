@@ -1868,7 +1868,7 @@ async fn provider_callback_renders_restored_history_detail_and_child_inspection(
                 })
             })
         };
-        let provider = FakeProvider::new("fake", responder);
+        let provider = FakeProvider::new("fake", Arc::clone(&responder));
         let store = MemoryStore::new();
         let probe = Arc::new(ReplayProbeTool::new());
         let reservation_slot = Arc::new(Mutex::new(None::<ToolReservation>));
@@ -2627,6 +2627,213 @@ async fn provider_callback_renders_restored_history_detail_and_child_inspection(
         );
         assert_eq!(probe.execute_calls.load(Ordering::SeqCst), 0);
         harness.stop().await;
+
+        // A deleted/missing provider is distinct from a hidden one: a fresh runtime with no
+        // render_probe registration must preserve stored headers, summaries and allowed
+        // canonical bodies across replay, child inspection and authorized detail without
+        // synthesizing a callback frame or re-executing the tool.
+        let restarted_provider = FakeProvider::new("fake", responder);
+        let restarted_executor = Arc::new(ProviderBindingExecutor);
+        let restarted = Harness::start(&config, {
+            let provider = Arc::clone(&restarted_provider);
+            let store = Arc::clone(&store);
+            let executor = Arc::clone(&restarted_executor);
+            move |root, providers, _tools| {
+                providers.declare_provider(as_provider(provider));
+                root.register_service::<dyn SessionStore>(as_store(store))
+                    .unwrap();
+                let executor: Arc<dyn ToolExecutor> = executor;
+                root.register_service::<dyn ToolExecutor>(executor).unwrap();
+            }
+        })
+        .await;
+        assert!(
+            restarted.tools.get("render_probe").is_none(),
+            "restarted runtime must not register the deleted tool provider"
+        );
+        let attached = restarted
+            .controller
+            .attach_session(common::operation_context(), &session_id)
+            .await
+            .expect("attach session without deleted provider")
+            .outcome;
+        assert_eq!(attached.session_id, session_id);
+
+        let deleted_replay = restarted
+            .controller
+            .load_session_replay(&session_id, 0)
+            .await
+            .expect("load replay without deleted provider")
+            .expect("replay is supported");
+        assert!(
+            deleted_replay.tool_results.is_empty(),
+            "missing provider must not synthesize a callback frame"
+        );
+        let deleted_replay_tools: Vec<_> = deleted_replay
+            .root_messages
+            .iter()
+            .filter(|message| message.role == Role::Tool)
+            .collect();
+        assert_eq!(deleted_replay_tools.len(), 2);
+        for (message, (tag, output)) in deleted_replay_tools
+            .iter()
+            .zip([("first", "out:first"), ("second", "out:second")])
+        {
+            assert_eq!(message.content, output);
+            let metadata = message
+                .extra
+                .get(TOOL_PRESENTATION_KEY)
+                .expect("replay metadata without provider");
+            assert_eq!(
+                metadata.get("title").and_then(serde_json::Value::as_str),
+                Some("render_probe")
+            );
+            assert_eq!(
+                metadata.get("summary").and_then(serde_json::Value::as_str),
+                Some("succeeded")
+            );
+            assert_eq!(
+                metadata.get("status").and_then(serde_json::Value::as_str),
+                Some("succeeded")
+            );
+            assert_eq!(
+                metadata
+                    .get("hook_rewritten")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false),
+                tag == "first"
+            );
+            assert!(metadata.get("provider_extra").is_none());
+            assert!(metadata.get("display_id").is_none());
+            assert!(metadata.get("display_eligible").is_none());
+        }
+        let deleted_replay_rows =
+            ToolPresentation::history(&session_id, &deleted_replay.root_messages);
+        assert_eq!(deleted_replay_rows.len(), 2);
+        for (row, (tag, output)) in deleted_replay_rows
+            .iter()
+            .zip([("first", "out:first"), ("second", "out:second")])
+        {
+            assert_eq!(row.title, "render_probe");
+            assert_eq!(row.summary, "succeeded");
+            assert_eq!(row.status, ToolPresentationStatus::Succeeded);
+            assert_eq!(row.content.as_deref(), Some(output));
+            assert_eq!(row.hook_rewritten, tag == "first");
+            assert!(row.result_markdown.is_none());
+            assert!(row.result_max_lines.is_none());
+            assert!(row.result_header_suffix.is_none());
+        }
+
+        let deleted_page = restarted
+            .controller
+            .list_tool_presentations(&session_id, None, 50)
+            .await
+            .expect("tool list without deleted provider")
+            .expect("tool presentations are supported");
+        assert_eq!(
+            deleted_page
+                .items
+                .iter()
+                .map(|item| item.execution_id.clone())
+                .collect::<Vec<_>>(),
+            restored_execution_ids
+        );
+        for (item, tag) in deleted_page
+            .items
+            .iter()
+            .zip(["first", "second"])
+        {
+            assert_eq!(item.call_id, "call-repeat");
+            assert_eq!(item.name, "render_probe");
+            assert_eq!(item.title, "render_probe");
+            assert_eq!(item.summary, "succeeded");
+            assert_eq!(item.status, ToolPresentationStatus::Succeeded);
+            assert_eq!(item.hook_rewritten, tag == "first");
+            assert!(item.content.is_none());
+            assert!(item.preview.is_none());
+            assert!(item.result_markdown.is_none());
+            assert!(item.result_max_lines.is_none());
+            assert!(item.result_header_suffix.is_none());
+        }
+        let deleted_page_json =
+            serde_json::to_string(&deleted_page).expect("serialize deleted provider page");
+        assert!(!deleted_page_json.contains("\"provider_extra\""));
+        assert!(!deleted_page_json.contains("ROOT_EXTRA_SECRET_"));
+
+        for (execution_id, (tag, output)) in restored_execution_ids
+            .iter()
+            .zip([("first", "out:first"), ("second", "out:second")])
+        {
+            let detail = restarted
+                .controller
+                .view_tool_presentation(&session_id, execution_id, 0, 4096)
+                .await
+                .expect("tool detail without deleted provider")
+                .expect("tool detail is supported");
+            assert_eq!(&detail.presentation.execution_id, execution_id);
+            assert_eq!(detail.presentation.call_id, "call-repeat");
+            assert_eq!(detail.presentation.name, "render_probe");
+            assert_eq!(detail.presentation.title, "render_probe");
+            assert_eq!(detail.presentation.summary, "succeeded");
+            assert_eq!(
+                detail.presentation.status,
+                ToolPresentationStatus::Succeeded
+            );
+            assert_eq!(detail.presentation.content.as_deref(), Some(output));
+            assert_eq!(detail.presentation.hook_rewritten, tag == "first");
+            assert_eq!(detail.next_offset, None);
+            assert!(detail.presentation.result_markdown.is_none());
+            assert!(detail.presentation.result_max_lines.is_none());
+            assert!(detail.presentation.result_header_suffix.is_none());
+            let detail_json =
+                serde_json::to_string(&detail).expect("serialize deleted provider detail");
+            assert!(!detail_json.contains("\"provider_extra\""));
+            assert!(!detail_json.contains("ROOT_EXTRA_SECRET_"));
+        }
+
+        let deleted_child = restarted
+            .controller
+            .inspect_subagent(&session_id, &child_agent)
+            .await
+            .expect("child inspection without deleted provider")
+            .expect("registered child");
+        for (output, hook_rewritten) in [
+            ("out:child-first", true),
+            ("out:child-mismatch", false),
+        ] {
+            let child_tool = deleted_child
+                .messages
+                .iter()
+                .find(|message| message.role == Role::Tool && message.content == output)
+                .unwrap_or_else(|| {
+                    panic!("child tool message projection without deleted provider: {output}")
+                });
+            assert_eq!(child_tool.content, output);
+            let presentation = child_tool
+                .presentation
+                .as_ref()
+                .expect("child tool presentation without deleted provider");
+            assert_eq!(presentation.title, "render_probe");
+            assert_eq!(presentation.summary, "succeeded");
+            assert_eq!(presentation.status, ToolPresentationStatus::Succeeded);
+            assert_eq!(presentation.content.as_deref(), Some(output));
+            assert_eq!(presentation.hook_rewritten, hook_rewritten);
+            assert!(presentation.result_markdown.is_none());
+            assert!(presentation.result_max_lines.is_none());
+            assert!(presentation.result_header_suffix.is_none());
+        }
+        let deleted_child_json =
+            serde_json::to_string(&deleted_child).expect("serialize deleted provider child");
+        assert!(!deleted_child_json.contains("\"provider_extra\""));
+        assert!(!deleted_child_json.contains("\"display_id\""));
+        assert!(!deleted_child_json.contains("CHILD_EXTRA_SECRET"));
+        assert!(!deleted_child_json.contains("MISMATCH_EXTRA_SECRET"));
+        assert!(
+            probe.observations.lock().unwrap().is_empty(),
+            "deleted providers must not be invoked"
+        );
+        assert_eq!(probe.execute_calls.load(Ordering::SeqCst), 0);
+        restarted.stop().await;
     })
     .await;
 }
