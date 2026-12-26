@@ -21,24 +21,20 @@ const DEFAULT_TIMEOUT_MS_FIELD: FieldKey = FieldKey::new("default_timeout_ms");
 const BGTASK_AUTO_AFTER_MS_FIELD: FieldKey = FieldKey::new("bgtask_auto_after_ms");
 const BGTASK_WAKE_DELAY_MS_FIELD: FieldKey = FieldKey::new("bgtask_wake_delay_ms");
 const MAX_OUTPUT_BYTES_FIELD: FieldKey = FieldKey::new("max_output_bytes");
-const ALLOWED_COMMANDS_FIELD: FieldKey = FieldKey::new("allowed_commands");
 const MAX_PARALLEL_CALLS_FIELD: FieldKey = FieldKey::new("max_parallel_calls");
 const ENABLE_BUILTIN_FS_FIELD: FieldKey = FieldKey::new("enable_builtin_fs");
-const ENABLE_BUILTIN_COMMAND_FIELD: FieldKey = FieldKey::new("enable_builtin_command");
 const ENABLE_BUILTIN_SUBAGENT_TOOL_FIELD: FieldKey =
     FieldKey::new("enable_builtin_subagent_tool");
 const ENABLE_CUSTOM_SUBAGENT_FIELD: FieldKey = FieldKey::new("enable_custom_subagent");
 
-const DECLARED_FIELDS: [FieldKey; 11] = [
+const DECLARED_FIELDS: [FieldKey; 9] = [
     WORKSPACE_ROOT_FIELD,
     DEFAULT_TIMEOUT_MS_FIELD,
     BGTASK_AUTO_AFTER_MS_FIELD,
     BGTASK_WAKE_DELAY_MS_FIELD,
     MAX_OUTPUT_BYTES_FIELD,
-    ALLOWED_COMMANDS_FIELD,
     MAX_PARALLEL_CALLS_FIELD,
     ENABLE_BUILTIN_FS_FIELD,
-    ENABLE_BUILTIN_COMMAND_FIELD,
     ENABLE_BUILTIN_SUBAGENT_TOOL_FIELD,
     ENABLE_CUSTOM_SUBAGENT_FIELD,
 ];
@@ -53,14 +49,10 @@ const BGTASK_WAKE_DELAY_MS_PATH: FieldPath =
     FieldPath::new(&["tool_runtime", "bgtask_wake_delay_ms"]);
 const MAX_OUTPUT_BYTES_PATH: FieldPath =
     FieldPath::new(&["tool_runtime", "max_output_bytes"]);
-const ALLOWED_COMMANDS_PATH: FieldPath =
-    FieldPath::new(&["tool_runtime", "allowed_commands"]);
 const MAX_PARALLEL_CALLS_PATH: FieldPath =
     FieldPath::new(&["tool_runtime", "max_parallel_calls"]);
 const ENABLE_BUILTIN_FS_PATH: FieldPath =
     FieldPath::new(&["tool_runtime", "enable_builtin_fs"]);
-const ENABLE_BUILTIN_COMMAND_PATH: FieldPath =
-    FieldPath::new(&["tool_runtime", "enable_builtin_command"]);
 const ENABLE_BUILTIN_SUBAGENT_TOOL_PATH: FieldPath =
     FieldPath::new(&["tool_runtime", "enable_builtin_subagent_tool"]);
 const ENABLE_CUSTOM_SUBAGENT_PATH: FieldPath =
@@ -76,14 +68,10 @@ const BGTASK_WAKE_DELAY_MS_DEFAULT: FactKey<u64> =
     FactKey::new("tool_runtime.owner_default.bgtask_wake_delay_ms");
 const MAX_OUTPUT_BYTES_DEFAULT: FactKey<usize> =
     FactKey::new("tool_runtime.owner_default.max_output_bytes");
-const ALLOWED_COMMANDS_DEFAULT: FactKey<Vec<String>> =
-    FactKey::new("tool_runtime.owner_default.allowed_commands");
 const MAX_PARALLEL_CALLS_DEFAULT: FactKey<usize> =
     FactKey::new("tool_runtime.owner_default.max_parallel_calls");
 const ENABLE_BUILTIN_FS_DEFAULT: FactKey<bool> =
     FactKey::new("tool_runtime.owner_default.enable_builtin_fs");
-const ENABLE_BUILTIN_COMMAND_DEFAULT: FactKey<bool> =
-    FactKey::new("tool_runtime.owner_default.enable_builtin_command");
 const ENABLE_BUILTIN_SUBAGENT_TOOL_DEFAULT: FactKey<bool> =
     FactKey::new("tool_runtime.owner_default.enable_builtin_subagent_tool");
 const ENABLE_CUSTOM_SUBAGENT_DEFAULT: FactKey<bool> =
@@ -99,14 +87,10 @@ const BGTASK_WAKE_DELAY_MS_FINAL: FactKey<u64> =
     FactKey::new("tool_runtime.owner_value.bgtask_wake_delay_ms");
 const MAX_OUTPUT_BYTES_FINAL: FactKey<usize> =
     FactKey::new("tool_runtime.owner_value.max_output_bytes");
-const ALLOWED_COMMANDS_FINAL: FactKey<Vec<String>> =
-    FactKey::new("tool_runtime.owner_value.allowed_commands");
 const MAX_PARALLEL_CALLS_FINAL: FactKey<usize> =
     FactKey::new("tool_runtime.owner_value.max_parallel_calls");
 const ENABLE_BUILTIN_FS_FINAL: FactKey<bool> =
     FactKey::new("tool_runtime.owner_value.enable_builtin_fs");
-const ENABLE_BUILTIN_COMMAND_FINAL: FactKey<bool> =
-    FactKey::new("tool_runtime.owner_value.enable_builtin_command");
 const ENABLE_BUILTIN_SUBAGENT_TOOL_FINAL: FactKey<bool> =
     FactKey::new("tool_runtime.owner_value.enable_builtin_subagent_tool");
 const ENABLE_CUSTOM_SUBAGENT_FINAL: FactKey<bool> =
@@ -126,14 +110,10 @@ const BGTASK_WAKE_DELAY_MS_PRESENTATION: PresentationKey = PresentationKey::new(
 );
 const MAX_OUTPUT_BYTES_PRESENTATION: PresentationKey =
     PresentationKey::new("tool_runtime.max_output_bytes", MAX_OUTPUT_BYTES_PATH);
-const ALLOWED_COMMANDS_PRESENTATION: PresentationKey =
-    PresentationKey::new("tool_runtime.allowed_commands", ALLOWED_COMMANDS_PATH);
 const MAX_PARALLEL_CALLS_PRESENTATION: PresentationKey =
     PresentationKey::new("tool_runtime.max_parallel_calls", MAX_PARALLEL_CALLS_PATH);
 const ENABLE_BUILTIN_FS_PRESENTATION: PresentationKey =
     PresentationKey::new("tool_runtime.enable_builtin_fs", ENABLE_BUILTIN_FS_PATH);
-const ENABLE_BUILTIN_COMMAND_PRESENTATION: PresentationKey =
-    PresentationKey::new("tool_runtime.enable_builtin_command", ENABLE_BUILTIN_COMMAND_PATH);
 const ENABLE_BUILTIN_SUBAGENT_TOOL_PRESENTATION: PresentationKey = PresentationKey::new(
     "tool_runtime.enable_builtin_subagent_tool",
     ENABLE_BUILTIN_SUBAGENT_TOOL_PATH,
@@ -166,10 +146,8 @@ impl OwnerBindings {
             bgtask_auto_after_ms: *evaluation.get(&BGTASK_AUTO_AFTER_MS_FINAL)?,
             bgtask_wake_delay_ms: *evaluation.get(&BGTASK_WAKE_DELAY_MS_FINAL)?,
             max_output_bytes: *evaluation.get(&MAX_OUTPUT_BYTES_FINAL)?,
-            allowed_commands: (*evaluation.get(&ALLOWED_COMMANDS_FINAL)?).clone(),
             max_parallel_calls: *evaluation.get(&MAX_PARALLEL_CALLS_FINAL)?,
             enable_builtin_fs: *evaluation.get(&ENABLE_BUILTIN_FS_FINAL)?,
-            enable_builtin_command: *evaluation.get(&ENABLE_BUILTIN_COMMAND_FINAL)?,
             enable_builtin_subagent_tool: *evaluation.get(&ENABLE_BUILTIN_SUBAGENT_TOOL_FINAL)?,
             enable_custom_subagent: *evaluation.get(&ENABLE_CUSTOM_SUBAGENT_FINAL)?,
         })
@@ -210,10 +188,6 @@ impl OwnerBindings {
             configuration.max_output_bytes =
                 resolve_max_output_bytes(value, context, MAX_OUTPUT_BYTES_FIELD.name())?;
         }
-        if let Some(value) = object.get(ALLOWED_COMMANDS_FIELD.name()) {
-            configuration.allowed_commands =
-                parse_allowed_commands(value, context, ALLOWED_COMMANDS_FIELD.name())?;
-        }
         if let Some(value) = object.get(MAX_PARALLEL_CALLS_FIELD.name()) {
             configuration.max_parallel_calls =
                 parse_usize(value, context, MAX_PARALLEL_CALLS_FIELD.name())?;
@@ -221,10 +195,6 @@ impl OwnerBindings {
         if let Some(value) = object.get(ENABLE_BUILTIN_FS_FIELD.name()) {
             configuration.enable_builtin_fs =
                 parse_bool(value, context, ENABLE_BUILTIN_FS_FIELD.name())?;
-        }
-        if let Some(value) = object.get(ENABLE_BUILTIN_COMMAND_FIELD.name()) {
-            configuration.enable_builtin_command =
-                parse_bool(value, context, ENABLE_BUILTIN_COMMAND_FIELD.name())?;
         }
         if let Some(value) = object.get(ENABLE_BUILTIN_SUBAGENT_TOOL_FIELD.name()) {
             configuration.enable_builtin_subagent_tool = parse_bool(
@@ -307,15 +277,6 @@ pub(crate) fn register(
     register_field(
         &registration,
         context,
-        ALLOWED_COMMANDS_FIELD,
-        ALLOWED_COMMANDS_DEFAULT,
-        ALLOWED_COMMANDS_FINAL,
-        default_allowed_commands,
-        allowed_commands,
-    )?;
-    register_field(
-        &registration,
-        context,
         MAX_PARALLEL_CALLS_FIELD,
         MAX_PARALLEL_CALLS_DEFAULT,
         MAX_PARALLEL_CALLS_FINAL,
@@ -330,15 +291,6 @@ pub(crate) fn register(
         ENABLE_BUILTIN_FS_FINAL,
         default_enable_builtin_fs,
         enable_builtin_fs,
-    )?;
-    register_field(
-        &registration,
-        context,
-        ENABLE_BUILTIN_COMMAND_FIELD,
-        ENABLE_BUILTIN_COMMAND_DEFAULT,
-        ENABLE_BUILTIN_COMMAND_FINAL,
-        default_enable_builtin_command,
-        enable_builtin_command,
     )?;
     register_field(
         &registration,
@@ -419,13 +371,6 @@ fn declaration() -> OwnerDeclaration {
                 FieldAbsent::DefaultFact,
             ),
             field_declaration(
-                ALLOWED_COMMANDS_FIELD,
-                ALLOWED_COMMANDS_PATH,
-                ALLOWED_COMMANDS_FINAL,
-                ALLOWED_COMMANDS_DEFAULT,
-                FieldAbsent::DefaultFact,
-            ),
-            field_declaration(
                 MAX_PARALLEL_CALLS_FIELD,
                 MAX_PARALLEL_CALLS_PATH,
                 MAX_PARALLEL_CALLS_FINAL,
@@ -437,13 +382,6 @@ fn declaration() -> OwnerDeclaration {
                 ENABLE_BUILTIN_FS_PATH,
                 ENABLE_BUILTIN_FS_FINAL,
                 ENABLE_BUILTIN_FS_DEFAULT,
-                FieldAbsent::DefaultFact,
-            ),
-            field_declaration(
-                ENABLE_BUILTIN_COMMAND_FIELD,
-                ENABLE_BUILTIN_COMMAND_PATH,
-                ENABLE_BUILTIN_COMMAND_FINAL,
-                ENABLE_BUILTIN_COMMAND_DEFAULT,
                 FieldAbsent::DefaultFact,
             ),
             field_declaration(
@@ -464,7 +402,7 @@ fn declaration() -> OwnerDeclaration {
     )
 }
 
-fn field_declaration<T>(
+pub(crate) fn field_declaration<T>(
     key: FieldKey,
     path: FieldPath,
     final_fact: FactKey<T>,
@@ -485,7 +423,7 @@ fn field_declaration<T>(
     )
 }
 
-fn register_field<T: Send + Sync + 'static>(
+pub(crate) fn register_field<T: Send + Sync + 'static>(
     registration: &OwnerRegistration,
     context: &ConfigResolutionContext,
     field: FieldKey,
@@ -510,7 +448,7 @@ fn register_field<T: Send + Sync + 'static>(
     ))
 }
 
-fn copy_context(context: &ConfigResolutionContext) -> ConfigResolutionContext {
+pub(crate) fn copy_context(context: &ConfigResolutionContext) -> ConfigResolutionContext {
     ConfigResolutionContext::new(context.home_dir().map(PathBuf::from))
 }
 
@@ -562,15 +500,6 @@ fn register_presentations(registration: &OwnerRegistration) -> CoreResult<()> {
     )?;
     register_presentation(
         registration,
-        ALLOWED_COMMANDS_PRESENTATION,
-        "allow exact executable strings for command calls",
-        Some(InputSyntax::StringArray),
-        ALLOWED_COMMANDS_FIELD,
-        ALLOWED_COMMANDS_DEFAULT,
-        ALLOWED_COMMANDS_FINAL,
-    )?;
-    register_presentation(
-        registration,
         MAX_PARALLEL_CALLS_PRESENTATION,
         "limit concurrent tool calls in a batch",
         None,
@@ -586,15 +515,6 @@ fn register_presentations(registration: &OwnerRegistration) -> CoreResult<()> {
         ENABLE_BUILTIN_FS_FIELD,
         ENABLE_BUILTIN_FS_DEFAULT,
         ENABLE_BUILTIN_FS_FINAL,
-    )?;
-    register_presentation(
-        registration,
-        ENABLE_BUILTIN_COMMAND_PRESENTATION,
-        "enable external command execution",
-        Some(InputSyntax::Bool),
-        ENABLE_BUILTIN_COMMAND_FIELD,
-        ENABLE_BUILTIN_COMMAND_DEFAULT,
-        ENABLE_BUILTIN_COMMAND_FINAL,
     )?;
     register_presentation(
         registration,
@@ -616,7 +536,7 @@ fn register_presentations(registration: &OwnerRegistration) -> CoreResult<()> {
     )
 }
 
-fn register_presentation<T>(
+pub(crate) fn register_presentation<T>(
     registration: &OwnerRegistration,
     key: PresentationKey,
     description: &'static str,
@@ -722,17 +642,6 @@ fn present(
             project_usize,
         );
     }
-    if selected == ALLOWED_COMMANDS_PRESENTATION {
-        return project_field(
-            payload,
-            owner,
-            ALLOWED_COMMANDS_PRESENTATION,
-            ALLOWED_COMMANDS_FIELD,
-            ALLOWED_COMMANDS_DEFAULT,
-            ALLOWED_COMMANDS_FINAL,
-            project_string_array,
-        );
-    }
     if selected == MAX_PARALLEL_CALLS_PRESENTATION {
         return project_field(
             payload,
@@ -752,17 +661,6 @@ fn present(
             ENABLE_BUILTIN_FS_FIELD,
             ENABLE_BUILTIN_FS_DEFAULT,
             ENABLE_BUILTIN_FS_FINAL,
-            project_bool,
-        );
-    }
-    if selected == ENABLE_BUILTIN_COMMAND_PRESENTATION {
-        return project_field(
-            payload,
-            owner,
-            ENABLE_BUILTIN_COMMAND_PRESENTATION,
-            ENABLE_BUILTIN_COMMAND_FIELD,
-            ENABLE_BUILTIN_COMMAND_DEFAULT,
-            ENABLE_BUILTIN_COMMAND_FINAL,
             project_bool,
         );
     }
@@ -791,7 +689,7 @@ fn present(
     Ok(())
 }
 
-fn project_field<T: Send + Sync + 'static>(
+pub(crate) fn project_field<T: Send + Sync + 'static>(
     payload: &mut ConfigPresentationPayload,
     owner: &OwnerRegistration,
     key: PresentationKey,
@@ -839,15 +737,6 @@ fn project_path(value: &PathBuf) -> SafeDisplayValue {
     SafeDisplayValue::string(value.to_string_lossy().into_owned())
 }
 
-fn project_string_array(value: &Vec<String>) -> SafeDisplayValue {
-    SafeDisplayValue::array(
-        value
-            .iter()
-            .map(|item| SafeDisplayValue::string(item.clone()))
-            .collect(),
-    )
-}
-
 fn project_u64(value: &u64) -> SafeDisplayValue {
     SafeDisplayValue::integer(*value)
 }
@@ -887,20 +776,12 @@ fn default_max_output_bytes(_: &Candidate<'_>, _: &DeclaredInputs<'_>) -> CoreRe
     Ok(ToolRuntimeConfig::default().max_output_bytes)
 }
 
-fn default_allowed_commands(_: &Candidate<'_>, _: &DeclaredInputs<'_>) -> CoreResult<Vec<String>> {
-    Ok(ToolRuntimeConfig::default().allowed_commands)
-}
-
 fn default_max_parallel_calls(_: &Candidate<'_>, _: &DeclaredInputs<'_>) -> CoreResult<usize> {
     Ok(ToolRuntimeConfig::default().max_parallel_calls)
 }
 
 fn default_enable_builtin_fs(_: &Candidate<'_>, _: &DeclaredInputs<'_>) -> CoreResult<bool> {
     Ok(ToolRuntimeConfig::default().enable_builtin_fs)
-}
-
-fn default_enable_builtin_command(_: &Candidate<'_>, _: &DeclaredInputs<'_>) -> CoreResult<bool> {
-    Ok(ToolRuntimeConfig::default().enable_builtin_command)
 }
 
 fn default_enable_builtin_subagent_tool(
@@ -979,19 +860,6 @@ fn max_output_bytes(
     )
 }
 
-fn allowed_commands(
-    candidate: &Candidate<'_>,
-    inputs: &DeclaredInputs<'_>,
-) -> CoreResult<Vec<String>> {
-    resolve_field(
-        candidate,
-        inputs,
-        &ALLOWED_COMMANDS_FIELD,
-        &ALLOWED_COMMANDS_DEFAULT,
-        parse_allowed_commands,
-    )
-}
-
 fn max_parallel_calls(
     candidate: &Candidate<'_>,
     inputs: &DeclaredInputs<'_>,
@@ -1014,19 +882,6 @@ fn enable_builtin_fs(
         inputs,
         &ENABLE_BUILTIN_FS_FIELD,
         &ENABLE_BUILTIN_FS_DEFAULT,
-        parse_bool,
-    )
-}
-
-fn enable_builtin_command(
-    candidate: &Candidate<'_>,
-    inputs: &DeclaredInputs<'_>,
-) -> CoreResult<bool> {
-    resolve_field(
-        candidate,
-        inputs,
-        &ENABLE_BUILTIN_COMMAND_FIELD,
-        &ENABLE_BUILTIN_COMMAND_DEFAULT,
         parse_bool,
     )
 }
@@ -1069,7 +924,7 @@ enum ResolvedField<T> {
     Value(T),
 }
 
-fn resolve_field<T: Clone + Send + Sync + 'static>(
+pub(crate) fn resolve_field<T: Clone + Send + Sync + 'static>(
     candidate: &Candidate<'_>,
     inputs: &DeclaredInputs<'_>,
     field: &FieldKey,
@@ -1217,25 +1072,6 @@ fn resolve_max_output_bytes(
     })
 }
 
-fn parse_allowed_commands(
-    value: &Value,
-    _context: &ConfigResolutionContext,
-    field: &'static str,
-) -> Result<Vec<String>, ConfigDiagnostic> {
-    let values = value
-        .as_array()
-        .ok_or_else(|| field_type_diagnostic(field, "use an array of command strings"))?;
-    values
-        .iter()
-        .map(|value| {
-            value
-                .as_str()
-                .map(str::to_owned)
-                .ok_or_else(|| field_type_diagnostic(field, "use an array of command strings"))
-        })
-        .collect()
-}
-
 fn parse_usize(
     value: &Value,
     _context: &ConfigResolutionContext,
@@ -1290,10 +1126,8 @@ mod tests {
             "bgtask_auto_after_ms": 120_000,
             "bgtask_wake_delay_ms": 5_000,
             "max_output_bytes": 4_096,
-            "allowed_commands": [],
             "max_parallel_calls": 4,
             "enable_builtin_fs": true,
-            "enable_builtin_command": true,
             "enable_builtin_subagent_tool": true,
         })
     }
@@ -1331,10 +1165,8 @@ mod tests {
         assert_eq!(minimal.bgtask_auto_after_ms, 2_000);
         assert_eq!(minimal.bgtask_wake_delay_ms, 5_000);
         assert_eq!(minimal.max_output_bytes, 64 * 1024);
-        assert!(minimal.allowed_commands.is_empty());
         assert_eq!(minimal.max_parallel_calls, 8);
         assert!(!minimal.enable_builtin_fs);
-        assert!(minimal.enable_builtin_command);
         assert!(minimal.enable_builtin_subagent_tool);
         assert!(!minimal.enable_custom_subagent);
 
@@ -1360,10 +1192,8 @@ mod tests {
             ("bgtask_auto_after_ms", json!("1.5s")),
             ("bgtask_wake_delay_ms", json!(false)),
             ("max_output_bytes", json!("not-a-size")),
-            ("allowed_commands", json!([1])),
             ("max_parallel_calls", json!(1.5)),
             ("enable_builtin_fs", json!(1)),
-            ("enable_builtin_command", json!(null)),
             ("enable_builtin_subagent_tool", json!("true")),
             ("enable_custom_subagent", json!(null)),
         ] {
@@ -1429,7 +1259,7 @@ mod tests {
     #[test]
     fn all_static_process_fields_are_next_use_and_have_safe_metadata() {
         let declaration = declaration();
-        assert_eq!(declaration.fields.len(), 11);
+        assert_eq!(declaration.fields.len(), 9);
         assert_eq!(declaration.partial_section, PartialSection::FillFieldDefaults);
         assert_eq!(declaration.unknown_fields, UnknownFields::Reject);
         assert!(declaration.fields.iter().all(|field| {
@@ -1459,13 +1289,8 @@ mod tests {
             syntax("tool_runtime.workspace_root"),
             Some(InputSyntax::String)
         ));
-        assert!(matches!(
-            syntax("tool_runtime.allowed_commands"),
-            Some(InputSyntax::StringArray)
-        ));
         for name in [
             "tool_runtime.enable_builtin_fs",
-            "tool_runtime.enable_builtin_command",
             "tool_runtime.enable_builtin_subagent_tool",
             "tool_runtime.enable_custom_subagent",
         ] {
@@ -1496,7 +1321,6 @@ mod tests {
             "tool_runtime.default_timeout_ms",
             "tool_runtime.bgtask_auto_after_ms",
             "tool_runtime.bgtask_wake_delay_ms",
-            "tool_runtime.allowed_commands",
             "tool_runtime.enable_builtin_fs",
         ]
         .into_iter()
@@ -1524,7 +1348,7 @@ mod tests {
             .dispatch(&root_scope)
             .await
             .expect("default-only dispatch");
-        assert_eq!(rows.len(), 6);
+        assert_eq!(rows.len(), 5);
         let row = |name: &str| {
             rows.iter()
                 .find(|row| row.key.name() == name)
@@ -1545,10 +1369,6 @@ mod tests {
         assert_eq!(
             row("tool_runtime.bgtask_wake_delay_ms").default,
             Disclosure::Known(Some(SafeDisplayValue::integer(5_000)))
-        );
-        assert_eq!(
-            row("tool_runtime.allowed_commands").default,
-            Disclosure::Known(Some(SafeDisplayValue::array(Vec::new())))
         );
         assert_eq!(
             row("tool_runtime.enable_builtin_fs").default,

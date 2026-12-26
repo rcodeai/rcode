@@ -52,12 +52,12 @@ async fn builtin_tools_declare_stream_and_reference_modes() {
     common::post_init(&extension, &root).await;
 
     let registry = common::registry(&root);
-    let command = registry.get("execute_command").expect("execute_command");
-    assert_eq!(command.display_id(), Some("rcode.execute_command"));
-    let command_call = call("cmd", "execute_command", json!({ "program": "sh" }));
+    let command = registry.get("shell").expect("shell");
+    assert_eq!(command.display_id(), Some("rcode.shell"));
+    let command_call = call("cmd", "shell", json!({ "command": "echo hi" }));
     let command_hints = command.presentation(&command_call);
     assert_eq!(command_hints.mode, ToolPresentationMode::Stream);
-    assert_eq!(command_hints.title.as_deref(), Some("Execute command"));
+    assert_eq!(command_hints.title.as_deref(), Some("Shell"));
 
     for name in ["spawn_subagent", "spawn_custom_subagent", "resume_subagent"] {
         let tool = registry.get(name).expect("subagent tool");
@@ -695,76 +695,9 @@ async fn standalone_cancellation_seals_presentation_as_cancelled() {
 }
 
 #[cfg(unix)]
-#[tokio::test]
-async fn streaming_command_publishes_replacement_updates_and_standalone_completion() {
-    let temp = TempDir::new().expect("temp dir");
-    let workspace = temp.path().join("workspace");
-    std::fs::create_dir(&workspace).expect("workspace dir");
-    let root = Scope::new_root(config_document(section_with(
-        &workspace,
-        json!({ "allowed_commands": ["sh"], "max_output_bytes": 4_096 }),
-    )));
-    let _extension = init(&root).await;
-    let caller = caller(&root);
-
-    let mut started = caller
-        .event_bus()
-        .subscribe_observer(&topics::TOOL_PRESENTATION_STARTED, ScopeFilter::All)
-        .expect("presentation started subscription");
-    let mut updated = caller
-        .event_bus()
-        .subscribe_observer(&topics::TOOL_PRESENTATION_UPDATED, ScopeFilter::All)
-        .expect("presentation updated subscription");
-    let mut completed = caller
-        .event_bus()
-        .subscribe_observer(&topics::TOOL_PRESENTATION_COMPLETED, ScopeFilter::All)
-        .expect("presentation completed subscription");
-    let mut raw_completed = caller
-        .event_bus()
-        .subscribe_observer(&topics::TOOL_CALL_COMPLETED, ScopeFilter::All)
-        .expect("raw completed subscription");
-
-    let results = execute(
-        &caller,
-        vec![call(
-            "stream-call",
-            "execute_command",
-            json!({ "program": "sh", "args": ["-c", "printf alpha; printf beta"] }),
-        )],
-    )
-    .await;
-    assert!(!results[0].is_error, "{}", results[0].output);
-    assert_eq!(results[0].output, "alphabeta");
-
-    let started = drain(&mut started);
-    let updated = drain(&mut updated);
-    let completed = drain(&mut completed);
-    assert_eq!(started.len(), 1);
-    assert!(!updated.is_empty(), "expected streaming replacement updates");
-    assert_eq!(completed.len(), 1);
-
-    assert_eq!(started[0].mode, ToolPresentationMode::Stream);
-    assert_eq!(started[0].title, "Execute command");
-    assert_eq!(started[0].status, ToolPresentationStatus::Running);
-    assert_eq!(started[0].call_id, "stream-call");
-    assert!(started[0].duration_ms.is_none());
-
-    let mut revision = started[0].revision;
-    for update in &updated {
-        assert_eq!(update.execution_id, started[0].execution_id);
-        assert_eq!(update.call_id, "stream-call");
-        assert_eq!(update.status, ToolPresentationStatus::Running);
-        assert!(update.revision > revision);
-        revision = update.revision;
-    }
-    assert_eq!(completed[0].status, ToolPresentationStatus::Succeeded);
-    assert!(completed[0].duration_ms.is_some());
-    assert!(completed[0].revision > revision);
-    assert!(!completed[0].truncated);
-
-    let raw = drain(&mut raw_completed);
-    assert_eq!(raw.len(), 1);
-    assert_eq!(raw[0].result, results[0]);
+#[test]
+fn streaming_shell_publishes_replacement_updates_and_standalone_completion() {
+    common::run_shell_scenario("presentation");
 }
 
 fn mark_result_error<'a>(
@@ -1050,7 +983,7 @@ async fn rejected_known_tool_keeps_generic_hints_without_raw_start() {
 
     let results = execute(
         &caller,
-        vec![call("bad-args", "execute_command", json!({}))],
+        vec![call("bad-args", "shell", json!({}))],
     )
     .await;
     assert!(results[0].is_error);
@@ -1060,10 +993,10 @@ async fn rejected_known_tool_keeps_generic_hints_without_raw_start() {
     assert_eq!(started.len(), 1);
     assert_eq!(completed.len(), 1);
     assert_eq!(started[0].mode, ToolPresentationMode::Collapsible);
-    assert_eq!(started[0].title, "execute_command");
+    assert_eq!(started[0].title, "shell");
     assert_eq!(started[0].summary, "running");
     assert_eq!(completed[0].status, ToolPresentationStatus::Failed);
-    assert_eq!(completed[0].title, "execute_command");
+    assert_eq!(completed[0].title, "shell");
     assert_ne!(completed[0].summary, "failed");
     assert!(!completed[0].summary.contains('\n'));
     assert!(completed[0].summary.contains("invalid arguments"));
@@ -2369,83 +2302,7 @@ async fn rejected_calls_and_short_circuit_do_not_render_provider_results() {
 }
 
 #[cfg(unix)]
-#[tokio::test]
-async fn command_result_markdown_escapes_fences_and_matches_history_replay() {
-    let temp = TempDir::new().expect("temp dir");
-    let workspace = temp.path().join("workspace");
-    std::fs::create_dir(&workspace).expect("workspace dir");
-    let root = Scope::new_root(config_document(section_with(
-        &workspace,
-        json!({ "allowed_commands": ["sh"], "max_output_bytes": 4_096 }),
-    )));
-    let _extension = init(&root).await;
-    let caller = caller(&root);
-
-    let mut updated = caller
-        .event_bus()
-        .subscribe_observer(&topics::TOOL_PRESENTATION_UPDATED, ScopeFilter::All)
-        .expect("presentation updated subscription");
-    let mut completed = caller
-        .event_bus()
-        .subscribe_observer(&topics::TOOL_PRESENTATION_COMPLETED, ScopeFilter::All)
-        .expect("presentation completed subscription");
-    let request = call(
-        "fence-call",
-        "execute_command",
-        json!({
-            "program": "sh",
-            "args": ["-c", "printf 'before\\n```\\nafter'"]
-        }),
-    );
-    let results = execute(&caller, vec![request.clone()]).await;
-    assert!(!results[0].is_error, "{}", results[0].output);
-    assert_eq!(results[0].output, "before\n```\nafter");
-
-    let updated = drain(&mut updated);
-    assert!(!updated.is_empty(), "expected streaming command preview updates");
-    for update in &updated {
-        assert!(update.content.is_none());
-        if let Some(preview) = update.preview.as_ref() {
-            assert_eq!(preview.title, "Execute command");
-            assert_eq!(preview.kind, ToolPreviewKind::Tool);
-            assert!(preview.message.len() <= 4_096);
-        }
-    }
-    let last_live = updated
-        .iter()
-        .rev()
-        .find_map(|update| update.preview.as_ref().map(|preview| (preview, update.revision)))
-        .expect("command preview update");
-    assert_eq!(last_live.0.message, "before\n```\nafter");
-    let cleared = updated.last().expect("cleared command preview replacement");
-    assert!(cleared.preview.is_none());
-    assert!(cleared.revision > last_live.1);
-    let completed = drain(&mut completed);
-    assert_eq!(completed.len(), 1);
-    assert!(completed[0].preview.is_none());
-    let live_markdown = completed[0]
-        .result_markdown
-        .as_deref()
-        .expect("execute_command result markdown");
-    assert!(
-        live_markdown.starts_with("````\n"),
-        "fence must escape output backticks: {live_markdown:?}"
-    );
-    assert!(live_markdown.ends_with("\n````"), "{live_markdown:?}");
-    assert!(live_markdown.contains("before\n```\nafter"));
-
-    let messages = vec![
-        DialogMessage::assistant("running", vec![request], 1),
-        DialogMessage::tool_result(&results[0], 2),
-    ];
-    let registry = common::registry(&root);
-    let replay = ToolPresentation::history_results(
-        &SessionId::new("session-1"),
-        &messages,
-        registry.as_ref(),
-    );
-    assert_eq!(
-        replay.get(&1).map(|display| display.markdown.as_str()),
-        Some(live_markdown)
-    );
+#[test]
+fn shell_result_markdown_escapes_fences_and_matches_history_replay() {
+    common::run_shell_scenario("markdown");
 }

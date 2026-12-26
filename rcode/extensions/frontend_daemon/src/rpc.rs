@@ -28,6 +28,7 @@ use rcode_protocol::{
     OperationResult, OperationSource, ProviderModelInfo, ProviderRegistry,
     RegisteredCommand, AgentId, SessionController, SessionCreatedEvent, SessionDeletedEvent,
     SessionId, SessionMetadataUpdatedEvent, SessionModelPatch, SessionStore, StatusBarRegistry,
+    ShellApprovalBroker, ShellApprovalOwner,
     StatusBarUpdatedEvent, SubagentCompletedEvent, SubagentSpawnedEvent, ToolCallCompletedEvent,
     ToolCallStartedEvent, is_root_tool_presentation, ToolPresentation, TurnCompletedEvent, TurnId,
     TurnInjectionUpdatedEvent, TurnStartedEvent, UserInjectionCommittedEvent,
@@ -68,6 +69,13 @@ pub(crate) struct ConnectionState {
     controls: mpsc::Sender<ForwardControl>,
     caller: Arc<CallerConnection>,
     source: OperationSource,
+    approvals: Mutex<ApprovalState>,
+}
+
+#[derive(Default)]
+struct ApprovalState {
+    disconnected: bool,
+    owners: HashMap<SessionId, ShellApprovalOwner>,
 }
 
 #[derive(Default)]
@@ -461,7 +469,21 @@ impl ConnectionState {
         let caller = Arc::new(CallerConnection::new(source, ingress));
         let close_caller = Arc::clone(&caller);
         outbound.set_close_hook(Box::new(move || close_caller.outbound_closed()));
-        Self { outbound, controls, caller, source }
+        Self { outbound, controls, caller, source, approvals: Mutex::new(ApprovalState::default()) }
+    }
+
+    fn close_approval(&self, session_id: &SessionId) {
+        if let Some(owner) = lock_or_recover(&self.approvals).owners.remove(session_id) {
+            owner.close();
+        }
+    }
+
+    fn close_approvals(&self) {
+        let mut approvals = lock_or_recover(&self.approvals);
+        approvals.disconnected = true;
+        for (_, owner) in approvals.owners.drain() {
+            owner.close();
+        }
     }
 }
 
@@ -711,6 +733,7 @@ where
     // A peer loss closes only connection-local delivery. Detached owner calls keep their scope
     // and admitted-work permit until the owner returns and its reply enqueue is attempted.
     state.caller.disconnect();
+    state.close_approvals();
     let disconnected_caller = Arc::clone(&state.caller);
     tokio::spawn(async move {
         let mut caller = disconnected_caller.command_caller.lock().await;
@@ -1161,6 +1184,14 @@ struct EmptyParams {}
 struct SessionParams { session_id: SessionId }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct ApprovalResponseParams {
+    request_id: String,
+    allow: bool,
+    #[serde(default, deserialize_with = "deserialize_present")]
+    what_to_do_instead: Option<String>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct SubagentViewParams { session_id: SessionId, child_agent_id: AgentId }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1396,11 +1427,72 @@ async fn dispatch(
     if id.is_none() && matches!(method.as_str(),
         "events.subscribe" | "events.unsubscribe" |
         "status.top.watch" | "status.bottom.watch" | "status.top.unwatch" | "status.bottom.unwatch" |
-        "command.list" | "command.complete") {
+        "command.list" | "command.complete" | "shell.approval.subscribe" | "shell.approval.unsubscribe") {
         return Ok(Value::Null);
     }
 
     match method.as_str() {
+        "shell.approval.subscribe" => {
+            let SessionParams { session_id } = fixed_params(params)?;
+            let controller = session_controller(scope)?;
+            if controller.read_live_session_status(&session_id, false).await.map_err(|_| fixed_value_error())?.is_none() {
+                return Err(fixed_value_error());
+            }
+            let broker = scope.service::<ShellApprovalBroker>().ok_or_else(fixed_value_error)?;
+            {
+                let mut approvals = lock_or_recover(&state.approvals);
+                if approvals.disconnected || approvals.owners.contains_key(&session_id) {
+                    return Err(fixed_value_error());
+                }
+                let owner = broker.subscribe_session(session_id.clone()).map_err(|_| fixed_value_error())?;
+                approvals.owners.insert(session_id.clone(), owner);
+            }
+            let live = controller.read_live_session_status(&session_id, false).await;
+            if !matches!(live, Ok(Some(_))) {
+                state.close_approval(&session_id);
+                return Err(fixed_value_error());
+            }
+            if !lock_or_recover(&state.approvals).owners.contains_key(&session_id) {
+                return Err(fixed_value_error());
+            }
+            Ok(json!({}))
+        }
+        "shell.approval.list" => {
+            let SessionParams { session_id } = fixed_params(params)?;
+            let controller = session_controller(scope)?;
+            if controller.read_live_session_status(&session_id, false).await.map_err(|_| fixed_value_error())?.is_none() {
+                state.close_approval(&session_id);
+                return Err(fixed_value_error());
+            }
+            let approvals = lock_or_recover(&state.approvals);
+            let owner = approvals.owners.get(&session_id).ok_or_else(fixed_value_error)?;
+            serde_json::to_value(owner.snapshot()).map_err(|_| RpcError::internal())
+        }
+        "shell.approval.respond" => {
+            let ApprovalResponseParams { request_id, allow, what_to_do_instead } = fixed_params(params)?;
+            let session_id = {
+                let approvals = lock_or_recover(&state.approvals);
+                approvals.owners.iter()
+                    .find(|(_, owner)| owner.snapshot().iter().any(|request| request.request_id == request_id))
+                    .map(|(session_id, _)| session_id.clone())
+                    .ok_or_else(fixed_value_error)?
+            };
+            let controller = session_controller(scope)?;
+            if controller.read_live_session_status(&session_id, false).await.map_err(|_| fixed_value_error())?.is_none() {
+                state.close_approval(&session_id);
+                return Err(fixed_value_error());
+            }
+            let approvals = lock_or_recover(&state.approvals);
+            let owner = approvals.owners.get(&session_id).ok_or_else(fixed_value_error)?;
+            owner.respond(&request_id, allow, what_to_do_instead).map_err(|_| fixed_value_error())?;
+            Ok(json!({}))
+        }
+        "shell.approval.unsubscribe" => {
+            let SessionParams { session_id } = fixed_params(params)?;
+            let owner = lock_or_recover(&state.approvals).owners.remove(&session_id).ok_or_else(fixed_value_error)?;
+            owner.close();
+            Ok(json!({}))
+        }
         "health" => {
             strict_empty(params)?;
             let metrics = scope.service::<dyn MetricsReader>().map(|reader| reader.global_snapshot());
@@ -1464,7 +1556,15 @@ async fn dispatch(
             let controller = session_controller(scope)?;
             let (operation_id, operation) = operation_context(scope, state.source)?;
             match controller.close_session(operation, &session_id, reason.unwrap_or_default()).await {
-                Ok(result) => operation_result_value(&result),
+                Ok(result) => {
+                    if result.outcome.closed {
+                        if let Some(broker) = scope.service::<ShellApprovalBroker>() {
+                            broker.close_session(&session_id);
+                        }
+                        state.close_approval(&session_id);
+                    }
+                    operation_result_value(&result)
+                }
                 Err(error) => Err(action_error(&operation_id, error)),
             }
         }
@@ -2290,6 +2390,9 @@ async fn handle_ordered_bus_event(
     seen: &mut HashSet<u64>,
     seen_order: &mut VecDeque<u64>,
 ) {
+    if let BusEvent::Closed(closed) = &event {
+        state.close_approval(&closed.payload.session_id);
+    }
     if let BusEvent::OperationMessage(message) = &event {
         if message.payload.kind == rcode_protocol::operation_message_kinds::MODEL_CATALOG_REFRESH {
             if let Some(updates) = subs.models_updated.drain_observer_snapshot() {

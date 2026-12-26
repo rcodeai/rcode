@@ -22,7 +22,7 @@ use rcode_protocol::{
     ToolDefinition, ToolExecutor, ToolReservation, ToolVisibility, TurnCompleteHookPayload,
     TurnCompletionStatus, TurnDisplayAnchorKind, TurnId,
     TurnInputHookPayload, TurnMetricsRecord, TurnMetricsTotals, TurnMetricsView, WorkspacePolicy,
-    BGTASK_KEY, BGTASK_REPORT_KEY, PROVIDER_CONTINUATION_KEY, THINKING_DISPLAY_KEY,
+    ShellPolicy, BGTASK_KEY, BGTASK_REPORT_KEY, PROVIDER_CONTINUATION_KEY, THINKING_DISPLAY_KEY,
     TOOL_PRESENTATION_KEY, TURN_DISPLAY_ANCHOR_KEY,
 };
 use sha2::{Digest, Sha256};
@@ -983,7 +983,7 @@ async fn multi_iteration_tool_loop_preserves_batch_and_history_order() {
             workspace_root: PathBuf::from("sandbox-outer/project"),
             default_timeout_ms: 5_000,
             max_output_bytes: 4_096,
-            allowed_commands: vec!["ls".to_string(), "cat".to_string()],
+            shell: ShellPolicy::default(),
         };
         let policy_for_setup = policy.clone();
         let harness = Harness::start(&config, |root, providers, _tools| {

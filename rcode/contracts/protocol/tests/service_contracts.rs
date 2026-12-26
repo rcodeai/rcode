@@ -47,7 +47,7 @@ fn workspace_policy() -> WorkspacePolicy {
         workspace_root: std::path::PathBuf::from("."),
         default_timeout_ms: 30_000,
         max_output_bytes: 65_536,
-        allowed_commands: Vec::new(),
+        shell: ShellPolicy::default(),
     }
 }
 

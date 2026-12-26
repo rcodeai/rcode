@@ -30,10 +30,8 @@ pub fn section(workspace_root: &Path) -> Value {
         "bgtask_auto_after_ms": 120_000,
         "bgtask_wake_delay_ms": 5_000,
         "max_output_bytes": 4_096,
-        "allowed_commands": [],
         "max_parallel_calls": 2,
         "enable_builtin_fs": true,
-        "enable_builtin_command": true,
         "enable_builtin_subagent_tool": true,
         "enable_custom_subagent": false,
     })
@@ -49,10 +47,33 @@ pub fn section_with(workspace_root: &Path, overrides: Value) -> Value {
     base
 }
 
-pub fn config_document(section: Value) -> ConfigDocument {
+pub fn config_document(mut section: Value) -> ConfigDocument {
     let mut document = ConfigDocument::new();
+    if let Some(shell) = section.as_object_mut().and_then(|object| object.remove("shell")) {
+        document.insert("shell".to_string(), shell);
+    }
     document.insert("tool_runtime".to_string(), section);
     document
+}
+
+pub fn run_shell_scenario(name: &str) {
+    run_shell_scenario_with_home(name, None);
+}
+
+pub fn run_shell_scenario_with_home(name: &str, home: Option<&Path>) {
+    let helper = option_env!("CARGO_BIN_EXE_rcode-shell-worker-helper")
+        .expect("Cargo shell worker helper path");
+    let mut command = std::process::Command::new(helper);
+    command.arg(name);
+    if let Some(home) = home {
+        command.env("HOME", home);
+    }
+    let output = command.output().expect("run shell worker helper");
+    assert!(
+        output.status.success(),
+        "shell scenario {name} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 pub fn registry(scope: &Scope) -> Arc<ToolRegistry> {
@@ -305,7 +326,6 @@ pub fn policy(
     workspace_root: PathBuf,
     default_timeout_ms: u64,
     max_output_bytes: usize,
-    allowed_commands: Vec<String>,
 ) -> WorkspacePolicy {
     WorkspacePolicy {
         ancestor_roots: ancestor_roots.into(),
@@ -313,7 +333,7 @@ pub fn policy(
         workspace_root,
         default_timeout_ms,
         max_output_bytes,
-        allowed_commands,
+        shell: rcode_protocol::ShellPolicy::default(),
     }
 }
 

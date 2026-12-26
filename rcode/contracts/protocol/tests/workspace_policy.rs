@@ -3,7 +3,9 @@
 //! CTR-INV-07: policies are pure values; these tests touch no filesystem paths.
 
 use rcode_core::CoreError;
-use rcode_protocol::WorkspacePolicy;
+use rcode_protocol::{
+    ShellAction, ShellMatch, ShellOperationKind, ShellPolicy, ShellRule, WorkspacePolicy,
+};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -19,12 +21,27 @@ fn chain(policy: &WorkspacePolicy) -> Vec<PathBuf> {
     policy.ancestor_roots.to_vec()
 }
 
-fn policy_with_ancestry(
+fn shell_policy(action: ShellAction) -> ShellPolicy {
+    ShellPolicy {
+        load_profile: false,
+        load_bashrc: false,
+        default_action: action,
+        execute_policy: vec![ShellRule {
+            kind: ShellOperationKind::Builtin,
+            target: "custom".to_string(),
+            args: None,
+            match_mode: ShellMatch::Exact,
+            action,
+        }],
+    }
+}
+
+fn policy_with_ancestry_and_shell(
     ancestor_roots: &[&str],
     root: &str,
     default_timeout_ms: u64,
     max_output_bytes: usize,
-    allowed_commands: &[&str],
+    shell: ShellPolicy,
 ) -> WorkspacePolicy {
     WorkspacePolicy {
         ancestor_roots: roots(ancestor_roots),
@@ -32,37 +49,37 @@ fn policy_with_ancestry(
         workspace_root: PathBuf::from(root),
         default_timeout_ms,
         max_output_bytes,
-        allowed_commands: allowed_commands
-            .iter()
-            .map(|command| (*command).to_string())
-            .collect(),
+        shell,
     }
+}
+
+fn policy_with_ancestry(
+    ancestor_roots: &[&str],
+    root: &str,
+    default_timeout_ms: u64,
+    max_output_bytes: usize,
+) -> WorkspacePolicy {
+    policy_with_ancestry_and_shell(
+        ancestor_roots,
+        root,
+        default_timeout_ms,
+        max_output_bytes,
+        ShellPolicy::default(),
+    )
 }
 
 fn policy(
     root: &str,
     default_timeout_ms: u64,
     max_output_bytes: usize,
-    allowed_commands: &[&str],
 ) -> WorkspacePolicy {
-    policy_with_ancestry(
-        &[],
-        root,
-        default_timeout_ms,
-        max_output_bytes,
-        allowed_commands,
-    )
+    policy_with_ancestry(&[], root, default_timeout_ms, max_output_bytes)
 }
 
 #[test]
-fn narrow_caps_timeout_output_and_intersects_commands() {
-    let parent = policy("/workspace", 30_000, 65_536, &["git", "cargo", "ls"]);
-    let requested = policy(
-        "/workspace/project",
-        5_000,
-        1_024,
-        &["cargo", "rm", "git", "cargo"],
-    );
+fn narrow_caps_timeout_and_output() {
+    let parent = policy("/workspace", 30_000, 65_536);
+    let requested = policy("/workspace/project", 5_000, 1_024);
 
     let narrowed = parent
         .narrow(&requested)
@@ -74,16 +91,12 @@ fn narrow_caps_timeout_output_and_intersects_commands() {
     );
     assert_eq!(narrowed.default_timeout_ms, 5_000);
     assert_eq!(narrowed.max_output_bytes, 1_024);
-    assert_eq!(
-        narrowed.allowed_commands,
-        vec!["cargo".to_string(), "git".to_string()]
-    );
 }
 
 #[test]
 fn narrow_never_widens_caps_requested_above_the_parent() {
-    let parent = policy("/workspace", 1_000, 2_048, &["ls"]);
-    let requested = policy("/workspace", 9_999, 9_999, &["ls"]);
+    let parent = policy("/workspace", 1_000, 2_048);
+    let requested = policy("/workspace", 9_999, 9_999);
 
     let narrowed = parent.narrow(&requested).expect("equal root is allowed");
     assert_eq!(narrowed.default_timeout_ms, 1_000);
@@ -91,8 +104,37 @@ fn narrow_never_widens_caps_requested_above_the_parent() {
 }
 
 #[test]
+fn narrow_retains_parent_shell_policy_snapshot() {
+    let parent_shell = shell_policy(ShellAction::Deny);
+    let requested_shell = shell_policy(ShellAction::Allow);
+    let parent = policy_with_ancestry_and_shell(
+        &[],
+        "/workspace",
+        1_000,
+        1_000,
+        parent_shell.clone(),
+    );
+    let requested = policy_with_ancestry_and_shell(
+        &[],
+        "/workspace/project",
+        1_000,
+        1_000,
+        requested_shell,
+    );
+
+    let narrowed = parent
+        .narrow(&requested)
+        .expect("a descendant root must be allowed");
+
+    assert_eq!(
+        narrowed.shell, parent_shell,
+        "child narrowing must retain the parent's captured shell policy"
+    );
+}
+
+#[test]
 fn narrow_rejects_roots_outside_the_parent() {
-    let parent = policy("/workspace/project", 1_000, 1_000, &["ls"]);
+    let parent = policy("/workspace/project", 1_000, 1_000);
 
     for escape in [
         "/workspace",
@@ -101,7 +143,7 @@ fn narrow_rejects_roots_outside_the_parent() {
         "/workspace/project/../other",
     ] {
         let error = parent
-            .narrow(&policy(escape, 1_000, 1_000, &["ls"]))
+            .narrow(&policy(escape, 1_000, 1_000))
             .expect_err("an escaping root must be rejected");
         assert!(
             matches!(error, CoreError::Config(_)),
@@ -112,13 +154,8 @@ fn narrow_rejects_roots_outside_the_parent() {
 
 #[test]
 fn narrow_folds_lexical_dot_segments_before_containment_checks() {
-    let parent = policy("/workspace/project", 1_000, 1_000, &["ls"]);
-    let requested = policy(
-        "/workspace/project/./src/../notes",
-        1_000,
-        1_000,
-        &["ls"],
-    );
+    let parent = policy("/workspace/project", 1_000, 1_000);
+    let requested = policy("/workspace/project/./src/../notes", 1_000, 1_000);
 
     let narrowed = parent.narrow(&requested).expect("normalized root stays inside");
     assert_eq!(
@@ -126,7 +163,7 @@ fn narrow_folds_lexical_dot_segments_before_containment_checks() {
         PathBuf::from("/workspace/project/notes")
     );
 
-    let saturating = policy("/../workspace/project/src", 1_000, 1_000, &["ls"]);
+    let saturating = policy("/../workspace/project/src", 1_000, 1_000);
     assert_eq!(
         parent
             .narrow(&saturating)
@@ -138,60 +175,32 @@ fn narrow_folds_lexical_dot_segments_before_containment_checks() {
 
 #[test]
 fn narrow_handles_relative_roots_without_gaining_traversal_weight() {
-    let parent = policy("work", 1_000, 1_000, &[]);
+    let parent = policy("work", 1_000, 1_000);
 
     let inside = parent
-        .narrow(&policy("work/sub", 1_000, 1_000, &[]))
+        .narrow(&policy("work/sub", 1_000, 1_000))
         .expect("nested relative root is allowed");
     assert_eq!(inside.workspace_root, PathBuf::from("work/sub"));
 
     for escape in ["../work", "work/../other", "other"] {
         assert!(
-            parent
-                .narrow(&policy(escape, 1_000, 1_000, &[]))
-                .is_err(),
+            parent.narrow(&policy(escape, 1_000, 1_000)).is_err(),
             "relative root '{escape}' escapes the parent"
         );
     }
 }
 
 #[test]
-fn narrow_command_intersection_is_deny_by_default() {
-    let parent = policy("/workspace", 1_000, 1_000, &["git", "ls"]);
-    let requested = policy("/workspace", 1_000, 1_000, &["git", "rm", "sh"]);
-    let narrowed = parent.narrow(&requested).expect("intersection is allowed");
-    assert_eq!(narrowed.allowed_commands, vec!["git".to_string()]);
-
-    let child_denies_all = policy("/workspace", 1_000, 1_000, &[]);
-    assert!(
-        parent
-            .narrow(&child_denies_all)
-            .expect("empty child allowlist is allowed")
-            .allowed_commands
-            .is_empty()
-    );
-
-    let parent_denies_all = policy("/workspace", 1_000, 1_000, &[]);
-    assert!(
-        parent_denies_all
-            .narrow(&requested)
-            .expect("empty parent allowlist stays empty")
-            .allowed_commands
-            .is_empty()
-    );
-}
-
-#[test]
 fn narrow_treats_a_dot_root_as_the_relative_current_directory() {
-    let parent = policy(".", 1_000, 1_000, &[]);
+    let parent = policy(".", 1_000, 1_000);
 
     let inside = parent
-        .narrow(&policy("./nested/work", 1_000, 1_000, &[]))
+        .narrow(&policy("./nested/work", 1_000, 1_000))
         .expect("relative children of `.` are inside the root");
     assert_eq!(inside.workspace_root, PathBuf::from("nested/work"));
 
     for escape in ["/etc", "../outside", ".", ""] {
-        let error = parent.narrow(&policy(escape, 1_000, 1_000, &[]));
+        let error = parent.narrow(&policy(escape, 1_000, 1_000));
         assert!(
             matches!(error, Err(CoreError::Config(_))),
             "relative root '{escape}' escapes `.`, got {error:?}"
@@ -201,17 +210,16 @@ fn narrow_treats_a_dot_root_as_the_relative_current_directory() {
 
 #[test]
 fn repeated_narrowing_is_monotonic() {
-    let root = policy("/workspace", 900, 4_096, &["ls", "cat"]);
+    let root = policy("/workspace", 900, 4_096);
     let once = root
-        .narrow(&policy("/workspace/a", 5_000, 8_192, &["cat", "ls"]))
+        .narrow(&policy("/workspace/a", 5_000, 8_192))
         .expect("first narrowing");
     let twice = once
-        .narrow(&policy("/workspace/a/b", 100, 100, &["ls"]))
+        .narrow(&policy("/workspace/a/b", 100, 100))
         .expect("second narrowing");
 
     assert!(twice.default_timeout_ms <= once.default_timeout_ms);
     assert!(twice.max_output_bytes <= once.max_output_bytes);
-    assert_eq!(twice.allowed_commands, vec!["ls".to_string()]);
     assert!(twice
         .workspace_root
         .starts_with(once.workspace_root.as_path()));
@@ -219,19 +227,19 @@ fn repeated_narrowing_is_monotonic() {
 
 #[test]
 fn narrow_derives_root_first_ancestor_chain_from_the_parent_only() {
-    let root = policy("/workspace", 30_000, 65_536, &["ls"]);
+    let root = policy("/workspace", 30_000, 65_536);
     assert!(
         root.ancestor_roots.is_empty(),
         "the root policy carries no strict ancestors"
     );
 
     let level_one = root
-        .narrow(&policy("/workspace/project", 30_000, 65_536, &["ls"]))
+        .narrow(&policy("/workspace/project", 30_000, 65_536))
         .expect("first narrowing");
     assert_eq!(chain(&level_one), vec![PathBuf::from("/workspace")]);
 
     let level_two = level_one
-        .narrow(&policy("/workspace/project/src", 30_000, 65_536, &["ls"]))
+        .narrow(&policy("/workspace/project/src", 30_000, 65_536))
         .expect("second narrowing");
     assert_eq!(
         chain(&level_two),
@@ -242,7 +250,7 @@ fn narrow_derives_root_first_ancestor_chain_from_the_parent_only() {
     );
 
     let level_three = level_two
-        .narrow(&policy("/workspace/project/src/lib", 30_000, 65_536, &["ls"]))
+        .narrow(&policy("/workspace/project/src/lib", 30_000, 65_536))
         .expect("third narrowing");
     assert_eq!(
         chain(&level_three),
@@ -256,14 +264,13 @@ fn narrow_derives_root_first_ancestor_chain_from_the_parent_only() {
 
 #[test]
 fn narrow_ignores_requested_ancestry_and_base_directory() {
-    let mut parent = policy_with_ancestry(&["/trusted"], "/workspace", 1_000, 1_000, &[]);
+    let mut parent = policy_with_ancestry(&["/trusted"], "/workspace", 1_000, 1_000);
     parent.base_directory = Some(PathBuf::from("/trusted/session"));
     let mut requested = policy_with_ancestry(
         &["/etc", "/", "/workspace/project"],
         "/workspace/project",
         1_000,
         1_000,
-        &[],
     );
     requested.base_directory = Some(PathBuf::from("/untrusted/request"));
 
@@ -282,15 +289,15 @@ fn narrow_ignores_requested_ancestry_and_base_directory() {
 
 #[test]
 fn narrow_preserves_repeated_equal_root_ancestors() {
-    let root = policy("/workspace", 1_000, 1_000, &[]);
+    let root = policy("/workspace", 1_000, 1_000);
 
     let first = root
-        .narrow(&policy("/workspace", 1_000, 1_000, &[]))
+        .narrow(&policy("/workspace", 1_000, 1_000))
         .expect("equal root is allowed");
     assert_eq!(chain(&first), vec![PathBuf::from("/workspace")]);
 
     let second = first
-        .narrow(&policy("/workspace", 1_000, 1_000, &[]))
+        .narrow(&policy("/workspace", 1_000, 1_000))
         .expect("equal root is allowed");
     assert_eq!(
         chain(&second),
@@ -302,9 +309,9 @@ fn narrow_preserves_repeated_equal_root_ancestors() {
 #[test]
 fn narrow_preserves_explicit_dot_for_dot_and_empty_roots() {
     for dot_root in [".", ""] {
-        let parent = policy(dot_root, 1_000, 1_000, &[]);
+        let parent = policy(dot_root, 1_000, 1_000);
         let narrowed = parent
-            .narrow(&policy("nested/work", 1_000, 1_000, &[]))
+            .narrow(&policy("nested/work", 1_000, 1_000))
             .expect("relative child under a dot root is allowed");
 
         assert_eq!(
@@ -314,7 +321,7 @@ fn narrow_preserves_explicit_dot_for_dot_and_empty_roots() {
         );
 
         let nested = narrowed
-            .narrow(&policy("nested/work/deep", 1_000, 1_000, &[]))
+            .narrow(&policy("nested/work/deep", 1_000, 1_000))
             .expect("nested relative root is allowed");
         assert_eq!(
             chain(&nested),
@@ -325,13 +332,13 @@ fn narrow_preserves_explicit_dot_for_dot_and_empty_roots() {
 
 #[test]
 fn narrow_records_relative_ancestry_in_root_first_order() {
-    let child = policy("work", 1_000, 1_000, &[])
-        .narrow(&policy("work/sub", 1_000, 1_000, &[]))
+    let child = policy("work", 1_000, 1_000)
+        .narrow(&policy("work/sub", 1_000, 1_000))
         .expect("relative child");
     assert_eq!(chain(&child), vec![PathBuf::from("work")]);
 
     let grandchild = child
-        .narrow(&policy("work/sub/deep", 1_000, 1_000, &[]))
+        .narrow(&policy("work/sub/deep", 1_000, 1_000))
         .expect("relative grandchild");
     assert_eq!(
         chain(&grandchild),
@@ -341,9 +348,9 @@ fn narrow_records_relative_ancestry_in_root_first_order() {
 
 #[test]
 fn narrow_normalizes_the_appended_parent_boundary() {
-    let parent = policy("/workspace/./project/../project", 1_000, 1_000, &[]);
+    let parent = policy("/workspace/./project/../project", 1_000, 1_000);
     let child = parent
-        .narrow(&policy("/workspace/project/sub", 1_000, 1_000, &[]))
+        .narrow(&policy("/workspace/project/sub", 1_000, 1_000))
         .expect("narrowing succeeds");
 
     assert_eq!(chain(&child), vec![PathBuf::from("/workspace/project")]);
@@ -351,13 +358,7 @@ fn narrow_normalizes_the_appended_parent_boundary() {
 
 #[test]
 fn cloning_a_policy_shares_the_ancestor_chain_allocation() {
-    let parent = policy_with_ancestry(
-        &["/", "/workspace"],
-        "/workspace/project",
-        1_000,
-        1_000,
-        &[],
-    );
+    let parent = policy_with_ancestry(&["/", "/workspace"], "/workspace/project", 1_000, 1_000);
     let clone = parent.clone();
 
     assert!(Arc::ptr_eq(&parent.ancestor_roots, &clone.ancestor_roots));

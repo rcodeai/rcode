@@ -20,6 +20,7 @@ use tokio::task::JoinSet;
 type AppResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
 
 fn main() -> ExitCode {
+    rcode_tool_runtime::dispatch_shell_worker();
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()

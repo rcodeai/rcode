@@ -2902,6 +2902,44 @@ async fn graceful_shutdown_waits_for_an_active_nested_subagent_before_commit() {
     .await;
 }
 
+#[tokio::test]
+async fn prepare_restore_accepts_legacy_workspace_policy_ceiling_in_fallback_records() {
+    within(async {
+        let root = Scope::new_root(ConfigDocument::new());
+        let extension = create_extension().expect("factory");
+        let participant = participant_of(&extension);
+        extension.init(&root).await.expect("init");
+        root.config_store()
+            .freeze_startup()
+            .expect("freeze startup configuration");
+        extension.post_init(&root).await.expect("post init activation");
+
+        let mut payload = valid_fallback_payload("s1");
+        let mut recovery = recovery_json("s1");
+        recovery["ceiling"]["workspace_policy"] = serde_json::json!({
+            "ancestor_roots": ["/", "/workspace"],
+            "base_directory": "/workspace/session",
+            "workspace_root": "/workspace/project",
+            "default_timeout_ms": 30_000,
+            "max_output_bytes": 65_536,
+            "allowed_commands": ["git", "cargo"]
+        });
+        payload["fallback"]["sessions"][0]["recoveries"] = serde_json::json!([recovery]);
+        let bytes = serde_json::to_vec(&payload).expect("legacy recovery payload");
+
+        let prepared = participant
+            .prepare_restore(&root, 3, &bytes)
+            .await
+            .expect("legacy workspace policy ceiling decodes without shell state");
+        participant
+            .apply_restore(&root, prepared)
+            .await
+            .expect("apply legacy recovery restore");
+        extension.shutdown(&root).await.expect("shutdown");
+    })
+    .await;
+}
+
 fn live_session_json(session_id: &str) -> serde_json::Value {
     serde_json::json!({
         "session_id": session_id,

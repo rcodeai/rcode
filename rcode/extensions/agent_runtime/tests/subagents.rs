@@ -22,7 +22,8 @@ use rcode_protocol::{
     Tool, ToolCallRequest, ToolCallResult, ToolDefinition, ToolPresentation,
     ToolPresentationHandle, ToolPresentationStatus, TurnCompletionStatus, TurnMetricsRecord,
     TurnMetricsSummary, OperationSource, TurnSubmittedEvent,
-    TurnDisplayAnchorKind, TurnId, WorkspacePolicy, TURN_DISPLAY_ANCHOR_KEY,
+    TurnDisplayAnchorKind, TurnId, WorkspacePolicy, ShellAction, ShellMatch,
+    ShellOperationKind, ShellPolicy, ShellRule, TURN_DISPLAY_ANCHOR_KEY,
     run_bgtask_factory,
 };
 use async_trait::async_trait;
@@ -136,15 +137,31 @@ impl Drop for OpenGateOnDrop {
     }
 }
 
+/// Builds a shell policy that allows one external command under an otherwise denying policy.
+fn shell_policy(allowed_command: &str) -> ShellPolicy {
+    ShellPolicy {
+        load_profile: false,
+        load_bashrc: false,
+        default_action: ShellAction::Deny,
+        execute_policy: vec![ShellRule {
+            kind: ShellOperationKind::External,
+            target: allowed_command.to_string(),
+            args: None,
+            match_mode: ShellMatch::Exact,
+            action: ShellAction::Allow,
+        }],
+    }
+}
+
 /// Builds a deterministic workspace policy rooted under a strict ancestor boundary.
-fn policy(ancestor: &str, root: &str, commands: &[&str]) -> WorkspacePolicy {
+fn policy(ancestor: &str, root: &str, shell: ShellPolicy) -> WorkspacePolicy {
     WorkspacePolicy {
         ancestor_roots: Arc::from(vec![PathBuf::from(ancestor)]),
         base_directory: None,
         workspace_root: PathBuf::from(root),
         default_timeout_ms: 5_000,
         max_output_bytes: 4_096,
-        allowed_commands: commands.iter().map(|command| command.to_string()).collect(),
+        shell,
     }
 }
 
@@ -1007,7 +1024,7 @@ async fn shared_workspace_subagent_shares_artifacts_and_narrows_policy() {
             workspace_root: PathBuf::from("outer-boundary/project"),
             default_timeout_ms: 5_000,
             max_output_bytes: 4_096,
-            allowed_commands: vec!["ls".to_string(), "cat".to_string()],
+            shell: shell_policy("ls"),
         };
         let policy_for_setup = base_policy.clone();
         let harness = Harness::start(&config, |root, providers, _tools| {
@@ -1082,7 +1099,7 @@ async fn shared_workspace_subagent_shares_artifacts_and_narrows_policy() {
             parent_policy.default_timeout_ms
         );
         assert_eq!(child_policy.max_output_bytes, parent_policy.max_output_bytes);
-        assert_eq!(child_policy.allowed_commands, parent_policy.allowed_commands);
+        assert_eq!(child_policy.shell, parent_policy.shell);
         assert_eq!(
             harness
                 .root
@@ -1123,11 +1140,11 @@ async fn captured_policy_snapshot_overrides_a_different_live_inherited_policy() 
             },
         );
         let provider = FakeProvider::new("fake", responder);
-        let live_policy = policy("live-outer", "live-outer/project", &["ls"]);
+        let live_policy = policy("live-outer", "live-outer/project", shell_policy("ls"));
         let captured_policy = policy(
             "snapshot-outer",
             "snapshot-outer/project",
-            &["ls", "cat"],
+            shell_policy("cat"),
         );
         let live_for_setup = live_policy.clone();
         let captured_for_executor = captured_policy.clone();
@@ -1192,7 +1209,8 @@ async fn captured_policy_snapshot_overrides_a_different_live_inherited_policy() 
             child_policy.ancestor_roots.last(),
             Some(&captured_policy.workspace_root)
         );
-        assert_eq!(child_policy.allowed_commands, captured_policy.allowed_commands);
+        assert_eq!(child_policy.shell, captured_policy.shell);
+        assert_ne!(child_policy.shell, live_policy.shell);
         assert_eq!(child_policy.default_timeout_ms, captured_policy.default_timeout_ms);
         assert_eq!(child_policy.max_output_bytes, captured_policy.max_output_bytes);
         harness.stop().await;
@@ -1227,7 +1245,11 @@ async fn none_captured_policy_falls_back_to_the_inherited_scope_policy() {
             },
         );
         let provider = FakeProvider::new("fake", responder);
-        let inherited_policy = policy("fallback-outer", "fallback-outer/project", &["ls"]);
+        let inherited_policy = policy(
+            "fallback-outer",
+            "fallback-outer/project",
+            shell_policy("ls"),
+        );
         let inherited_for_setup = inherited_policy.clone();
         let executor = FakeExecutor::new(Arc::new(
             |scope: Scope,
@@ -1275,10 +1297,7 @@ async fn none_captured_policy_falls_back_to_the_inherited_scope_policy() {
             child_policy.ancestor_roots.last(),
             Some(&inherited_policy.workspace_root)
         );
-        assert_eq!(
-            child_policy.allowed_commands,
-            inherited_policy.allowed_commands
-        );
+        assert_eq!(child_policy.shell, inherited_policy.shell);
         harness.stop().await;
     })
     .await;
@@ -1317,7 +1336,7 @@ async fn captured_dot_root_snapshot_overrides_a_different_live_inherited_policy(
             workspace_root: PathBuf::from("live-outer/project"),
             default_timeout_ms: 7_000,
             max_output_bytes: 8_192,
-            allowed_commands: vec!["ls".to_string(), "cat".to_string()],
+            shell: shell_policy("cat"),
         };
         // A current-directory snapshot cannot be narrowed in place; it must be preserved verbatim
         // and installed explicitly, thereby overriding the different live inherited policy.
@@ -1327,7 +1346,7 @@ async fn captured_dot_root_snapshot_overrides_a_different_live_inherited_policy(
             workspace_root: PathBuf::from("."),
             default_timeout_ms: 3_000,
             max_output_bytes: 2_048,
-            allowed_commands: vec!["ls".to_string()],
+            shell: shell_policy("ls"),
         };
         let live_for_setup = live_policy.clone();
         let captured_for_executor = captured_dot.clone();
@@ -1385,7 +1404,8 @@ async fn captured_dot_root_snapshot_overrides_a_different_live_inherited_policy(
         assert_eq!(child_policy, captured_dot);
         assert_eq!(child_policy.workspace_root, PathBuf::from("."));
         assert_ne!(child_policy.workspace_root, live_policy.workspace_root);
-        assert_eq!(child_policy.allowed_commands, vec!["ls".to_string()]);
+        assert_eq!(child_policy.shell, captured_dot.shell);
+        assert_ne!(child_policy.shell, live_policy.shell);
         assert_eq!(child_policy.default_timeout_ms, 3_000);
         assert_eq!(child_policy.max_output_bytes, 2_048);
         assert_eq!(
@@ -1434,7 +1454,7 @@ async fn none_captured_dot_root_policy_preserves_inherited_policy_explicitly() {
             workspace_root: PathBuf::from("./"),
             default_timeout_ms: 4_500,
             max_output_bytes: 3_072,
-            allowed_commands: vec!["pwd".to_string()],
+            shell: shell_policy("pwd"),
         };
         let inherited_for_setup = inherited_dot.clone();
         let executor = FakeExecutor::new(Arc::new(
@@ -1497,7 +1517,7 @@ async fn none_captured_dot_root_policy_preserves_inherited_policy_explicitly() {
             workspace_root: PathBuf::from("replacement-outer/project"),
             default_timeout_ms: 9_000,
             max_output_bytes: 16_384,
-            allowed_commands: vec!["rm".to_string()],
+            shell: shell_policy("rm"),
         };
         harness
             .root
@@ -1593,6 +1613,210 @@ async fn none_captured_policy_without_an_inherited_policy_leaves_the_child_polic
                 .unwrap()
                 .is_none(),
             "no captured snapshot and no inherited policy must not invent a child policy"
+        );
+        harness.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn resumed_child_uses_current_parent_shell_and_never_reactivates_stored_policy() {
+    within(async {
+        let config = AgentRuntimeConfig {
+            default_provider: "fake".to_string(),
+            stream_responses: false,
+            ..AgentRuntimeConfig::default()
+        };
+        let responder: Respond = Arc::new(
+            |scope: Scope, request: LlmRequest, _index: usize| -> BoxFuture<
+                'static,
+                CoreResult<LlmResponse>,
+            > {
+                let context = scope
+                    .get_inherited(&keys::AGENT_CONTEXT)
+                    .ok()
+                    .flatten()
+                    .expect("agent context");
+                let task = last_user_content(&request);
+                Box::pin(async move {
+                    if context.depth == 0 {
+                        if last_is_tool_result(&request) {
+                            Ok(common::text_response("parent done"))
+                        } else {
+                            Ok(common::tool_response(
+                                "delegating",
+                                vec![common::tool_call("s1", "delegate", &[])],
+                            ))
+                        }
+                    } else {
+                        match task.as_str() {
+                            "initial task" => Ok(common::text_response("initial child answer")),
+                            "resumed task" => Ok(common::text_response("resumed child answer")),
+                            "bare initial" => Ok(common::text_response("bare initial answer")),
+                            "bare resumed" => Ok(common::text_response("bare resumed answer")),
+                            other => Err(CoreError::Config(format!(
+                                "unexpected child task: {other}"
+                            ))),
+                        }
+                    }
+                })
+            },
+        );
+        let provider = FakeProvider::new("fake", responder);
+        let original_policy = WorkspacePolicy {
+            ancestor_roots: Arc::from(vec![PathBuf::from("/workspace")]),
+            base_directory: Some(PathBuf::from("/workspace")),
+            workspace_root: PathBuf::from("/workspace/project/narrow"),
+            default_timeout_ms: 7_000,
+            max_output_bytes: 3_000,
+            shell: shell_policy("ls"),
+        };
+        let current_policy = WorkspacePolicy {
+            ancestor_roots: Arc::from(Vec::<PathBuf>::new()),
+            base_directory: Some(PathBuf::from("/workspace")),
+            workspace_root: PathBuf::from("."),
+            default_timeout_ms: 9_000,
+            max_output_bytes: 2_000,
+            shell: shell_policy("cat"),
+        };
+        assert_ne!(current_policy.shell, original_policy.shell);
+        let original_for_executor = original_policy.clone();
+        let current_for_executor = current_policy.clone();
+        let executor = FakeExecutor::new(Arc::new(
+            move |scope: Scope,
+                  _batch_id: String,
+                  calls: Vec<ToolCallRequest>|
+                  -> BoxFuture<'static, CoreResult<Vec<ToolCallResult>>> {
+                let original = original_for_executor.clone();
+                let current = current_for_executor.clone();
+                Box::pin(async move {
+                    let spawner = scope.require_service::<dyn SubagentSpawner>()?;
+                    let first = spawner
+                        .run_subagent(
+                            &scope,
+                            Some(&original),
+                            subagent_spec("initial task", ContextMode::Isolated),
+                        )
+                        .await?;
+                    let current_scope = scope.fork();
+                    current_scope.set_local(&keys::WORKSPACE_POLICY, current);
+                    let resumed = spawner
+                        .resume_subagent(
+                            &current_scope,
+                            None,
+                            common::direct_resume(
+                                first.child_agent_id.clone(),
+                                Some("resumed task"),
+                            ),
+                        )
+                        .await?;
+                    assert_eq!(resumed.child_agent_id, first.child_agent_id);
+                    assert_eq!(resumed.status, TurnCompletionStatus::Completed);
+
+                    let bare = spawner
+                        .run_subagent(
+                            &scope,
+                            Some(&original),
+                            subagent_spec("bare initial", ContextMode::Isolated),
+                        )
+                        .await?;
+                    let bare_resumed = spawner
+                        .resume_subagent(
+                            &scope,
+                            None,
+                            common::direct_resume(
+                                bare.child_agent_id.clone(),
+                                Some("bare resumed"),
+                            ),
+                        )
+                        .await?;
+                    assert_eq!(bare_resumed.child_agent_id, bare.child_agent_id);
+                    assert_eq!(bare_resumed.status, TurnCompletionStatus::Completed);
+                    Ok(common::ok_results(&calls))
+                })
+            },
+        ));
+        let store = MemoryStore::new();
+        let harness = Harness::start(&config, {
+            let provider = Arc::clone(&provider);
+            let executor = Arc::clone(&executor);
+            let store = Arc::clone(&store);
+            move |root, providers, _tools| {
+                providers.declare_provider(as_provider(provider));
+                root.register_service::<dyn rcode_protocol::ToolExecutor>(as_executor(executor))
+                    .unwrap();
+                root.register_service::<dyn SessionStore>(as_store(store))
+                    .unwrap();
+            }
+        })
+        .await;
+        let meta = harness.create_session().await;
+        let mut completed = harness.subscribe(&topics::SESSION_TURN_COMPLETED);
+        harness.submit(&meta.session_id, "resume-policy", "parent ask").await;
+        let done =
+            Harness::next_completion(&mut completed, &TurnId::new("resume-policy")).await;
+        assert_eq!(done.final_content.as_deref(), Some("parent done"));
+
+        let mut resumed_scope = None;
+        let mut bare_resumed_scope = None;
+        let mut bare_initial_id = None;
+        for (scope, request) in provider.scopes().into_iter().zip(provider.requests()) {
+            let context = scope
+                .get_inherited(&keys::AGENT_CONTEXT)
+                .unwrap()
+                .expect("agent context");
+            if context.depth == 0 {
+                continue;
+            }
+            match last_user_content(&request).as_str() {
+                "resumed task" => resumed_scope = Some(scope),
+                "bare initial" => bare_initial_id = Some(context.agent_id),
+                "bare resumed" => bare_resumed_scope = Some(scope),
+                _ => {}
+            }
+        }
+
+        let resumed_scope = resumed_scope.expect("resumed child scope");
+        let resumed_policy = resumed_scope
+            .get_inherited(&keys::WORKSPACE_POLICY)
+            .unwrap()
+            .expect("resumed child policy");
+        assert_eq!(
+            resumed_policy.workspace_root,
+            PathBuf::from("/workspace/project/narrow"),
+            "the stored original narrower root remains a restriction"
+        );
+        assert_eq!(
+            resumed_policy.base_directory,
+            Some(PathBuf::from("/workspace"))
+        );
+        assert_eq!(
+            resumed_policy.ancestor_roots.as_ref(),
+            &[
+                PathBuf::from("."),
+                PathBuf::from("/workspace/project/narrow")
+            ]
+        );
+        assert_eq!(resumed_policy.default_timeout_ms, 7_000);
+        assert_eq!(resumed_policy.max_output_bytes, 2_000);
+        assert_eq!(resumed_policy.shell, current_policy.shell);
+        assert_ne!(resumed_policy.shell, original_policy.shell);
+
+        let bare_initial_id = bare_initial_id.expect("bare initial child scope");
+        let stored_bare = store
+            .agent_recovery(&meta.session_id, &bare_initial_id)
+            .expect("bare child recovery record");
+        assert!(
+            stored_bare.ceiling.workspace_policy.is_some(),
+            "the bare child recovery stores an original workspace ceiling"
+        );
+        let bare_resumed_scope = bare_resumed_scope.expect("bare resumed child scope");
+        assert!(
+            bare_resumed_scope
+                .get_inherited(&keys::WORKSPACE_POLICY)
+                .unwrap()
+                .is_none(),
+            "missing current parent authority must not reactivate the stored ceiling"
         );
         harness.stop().await;
     })

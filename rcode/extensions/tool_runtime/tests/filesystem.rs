@@ -188,7 +188,7 @@ async fn read_file_output_is_capped_and_flagged() {
     let (root, _extension) = initialized(section(&workspace)).await;
     let caller = caller_with_policy(
         &root,
-        policy(Vec::new(), workspace.clone(), 5_000, 16, Vec::new()),
+        policy(Vec::new(), workspace.clone(), 5_000, 16),
     );
 
     let results = execute(
@@ -320,7 +320,6 @@ async fn ancestry_chain_accepts_contained_symlink_and_rejects_escapes() {
             mid.join("link").join("sub"),
             5_000,
             4_096,
-            Vec::new(),
         ),
     );
     let results = execute(&accepted, vec![call("1", "echo", json!({ "tag": "ok" }))]).await;
@@ -346,7 +345,6 @@ async fn ancestry_chain_accepts_contained_symlink_and_rejects_escapes() {
             mid.join("jump"),
             5_000,
             4_096,
-            Vec::new(),
         ),
     );
     escaped_parent.set_local(&POLICY_ERRORS, Vec::new());
@@ -373,7 +371,6 @@ async fn ancestry_chain_accepts_contained_symlink_and_rejects_escapes() {
             mid.join("escape"),
             5_000,
             4_096,
-            Vec::new(),
         ),
     );
     let results = execute(
@@ -392,7 +389,6 @@ async fn ancestry_chain_accepts_contained_symlink_and_rejects_escapes() {
             deep.join("side"),
             5_000,
             4_096,
-            Vec::new(),
         ),
     );
     let results = execute(
@@ -436,7 +432,7 @@ async fn legitimate_symlink_workspace_root_is_preserved() {
     let (root, _extension) = initialized(section(&base)).await;
     let caller = caller_with_policy(
         &root,
-        policy(Vec::new(), linked, 5_000, 4_096, Vec::new()),
+        policy(Vec::new(), linked, 5_000, 4_096),
     );
     let results = execute(
         &caller,
@@ -641,7 +637,7 @@ async fn read_file_suffix_distinguishes_whole_and_partial_reads() {
 
     let partial_caller = caller_with_policy(
         &root,
-        policy(Vec::new(), workspace.clone(), 5_000, 8, Vec::new()),
+        policy(Vec::new(), workspace.clone(), 5_000, 8),
     );
     let mut partial_completed = partial_caller
         .event_bus()
@@ -715,7 +711,7 @@ async fn read_file_suffix_replays_from_saved_observation_metadata() {
     owner
         .handle()
         .bind_provider(Arc::clone(&tool), request.clone());
-    let workspace_policy = policy(Vec::new(), workspace.clone(), 5_000, 4_096, Vec::new());
+    let workspace_policy = policy(Vec::new(), workspace.clone(), 5_000, 4_096);
     let output = tool
         .execute_presented(
             &caller,

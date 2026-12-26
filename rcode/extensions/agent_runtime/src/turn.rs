@@ -1198,8 +1198,21 @@ impl RuntimeCore {
         }
         let mut effective_agent = agent.clone();
         effective_agent.allowed_tools = record.ceiling.allowed_tools.clone();
-        if let Some(policy) = record.ceiling.workspace_policy.clone() {
-            turn_scope.set_local(&keys::WORKSPACE_POLICY, policy);
+        if let Some(ceiling) = record.ceiling.workspace_policy.as_ref() {
+            match turn_scope.get_inherited(&keys::WORKSPACE_POLICY) {
+                Ok(Some(current_policy)) => match crate::subagent::resume_child_workspace_policy(
+                    &current_policy,
+                    Some(ceiling),
+                ) {
+                    Ok(Some(policy)) => {
+                        turn_scope.set_local(&keys::WORKSPACE_POLICY, policy);
+                    }
+                    Ok(None) => {}
+                    Err(error) => return TurnOutcome::failed(error),
+                },
+                Ok(None) => {}
+                Err(error) => return TurnOutcome::failed(error),
+            }
         }
         self.execute_loop(
             turn_scope,

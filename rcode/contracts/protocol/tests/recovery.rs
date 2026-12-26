@@ -57,7 +57,7 @@ fn child_recovery() -> AgentRecovery {
             allowed_tools: Some(vec!["read_file".to_string(), "write_file".to_string()]),
             max_iterations: 8,
             timeout_ms: Some(60_000),
-            workspace_policy: Some(WorkspacePolicy {
+            workspace_policy: Some(WorkspaceCeiling {
                 ancestor_roots: Arc::from([PathBuf::from("/workspace")]),
                 base_directory: Some(PathBuf::from("/workspace")),
                 workspace_root: PathBuf::from("/workspace/session"),
@@ -122,6 +122,11 @@ fn agent_recovery_roundtrips_and_validates_identity() {
     assert_eq!(encoded["settings"]["request_timeout_ms"], json!(45_000));
     assert_eq!(encoded["settings"]["max_retries"], json!(3));
     assert_eq!(encoded["settings"]["tool_batch_timeout_ms"], json!(90_000));
+    assert_eq!(
+        encoded["ceiling"]["workspace_policy"]["allowed_commands"],
+        json!(["git"])
+    );
+    assert!(encoded["ceiling"]["workspace_policy"].get("shell").is_none());
     assert!(encoded.get("terminal_outcome").is_none());
     let decoded: AgentRecovery = serde_json::from_value(encoded).expect("deserialize recovery");
     assert_eq!(decoded, recovery);
@@ -229,6 +234,120 @@ fn agent_recovery_rejects_invalid_versions_identities_and_phase_state() {
     recovery.settings.tool_batch_timeout_ms = 100;
     recovery.settings.max_retries = 0;
     recovery.validate().expect("minimum effective limits are valid");
+}
+
+#[test]
+fn workspace_ceiling_loads_legacy_records_and_captures_without_shell() {
+    let legacy = json!({
+        "ancestor_roots": ["/", "/workspace"],
+        "base_directory": "/workspace/session",
+        "workspace_root": "/workspace/project",
+        "default_timeout_ms": 30_000,
+        "max_output_bytes": 65_536,
+        "allowed_commands": ["git", "cargo"]
+    });
+    let ceiling: WorkspaceCeiling =
+        serde_json::from_value(legacy.clone()).expect("old workspace policy decodes as ceiling");
+    assert_eq!(
+        ceiling.allowed_commands,
+        vec!["git".to_string(), "cargo".to_string()],
+        "previously stored inert allowlists decode without granting authority"
+    );
+    let encoded = serde_json::to_value(&ceiling).expect("serialize ceiling");
+    assert_eq!(
+        encoded, legacy,
+        "previously stored legacy fields round-trip under the existing wire keys"
+    );
+
+    let live = WorkspacePolicy {
+        ancestor_roots: Arc::from([PathBuf::from("/workspace")]),
+        base_directory: Some(PathBuf::from("/workspace")),
+        workspace_root: PathBuf::from("/workspace/session"),
+        default_timeout_ms: 12_000,
+        max_output_bytes: 1_024,
+        shell: ShellPolicy {
+            load_profile: false,
+            load_bashrc: false,
+            default_action: ShellAction::Deny,
+            execute_policy: vec![ShellRule {
+                kind: ShellOperationKind::External,
+                target: "/usr/bin/git".to_string(),
+                args: None,
+                match_mode: ShellMatch::Exact,
+                action: ShellAction::Allow,
+            }],
+        },
+    };
+    let captured = WorkspaceCeiling::from(&live);
+    assert_eq!(captured.ancestor_roots, live.ancestor_roots);
+    assert_eq!(captured.base_directory, live.base_directory);
+    assert_eq!(captured.workspace_root, live.workspace_root);
+    assert_eq!(captured.default_timeout_ms, live.default_timeout_ms);
+    assert_eq!(captured.max_output_bytes, live.max_output_bytes);
+    assert!(
+        captured.allowed_commands.is_empty(),
+        "new captures write an empty inert list"
+    );
+
+    let captured_json = serde_json::to_value(&captured).expect("serialize captured ceiling");
+    assert_eq!(
+        captured_json,
+        json!({
+            "ancestor_roots": ["/workspace"],
+            "base_directory": "/workspace",
+            "workspace_root": "/workspace/session",
+            "default_timeout_ms": 12_000,
+            "max_output_bytes": 1_024,
+            "allowed_commands": []
+        }),
+        "captured ceilings serialize the legacy fields without shell state"
+    );
+    assert!(captured_json.get("shell").is_none());
+    assert_eq!(
+        serde_json::from_value::<WorkspaceCeiling>(captured_json).expect("ceiling round-trip"),
+        captured
+    );
+}
+
+#[test]
+fn workspace_ceiling_missing_legacy_fields_use_safe_defaults() {
+    let old_without_allowlist = json!({
+        "ancestor_roots": [],
+        "workspace_root": ".",
+        "default_timeout_ms": 1_000,
+        "max_output_bytes": 4_096
+    });
+    let ceiling: WorkspaceCeiling = serde_json::from_value(old_without_allowlist)
+        .expect("missing inert allowlist and optional base directory use safe defaults");
+    assert!(ceiling.allowed_commands.is_empty());
+    assert_eq!(ceiling.base_directory, None);
+
+    for missing_required in [
+        json!({
+            "default_timeout_ms": 1_000,
+            "max_output_bytes": 4_096,
+            "allowed_commands": []
+        }),
+        json!({
+            "workspace_root": ".",
+            "default_timeout_ms": 1_000,
+            "max_output_bytes": 4_096,
+            "allowed_commands": []
+        }),
+    ] {
+        assert!(
+            serde_json::from_value::<WorkspaceCeiling>(missing_required).is_err(),
+            "missing root or ancestry evidence must fail closed"
+        );
+    }
+
+    let absent_policy: AgentRecoveryCeiling = serde_json::from_value(json!({
+        "max_iterations": 1
+    }))
+    .expect("missing workspace ceiling decodes to absence");
+    assert_eq!(absent_policy.workspace_policy, None);
+    assert_eq!(absent_policy.allowed_tools, None);
+    assert_eq!(absent_policy.timeout_ms, None);
 }
 
 #[test]

@@ -52,6 +52,7 @@ use rcode_protocol::{
     TOOL_PRESENTATION_PAGE_MAX_LIMIT,
 };
 use rcode_protocol::{CommandFeedback, OperationSource};
+use rcode_protocol::{ShellApprovalOwner, ShellApprovalRequest};
 use rcode_protocol::operation_message_kinds;
 #[cfg(feature = "tui")]
 use rcode_protocol::TurnMetricsSummary;
@@ -565,6 +566,7 @@ enum Step {
     ConfigChanged(bool),
     Event(CoreResult<Option<SequencedBusEvent>>),
     RetryCompleted(Option<RetryOutcome>),
+    ApprovalChanged(Option<u64>),
     Input(CoreResult<Option<InputEvent>>),
     ModelCatalogChanged,
     ToolAnimationTick,
@@ -1027,6 +1029,9 @@ pub(crate) struct Ui {
     resolution: Arc<ConfigResolutionContext>,
     command_registry: Arc<CommandRegistry>,
     surface: Box<dyn Surface>,
+    approval_owner: Option<Arc<ShellApprovalOwner>>,
+    approval_revision: u64,
+    shown_approval: Option<ShellApprovalRequest>,
     events: EventStreams,
     config_rx: watch::Receiver<Arc<ConfigSnapshot>>,
     config_watch_open: bool,
@@ -1328,6 +1333,9 @@ impl Ui {
         let (subagent_result_tx, subagent_results) = watch::channel(None);
         Self {
             scope,
+            approval_owner: None,
+            approval_revision: 0,
+            shown_approval: None,
             state,
             startup_directory,
             operation_issuer,
@@ -1479,6 +1487,96 @@ impl Ui {
         }
     }
 
+    pub(crate) fn set_approval_owner(&mut self, owner: Option<Arc<ShellApprovalOwner>>) {
+        if self.surface.interactive_approvals() {
+            self.approval_owner = owner;
+        } else if let Some(owner) = owner {
+            owner.close();
+        }
+    }
+
+    async fn wait_approval_change(owner: Option<Arc<ShellApprovalOwner>>, revision: u64) -> Option<u64> {
+        match owner {
+            Some(owner) => owner.wait_for_change(revision).await,
+            None => std::future::pending().await,
+        }
+    }
+
+    async fn refresh_shell_approval(&mut self) -> CoreResult<()> {
+        let next = self.approval_owner.as_ref().and_then(|owner| {
+            self.approval_revision = owner.revision();
+            owner.snapshot().into_iter().next()
+        });
+        if self.shown_approval.as_ref().map(|request| &request.request_id)
+            != next.as_ref().map(|request| &request.request_id)
+        {
+            self.surface.set_shell_approval(next.as_ref()).await?;
+            self.shown_approval = next;
+        }
+        Ok(())
+    }
+
+    async fn approval_changed(&mut self, revision: Option<u64>) -> CoreResult<()> {
+        if revision.is_none() {
+            self.approval_owner = None;
+        }
+        self.refresh_shell_approval().await
+    }
+
+    async fn close_shell_approvals(&mut self) -> CoreResult<()> {
+        if let Some(owner) = self.approval_owner.take() {
+            owner.close();
+        }
+        self.refresh_shell_approval().await
+    }
+
+    async fn respond_shell_approval(
+        &mut self,
+        request_id: String,
+        allow: bool,
+        advice: Option<String>,
+    ) -> CoreResult<()> {
+        if self.shown_approval.as_ref().is_some_and(|request| request.request_id == request_id) {
+            if let Some(owner) = self.approval_owner.as_ref() {
+                let _ = owner.respond(&request_id, allow, advice);
+            }
+        }
+        self.refresh_shell_approval().await
+    }
+
+    fn deny_session_approvals(&self, session_id: &SessionId) {
+        if let Some(owner) = &self.approval_owner {
+            for request in owner.snapshot().into_iter().filter(|request| &request.session_id == session_id) {
+                let _ = owner.respond(&request.request_id, false, None);
+            }
+        }
+    }
+
+    async fn handle_approval_wait_input(&mut self, input: CoreResult<Option<InputEvent>>) -> CoreResult<()> {
+        match input? {
+            Some(InputEvent::ShellApproval { request_id, allow, advice }) => {
+                self.respond_shell_approval(request_id, allow, advice).await?;
+            }
+            Some(InputEvent::Interrupt) => {
+                if let Some(request_id) = self
+                    .shown_approval
+                    .as_ref()
+                    .map(|request| request.request_id.clone())
+                {
+                    self.respond_shell_approval(request_id, false, None).await?;
+                }
+            }
+            Some(InputEvent::Quit) | None => {
+                if let Some(owner) = &self.approval_owner {
+                    owner.close();
+                }
+                self.scope.request_shutdown();
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     /// Runs the renderer and input loop until `/exit`, EOF, or root cancellation
     /// (`CLI-API-01`, `CLI-ACC-01`).
     pub(crate) async fn run(mut self) -> CoreResult<()> {
@@ -1512,6 +1610,9 @@ impl Ui {
         }
 
         let result = self.run_loop().await;
+        if let Some(owner) = &self.approval_owner {
+            owner.close();
+        }
         #[cfg(feature = "tui")]
         {
             self.summary_hydration_request
@@ -1550,6 +1651,7 @@ impl Ui {
         self.sync()?;
         self.refresh_injection_view_if_needed().await?;
         self.show_prompt().await?;
+        self.refresh_shell_approval().await?;
         let mut ingress_open = !self.control.is_latched();
 
         loop {
@@ -1635,9 +1737,12 @@ impl Ui {
             #[cfg(not(feature = "tui"))]
             let subagent_recheck = std::future::pending::<()>();
             let retry_worker_active = self.retry_in_flight > 0;
+            let approval_owner = self.approval_owner.clone();
+            let approval_revision = self.approval_revision;
             let step = tokio::select! {
                 biased;
                 _ = self.scope.cancellation().cancelled() => Step::Cancelled,
+                changed = Self::wait_approval_change(approval_owner, approval_revision) => Step::ApprovalChanged(changed),
                 _ = self.control.wait_latched(), if ingress_open => Step::IngressClosed,
                 changed = self.config_rx.changed(), if self.config_watch_open => {
                     Step::ConfigChanged(changed.is_ok())
@@ -1670,6 +1775,9 @@ impl Ui {
                     // Checkpoint preparation sealed external input; the loop keeps rendering
                     // admitted events until the root cancellation arrives (`CLI-API-05`).
                     ingress_open = false;
+                    if let Some(owner) = &self.approval_owner {
+                        owner.close();
+                    }
                 }
                 Step::ConfigChanged(true) => {
                     self.apply_config()?;
@@ -1680,6 +1788,7 @@ impl Ui {
                     self.sync()?;
                 }
                 Step::ConfigChanged(false) => self.config_watch_open = false,
+                Step::ApprovalChanged(revision) => self.approval_changed(revision).await?,
                 Step::Event(result) => {
                     let Some(sequenced) = result? else { break };
                     self.handle_event_from_loop(sequenced).await?;
@@ -5323,6 +5432,7 @@ impl Ui {
             }
             BusEvent::SessionClosed(payload) => {
                 let session_id = payload.session_id.clone();
+                self.deny_session_approvals(&session_id);
                 self.record_live_close_watermark(&session_id, event_id);
                 #[cfg(feature = "tui")]
                 if let Some(scope_id) = self
@@ -5386,6 +5496,7 @@ impl Ui {
             }
             BusEvent::SessionDeleted(payload) => {
                 let session_id = payload.session_id.clone();
+                self.deny_session_approvals(&session_id);
                 let known = self.live_session_scopes.contains_key(&session_id)
                     || self.stored_only_sessions.contains(&session_id)
                     || {
@@ -6318,6 +6429,10 @@ impl Ui {
 
     async fn handle_input(&mut self, input: InputEvent) -> CoreResult<LineOutcome> {
         let outcome = match input {
+            InputEvent::ShellApproval { request_id, allow, advice } => {
+                self.respond_shell_approval(request_id, allow, advice).await?;
+                return Ok(LineOutcome::Continue);
+            }
             InputEvent::InputChanged(input) => {
                 self.update_completion_inputs(&input).await?;
                 return Ok(LineOutcome::Continue);
@@ -7121,6 +7236,9 @@ impl Ui {
             Terminal(Result<ReloadTerminalEvent, oneshot::error::RecvError>),
             ConfigChanged(bool),
             Event(CoreResult<Option<SequencedBusEvent>>),
+            ApprovalChanged(Option<u64>),
+            ApprovalInput(CoreResult<Option<InputEvent>>),
+            ApprovalShutdown,
             ToolAnimationTick,
             #[cfg(feature = "tui")]
             SummaryHydration(Option<SummaryHydrationResult>),
@@ -7200,6 +7318,10 @@ impl Ui {
                 #[cfg(not(feature = "tui"))]
                 let status_hydration = std::future::pending::<WaitStep>();
                 let terminal_enabled = terminal_rx.is_some() && terminal.is_none();
+                let approval_owner = self.approval_owner.clone();
+                let approval_revision = self.approval_revision;
+                let approval_active = self.shown_approval.is_some();
+                let approval_open = approval_owner.is_some();
                 let step = tokio::select! {
                     execution_result = &mut execution, if output.is_none() => {
                         WaitStep::Output(execution_result)
@@ -7216,10 +7338,29 @@ impl Ui {
                         WaitStep::ConfigChanged(changed.is_ok())
                     }
                     event = self.events.next(), if event_stream_open => WaitStep::Event(event),
+                    changed = Self::wait_approval_change(approval_owner, approval_revision) => WaitStep::ApprovalChanged(changed),
+                    input = self.surface.next_input(), if approval_active => WaitStep::ApprovalInput(input),
+                    _ = self.scope.cancellation().cancelled(), if approval_open => WaitStep::ApprovalShutdown,
+                    _ = self.control.wait_latched(), if approval_open => WaitStep::ApprovalShutdown,
                     status = status_hydration, if status_hydration_enabled => status,
                     _ = tool_animation_tick => WaitStep::ToolAnimationTick,
                 };
                 match step {
+                    WaitStep::ApprovalShutdown => {
+                        if let Err(error) = self.close_shell_approvals().await {
+                            service_error.get_or_insert(error);
+                        }
+                    }
+                    WaitStep::ApprovalChanged(revision) => {
+                        if let Err(error) = self.approval_changed(revision).await {
+                            service_error.get_or_insert(error);
+                        }
+                    }
+                    WaitStep::ApprovalInput(input) => {
+                        if let Err(error) = self.handle_approval_wait_input(input).await {
+                            service_error.get_or_insert(error);
+                        }
+                    }
                     WaitStep::Output(execution_result) => {
                         wait_for_terminal = match &execution_result {
                             Ok(result) => result.operation_id.is_some(),
@@ -8575,6 +8716,7 @@ impl Ui {
         F: Future<Output = CoreResult<T>>,
     {
         tokio::pin!(future);
+        let mut event_stream_open = true;
         let result = loop {
             #[cfg(feature = "tui")]
             let tool_animation_tick = {
@@ -8589,19 +8731,35 @@ impl Ui {
             };
             #[cfg(not(feature = "tui"))]
             let tool_animation_tick = std::future::pending::<()>();
+            let approval_owner = self.approval_owner.clone();
+            let approval_revision = self.approval_revision;
+            let approval_active = self.shown_approval.is_some();
+            let approval_open = approval_owner.is_some();
             tokio::select! {
                 biased;
                 result = &mut future => break result,
+                _ = self.scope.cancellation().cancelled(), if approval_open => {
+                    self.close_shell_approvals().await?;
+                }
+                _ = self.control.wait_latched(), if approval_open => {
+                    self.close_shell_approvals().await?;
+                }
+                changed = Self::wait_approval_change(approval_owner, approval_revision) => {
+                    self.approval_changed(changed).await?;
+                }
+                input = self.surface.next_input(), if approval_active => {
+                    self.handle_approval_wait_input(input).await?;
+                }
                 _ = tool_animation_tick => {
                     #[cfg(feature = "tui")]
                     self.tick_tool_animation()?;
                     continue;
                 }
-                event = self.events.next() => {
+                event = self.events.next(), if event_stream_open => {
                     if let Some(event) = event? {
                         self.handle_lifecycle_event_during_command(event).await?;
                     } else {
-                        break future.await;
+                        event_stream_open = false;
                     }
                 }
             }
@@ -8635,8 +8793,24 @@ impl Ui {
             };
             #[cfg(not(feature = "tui"))]
             let tool_animation_tick = std::future::pending::<()>();
+            let approval_owner = self.approval_owner.clone();
+            let approval_revision = self.approval_revision;
+            let approval_active = self.shown_approval.is_some();
+            let approval_open = approval_owner.is_some();
             tokio::select! {
                 biased;
+                _ = self.scope.cancellation().cancelled(), if approval_open => {
+                    self.close_shell_approvals().await?;
+                }
+                _ = self.control.wait_latched(), if approval_open => {
+                    self.close_shell_approvals().await?;
+                }
+                changed = Self::wait_approval_change(approval_owner, approval_revision) => {
+                    self.approval_changed(changed).await?;
+                }
+                input = self.surface.next_input(), if approval_active => {
+                    self.handle_approval_wait_input(input).await?;
+                }
                 operation_result = &mut future, if result.is_none() => {
                     result = Some(operation_result);
                 }
@@ -15464,3 +15638,112 @@ mod focus_tests;
 #[cfg(all(test, feature = "tui"))]
 #[path = "tool_preview_tests.rs"]
 mod tool_preview_tests;
+
+#[cfg(test)]
+mod approval_tests {
+    use super::*;
+    use rcode_core::ConfigDocument;
+    use rcode_protocol::{ShellApprovalBroker, ShellApprovalDecision, ShellOperation, ShellOperationKind};
+    use tokio::sync::mpsc;
+
+    struct ApprovalSurface {
+        shown: mpsc::UnboundedSender<Option<ShellApprovalRequest>>,
+        input: mpsc::UnboundedReceiver<InputEvent>,
+    }
+
+    #[async_trait::async_trait]
+    impl Surface for ApprovalSurface {
+        fn accepts_input_while_busy(&self) -> bool { true }
+        fn interactive_approvals(&self) -> bool { true }
+        async fn set_shell_approval(&mut self, request: Option<&ShellApprovalRequest>) -> CoreResult<()> {
+            let _ = self.shown.send(request.cloned());
+            Ok(())
+        }
+        async fn write(&mut self, _: OutputKind, _: &str, _: bool) -> CoreResult<()> { Ok(()) }
+        async fn finish_stream(&mut self) -> CoreResult<()> { Ok(()) }
+        async fn show_prompt(&mut self, _: &str) -> CoreResult<()> { Ok(()) }
+        async fn next_input(&mut self) -> CoreResult<Option<InputEvent>> { Ok(self.input.recv().await) }
+        fn sync(&mut self, _: &UiView<'_>) -> CoreResult<()> { Ok(()) }
+    }
+
+    fn operation() -> ShellOperation {
+        ShellOperation { kind: ShellOperationKind::External, target: "echo".into(), args: vec!["hello".into()], cwd: "/tmp".into() }
+    }
+
+    fn ui(
+        owner: Arc<ShellApprovalOwner>,
+    ) -> (Ui, mpsc::UnboundedReceiver<Option<ShellApprovalRequest>>, mpsc::UnboundedSender<InputEvent>) {
+        let scope = Scope::new_root(ConfigDocument::new());
+        let events = EventStreams::subscribe(&scope).unwrap();
+        let (shown_tx, shown_rx) = mpsc::unbounded_channel();
+        let (input_tx, input_rx) = mpsc::unbounded_channel();
+        let mut ui = Ui::new(
+            scope, Arc::new(Mutex::new(CliState::default())), Arc::new(DrainControl::new()),
+            Box::new(ApprovalSurface { shown: shown_tx, input: input_rx }), events,
+            Arc::new(ConfigResolutionContext::new(None)),
+        );
+        ui.set_approval_owner(Some(owner));
+        (ui, shown_rx, input_tx)
+    }
+
+    #[tokio::test]
+    async fn approval_is_serviced_while_awaiting_command_result() {
+        let broker = ShellApprovalBroker::new();
+        let owner = Arc::new(broker.subscribe_general().unwrap());
+        let (mut ui, mut shown, input) = ui(owner);
+        let decision = broker.request(
+            SessionId::new("background"), AgentId::new("child"), TurnId::new("turn"),
+            "call".into(), &operation(),
+        );
+        let responder = tokio::spawn(async move {
+            let request = shown.recv().await.unwrap().unwrap();
+            assert_eq!(request.agent_id, AgentId::new("child"));
+            input.send(InputEvent::ShellApproval {
+                request_id: request.request_id, allow: false, advice: Some("try read_file".into()),
+            }).unwrap();
+        });
+        let result = ui.await_with_events(async move { Ok(decision.await) }).await.unwrap().unwrap();
+        assert_eq!(result, ShellApprovalDecision::Deny(Some("try read_file".into())));
+        responder.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn explicit_allow_is_single_use_and_close_denies_remaining_requests() {
+        let broker = ShellApprovalBroker::new();
+        let owner = Arc::new(broker.subscribe_general().unwrap());
+        let (mut ui, _shown, _input) = ui(Arc::clone(&owner));
+        let first = broker.request(SessionId::new("session"), AgentId::new("child"), TurnId::new("turn"), "first".into(), &operation());
+        let second = broker.request(SessionId::new("session"), AgentId::new("child"), TurnId::new("turn"), "second".into(), &operation());
+        ui.refresh_shell_approval().await.unwrap();
+        let first_id = ui.shown_approval.as_ref().unwrap().request_id.clone();
+        ui.respond_shell_approval(first_id.clone(), true, None).await.unwrap();
+        assert_eq!(first.await, ShellApprovalDecision::Allow);
+        ui.respond_shell_approval(first_id, true, None).await.unwrap();
+        assert_eq!(owner.snapshot().len(), 1);
+        owner.close();
+        assert_eq!(second.await, ShellApprovalDecision::Deny(None));
+        ui.approval_changed(None).await.unwrap();
+        assert!(ui.shown_approval.is_none());
+    }
+
+    #[tokio::test]
+    async fn stale_response_cannot_affect_replacement_or_other_session() {
+        let broker = ShellApprovalBroker::new();
+        let owner = Arc::new(broker.subscribe_general().unwrap());
+        let (mut ui, _shown, _input) = ui(Arc::clone(&owner));
+        let first = broker.request(SessionId::new("one"), AgentId::new("child"), TurnId::new("turn"), "first".into(), &operation());
+        ui.refresh_shell_approval().await.unwrap();
+        let stale = owner.snapshot()[0].request_id.clone();
+        let second = broker.request(SessionId::new("two"), AgentId::new("child"), TurnId::new("turn"), "second".into(), &operation());
+        drop(first);
+        ui.refresh_shell_approval().await.unwrap();
+        ui.respond_shell_approval(stale, true, None).await.unwrap();
+        assert_eq!(owner.snapshot().len(), 1);
+        ui.deny_session_approvals(&SessionId::new("one"));
+        assert_eq!(owner.snapshot().len(), 1);
+        ui.deny_session_approvals(&SessionId::new("two"));
+        assert_eq!(second.await, ShellApprovalDecision::Deny(None));
+        ui.refresh_shell_approval().await.unwrap();
+        assert!(ui.shown_approval.is_none());
+    }
+}

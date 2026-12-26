@@ -21,6 +21,18 @@
 
 Read the [rcode documentation site](https://rcodeai.github.io/rcode/) for configuration, chatbot and daemon usage, extension authoring, and development/testing. The VitePress source is available locally in [`docs/`](docs/index.md).
 
+## Get the Source
+
+Clone the upstream [`rcodeai/rcode`](https://github.com/rcodeai/rcode) repository with `--recurse-submodules` so `rcode/vendor/rubash` and its nested submodules are checked out:
+
+```sh
+git clone --recurse-submodules https://github.com/rcodeai/rcode.git
+```
+
+In an existing checkout, run `git submodule update --init --recursive` from the repository root. After pulling or switching revisions that change the submodule pointer, re-run it before running any Cargo command.
+
+Source archives such as GitHub zip or tarball downloads omit submodule contents; clone the repository instead.
+
 ## Quick Start
 
 Configure the default file at `~/.rcode/shared/config.toml` (`$HOME/.rcode/shared/config.toml` on Unix, `%USERPROFILE%\.rcode\shared\config.toml` on Windows).

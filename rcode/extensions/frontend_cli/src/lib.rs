@@ -9,6 +9,7 @@
 
 #![forbid(unsafe_code)]
 
+mod approval;
 mod bus;
 mod bindings;
 mod checkpoint;
@@ -52,7 +53,11 @@ use rcode_core::{
     InterruptSignalPayload, QuiescePhase, Scope, StateKey, HOOK_CONFIG_VALIDATE,
     HOOK_SIGNAL_INTERRUPT,
 };
-use rcode_protocol::{OperationContext, OperationIdIssuer, SessionController};
+use rcode_protocol::{
+    OperationContext, OperationIdIssuer, SessionController, SessionId, ShellApprovalBroker,
+    ShellApprovalOwner, TurnId,
+};
+use std::io::IsTerminal;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -67,6 +72,8 @@ pub(crate) const FRONTEND_SOURCE: &str = EXTENSION_NAME;
 /// contract (`CTR-API-01`).
 const INTERRUPT_STATE: StateKey<Arc<Mutex<CliState>>> =
     StateKey::new("frontend_cli.internal.ui_state");
+const APPROVAL_OWNER: StateKey<Arc<Mutex<Option<Arc<ShellApprovalOwner>>>>> =
+    StateKey::new("frontend_cli.internal.approval_owner");
 
 /// Interactive CLI/TUI frontend extension (`CLI-API-01`).
 ///
@@ -78,6 +85,7 @@ pub struct FrontendCliExtension {
     resolution: Arc<ConfigResolutionContext>,
     io: Arc<Mutex<Option<CliIo>>>,
     events: Mutex<Option<EventStreams>>,
+    approval_owner: Arc<Mutex<Option<Arc<ShellApprovalOwner>>>>,
     initialized: AtomicBool,
 }
 
@@ -99,6 +107,7 @@ impl FrontendCliExtension {
             resolution,
             io,
             events: Mutex::new(None),
+            approval_owner: Arc::new(Mutex::new(None)),
             initialized: AtomicBool::new(false),
         }
     }
@@ -192,6 +201,15 @@ impl Extension for FrontendCliExtension {
         })?;
         scope.hooks().register(&HOOK_SIGNAL_INTERRUPT, 0, interrupt_hook)?;
         scope.set_local(&INTERRUPT_STATE, Arc::clone(&self.state));
+        if lock(&self.io).is_none()
+            && std::io::stdin().is_terminal()
+            && std::io::stdout().is_terminal()
+        {
+            if let Some(broker) = scope.service::<ShellApprovalBroker>() {
+                *lock(&self.approval_owner) = Some(Arc::new(broker.subscribe_general()?));
+            }
+        }
+        scope.set_local(&APPROVAL_OWNER, Arc::clone(&self.approval_owner));
         *lock(&self.events) = Some(EventStreams::subscribe(scope)?);
         Ok(())
     }
@@ -215,20 +233,25 @@ impl Extension for FrontendCliExtension {
             }
             _ => Box::new(PlainSurface::from_stdio()?),
         };
-        Ui::new(
+        let mut ui = Ui::new(
             scope,
             Arc::clone(&self.state),
             Arc::clone(&self.control),
             surface,
             events,
             Arc::clone(&self.resolution),
-        )
+        );
+        ui.set_approval_owner(lock(&self.approval_owner).clone());
+        ui
         .run()
         .await
     }
 
     // Spec: CLI-API-01, CLI-API-04, CLI-ACC-03
     async fn shutdown(&self, _scope: &Scope) -> CoreResult<()> {
+        if let Some(owner) = lock(&self.approval_owner).take() {
+            owner.close();
+        }
         // Persistence is disabled when no sink is active, including after a startup or switch
         // failure. Never consult the configured path here: that would retry implicitly.
         let state = lock(&self.state);
@@ -361,6 +384,21 @@ fn validate_config(
     }
 }
 
+fn deny_approvals_for(
+    owner: &ShellApprovalOwner,
+    session_id: &SessionId,
+    turn_id: Option<&TurnId>,
+) {
+    for request in owner.snapshot() {
+        if &request.session_id != session_id
+            || turn_id.is_some_and(|turn_id| &request.turn_id != turn_id)
+        {
+            continue;
+        }
+        let _ = owner.respond(&request.request_id, false, None);
+    }
+}
+
 /// Cooperative two-tier `Ctrl+C` handler (`CORE-API-08`, `CLI-ACC-01`).
 ///
 /// Cancels the focused session's in-flight turn (with the exact `TurnId` when this frontend
@@ -418,7 +456,7 @@ fn interrupt_hook<'a>(
         let handled_or_carried = |state: &Arc<Mutex<CliState>>, turn_id: Option<&rcode_protocol::TurnId>| {
             turn_id.is_some_and(|turn_id| lock(state).request_retry_cancel(turn_id))
         };
-        match controller
+        let cancelled = match controller
             .cancel_turn(
                 OperationContext::new(operation_id),
                 &session_id,
@@ -426,30 +464,27 @@ fn interrupt_hook<'a>(
             )
             .await
         {
-            Ok(result) if result.outcome.accepted => {
-                payload.handled_by = Some(EXTENSION_NAME.to_string());
-                Ok(HookOutcome::ShortCircuit)
-            }
-            Ok(_) => {
-                if handled_or_carried(&state, turn_id.as_ref()) {
-                    payload.handled_by = Some(EXTENSION_NAME.to_string());
-                    return Ok(HookOutcome::ShortCircuit);
-                }
-                Ok(HookOutcome::Continue)
-            }
+            Ok(result) if result.outcome.accepted => true,
+            Ok(_) => handled_or_carried(&state, turn_id.as_ref()),
             Err(error) => {
                 tracing::warn!(
                     session = %session_id.0,
                     %error,
                     "frontend_cli failed to cancel the active turn"
                 );
-                if handled_or_carried(&state, turn_id.as_ref()) {
-                    payload.handled_by = Some(EXTENSION_NAME.to_string());
-                    return Ok(HookOutcome::ShortCircuit);
-                }
-                Ok(HookOutcome::Continue)
+                handled_or_carried(&state, turn_id.as_ref())
+            }
+        };
+        if !cancelled {
+            return Ok(HookOutcome::Continue);
+        }
+        if let Ok(Some(owner)) = scope.get_inherited(&APPROVAL_OWNER) {
+            if let Some(owner) = lock(&owner).as_ref() {
+                deny_approvals_for(owner, &session_id, turn_id.as_ref());
             }
         }
+        payload.handled_by = Some(EXTENSION_NAME.to_string());
+        Ok(HookOutcome::ShortCircuit)
     })
 }
 
@@ -633,5 +668,53 @@ mod tests {
             std::path::PathBuf::from("/home/user/.rcode/local")
         );
         assert!(scope.config().raw_section(CONFIG_NAMESPACE).is_none());
+    }
+
+    #[tokio::test]
+    async fn interrupt_approval_cleanup_matches_only_the_cancelled_session_and_turn() {
+        use rcode_protocol::{
+            AgentId, ShellApprovalBroker, ShellApprovalDecision, ShellOperation,
+            ShellOperationKind,
+        };
+        let broker = ShellApprovalBroker::new();
+        let owner = broker.subscribe_general().unwrap();
+        let operation = ShellOperation {
+            kind: ShellOperationKind::External,
+            target: "echo".into(),
+            args: vec![],
+            cwd: "/tmp".into(),
+        };
+        let session = SessionId::new("session");
+        let turn = TurnId::new("turn");
+        let target = broker.request(
+            session.clone(),
+            AgentId::new("child"),
+            turn.clone(),
+            "target".into(),
+            &operation,
+        );
+        let other_turn = broker.request(
+            session.clone(),
+            AgentId::new("child"),
+            TurnId::new("other-turn"),
+            "other-turn".into(),
+            &operation,
+        );
+        let other_session = broker.request(
+            SessionId::new("other-session"),
+            AgentId::new("child"),
+            turn.clone(),
+            "other-session".into(),
+            &operation,
+        );
+        deny_approvals_for(&owner, &session, Some(&turn));
+        assert_eq!(target.await, ShellApprovalDecision::Deny(None));
+        let remaining = owner.snapshot();
+        assert_eq!(remaining.len(), 2);
+        assert!(remaining.iter().any(|request| request.call_id == "other-turn"));
+        assert!(remaining.iter().any(|request| request.call_id == "other-session"));
+        owner.close();
+        assert_eq!(other_turn.await, ShellApprovalDecision::Deny(None));
+        assert_eq!(other_session.await, ShellApprovalDecision::Deny(None));
     }
 }

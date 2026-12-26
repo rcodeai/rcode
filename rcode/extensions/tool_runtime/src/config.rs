@@ -3,6 +3,7 @@
 //! Spec: TOOL-API-02, TOOL-API-01, CTR-INV-04
 
 use crate::bindings::OwnerBindings;
+use crate::shell_config::ShellConfig;
 use rcode_core::{
     ByteSizeResolver, ConfigDiagnostic, ConfigResolutionContext, ConfigSnapshot,
     ConfigValidationPayload, ConfigValueError, CoreResult, DurationResolver, DurationUnit,
@@ -108,13 +109,9 @@ struct RawToolRuntimeConfig {
     #[serde(default, deserialize_with = "present_value")]
     max_output_bytes: Option<Value>,
     #[serde(default, deserialize_with = "present_value")]
-    allowed_commands: Option<Value>,
-    #[serde(default, deserialize_with = "present_value")]
     max_parallel_calls: Option<Value>,
     #[serde(default, deserialize_with = "present_value")]
     enable_builtin_fs: Option<Value>,
-    #[serde(default, deserialize_with = "present_value")]
-    enable_builtin_command: Option<Value>,
     #[serde(default, deserialize_with = "present_value")]
     enable_builtin_subagent_tool: Option<Value>,
     #[serde(default, deserialize_with = "present_value")]
@@ -149,11 +146,6 @@ impl RawToolRuntimeConfig {
             Some(value) => resolve_max_output_bytes(&value).map_err(ConfigReadError::Value)?,
             None => defaults.max_output_bytes,
         };
-        let allowed_commands = match self.allowed_commands {
-            Some(value) => serde_json::from_value::<Vec<String>>(value)
-                .map_err(|_| ConfigReadError::Section)?,
-            None => defaults.allowed_commands,
-        };
         let max_parallel_calls = match self.max_parallel_calls {
             Some(value) => serde_json::from_value::<usize>(value)
                 .map_err(|_| ConfigReadError::Section)?,
@@ -163,11 +155,6 @@ impl RawToolRuntimeConfig {
             Some(value) => serde_json::from_value::<bool>(value)
                 .map_err(|_| ConfigReadError::Section)?,
             None => defaults.enable_builtin_fs,
-        };
-        let enable_builtin_command = match self.enable_builtin_command {
-            Some(value) => serde_json::from_value::<bool>(value)
-                .map_err(|_| ConfigReadError::Section)?,
-            None => defaults.enable_builtin_command,
         };
         let enable_builtin_subagent_tool = match self.enable_builtin_subagent_tool {
             Some(value) => serde_json::from_value::<bool>(value)
@@ -185,10 +172,8 @@ impl RawToolRuntimeConfig {
             bgtask_auto_after_ms,
             bgtask_wake_delay_ms,
             max_output_bytes,
-            allowed_commands,
             max_parallel_calls,
             enable_builtin_fs,
-            enable_builtin_command,
             enable_builtin_subagent_tool,
             enable_custom_subagent,
         })
@@ -265,20 +250,14 @@ pub struct ToolRuntimeConfig {
     /// this is not a hard execution deadline.
     pub bgtask_wake_delay_ms: u64,
     pub max_output_bytes: usize,
-    /// Empty vector = deny-by-default (no external commands permitted).
-    pub allowed_commands: Vec<String>,
     pub max_parallel_calls: usize,
     pub enable_builtin_fs: bool,
-    pub enable_builtin_command: bool,
     pub enable_builtin_subagent_tool: bool,
     pub enable_custom_subagent: bool,
 }
 
 impl Default for ToolRuntimeConfig {
     /// Built-in defaults used when the `"tool_runtime"` section is absent.
-    ///
-    /// The command allowlist stays empty (deny-by-default), so enabling the command tool by
-    /// default grants no executable capability on its own.
     ///
     /// Spec: TOOL-API-02
     fn default() -> Self {
@@ -288,10 +267,8 @@ impl Default for ToolRuntimeConfig {
             bgtask_auto_after_ms: 120_000,
             bgtask_wake_delay_ms: 5_000,
             max_output_bytes: 64 * 1024,
-            allowed_commands: Vec::new(),
             max_parallel_calls: 8,
             enable_builtin_fs: true,
-            enable_builtin_command: true,
             enable_builtin_subagent_tool: true,
             enable_custom_subagent: false,
         }
@@ -348,14 +325,16 @@ impl ToolRuntimeConfig {
 
     /// Builds the trusted root policy; the root ancestry chain is always empty.
     ///
-    /// Spec: TOOL-API-01, TOOL-API-03
-    pub(crate) fn to_policy(&self) -> WorkspacePolicy {
+    /// The separate `[shell]` owner supplies the immutable shell policy snapshot.
+    ///
+    /// Spec: TOOL-API-01, TOOL-API-02, TOOL-API-03
+    pub(crate) fn to_policy(&self, shell: &ShellConfig) -> WorkspacePolicy {
         WorkspacePolicy {
             ancestor_roots: Arc::<[PathBuf]>::from(Vec::new()),
             workspace_root: self.workspace_root.clone(),
             default_timeout_ms: self.default_timeout_ms,
             max_output_bytes: self.max_output_bytes,
-            allowed_commands: self.allowed_commands.clone(),
+            shell: shell.to_policy(),
             base_directory: None,
         }
     }
@@ -437,10 +416,8 @@ mod tests {
             "bgtask_auto_after_ms": 120_000,
             "bgtask_wake_delay_ms": 5_000,
             "max_output_bytes": 4_096,
-            "allowed_commands": [],
             "max_parallel_calls": 4,
             "enable_builtin_fs": true,
-            "enable_builtin_command": true,
             "enable_builtin_subagent_tool": true,
             "enable_custom_subagent": false,
         });
@@ -656,7 +633,6 @@ mod tests {
             (json!({ "bgtask_wake_delay_ms": "1w" }), "bgtask_wake_delay_ms", "unsupported_unit"),
             (json!({ "max_output_bytes": "not-a-size" }), "max_output_bytes", "invalid_syntax"),
             (json!({ "enable_builtin_fs": "true" }), "enable_builtin_fs", "invalid_type"),
-            (json!({ "allowed_commands": [1] }), "allowed_commands", "invalid_type"),
             (json!({ "max_parallel_calls": 1.5 }), "max_parallel_calls", "invalid_type"),
             (json!({ "default_timeout_ms": 49 }), "default_timeout_ms", "range"),
             (json!({ "max_parallel_calls": 0 }), "max_parallel_calls", "range"),
@@ -738,10 +714,8 @@ mod tests {
         assert_eq!(defaults.bgtask_auto_after_ms, 120_000);
         assert_eq!(defaults.bgtask_wake_delay_ms, 5_000);
         assert_eq!(defaults.max_output_bytes, 64 * 1024);
-        assert!(defaults.allowed_commands.is_empty());
         assert_eq!(defaults.max_parallel_calls, 8);
         assert!(defaults.enable_builtin_fs);
-        assert!(defaults.enable_builtin_command);
         assert!(defaults.enable_builtin_subagent_tool);
         assert!(!defaults.enable_custom_subagent);
 
@@ -758,7 +732,7 @@ mod tests {
         assert_eq!(partial.default_timeout_ms, 1_800_000);
         assert_eq!(partial.workspace_root, PathBuf::from("."));
         assert!(!partial.enable_builtin_fs);
-        assert!(partial.enable_builtin_command);
+        assert!(partial.enable_builtin_subagent_tool);
 
         for unknown in [
             json!({ "unexpected": 1 }),

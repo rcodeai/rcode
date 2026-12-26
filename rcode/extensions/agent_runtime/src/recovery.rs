@@ -19,7 +19,7 @@ use rcode_protocol::{
     BgTaskAck, BgTaskReport, BgTaskStatus, ContextMode,
     DialogMessage, FiniteTemperature, InjectionRole, MessageAppendReceipt, ModelSpec,
     PendingInjection, Role, SessionId, SessionLease, ToolCallRequest, TurnCompletionStatus,
-    TurnDisplayAnchor, TurnDisplayAnchorKind, TurnId, WorkspacePolicy,
+    TurnDisplayAnchor, TurnDisplayAnchorKind, TurnId, WorkspaceCeiling,
     AGENT_RECOVERY_VERSION, BGTASK_RECORD_VERSION, BGTASK_REPORT_KEY,
 };
 use sha2::{Digest, Sha256};
@@ -51,7 +51,7 @@ pub(crate) struct ChildLaunchParams {
     pub allowed_tools: Option<Vec<String>>,
     pub max_iterations: u32,
     pub timeout_ms: Option<u64>,
-    pub workspace_policy: Option<WorkspacePolicy>,
+    pub workspace_policy: Option<WorkspaceCeiling>,
 }
 
 /// Effective request retry/timeouts and tool-batch timeout applied to one execution.
@@ -2812,7 +2812,9 @@ pub(crate) async fn prepare_root_turn(
     let workspace_policy = scope
         .get_inherited(&keys::WORKSPACE_POLICY)
         .ok()
-        .flatten();
+        .flatten()
+        .as_ref()
+        .map(WorkspaceCeiling::from);
     let record = AgentRecovery {
         version: AGENT_RECOVERY_VERSION,
         session_id: session_id.clone(),
@@ -2943,7 +2945,9 @@ pub(crate) async fn prepare_child_execution(
     let workspace_policy = scope
         .get_inherited(&keys::WORKSPACE_POLICY)
         .ok()
-        .flatten();
+        .flatten()
+        .as_ref()
+        .map(WorkspaceCeiling::from);
     let record = AgentRecovery {
         version: AGENT_RECOVERY_VERSION,
         session_id: agent.session_id.clone(),

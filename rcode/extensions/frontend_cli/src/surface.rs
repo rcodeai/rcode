@@ -127,6 +127,12 @@ pub(crate) enum InputEvent {
         line: String,
         preview_generation: Option<u64>,
     },
+    /// A decision bound to the exact privately displayed shell request.
+    ShellApproval {
+        request_id: String,
+        allow: bool,
+        advice: Option<String>,
+    },
     /// The TUI's current edit buffer changed; this is not a submitted line.
     InputChanged(String),
     /// Cooperative `Ctrl+C` equivalent, routed through `HOOK_SIGNAL_INTERRUPT`.
@@ -197,6 +203,17 @@ pub(crate) struct UiView<'a> {
 pub(crate) trait Surface: Send {
     /// Whether key bindings remain live while the focused session is running a turn.
     fn accepts_input_while_busy(&self) -> bool;
+    /// Whether this surface can receive explicit interactive approval gestures.
+    fn interactive_approvals(&self) -> bool {
+        false
+    }
+    /// Replaces the private shell approval view without altering the normal editor.
+    async fn set_shell_approval(
+        &mut self,
+        _request: Option<&rcode_protocol::ShellApprovalRequest>,
+    ) -> CoreResult<()> {
+        Ok(())
+    }
     /// Whether output and stream state are isolated into per-session transcripts.
     fn isolates_session_transcripts(&self) -> bool {
         false

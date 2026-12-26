@@ -47,6 +47,7 @@ use rcode_protocol::{
     InjectionTarget, PendingInjection,
     SubagentMessage, SubagentSummary, SubagentView,
 };
+use rcode_protocol::{ShellApprovalBroker, ShellApprovalDecision, ShellOperation, ShellOperationKind};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
@@ -3496,6 +3497,103 @@ async fn stdio_ndjson_rpc_methods_return_typed_operation_outcomes() {
     finish_run(serve_task)
         .await
         .expect("stdio connection shutdown");
+}
+
+#[tokio::test]
+async fn shell_approval_rpc_owns_live_requests_and_closes_on_disconnect() {
+    let scope = Scope::new_root(document(&creator_config()));
+    let controller = Arc::new(MockController::new(&scope));
+    scope.register_service::<dyn SessionController>(controller).expect("register controller");
+    let broker = Arc::new(ShellApprovalBroker::new());
+    scope.register_service::<ShellApprovalBroker>(broker.clone()).expect("register broker");
+    let extension = Arc::new(FrontendDaemonExtension::new());
+    initialize_daemon(&extension, &scope).await;
+    let (mut owner, owner_task) = injected_stdio_client(&extension, &scope).await;
+    let (mut foreign, foreign_task) = injected_stdio_client(&extension, &scope).await;
+
+    let create = owner.send_request("session.create", json!({})).await;
+    let (created, _) = owner.read_until_response(create).await;
+    let session = created["result"]["outcome"]["session_id"].as_str().unwrap().to_owned();
+    let unknown = owner.send_request("shell.approval.subscribe", json!({"session_id":"missing"})).await;
+    assert!(owner.read_until_response(unknown).await.0.get("error").is_some());
+    let subscribe = owner.send_request("shell.approval.subscribe", json!({"session_id":session})).await;
+    assert!(owner.read_until_response(subscribe).await.0.get("result").is_some());
+    let duplicate = foreign.send_request("shell.approval.subscribe", json!({"session_id":session})).await;
+    assert!(foreign.read_until_response(duplicate).await.0.get("error").is_some());
+
+    let operation = ShellOperation {
+        kind: ShellOperationKind::External,
+        target: "example".into(),
+        args: vec!["argument".into()],
+        cwd: PathBuf::from("/tmp"),
+    };
+    let request = || broker.request(
+        SessionId::new(&session), AgentId::new("child"), TurnId::new("turn"),
+        "call".into(), &operation,
+    );
+    let decision = request();
+    let list = owner.send_request("shell.approval.list", json!({"session_id":session})).await;
+    let (listed, _) = owner.read_until_response(list).await;
+    assert_eq!(listed["result"][0]["target"], "example");
+    assert_eq!(listed["result"][0]["agent_id"], "child");
+    let request_id = listed["result"][0]["request_id"].as_str().unwrap().to_owned();
+    let foreign_response = foreign.send_request("shell.approval.respond", json!({"request_id":request_id,"allow":true})).await;
+    assert!(foreign.read_until_response(foreign_response).await.0.get("error").is_some());
+    for invalid in [
+        json!({"request_id":request_id,"allow":true,"what_to_do_instead":"no"}),
+        json!({"request_id":request_id,"allow":false,"what_to_do_instead":"  "}),
+        json!({"request_id":request_id,"allow":"yes"}),
+        json!({"request_id":request_id,"allow":false,"what_to_do_instead":null}),
+    ] {
+        let id = owner.send_request("shell.approval.respond", invalid).await;
+        assert!(owner.read_until_response(id).await.0.get("error").is_some());
+    }
+    let deny = owner.send_request("shell.approval.respond", json!({
+        "request_id":request_id,"allow":false,"what_to_do_instead":"Use a safer command"
+    })).await;
+    assert!(owner.read_until_response(deny).await.0.get("result").is_some());
+    assert_eq!(decision.await, ShellApprovalDecision::Deny(Some("Use a safer command".into())));
+    let stale = owner.send_request("shell.approval.respond", json!({"request_id":request_id,"allow":true})).await;
+    assert!(owner.read_until_response(stale).await.0.get("error").is_some());
+    let allowed = request();
+    let list = owner.send_request("shell.approval.list", json!({"session_id":session})).await;
+    let (listed, _) = owner.read_until_response(list).await;
+    let allow_id = listed["result"][0]["request_id"].as_str().unwrap();
+    let allow = owner.send_request("shell.approval.respond", json!({"request_id":allow_id,"allow":true})).await;
+    assert!(owner.read_until_response(allow).await.0.get("result").is_some());
+    assert_eq!(allowed.await, ShellApprovalDecision::Allow);
+
+
+    let pending = request();
+    drop(owner);
+    assert_eq!(tokio::time::timeout(Duration::from_secs(5), pending).await.unwrap(), ShellApprovalDecision::Deny(None));
+    let subscribe = foreign.send_request("shell.approval.subscribe", json!({"session_id":session})).await;
+    assert!(foreign.read_until_response(subscribe).await.0.get("result").is_some());
+    let pending = request();
+    let unsubscribe = foreign.send_request("shell.approval.unsubscribe", json!({"session_id":session})).await;
+    assert!(foreign.read_until_response(unsubscribe).await.0.get("result").is_some());
+    assert_eq!(pending.await, ShellApprovalDecision::Deny(None));
+    let subscribe = foreign.send_request("shell.approval.subscribe", json!({"session_id":session})).await;
+    assert!(foreign.read_until_response(subscribe).await.0.get("result").is_some());
+    let pending = request();
+    let close = foreign.send_request("session.close", json!({"session_id":session})).await;
+    assert!(foreign.read_until_response(close).await.0.get("result").is_some());
+    assert_eq!(tokio::time::timeout(Duration::from_secs(5), pending).await.unwrap(), ShellApprovalDecision::Deny(None));
+    let subscribe = foreign.send_request("shell.approval.subscribe", json!({"session_id":session})).await;
+    assert!(foreign.read_until_response(subscribe).await.0.get("error").is_some());
+    let create = foreign.send_request("session.create", json!({})).await;
+    let (created, _) = foreign.read_until_response(create).await;
+    let other = created["result"]["outcome"]["session_id"].as_str().unwrap();
+    let subscribe = foreign.send_request("shell.approval.subscribe", json!({"session_id":other})).await;
+    assert!(foreign.read_until_response(subscribe).await.0.get("result").is_some());
+    let pending_shutdown = broker.request(
+        SessionId::new(other), AgentId::new("agent"), TurnId::new("turn"),
+        "call".into(), &operation,
+    );
+    scope.request_shutdown();
+    assert_eq!(tokio::time::timeout(Duration::from_secs(5), pending_shutdown).await.unwrap(), ShellApprovalDecision::Deny(None));
+    finish_run(owner_task).await.expect("owner connection shutdown");
+    finish_run(foreign_task).await.expect("foreign connection shutdown");
 }
 
 #[tokio::test]

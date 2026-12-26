@@ -1,4 +1,4 @@
-//! `TOOL-ACC-01` / `TOOL-ACC-05`: extension lifecycle, registry contents, allowlists, subagent
+//! `TOOL-ACC-01` / `TOOL-ACC-05`: extension lifecycle, registry contents, shell policy, subagent
 //! bridging, short-circuit hooks, and hot-reload policy updates.
 //!
 //! CTR-INV-07: isolated scopes, mock spawner, unique temp dirs, and no global state.
@@ -50,7 +50,7 @@ async fn init_defers_policy_and_callable_tools_until_post_init() {
         "bgtask_list",
         "bgtask_stop",
         "bgtask_wait",
-        "execute_command",
+        "shell",
         "read_file",
         "resume_subagent",
         "spawn_custom_subagent",
@@ -68,7 +68,7 @@ async fn init_defers_policy_and_callable_tools_until_post_init() {
     assert_eq!(installed.workspace_root, workspace);
     assert_eq!(installed.default_timeout_ms, 5_000);
     assert_eq!(installed.max_output_bytes, 4_096);
-    assert!(installed.allowed_commands.is_empty());
+    assert_eq!(installed.shell, rcode_protocol::ShellPolicy::default());
     assert_eq!(
         registry.list(),
         vec![
@@ -76,8 +76,8 @@ async fn init_defers_policy_and_callable_tools_until_post_init() {
             "bgtask_list".to_string(),
             "bgtask_stop".to_string(),
             "bgtask_wait".to_string(),
-            "execute_command".to_string(),
             "read_file".to_string(),
+            "shell".to_string(),
             "write_file".to_string()
         ]
     );
@@ -91,6 +91,13 @@ async fn init_defers_policy_and_callable_tools_until_post_init() {
 
 #[tokio::test]
 async fn absent_section_uses_fallback_defaults() {
+    let shell = rcode_tool_runtime::ShellConfig::default();
+    assert!(shell.enabled);
+    assert_eq!(shell.backend, "managed");
+    assert!(shell.native_executable.is_none());
+    assert!(shell.load_profile && shell.load_bashrc);
+    assert_eq!(shell.default_action, rcode_protocol::ShellAction::Ask);
+    assert!(shell.execute_policy.is_empty());
     let root = Scope::new_root(ConfigDocument::new());
     let _extension = init(&root).await;
 
@@ -99,7 +106,7 @@ async fn absent_section_uses_fallback_defaults() {
     assert_eq!(policy.workspace_root, std::path::PathBuf::from("."));
     assert_eq!(policy.default_timeout_ms, 1_800_000);
     assert_eq!(policy.max_output_bytes, 64 * 1024);
-    assert!(policy.allowed_commands.is_empty());
+    assert_eq!(policy.shell, rcode_protocol::ShellPolicy::default());
 
     let registry = root
         .require_service::<ToolRegistry>()
@@ -111,8 +118,8 @@ async fn absent_section_uses_fallback_defaults() {
             "bgtask_list".to_string(),
             "bgtask_stop".to_string(),
             "bgtask_wait".to_string(),
-            "execute_command".to_string(),
             "read_file".to_string(),
+            "shell".to_string(),
             "write_file".to_string()
         ]
     );
@@ -123,7 +130,7 @@ async fn absent_section_uses_fallback_defaults() {
 #[tokio::test]
 async fn partial_section_fills_defaults_and_rejects_unknown_keys() {
     let root = Scope::new_root(config_document(json!({
-        "enable_builtin_command": false,
+        "shell": { "enabled": false },
         "bgtask_auto_after_ms": "2s",
     })));
     let _extension = init(&root).await;
@@ -132,7 +139,7 @@ async fn partial_section_fills_defaults_and_rejects_unknown_keys() {
     assert_eq!(policy.workspace_root, std::path::PathBuf::from("."));
     assert_eq!(policy.default_timeout_ms, 1_800_000);
     assert_eq!(policy.max_output_bytes, 64 * 1024);
-    assert!(policy.allowed_commands.is_empty());
+    assert_eq!(policy.shell, rcode_protocol::ShellPolicy::default());
     let registry = root
         .require_service::<ToolRegistry>()
         .expect("tool registry service");
@@ -248,7 +255,7 @@ async fn builtin_tool_groups_can_be_disabled() {
         &workspace,
         json!({
             "enable_builtin_fs": false,
-            "enable_builtin_command": false,
+            "shell": { "enabled": false },
             "enable_builtin_subagent_tool": false
         }),
     )));
@@ -268,7 +275,7 @@ async fn builtin_tool_groups_can_be_disabled() {
         "management built-ins remain available while configurable groups are disabled"
     );
     assert!(registry.get("read_file").is_none());
-    assert!(registry.get("execute_command").is_none());
+    assert!(registry.get("shell").is_none());
     assert!(registry.get("spawn_subagent").is_none());
     assert!(root.require_service::<dyn ToolExecutor>().is_ok());
 }
@@ -600,70 +607,29 @@ async fn hot_reload_widens_and_narrows_workspace_root() {
     run.stop().await;
 }
 
-#[cfg(unix)]
 #[tokio::test]
-async fn hot_reload_adds_and_removes_allowed_commands() {
+async fn hot_reload_updates_shell_policy() {
     let temp = TempDir::new().expect("temp dir");
     let workspace = temp.path().join("workspace");
     std::fs::create_dir(&workspace).expect("workspace dir");
-
     let (root, authority) =
         Scope::new_root_with_config_source(config_document(section(&workspace)));
     let extension = init(&root).await;
-    root.config_store()
-        .freeze_startup()
-        .expect("freeze startup configuration");
+    root.config_store().freeze_startup().expect("freeze configuration");
     let mut run = PinnedRun::start(&extension, &root, &authority);
-    let caller = caller(&root);
-
-    let denied = execute(
-        &caller,
-        vec![call(
-            "1",
-            "execute_command",
-            json!({ "program": "printf", "args": ["%s", "first"] }),
-        )],
-    )
-    .await;
-    assert!(denied[0].is_error, "{}", denied[0].output);
-    assert!(denied[0].output.contains("not allowed"), "{}", denied[0].output);
-
-    run.reload(config_document(section_with(
-        &workspace,
-        json!({ "allowed_commands": ["printf"] }),
-    )))
-    .await;
-    assert!(workspace_policy(&root)
-        .allowed_commands
-        .iter()
-        .any(|command| command == "printf"));
-
-    let allowed = execute(
-        &caller,
-        vec![call(
-            "2",
-            "execute_command",
-            json!({ "program": "printf", "args": ["%s", "hot"] }),
-        )],
-    )
-    .await;
-    assert!(!allowed[0].is_error, "{}", allowed[0].output);
-    assert_eq!(allowed[0].output, "hot");
-
+    assert_eq!(workspace_policy(&root).shell, rcode_protocol::ShellPolicy::default());
+    run.reload(config_document(section_with(&workspace, json!({
+        "shell": {
+            "load_profile": false,
+            "default_action": "deny",
+            "execute_policy": [{"kind": "builtin", "target": "echo", "action": "deny"}]
+        }
+    })))).await;
+    let shell = workspace_policy(&root).shell;
+    assert!(!shell.load_profile);
+    assert_eq!(shell.default_action, rcode_protocol::ShellAction::Deny);
+    assert_eq!(shell.execute_policy.len(), 1);
     run.reload(config_document(section(&workspace))).await;
-    assert!(workspace_policy(&root).allowed_commands.is_empty());
-
-    let removed = execute(
-        &caller,
-        vec![call(
-            "3",
-            "execute_command",
-            json!({ "program": "printf", "args": ["%s", "gone"] }),
-        )],
-    )
-    .await;
-    assert!(removed[0].is_error, "{}", removed[0].output);
-    assert!(removed[0].output.contains("not allowed"), "{}", removed[0].output);
-
+    assert_eq!(workspace_policy(&root).shell, rcode_protocol::ShellPolicy::default());
     run.stop().await;
 }

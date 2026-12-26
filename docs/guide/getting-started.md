@@ -5,6 +5,18 @@ description: Install the toolchain, configure an LLM provider, choose a frontend
 
 # Getting Started
 
+## Source checkout
+
+Clone the upstream [`rcodeai/rcode`](https://github.com/rcodeai/rcode) repository with `--recurse-submodules` so `rcode/vendor/rubash` and its nested submodules are checked out:
+
+```sh
+git clone --recurse-submodules https://github.com/rcodeai/rcode.git
+```
+
+In an existing checkout, run `git submodule update --init --recursive` from the repository root. After pulling or switching revisions that change the submodule pointer, re-run it before running any Cargo command.
+
+Source archives such as GitHub zip or tarball downloads omit submodule contents; clone the repository instead.
+
 ## Prerequisites
 
 - **Rust toolchain:** use the `stable` channel, Rust **1.99+**, and edition `2021`, as configured in [`rcode/rust-toolchain.toml`](https://github.com/rcodeai/rcode/blob/main/rcode/rust-toolchain.toml) and [`rcode/Cargo.toml`](https://github.com/rcodeai/rcode/blob/main/rcode/Cargo.toml).
@@ -91,6 +103,12 @@ cargo run --release --manifest-path rcode/presets/chatbot/Cargo.toml --features 
 Explicit Cargo `--release`, `-r`, or `--profile` selections are honored without injecting another profile, and combining `--dev` with another profile selection is rejected.
 
 Arguments after `--` are never profile selectors. Direct stock Cargo commands and `cargo rcode-<command>` workspace aliases do not inject a profile and remain unchanged.
+
+## Shell approval on first run
+
+The chatbot uses a managed `shell` tool instead of the removed `execute_command` tool. Commands run Bash-compatible syntax in a dedicated worker process of the same binary and ask for approval by default. Interactive TUI and Plain prompts offer Allow, Deny, and Deny with feedback; noninteractive input never grants approval.
+
+Conservative built-in allows still run without prompting. Add `[shell]` rules to allow or deny specific operations; see [Shell configuration](/configuration/tool-runtime#shell-configuration). Removed `execute_command` settings are not compatible. Daemon clients must subscribe to `shell.approval.*` for each live session.
 
 ## Default data locations
 

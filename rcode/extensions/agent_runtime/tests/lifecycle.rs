@@ -16,7 +16,8 @@ use rcode_core::{
 };
 use rcode_protocol::{
     keys, session_metadata_keys, topics, ActivityStatus, AgentId, DialogMessage, ModelFieldPatch, ModelSpec,
-    Role, SessionController, SessionId, SessionMeta, SessionModelPatch, SessionStore,
+    Role, SessionController, SessionDeleteStatus, SessionId, SessionMeta, SessionModelPatch,
+    SessionStore, ShellApprovalBroker, ShellApprovalDecision, ShellOperation, ShellOperationKind,
     StatusBarRegistry, StatusBarUpdatedEvent, SubagentSpawner, ToolRegistry,
     TurnCompletionStatus, TurnId,
     OperationSource,
@@ -1948,6 +1949,303 @@ async fn update_session_metadata_patches_mixed_keys_and_resets_model_from_curren
             Some(ModelSpec::parse("reloaded/model-b:minimal").expect("reloaded model"))
         );
         harness.stop().await;
+    })
+    .await;
+}
+
+fn shell_approval_operation() -> ShellOperation {
+    ShellOperation {
+        kind: ShellOperationKind::External,
+        target: "git".to_string(),
+        args: vec!["status".to_string()],
+        cwd: std::path::PathBuf::from("/tmp"),
+    }
+}
+
+#[tokio::test]
+async fn live_session_retirement_retires_shell_approval_ownership_and_rebind_is_fresh() {
+    within(async {
+        let broker = Arc::new(ShellApprovalBroker::new());
+        let setup_broker = Arc::clone(&broker);
+        let harness = Harness::start(&AgentRuntimeConfig::default(), move |root, _, _| {
+            root.register_service::<ShellApprovalBroker>(setup_broker)
+                .expect("register shell approval broker");
+        })
+        .await;
+        let session = harness.create_session().await;
+        let agent_id = AgentId::new("approval-agent");
+        let operation = shell_approval_operation();
+
+        let owner = broker
+            .subscribe_session(session.session_id.clone())
+            .expect("dedicated session approval owner");
+        let pending = broker.request(
+            session.session_id.clone(),
+            agent_id.clone(),
+            TurnId::new("approval-close"),
+            "call-close".to_string(),
+            &operation,
+        );
+        let pending_id = owner
+            .snapshot()
+            .pop()
+            .expect("pending close approval")
+            .request_id;
+        let revision = owner.revision();
+
+        let closed = harness
+            .controller
+            .close_session(common::operation_context(), &session.session_id, "retire".to_string())
+            .await
+            .expect("close live session")
+            .outcome;
+        assert!(closed.closed);
+        assert_eq!(pending.await, ShellApprovalDecision::Deny(None));
+        assert!(
+            owner.snapshot().is_empty(),
+            "closed session owner has no pending approvals"
+        );
+        assert!(
+            owner.wait_for_change(revision).await.is_none(),
+            "closed session owner cannot observe further changes"
+        );
+        assert!(
+            owner.respond(&pending_id, true, None).is_err(),
+            "closed session owner cannot answer a stale request"
+        );
+
+        let reattached = harness
+            .controller
+            .attach_session(common::operation_context(), &session.session_id)
+            .await
+            .expect("rebind same stored session")
+            .outcome;
+        assert_eq!(reattached.session_id, session.session_id);
+        let fresh_owner = broker
+            .subscribe_session(session.session_id.clone())
+            .expect("rebind does not inherit the retired session's approval owner");
+        assert!(fresh_owner.snapshot().is_empty());
+
+        let delete_pending = broker.request(
+            session.session_id.clone(),
+            agent_id,
+            TurnId::new("approval-delete"),
+            "call-delete".to_string(),
+            &operation,
+        );
+        let delete_pending_id = fresh_owner
+            .snapshot()
+            .pop()
+            .expect("pending delete approval")
+            .request_id;
+        let deleted = harness
+            .controller
+            .delete_session_confirmed(common::operation_context(), &session.session_id)
+            .await
+            .expect("delete live session")
+            .outcome;
+        assert_eq!(deleted.status, SessionDeleteStatus::Deleted);
+        assert!(deleted.was_live);
+        assert_eq!(delete_pending.await, ShellApprovalDecision::Deny(None));
+        assert!(fresh_owner.snapshot().is_empty());
+        assert!(fresh_owner.respond(&delete_pending_id, true, None).is_err());
+        harness.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn session_close_denies_only_that_sessions_pending_approvals() {
+    within(async {
+        let broker = Arc::new(ShellApprovalBroker::new());
+        let setup_broker = Arc::clone(&broker);
+        let harness = Harness::start(&AgentRuntimeConfig::default(), move |root, _, _| {
+            root.register_service::<ShellApprovalBroker>(setup_broker)
+                .expect("register shell approval broker");
+        })
+        .await;
+        let first = harness.create_session().await;
+        let second = harness.create_session().await;
+        let operation = shell_approval_operation();
+        let first_owner = broker
+            .subscribe_session(first.session_id.clone())
+            .expect("first dedicated owner");
+        let general_owner = broker.subscribe_general().expect("general owner");
+        let first_pending = broker.request(
+            first.session_id.clone(),
+            AgentId::new("first-agent"),
+            TurnId::new("first-turn"),
+            "first-call".to_string(),
+            &operation,
+        );
+        let second_pending = broker.request(
+            second.session_id.clone(),
+            AgentId::new("second-agent"),
+            TurnId::new("second-turn"),
+            "second-call".to_string(),
+            &operation,
+        );
+        let first_pending_id = first_owner
+            .snapshot()
+            .pop()
+            .expect("first pending approval")
+            .request_id;
+        assert_eq!(general_owner.snapshot().len(), 1);
+
+        let mut second_pending = Box::pin(second_pending);
+        harness
+            .controller
+            .close_session(common::operation_context(), &first.session_id, "retire first".to_string())
+            .await
+            .expect("close first session")
+            .outcome;
+        assert_eq!(first_pending.await, ShellApprovalDecision::Deny(None));
+        assert!(first_owner.snapshot().is_empty());
+        assert!(first_owner.respond(&first_pending_id, true, None).is_err());
+        assert!(
+            general_owner
+                .snapshot()
+                .iter()
+                .any(|request| request.session_id == second.session_id),
+            "closing one session preserves another session's general-owner approval"
+        );
+        tokio::select! {
+            biased;
+            decision = &mut second_pending => {
+                panic!("closing the first session resolved second-session approval: {decision:?}");
+            }
+            _ = tokio::task::yield_now() => {}
+        }
+
+        let second_pending_id = general_owner
+            .snapshot()
+            .into_iter()
+            .next()
+            .expect("second pending approval")
+            .request_id;
+        harness
+            .controller
+            .close_session(common::operation_context(), &second.session_id, "retire second".to_string())
+            .await
+            .expect("close second session")
+            .outcome;
+        assert_eq!(second_pending.await, ShellApprovalDecision::Deny(None));
+        assert!(general_owner.snapshot().is_empty());
+        assert!(general_owner.respond(&second_pending_id, true, None).is_err());
+
+        let probe = broker.request(
+            SessionId::new("after-close"),
+            AgentId::new("probe-agent"),
+            TurnId::new("probe-turn"),
+            "probe-call".to_string(),
+            &operation,
+        );
+        let probe_id = general_owner
+            .snapshot()
+            .pop()
+            .expect("general owner remains active for other sessions")
+            .request_id;
+        general_owner
+            .respond(&probe_id, false, None)
+            .expect("general owner can deny a later request");
+        assert_eq!(probe.await, ShellApprovalDecision::Deny(None));
+        harness.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn noop_session_close_does_not_retire_shell_approval_ownership() {
+    within(async {
+        let broker = Arc::new(ShellApprovalBroker::new());
+        let setup_broker = Arc::clone(&broker);
+        let harness = Harness::start(&AgentRuntimeConfig::default(), move |root, _, _| {
+            root.register_service::<ShellApprovalBroker>(setup_broker)
+                .expect("register shell approval broker");
+        })
+        .await;
+        let ghost = SessionId::new("not-live");
+        let owner = broker
+            .subscribe_session(ghost.clone())
+            .expect("dedicated owner for non-live session");
+        let pending = broker.request(
+            ghost.clone(),
+            AgentId::new("ghost-agent"),
+            TurnId::new("ghost-turn"),
+            "ghost-call".to_string(),
+            &shell_approval_operation(),
+        );
+        let pending_id = owner
+            .snapshot()
+            .pop()
+            .expect("pending ghost approval")
+            .request_id;
+
+        let closed = harness
+            .controller
+            .close_session(common::operation_context(), &ghost, "no-op".to_string())
+            .await
+            .expect("close non-live session")
+            .outcome;
+        assert!(!closed.closed);
+        assert_eq!(
+            owner.snapshot().len(),
+            1,
+            "a no-op close must not retire unrelated approval ownership"
+        );
+        owner
+            .respond(&pending_id, false, None)
+            .expect("owner remains active after no-op close");
+        assert_eq!(pending.await, ShellApprovalDecision::Deny(None));
+        harness.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn runtime_shutdown_retires_all_live_session_shell_approvals() {
+    within(async {
+        let broker = Arc::new(ShellApprovalBroker::new());
+        let setup_broker = Arc::clone(&broker);
+        let harness = Harness::start(&AgentRuntimeConfig::default(), move |root, _, _| {
+            root.register_service::<ShellApprovalBroker>(setup_broker)
+                .expect("register shell approval broker");
+        })
+        .await;
+        let first = harness.create_session().await;
+        let second = harness.create_session().await;
+        let operation = shell_approval_operation();
+        let first_owner = broker
+            .subscribe_session(first.session_id.clone())
+            .expect("dedicated owner");
+        let general_owner = broker.subscribe_general().expect("general owner");
+        let first_pending = broker.request(
+            first.session_id.clone(),
+            AgentId::new("first-agent"),
+            TurnId::new("first-turn"),
+            "first-call".to_string(),
+            &operation,
+        );
+        let second_pending = broker.request(
+            second.session_id.clone(),
+            AgentId::new("second-agent"),
+            TurnId::new("second-turn"),
+            "second-call".to_string(),
+            &operation,
+        );
+        let first_pending_id = first_owner
+            .snapshot()
+            .pop()
+            .expect("first pending approval")
+            .request_id;
+        assert_eq!(general_owner.snapshot().len(), 1);
+
+        harness.stop().await;
+        assert_eq!(first_pending.await, ShellApprovalDecision::Deny(None));
+        assert_eq!(second_pending.await, ShellApprovalDecision::Deny(None));
+        assert!(first_owner.snapshot().is_empty());
+        assert!(first_owner.respond(&first_pending_id, true, None).is_err());
+        assert!(general_owner.snapshot().is_empty());
     })
     .await;
 }

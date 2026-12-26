@@ -9,6 +9,11 @@ description = "Tool registration, structured validation, workspace sandbox polic
 [package.metadata.rcode]
 entry = "create_extension"
 
+[[bin]]
+name = "rcode-shell-worker-helper"
+path = "tests/support/worker_helper.rs"
+test = false
+
 [dependencies]
 rcode-config-contract = { path = "../../contracts/config" }
 rcode-core = { path = "../../core" }
@@ -17,8 +22,16 @@ async-trait = { workspace = true }
 futures-util = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
-tokio = { workspace = true, features = ["process", "fs", "time", "sync", "io-util"] }
+tokio = { workspace = true, features = ["process", "fs", "time", "sync", "io-util", "net", "macros", "rt"] }
 tracing = { workspace = true }
+getrandom = { workspace = true }
+rubash = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["process"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
 
 # CTR-INV-07: test-only runtime support and unique per-test temporary directories.
 [dev-dependencies]

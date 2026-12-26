@@ -190,11 +190,11 @@ Live previews honor `show_tool_output` and thinking visibility. `kind` classifie
 
 A running child reference's preview uses only one latest visible activity from the exact linked child's authoritative session and execution identity, never guessed history, arguments, or bridge text. It stays live-only and is retired when that execution completes or ownership is lost.
 
-Built-in `execute_command` calls use `stream`, push a bounded `tool` preview, and render canonical output as literal Markdown code through the callback. `spawn_subagent`, `spawn_custom_subagent`, and `resume_subagent` use `reference` with the launched or continued child's ID.
+Built-in `shell` calls use `stream`, push a bounded `tool` preview, and render canonical output as literal Markdown code through the callback. `spawn_subagent`, `spawn_custom_subagent`, and `resume_subagent` use `reference` with the launched or continued child's ID.
 
 Other built-ins use exact display choices: `read_file` adds only a success file-information suffix that distinguishes partial counts from whole-file data and omits unverifiable data; `write_file` shows the original requested content as an additions-only fenced diff without reading the old file, labelled as the original request when hooks rewrote it. `bgtask_list` and `bgtask_get` render canonical output as literal fenced text; `bgtask_wait` and `bgtask_stop` add no frame; remaining built-ins use generic `collapsible`.
 
-Only `write_file` and `execute_command` supply an explicit 8-row result hint among the built-ins (`TOOL-API-04`); other built-ins leave the row budget to the client. Running previews keep separate limits.
+Only `write_file` and `shell` supply an explicit 8-row result hint among the built-ins (`TOOL-API-04`); other built-ins leave the row budget to the client. Running previews keep separate limits.
 
 ### Result Markdown frames
 
@@ -253,6 +253,16 @@ These actions stay local, never submit input or change focus, and never infer to
 Both are CLI-local reads available while the session is busy, do not attach a session or change focus, and are not written to the conversation, model input, or input history. Reference detail points to child inspection (`/subagent <child_agent_id>`) and never exposes canonical bridge body content; a failed reference still exposes its stored error.
 
 Tool presentation titles, summaries, previews, references, and bodies are inert user-visible data. Previews and Markdown are sanitized and never interpreted or executed as markup or terminal commands.
+
+## Shell approvals
+
+When the `[shell]` policy decides `ask`, TUI and Plain prompt for the pending operation before the worker performs it. The prompt identifies the session, agent, and operation, and shows the escaped expanded target, arguments, and working directory as inert text; terminal control sequences and markup are never evaluated. The default `default_action = "ask"` prompts only for unmatched operations; user `allow` rules and built-in allows skip the prompt.
+
+Each prompt requires an explicit allow-once or deny choice. TUI and Plain offer Allow, Deny, and Deny with feedback. Deny with feedback opens the separate prompt `What to do instead?`; editing feedback preserves the pending request identity. Approvals stay separate from command confirmations and input history while preserving the draft and focus.
+
+Interrupting input, exiting the client, or closing the session cancels or denies outstanding requests. Noninteractive input never grants permission and must not answer a pending request. Approvals are not conversation messages, input history, model input, or generic output.
+
+When a denial carries feedback, the canonical `shell` tool result is an error labelled `User denied. What to do instead:` with the supplied text. That feedback appears only in the bounded tool result, including background reports, and is never separately injected or duplicated.
 
 ## TUI layout
 

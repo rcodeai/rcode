@@ -4830,9 +4830,41 @@ enum TerminalInput {
         preview_generation: Option<u64>,
     },
     Paste(String),
+    ApprovalKey { key: KeyEvent, generation: u64 },
+    ApprovalPaste { text: String, generation: u64 },
     MouseScroll(bool),
     MouseDown(MouseEvent),
     Resize { _width: u16, _height: u16 },
+}
+
+struct TuiApproval {
+    request: rcode_protocol::ShellApprovalRequest,
+    advice: Option<String>,
+    scroll: u16,
+    detail_viewport: u16,
+    max_scroll: u16,
+    reviewed: bool,
+    layout: Option<(u16, u16)>,
+}
+
+fn wrapped_approval_lines(text: &str, width: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    for line in text.split('\n') {
+        for wrapped in wrap_str_verbatim(line, width) {
+            lines.push(wrapped.to_string());
+        }
+    }
+    lines
+}
+
+fn approval_footer(approval: &TuiApproval) -> String {
+    match &approval.advice {
+        Some(advice) => format!(
+            "What to do instead? {}\nEnter: deny with feedback  Esc: deny",
+            crate::approval::quoted(advice)
+        ),
+        None => "[a] Allow once  [d] Deny  [f] Deny with feedback  [Esc] Deny\nUp/Down scroll · Allow requires reviewing all details".to_string(),
+    }
 }
 
 
@@ -4889,6 +4921,10 @@ struct TuiModel {
     selected_index: usize,
     popup_dismissed: bool,
     private_feedback: Option<PrivateFeedback>,
+    approval: Option<TuiApproval>,
+    approval_receipt: Arc<Mutex<Option<u64>>>,
+    next_approval_generation: u64,
+    approval_deferred: VecDeque<TerminalInput>,
     tool_overlay: Option<ToolOverlay>,
     subagent_inspection: Option<subagent_inspection::SubagentInspection>,
     subagent_summaries: Vec<SubagentSummary>,
@@ -4966,6 +5002,10 @@ impl TuiModel {
             selected_index: 0,
             popup_dismissed: false,
             private_feedback: None,
+            approval: None,
+            approval_receipt: Arc::new(Mutex::new(None)),
+            next_approval_generation: 1,
+            approval_deferred: VecDeque::new(),
             tool_overlay: None,
             subagent_inspection: None,
             subagent_summaries: Vec::new(),
@@ -7687,7 +7727,58 @@ impl TuiModel {
         let content_width = usize::from(transcript_reading::horizontal_content_area(area).width);
         self.viewport_width = content_width;
         if area.width == 0 || area.height == 0 {
+            if let Some(approval) = self.approval.as_mut() {
+                approval.reviewed = false;
+            }
             self.tool_spinner_frame = 0;
+            return;
+        }
+        if let Some(approval) = self.approval.as_mut() {
+            let width = usize::from(area.width);
+            let footer_text = approval_footer(approval);
+            let footer_lines = wrapped_approval_lines(&footer_text, width);
+            let max_footer = usize::from(area.height.saturating_sub(1).max(1));
+            let footer_height = footer_lines.len().min(max_footer);
+            let detail_height = area.height.saturating_sub(footer_height as u16);
+            let detail_lines = wrapped_approval_lines(
+                &crate::approval::describe(&approval.request),
+                width,
+            );
+            let detail_rows = detail_lines.len();
+            let viewport = usize::from(detail_height);
+            let max_scroll = detail_rows
+                .saturating_sub(viewport)
+                .min(u16::MAX as usize) as u16;
+            let layout = (area.width, area.height);
+            if approval.layout != Some(layout) {
+                approval.layout = Some(layout);
+                approval.reviewed = false;
+                approval.scroll = 0;
+            }
+            approval.scroll = approval.scroll.min(max_scroll);
+            approval.detail_viewport = detail_height;
+            approval.max_scroll = max_scroll;
+            if viewport > 0 && (detail_rows <= viewport || approval.scroll >= max_scroll) {
+                approval.reviewed = true;
+            }
+            let parts = Layout::vertical([
+                Constraint::Min(0),
+                Constraint::Length(footer_height as u16),
+            ])
+            .split(area);
+            let detail_lines = detail_lines
+                .iter()
+                .map(|line| Line::raw(line.as_str()))
+                .collect::<Vec<_>>();
+            frame.render_widget(
+                Paragraph::new(detail_lines).scroll((approval.scroll, 0)),
+                parts[0],
+            );
+            let footer_lines = footer_lines
+                .iter()
+                .map(|line| Line::raw(line.as_str()))
+                .collect::<Vec<_>>();
+            frame.render_widget(Paragraph::new(footer_lines), parts[1]);
             return;
         }
 
@@ -8963,15 +9054,17 @@ impl TuiSurface<CrosstermBackend<std::io::Stdout>> {
         let (sender, keys) = mpsc::unbounded_channel();
         let stop = Arc::new(AtomicBool::new(false));
         let input_preview_generation = Arc::new(Mutex::new(None));
+        let model = TuiModel::new_with_templates(&config.cli, &config.shared);
         let reader = spawn_key_reader(
             sender,
             Arc::clone(&stop),
             Arc::clone(&input_preview_generation),
+            Arc::clone(&model.approval_receipt),
         )?;
         guard.reader = Some((Arc::clone(&stop), reader));
         let mut surface = Self {
             terminal,
-            model: TuiModel::new_with_templates(&config.cli, &config.shared),
+            model,
             keys,
             stop,
             input_preview_generation,
@@ -8984,6 +9077,77 @@ impl TuiSurface<CrosstermBackend<std::io::Stdout>> {
 }
 
 impl<B: Backend + Send> TuiSurface<B> {
+    fn arm_approval_input(&mut self) {
+        let generation = self.model.next_approval_generation;
+        self.model.next_approval_generation = generation.checked_add(1).expect("approval generation exhausted");
+        *self.model.approval_receipt.lock().expect("approval receipt lock is not poisoned") = Some(generation);
+    }
+
+    fn handle_approval_key(&mut self, key: KeyEvent) -> CoreResult<Option<InputEvent>> {
+        if key.kind != KeyEventKind::Press {
+            return Ok(None);
+        }
+        let actions = self.model.bindings.matching_actions(&key);
+        if actions.contains(&KeyAction::Quit) {
+            return Ok(Some(InputEvent::Quit));
+        }
+        let approval = self.model.approval.as_mut().expect("approval is visible");
+        let interrupts = (key.code == KeyCode::Char('c') && key.modifiers == KeyModifiers::CONTROL)
+            || actions.contains(&KeyAction::CancelTurn);
+        if interrupts {
+            return Ok(Some(InputEvent::ShellApproval {
+                request_id: approval.request.request_id.clone(),
+                allow: false,
+                advice: None,
+            }));
+        }
+        if key.modifiers == KeyModifiers::NONE {
+            match key.code {
+                KeyCode::Esc => return Ok(Some(InputEvent::ShellApproval {
+                    request_id: approval.request.request_id.clone(), allow: false, advice: None,
+                })),
+                KeyCode::Up => approval.scroll = approval.scroll.saturating_sub(1),
+                KeyCode::Down => approval.scroll = approval.scroll.saturating_add(1).min(approval.max_scroll),
+                KeyCode::PageUp => approval.scroll = approval.scroll.saturating_sub(approval.detail_viewport),
+                KeyCode::PageDown => approval.scroll = approval.scroll.saturating_add(approval.detail_viewport).min(approval.max_scroll),
+                KeyCode::Home => approval.scroll = 0,
+                KeyCode::End => approval.scroll = approval.max_scroll,
+                KeyCode::Enter if approval.advice.as_ref().is_some_and(|advice| !advice.trim().is_empty()) => {
+                    return Ok(Some(InputEvent::ShellApproval {
+                        request_id: approval.request.request_id.clone(), allow: false,
+                        advice: approval.advice.clone(),
+                    }));
+                }
+                KeyCode::Backspace => {
+                    if let Some(advice) = approval.advice.as_mut() { advice.pop(); }
+                }
+                KeyCode::Char('a') if approval.reviewed && approval.advice.is_none() => return Ok(Some(InputEvent::ShellApproval {
+                    request_id: approval.request.request_id.clone(), allow: true, advice: None,
+                })),
+                KeyCode::Char('d') if approval.advice.is_none() => return Ok(Some(InputEvent::ShellApproval {
+                    request_id: approval.request.request_id.clone(), allow: false, advice: None,
+                })),
+                KeyCode::Char('f') if approval.advice.is_none() => {
+                    approval.advice = Some(String::new());
+                    *self.model.approval_receipt.lock().expect("approval receipt lock is not poisoned") = None;
+                    self.draw()?;
+                    self.arm_approval_input();
+                    return Ok(None);
+                }
+                KeyCode::Char(ch) => {
+                    if let Some(advice) = approval.advice.as_mut() { advice.push(ch); }
+                }
+                _ => {}
+            }
+        } else if key.modifiers == KeyModifiers::SHIFT {
+            if let (KeyCode::Char(ch), Some(advice)) = (key.code, approval.advice.as_mut()) {
+                advice.push(ch);
+            }
+        }
+        self.draw()?;
+        Ok(None)
+    }
+
     fn handle_key_input(
         &mut self,
         key: KeyEvent,
@@ -9053,6 +9217,30 @@ impl<B: Backend + Send> Drop for TuiSurface<B> {
 impl<B: Backend + Send> Surface for TuiSurface<B> {
     fn accepts_input_while_busy(&self) -> bool {
         true
+    }
+    fn interactive_approvals(&self) -> bool {
+        true
+    }
+
+    async fn set_shell_approval(
+        &mut self,
+        request: Option<&rcode_protocol::ShellApprovalRequest>,
+    ) -> CoreResult<()> {
+        *self.model.approval_receipt.lock().expect("approval receipt lock is not poisoned") = None;
+        self.model.approval = request.cloned().map(|request| TuiApproval {
+            request,
+            advice: None,
+            scroll: 0,
+            detail_viewport: 0,
+            max_scroll: 0,
+            reviewed: false,
+            layout: None,
+        });
+        self.draw()?;
+        if self.model.approval.is_some() {
+            self.arm_approval_input();
+        }
+        Ok(())
     }
     fn echo_submitted(&mut self, input: &str) -> std::io::Result<()> {
         self.model.echo_submitted(input);
@@ -9546,11 +9734,48 @@ impl<B: Backend + Send> Surface for TuiSurface<B> {
         loop {
             let input = match pending.take() {
                 Some(input) => input,
-                None => match self.keys.recv().await {
-                    Some(input) => input,
-                    None => return Ok(None),
+                None => {
+                    let deferred = if self.model.approval.is_none() {
+                        self.model.approval_deferred.pop_front()
+                    } else {
+                        None
+                    };
+                    match deferred {
+                        Some(input) => input,
+                        None => match self.keys.recv().await {
+                            Some(input) => input,
+                            None => return Ok(None),
+                        },
+                    }
                 },
             };
+            if self.model.approval.is_some() {
+                match input {
+                    TerminalInput::ApprovalKey { key, generation } => {
+                        let armed = *self.model.approval_receipt.lock().expect("approval receipt lock is not poisoned");
+                        if armed == Some(generation) {
+                            if let Some(event) = self.handle_approval_key(key)? {
+                                return Ok(Some(event));
+                            }
+                        }
+                    }
+                    TerminalInput::ApprovalPaste { text, generation } => {
+                        let armed = *self.model.approval_receipt.lock().expect("approval receipt lock is not poisoned");
+                        if armed == Some(generation) {
+                            if let Some(advice) = self.model.approval.as_mut().and_then(|approval| approval.advice.as_mut()) {
+                                advice.push_str(&text);
+                                self.draw()?;
+                            }
+                        }
+                    }
+                    TerminalInput::Key(_) | TerminalInput::KeyReceived { .. } | TerminalInput::Paste(_) => {
+                        self.model.approval_deferred.push_back(input);
+                    }
+                    TerminalInput::Resize { .. } => self.draw()?,
+                    TerminalInput::MouseScroll(_) | TerminalInput::MouseDown(_) => {}
+                }
+                continue;
+            }
             match input {
                 TerminalInput::MouseScroll(scroll_up) => {
                     yield_after_scroll = true;
@@ -9601,6 +9826,7 @@ impl<B: Backend + Send> Surface for TuiSurface<B> {
                         return Ok(Some(event));
                     }
                 }
+                TerminalInput::ApprovalKey { .. } | TerminalInput::ApprovalPaste { .. } => {}
                 TerminalInput::Paste(text) => {
                     let input_revision = self.model.input_revision;
                     let _ = self.model.take_input_refresh_pending();
@@ -9655,6 +9881,7 @@ fn spawn_key_reader(
     sender: mpsc::UnboundedSender<TerminalInput>,
     stop: Arc<AtomicBool>,
     input_preview_generation: Arc<Mutex<Option<u64>>>,
+    approval_receipt: Arc<Mutex<Option<u64>>>,
 ) -> CoreResult<std::thread::JoinHandle<()>> {
     // The join handle is owned by `TerminalGuard`, which stops and joins this thread before
     // restoring the terminal; `TuiSurface::drop` flips the stop flag first.
@@ -9678,6 +9905,7 @@ fn spawn_key_reader(
             let generation = input_preview_generation
                 .lock()
                 .expect("input preview generation lock is not poisoned");
+            let approval = approval_receipt.lock().expect("approval receipt lock is not poisoned");
             if stop.load(Ordering::Relaxed) {
                 break;
             }
@@ -9686,9 +9914,14 @@ fn spawn_key_reader(
                 Err(_) => break,
             };
             let preview_generation = *generation;
+            let approval_generation = *approval;
+            drop(approval);
             drop(generation);
-            let input =
-                terminal_input_from_event_with_generation(event, preview_generation);
+            let input = match (event, approval_generation) {
+                (Event::Key(key), Some(generation)) => Some(TerminalInput::ApprovalKey { key, generation }),
+                (Event::Paste(text), Some(generation)) => Some(TerminalInput::ApprovalPaste { text, generation }),
+                (event, _) => terminal_input_from_event_with_generation(event, preview_generation),
+            };
             if let Some(input) = input {
                 if sender.send(input).is_err() {
                     break;
@@ -21478,4 +21711,181 @@ mod tests {
     fn pty_raw_mode_enabled() -> bool {
         crossterm::terminal::is_raw_mode_enabled().expect("query PTY raw mode")
     }
+    #[tokio::test]
+    async fn approval_backend_keeps_draft_and_rejects_buffered_gestures() {
+        use rcode_protocol::{ShellApprovalBroker, ShellApprovalDecision, ShellOperation, ShellOperationKind};
+        let broker = ShellApprovalBroker::new();
+        let owner = broker.subscribe_general().unwrap();
+        let operation = ShellOperation {
+            kind: ShellOperationKind::External,
+            target: "echo\u{1b}[2J".into(),
+            args: vec!["{bold}".into()],
+            cwd: "/tmp".into(),
+        };
+        let decision = broker.request(
+            SessionId::new("background"), AgentId::new("child"), TurnId::new("turn"),
+            "call".into(), &operation,
+        );
+        let request = owner.snapshot().remove(0);
+        let terminal = Terminal::new(TestBackend::new(80, 20)).unwrap();
+        let (sender, keys) = mpsc::unbounded_channel();
+        let mut model = TuiModel::new(&CliConfig::default());
+        model.input = "draft".into();
+        model.cursor = 5;
+        model.focused_session_id = Some("focused".into());
+        let mut surface = TuiSurface {
+            terminal, model, keys,
+            stop: Arc::new(AtomicBool::new(false)),
+            input_preview_generation: Arc::new(Mutex::new(None)),
+            mouse_capture_enabled: false,
+            _guard: None,
+        };
+        sender.send(TerminalInput::Key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE))).unwrap();
+        surface.set_shell_approval(Some(&request)).await.unwrap();
+        let rendered = surface_rows(&surface).join("\n");
+        assert!(rendered.contains("background"));
+        assert!(rendered.contains("child"));
+        assert!(rendered.contains("\\u{1b}"));
+        let generation = surface.model.approval_receipt.lock().unwrap().unwrap();
+        sender.send(TerminalInput::ApprovalKey {
+            key: KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE), generation,
+        }).unwrap();
+        sender.send(TerminalInput::ApprovalKey {
+            key: KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE), generation,
+        }).unwrap();
+        sender.send(TerminalInput::ApprovalPaste { text: "use read_file".into(), generation: generation + 1 }).unwrap();
+        sender.send(TerminalInput::ApprovalKey {
+            key: KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), generation: generation + 1,
+        }).unwrap();
+        let event = surface.next_input().await.unwrap().unwrap();
+        assert_eq!(event, InputEvent::ShellApproval {
+            request_id: request.request_id.clone(), allow: false, advice: Some("use read_file".into()),
+        });
+        let InputEvent::ShellApproval { request_id, allow, advice } = event else { unreachable!() };
+        owner.respond(&request_id, allow, advice).unwrap();
+        assert_eq!(decision.await, ShellApprovalDecision::Deny(Some("use read_file".into())));
+        assert_eq!(surface.model.input, "draft");
+        assert_eq!(surface.model.focused_session_id.as_deref(), Some("focused"));
+        surface.set_shell_approval(None).await.unwrap();
+        sender.send(TerminalInput::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))).unwrap();
+        assert_eq!(surface.next_input().await.unwrap(), Some(InputEvent::SubmittedLine {
+            line: "draftx".into(), preview_generation: None,
+        }));
+    }
+
+    #[tokio::test]
+    async fn approval_requires_reviewing_narrow_long_details_before_allow() {
+        use rcode_protocol::{ShellApprovalBroker, ShellApprovalDecision, ShellOperation, ShellOperationKind};
+        let broker = ShellApprovalBroker::new();
+        let owner = broker.subscribe_general().unwrap();
+        let operation = ShellOperation {
+            kind: ShellOperationKind::External,
+            target: "echo".into(),
+            args: vec![format!("--payload={} ARG-END-MARKER", "x".repeat(120))],
+            cwd: "/tmp".into(),
+        };
+        let decision = broker.request(
+            SessionId::new("background"), AgentId::new("child"), TurnId::new("turn"),
+            "call".into(), &operation,
+        );
+        let request = owner.snapshot().remove(0);
+        let terminal = Terminal::new(TestBackend::new(30, 8)).unwrap();
+        let (_sender, keys) = mpsc::unbounded_channel();
+        let mut model = TuiModel::new(&CliConfig::default());
+        model.input = "draft".into();
+        model.cursor = 5;
+        model.focused_session_id = Some("focused".into());
+        let mut surface = TuiSurface {
+            terminal, model, keys,
+            stop: Arc::new(AtomicBool::new(false)),
+            input_preview_generation: Arc::new(Mutex::new(None)),
+            mouse_capture_enabled: false,
+            _guard: None,
+        };
+        surface.set_shell_approval(Some(&request)).await.unwrap();
+        let approval = surface.model.approval.as_ref().unwrap();
+        assert!(approval.max_scroll > 0);
+        assert!(!approval.reviewed, "narrow wrapped details are not initially reviewed");
+        assert!(!surface_rows(&surface).join("\n").contains("ARG-END-MARKER"));
+        assert_eq!(
+            surface.handle_approval_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE)).unwrap(),
+            None,
+            "Allow must stay unavailable before the full operation is reviewed"
+        );
+        assert_eq!(owner.snapshot().len(), 1);
+        assert_eq!(
+            surface.handle_approval_key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE)).unwrap(),
+            None
+        );
+        assert!(surface.model.approval.as_ref().unwrap().reviewed);
+        assert!(surface_rows(&surface).join("\n").contains("ARG-END-MARKER"));
+        let event = surface
+            .handle_approval_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE))
+            .unwrap()
+            .unwrap();
+        assert_eq!(event, InputEvent::ShellApproval {
+            request_id: request.request_id.clone(), allow: true, advice: None,
+        });
+        let InputEvent::ShellApproval { request_id, allow, advice } = event else { unreachable!() };
+        owner.respond(&request_id, allow, advice).unwrap();
+        assert_eq!(decision.await, ShellApprovalDecision::Allow);
+        assert_eq!(surface.model.input, "draft");
+        assert_eq!(surface.model.cursor, 5);
+        assert_eq!(surface.model.focused_session_id.as_deref(), Some("focused"));
+    }
+
+    #[tokio::test]
+    async fn approval_ctrl_c_denies_only_displayed_request_and_preserves_draft() {
+        use rcode_protocol::{ShellApprovalBroker, ShellApprovalDecision, ShellOperation, ShellOperationKind};
+        let broker = ShellApprovalBroker::new();
+        let owner = broker.subscribe_general().unwrap();
+        let operation = ShellOperation {
+            kind: ShellOperationKind::External,
+            target: "echo".into(),
+            args: vec!["hello".into()],
+            cwd: "/tmp".into(),
+        };
+        let first = broker.request(
+            SessionId::new("background"), AgentId::new("child"), TurnId::new("turn-1"),
+            "call-1".into(), &operation,
+        );
+        let second = broker.request(
+            SessionId::new("other"), AgentId::new("child"), TurnId::new("turn-2"),
+            "call-2".into(), &operation,
+        );
+        let mut pending = owner.snapshot();
+        let request = pending.remove(0);
+        let unrelated = pending.remove(0);
+        let terminal = Terminal::new(TestBackend::new(80, 20)).unwrap();
+        let (_sender, keys) = mpsc::unbounded_channel();
+        let mut model = TuiModel::new(&CliConfig::default());
+        model.input = "draft".into();
+        model.cursor = 5;
+        model.focused_session_id = Some("focused".into());
+        let mut surface = TuiSurface {
+            terminal, model, keys,
+            stop: Arc::new(AtomicBool::new(false)),
+            input_preview_generation: Arc::new(Mutex::new(None)),
+            mouse_capture_enabled: false,
+            _guard: None,
+        };
+        surface.set_shell_approval(Some(&request)).await.unwrap();
+        let event = surface
+            .handle_approval_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL))
+            .unwrap()
+            .unwrap();
+        assert_eq!(event, InputEvent::ShellApproval {
+            request_id: request.request_id.clone(), allow: false, advice: None,
+        });
+        let InputEvent::ShellApproval { request_id, allow, advice } = event else { unreachable!() };
+        owner.respond(&request_id, allow, advice).unwrap();
+        assert_eq!(first.await, ShellApprovalDecision::Deny(None));
+        assert_eq!(owner.snapshot(), vec![unrelated.clone()]);
+        assert_eq!(surface.model.input, "draft");
+        assert_eq!(surface.model.cursor, 5);
+        assert_eq!(surface.model.focused_session_id.as_deref(), Some("focused"));
+        owner.close();
+        assert_eq!(second.await, ShellApprovalDecision::Deny(None));
+    }
+
 }

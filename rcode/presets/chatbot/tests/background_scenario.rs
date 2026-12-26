@@ -389,14 +389,13 @@ fn scenario_config(data_dir: &Path, auto_after_ms: u64, wake_delay_ms: u64) -> C
             "bgtask_auto_after_ms": auto_after_ms,
             "bgtask_wake_delay_ms": wake_delay_ms,
             "max_output_bytes": 4_096,
-            "allowed_commands": [],
             "max_parallel_calls": 2,
             "enable_builtin_fs": false,
-            "enable_builtin_command": false,
             "enable_builtin_subagent_tool": false,
             "enable_custom_subagent": false,
         }),
     );
+    config.insert("shell".to_string(), json!({ "enabled": false }));
     config
 }
 

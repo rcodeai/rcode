@@ -214,9 +214,9 @@ Tool headers, confirmed failure summaries, and authorized `/tools` detail remain
 
 Only the focused session's root execution text, thinking, and root tool presentations enter the main transcript. Child chunks, child tool rows, and child answer bodies are never appended to the parent.
 
-Built-in `execute_command` uses `stream`, pushes a bounded `tool` preview, and renders canonical output as literal Markdown code. `spawn_subagent`, `spawn_custom_subagent`, and `resume_subagent` use `reference` with the launched or continued child's ID; other built-ins use generic `collapsible` unless noted below.
+Built-in `shell` uses `stream`, pushes a bounded `tool` preview, and renders canonical output as literal Markdown code. `spawn_subagent`, `spawn_custom_subagent`, and `resume_subagent` use `reference` with the launched or continued child's ID; other built-ins use generic `collapsible` unless noted below.
 
-`read_file` adds only a success file-information suffix, distinguishing partial counts from whole-file data and omitting unverifiable data. `write_file` shows the original requested content as an additions-only fenced diff without reading the old file, labelled as the original request when rewritten. `bgtask_list` and `bgtask_get` render canonical output as literal fenced text; `bgtask_wait` and `bgtask_stop` add no frame. Only `write_file` and `execute_command` supply an explicit 8-row result hint; other built-ins leave the row budget to the client.
+`read_file` adds only a success file-information suffix, distinguishing partial counts from whole-file data and omitting unverifiable data. `write_file` shows the original requested content as an additions-only fenced diff without reading the old file, labelled as the original request when rewritten. `bgtask_list` and `bgtask_get` render canonical output as literal fenced text; `bgtask_wait` and `bgtask_stop` add no frame. Only `write_file` and `shell` supply an explicit 8-row result hint; other built-ins leave the row budget to the client.
 
 Legacy stored tool messages without valid presentation metadata use the generic `collapsible` projection in message order with a stable session-local `legacy-…` execution ID. Result text is never parsed to infer a name, status, or reference. See [CLI frontend configuration](/configuration/frontend-cli#tool-presentation) for the complete display and replay rules.
 
@@ -242,6 +242,14 @@ Both forms are available while the session is busy, do not attach a session or c
 /tools
 /tools tool:5:rec-1:0:0
 ```
+
+### Shell approvals
+
+When `[shell]` policy chooses `ask` for an operation, the chatbot prompts before the managed worker performs it. Out of the box, unmatched operations use `default_action = "ask"`; conservative built-in allows run without prompting. The prompt names the session, agent, and operation and shows the escaped expanded target, arguments, and working directory as inert text.
+
+TUI and Plain offer Allow, Deny, and Deny with feedback. Allow grants only that single operation. Deny with feedback opens a separate `What to do instead?` prompt; editing feedback preserves the pending request identity. Approvals stay separate from command confirmations and input history while preserving the current draft and focus.
+
+Interrupting input, exiting the client, or closing the session cancels or denies outstanding requests. Noninteractive input never grants permission. A denial with feedback returns a canonical error labelled `User denied. What to do instead:` with the supplied text; it is never shown as a separate conversation message or injected separately.
 
 ### Model catalog and target syntax
 

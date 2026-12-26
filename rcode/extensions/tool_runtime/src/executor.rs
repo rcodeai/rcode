@@ -439,7 +439,7 @@ impl SubagentToolBindings {
 /// Spec: TOOL-API-03, TOOL-EXC-04
 pub(crate) struct ToolRuntimeExecutor {
     registry: Arc<ToolRegistry>,
-    command_tool: Arc<dyn Tool>,
+    shell_tool: Arc<dyn Tool>,
     subagent_tools: Arc<SubagentToolBindings>,
     max_parallel_calls: Arc<AtomicUsize>,
     bgtask_timing: Arc<BgtaskTimingSampler>,
@@ -449,7 +449,7 @@ pub(crate) struct ToolRuntimeExecutor {
 impl ToolRuntimeExecutor {
     pub(crate) fn new(
         registry: Arc<ToolRegistry>,
-        command_tool: Arc<dyn Tool>,
+        shell_tool: Arc<dyn Tool>,
         subagent_tools: Arc<SubagentToolBindings>,
         max_parallel_calls: Arc<AtomicUsize>,
         bgtask_timing: Arc<BgtaskTimingSampler>,
@@ -457,7 +457,7 @@ impl ToolRuntimeExecutor {
     ) -> Self {
         Self {
             registry,
-            command_tool,
+            shell_tool,
             subagent_tools,
             max_parallel_calls,
             bgtask_timing,
@@ -734,7 +734,7 @@ impl ToolRuntimeExecutor {
         let ToolCallRequest { id, name, mut arguments } = call;
         // A child scope may shadow the registry service with a foreign tool under the reserved
         // name; name equality alone must never grant it the built-in's internal context.
-        let is_bound_command = Arc::ptr_eq(&tool, &self.command_tool);
+        let is_bound_shell = Arc::ptr_eq(&tool, &self.shell_tool);
         let resolved_owner = executor_bgtask::ResolvedOwner::from_scope(scope);
 
         if let Some(allowed) = caller.allowed_tools.as_ref() {
@@ -1085,9 +1085,9 @@ impl ToolRuntimeExecutor {
             // Internal context for the resolved bound streaming built-in: keying on the resolved
             // tool identity (not the mutable post-hook name) keeps the per-call call id available
             // when a compliant before-execute hook renames the call. The key is still inserted only
-            // after observable events/hooks and before dispatch; the command strips it before
+            // after observable events/hooks and before dispatch; the shell strips it before
             // argument parsing.
-            if is_bound_command {
+            if is_bound_shell {
                 arguments.insert(
                     CALL_ID_ARGUMENT.to_string(),
                     Value::String(call.id.clone()),
@@ -1219,9 +1219,9 @@ impl ToolRuntimeExecutor {
         // Internal context for the resolved bound streaming built-in: keying on the resolved
         // tool identity (not the mutable post-hook name) keeps the per-call call id available
         // when a compliant before-execute hook renames the call. The key is still inserted only
-        // after observable events/hooks and before dispatch; the command strips it before
+        // after observable events/hooks and before dispatch; the shell strips it before
         // argument parsing.
-        if is_bound_command {
+        if is_bound_shell {
             arguments.insert(
                 CALL_ID_ARGUMENT.to_string(),
                 Value::String(call.id.clone()),

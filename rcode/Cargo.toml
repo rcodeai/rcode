@@ -8,7 +8,7 @@ members = [
     "extensions/*",
     "user_extensions/*",
 ]
-exclude = ["presets/*"]
+exclude = ["presets/*", "vendor/rubash"]
 
 [workspace.package]
 edition = "2021"
@@ -57,6 +57,9 @@ toml_edit = { version = "=0.22.27", default-features = false }
 # Approved safe platform-specific configuration-file observation/publication APIs.
 rustix = "=1.1.6"
 winapi-util = "=0.1.11"
+
+# Approved pinned Bash-compatible shell fork used by the managed shell worker.
+rubash = { path = "vendor/rubash" }
 notify = "7"
 
 # Observability; only rcode-observability installs a global subscriber (CTR-INV-06).

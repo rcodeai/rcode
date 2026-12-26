@@ -707,7 +707,18 @@ fn session_agent_and_turn_state_roundtrip() {
         workspace_root: PathBuf::from("/workspace/project"),
         default_timeout_ms: 30_000,
         max_output_bytes: 65_536,
-        allowed_commands: vec!["git".to_string(), "cargo".to_string()],
+        shell: ShellPolicy {
+            load_profile: false,
+            load_bashrc: true,
+            default_action: ShellAction::Deny,
+            execute_policy: vec![ShellRule {
+                kind: ShellOperationKind::External,
+                target: "/usr/bin/git".to_string(),
+                args: Some(vec!["*".to_string()]),
+                match_mode: ShellMatch::Glob,
+                action: ShellAction::Allow,
+            }],
+        },
     });
 }
 
@@ -757,12 +768,16 @@ fn workspace_policy_ancestor_roots_are_a_required_root_first_json_array() {
         workspace_root: PathBuf::from("/workspace/project"),
         default_timeout_ms: 1_000,
         max_output_bytes: 4_096,
-        allowed_commands: vec!["ls".to_string()],
+        shell: ShellPolicy::default(),
     };
 
     let encoded = serde_json::to_value(&policy).expect("WorkspacePolicy must serialize");
     assert_eq!(encoded["ancestor_roots"], json!(["/", "/workspace"]));
     assert_eq!(encoded["base_directory"], json!("/workspace/session"));
+    assert_eq!(encoded["shell"]["default_action"], json!("ask"));
+    assert_eq!(encoded["shell"]["load_profile"], json!(true));
+    assert_eq!(encoded["shell"]["load_bashrc"], json!(true));
+    assert_eq!(encoded["shell"]["execute_policy"], json!([]));
 
     let decoded: WorkspacePolicy =
         serde_json::from_value(encoded).expect("WorkspacePolicy must deserialize");
@@ -774,7 +789,7 @@ fn workspace_policy_ancestor_roots_are_a_required_root_first_json_array() {
         workspace_root: PathBuf::from("."),
         default_timeout_ms: 1_000,
         max_output_bytes: 4_096,
-        allowed_commands: Vec::new(),
+        shell: ShellPolicy::default(),
     };
     let root_json = serde_json::to_value(&root_policy).expect("root policy serializes");
     assert_eq!(root_json["ancestor_roots"], json!([]));
@@ -793,7 +808,7 @@ fn workspace_policy_ancestor_roots_are_a_required_root_first_json_array() {
         workspace_root: PathBuf::from("nested/work"),
         default_timeout_ms: 1_000,
         max_output_bytes: 4_096,
-        allowed_commands: Vec::new(),
+        shell: ShellPolicy::default(),
     };
     let dot_json = serde_json::to_value(&dot_policy).expect("dot-root policy serializes");
     assert_eq!(

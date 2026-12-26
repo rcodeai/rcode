@@ -50,7 +50,7 @@ fn origin_for(task_id: &str) -> BgTaskOrigin {
         turn_id: TurnId::new("turn-1"),
         execution_id: format!("execution-{task_id}"),
         call_id: format!("call-{task_id}"),
-        tool_name: "execute_command".to_string(),
+        tool_name: "shell".to_string(),
         is_root: true,
         parent_execution_id: None,
     }
@@ -94,7 +94,7 @@ fn snapshot(
         finished_at_ms,
         result: result.map(|(output, is_error, truncated)| ToolCallResult {
             call_id: format!("call-{task_id}"),
-            name: "execute_command".to_string(),
+            name: "shell".to_string(),
             output: output.to_string(),
             is_error,
             truncated,
@@ -331,7 +331,7 @@ async fn management_tools_are_reserved_at_init_and_registered_at_post_init() {
         &workspace,
         json!({
             "enable_builtin_fs": false,
-            "enable_builtin_command": false,
+            "shell": { "enabled": false },
             "enable_builtin_subagent_tool": false,
             "enable_custom_subagent": false
         }),

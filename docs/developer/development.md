@@ -11,6 +11,18 @@ The standalone presets remain outside the `rcode/` workspace and are built or te
 
 For component boundaries, see the [architecture guide](/developer/architecture); the [configuration overview](/configuration/) covers user-facing settings, and the [minimal template](/presets/minimal) shows the smallest standalone composition to build on.
 
+## Checkout and submodules
+
+Clone the upstream [`rcodeai/rcode`](https://github.com/rcodeai/rcode) repository with `--recurse-submodules` so `rcode/vendor/rubash` and its nested submodules are checked out:
+
+```sh
+git clone --recurse-submodules https://github.com/rcodeai/rcode.git
+```
+
+In an existing checkout, run `git submodule update --init --recursive` from the repository root. After pulling or switching revisions that change the submodule pointer, re-run it before running any Cargo command.
+
+Source archives such as GitHub zip or tarball downloads omit submodule contents; clone the repository instead.
+
 ## Workspace aliases
 
 From the repository root, `cargo rcode-<command>` aliases target the source workspace (`rcode/Cargo.toml`) and preserve Cargo options:

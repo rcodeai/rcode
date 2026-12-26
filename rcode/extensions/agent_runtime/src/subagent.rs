@@ -29,7 +29,7 @@ use rcode_protocol::{
     SubagentResultHookPayload, SubagentRoleInfo, SubagentResume, SubagentSpawnHookPayload,
     SubagentSpawner, SubagentSpec, ToolFeedback, ToolPresentationHandle, ToolPresentationHints,
     ToolPresentationStatus, ToolRegistry, TurnCompletionStatus, TurnId, TurnMetricsRecord,
-    TurnMetricsView, TurnState, WorkspacePolicy,
+    TurnMetricsView, TurnState, WorkspaceCeiling, WorkspacePolicy,
 };
 use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
@@ -669,7 +669,7 @@ impl RuntimeCore {
             allowed_tools: allowed_tools.clone(),
             max_iterations,
             timeout_ms: spec.timeout_ms,
-            workspace_policy: child_policy.clone(),
+            workspace_policy: child_policy.as_ref().map(WorkspaceCeiling::from),
         };
 
         let request = ChildRunRequest {
@@ -888,7 +888,7 @@ impl RuntimeCore {
                 Some(policy) => {
                     resume_child_workspace_policy(&policy, params.workspace_policy.as_ref())?
                 }
-                None => params.workspace_policy.clone(),
+                None => None,
             },
         };
         if params.candidates.is_empty() {
@@ -1813,7 +1813,7 @@ async fn plan_child_report_continuation(
                     )
                 }
             },
-            None => anc_loaded.params.workspace_policy.clone(),
+            None => None,
         };
         parent = AgentContextState {
             session_id: handle.session_id.clone(),
@@ -1848,7 +1848,7 @@ async fn plan_child_report_continuation(
                 return continuation_denied(&agent_id, "child workspace policy unavailable")
             }
         },
-        None => params.workspace_policy.clone(),
+        None => None,
     };
     let child_context = AgentContextState {
         session_id: handle.session_id.clone(),
@@ -2464,51 +2464,165 @@ fn intersect_tool_allowlists(
     }
 }
 
-/// Narrows the current parent workspace policy and intersects it with the recorded original
-/// child workspace ceiling (`AGT-API-05`, `PROTO-INV-02`).
-fn resume_child_workspace_policy(
+#[derive(Debug, Clone)]
+struct ResolvedPolicyBoundary {
+    resolved: PathBuf,
+    output: PathBuf,
+}
+
+fn boundary_display(normalized: PathBuf) -> PathBuf {
+    if normalized.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        normalized
+    }
+}
+
+/// Resolves one policy boundary against its own captured base for comparison, while keeping an
+/// output representation that remains valid under the current parent base.
+fn resolve_policy_boundary(
+    base: Option<&Path>,
+    output_base: Option<&Path>,
+    boundary: &Path,
+) -> CoreResult<ResolvedPolicyBoundary> {
+    let normalized = normalize_policy_path(boundary);
+    if boundary.is_absolute() {
+        return Ok(ResolvedPolicyBoundary {
+            output: boundary_display(normalized.clone()),
+            resolved: normalized,
+        });
+    }
+    let Some(base) = base else {
+        return Ok(ResolvedPolicyBoundary {
+            output: boundary_display(normalized.clone()),
+            resolved: normalized,
+        });
+    };
+    if !base.is_absolute() {
+        return Err(CoreError::Config(
+            "workspace policy ceiling cannot resolve a relative boundary against a non-absolute base"
+                .to_string(),
+        ));
+    }
+    let resolved = normalize_policy_path(&base.join(boundary));
+    let output = if output_base == Some(base) {
+        boundary_display(normalized)
+    } else {
+        resolved.clone()
+    };
+    Ok(ResolvedPolicyBoundary { resolved, output })
+}
+
+/// Lexical containment for already-resolved policy boundaries. Mixing relative legacy-cwd
+/// boundaries with absolute boundaries cannot be proven without ambient filesystem state.
+fn resolved_path_contains(parent: &Path, child: &Path) -> CoreResult<bool> {
+    if parent.is_absolute() != child.is_absolute() {
+        return Err(CoreError::Config(
+            "workspace policy ceiling intersection cannot be proven across relative and absolute boundaries"
+                .to_string(),
+        ));
+    }
+    if parent.is_absolute() {
+        return Ok(child.starts_with(parent));
+    }
+    if parent.as_os_str().is_empty() {
+        return Ok(!matches!(
+            child.components().next(),
+            Some(Component::ParentDir)
+        ));
+    }
+    Ok(child.starts_with(parent))
+}
+
+/// Rebinds a resumed child workspace policy from the current trusted parent and the persisted
+/// original ceiling as restrictions (`AGT-API-05`, `PROTO-API-06`, `PROTO-INV-02`, `CTR-INV-13`).
+///
+/// Each side resolves against its own captured base. The current parent supplies the shell
+/// policy; the persisted ceiling never carries shell state and grants no authority when the
+/// current parent has none. The result retains both boundary chains and the lower timeout and
+/// output bounds, and rejects an intersection that cannot be proven.
+pub(crate) fn resume_child_workspace_policy(
     parent: &WorkspacePolicy,
-    original: Option<&WorkspacePolicy>,
+    original: Option<&WorkspaceCeiling>,
 ) -> CoreResult<Option<WorkspacePolicy>> {
     let Some(original) = original else {
         return narrow_child_workspace_policy(parent);
     };
-    let requested = WorkspacePolicy {
-        ancestor_roots: Arc::from(Vec::<PathBuf>::new()),
-        base_directory: original.base_directory.clone(),
-        workspace_root: original.workspace_root.clone(),
-        default_timeout_ms: original.default_timeout_ms,
-        max_output_bytes: original.max_output_bytes,
-        allowed_commands: original.allowed_commands.clone(),
+    let output_base = parent.base_directory.as_deref();
+    let parent_root = resolve_policy_boundary(
+        parent.base_directory.as_deref(),
+        output_base,
+        &parent.workspace_root,
+    )?;
+    let original_root = resolve_policy_boundary(
+        original.base_directory.as_deref(),
+        output_base,
+        &original.workspace_root,
+    )?;
+    let parent_contains_original =
+        resolved_path_contains(&parent_root.resolved, &original_root.resolved)?;
+    let original_contains_parent =
+        resolved_path_contains(&original_root.resolved, &parent_root.resolved)?;
+    if !parent_contains_original && !original_contains_parent {
+        return Err(CoreError::Config(
+            "workspace policy ceiling intersection is empty or unprovable".to_string(),
+        ));
+    }
+    let effective_root = if parent_contains_original {
+        original_root.clone()
+    } else {
+        parent_root.clone()
     };
-    match parent.narrow(&requested) {
-        Ok(policy) => Ok(Some(policy)),
-        Err(error) => {
-            let current_normalized = normalize_policy_path(&parent.workspace_root);
-            let original_normalized = normalize_policy_path(&original.workspace_root);
-            if is_current_directory_root(&parent.workspace_root) {
-                let mut policy = parent.clone();
-                apply_workspace_ceiling(&mut policy, original);
-                return Ok(Some(policy));
-            }
-            if current_normalized.starts_with(&original_normalized) {
-                let mut policy = narrow_child_workspace_policy(parent)?
-                    .unwrap_or_else(|| parent.clone());
-                apply_workspace_ceiling(&mut policy, original);
-                Ok(Some(policy))
-            } else {
-                Err(error)
-            }
+
+    let mut candidates = Vec::new();
+    for ancestor in parent.ancestor_roots.iter() {
+        candidates.push(resolve_policy_boundary(
+            parent.base_directory.as_deref(),
+            output_base,
+            ancestor,
+        )?);
+    }
+    candidates.push(parent_root);
+    for ancestor in original.ancestor_roots.iter() {
+        candidates.push(resolve_policy_boundary(
+            original.base_directory.as_deref(),
+            output_base,
+            ancestor,
+        )?);
+    }
+    if original_root.resolved != effective_root.resolved {
+        candidates.push(original_root);
+    }
+
+    let mut boundaries: Vec<ResolvedPolicyBoundary> = Vec::with_capacity(candidates.len());
+    for candidate in candidates {
+        if !resolved_path_contains(&candidate.resolved, &effective_root.resolved)? {
+            return Err(CoreError::Config(
+                "workspace policy ceiling boundary does not contain the proven intersection"
+                    .to_string(),
+            ));
+        }
+        if !boundaries
+            .iter()
+            .any(|existing| existing.resolved == candidate.resolved)
+        {
+            boundaries.push(candidate);
         }
     }
-}
+    boundaries.sort_by_key(|boundary| boundary.resolved.components().count());
 
-fn apply_workspace_ceiling(policy: &mut WorkspacePolicy, ceiling: &WorkspacePolicy) {
-    policy.default_timeout_ms = policy.default_timeout_ms.min(ceiling.default_timeout_ms);
-    policy.max_output_bytes = policy.max_output_bytes.min(ceiling.max_output_bytes);
-    policy
-        .allowed_commands
-        .retain(|command| ceiling.allowed_commands.contains(command));
+    Ok(Some(WorkspacePolicy {
+        ancestor_roots: boundaries
+            .into_iter()
+            .map(|boundary| boundary.output)
+            .collect::<Vec<_>>()
+            .into(),
+        base_directory: parent.base_directory.clone(),
+        workspace_root: effective_root.output,
+        default_timeout_ms: parent.default_timeout_ms.min(original.default_timeout_ms),
+        max_output_bytes: parent.max_output_bytes.min(original.max_output_bytes),
+        shell: parent.shell.clone(),
+    }))
 }
 
 fn normalize_policy_path(path: &Path) -> PathBuf {
@@ -2551,7 +2665,7 @@ fn narrow_child_workspace_policy(
         workspace_root: parent.workspace_root.clone(),
         default_timeout_ms: parent.default_timeout_ms,
         max_output_bytes: parent.max_output_bytes,
-        allowed_commands: parent.allowed_commands.clone(),
+        shell: parent.shell.clone(),
     };
     parent.narrow(&requested).map(Some)
 }
@@ -2562,6 +2676,204 @@ fn is_current_directory_root(path: &Path) -> bool {
             .components()
             .all(|component| matches!(component, Component::CurDir))
 }
+
+#[cfg(test)]
+mod resume_workspace_policy_tests {
+    use super::*;
+    use rcode_protocol::{
+        ShellAction, ShellMatch, ShellOperationKind, ShellPolicy, ShellRule,
+    };
+
+    fn shell(command: &str) -> ShellPolicy {
+        ShellPolicy {
+            load_profile: false,
+            load_bashrc: false,
+            default_action: ShellAction::Deny,
+            execute_policy: vec![ShellRule {
+                kind: ShellOperationKind::External,
+                target: command.to_string(),
+                args: None,
+                match_mode: ShellMatch::Exact,
+                action: ShellAction::Allow,
+            }],
+        }
+    }
+
+    fn policy(
+        base: Option<&str>,
+        root: &str,
+        ancestors: &[&str],
+        default_timeout_ms: u64,
+        max_output_bytes: usize,
+        shell: ShellPolicy,
+    ) -> WorkspacePolicy {
+        WorkspacePolicy {
+            ancestor_roots: ancestors
+                .iter()
+                .map(|ancestor| PathBuf::from(*ancestor))
+                .collect::<Vec<_>>()
+                .into(),
+            base_directory: base.map(PathBuf::from),
+            workspace_root: PathBuf::from(root),
+            default_timeout_ms,
+            max_output_bytes,
+            shell,
+        }
+    }
+
+    fn ceiling(
+        base: Option<&str>,
+        root: &str,
+        ancestors: &[&str],
+        default_timeout_ms: u64,
+        max_output_bytes: usize,
+    ) -> WorkspaceCeiling {
+        WorkspaceCeiling {
+            ancestor_roots: ancestors
+                .iter()
+                .map(|ancestor| PathBuf::from(*ancestor))
+                .collect::<Vec<_>>()
+                .into(),
+            base_directory: base.map(PathBuf::from),
+            workspace_root: PathBuf::from(root),
+            default_timeout_ms,
+            max_output_bytes,
+            allowed_commands: vec!["legacy".to_string()],
+        }
+    }
+
+    #[test]
+    fn resume_keeps_original_narrow_root_when_parent_is_dot() {
+        let parent = policy(Some("/workspace"), ".", &[], 5_000, 4_096, shell("ls"));
+        let original = ceiling(
+            None,
+            "/workspace/project/narrow",
+            &["/workspace", "/workspace/project"],
+            9_000,
+            1_024,
+        );
+        let resumed = resume_child_workspace_policy(&parent, Some(&original))
+            .expect("proven intersection")
+            .expect("resumed policy");
+        assert_eq!(
+            resumed.workspace_root,
+            PathBuf::from("/workspace/project/narrow"),
+            "the original narrower root must not be lost when the current parent is `.`"
+        );
+        assert_eq!(resumed.base_directory, Some(PathBuf::from("/workspace")));
+        assert_eq!(
+            resumed.ancestor_roots.as_ref(),
+            &[PathBuf::from("."), PathBuf::from("/workspace/project")]
+        );
+        assert_eq!(resumed.default_timeout_ms, 5_000);
+        assert_eq!(resumed.max_output_bytes, 1_024);
+        assert_eq!(resumed.shell, parent.shell);
+    }
+
+    #[test]
+    fn resume_resolves_relative_roots_against_their_own_bases() {
+        let parent = policy(Some("/parent"), "project", &[], 5_000, 2_048, shell("ls"));
+        let same_base = ceiling(Some("/parent"), "project/child", &["project"], 9_000, 1_024);
+        let resumed = resume_child_workspace_policy(&parent, Some(&same_base))
+            .expect("same captured base proves containment")
+            .expect("resumed policy");
+        assert_eq!(resumed.workspace_root, PathBuf::from("project/child"));
+        assert_eq!(resumed.base_directory, Some(PathBuf::from("/parent")));
+        assert_eq!(
+            resumed.ancestor_roots.as_ref(),
+            &[PathBuf::from("project")]
+        );
+
+        let nested_base = ceiling(Some("/parent/project"), "child", &[], 9_000, 1_024);
+        let resumed = resume_child_workspace_policy(&parent, Some(&nested_base))
+            .expect("nested captured base proves containment")
+            .expect("resumed policy");
+        assert_eq!(resumed.workspace_root, PathBuf::from("/parent/project/child"));
+        assert_eq!(resumed.base_directory, Some(PathBuf::from("/parent")));
+        assert_eq!(
+            resumed.ancestor_roots.as_ref(),
+            &[PathBuf::from("project")]
+        );
+
+        let disjoint_base =
+            ceiling(Some("/original"), "project/child", &[], 9_000, 1_024);
+        assert!(matches!(
+            resume_child_workspace_policy(&parent, Some(&disjoint_base)),
+            Err(CoreError::Config(_))
+        ));
+    }
+
+    #[test]
+    fn resume_rejects_unprovable_intersections_and_invalid_bases() {
+        let absolute_parent = policy(None, "/a", &[], 5_000, 2_048, shell("ls"));
+        let disjoint = ceiling(None, "/b", &[], 9_000, 1_024);
+        assert!(matches!(
+            resume_child_workspace_policy(&absolute_parent, Some(&disjoint)),
+            Err(CoreError::Config(_))
+        ));
+
+        let mixed_ceiling = ceiling(None, "sub", &[], 9_000, 1_024);
+        assert!(matches!(
+            resume_child_workspace_policy(&absolute_parent, Some(&mixed_ceiling)),
+            Err(CoreError::Config(_))
+        ));
+
+        let relative_parent = policy(None, "project", &[], 5_000, 2_048, shell("ls"));
+        let absolute_ceiling = ceiling(None, "/abs", &[], 9_000, 1_024);
+        assert!(matches!(
+            resume_child_workspace_policy(&relative_parent, Some(&absolute_ceiling)),
+            Err(CoreError::Config(_))
+        ));
+
+        let invalid_base_parent = policy(Some("relative"), ".", &[], 5_000, 2_048, shell("ls"));
+        let valid_ceiling = ceiling(Some("/abs"), ".", &[], 9_000, 1_024);
+        assert!(matches!(
+            resume_child_workspace_policy(&invalid_base_parent, Some(&valid_ceiling)),
+            Err(CoreError::Config(_))
+        ));
+
+        let outer_bad_ceiling = ceiling(None, "/a/b", &["/outside"], 9_000, 1_024);
+        assert!(matches!(
+            resume_child_workspace_policy(&absolute_parent, Some(&outer_bad_ceiling)),
+            Err(CoreError::Config(_))
+        ));
+    }
+
+    #[test]
+    fn resume_keeps_valid_legacy_relative_dot_intersection() {
+        let parent = policy(None, ".", &[], 5_000, 2_048, shell("ls"));
+        let original = ceiling(None, "project", &[], 9_000, 1_024);
+        let resumed = resume_child_workspace_policy(&parent, Some(&original))
+            .expect("relative child stays inside legacy current directory")
+            .expect("resumed policy");
+        assert_eq!(resumed.workspace_root, PathBuf::from("project"));
+        assert_eq!(resumed.base_directory, None);
+        assert_eq!(resumed.ancestor_roots.as_ref(), &[PathBuf::from(".")]);
+        assert_eq!(resumed.shell, parent.shell);
+    }
+
+    #[test]
+    fn resume_retains_broader_boundaries_and_narrows_limits_with_parent_shell() {
+        let parent = policy(None, "/a/b", &["/a"], 7_000, 3_000, shell("ls"));
+        let original = ceiling(None, "/a", &["/"], 9_000, 2_000);
+        let resumed = resume_child_workspace_policy(&parent, Some(&original))
+            .expect("original contains current parent")
+            .expect("resumed policy");
+        assert_eq!(resumed.workspace_root, PathBuf::from("/a/b"));
+        assert_eq!(
+            resumed.ancestor_roots.as_ref(),
+            &[
+                PathBuf::from("/"),
+                PathBuf::from("/a"),
+                PathBuf::from("/a/b")
+            ]
+        );
+        assert_eq!(resumed.default_timeout_ms, 7_000);
+        assert_eq!(resumed.max_output_bytes, 2_000);
+        assert_eq!(resumed.shell, parent.shell);
+    }
+}
+
 #[cfg(test)]
 mod startup_readiness_tests {
     use super::*;

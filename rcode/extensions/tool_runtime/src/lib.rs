@@ -15,9 +15,14 @@ mod executor;
 mod executor_bgtask;
 mod output;
 mod policy;
+mod shell_bindings;
+mod shell_config;
+mod shell_worker;
 mod tools;
 
 pub use config::ToolRuntimeConfig;
+pub use shell_config::ShellConfig;
+pub use shell_worker::dispatch_shell_worker;
 
 use crate::config::system_home;
 use async_trait::async_trait;
@@ -28,10 +33,18 @@ use rcode_core::{
     QuiescePhase, Scope, ScopeFilter, TOPIC_CONFIG_RELOADED,
 };
 use rcode_protocol::{
-    keys, SubagentSpawner, Tool, ToolExecutor, ToolRegistry, ToolReservation, ToolVisibility,
+    keys, ShellApprovalBroker, SubagentSpawner, Tool, ToolExecutor, ToolRegistry, ToolReservation,
+    ToolVisibility,
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
+
+/// Owner-static configuration bindings for the separate `"tool_runtime"` and `"shell"` owners.
+#[derive(Clone)]
+struct ConfigurationOwners {
+    tool_runtime: bindings::OwnerBindings,
+    shell: shell_bindings::ShellOwnerBindings,
+}
 
 /// Registry-lifetime ownership handles and bindings for the built-in tool names.
 ///
@@ -40,8 +53,8 @@ struct BuiltinBindings {
     registry: Arc<ToolRegistry>,
     read_file: ToolReservation,
     write_file: ToolReservation,
-    execute_command: ToolReservation,
-    execute_command_tool: Arc<dyn Tool>,
+    shell: ToolReservation,
+    shell_tool: Arc<dyn Tool>,
     spawn_subagent: ToolReservation,
     spawn_custom_subagent: ToolReservation,
     resume_subagent: ToolReservation,
@@ -68,14 +81,12 @@ impl BuiltinBindings {
     fn visibility_updates(
         &self,
         configuration: &ToolRuntimeConfig,
+        shell: &ShellConfig,
     ) -> Vec<(&ToolReservation, ToolVisibility)> {
         let mut updates = Vec::with_capacity(6);
         updates.push((&self.read_file, visibility(configuration.enable_builtin_fs)));
         updates.push((&self.write_file, visibility(configuration.enable_builtin_fs)));
-        updates.push((
-            &self.execute_command,
-            visibility(configuration.enable_builtin_command),
-        ));
+        updates.push((&self.shell, visibility(shell.enabled)));
         if self.spawner_bound {
             updates.push((
                 &self.spawn_subagent,
@@ -151,7 +162,7 @@ pub struct ToolRuntimeExtension {
     max_parallel_calls: Arc<AtomicUsize>,
     bgtask_timing: Arc<BgtaskTimingSampler>,
     builtins: Mutex<Option<BuiltinBindings>>,
-    config_bindings: Mutex<Option<bindings::OwnerBindings>>,
+    config_bindings: Mutex<Option<ConfigurationOwners>>,
     resolution: Arc<ConfigResolutionContext>,
 }
 
@@ -181,7 +192,7 @@ impl ToolRuntimeExtension {
             resolution: Arc::new(ConfigResolutionContext::new(home)),
         }
     }
-    fn config_owner(&self) -> CoreResult<bindings::OwnerBindings> {
+    fn config_owners(&self) -> CoreResult<ConfigurationOwners> {
         self.config_bindings
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -235,19 +246,25 @@ impl Extension for ToolRuntimeExtension {
     async fn init(&self, scope: &Scope) -> CoreResult<()> {
         let owner = bindings::register(scope, self.resolution.as_ref())?;
         config::register_validation(scope, owner.clone())?;
+        let shell_owner = shell_bindings::register(scope, self.resolution.as_ref())?;
+        shell_bindings::register_validation(scope, shell_owner.clone())?;
         *self
             .config_bindings
             .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(owner);
+            .unwrap_or_else(PoisonError::into_inner) = Some(ConfigurationOwners {
+                tool_runtime: owner,
+                shell: shell_owner,
+            });
 
         let registry = scope
             .get_or_init_service::<ToolRegistry, _>(|| Arc::new(ToolRegistry::new()));
+        scope.register_service::<ShellApprovalBroker>(Arc::new(ShellApprovalBroker::default()))?;
 
         // Reserve every built-in name unconditionally for the registry lifetime, even when the
         // tool is disabled or the spawner turns out to be unavailable at `post_init`.
         let read_file = registry.reserve("read_file")?;
         let write_file = registry.reserve("write_file")?;
-        let execute_command = registry.reserve(tools::EXECUTE_COMMAND_TOOL_NAME)?;
+        let shell = registry.reserve("shell")?;
         let spawn_subagent = registry.reserve("spawn_subagent")?;
         let spawn_custom_subagent = registry.reserve("spawn_custom_subagent")?;
         let resume_subagent = registry.reserve("resume_subagent")?;
@@ -256,8 +273,8 @@ impl Extension for ToolRuntimeExtension {
         let bgtask_stop = registry.reserve(tools::BGTASK_STOP_TOOL_NAME)?;
         let bgtask_wait = registry.reserve(tools::BGTASK_WAIT_TOOL_NAME)?;
 
-        // Keep the exact command implementation in the executor before it is callable-bound.
-        let execute_command_tool: Arc<dyn Tool> = Arc::new(tools::ExecuteCommandTool);
+        // Keep the exact shell implementation in the executor before it is callable-bound.
+        let shell_tool: Arc<dyn Tool> = Arc::new(tools::ShellTool);
         let subagent_tools = Arc::new(executor::SubagentToolBindings::default());
         let subagent_limits = Arc::new(std::sync::RwLock::new(tools::SubagentLimits::default()));
 
@@ -265,8 +282,8 @@ impl Extension for ToolRuntimeExtension {
             registry: Arc::clone(&registry),
             read_file,
             write_file,
-            execute_command,
-            execute_command_tool: Arc::clone(&execute_command_tool),
+            shell,
+            shell_tool: Arc::clone(&shell_tool),
             spawn_subagent,
             spawn_custom_subagent,
             resume_subagent,
@@ -282,7 +299,7 @@ impl Extension for ToolRuntimeExtension {
 
         let executor: Arc<dyn ToolExecutor> = Arc::new(executor::ToolRuntimeExecutor::new(
             Arc::clone(&registry),
-            execute_command_tool,
+            shell_tool,
             subagent_tools,
             Arc::clone(&self.max_parallel_calls),
             Arc::clone(&self.bgtask_timing),
@@ -299,7 +316,7 @@ impl Extension for ToolRuntimeExtension {
     ///
     /// Spec: TOOL-API-01, TOOL-API-04, TOOL-DEC-03, TOOL-DEC-04
     async fn post_init(&self, scope: &Scope) -> CoreResult<()> {
-        let owner = self.config_owner()?;
+        let owners = self.config_owners()?;
         let mut guard = self.builtins.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(bindings) = guard.as_mut() else {
             return Err(CoreError::External {
@@ -313,7 +330,12 @@ impl Extension for ToolRuntimeExtension {
 
         // Startup validation has already evaluated this effective snapshot. Read it once for all
         // initial runtime settings and bindings; no configuration is applied during validation.
-        let configuration = config::load(&owner, scope.config())?;
+        let snapshot = scope.config();
+        let configuration = config::load(&owners.tool_runtime, Arc::clone(&snapshot))?;
+        let shell_configuration = shell_bindings::load(&owners.shell, snapshot)?;
+        shell_configuration
+            .validate()
+            .map_err(|diagnostic| CoreError::Config(diagnostic.to_string()))?;
         bindings.registry.register_reserved(
             &bindings.read_file,
             Arc::new(tools::ReadFileTool),
@@ -325,9 +347,9 @@ impl Extension for ToolRuntimeExtension {
             visibility(configuration.enable_builtin_fs),
         )?;
         bindings.registry.register_reserved(
-            &bindings.execute_command,
-            Arc::clone(&bindings.execute_command_tool),
-            visibility(configuration.enable_builtin_command),
+            &bindings.shell,
+            Arc::clone(&bindings.shell_tool),
+            visibility(shell_configuration.enabled),
         )?;
         // Management tools are ordinary visible built-ins bound unconditionally: the per-batch
         // `BgTaskOwner` is resolved from the caller scope at execution because composition does
@@ -405,7 +427,10 @@ impl Extension for ToolRuntimeExtension {
             bindings.spawner_bound = true;
         }
 
-        scope.set_local(&keys::WORKSPACE_POLICY, configuration.to_policy());
+        scope.set_local(
+            &keys::WORKSPACE_POLICY,
+            configuration.to_policy(&shell_configuration),
+        );
         self.max_parallel_calls
             .store(configuration.max_parallel_calls, Ordering::Relaxed);
         self.bgtask_timing.apply(&configuration);
@@ -439,17 +464,25 @@ impl Extension for ToolRuntimeExtension {
 
 impl ToolRuntimeExtension {
     fn apply_reload(&self, scope: &Scope) {
-        let owner = match self.config_owner() {
-            Ok(owner) => owner,
+        let owners = match self.config_owners() {
+            Ok(owners) => owners,
             Err(error) => {
                 tracing::warn!(%error, "ignoring tool_runtime reload without owner bindings");
                 return;
             }
         };
-        let configuration = match config::load(&owner, scope.config()) {
+        let snapshot = scope.config();
+        let configuration = match config::load(&owners.tool_runtime, Arc::clone(&snapshot)) {
             Ok(configuration) => configuration,
             Err(error) => {
                 tracing::warn!(%error, "ignoring unreadable tool_runtime configuration");
+                return;
+            }
+        };
+        let shell_configuration = match shell_bindings::load(&owners.shell, snapshot) {
+            Ok(configuration) => configuration,
+            Err(error) => {
+                tracing::warn!(%error, "ignoring unreadable shell configuration");
                 return;
             }
         };
@@ -457,37 +490,89 @@ impl ToolRuntimeExtension {
             tracing::warn!(%reason, "ignoring invalid tool_runtime configuration");
             return;
         }
-        // Commit the complete bound visibility group first; a failed transaction (or any
-        // reservation-only entry) leaves both policy and every built-in visibility unchanged.
+        if let Err(reason) = shell_configuration.validate() {
+            tracing::warn!(%reason, "ignoring invalid shell configuration");
+            return;
+        }
         let mut guard = self.builtins.lock().unwrap_or_else(PoisonError::into_inner);
         {
             let Some(bindings) = guard.as_mut() else {
                 tracing::warn!("ignoring tool_runtime reload before built-in names were reserved");
                 return;
             };
-            let updates = bindings.visibility_updates(&configuration);
-            let mut limits = bindings
-                .subagent_limits
-                .write()
-                .unwrap_or_else(PoisonError::into_inner);
-            if let Err(error) = bindings.registry.set_visibility_batch(&updates) {
+            if !bindings.post_initialized {
+                tracing::warn!("ignoring tool_runtime reload before built-in tools were bound");
+                return;
+            }
+            let updates = bindings.visibility_updates(&configuration, &shell_configuration);
+            // Install the new root policy before making any newly enabled built-in visible, so
+            // a call that resolves the shell under the new visibility cannot capture the old
+            // policy. The visibility transaction is still the commit point: if it fails, the
+            // previous policy is restored and limits/timing remain unchanged.
+            let commit = install_root_policy_before_visibility(
+                scope,
+                configuration.to_policy(&shell_configuration),
+                || bindings.registry.set_visibility_batch(&updates),
+            );
+            drop(updates);
+            if let Err(error) = commit {
                 tracing::warn!(%error, "failed to commit tool_runtime built-in visibility batch");
                 return;
             }
             if bindings.spawner_bound {
-                *limits = tools::SubagentLimits {
+                *bindings
+                    .subagent_limits
+                    .write()
+                    .unwrap_or_else(PoisonError::into_inner) = tools::SubagentLimits {
                     allow_builtin: configuration.enable_builtin_subagent_tool,
                     allow_custom: configuration.enable_custom_subagent,
                 };
             }
-            drop(limits);
         }
         drop(guard);
 
-        scope.set_local(&keys::WORKSPACE_POLICY, configuration.to_policy());
         self.max_parallel_calls
             .store(configuration.max_parallel_calls, Ordering::Relaxed);
         self.bgtask_timing.apply(&configuration);
+    }
+}
+
+/// Installs `policy` in the root scope, then runs the visibility commit closure.
+///
+/// The policy is installed first so a concurrent call that observes newly visible tools also
+/// observes the matching policy. If `commit_visibility` fails, the previously installed root
+/// policy is restored and its error is returned, leaving reload state unchanged.
+///
+/// Spec: TOOL-API-02, TOOL-API-04
+fn install_root_policy_before_visibility<F>(
+    scope: &Scope,
+    policy: rcode_protocol::WorkspacePolicy,
+    commit_visibility: F,
+) -> CoreResult<()>
+where
+    F: FnOnce() -> CoreResult<()>,
+{
+    let previous =
+        scope.get_local::<rcode_protocol::WorkspacePolicy>(&keys::WORKSPACE_POLICY)?;
+    scope.set_local(&keys::WORKSPACE_POLICY, policy);
+    match commit_visibility() {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            match previous {
+                Some(previous) => scope.set_local(&keys::WORKSPACE_POLICY, previous),
+                None => {
+                    if let Err(restore_error) = scope
+                        .remove_local::<rcode_protocol::WorkspacePolicy>(&keys::WORKSPACE_POLICY)
+                    {
+                        tracing::warn!(
+                            %restore_error,
+                            "failed to restore absent workspace policy after reload failure"
+                        );
+                    }
+                }
+            }
+            Err(error)
+        }
     }
 }
 
@@ -495,7 +580,9 @@ impl ToolRuntimeExtension {
 mod tests {
     use super::*;
     use rcode_core::ConfigDocument;
-    use rcode_protocol::{keys, WorkspacePolicy};
+    use rcode_protocol::{
+        keys, ShellAction, ShellMatch, ShellOperationKind, ShellPolicy, ShellRule, WorkspacePolicy,
+    };
     use serde_json::json;
 
     fn document(workspace_root: serde_json::Value) -> ConfigDocument {
@@ -508,10 +595,8 @@ mod tests {
                 "bgtask_auto_after_ms": 120_000,
                 "bgtask_wake_delay_ms": 5_000,
                 "max_output_bytes": 4_096,
-                "allowed_commands": [],
                 "max_parallel_calls": 4,
                 "enable_builtin_fs": true,
-                "enable_builtin_command": true,
                 "enable_builtin_subagent_tool": true,
             }),
         );
@@ -528,8 +613,11 @@ mod tests {
             .require_service::<ToolRegistry>()
             .expect("registry service");
         assert!(registry.is_reserved("read_file"));
+        assert!(registry.is_reserved("shell"));
         assert!(!registry.is_registered("read_file"));
+        assert!(!registry.is_registered("shell"));
         assert!(scope.service::<dyn ToolExecutor>().is_some());
+        assert!(scope.service::<ShellApprovalBroker>().is_some());
         assert!(scope
             .get_local::<WorkspacePolicy>(&keys::WORKSPACE_POLICY)
             .expect("policy state")
@@ -577,6 +665,224 @@ mod tests {
             std::path::PathBuf::from("/home/user/project")
         );
         assert!(registry.is_registered("read_file"));
+        assert!(registry.is_registered("shell"));
+        assert_eq!(
+            scope
+                .get_local::<WorkspacePolicy>(&keys::WORKSPACE_POLICY)
+                .expect("policy state")
+                .expect("policy installed")
+                .shell,
+            ShellPolicy::default()
+        );
+    }
+
+    #[tokio::test]
+    async fn shell_section_controls_visibility_and_the_root_shell_policy() {
+        let mut document = document(json!("."));
+        document.insert(
+            "shell".to_string(),
+            json!({
+                "enabled": false,
+                "load_profile": false,
+                "default_action": "deny",
+                "execute_policy": [
+                    {
+                        "kind": "external",
+                        "target": "/bin/echo",
+                        "args": ["hi"],
+                        "action": "allow"
+                    }
+                ]
+            }),
+        );
+        let scope = Scope::new_root(document);
+        let extension = ToolRuntimeExtension::with_home(None);
+        extension.init(&scope).await.expect("init installs stable services");
+        let registry = scope
+            .require_service::<ToolRegistry>()
+            .expect("registry service");
+        assert!(registry.is_reserved("shell"));
+        assert!(!registry.is_registered("shell"));
+
+        extension
+            .post_init(&scope)
+            .await
+            .expect("shell configuration activates");
+        assert!(registry.is_registered("shell"));
+        assert!(registry.get("shell").is_none());
+        let policy = scope
+            .get_local::<WorkspacePolicy>(&keys::WORKSPACE_POLICY)
+            .expect("policy state")
+            .expect("policy installed");
+        assert_eq!(
+            policy.shell,
+            ShellPolicy {
+                load_profile: false,
+                load_bashrc: true,
+                default_action: ShellAction::Deny,
+                execute_policy: vec![ShellRule {
+                    kind: ShellOperationKind::External,
+                    target: "/bin/echo".to_string(),
+                    args: Some(vec!["hi".to_string()]),
+                    match_mode: ShellMatch::Exact,
+                    action: ShellAction::Allow,
+                }],
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn committed_shell_reload_updates_policy_and_visibility_atomically() {
+        let (scope, authority) = Scope::new_root_with_config_source(document(json!(".")));
+        let extension = ToolRuntimeExtension::with_home(None);
+        extension.init(&scope).await.expect("init installs stable services");
+        scope
+            .config_store()
+            .freeze_startup()
+            .expect("freeze startup configuration");
+        extension
+            .post_init(&scope)
+            .await
+            .expect("startup configuration applies");
+        let registry = scope
+            .require_service::<ToolRegistry>()
+            .expect("registry service");
+
+        let mut reloaded = document(json!("."));
+        reloaded.insert(
+            "shell".to_string(),
+            json!({ "enabled": false, "default_action": "allow" }),
+        );
+        let outcome = authority
+            .propose_reload(&scope, reloaded)
+            .await
+            .expect("valid shell reload commits");
+        assert_eq!(outcome.status, rcode_core::ConfigReloadStatus::Applied);
+        extension.apply_reload(&scope);
+        assert!(registry.get("shell").is_none());
+        let policy = scope
+            .get_local::<WorkspacePolicy>(&keys::WORKSPACE_POLICY)
+            .expect("policy state")
+            .expect("policy installed");
+        assert_eq!(policy.shell.default_action, ShellAction::Allow);
+
+        let mut invalid = document(json!("."));
+        invalid.insert(
+            "shell".to_string(),
+            json!({ "enabled": true, "backend": "native" }),
+        );
+        assert!(authority.propose_reload(&scope, invalid).await.is_err());
+        extension.apply_reload(&scope);
+        assert!(registry.get("shell").is_none());
+        let unchanged = scope
+            .get_local::<WorkspacePolicy>(&keys::WORKSPACE_POLICY)
+            .expect("policy state")
+            .expect("policy installed");
+        assert_eq!(unchanged.shell, policy.shell);
+
+        let mut enabled = document(json!("."));
+        enabled.insert(
+            "shell".to_string(),
+            json!({ "enabled": true, "default_action": "deny" }),
+        );
+        let outcome = authority
+            .propose_reload(&scope, enabled)
+            .await
+            .expect("valid shell enablement commits");
+        assert_eq!(outcome.status, rcode_core::ConfigReloadStatus::Applied);
+        extension.apply_reload(&scope);
+        assert!(registry.get("shell").is_some());
+        let enabled_policy = scope
+            .get_local::<WorkspacePolicy>(&keys::WORKSPACE_POLICY)
+            .expect("policy state")
+            .expect("policy installed");
+        assert_eq!(enabled_policy.shell.default_action, ShellAction::Deny);
+    }
+
+    #[test]
+    fn reload_commits_policy_before_visibility_and_keeps_captured_policies_unchanged() {
+        let scope = Scope::new_root(document(json!(".")));
+        let mut old_policy = ToolRuntimeConfig::default().to_policy(&ShellConfig::default());
+        old_policy.shell.default_action = ShellAction::Allow;
+        let captured = old_policy.clone();
+        scope.set_local(&keys::WORKSPACE_POLICY, old_policy);
+        let mut new_policy = ToolRuntimeConfig::default().to_policy(&ShellConfig::default());
+        new_policy.shell.default_action = ShellAction::Deny;
+
+        let observed_at_commit = Mutex::new(None);
+        install_root_policy_before_visibility(&scope, new_policy, || {
+            *observed_at_commit.lock().unwrap() = Some(
+                scope
+                    .get_local::<WorkspacePolicy>(&keys::WORKSPACE_POLICY)
+                    .expect("policy state")
+                    .expect("policy installed")
+                    .shell
+                    .default_action,
+            );
+            Ok(())
+        })
+        .expect("visibility commit succeeds");
+
+        assert_eq!(
+            *observed_at_commit.lock().unwrap(),
+            Some(ShellAction::Deny),
+            "visibility must become visible only after the matching policy is installed"
+        );
+        assert_eq!(
+            scope
+                .get_local::<WorkspacePolicy>(&keys::WORKSPACE_POLICY)
+                .expect("policy state")
+                .expect("policy installed")
+                .shell
+                .default_action,
+            ShellAction::Deny
+        );
+        assert_eq!(
+            captured.shell.default_action,
+            ShellAction::Allow,
+            "an already captured policy must remain unchanged"
+        );
+    }
+
+    #[test]
+    fn failed_visibility_commit_restores_previous_policy_atomically() {
+        let scope = Scope::new_root(document(json!(".")));
+        let mut old_policy = ToolRuntimeConfig::default().to_policy(&ShellConfig::default());
+        old_policy.shell.default_action = ShellAction::Allow;
+        scope.set_local(&keys::WORKSPACE_POLICY, old_policy.clone());
+        let mut new_policy = ToolRuntimeConfig::default().to_policy(&ShellConfig::default());
+        new_policy.shell.default_action = ShellAction::Deny;
+
+        let error = install_root_policy_before_visibility(&scope, new_policy, || {
+            Err(CoreError::External {
+                extension: "test".to_string(),
+                message: "visibility commit failed".to_string(),
+            })
+        })
+        .expect_err("failed commit propagates its error");
+        assert!(error.to_string().contains("visibility commit failed"));
+        assert_eq!(
+            scope
+                .get_local::<WorkspacePolicy>(&keys::WORKSPACE_POLICY)
+                .expect("policy state")
+                .expect("policy installed"),
+            old_policy
+        );
+
+        let fresh = Scope::new_root(document(json!(".")));
+        let mut candidate = ToolRuntimeConfig::default().to_policy(&ShellConfig::default());
+        candidate.shell.default_action = ShellAction::Deny;
+        assert!(install_root_policy_before_visibility(&fresh, candidate, || {
+            Err(CoreError::External {
+                extension: "test".to_string(),
+                message: "visibility commit failed".to_string(),
+            })
+        })
+        .is_err());
+        assert!(fresh
+            .get_local::<WorkspacePolicy>(&keys::WORKSPACE_POLICY)
+            .expect("policy state")
+            .is_none());
     }
 
     #[tokio::test]

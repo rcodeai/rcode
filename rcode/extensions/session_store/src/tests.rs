@@ -44,7 +44,8 @@ use rcode_protocol::{
     StoreDeleteOutcome, StoreModelPatchOutcome, ThinkingDisplay, TokenMeasurements, ToolCallRequest,
     ToolCallResult, TurnCancelOutcome, TurnCompletionStatus, TurnCompletedEvent,
     TurnDisplayAnchor, TurnDisplayAnchorKind, TurnId, TurnInterval, TurnMetricsRecord,
-    TurnMetricsSummary, TurnMetricsTotals, TurnStreamOutputMetrics, AGENT_RECOVERY_VERSION,
+    TurnMetricsSummary, TurnMetricsTotals, TurnStreamOutputMetrics, WorkspaceCeiling,
+    AGENT_RECOVERY_VERSION,
     PROVIDER_CONTINUATION_KEY, THINKING_DISPLAY_KEY, TOOL_PRESENTATION_KEY,
     TOOL_RESULT_IS_ERROR_KEY, TOOL_RESULT_OUTCOME_KEY, TOOL_RESULT_OUTCOME_UNKNOWN,
 };
@@ -8948,6 +8949,85 @@ async fn jsonl_recovery_records_are_atomic_validated_and_survive_reopen() {
         "deletion removes recovery records with the session"
     );
     recreated.release().await.expect("release recreated lease");
+}
+
+#[tokio::test]
+async fn jsonl_legacy_recovery_workspace_ceiling_loads_without_rewriting_sidecar() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let harness = setup(jsonl_config(temp.path())).await;
+    let session = SessionId::new("jsonl-legacy-ceiling-session");
+    harness
+        .store
+        .create_session(rich_meta(&session, 100))
+        .await
+        .expect("create legacy ceiling session");
+    let agent = AgentId::new("jsonl-legacy-ceiling-agent");
+    let recovery_path = temp
+        .path()
+        .join("sessions")
+        .join(&session.0)
+        .join("agents")
+        .join(format!("{}.recovery.json", agent.0));
+    std::fs::create_dir_all(recovery_path.parent().expect("agents directory"))
+        .expect("create agents directory");
+    let mut legacy_record = sample_recovery(&session, &agent, false);
+    legacy_record.ceiling.workspace_policy = Some(WorkspaceCeiling {
+        ancestor_roots: Arc::from(vec![PathBuf::from("/"), PathBuf::from("/workspace")]),
+        base_directory: Some(PathBuf::from("/workspace/session")),
+        workspace_root: PathBuf::from("/workspace/project"),
+        default_timeout_ms: 30_000,
+        max_output_bytes: 65_536,
+        allowed_commands: vec!["git".to_string(), "cargo".to_string()],
+    });
+    let legacy_json = serde_json::to_value(&legacy_record).expect("serialize legacy record");
+    let workspace_policy = &legacy_json["ceiling"]["workspace_policy"];
+    assert_eq!(
+        workspace_policy["allowed_commands"],
+        json!(["git", "cargo"]),
+        "legacy allowlist evidence is preserved"
+    );
+    assert!(
+        workspace_policy.get("shell").is_none(),
+        "persisted workspace ceilings carry no live shell state"
+    );
+
+    let lease = harness
+        .store
+        .lease_session(&session)
+        .await
+        .expect("legacy ceiling lease");
+    let typed_bytes = serde_json::to_vec(&json!({
+        "durability": "verified",
+        "recovery": legacy_json,
+    }))
+    .expect("encode typed legacy sidecar");
+    std::fs::write(&recovery_path, &typed_bytes).expect("write typed legacy sidecar");
+    let loaded = lease
+        .load_agent_recovery(&agent)
+        .await
+        .expect("load typed legacy sidecar")
+        .expect("legacy record exists");
+    assert_eq!(loaded.ceiling, legacy_record.ceiling);
+    assert_eq!(
+        std::fs::read(&recovery_path).expect("read typed legacy sidecar"),
+        typed_bytes,
+        "reading a legacy sidecar must not rewrite the persisted bytes"
+    );
+
+    let raw_bytes = serde_json::to_vec(&legacy_json).expect("encode raw legacy sidecar");
+    std::fs::write(&recovery_path, &raw_bytes).expect("write raw legacy sidecar");
+    let loaded = lease
+        .load_agent_recovery(&agent)
+        .await
+        .expect("load raw legacy sidecar")
+        .expect("legacy raw record exists");
+    assert_eq!(loaded.ceiling, legacy_record.ceiling);
+    assert_eq!(
+        std::fs::read(&recovery_path).expect("read raw legacy sidecar"),
+        raw_bytes,
+        "reading a raw legacy sidecar must not rewrite the persisted bytes"
+    );
+    lease.release().await.expect("release legacy ceiling lease");
 }
 
 #[tokio::test]

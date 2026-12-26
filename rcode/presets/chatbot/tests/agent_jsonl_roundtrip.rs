@@ -98,13 +98,15 @@ fn turn_replay_config(data_dir: &Path) -> ConfigDocument {
             "workspace_root": data_dir.to_string_lossy().to_string(),
             "default_timeout_ms": 5_000,
             "max_output_bytes": 1_024,
-            "allowed_commands": [],
             "max_parallel_calls": 1,
             "enable_builtin_fs": false,
-            "enable_builtin_command": false,
             "enable_builtin_subagent_tool": true,
             "enable_custom_subagent": false
         }),
+    );
+    config.insert(
+        "shell".to_string(),
+        serde_json::json!({ "enabled": false }),
     );
     config
 }
@@ -1620,13 +1622,15 @@ fn child_resume_config(data_dir: &Path) -> ConfigDocument {
             "workspace_root": data_dir.to_string_lossy().to_string(),
             "default_timeout_ms": 5_000,
             "max_output_bytes": 4_096,
-            "allowed_commands": [],
             "max_parallel_calls": 1,
             "enable_builtin_fs": false,
-            "enable_builtin_command": false,
             "enable_builtin_subagent_tool": true,
             "enable_custom_subagent": false
         }),
+    );
+    config.insert(
+        "shell".to_string(),
+        serde_json::json!({ "enabled": false }),
     );
     config
 }

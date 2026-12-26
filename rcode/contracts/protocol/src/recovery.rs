@@ -7,7 +7,7 @@
 use crate::{
     AgentId, AgentMailboxMessage, ArtifactEntry, ArtifactStore, ContextMode,
     DialogMessage, ModelSpec, SessionId, TurnCompletionStatus, TurnDisplayAnchor,
-    TurnDisplayAnchorKind, TurnId, WorkspacePolicy,
+    TurnDisplayAnchorKind, TurnId, WorkspaceCeiling,
 };
 use rcode_core::{CoreError, CoreResult};
 use serde::{Deserialize, Serialize};
@@ -181,9 +181,10 @@ pub struct AgentRecoveryCeiling {
     /// Effective per-execution timeout, when configured.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
-    /// Effective original workspace policy ceiling, when present.
+    /// Persisted original workspace policy ceiling, when present; distinct from live
+    /// `WorkspacePolicy` (`PROTO-API-06`, `CTR-INV-13`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub workspace_policy: Option<WorkspacePolicy>,
+    pub workspace_policy: Option<WorkspaceCeiling>,
 }
 
 /// Per-agent inbox capacity and undrained contents.

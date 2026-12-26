@@ -1,13 +1,13 @@
-//! `execute_command`: deny-by-default allowlist, direct argv execution, timeout/cancellation
-//! kill, a bounded combined stdout/stderr capture, and error results for nonzero exits.
+//! Managed shell execution with bounded incremental output and cancellation.
 //!
 //! Spec: TOOL-API-04, TOOL-ACC-04, TOOL-EXC-03
 
 use crate::events::{self, Identity};
 use crate::policy;
+use crate::shell_worker::{self, ManagedChild};
 use crate::tools::{
     fenced_literal_markdown, optional_string_argument, parameter, raw_schema_from_parameters,
-    string_argument, string_array_argument,
+    string_argument,
 };
 use async_trait::async_trait;
 use futures_util::future::{self, Either};
@@ -22,46 +22,36 @@ use serde_json::{Map, Value};
 use std::io::ErrorKind;
 use std::num::NonZeroU16;
 use std::path::Path;
-use std::process::{ExitStatus, Stdio};
+use std::process::ExitStatus;
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
-use tokio::process::{Child, Command};
 
-/// Reserved built-in name shared by registration, execution dispatch, and detection.
-pub(crate) const EXECUTE_COMMAND_TOOL_NAME: &str = "execute_command";
-const COMMAND_PREVIEW_TITLE: &str = "Execute command";
-const COMMAND_DISPLAY_ID: &str = "rcode.execute_command";
+const SHELL_TOOL_NAME: &str = "shell";
+const COMMAND_PREVIEW_TITLE: &str = "Shell";
+const COMMAND_DISPLAY_ID: &str = "rcode.shell";
 const COMMAND_PREVIEW_MAX_LINES: u16 = 8;
-const PROGRAM_ARGUMENT: &str = "program";
-const ARGS_ARGUMENT: &str = "args";
+const COMMAND_ARGUMENT: &str = "command";
 const CWD_ARGUMENT: &str = "cwd";
 
 /// Internal out-of-band key carrying the request id into the streaming capture loop; inserted
 /// after argument validation and never exposed to the model or hooks.
 pub(crate) const CALL_ID_ARGUMENT: &str = "__rcode_call_id";
 
-/// Executes one allowlisted binary directly via argv, never through a shell.
+/// Executes Bash-compatible input in an isolated managed shell worker.
 ///
 /// Spec: TOOL-API-04, TOOL-ACC-04, TOOL-EXC-03
-pub(crate) struct ExecuteCommandTool;
+pub(crate) struct ShellTool;
 
 #[async_trait]
-impl Tool for ExecuteCommandTool {
+impl Tool for ShellTool {
     fn definition(&self) -> ToolDefinition {
         let parameters = vec![
             parameter(
-                PROGRAM_ARGUMENT,
-                "Executable name or path; must appear verbatim in allowed_commands",
+                COMMAND_ARGUMENT,
+                "Bash-compatible shell commands to execute",
                 ParamType::String,
                 true,
                 None,
-            ),
-            parameter(
-                ARGS_ARGUMENT,
-                "Arguments passed directly as argv, without shell interpretation",
-                ParamType::Array,
-                false,
-                Some(Value::Array(Vec::new())),
             ),
             parameter(
                 CWD_ARGUMENT,
@@ -72,9 +62,8 @@ impl Tool for ExecuteCommandTool {
             ),
         ];
         ToolDefinition {
-            name: EXECUTE_COMMAND_TOOL_NAME.to_string(),
-            description: "Run one allowlisted executable with an argv array inside the workspace"
-                .to_string(),
+            name: SHELL_TOOL_NAME.to_string(),
+            description: "Run Bash-compatible commands in a managed shell; operations may require approval".to_string(),
             raw_json_schema: Some(raw_schema_from_parameters(&parameters)),
             parameters,
         }
@@ -136,7 +125,7 @@ impl Tool for ExecuteCommandTool {
     }
 }
 
-impl ExecuteCommandTool {
+impl ShellTool {
     async fn execute_with_presentation(
         &self,
         scope: &Scope,
@@ -147,20 +136,9 @@ impl ExecuteCommandTool {
         let call_id = arguments
             .remove(CALL_ID_ARGUMENT)
             .and_then(|value| value.as_str().map(str::to_owned));
-        let program = string_argument(&arguments, PROGRAM_ARGUMENT)?;
-        let argv = string_array_argument(&arguments, ARGS_ARGUMENT)?;
+        let command = string_argument(&arguments, COMMAND_ARGUMENT)?;
         let requested_cwd = optional_string_argument(&arguments, CWD_ARGUMENT)?;
         let boundaries = policy::resolve_boundaries(workspace_policy).await?;
-
-        if !workspace_policy
-            .allowed_commands
-            .iter()
-            .any(|allowed| allowed == program)
-        {
-            return Err(policy::tool_error(format!(
-                "command '{program}' is not allowed by the workspace policy"
-            )));
-        }
 
         let working_directory = match requested_cwd {
             Some(path) => {
@@ -168,15 +146,15 @@ impl ExecuteCommandTool {
                 let canonical = tokio::fs::canonicalize(&target)
                     .await
                     .map_err(|error| {
-                        policy::io_error("resolve command working directory", &target, error)
+                        policy::io_error("resolve shell working directory", &target, error)
                     })?;
-                policy::ensure_within(&boundaries, &canonical, "execute command")?;
+                policy::ensure_within(&boundaries, &canonical, "execute shell")?;
                 let metadata = tokio::fs::metadata(&canonical).await.map_err(|error| {
-                    policy::io_error("inspect command working directory", &canonical, error)
+                    policy::io_error("inspect shell working directory", &canonical, error)
                 })?;
                 if !metadata.is_dir() {
                     return Err(policy::tool_error(format!(
-                        "command working directory '{}' is not a directory",
+                        "shell working directory '{}' is not a directory",
                         canonical.display()
                     )));
                 }
@@ -185,71 +163,56 @@ impl ExecuteCommandTool {
             None => boundaries.workspace_root.clone(),
         };
 
-        // Direct argv execution: no `sh -c` / `cmd /C` interpolation (TOOL-EXC-03).
-        let mut command = Command::new(program);
-        command
-            .args(&argv)
-            .current_dir(&working_directory)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        let mut child = command
-            .spawn()
-            .map_err(|error| policy::io_error("spawn command", Path::new(program), error))?;
-
-        let cap = workspace_policy.max_output_bytes;
-        let timeout_ms = workspace_policy.default_timeout_ms;
-        // Chunk events are observational; the batch executor guarantees both inherited identity
-        // states. If this tool is invoked directly without them, only chunk publication is
-        // suppressed.
+        // Chunk publication requires the executor's inherited identity; direct calls may omit it.
         let identity = Identity::from_scope(scope).ok();
-        let outcome = {
-            let capture = capture_output(
+        let execution = async {
+            let mut child = shell_worker::spawn(
+                scope,
+                workspace_policy,
+                call_id.as_deref().unwrap_or(""),
+                command,
+                &working_directory,
+            )
+            .await?;
+            let captured = capture_output(
                 &mut child,
-                cap,
+                workspace_policy.max_output_bytes,
                 scope,
                 identity.as_ref(),
                 call_id.as_deref(),
                 presentation.as_ref(),
-            );
-            let timed = tokio::time::timeout(Duration::from_millis(timeout_ms), capture);
-            pin_mut!(timed);
-            let cancelled = scope.cancellation().cancelled();
-            pin_mut!(cancelled);
-            match future::select(cancelled, timed).await {
-                Either::Left(_) => Err(CoreError::Cancelled),
-                Either::Right((Ok(Ok((text, status))), _)) => Ok((text, status)),
-                Either::Right((Ok(Err(error)), _)) => Err(policy::io_error(
-                    "capture command output",
-                    Path::new(program),
-                    error,
-                )),
-                Either::Right((Err(_elapsed), _)) => Err(CoreError::Timeout {
-                    operation: format!("command '{program}'"),
-                    timeout_ms,
-                }),
+            )
+            .await;
+            if let Some(denial) = child.denial() {
+                return Err(policy::tool_error(denial));
+            }
+            let (text, status) = captured
+                .map_err(|error| policy::tool_error(format!("capture shell output: {error}")))?;
+            if status.success() {
+                Ok(text)
+            } else {
+                Err(policy::tool_error(format!("{status}\n{text}")))
             }
         };
 
-        if outcome.is_err() {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-        }
-        let (text, status) = outcome?;
-        if status.success() {
-            Ok(text)
-        } else {
-            // TOOL-API-04 / TOOL-ACC-04: nonzero exits are tool errors whose output keeps both
-            // the exit status and the captured stdout/stderr for the executor's bounded error
-            // result.
-            Err(policy::tool_error(format!("{status}\n{text}")))
+        let timeout_ms = workspace_policy.default_timeout_ms;
+        let timed = tokio::time::timeout(Duration::from_millis(timeout_ms), execution);
+        pin_mut!(timed);
+        let cancelled = scope.cancellation().cancelled();
+        pin_mut!(cancelled);
+        match future::select(cancelled, timed).await {
+            Either::Left(_) => Err(CoreError::Cancelled),
+            Either::Right((Ok(result), _)) => result,
+            Either::Right((Err(_), _)) => Err(CoreError::Timeout {
+                operation: "shell".to_string(),
+                timeout_ms,
+            }),
         }
     }
 }
 
 async fn capture_output<'a>(
-    child: &mut Child,
+    child: &mut ManagedChild,
     cap: usize,
     scope: &'a Scope,
     identity: Option<&'a Identity>,
@@ -257,10 +220,10 @@ async fn capture_output<'a>(
     presentation: Option<&'a ToolPresentationHandle>,
 ) -> std::io::Result<(String, ExitStatus)> {
     let mut stdout = child.stdout.take().ok_or_else(|| {
-        std::io::Error::new(ErrorKind::Other, "command stdout pipe is unavailable")
+        std::io::Error::new(ErrorKind::Other, "shell stdout pipe is unavailable")
     })?;
     let mut stderr = child.stderr.take().ok_or_else(|| {
-        std::io::Error::new(ErrorKind::Other, "command stderr pipe is unavailable")
+        std::io::Error::new(ErrorKind::Other, "shell stderr pipe is unavailable")
     })?;
 
     let mut collected = Vec::with_capacity(cap.saturating_add(1));
@@ -280,71 +243,45 @@ async fn capture_output<'a>(
         None
     };
 
-    while stdout_open || stderr_open {
-        if stdout_open && stderr_open {
-            let (read, from_stdout) = {
-                let stdout_read = stdout.read(&mut stdout_buffer);
-                pin_mut!(stdout_read);
-                let stderr_read = stderr.read(&mut stderr_buffer);
-                pin_mut!(stderr_read);
-                match future::select(stdout_read, stderr_read).await {
-                    Either::Left((read, _)) => (read, true),
-                    Either::Right((read, _)) => (read, false),
+    let mut status = None;
+    let mut drain_deadline = tokio::time::Instant::now();
+    loop {
+        if status.is_some() && (!stdout_open && !stderr_open
+            || collected.len() >= cap.saturating_add(1))
+        {
+            break;
+        }
+        tokio::select! {
+            result = child.wait(), if status.is_none() => {
+                status = Some(result?);
+                // The worker supervisor has already terminated its process tree. A process
+                // outside that tree may still hold a pipe, so post-exit draining is bounded.
+                if child.denial().is_some() {
+                    return Ok((decode_output(collected), status.expect("status recorded")));
                 }
-            };
-            if from_stdout {
-                stdout_open = absorb(
-                    read,
-                    &stdout_buffer,
-                    &mut collected,
-                    cap,
-                    &mut emitter,
-                    Stream::Stdout,
-                )
-                .await?;
-            } else {
-                stderr_open = absorb(
-                    read,
-                    &stderr_buffer,
-                    &mut collected,
-                    cap,
-                    &mut emitter,
-                    Stream::Stderr,
-                )
-                .await?;
+                drain_deadline = tokio::time::Instant::now() + Duration::from_millis(250);
             }
-        } else if stdout_open {
-            stdout_open = absorb(
-                stdout.read(&mut stdout_buffer).await,
-                &stdout_buffer,
-                &mut collected,
-                cap,
-                &mut emitter,
-                Stream::Stdout,
-            )
-            .await?;
-        } else {
-            stderr_open = absorb(
-                stderr.read(&mut stderr_buffer).await,
-                &stderr_buffer,
-                &mut collected,
-                cap,
-                &mut emitter,
-                Stream::Stderr,
-            )
-            .await?;
+            read = stdout.read(&mut stdout_buffer), if stdout_open => {
+                stdout_open = absorb(
+                    read, &stdout_buffer, &mut collected, cap, &mut emitter, Stream::Stdout,
+                ).await?;
+            }
+            read = stderr.read(&mut stderr_buffer), if stderr_open => {
+                stderr_open = absorb(
+                    read, &stderr_buffer, &mut collected, cap, &mut emitter, Stream::Stderr,
+                ).await?;
+            }
+            _ = tokio::time::sleep_until(drain_deadline), if status.is_some() => break,
         }
     }
 
     if let Some(emitter) = emitter.as_mut() {
         emitter
-            .finish(collected.len() >= cap.saturating_add(1))
+            .finish(stdout_open || stderr_open || collected.len() >= cap.saturating_add(1))
             .await;
     }
 
-    // Reap the child and retain the status so the caller can classify nonzero exits.
-    let status = child.wait().await?;
-    Ok((decode_output(collected), status))
+    Ok((decode_output(collected), status.expect("worker wait completed")))
 }
 
 /// Appends up to the capture budget while still draining the pipe, feeding newly captured bytes

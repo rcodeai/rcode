@@ -1814,7 +1814,7 @@ async fn resume_subagent_timeout_returns_ordinary_uncertain_error_result() {
     let workspace = temp.path().join("workspace");
     let caller = caller_with_policy(
         &root,
-        policy(Vec::new(), workspace, 50, 4_096, Vec::new()),
+        policy(Vec::new(), workspace, 50, 4_096),
     );
     let mut completed = caller
         .event_bus()

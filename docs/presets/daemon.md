@@ -180,6 +180,10 @@ Read methods return their listed result shape directly. Business actions return 
 | `command.list` | None; use `{}` or omit `params`. | Shared `CommandSpec` descriptors from the registry for every accepted stream, or `[]` if no registry is registered. Frontend-local commands are omitted. Descriptors carry the grammar and optional argument `syntax_label` fields, never a `usage` field. |
 | `command.complete` | Required `input`; optional `cursor` (UTF-8 byte offset, default input byte length) and `session_id`. | `CompletionResult` or `null`, using the same registry view as listing and execution.<br>For `/config`, completion offers only verified static path metadata plus owner-approved `set` syntax hints (booleans, quotes, quoted enum choices, and array brackets/elements), never actual configured values or dynamically enumerated collection members; a candidate may carry `cursor_offset` to place the cursor inside its insertion.<br>`/model` uses the shared staged provider/model/level projection and cached catalog, without provider I/O.<br>Completion labels and hints use compact grammar-generated syntax with descriptor descriptions and no ANSI styling. |
 | `command.execute` | Required `input`; optional `session_id`. | `Query` returns raw `CommandOutput`; `Action` returns `OperationResult<CommandOutput>`. Caller-bound `/config` reads and previews return raw output; an admitted mutation or `/config reload` returns an operation result with the exact Loader-issued ID. Confirmation is ordinary command input and uses no client-supplied proof. |
+| `shell.approval.subscribe` | Required `session_id` (string) for a live session. | `{}` acknowledgement. The calling connection becomes the sole approval owner for that session. |
+| `shell.approval.list` | Required `session_id` (string). | `ShellApprovalRequest[]` in arrival order for the owning connection; each has `request_id`, `session_id`, `agent_id`, `turn_id`, `call_id`, `kind`, `target`, `args`, and `cwd`. |
+| `shell.approval.respond` | `request_id` (string), `allow` (boolean), and optional nonblank `what_to_do_instead` (string, only with `allow: false`). | `{}` acknowledgement. Unknown, stale, and foreign responses fail without changing pending state. |
+| `shell.approval.unsubscribe` | Required `session_id` (string). | `{}` acknowledgement. Closes ownership and denies pending requests for that session. |
 | `events.subscribe` | Strict event selector described below. | `{ scope, events, source_id? }` acknowledgement after installation; `source_id` is included only when a global selector requests `operation.message`, and identifies this connection. |
 | `events.unsubscribe` | Same strict selector as `events.subscribe`. | `{ scope, events }` acknowledgement after removing the selected routes. |
 
@@ -221,6 +225,32 @@ Child conversations are not resumed by a daemon RPC; a turn can continue one wit
 
 `turn.cancel` returns only whether cancellation was accepted; the original submit resolves to its own terminal result.
 
+### Shell approvals
+
+The `shell` tool asks for approval when `[shell]` policy chooses `ask`. A daemon connection must subscribe to a live session before it can receive or answer those requests. Subscriptions use reliable RPC replies, not events or command confirmations, so approval remains serviceable while a turn is pending, including background and child work.
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"shell.approval.subscribe","params":{"session_id":"sess-1"}}
+{"jsonrpc":"2.0","id":2,"method":"shell.approval.list","params":{"session_id":"sess-1"}}
+```
+
+`shell.approval.list` returns pending requests owned by that connection. Each request identifies the session, agent, turn, call, operation kind, expanded target, arguments, and working directory:
+
+```json
+[{"request_id":"req-1","session_id":"sess-1","agent_id":"agent-1","turn_id":"turn-123e4567-e89b-42d3-a456-426614174000","call_id":"call-1","kind":"external","target":"/usr/bin/git","args":["push"],"cwd":"/repo"}]
+```
+
+Answer one pending request with `allow: true` or `allow: false`. Include `what_to_do_instead` only with a denial:
+
+```json
+{"jsonrpc":"2.0","id":3,"method":"shell.approval.respond","params":{"request_id":"req-1","allow":false,"what_to_do_instead":"Use a dry run first"}}
+```
+
+`allow: true` grants only that one operation. Unknown, stale, duplicate, or foreign responses are rejected; another connection cannot answer for the owner. Clients must display request fields as inert data and ask the user for an explicit allow-once or deny decision.
+
+A denial with feedback becomes a canonical `shell` tool error labelled `User denied. What to do instead:` with the supplied text. The same result feeds background reports; the feedback is never executed, separately injected, or sent to the worker.
+
+Unsubscribing or disconnecting cancels ownership and denies that session's pending requests. A missing owner, closed session, or delivery failure fails closed as denial. Approvals are not conversation messages, model input, or generic output. See [daemon frontend configuration](/configuration/frontend-daemon#shell-approvals) for the parameter rules.
 
 #### Model catalog methods
 
@@ -291,9 +321,9 @@ The view returns a display-only `SubagentView` as a direct read result (not an `
         "turn_id": "turn-123e4567-e89b-42d3-a456-426614174000",
         "execution_id": "tool:5:rec-1:0:0",
         "call_id": "call-1",
-        "name": "execute_command",
-        "title": "Execute command",
-        "summary": "Command output stream",
+        "name": "spawn_subagent",
+        "title": "Spawn subagent",
+        "summary": "Child subagent execution",
         "is_root": false,
         "truncated": false,
         "revision": 3,
@@ -408,13 +438,13 @@ The list returns summary snapshots without `content`, `preview`, or `result_mark
 
 ```json
 {"jsonrpc":"2.0","id":42,"method":"session.tools.list","params":{"session_id":"sess-1","limit":2}}
-{"jsonrpc":"2.0","id":42,"result":{"items":[{"session_id":"sess-1","agent_id":"agent-1","turn_id":"turn-123e4567-e89b-42d3-a456-426614174000","execution_id":"tool:5:rec-1:0:0","call_id":"call-1","name":"execute_command","title":"Execute command","summary":"Command output stream","is_root":true,"truncated":false,"revision":2,"mode":"stream","status":"running","references":[]},{"session_id":"sess-1","agent_id":"agent-1","turn_id":"turn-123e4567-e89b-42d3-a456-426614174000","execution_id":"tool:5:rec-1:0:1","call_id":"call-2","name":"spawn_subagent","title":"Spawn subagent","summary":"Child subagent execution","is_root":true,"truncated":false,"revision":3,"mode":"reference","status":"succeeded","references":[{"kind":"subagent","child_agent_id":"agent-2"}],"duration_ms":42}],"next_cursor":"tool:5:rec-1:0:1"}}
+{"jsonrpc":"2.0","id":42,"result":{"items":[{"session_id":"sess-1","agent_id":"agent-1","turn_id":"turn-123e4567-e89b-42d3-a456-426614174000","execution_id":"tool:5:rec-1:0:0","call_id":"call-1","name":"shell","title":"Shell","summary":"Command output stream","is_root":true,"truncated":false,"revision":2,"mode":"stream","status":"running","references":[]},{"session_id":"sess-1","agent_id":"agent-1","turn_id":"turn-123e4567-e89b-42d3-a456-426614174000","execution_id":"tool:5:rec-1:0:1","call_id":"call-2","name":"spawn_subagent","title":"Spawn subagent","summary":"Child subagent execution","is_root":true,"truncated":false,"revision":3,"mode":"reference","status":"succeeded","references":[{"kind":"subagent","child_agent_id":"agent-2"}],"duration_ms":42}],"next_cursor":"tool:5:rec-1:0:1"}}
 ```
 
 The view returns the requested `content` slice, `next_offset` when more content remains, and the applicable live `preview` or final `result_markdown`. A `reference` omits canonical bridge body content and `result_markdown`, though a live `preview` may still appear and the child ID is read through `session.subagents.view`. A confirmed failed `reference` returns its full stored error through `content` paging, including when no child link was established.
 ```json
 {"jsonrpc":"2.0","id":43,"method":"session.tools.view","params":{"session_id":"sess-1","execution_id":"tool:5:rec-1:0:0"}}
-{"jsonrpc":"2.0","id":43,"result":{"presentation":{"session_id":"sess-1","agent_id":"agent-1","turn_id":"turn-123e4567-e89b-42d3-a456-426614174000","execution_id":"tool:5:rec-1:0:0","call_id":"call-1","name":"execute_command","title":"Execute command","summary":"Command output stream","is_root":true,"truncated":false,"revision":3,"mode":"stream","status":"succeeded","references":[],"content":"example output\n","duration_ms":85,"result_markdown":"**example output**"},"next_offset":null}}
+{"jsonrpc":"2.0","id":43,"result":{"presentation":{"session_id":"sess-1","agent_id":"agent-1","turn_id":"turn-123e4567-e89b-42d3-a456-426614174000","execution_id":"tool:5:rec-1:0:0","call_id":"call-1","name":"shell","title":"Shell","summary":"Command output stream","is_root":true,"truncated":false,"revision":3,"mode":"stream","status":"succeeded","references":[],"content":"example output\n","duration_ms":85,"result_markdown":"**example output**"},"next_offset":null}}
 ```
 
 **Subscribe to live presentation updates**
@@ -424,9 +454,9 @@ Subscribe with a live-session selector for the presentation topics you need. The
 ```json
 {"jsonrpc":"2.0","id":44,"method":"events.subscribe","params":{"session_id":"sess-1","events":["tool.presentation.started","tool.presentation.updated","tool.presentation.completed"]}}
 {"jsonrpc":"2.0","id":44,"result":{"scope":{"session_id":"sess-1"},"events":["tool.presentation.started","tool.presentation.updated","tool.presentation.completed"]}}
-{"jsonrpc":"2.0","method":"tool.presentation.started","params":{"session_id":"sess-1","agent_id":"agent-1","turn_id":"turn-123e4567-e89b-42d3-a456-426614174000","execution_id":"tool:5:rec-1:0:0","call_id":"call-1","name":"execute_command","title":"Execute command","summary":"Command output stream","is_root":true,"truncated":false,"revision":1,"mode":"stream","status":"running","references":[],"preview":{"title":"Execute command","message":"example","max_lines":8,"kind":"tool"}}}
-{"jsonrpc":"2.0","method":"tool.presentation.updated","params":{"session_id":"sess-1","agent_id":"agent-1","turn_id":"turn-123e4567-e89b-42d3-a456-426614174000","execution_id":"tool:5:rec-1:0:0","call_id":"call-1","name":"execute_command","title":"Execute command","summary":"Command output stream","is_root":true,"truncated":false,"revision":2,"mode":"stream","status":"running","references":[],"preview":{"title":"Execute command","message":"example output","max_lines":8,"kind":"tool"}}}
-{"jsonrpc":"2.0","method":"tool.presentation.completed","params":{"session_id":"sess-1","agent_id":"agent-1","turn_id":"turn-123e4567-e89b-42d3-a456-426614174000","execution_id":"tool:5:rec-1:0:0","call_id":"call-1","name":"execute_command","title":"Execute command","summary":"Command output stream","is_root":true,"truncated":false,"revision":3,"mode":"stream","status":"succeeded","references":[],"content":"example output\n","duration_ms":85,"result_markdown":"**example output**"}}
+{"jsonrpc":"2.0","method":"tool.presentation.started","params":{"session_id":"sess-1","agent_id":"agent-1","turn_id":"turn-123e4567-e89b-42d3-a456-426614174000","execution_id":"tool:5:rec-1:0:0","call_id":"call-1","name":"shell","title":"Shell","summary":"Command output stream","is_root":true,"truncated":false,"revision":1,"mode":"stream","status":"running","references":[],"preview":{"title":"Shell","message":"example","max_lines":8,"kind":"tool"}}}
+{"jsonrpc":"2.0","method":"tool.presentation.updated","params":{"session_id":"sess-1","agent_id":"agent-1","turn_id":"turn-123e4567-e89b-42d3-a456-426614174000","execution_id":"tool:5:rec-1:0:0","call_id":"call-1","name":"shell","title":"Shell","summary":"Command output stream","is_root":true,"truncated":false,"revision":2,"mode":"stream","status":"running","references":[],"preview":{"title":"Shell","message":"example output","max_lines":8,"kind":"tool"}}}
+{"jsonrpc":"2.0","method":"tool.presentation.completed","params":{"session_id":"sess-1","agent_id":"agent-1","turn_id":"turn-123e4567-e89b-42d3-a456-426614174000","execution_id":"tool:5:rec-1:0:0","call_id":"call-1","name":"shell","title":"Shell","summary":"Command output stream","is_root":true,"truncated":false,"revision":3,"mode":"stream","status":"succeeded","references":[],"content":"example output\n","duration_ms":85,"result_markdown":"**example output**"}}
 ```
 
 **Rendering tool presentations in clients**

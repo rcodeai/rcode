@@ -29,8 +29,9 @@ use rcode_protocol::{
     SessionCloseOutcome, SessionClosedEvent, SessionController, SessionCreatedEvent,
     SessionDeleteOutcome, SessionDeleteStatus, SessionDeletedEvent, SessionId, SessionLease,
     SessionMeta, SessionMetadataUpdatedEvent, SessionModelConfig, SessionModelPatch, SessionReplay,
-    SessionReplayChildReply, SessionReplayRootRetry, SessionStore, StatusBarItemProvider,
-    StatusBarRegistry, StatusBarUpdatedEvent, StoreDeleteOutcome, StoreModelPatchOutcome,
+    SessionReplayChildReply, SessionReplayRootRetry, SessionStore, ShellApprovalBroker,
+    StatusBarItemProvider, StatusBarRegistry, StatusBarUpdatedEvent, StoreDeleteOutcome,
+    StoreModelPatchOutcome,
     SubagentActivity, SubagentMessage, SubagentSpawner, SubagentSummary, SubagentView, TokenUsage,
     ToolPresentation, ToolPresentationDetail, ToolPresentationPage, ToolPresentationStatus,
     ToolRegistry, TurnCancelOutcome, TurnCompletedEvent, TurnCompletionStatus, TurnDisplayAnchor,
@@ -2709,11 +2710,21 @@ impl RuntimeCore {
         })
     }
 
+    /// Retires in-memory shell approval ownership when a live session handle actually leaves the
+    /// authoritative live set (`PROTO-API-04`). Session creation and rebind leave live approvals
+    /// intact; only live close, live confirmed delete, failed-creation rollback, and shutdown do.
+    fn close_session_shell_approvals(&self, session_id: &SessionId) {
+        if let Some(broker) = self.root.service::<ShellApprovalBroker>() {
+            broker.close_session(session_id);
+        }
+    }
+
     fn begin_close_session(&self, session_id: &SessionId) -> Option<Arc<SessionHandle>> {
         let handle = lock_or_recover(&self.sessions).remove(session_id)?;
         self.active_turn_intervals.retire_session(session_id);
         lock_or_recover(&handle.activity).accepting_turns = false;
         handle.scope.cancel();
+        self.close_session_shell_approvals(session_id);
         lock_or_recover(&self.agent_mailboxes).retain(|(id, _), _| id != session_id);
         Some(handle)
     }
@@ -3590,6 +3601,7 @@ impl RuntimeCore {
                 self.unregister_agent_mailbox(&session_id, &handle.agent_id);
                 handle.scope.cancel();
                 if removed {
+                    self.close_session_shell_approvals(&session_id);
                     self.publish_live_session_count_updated().await;
                 }
                 Err(error)
@@ -4057,6 +4069,7 @@ impl RuntimeCore {
         for handle in &sessions {
             lock_or_recover(&handle.activity).accepting_turns = false;
             handle.scope.cancel();
+            self.close_session_shell_approvals(&handle.session_id);
         }
         for handle in sessions {
             self.active_turn_intervals.retire_session(&handle.session_id);

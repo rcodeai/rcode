@@ -4,6 +4,8 @@ use crate::io::{BoxedTerminalInput, BoxedTerminalOutput, LineReader};
 use crate::surface::{InputEvent, OutputKind, Surface, UiView};
 use async_trait::async_trait;
 use rcode_core::CoreResult;
+use std::collections::VecDeque;
+use std::io::IsTerminal;
 use std::io;
 use std::sync::{Arc, Mutex};
 use tokio::io::AsyncWriteExt;
@@ -18,6 +20,11 @@ pub(crate) struct PlainSurface {
     input_reader: Option<JoinHandle<()>>,
     output: BoxedTerminalOutput,
     input_preview_generation: Arc<Mutex<Option<u64>>>,
+    interactive: bool,
+    normal_preview_generation: Option<u64>,
+    next_approval_generation: u64,
+    approval: Option<(String, u64, bool)>,
+    deferred: VecDeque<(String, Option<u64>)>,
 }
 
 const INPUT_QUEUE_CAPACITY: usize = 32;
@@ -32,6 +39,11 @@ impl PlainSurface {
             input_reader: None,
             output,
             input_preview_generation: Arc::new(Mutex::new(None)),
+            interactive: false,
+            normal_preview_generation: None,
+            next_approval_generation: u64::MAX,
+            approval: None,
+            deferred: VecDeque::new(),
         }
     }
 
@@ -81,7 +93,9 @@ impl PlainSurface {
         let input: BoxedTerminalInput =
             Box::new(tokio::io::BufReader::new(tokio::io::stdin()));
         let output: BoxedTerminalOutput = Box::new(tokio::io::stdout());
-        Ok(Self::new(input, output))
+        let mut surface = Self::new(input, output);
+        surface.interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+        Ok(surface)
     }
 
     async fn write_text(&mut self, text: &str) -> CoreResult<()> {
@@ -90,12 +104,43 @@ impl PlainSurface {
         output.flush().await?;
         Ok(())
     }
+
+    async fn arm_approval(&mut self, request_id: String, feedback: bool, text: &str) -> CoreResult<()> {
+        *self.input_preview_generation.lock().expect("preview generation lock is not poisoned") = None;
+        self.write_text(text).await?;
+        let generation = self.next_approval_generation;
+        self.next_approval_generation = generation.checked_sub(1).expect("approval generation exhausted");
+        self.approval = Some((request_id, generation, feedback));
+        *self.input_preview_generation.lock().expect("preview generation lock is not poisoned") = Some(generation);
+        Ok(())
+    }
 }
 
 #[async_trait]
 impl Surface for PlainSurface {
     fn accepts_input_while_busy(&self) -> bool {
         true
+    }
+
+    fn interactive_approvals(&self) -> bool {
+        self.interactive
+    }
+
+    async fn set_shell_approval(
+        &mut self,
+        request: Option<&rcode_protocol::ShellApprovalRequest>,
+    ) -> CoreResult<()> {
+        match request {
+            Some(request) if self.interactive => {
+                let text = format!("\n{}\n[a] Allow once  [d] Deny  [f] Deny with feedback: ", crate::approval::describe(request));
+                self.arm_approval(request.request_id.clone(), false, &text).await
+            }
+            _ => {
+                self.approval = None;
+                *self.input_preview_generation.lock().expect("preview generation lock is not poisoned") = self.normal_preview_generation;
+                Ok(())
+            }
+        }
     }
 
     async fn write(
@@ -136,23 +181,54 @@ impl Surface for PlainSurface {
 
     async fn next_input(&mut self) -> CoreResult<Option<InputEvent>> {
         self.start_input_reader();
-        match self.input_receiver.recv().await {
-            Some(Ok(Some((line, preview_generation)))) => {
-                Ok(Some(InputEvent::SubmittedLine {
-                    line,
-                    preview_generation,
-                }))
+        loop {
+            let received = if self.approval.is_none() {
+                match self.deferred.pop_front() {
+                    Some(line) => Some(Ok(Some(line))),
+                    None => self.input_receiver.recv().await,
+                }
+            } else {
+                self.input_receiver.recv().await
+            };
+            let (line, generation) = match received {
+                Some(Ok(Some(line))) => line,
+                Some(Ok(None)) | None => return Ok(None),
+                Some(Err(error)) => return Err(error.into()),
+            };
+            if let Some((request_id, armed, feedback)) = self.approval.clone() {
+                if generation != Some(armed) {
+                    if generation.is_none_or(|generation| generation <= self.next_approval_generation) {
+                        self.deferred.push_back((line, generation));
+                    }
+                    continue;
+                }
+                if feedback {
+                    if !line.trim().is_empty() {
+                        return Ok(Some(InputEvent::ShellApproval { request_id, allow: false, advice: Some(line) }));
+                    }
+                    self.arm_approval(request_id, true, "What to do instead? ").await?;
+                } else {
+                    match line.trim() {
+                        "a" | "allow" => return Ok(Some(InputEvent::ShellApproval { request_id, allow: true, advice: None })),
+                        "d" | "deny" => return Ok(Some(InputEvent::ShellApproval { request_id, allow: false, advice: None })),
+                        "f" => self.arm_approval(request_id, true, "What to do instead? ").await?,
+                        _ => self.arm_approval(request_id, false, "[a] Allow once  [d] Deny  [f] Deny with feedback: ").await?,
+                    }
+                }
+                continue;
             }
-            Some(Ok(None)) | None => Ok(None),
-            Some(Err(error)) => Err(error.into()),
+            if generation.is_some_and(|generation| generation > self.next_approval_generation) {
+                continue;
+            }
+            return Ok(Some(InputEvent::SubmittedLine { line, preview_generation: generation }));
         }
     }
 
     fn set_input_preview_generation(&mut self, generation: Option<u64>) {
-        *self
-            .input_preview_generation
-            .lock()
-            .expect("preview generation lock is not poisoned") = generation;
+        self.normal_preview_generation = generation;
+        if self.approval.is_none() {
+            *self.input_preview_generation.lock().expect("preview generation lock is not poisoned") = generation;
+        }
     }
 
     fn sync(&mut self, _view: &UiView<'_>) -> CoreResult<()> {
@@ -324,6 +400,83 @@ mod tests {
                 preview_generation: None,
             })
         );
+    }
+
+    #[tokio::test]
+    async fn approval_feedback_is_private_and_preserves_prefetched_input() {
+        use rcode_protocol::{AgentId, SessionId, ShellApprovalBroker, ShellApprovalDecision, ShellOperation, ShellOperationKind, TurnId};
+        use tokio::io::AsyncReadExt;
+
+        let broker = ShellApprovalBroker::new();
+        let owner = broker.subscribe_general().unwrap();
+        let operation = ShellOperation {
+            kind: ShellOperationKind::External,
+            target: "echo".to_string(),
+            args: vec![format!("--payload={} ARG-END-MARKER", "y".repeat(120))],
+            cwd: "/tmp".into(),
+        };
+        let decision = broker.request(SessionId::new("background"), AgentId::new("child"), TurnId::new("turn"), "call".into(), &operation);
+        let request = owner.snapshot().remove(0);
+        let (input, _input_writer) = tokio::io::duplex(64);
+        let (output, mut output_reader) = tokio::io::duplex(4096);
+        let mut surface = PlainSurface::new(Box::new(tokio::io::BufReader::new(input)), Box::new(output));
+        surface.interactive = true;
+        let sender = surface.input_sender.as_ref().unwrap().clone();
+        sender.send(Ok(Some(("draft".into(), None)))).await.unwrap();
+        surface.set_shell_approval(Some(&request)).await.unwrap();
+        let generation = surface.approval.as_ref().unwrap().1;
+        sender.send(Ok(Some(("f".into(), Some(generation))))).await.unwrap();
+        let feedback_sender = sender.clone();
+        let feedback = tokio::spawn(async move {
+            let mut bytes = [0; 1024];
+            let mut output = String::new();
+            loop {
+                let count = output_reader.read(&mut bytes).await.unwrap();
+                assert_ne!(count, 0);
+                output.push_str(&String::from_utf8_lossy(&bytes[..count]));
+                if output.contains("What to do instead?") {
+                    break;
+                }
+            }
+            feedback_sender.send(Ok(Some(("use a safer command".into(), Some(generation - 1))))).await.unwrap();
+            output
+        });
+        let event = surface.next_input().await.unwrap().unwrap();
+        assert_eq!(event, InputEvent::ShellApproval {
+            request_id: request.request_id.clone(), allow: false,
+            advice: Some("use a safer command".into()),
+        });
+        let InputEvent::ShellApproval { request_id, allow, advice } = event else { unreachable!() };
+        owner.respond(&request_id, allow, advice).unwrap();
+        assert_eq!(decision.await, ShellApprovalDecision::Deny(Some("use a safer command".into())));
+        let rendered = feedback.await.unwrap();
+        assert!(rendered.contains("child"));
+        assert!(rendered.contains("echo"));
+        assert!(rendered.contains("ARG-END-MARKER"));
+        surface.set_shell_approval(None).await.unwrap();
+        assert_eq!(surface.next_input().await.unwrap(), Some(InputEvent::SubmittedLine {
+            line: "draft".into(), preview_generation: None,
+        }));
+    }
+
+    #[tokio::test]
+    async fn injected_plain_input_cannot_approve() {
+        use rcode_protocol::{AgentId, SessionId, ShellApprovalBroker, ShellOperation, ShellOperationKind, TurnId};
+        let broker = ShellApprovalBroker::new();
+        let owner = broker.subscribe_general().unwrap();
+        let operation = ShellOperation { kind: ShellOperationKind::Builtin, target: "cd".into(), args: vec![], cwd: "/tmp".into() };
+        let decision = broker.request(SessionId::new("session"), AgentId::new("agent"), TurnId::new("turn"), "call".into(), &operation);
+        let request = owner.snapshot().remove(0);
+        let (input, mut writer) = tokio::io::duplex(64);
+        let mut surface = PlainSurface::new(Box::new(tokio::io::BufReader::new(input)), Box::new(tokio::io::sink()));
+        assert!(!surface.interactive_approvals());
+        surface.set_shell_approval(Some(&request)).await.unwrap();
+        writer.write_all(b"a\n").await.unwrap();
+        assert_eq!(surface.next_input().await.unwrap(), Some(InputEvent::SubmittedLine {
+            line: "a".into(), preview_generation: None,
+        }));
+        assert_eq!(owner.snapshot().len(), 1);
+        drop(decision);
     }
 
 }

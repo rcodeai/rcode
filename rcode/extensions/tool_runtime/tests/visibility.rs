@@ -28,7 +28,7 @@ use tempfile::TempDir;
 use tokio::sync::{Barrier, Notify};
 
 const BUILTIN_NAMES: [&str; 6] = [
-    "execute_command",
+    "shell",
     "read_file",
     "resume_subagent",
     "spawn_custom_subagent",
@@ -140,7 +140,7 @@ async fn init_reserves_names_and_post_init_binds_a_spawner_registered_after_init
     post_init(&extension, &root).await;
     assert!(registry.is_registered("read_file"));
     assert!(registry.is_registered("write_file"));
-    assert!(registry.is_registered("execute_command"));
+    assert!(registry.is_registered("shell"));
     assert!(registry.is_registered("spawn_subagent"));
     assert!(registry.get("spawn_subagent").is_some());
     assert!(registry.is_registered("spawn_custom_subagent"));
@@ -167,9 +167,9 @@ async fn init_reserves_names_and_post_init_binds_a_spawner_registered_after_init
     assert_eq!(
         registered_builtins(&registry),
         vec![
-            "execute_command".to_string(),
             "read_file".to_string(),
             "resume_subagent".to_string(),
+            "shell".to_string(),
             "spawn_subagent".to_string(),
             "write_file".to_string()
         ]
@@ -337,7 +337,7 @@ async fn disabled_builtins_stay_reserved_hidden_and_toggle_without_rebinding() {
         &workspace_root,
         json!({
             "enable_builtin_fs": false,
-            "enable_builtin_command": false,
+            "shell": { "enabled": false },
             "enable_builtin_subagent_tool": false
         }),
     )));
@@ -365,7 +365,7 @@ async fn disabled_builtins_stay_reserved_hidden_and_toggle_without_rebinding() {
     let caller = caller(&root);
     for (id, name) in [
         ("1", "read_file"),
-        ("2", "execute_command"),
+        ("2", "shell"),
         ("3", "spawn_subagent"),
         ("4", "spawn_custom_subagent"),
         ("5", "resume_subagent"),
@@ -387,7 +387,7 @@ async fn disabled_builtins_stay_reserved_hidden_and_toggle_without_rebinding() {
         &workspace_root,
         json!({
             "enable_builtin_fs": true,
-            "enable_builtin_command": false,
+            "shell": { "enabled": false },
             "enable_builtin_subagent_tool": false
         }),
     )))
@@ -400,9 +400,9 @@ async fn disabled_builtins_stay_reserved_hidden_and_toggle_without_rebinding() {
         visible_builtin_definitions(&registry),
         vec!["read_file".to_string(), "write_file".to_string()]
     );
-    assert!(registry.get("execute_command").is_none());
+    assert!(registry.get("shell").is_none());
     assert!(registry.get("spawn_subagent").is_none());
-    assert!(registry.is_registered("execute_command"));
+    assert!(registry.is_registered("shell"));
     assert!(registry.is_registered("spawn_subagent"));
 
     let read_definition = registry
@@ -435,7 +435,7 @@ async fn disabled_builtins_stay_reserved_hidden_and_toggle_without_rebinding() {
                 json!({
                     "default_timeout_ms": 10,
                     "enable_builtin_fs": false,
-                    "enable_builtin_command": true,
+                    "shell": { "enabled": true },
                     "enable_builtin_subagent_tool": true
                 }),
             )),
@@ -446,7 +446,7 @@ async fn disabled_builtins_stay_reserved_hidden_and_toggle_without_rebinding() {
         registered_builtins(&registry),
         vec!["read_file".to_string(), "write_file".to_string()]
     );
-    assert!(registry.get("execute_command").is_none());
+    assert!(registry.get("shell").is_none());
     assert!(registry.get("spawn_subagent").is_none());
     assert_eq!(workspace_policy(&root).default_timeout_ms, 5_000);
 
@@ -455,12 +455,12 @@ async fn disabled_builtins_stay_reserved_hidden_and_toggle_without_rebinding() {
         &workspace_root,
         json!({
             "enable_builtin_fs": true,
-            "enable_builtin_command": true,
+            "shell": { "enabled": true },
             "enable_builtin_subagent_tool": false
         }),
     )))
     .await;
-    assert!(registry.get("execute_command").is_some());
+    assert!(registry.get("shell").is_some());
     assert!(registry.get("spawn_subagent").is_none());
     assert!(registry.is_registered("spawn_subagent"));
 
@@ -469,7 +469,7 @@ async fn disabled_builtins_stay_reserved_hidden_and_toggle_without_rebinding() {
         &workspace_root,
         json!({
             "enable_builtin_fs": true,
-            "enable_builtin_command": true,
+            "shell": { "enabled": true },
             "enable_builtin_subagent_tool": true
         }),
     )))
@@ -479,9 +479,9 @@ async fn disabled_builtins_stay_reserved_hidden_and_toggle_without_rebinding() {
     assert_eq!(
         registered_builtins(&registry),
         vec![
-            "execute_command".to_string(),
             "read_file".to_string(),
             "resume_subagent".to_string(),
+            "shell".to_string(),
             "spawn_subagent".to_string(),
             "write_file".to_string()
         ]
@@ -494,7 +494,7 @@ async fn disabled_builtins_stay_reserved_hidden_and_toggle_without_rebinding() {
         &workspace_root,
         json!({
             "enable_builtin_fs": false,
-            "enable_builtin_command": false,
+            "shell": { "enabled": false },
             "enable_builtin_subagent_tool": false
         }),
     )))
@@ -565,7 +565,7 @@ async fn in_flight_spawn_subagent_survives_a_disable_and_narrowing_reload() {
         &second_root,
         json!({
             "max_output_bytes": 256,
-            "allowed_commands": ["sh"],
+            "shell": { "default_action": "deny" },
             "enable_builtin_subagent_tool": false
         }),
     )))
@@ -751,7 +751,7 @@ async fn in_flight_call_keeps_its_captured_policy_while_future_calls_use_the_new
         &second_root,
         json!({
             "max_output_bytes": 256,
-            "allowed_commands": ["printf"]
+            "shell": { "default_action": "deny" }
         }),
     )))
     .await;
@@ -771,9 +771,9 @@ async fn in_flight_call_keeps_its_captured_policy_while_future_calls_use_the_new
         .expect("captured workspace policy");
     assert_eq!(captured.workspace_root, first_root);
     assert_eq!(captured.max_output_bytes, 4_096);
-    assert!(captured.allowed_commands.is_empty());
+    assert_eq!(captured.shell, rcode_protocol::ShellPolicy::default());
 
-    // Future calls resolve the new workspace root and command allowlist.
+    // Future calls resolve the new workspace root and shell policy.
     let target = second_root.join("new.txt").to_string_lossy().into_owned();
     let results = execute(
         &caller,
@@ -783,20 +783,7 @@ async fn in_flight_call_keeps_its_captured_policy_while_future_calls_use_the_new
     assert!(!results[0].is_error, "{}", results[0].output);
     assert_eq!(results[0].output, "new");
 
-    #[cfg(unix)]
-    {
-        let results = execute(
-            &caller,
-            vec![call(
-                "after-command",
-                "execute_command",
-                json!({ "program": "printf", "args": ["%s", "hot"] }),
-            )],
-        )
-        .await;
-        assert!(!results[0].is_error, "{}", results[0].output);
-        assert_eq!(results[0].output, "hot");
-    }
+    assert_eq!(workspace_policy(&root).shell.default_action, rcode_protocol::ShellAction::Deny);
 
     // A call started after the reload observes the new 256-byte cap.
     let results = execute(
@@ -1094,7 +1081,7 @@ async fn partial_reload_with_pending_unrelated_field_applies_hot_tool_flags() {
 
     let mut initial = config_document(section_with(
         &workspace_root,
-        json!({ "enable_builtin_command": false }),
+        json!({ "shell": { "enabled": false } }),
     ));
     initial.insert(
         "unrelated".to_string(),
@@ -1132,7 +1119,7 @@ async fn partial_reload_with_pending_unrelated_field_applies_hot_tool_flags() {
         &workspace_root,
         json!({
             "enable_builtin_fs": false,
-            "enable_builtin_command": true,
+            "shell": { "enabled": true },
             "enable_builtin_subagent_tool": false
         }),
     ));
@@ -1157,7 +1144,7 @@ async fn partial_reload_with_pending_unrelated_field_applies_hot_tool_flags() {
     );
     assert_eq!(
         registered_builtins(&registry),
-        vec!["execute_command".to_string()]
+        vec!["shell".to_string()]
     );
     assert!(registry.get("write_file").is_none());
     assert!(registry.get("spawn_subagent").is_none());
@@ -1187,7 +1174,7 @@ async fn concurrent_readers_observe_complete_old_or_new_visibility_groups() {
 
     let (root, authority) = Scope::new_root_with_config_source(config_document(section_with(
         &workspace_root,
-        json!({ "enable_builtin_command": false }),
+        json!({ "shell": { "enabled": false } }),
     )));
     register_spawner(&root, Arc::new(SpawnerMock::default()));
     let extension = init(&root).await;
@@ -1205,7 +1192,7 @@ async fn concurrent_readers_observe_complete_old_or_new_visibility_groups() {
         "spawn_subagent".to_string(),
         "write_file".to_string(),
     ];
-    let new_group = vec!["execute_command".to_string()];
+    let new_group = vec!["shell".to_string()];
     assert_eq!(registered_builtins(&registry), old_group);
 
     let mut run = PinnedRun::start(&extension, &root, &authority);
@@ -1262,14 +1249,14 @@ async fn concurrent_readers_observe_complete_old_or_new_visibility_groups() {
         &workspace_root,
         json!({
             "enable_builtin_fs": false,
-            "enable_builtin_command": true,
+            "shell": { "enabled": true },
             "enable_builtin_subagent_tool": false
         }),
     )))
     .await;
 
     // The reload handler's single `set_visibility_batch` commit is the only transition.
-    assert!(registry.get("execute_command").is_some() && registry.get("read_file").is_none());
+    assert!(registry.get("shell").is_some() && registry.get("read_file").is_none());
 
     resume.wait().await;
     for reader in readers {

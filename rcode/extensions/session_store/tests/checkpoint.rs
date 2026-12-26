@@ -23,7 +23,7 @@ use rcode_protocol::{
     StoreModelPatchOutcome, TokenMeasurements, ToolCallRequest, ToolCallResult,
     TurnCancelOutcome, TurnCompletionStatus, TurnCompletedEvent, TurnDisplayAnchor,
     TurnDisplayAnchorKind, TurnId, TurnInterval, TurnMetricsRecord, TurnMetricsSummary,
-    TurnMetricsTotals, TurnStreamOutputMetrics, AGENT_RECOVERY_VERSION,
+    TurnMetricsTotals, TurnStreamOutputMetrics, WorkspaceCeiling, AGENT_RECOVERY_VERSION,
 };
 use rcode_session_store::{SessionStoreExtension, SESSION_STORE_CHECKPOINT_SCHEMA_VERSION};
 use serde::Deserialize;
@@ -2702,6 +2702,47 @@ async fn memory_checkpoint_v3_round_trips_recovery_records_and_invalidates_fresh
     let mut expected = record;
     expected.invalidate_retry_freshness();
     assert_eq!(loaded, expected, "restore preserves state but invalidates retry freshness");
+}
+
+#[tokio::test]
+async fn memory_checkpoint_v3_round_trips_legacy_workspace_ceiling() {
+    let harness = setup(memory_document()).await;
+    let session = SessionId::new("memory-v3-legacy-ceiling");
+    create_session(&harness.store, rich_meta(&session, 100)).await;
+    let root = AgentId::new(ROOT_AGENT);
+    let history = vec![user_message("legacy ceiling input", 1)];
+    append_history(&harness.store, &session, &root, &history).await;
+    let mut record = agent_recovery(&session, &root, AgentLaunchKind::Root, None, 0, &history);
+    record.ceiling.workspace_policy = Some(WorkspaceCeiling {
+        ancestor_roots: Arc::from(vec![PathBuf::from("/"), PathBuf::from("/workspace")]),
+        base_directory: Some(PathBuf::from("/workspace/session")),
+        workspace_root: PathBuf::from("/workspace/project"),
+        default_timeout_ms: 30_000,
+        max_output_bytes: 65_536,
+        allowed_commands: vec!["git".to_string(), "cargo".to_string()],
+    });
+    store_recovery(&harness.store, &session, &root, &record).await;
+
+    let payload = capture_payload(&harness).await;
+    let value: Value = serde_json::from_slice(&payload).expect("v3 checkpoint payload");
+    let workspace_policy =
+        &value["sessions"][0]["recovery_records"][0]["recovery"]["ceiling"]["workspace_policy"];
+    assert_eq!(
+        workspace_policy["allowed_commands"],
+        json!(["git", "cargo"]),
+        "legacy inert allowlists round-trip unchanged"
+    );
+    assert!(
+        workspace_policy.get("shell").is_none(),
+        "checkpoint recovery ceilings never persist shell state"
+    );
+
+    let restored = setup(memory_document()).await;
+    prepare_and_apply(&restored, &payload).await;
+    let loaded = load_recovery(&restored.store, &session, &root)
+        .await
+        .expect("restored recovery record");
+    assert_eq!(loaded.ceiling, record.ceiling);
 }
 
 #[tokio::test]

@@ -2,6 +2,7 @@
 //!
 //! Spec: PROTO-API-01, PROTO-INV-02
 
+use crate::shell_policy::ShellPolicy;
 use rcode_core::{CoreError, CoreResult};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -820,8 +821,8 @@ pub struct WorkspacePolicy {
     pub workspace_root: PathBuf,
     pub default_timeout_ms: u64,
     pub max_output_bytes: usize,
-    /// Empty vector means deny-by-default (no shell commands allowed).
-    pub allowed_commands: Vec<String>,
+    /// Immutable shell policy snapshot; children inherit the captured parent policy unchanged.
+    pub shell: ShellPolicy,
 }
 
 impl WorkspacePolicy {
@@ -829,7 +830,7 @@ impl WorkspacePolicy {
     ///
     /// The requested root must stay inside this policy's root (checked lexically, since this crate
     /// performs no filesystem access), timeout and output caps are capped with `min()`, and the
-    /// effective command allowlist becomes the intersection of both allowlists. A root that
+    /// parent's immutable shell policy snapshot is retained unchanged. A root that
     /// normalizes to the current directory (`.`, `./`, or an empty path) accepts only relative
     /// children that do not climb out with `..`.
     ///
@@ -865,13 +866,6 @@ impl WorkspacePolicy {
             )));
         }
 
-        let mut allowed_commands = Vec::with_capacity(requested.allowed_commands.len());
-        for command in &requested.allowed_commands {
-            if self.allowed_commands.contains(command) && !allowed_commands.contains(command) {
-                allowed_commands.push(command.clone());
-            }
-        }
-
         let mut ancestor_roots = Vec::with_capacity(self.ancestor_roots.len() + 1);
         ancestor_roots.extend(self.ancestor_roots.iter().cloned());
         ancestor_roots.push(ancestor_boundary(parent_root));
@@ -882,8 +876,45 @@ impl WorkspacePolicy {
             workspace_root: child_root,
             default_timeout_ms: self.default_timeout_ms.min(requested.default_timeout_ms),
             max_output_bytes: self.max_output_bytes.min(requested.max_output_bytes),
-            allowed_commands,
+            shell: self.shell.clone(),
         })
+    }
+}
+
+/// Persisted workspace policy ceiling stored in agent recovery evidence.
+///
+/// This is distinct from the live [`WorkspacePolicy`]: it preserves the prior wire fields and
+/// inert `allowed_commands` values for older readers, writes an empty `allowed_commands` list for
+/// newly captured ceilings, and never persists shell rules, grants, or IPC state. Absence of the
+/// ceiling in a recovery record grants no authority (`CTR-INV-13`).
+///
+/// Spec: PROTO-API-06, CTR-INV-13
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceCeiling {
+    /// Strict ancestor roots, root-first; preserved under the existing wire key.
+    pub ancestor_roots: Arc<[PathBuf]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_directory: Option<PathBuf>,
+    pub workspace_root: PathBuf,
+    pub default_timeout_ms: u64,
+    pub max_output_bytes: usize,
+    /// Inert legacy allowlist evidence. Previously stored lists round-trip unchanged; new captures
+    /// write an empty list for older readers and never grant authority from it.
+    #[serde(default)]
+    pub allowed_commands: Vec<String>,
+}
+
+impl From<&WorkspacePolicy> for WorkspaceCeiling {
+    /// Captures the persisted ceiling fields from a live policy without any shell state.
+    fn from(policy: &WorkspacePolicy) -> Self {
+        Self {
+            ancestor_roots: Arc::clone(&policy.ancestor_roots),
+            base_directory: policy.base_directory.clone(),
+            workspace_root: policy.workspace_root.clone(),
+            default_timeout_ms: policy.default_timeout_ms,
+            max_output_bytes: policy.max_output_bytes,
+            allowed_commands: Vec::new(),
+        }
     }
 }
 

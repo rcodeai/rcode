@@ -1,0 +1,913 @@
+//! Integration-test executable: worker dispatch and deterministic shell scenarios.
+
+#[path = "../common/mod.rs"]
+mod common;
+
+use rcode_core::{QuiescePhase, Scope, ScopeFilter};
+use rcode_protocol::{topics, ShellApprovalBroker, ShellOperationKind};
+use serde_json::json;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+struct Workspace(PathBuf);
+
+impl Workspace {
+    fn new() -> Self {
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock").as_nanos();
+        let path = std::env::temp_dir().join(format!("rcode-shell-test-{}-{nonce}", std::process::id()));
+        std::fs::create_dir(&path).expect("create isolated workspace");
+        Self(path)
+    }
+}
+
+impl Drop for Workspace {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn quote(path: &Path) -> String {
+    format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"))
+}
+
+async fn fixture(workspace: &Path, action: &str, cap: usize) -> (Scope, std::sync::Arc<dyn rcode_core::Extension>) {
+    common::initialized(common::section_with(workspace, json!({
+        "default_timeout_ms": 10_000,
+        "max_output_bytes": cap,
+        "shell": {"load_profile": false, "load_bashrc": false, "default_action": action}
+    }))).await
+}
+
+async fn run(caller: &Scope, command: String) -> rcode_protocol::ToolCallResult {
+    common::execute(caller, vec![common::call("shell-call", "shell", json!({"command": command}))])
+        .await.remove(0)
+}
+
+fn helper_command(argument: &str) -> String {
+    format!("{} {}", quote(&std::env::current_exe().expect("helper executable")), argument)
+}
+
+async fn output() {
+    let workspace = Workspace::new();
+    let (root, _) = fixture(&workspace.0, "allow", 4096).await;
+    let caller = common::caller(&root);
+    let mut chunks = caller.event_bus().subscribe_observer(&topics::TOOL_CALL_OUTPUT_CHUNK, ScopeFilter::All).expect("chunks");
+    let result = run(&caller, helper_command("emit-nonzero")).await;
+    assert!(result.is_error && !result.truncated, "{:?}", result);
+    assert!(result.output.contains("exit status: 7") && result.output.contains("stdout-payload") && result.output.contains("stderr-payload"), "{:?}", result);
+    let chunks = chunks.drain_observer_snapshot().expect("chunk snapshot");
+    let mut stdout = String::new();
+    let mut stderr = String::new();
+    for event in chunks {
+        assert_eq!(event.payload.call_id, "shell-call");
+        match event.payload.stream.as_str() {
+            "stdout" => stdout.push_str(&event.payload.chunk),
+            "stderr" => stderr.push_str(&event.payload.chunk),
+            stream => panic!("unexpected stream: {stream}"),
+        }
+    }
+    assert_eq!(stdout, "stdout-payload");
+    assert_eq!(stderr, "stderr-payload");
+    let result = run(&caller, helper_command("emit-invalid")).await;
+    assert!(!result.is_error, "{:?}", result);
+    assert_eq!(result.output, "A\u{fffd}B");
+    let (small_root, _) = fixture(&workspace.0, "allow", 256).await;
+    let result = run(&common::caller(&small_root), helper_command("emit-large")).await;
+    assert!(result.is_error && result.truncated, "{:?}", result);
+    assert!(result.output.contains("exit status: 9") && result.output.len() <= 256, "{:?}", result);
+    let pwd = run(&caller, "pwd".to_string()).await;
+    assert!(!pwd.is_error, "{:?}", pwd);
+    assert_eq!(Path::new(pwd.output.trim()).canonicalize().expect("reported cwd"), workspace.0.canonicalize().expect("workspace"));
+    let outside = common::execute(&caller, vec![common::call("outside", "shell", json!({
+        "command": "echo must-not-run",
+        "cwd": workspace.0.parent().expect("workspace parent").to_string_lossy()
+    }))]).await.remove(0);
+    assert!(outside.is_error && outside.output.contains("workspace policy violation"), "{:?}", outside);
+}
+
+async fn denial() {
+    let workspace = Workspace::new();
+    let target = workspace.0.join("existing");
+    std::fs::write(&target, "original").expect("fixture");
+    let (root, _) = fixture(&workspace.0, "ask", 4096).await;
+    let caller = common::caller(&root);
+    let broker = root.require_service::<ShellApprovalBroker>().expect("approval broker");
+    let owner = broker.subscribe_general().expect("approval owner");
+    let command = format!("echo captured; echo overwrite > {}", quote(&target));
+    let task = tokio::spawn(async move { run(&caller, command).await });
+    tokio::time::timeout(Duration::from_secs(5), owner.wait_for_change(0)).await.expect("approval request");
+    let requests = owner.snapshot();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].kind, ShellOperationKind::Redirect);
+    owner.respond(&requests[0].request_id, false, Some("Use a safer path".to_string())).expect("deny");
+    let result = tokio::time::timeout(Duration::from_secs(5), task).await.expect("denied result").expect("task");
+    assert!(result.is_error, "{:?}", result);
+    assert!(result.output.contains("User denied. What to do instead:") && result.output.contains("Use a safer path"), "{:?}", result);
+    assert!(!result.output.contains("captured"), "{:?}", result);
+    assert_eq!(std::fs::read_to_string(target).expect("existing file"), "original");
+}
+
+async fn denied_effects() {
+    let workspace = Workspace::new();
+    let existing = workspace.0.join("existing");
+    let missing = workspace.0.join("missing");
+    let marker = workspace.0.join("marker");
+    let source = workspace.0.join("source-fixture");
+    std::fs::write(&existing, "original").expect("existing file");
+    std::fs::write(&source, format!("echo executed > {}\n", quote(&marker))).expect("source file");
+    let (root, _) = fixture(&workspace.0, "deny", 4096).await;
+    let caller = common::caller(&root);
+    for command in [
+        format!("echo overwrite > {}", quote(&existing)),
+        format!("{{ echo body; }} <> {}", quote(&missing)),
+        format!("echo $(< {})", quote(&existing)),
+        format!("nonexistent-command 2>> {} | true", quote(&missing)),
+    ] {
+        let result = run(&caller, command).await;
+        assert!(result.is_error, "{:?}", result);
+        assert!(!result.output.contains("body"), "{:?}", result);
+    }
+    let (no_owner_root, _) = fixture(&workspace.0, "ask", 4096).await;
+    let no_owner = run(&common::caller(&no_owner_root), format!("echo overwrite > {}", quote(&existing))).await;
+    assert!(no_owner.is_error, "{:?}", no_owner);
+    assert_eq!(std::fs::read_to_string(&existing).expect("existing file"), "original");
+    let (ask_root, _) = fixture(&workspace.0, "ask", 4096).await;
+    let ask_caller = common::caller(&ask_root);
+    let broker = ask_root.require_service::<ShellApprovalBroker>().expect("approval broker");
+    let owner = broker.subscribe_general().expect("approval owner");
+    let command = format!("PATH={}:$PATH; source source-fixture", quote(&workspace.0));
+    let task = tokio::spawn(async move { run(&ask_caller, command).await });
+    tokio::time::timeout(Duration::from_secs(5), owner.wait_for_change(0)).await.expect("source approval");
+    let requests = owner.snapshot();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].kind, ShellOperationKind::Source);
+    assert_eq!(Path::new(&requests[0].target).canonicalize().expect("resolved source"), source.canonicalize().expect("fixture source"));
+    owner.respond(&requests[0].request_id, false, None).expect("deny source");
+    let result = tokio::time::timeout(Duration::from_secs(5), task).await.expect("source result").expect("task");
+    assert!(result.is_error, "{:?}", result);
+    assert_eq!(std::fs::read_to_string(existing).expect("existing file"), "original");
+    assert!(!missing.exists(), "denied read/write redirect created a file");
+    assert!(!marker.exists(), "denied source executed its body");
+}
+
+async fn redirect_operators() {
+    let workspace = Workspace::new();
+    let target = workspace.0.join("redirected");
+    std::fs::write(&target, "original\n").expect("fixture");
+    let (root, _) = fixture(&workspace.0, "ask", 4096).await;
+    let caller = common::caller(&root);
+    let broker = root.require_service::<ShellApprovalBroker>().expect("approval broker");
+    let owner = broker.subscribe_general().expect("approval owner");
+
+    for (operator, text, before, expected) in [
+        (">|", "first", "original\n", "first\n"),
+        (">>", "second", "first\n", "first\nsecond\n"),
+        (">", "third", "first\nsecond\n", "third\n"),
+    ] {
+        let revision = owner.revision();
+        let command = format!("echo {text} {operator} {}", quote(&target));
+        let caller = caller.clone();
+        let task = tokio::spawn(async move { run(&caller, command).await });
+        tokio::time::timeout(Duration::from_secs(5), owner.wait_for_change(revision))
+            .await.expect("approval request");
+        let requests = owner.snapshot();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].kind, ShellOperationKind::Redirect);
+        assert_eq!(requests[0].args.first().map(String::as_str), Some(operator));
+        assert_eq!(std::fs::read_to_string(&target).expect("before approval"), before);
+        owner.respond(&requests[0].request_id, true, None).expect("allow redirect");
+        let result = tokio::time::timeout(Duration::from_secs(5), task)
+            .await.expect("redirect must not request approval twice").expect("task");
+        assert!(!result.is_error, "{result:?}");
+        assert_eq!(std::fs::read_to_string(&target).expect("redirected file"), expected);
+    }
+}
+
+#[cfg(unix)]
+async fn startup() {
+    let workspace = Workspace::new();
+    let (root, _) = common::initialized(common::section_with(&workspace.0, json!({
+        "default_timeout_ms": 10_000,
+        "shell": {
+            "load_profile": true,
+            "load_bashrc": true,
+            "default_action": "allow",
+            "execute_policy": [
+                {"kind": "function", "target": "startup_fn", "action": "deny"}
+            ]
+        }
+    }))).await;
+    let caller = common::caller(&root);
+    let result = run(&caller, "echo \"$PROFILE_VALUE:$RC_VALUE\"".to_string()).await;
+    assert!(!result.is_error && result.output.contains("profile:rc"), "{:?}", result);
+    let result = run(&caller, "startup_fn".to_string()).await;
+    assert!(result.is_error, "{:?}", result);
+    assert!(!result.output.contains("profile-function-body"), "{:?}", result);
+}
+
+#[cfg(unix)]
+async fn pushd_boundary() {
+    let workspace = Workspace::new();
+    let inside = workspace.0.join("inside");
+    std::fs::create_dir(&inside).expect("inside dir");
+    let outside = workspace
+        .0
+        .canonicalize()
+        .expect("workspace")
+        .parent()
+        .expect("workspace parent")
+        .to_path_buf();
+    let executable = std::env::current_exe()
+        .expect("helper executable")
+        .canonicalize()
+        .expect("canonical helper");
+    let (root, _) = fixture(&workspace.0, "allow", 4096).await;
+    let caller = common::caller(&root);
+
+    for (label, argument) in [("absolute", quote(&outside)), ("relative", "..".to_string())] {
+        let marker = workspace.0.join(format!("escaped-{label}"));
+        let command = format!(
+            "pushd {}; {} write-cwd {}",
+            argument,
+            quote(&executable),
+            quote(&marker)
+        );
+        let result = run(&caller, command).await;
+        assert!(result.is_error, "pushd {label} outside workspace must be denied: {result:?}");
+        assert!(
+            !marker.exists(),
+            "a command ran after denied pushd {label}"
+        );
+    }
+
+    let marker = workspace.0.join("inside-cwd");
+    let command = format!(
+        "pushd {}; {} write-cwd {}",
+        quote(&inside),
+        quote(&executable),
+        quote(&marker)
+    );
+    let result = run(&caller, command).await;
+    assert!(!result.is_error, "{result:?}");
+    let recorded_text = std::fs::read_to_string(&marker).expect("inside cwd record");
+    let recorded = Path::new(recorded_text.trim())
+        .canonicalize()
+        .expect("recorded cwd");
+    assert_eq!(recorded, inside.canonicalize().expect("canonical inside"));
+}
+
+#[cfg(unix)]
+async fn keep_pipe_refusal() {
+    let workspace = Workspace::new();
+    let liveness = workspace.0.join("liveness");
+    let readiness = workspace.0.join("holder-ready");
+    for fifo in [&liveness, &readiness] {
+        assert!(std::process::Command::new("mkfifo")
+            .arg(fifo)
+            .status()
+            .expect("mkfifo")
+            .success());
+    }
+    let executable = std::env::current_exe()
+        .expect("helper executable")
+        .canonicalize()
+        .expect("canonical helper");
+    let marker = workspace.0.join("denied-command-ran");
+    let watcher = tokio::process::Command::new(&executable)
+        .arg("watch-gate")
+        .arg(&liveness)
+        .stdout(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("liveness watcher");
+    let (root, _) = common::initialized(common::section_with(&workspace.0, json!({
+        "default_timeout_ms": 30_000,
+        "max_output_bytes": 4096,
+        "shell": {
+            "load_profile": false,
+            "load_bashrc": false,
+            "default_action": "ask",
+            "execute_policy": [{
+                "kind": "external",
+                "target": executable.to_string_lossy(),
+                "args": ["spawn-holder", "**"],
+                "match": "glob",
+                "action": "allow"
+            }]
+        }
+    }))).await;
+    let caller = common::caller(&root);
+    let broker = root.require_service::<ShellApprovalBroker>().expect("approval broker");
+    let owner = broker.subscribe_general().expect("approval owner");
+    let command = format!(
+        "{} spawn-holder {} {}; {} ask-target {}",
+        quote(&executable),
+        quote(&liveness),
+        quote(&readiness),
+        quote(&executable),
+        quote(&marker)
+    );
+    let task = tokio::spawn({
+        let caller = caller.clone();
+        async move { run(&caller, command).await }
+    });
+
+    let advice = "Use a workspace-safe command instead";
+    let mut revision = owner.revision();
+    let request = loop {
+        if let Some(request) = owner
+            .snapshot()
+            .into_iter()
+            .find(|request| request.kind == ShellOperationKind::External)
+        {
+            break request;
+        }
+        revision = tokio::time::timeout(Duration::from_secs(5), owner.wait_for_change(revision))
+            .await
+            .expect("approval request")
+            .expect("approval owner active");
+    };
+    assert!(
+        request.args.iter().any(|argument| argument == "ask-target"),
+        "unexpected approval request: {request:?}"
+    );
+    owner
+        .respond(&request.request_id, false, Some(advice.to_string()))
+        .expect("deny with advice");
+
+    let result = tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("refusal must settle promptly while the child keeps pipes open")
+        .expect("shell task");
+    assert!(result.is_error, "{result:?}");
+    assert!(
+        result.output.contains("User denied. What to do instead:"),
+        "{result:?}"
+    );
+    assert!(result.output.contains(advice), "{result:?}");
+    assert!(!result.output.contains("timed out"), "{result:?}");
+    assert!(!marker.exists(), "denied command executed");
+
+    let observed = tokio::time::timeout(Duration::from_secs(5), watcher.wait_with_output())
+        .await
+        .expect("worker descendants terminated and pipes closed")
+        .expect("watcher");
+    assert!(observed.status.success());
+    assert_eq!(observed.stdout, b"open");
+}
+
+#[cfg(unix)]
+async fn startup_cwd() {
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .expect("isolated HOME from test wrapper");
+    let workspace = Workspace::new();
+    let first = workspace.0.join("agent-cwd-one");
+    let second = workspace.0.join("agent-cwd-two");
+    std::fs::create_dir(&first).expect("first agent cwd");
+    std::fs::create_dir(&second).expect("second agent cwd");
+    let (root, _) = common::initialized(common::section_with(&workspace.0, json!({
+        "default_timeout_ms": 10_000,
+        "shell": {
+            "load_profile": true,
+            "load_bashrc": true,
+            "default_action": "allow"
+        }
+    }))).await;
+    let caller = common::caller(&root);
+
+    let first_result = common::execute(
+        &caller,
+        vec![common::call(
+            "cwd-one",
+            "shell",
+            json!({"command": "pwd", "cwd": first.to_string_lossy()}),
+        )],
+    )
+    .await
+    .remove(0);
+    assert!(!first_result.is_error, "{first_result:?}");
+    let second_result = common::execute(
+        &caller,
+        vec![common::call(
+            "cwd-two",
+            "shell",
+            json!({"command": "pwd", "cwd": second.to_string_lossy()}),
+        )],
+    )
+    .await
+    .remove(0);
+    assert!(!second_result.is_error, "{second_result:?}");
+    assert_eq!(
+        Path::new(first_result.output.trim())
+            .canonicalize()
+            .expect("first reported cwd"),
+        first.canonicalize().expect("canonical first cwd")
+    );
+    assert_eq!(
+        Path::new(second_result.output.trim())
+            .canonicalize()
+            .expect("second reported cwd"),
+        second.canonicalize().expect("canonical second cwd")
+    );
+
+    let record = std::fs::read_to_string(home.join("startup-cwd.txt")).expect("startup cwd record");
+    let lines: Vec<_> = record.lines().filter(|line| !line.trim().is_empty()).collect();
+    assert_eq!(lines.len(), 2, "expected two startup cwd records: {record:?}");
+    let first_startup = Path::new(lines[0])
+        .canonicalize()
+        .expect("canonical first startup cwd");
+    let second_startup = Path::new(lines[1])
+        .canonicalize()
+        .expect("canonical second startup cwd");
+    assert_eq!(
+        first_startup, second_startup,
+        "startup cwd must be trusted and independent of agent cwd"
+    );
+    assert_ne!(
+        first_startup,
+        first.canonicalize().expect("canonical first cwd"),
+        "profile ran in the agent-selected cwd"
+    );
+    assert_ne!(
+        first_startup,
+        second.canonicalize().expect("canonical second cwd"),
+        "profile ran in the agent-selected cwd"
+    );
+}
+
+#[cfg(unix)]
+async fn startup_early_exit() {
+    let workspace = Workspace::new();
+    let executable = std::env::current_exe()
+        .expect("helper executable")
+        .canonicalize()
+        .expect("canonical helper");
+    let marker = workspace.0.join("command-after-early-startup-exit");
+    let (root, _) = common::initialized(common::section_with(&workspace.0, json!({
+        "default_timeout_ms": 10_000,
+        "shell": {
+            "load_profile": true,
+            "load_bashrc": true,
+            "default_action": "allow"
+        }
+    }))).await;
+    let command = format!("{} touch {}", quote(&executable), quote(&marker));
+    let result = run(&common::caller(&root), command).await;
+    assert!(
+        result.is_error,
+        "startup exiting 0 before Ready must not report command success: {result:?}"
+    );
+    assert!(!marker.exists(), "agent command executed without Ready handshake");
+}
+
+#[cfg(unix)]
+async fn nested() {
+    let workspace = Workspace::new();
+    let (root, _) = fixture(&workspace.0, "allow", 4096).await;
+    let caller = common::caller(&root);
+    let result = run(&caller,
+        "test_fn() { echo function-ok; }; echo \"$(echo substitution-ok)\"; test_fn | cat".to_string()
+    ).await;
+    assert!(!result.is_error, "{:?}", result);
+    assert!(result.output.contains("substitution-ok") && result.output.contains("function-ok"), "{:?}", result);
+
+    let executable = std::env::current_exe().expect("helper executable").canonicalize().expect("canonical helper");
+    let marker = workspace.0.join("nested-effect");
+    let (denied_root, _) = common::initialized(common::section_with(&workspace.0, json!({
+        "default_timeout_ms": 10_000,
+        "shell": {
+            "load_profile": false,
+            "load_bashrc": false,
+            "default_action": "allow",
+            "execute_policy": [
+                {"kind": "external", "target": executable.to_string_lossy(), "action": "deny"}
+            ]
+        }
+    }))).await;
+    let command = format!("echo \"$({} touch {})\"", quote(&executable), quote(&marker));
+    let result = run(&common::caller(&denied_root), command).await;
+    assert!(result.is_error, "{:?}", result);
+    assert!(!marker.exists(), "denied nested command caused its filesystem effect");
+}
+
+#[cfg(unix)]
+async fn managed_jobs() {
+    let workspace = Workspace::new();
+    std::fs::create_dir(workspace.0.join("child")).expect("child directory");
+    let (root, _) = fixture(&workspace.0, "allow", 4096).await;
+    let caller = common::caller(&root);
+    for (command, expected) in [
+        ("echo hi & wait", "hi\n"),
+        ("value=outer; value=inner echo \"$value\" & wait; echo \"$value\"", "outer\nouter\n"),
+        ("{ echo compound; } & wait", "compound\n"),
+        ("echo pipeline | { read line; echo \"$line\"; } & wait", "pipeline\n"),
+        ("false & job=$!; wait \"$job\"; echo \"status:$?\"", "status:1\n"),
+        ("value=parent; { value=child; cd child; echo \"$value\"; pwd; } & wait; echo \"$value\"; pwd", ""),
+        ("f() { echo inherited-function; }; { f; } & wait", "inherited-function\n"),
+        ("f() { local value=local; { echo \"$value\"; } & wait; }; f", "local\n"),
+        ("{ { echo nested; } & wait; } & wait", "nested\n"),
+        ("coproc echo coproc; read line <&${COPROC[0]}; echo \"$line\"", "coproc\n"),
+        ("coproc { echo compound-coproc; }; read line <&${COPROC[0]}; echo \"$line\"", "compound-coproc\n"),
+    ] {
+        let result = tokio::time::timeout(Duration::from_secs(12), run(&caller, command.to_string()))
+            .await.expect("job deadline");
+        assert!(!result.is_error, "command: {command}, result: {result:?}");
+        if expected.is_empty() {
+            let root = workspace.0.canonicalize().expect("workspace");
+            let child = root.join("child");
+            assert_eq!(result.output, format!("child\n{}\nparent\n{}\n", child.display(), root.display()));
+        } else {
+            assert_eq!(result.output, expected, "command: {command}");
+        }
+    }
+    let result = tokio::time::timeout(Duration::from_secs(12), run(&caller, "false & wait $!".to_string()))
+        .await.expect("job deadline");
+    assert!(result.is_error && result.output.contains("exit status: 1"), "{result:?}");
+}
+
+#[cfg(unix)]
+async fn managed_job_transport() {
+    let workspace = Workspace::new();
+    let (root, _) = fixture(&workspace.0, "allow", 4096).await;
+    let caller = common::caller(&root);
+    let executable = quote(&std::env::current_exe().expect("helper executable"));
+    let command = format!("private_fn() {{ echo unused; }}; coproc {{ {executable} emit-job; }}; read line <&${{COPROC[0]}}; echo \"$line\"");
+    let result = tokio::time::timeout(Duration::from_secs(12), run(&caller, command)).await.expect("coproc deadline");
+    assert!(!result.is_error, "{result:?}");
+    assert_eq!(result.output, "external-ok\n");
+    for coproc in [false, true] {
+        let job = if coproc {
+            "coproc { private_fn; }; read line <&${COPROC[0]}; echo \"$line\""
+        } else {
+            "{ private_fn; } & wait"
+        };
+        let command = format!("private_fn() {{ {executable} emit-job; }}; {job}");
+        let result = tokio::time::timeout(Duration::from_secs(12), run(&caller, command)).await.expect("function job deadline");
+        assert!(!result.is_error, "coproc: {coproc}, result: {result:?}");
+        assert_eq!(result.output, "external-ok\n");
+    }
+    for coproc in [false, true] {
+        let body = "set -- $value; echo \"$1/$2\"; case $- in *f*) echo noglob;; esac";
+        let job = if coproc {
+            format!("coproc {{ {body}; }}; read first <&${{COPROC[0]}}; read second <&${{COPROC[0]}}; echo \"$first\"; echo \"$second\"")
+        } else {
+            format!("{{ {body}; }} & wait")
+        };
+        let command = format!("IFS=:; value=a:b; set -f; {job}");
+        let result = tokio::time::timeout(Duration::from_secs(12), run(&caller, command)).await.expect("shell state deadline");
+        assert!(!result.is_error, "coproc: {coproc}, result: {result:?}");
+        assert_eq!(result.output, "a/b\nnoglob\n");
+    }
+
+    let transport = workspace.0.join("untrusted-command");
+    std::fs::write(&transport, "echo injected\n").expect("transport fixture");
+    let command = format!("export __RUBASH_CMD_FILE={}; coproc {{ echo safe; }}; read line <&${{COPROC[0]}}; echo \"$line\"", quote(&transport));
+    let result = tokio::time::timeout(Duration::from_secs(12), run(&caller, command)).await.expect("transport deadline");
+    assert!(!result.is_error, "{result:?}");
+    assert_eq!(result.output, "safe\n");
+    assert_eq!(std::fs::read_to_string(&transport).expect("transport remains"), "echo injected\n");
+
+    for variable in ["LD_PRELOAD", "DYLD_INSERT_LIBRARIES"] {
+        for coproc in [false, true] {
+            let marker = workspace.0.join(format!("{variable}-{coproc}"));
+            let body = format!("echo leaked > {}", quote(&marker));
+            let job = if coproc { format!("coproc {{ {body}; }}; wait") } else { format!("{{ {body}; }} & wait") };
+            let command = format!("export {variable}=/nonexistent/rcode-inert-loader; {job}");
+            let result = tokio::time::timeout(Duration::from_secs(12), run(&caller, command)).await.expect("loader guard deadline");
+            assert!(result.is_error, "variable: {variable}, coproc: {coproc}, result: {result:?}");
+            assert!(!marker.exists(), "wrapper executed with changed {variable}");
+        }
+    }
+}
+
+#[cfg(unix)]
+async fn managed_job_unwaited() {
+    let workspace = Workspace::new();
+    let liveness = workspace.0.join("liveness");
+    let readiness = workspace.0.join("readiness");
+    for fifo in [&liveness, &readiness] {
+        assert!(std::process::Command::new("mkfifo").arg(fifo).status().expect("mkfifo").success());
+    }
+    let observer = tokio::process::Command::new(std::env::current_exe().expect("helper executable"))
+        .arg("watch-gate").arg(&liveness).stdout(std::process::Stdio::piped())
+        .kill_on_drop(true).spawn().expect("liveness observer");
+    let (root, _) = fixture(&workspace.0, "allow", 4096).await;
+    let caller = common::caller(&root);
+    let command = format!("{{ {} job-hold {} {}; }} & read line < {}; echo done",
+        quote(&std::env::current_exe().expect("helper executable")),
+        quote(&liveness), quote(&readiness), quote(&readiness));
+    let result = tokio::time::timeout(Duration::from_secs(12), run(&caller, command)).await.expect("unwaited job deadline");
+    assert!(!result.is_error, "{result:?}");
+    assert_eq!(result.output, "done\n");
+    let observed = tokio::time::timeout(Duration::from_secs(5), observer.wait_with_output()).await.expect("unwaited child closed liveness").expect("observer");
+    assert!(observed.status.success());
+    assert_eq!(observed.stdout, b"open");
+}
+
+#[cfg(unix)]
+async fn managed_job_denial() {
+    let workspace = Workspace::new();
+    let target = workspace.0.join("denied");
+    let (root, _) = fixture(&workspace.0, "ask", 4096).await;
+    let caller = common::caller(&root);
+    let broker = root.require_service::<ShellApprovalBroker>().expect("approval broker");
+    let owner = broker.subscribe_general().expect("approval owner");
+    let command = format!("{{ {{ echo forbidden > {}; }} & wait; }} & wait", quote(&target));
+    let task = tokio::spawn(async move { run(&caller, command).await });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut revision = owner.revision();
+        loop {
+            for request in owner.snapshot() {
+                if request.kind == ShellOperationKind::Redirect {
+                    assert_eq!(Path::new(&request.target), target);
+                    owner.respond(&request.request_id, false, Some("Use another destination".to_string())).expect("deny");
+                    return;
+                }
+                assert_eq!(request.kind, ShellOperationKind::Builtin, "{request:?}");
+                assert_eq!(request.target, "wait", "{request:?}");
+                owner.respond(&request.request_id, true, None).expect("allow wait");
+            }
+            revision = owner.wait_for_change(revision).await.expect("approval owner active");
+        }
+    }).await.expect("nested redirect approval");
+    let result = tokio::time::timeout(Duration::from_secs(5), task).await.expect("denied result").expect("task");
+    assert!(result.is_error && result.output.contains("User denied. What to do instead:") && result.output.contains("Use another destination"), "{result:?}");
+    assert!(!result.output.contains("forbidden"), "{result:?}");
+    assert!(!target.exists(), "denied nested redirect created a file");
+}
+
+#[cfg(unix)]
+async fn managed_job_cancel() {
+    let workspace = Workspace::new();
+    let fifo = workspace.0.join("liveness");
+    assert!(std::process::Command::new("mkfifo").arg(&fifo).status().expect("mkfifo").success());
+    let observer = tokio::process::Command::new(std::env::current_exe().expect("helper executable"))
+        .arg("watch-gate").arg(&fifo).stdout(std::process::Stdio::piped())
+        .kill_on_drop(true).spawn().expect("liveness observer");
+    let (root, _) = fixture(&workspace.0, "allow", 4096).await;
+    let caller = common::caller(&root);
+    let mut chunks = caller.event_bus().subscribe_observer(&topics::TOOL_CALL_OUTPUT_CHUNK, ScopeFilter::All).expect("chunks");
+    let command = format!("{{ {} gate {}; echo stray; }} & wait", quote(&std::env::current_exe().expect("helper executable")), quote(&fifo));
+    let task = tokio::spawn({ let caller = caller.clone(); async move { run(&caller, command).await } });
+    let mut text = String::new();
+    while !text.contains("ready") {
+        let event = tokio::time::timeout(Duration::from_secs(5), chunks.recv()).await.expect("ready chunk").expect("chunk");
+        text.push_str(&event.payload.chunk);
+    }
+    caller.cancel();
+    let result = tokio::time::timeout(Duration::from_secs(5), task).await.expect("cancelled task").expect("task");
+    assert!(result.is_error && !result.output.contains("stray"), "{result:?}");
+    let observed = tokio::time::timeout(Duration::from_secs(5), observer.wait_with_output()).await.expect("descendant closed liveness").expect("observer");
+    assert!(observed.status.success());
+    assert_eq!(observed.stdout, b"open");
+    for event in chunks.drain_observer_snapshot().expect("chunk snapshot") {
+        assert!(!event.payload.chunk.contains("stray"));
+    }
+}
+
+#[cfg(unix)]
+async fn stream_cancel(quiesce: bool, timeout: bool) {
+    let workspace = Workspace::new();
+    let fifo = workspace.0.join("liveness");
+    assert!(std::process::Command::new("mkfifo").arg(&fifo).status().expect("mkfifo").success());
+    let observer = tokio::process::Command::new(std::env::current_exe().expect("helper executable"))
+        .arg("watch-gate").arg(&fifo)
+        .stdout(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn().expect("liveness observer");
+    let (root, extension) = fixture(&workspace.0, "allow", 4096).await;
+    let caller = if timeout {
+        let mut policy = common::workspace_policy(&root);
+        policy.default_timeout_ms = 2_000;
+        common::caller_with_policy(&root, policy)
+    } else {
+        common::caller(&root)
+    };
+    let mut chunks = caller.event_bus().subscribe_observer(&topics::TOOL_CALL_OUTPUT_CHUNK, ScopeFilter::All).expect("chunks");
+    let command = format!("{} gate {}", quote(&std::env::current_exe().expect("helper executable")), quote(&fifo));
+    let task = tokio::spawn({ let caller = caller.clone(); async move { run(&caller, command).await } });
+    let mut text = String::new();
+    while !text.contains("ready") {
+        let event = tokio::time::timeout(Duration::from_secs(5), chunks.recv()).await.expect("ready chunk").expect("chunk");
+        assert_eq!(event.payload.stream, "stdout");
+        text.push_str(&event.payload.chunk);
+    }
+    assert!(!task.is_finished());
+    if quiesce {
+        for phase in [QuiescePhase::StopIngress, QuiescePhase::DrainProducers, QuiescePhase::DrainObservers] {
+            extension.quiesce(&root, phase).await.expect("quiesce");
+            assert!(!task.is_finished(), "quiesce killed the worker");
+        }
+    }
+    if !timeout { caller.cancel(); }
+    let result = tokio::time::timeout(Duration::from_secs(5), task).await.expect("stopped task").expect("task");
+    assert!(result.is_error, "{:?}", result);
+    let observed = tokio::time::timeout(Duration::from_secs(5), observer.wait_with_output()).await.expect("worker descendant closed liveness").expect("observer");
+    assert!(observed.status.success());
+    assert_eq!(observed.stdout, b"open");
+}
+
+#[cfg(unix)]
+async fn split_utf8() {
+    let workspace = Workspace::new();
+    let fifo = workspace.0.join("utf8-gate");
+    assert!(std::process::Command::new("mkfifo").arg(&fifo).status().expect("mkfifo").success());
+    let (root, _) = fixture(&workspace.0, "allow", 4096).await;
+    let caller = common::caller(&root);
+    let mut chunks = caller.event_bus().subscribe_observer(&topics::TOOL_CALL_OUTPUT_CHUNK, ScopeFilter::All).expect("chunks");
+    let command = format!("{} split-gate {}", quote(&std::env::current_exe().expect("helper executable")), quote(&fifo));
+    let task = tokio::spawn(async move { run(&caller, command).await });
+    let first = tokio::time::timeout(Duration::from_secs(5), chunks.recv()).await.expect("first chunk").expect("chunk");
+    assert_eq!(first.payload.stream, "stdout");
+    assert_eq!(first.payload.chunk, "A");
+    assert!(!task.is_finished());
+    let writer = tokio::process::Command::new(std::env::current_exe().expect("helper executable"))
+        .arg("write-gate").arg(&fifo).kill_on_drop(true).spawn().expect("gate writer");
+    let status = tokio::time::timeout(Duration::from_secs(5), writer.wait_with_output()).await.expect("gate release").expect("gate writer");
+    assert!(status.status.success());
+    let result = tokio::time::timeout(Duration::from_secs(5), task).await.expect("shell result").expect("task");
+    assert!(!result.is_error, "{:?}", result);
+    assert_eq!(result.output, "A€B");
+    let mut text = first.payload.chunk.clone();
+    while text.len() < result.output.len() {
+        let event = tokio::time::timeout(Duration::from_secs(5), chunks.recv()).await.expect("remaining chunk").expect("chunk");
+        assert_eq!(event.payload.stream, "stdout");
+        text.push_str(&event.payload.chunk);
+    }
+    assert_eq!(text, result.output);
+}
+
+async fn presentation(markdown: bool) {
+    let workspace = Workspace::new();
+    let (root, _) = fixture(&workspace.0, "allow", 4096).await;
+    let caller = common::caller(&root);
+    let mut updated = caller.event_bus().subscribe_observer(&topics::TOOL_PRESENTATION_UPDATED, ScopeFilter::All).expect("updates");
+    let mut completed = caller.event_bus().subscribe_observer(&topics::TOOL_PRESENTATION_COMPLETED, ScopeFilter::All).expect("completion");
+    let command = if markdown { "printf 'before\\n```\\nafter'" } else { "printf alphabeta" };
+    let request = common::call("shell-call", "shell", json!({"command": command}));
+    let result = common::execute(&caller, vec![request.clone()]).await.remove(0);
+    assert!(!result.is_error, "{:?}", result);
+    let updates = updated.drain_observer_snapshot().expect("updates");
+    assert!(!updates.is_empty());
+    let completed = completed.drain_observer_snapshot().expect("completion");
+    assert_eq!(completed.len(), 1);
+    if markdown {
+        let rendered = completed[0].payload.result_markdown.as_deref().expect("markdown");
+        assert!(rendered.starts_with("````\n") && rendered.contains("before\n```\nafter") && rendered.ends_with("\n````"));
+        let messages = vec![
+            rcode_protocol::DialogMessage::assistant("running", vec![request], 1),
+            rcode_protocol::DialogMessage::tool_result(&result, 2),
+        ];
+        let registry = common::registry(&root);
+        let replay = rcode_protocol::ToolPresentation::history_results(
+            &rcode_protocol::SessionId::new("session-1"), &messages, registry.as_ref());
+        assert_eq!(replay.get(&1).map(|display| display.markdown.as_str()), Some(rendered));
+    }
+}
+
+fn main() {
+    if rcode_tool_runtime::dispatch_shell_worker() { return; }
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let scenario = args.first().expect("scenario").as_str();
+    match scenario {
+        "emit-nonzero" => { print!("stdout-payload"); eprint!("stderr-payload"); std::io::stdout().flush().unwrap(); std::io::stderr().flush().unwrap(); std::process::exit(7); }
+        "emit-invalid" => { std::io::stdout().write_all(b"A\xffB").unwrap(); return; }
+        "emit-large" => { print!("{}", "x".repeat(1000)); std::io::stdout().flush().unwrap(); std::process::exit(9); }
+        #[cfg(unix)]
+        "emit-job" => { println!("external-ok"); return; }
+        #[cfg(unix)]
+        "job-hold" => {
+            let mut liveness = std::fs::OpenOptions::new().write(true).open(&args[1]).expect("liveness fifo");
+            liveness.write_all(b"open").unwrap();
+            liveness.flush().unwrap();
+            let mut ready = std::fs::OpenOptions::new().write(true).open(&args[2]).expect("readiness fifo");
+            ready.write_all(b"ready\n").unwrap();
+            ready.flush().unwrap();
+            loop { std::thread::park(); }
+        }
+        #[cfg(unix)]
+        "touch" => { std::fs::write(&args[1], "executed").expect("marker"); return; }
+        #[cfg(unix)]
+        "ask-target" => { std::fs::write(&args[1], "executed").expect("marker"); return; }
+        #[cfg(unix)]
+        "write-cwd" => {
+            let cwd = std::env::current_dir().expect("current directory");
+            std::fs::write(&args[1], cwd.to_string_lossy().as_bytes()).expect("record cwd");
+            return;
+        }
+        #[cfg(unix)]
+        "spawn-holder" => {
+            let executable = std::env::current_exe().expect("helper executable");
+            let _holder = std::process::Command::new(executable)
+                .arg("hold")
+                .arg(&args[1])
+                .arg(&args[2])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::inherit())
+                .stderr(std::process::Stdio::inherit())
+                .spawn()
+                .expect("spawn holder");
+            use std::io::Read as _;
+            let mut ready = std::fs::File::open(&args[2]).expect("holder-ready fifo");
+            let mut signal = [0_u8; 1];
+            ready.read_exact(&mut signal).expect("holder readiness");
+            return;
+        }
+        #[cfg(unix)]
+        "hold" => {
+            let mut liveness = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&args[1])
+                .expect("liveness fifo");
+            liveness.write_all(b"open").unwrap();
+            liveness.flush().unwrap();
+            let mut ready = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&args[2])
+                .expect("holder-ready fifo");
+            ready.write_all(b"1").unwrap();
+            ready.flush().unwrap();
+            loop { std::thread::park(); }
+        }
+        #[cfg(unix)]
+        "gate" => {
+            let mut file = std::fs::OpenOptions::new().write(true).open(&args[1]).expect("liveness fifo");
+            file.write_all(b"open").unwrap();
+            file.flush().unwrap();
+            print!("ready");
+            std::io::stdout().flush().unwrap();
+            loop { std::thread::park(); }
+        }
+        #[cfg(unix)]
+        "split-gate" => {
+            use std::io::Read;
+            std::io::stdout().write_all(b"A\xe2").unwrap();
+            std::io::stdout().flush().unwrap();
+            let mut gate = std::fs::File::open(&args[1]).expect("utf8 gate");
+            let mut signal = [0; 2];
+            gate.read_exact(&mut signal).expect("gate signal");
+            std::io::stdout().write_all(b"\x82\xacB").unwrap();
+            std::io::stdout().flush().unwrap();
+            return;
+        }
+        #[cfg(unix)]
+        "watch-gate" => {
+            use std::io::Read;
+            let mut bytes = Vec::new();
+            std::fs::File::open(&args[1]).expect("liveness fifo").read_to_end(&mut bytes).expect("liveness");
+            std::io::stdout().write_all(&bytes).unwrap();
+            return;
+        }
+        #[cfg(unix)]
+        "write-gate" => {
+            std::fs::OpenOptions::new().write(true).open(&args[1]).expect("gate").write_all(b"go").unwrap();
+            return;
+        }
+        _ => {}
+    }
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("test runtime");
+    runtime.block_on(async {
+        match scenario {
+            "output" => output().await,
+            "denial" => denial().await,
+            "denied-effects" => denied_effects().await,
+            "redirect-operators" => redirect_operators().await,
+            #[cfg(unix)]
+            "startup" => startup().await,
+            #[cfg(unix)]
+            "startup-cwd" => startup_cwd().await,
+            #[cfg(unix)]
+            "startup-early-exit" => startup_early_exit().await,
+            #[cfg(unix)]
+            "pushd" => pushd_boundary().await,
+            #[cfg(unix)]
+            "keep-pipe-refusal" => keep_pipe_refusal().await,
+            #[cfg(unix)]
+            "nested" => nested().await,
+            #[cfg(unix)]
+            "managed-jobs" => managed_jobs().await,
+            #[cfg(unix)]
+            "managed-job-denial" => managed_job_denial().await,
+            #[cfg(unix)]
+            "managed-job-cancel" => managed_job_cancel().await,
+            #[cfg(unix)]
+            "managed-job-transport" => managed_job_transport().await,
+            #[cfg(unix)]
+            "managed-job-unwaited" => managed_job_unwaited().await,
+            #[cfg(unix)]
+            "stream-cancel" => stream_cancel(false, false).await,
+            #[cfg(unix)]
+            "split-utf8" => split_utf8().await,
+            #[cfg(unix)]
+            "timeout" => stream_cancel(false, true).await,
+            #[cfg(unix)]
+            "quiesce" => stream_cancel(true, false).await,
+            "presentation" => presentation(false).await,
+            "markdown" => presentation(true).await,
+            _ => panic!("unknown scenario: {scenario}"),
+        }
+    });
+}

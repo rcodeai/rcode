@@ -10,7 +10,7 @@ mod common;
 
 use async_trait::async_trait;
 use common::{
-    call, caller, caller_with_policy, config_document, execute, init, initialized, policy,
+    call, caller, caller_with_policy, config_document, execute, init, policy,
     register_tool, reload_applied, section, section_with, workspace_policy, TestSourceCoordinator,
     SOURCE_COORDINATOR,
 };
@@ -28,10 +28,6 @@ use std::time::Duration;
 use tempfile::TempDir;
 use tokio::sync::Notify;
 
-#[cfg(unix)]
-use std::io::Write;
-#[cfg(unix)]
-use std::time::Instant;
 
 /// Tool registered by a sibling extension; it must survive a checkpoint restart as ordinary
 /// composition wiring.
@@ -92,17 +88,12 @@ fn configured_policy(
     workspace_root: &Path,
     default_timeout_ms: u64,
     max_output_bytes: usize,
-    allowed_commands: &[&str],
 ) -> rcode_protocol::WorkspacePolicy {
     policy(
         Vec::new(),
         workspace_root.to_path_buf(),
         default_timeout_ms,
         max_output_bytes,
-        allowed_commands
-            .iter()
-            .map(|command| (*command).to_string())
-            .collect(),
     )
 }
 
@@ -168,7 +159,6 @@ async fn committed_generation_is_empty_and_restart_uses_the_current_configuratio
                 json!({
                     "default_timeout_ms": 1_100,
                     "max_output_bytes": 2_048,
-                    "allowed_commands": ["printf"],
                     "max_parallel_calls": 2
                 }),
             )))
@@ -185,7 +175,7 @@ async fn committed_generation_is_empty_and_restart_uses_the_current_configuratio
     let first_root = first.root_scope();
     assert_eq!(
         workspace_policy(&first_root),
-        configured_policy(&first_workspace, 1_100, 2_048, &["printf"])
+        configured_policy(&first_workspace, 1_100, 2_048)
     );
     let first_registry = first_root
         .require_service::<ToolRegistry>()
@@ -198,8 +188,8 @@ async fn committed_generation_is_empty_and_restart_uses_the_current_configuratio
             "bgtask_stop".to_string(),
             "bgtask_wait".to_string(),
             "checkpoint_probe".to_string(),
-            "execute_command".to_string(),
             "read_file".to_string(),
+            "shell".to_string(),
             "write_file".to_string()
         ]
     );
@@ -228,10 +218,8 @@ async fn committed_generation_is_empty_and_restart_uses_the_current_configuratio
                 json!({
                     "default_timeout_ms": 2_200,
                     "max_output_bytes": 512,
-                    "allowed_commands": ["sh"],
                     "max_parallel_calls": 3,
                     "enable_builtin_fs": false,
-                    "enable_builtin_command": true,
                     "enable_builtin_subagent_tool": false
                 }),
             )))
@@ -249,7 +237,7 @@ async fn committed_generation_is_empty_and_restart_uses_the_current_configuratio
     let restored = workspace_policy(&second_root);
     assert_eq!(
         restored,
-        configured_policy(&second_workspace, 2_200, 512, &["sh"]),
+        configured_policy(&second_workspace, 2_200, 512),
         "the current configuration must replace any previous generation"
     );
     assert_ne!(restored.workspace_root, first_workspace);
@@ -265,7 +253,7 @@ async fn committed_generation_is_empty_and_restart_uses_the_current_configuratio
             "bgtask_stop".to_string(),
             "bgtask_wait".to_string(),
             "checkpoint_probe".to_string(),
-            "execute_command".to_string()
+            "shell".to_string()
         ],
         "visibility must follow the current enable flags, not the previous generation"
     );
@@ -273,7 +261,7 @@ async fn committed_generation_is_empty_and_restart_uses_the_current_configuratio
     assert!(registry.is_registered("read_file"));
     assert!(registry.is_reserved("read_file"));
     assert!(registry.get("write_file").is_none());
-    assert!(registry.get("execute_command").is_some());
+    assert!(registry.get("shell").is_some());
     assert!(registry.is_reserved("spawn_subagent"));
     assert!(!registry.is_registered("spawn_subagent"));
     assert!(registry.get("spawn_subagent").is_none());
@@ -332,7 +320,7 @@ async fn quiesce_is_a_prompt_noop_after_run_exited_and_applies_no_deferred_reloa
             json!({
                 "default_timeout_ms": 777,
                 "max_output_bytes": 512,
-                "allowed_commands": ["printf"],
+                "shell": { "default_action": "deny" },
                 "enable_builtin_fs": false
             }),
         )),
@@ -439,7 +427,7 @@ async fn quiesce_preserves_an_in_flight_call_and_its_captured_limits() {
     // force for the already-started call.
     let caller = caller_with_policy(
         &root,
-        policy(Vec::new(), workspace.clone(), 5_000, 1_024, Vec::new()),
+        policy(Vec::new(), workspace.clone(), 5_000, 1_024),
     );
     let handle = tokio::spawn({
         let caller = caller.clone();
@@ -494,191 +482,7 @@ async fn quiesce_preserves_an_in_flight_call_and_its_captured_limits() {
 }
 
 #[cfg(unix)]
-#[tokio::test]
-async fn quiesce_leaves_a_spawned_command_streaming_until_caller_cancellation() {
-    let temp = TempDir::new().expect("temp dir");
-    let workspace = temp.path().join("workspace");
-    std::fs::create_dir(&workspace).expect("workspace dir");
-    let first = workspace.join("first.txt");
-    let second = workspace.join("second.txt");
-    std::fs::write(&first, "first").expect("first fixture");
-    std::fs::write(&second, "second").expect("second fixture");
-    let fifo = temp.path().join("gate.fifo");
-    let status = std::process::Command::new("mkfifo")
-        .arg(&fifo)
-        .status()
-        .expect("run mkfifo");
-    assert!(status.success(), "mkfifo failed");
-
-    let (root, extension) = initialized(section_with(
-        &workspace,
-        json!({
-            "allowed_commands": ["sh"],
-            "max_output_bytes": 4_096,
-            "default_timeout_ms": 30_000
-        }),
-    ))
-    .await;
-    let caller = caller(&root);
-    let mut chunks = root
-        .event_bus()
-        .subscribe_observer(&topics::TOOL_CALL_OUTPUT_CHUNK, ScopeFilter::All)
-        .expect("chunk subscription");
-
-    let script = "cat \"$1\"; IFS= read -r line < \"$2\"; cat \"$3\"";
-    let handle = tokio::spawn({
-        let caller = caller.clone();
-        let first = first.to_string_lossy().into_owned();
-        let fifo_arg = fifo.to_string_lossy().into_owned();
-        let second = second.to_string_lossy().into_owned();
-        async move {
-            execute(
-                &caller,
-                vec![call(
-                    "stream-call",
-                    "execute_command",
-                    json!({
-                        "program": "sh",
-                        "args": ["-c", script, "sh", first, fifo_arg, second],
-                    }),
-                )],
-            )
-            .await
-        }
-    });
-
-    let mut stdout_text = String::new();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while stdout_text.len() < "first".len() {
-        assert!(Instant::now() < deadline, "first chunk never arrived");
-        let event = tokio::time::timeout(Duration::from_secs(5), chunks.recv())
-            .await
-            .expect("first chunk event")
-            .expect("chunk event");
-        assert_eq!(event.payload.call_id, "stream-call");
-        assert_eq!(event.payload.stream, "stdout");
-        stdout_text.push_str(&event.payload.chunk);
-    }
-    assert_eq!(stdout_text, "first");
-    assert!(
-        !handle.is_finished(),
-        "command exited before the gate was released"
-    );
-
-    let policy_before = workspace_policy(&root);
-    for phase in [
-        QuiescePhase::StopIngress,
-        QuiescePhase::DrainProducers,
-        QuiescePhase::DrainObservers,
-    ] {
-        tokio::time::timeout(Duration::from_secs(1), extension.quiesce(&root, phase))
-            .await
-            .expect("quiesce must return promptly")
-            .expect("quiesce must succeed");
-        assert_no_event(&mut chunks);
-        assert!(
-            !handle.is_finished(),
-            "quiesce must not kill the already-spawned command"
-        );
-    }
-    assert_eq!(workspace_policy(&root), policy_before);
-
-    let fifo_writer = fifo.clone();
-    tokio::task::spawn_blocking(move || -> std::io::Result<()> {
-        let mut gate = std::fs::OpenOptions::new().write(true).open(&fifo_writer)?;
-        gate.write_all(b"go\n")
-    })
-    .await
-    .expect("gate task")
-    .expect("open and write fifo");
-
-    let results = handle.await.expect("execution task");
-    assert_eq!(results.len(), 1);
-    assert!(!results[0].is_error, "{}", results[0].output);
-    assert_eq!(results[0].output, "firstsecond");
-
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while stdout_text.len() < "firstsecond".len() {
-        assert!(Instant::now() < deadline, "second chunk never arrived");
-        let event = tokio::time::timeout(Duration::from_secs(5), chunks.recv())
-            .await
-            .expect("second chunk event")
-            .expect("chunk event");
-        assert_eq!(event.payload.call_id, "stream-call");
-        assert_eq!(event.payload.stream, "stdout");
-        stdout_text.push_str(&event.payload.chunk);
-    }
-    assert_eq!(stdout_text, "firstsecond");
-
-    // A second spawned command stays alive through quiesce and is aborted only by the caller's
-    // later cancellation.
-    let cancel_fifo = temp.path().join("cancel.fifo");
-    let status = std::process::Command::new("mkfifo")
-        .arg(&cancel_fifo)
-        .status()
-        .expect("run mkfifo");
-    assert!(status.success(), "mkfifo failed");
-    let mut cancel_chunks = root
-        .event_bus()
-        .subscribe_observer(&topics::TOOL_CALL_OUTPUT_CHUNK, ScopeFilter::All)
-        .expect("cancel chunk subscription");
-    let cancel_handle = tokio::spawn({
-        let caller = caller.clone();
-        let script = "printf ready; IFS= read -r line < \"$1\"";
-        let fifo_arg = cancel_fifo.to_string_lossy().into_owned();
-        async move {
-            execute(
-                &caller,
-                vec![call(
-                    "cancel-call",
-                    "execute_command",
-                    json!({
-                        "program": "sh",
-                        "args": ["-c", script, "sh", fifo_arg],
-                    }),
-                )],
-            )
-            .await
-        }
-    });
-
-    let mut ready = String::new();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while ready.len() < "ready".len() {
-        assert!(Instant::now() < deadline, "ready chunk never arrived");
-        let event = tokio::time::timeout(Duration::from_secs(5), cancel_chunks.recv())
-            .await
-            .expect("ready chunk event")
-            .expect("chunk event");
-        assert_eq!(event.payload.call_id, "cancel-call");
-        assert_eq!(event.payload.stream, "stdout");
-        ready.push_str(&event.payload.chunk);
-    }
-    assert_eq!(ready, "ready");
-    assert!(!cancel_handle.is_finished());
-
-    for phase in [
-        QuiescePhase::StopIngress,
-        QuiescePhase::DrainProducers,
-        QuiescePhase::DrainObservers,
-    ] {
-        tokio::time::timeout(Duration::from_secs(1), extension.quiesce(&root, phase))
-            .await
-            .expect("quiesce must return promptly")
-            .expect("quiesce must succeed");
-        assert_no_event(&mut cancel_chunks);
-        assert!(
-            !cancel_handle.is_finished(),
-            "quiesce must not cancel the blocked command"
-        );
-    }
-
-    caller.cancel();
-    let cancelled = cancel_handle.await.expect("cancelled execution task");
-    assert!(cancelled[0].is_error);
-    assert!(
-        cancelled[0].output.contains("cancelled"),
-        "{}",
-        cancelled[0].output
-    );
+#[test]
+fn quiesce_leaves_a_spawned_shell_running() {
+    common::run_shell_scenario("quiesce");
 }
